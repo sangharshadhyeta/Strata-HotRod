@@ -8105,7 +8105,7 @@ def make_handler(svc: Service):
             if warm and svc.warm_refusal(messages):
                 return self._json(200, svc.warm_skip(svc.warm_refusal(messages)))
             svc.load()
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+            max_req = max_new = output_limit(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             if warm:
                 max_new = 1                                   # a warm reads the prompt and makes one token, then stops
             # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
@@ -8383,7 +8383,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))        # "any" / {"type": "tool", "name": N}
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
+            max_new = output_limit(req.get("max_tokens") or 0)         # 0/-1: the rest of the context
             if warm:
                 max_new = 1                                   # a warm reads the prompt and makes one token, then stops
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -8778,7 +8778,7 @@ def clean_shared_defaults(d) -> dict:
                 raise ValueError("top_k: an integer 1..64")
             value = int(value)
         elif key in ("seed", "max_tokens"):
-            if not number or value != int(value) or value <= 0:
+            if not number or not math.isfinite(value) or value != int(value) or value <= 0:   # S-03: inf has no int()
                 raise ValueError(f"{key}: a positive integer")
             value = int(value)
         elif key == "reasoning_budget_tokens":                 # #123: 0 means no budget, so 0 is allowed here
@@ -9043,6 +9043,15 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         raise
     return sp.SplitEngine(engines["prefill"], engines["decode"], min_tokens=spec["min_prompt_tokens"], work_dir=work,
                           arena_file=arena)
+
+
+def output_limit(value, key: str = "max_tokens") -> int:
+    """A max_tokens / max_completion_tokens value as an int.  JSON 1e400 reads as inf, and int(inf) raised OverflowError
+    after the model had loaded (S-03): a value that is not finite is a 400 that names the field, as a bad sampling field
+    is.  Negative values keep their meaning (0 and -1: the rest of the context)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{key}: a finite whole number of tokens")
+    return int(value)
 
 
 def check_request_sampling(req) -> None:
