@@ -31,10 +31,11 @@ class ProfileHistory(unittest.TestCase):
         setup.carry_over(old, new)
         self.assertEqual((new["env"]["STRATA_PROFILE_HALFLIFE"], new["env"]["STRATA_PROFILE_SEED"]), ("0", "500"))
 
-    def test_a_rerun_keeps_served_recording(self):
+    def test_served_is_the_default_and_a_rerun_keeps_wanted(self):
         new = {"env": setup.profile_history_env("qwen"), "model_name": "m"}
-        setup.carry_over({"env": {"STRATA_PROFILE_RECORD": "served"}}, new)
         self.assertEqual(new["env"]["STRATA_PROFILE_RECORD"], "served")
+        setup.carry_over({"env": {"STRATA_PROFILE_RECORD": "wanted"}}, new)
+        self.assertEqual(new["env"]["STRATA_PROFILE_RECORD"], "wanted")
 
     def test_an_older_config_gets_the_new_settings(self):
         new = {"env": setup.profile_history_env("unsloth"), "model_name": "m-unsloth-q4"}

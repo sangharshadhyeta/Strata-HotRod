@@ -2363,11 +2363,11 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
 # profile already there, counted as 20,000 tokens.  28 Nov 2026, Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 3060, two alternated
 # rounds: +9% decode returning to the same work after a restart, +12% on unrelated topics, six checked answers all right.
 # A value the person changed stays through a setup run (carry_over); STRATA_PROFILE_HALFLIFE=0 gives the old profile rule.
-# STRATA_PROFILE_RECORD=wanted counts the router's own picks, before stand-ins ("served": the experts computed).  Same test
-# bed: +0.6-2.7% decode and 1-4% less read per token against "served", within the run-to-run spread; chosen as the default
-# because an expert no longer earns its place by standing in for others.
+# STRATA_PROFILE_RECORD=served counts the experts computed.  "wanted" (the router's own picks, before stand-ins) stays
+# available: same test bed +0.6-2.7% decode, within the run-to-run spread, and one of six checked answers looped with it
+# (one sample, not repeated), so it is not the default.
 PROFILE_HISTORY_SETTINGS = {"STRATA_PROFILE_HALFLIFE": "1000000000000", "STRATA_PROFILE_SEED": "20000",
-                            "STRATA_PROFILE_RECORD": "wanted"}
+                            "STRATA_PROFILE_RECORD": "served"}
 
 
 def profile_history_env(family: str) -> dict:
