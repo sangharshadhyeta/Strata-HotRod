@@ -333,3 +333,9 @@ No change to which experts a token computes.  Two alternated rounds, five long p
 RTX 3060 12 GB), decode tok/s off / on: 5.60-6.58 / 5.46-6.81, the same spread; only 12-225 of 4000-11000 tail experts
 not on the card landed there after the settle (one swap per layer per round), and with the ring's arena no fixed plan
 exists.  No gain measured, so it stays off.
+
+**Prompt read concurrency** (main's 32 copy threads and 128-deep ring for a file-backed pack): DeepSeek's chunked pass already
+reads each expert as three jobs on `DS4_READERS` threads (default 8), so the same idea is a setting here.  Alternated twice on
+Maya-XS (RTX 3060 12 GB), prompt read time at 77 / 160 / 494 / 1,965 / 7,986 tokens: 8 readers 8.5-8.6 / 10.3 / 15.2-15.3 /
+20.0-20.1 / 43.2-43.4 s; 16 readers 8.5 / 10.3 / 15.2-15.3 / 20.0 / 43.4 s; 32 readers 8.4 / 10.3 / 15.0-15.1 / 19.8 / 43.4-43.5 s.
+No difference beyond 1%, so nothing changes: this drive is not limited by reads in flight on the prompt path.
