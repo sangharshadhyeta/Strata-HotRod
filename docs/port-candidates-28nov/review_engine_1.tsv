@@ -1,0 +1,87 @@
+88a5feecf	staged explicit expert reads	HAVE	ds4_pool.hpp:204-276 pread_par/pread_direct jobs; DS4_READERS (ds4_model.cu:3657); DS4_STORE_THREADS (ds4_model.cu:7570)	-
+09d4bed12	stand-in mask	SUPERSEDED	separate standin_mask kernel; replaced by route_resident in 7ef838fd6 (2026-10-10)	-
+543ccf27f	stand-in mask	SUPERSEDED	verify.cpp mask hook; removed by 7ef838fd6 (2026-10-10)	-
+6603781c6	stand-in mask	SUPERSEDED	T20 deleted standin_mask.hpp/.cu for STRATA_ROUTE_RESIDENT; integrated in 7ef838fd6	-
+7ef838fd6	stand-in rank rule	HAVE	ds4_model.cu:1126-1128 STRATA_STANDIN rank rule (ranks below floor exact, edge, budget); ds4_kernels.cu Standin	-
+b0dfa36d3	stand-in rank sweep	HOUSEKEEPING	T22 rank-sweep measurement json and detail counters	-
+d8be35195	per-part floors (SPEC 17)	SUPERSEDED	per-part floors removed by 2dc1f775e (2026-10-10, no gain measured)	-
+b2b2c6ae4	per-part floors (SPEC 17)	SUPERSEDED	RouteCfg per-task floors removed by 2dc1f775e (one host-mapped floor kept)	-
+d4ca428ff	per-part floors (SPEC 17)	SUPERSEDED	request keys seg/segids/floors and segment tracker removed by 2dc1f775e	-
+c26e7dfcd	per-part floors (SPEC 17)	SUPERSEDED	token-id think tracker and ans= request key removed by 2dc1f775e	-
+d860bcd86	per-part floors (SPEC 17)	SUPERSEDED	fence-rule tracker removed by 2dc1f775e	-
+e5da41faa	per-part floors (SPEC 17)	SUPERSEDED	STRATA_TRACE_SEG trace removed by 2dc1f775e	-
+2d56c9b7b	per-part floors (SPEC 17)	SUPERSEDED	STRATA_STANDIN_PARTS flag removed by 2dc1f775e	-
+2dc1f775e	stand-in floor default	HAVE	DS floor is STRATA_ROUTE_RESIDENT_RANKS, default 3 (ds4_model.cu:1127-1138, 3872); main's 2-9 is its install config only	-
+588c3ef61	prefill read concurrency	CANDIDATE	Qwen prefill.cpp: 32 copy threads and 128-deep ring when >1/4 of blobs are file-backed; DS prompt readers fixed at DS4_READERS=8 (ds4_model.cu:3657) with no file-share rule; UNSURE: whether DS prompt pass is queue-depth bound	speed; 2000 tok 29.4-30.2 s -> 20.0-21.0 s (RTX 3060, PCIe3 x4 NVMe, Qwen IQ3_S 83 GB pack, 10 Oct); small
+070aec1aa	prefill router look-ahead	CANDIDATE	DS has no prompt-path look-ahead fed by a router sample: DS4_LOOKAHEAD is decode-only and off by default (ds4_model.cu:8752-8756); copy_ahead/warm_flow (ds4_model.cu:5689, 5204) not fed by router input; main on in install config	speed; 150-260 tok 8.4-10.8 s -> 3.8-5.8 s (Qwen, RTX 3060, 10 Oct); medium
+f96f5b565	prefill router look-ahead	HOUSEKEEPING	per-layer recall measurement and SPEC note (+1 80-87%, +2 75-83%); diagnostic only	-
+24e2d87a8	unmet-demand trace	HOUSEKEEPING	serve trace line of per-layer unmet share (generate.cpp); diagnostic only	-
+8a58556ed	kept-rows swap counting	CANDIDATE	UNSURE: DS has no verify-window swap round and no STRATA_COUNT_KEPT (not in DS switch list); swap grace part of this commit lost and was removed (4289eddcb, 2026-11-24); kept-rows part not in that removal	speed; not measured in commit; small
+9d4b10bc3	per-layer budget profile	HOUSEKEEPING	tools/layer_budget_profile.py and SPEC 20 measurement notes; diagnostic	-
+7a57808b8	substitution	CANDIDATE	UNSURE: 9h substitution (no gain at 10 Oct) has no DS switch (no SUBFIT/SUBSTITUTE env in DS); main later form is the substitute-fit learner (9883ee5dc, 2026-11-09), not this form; retest after optimisation	speed; SPEC 20 9h no gain (10 Oct); medium
+dad2c08be	staged PCIe miss path	SUPERSEDED	STRATA_PCIE_STAGED path removed by 7f605429c (2026-10-11)	-
+6e18f9e72	rank-distance gate	CANDIDATE	DS standin rule has floor/edge/budget only (ds4_model.cu:1127-1128); no STRATA_ROUTE_MAXRANK (not in DS switch list); main still ships it (env present in edge0 source); status on main not measured in commit	quality; not measured in commit; small
+686072fee	staged PCIe miss path	SUPERSEDED	trace of staged plan removed by 7f605429c (2026-10-11)	-
+b7ee9e727	staged PCIe miss path	SUPERSEDED	own pinned ring and MADV_RANDOM staged reads removed by 7f605429c (2026-10-11)	-
+e9d87a379	look-ahead breadth by floor	HAVE	DS need-only read-ahead: STRATA_LA_TAIL_READ modes, mode 2 reads guesses below standin_floor (ds4_model.cu:1185-1197); DS4_LA_MAX cap (ds4_model.cu:8815); WANT_LOW itself not in DS	-
+7da7f43c5	look-ahead breadth by floor	HAVE	same as e9d87a379: DS la_tail_read=2 (ds4_model.cu:1187) is the breadth main defaults to (7da7f43c5, 2026-10-10)	-
+ed5a34188	quality swaps (SWAP2)	CANDIDATE	no SWAP2 or quality-swap switch in DS (grep SWAP2/quality swap: none); main later ships it (ad5831c81 2026-11-24 adaptive swaps, cb04d589b default on)	speed/quality; SWAP2 cost and gains per SPEC 20 9m (10 Oct, not quoted); medium
+33b4b9302	stand-in request counters	HAVE	DS request-end report prints stand-ins, re-checks, budget (HOTROD-DSV41-PORT.md 'Request-end reports'; ds4_model.cu:1932 request lines)	-
+485564d0f	quality swaps (SWAP2)	CANDIDATE	as ed5a34188: no SWAP2 gate in DS; STRATA_SWAP2_GAP confidence gate is main's form (default 1 in cb04d589b)	quality; not measured in commit; medium
+cb04d589b	quality swaps (SWAP2)	CANDIDATE	DS lacks SWAP2 and the per-window swap round; main defaults: swap round every window (64), SWAP2 2 gap 1, prompt look-ahead 512 (2026-10-10)	speed/quality; not quoted in commit; medium
+7f605429c	staged PCIe miss path	LOST	commit: 'they lost every test: SPEC 20 9i, 9k, 9p' (2026-10-11); latest form on main is removal	-
+82a103375	checked expert copies	CANDIDATE	DS copy error paths exist only partly (ring_bad ds4_model.cu:1562, 10417; CPU-lane copy failure 7077); no prefill fail-loud helper found	reliability; not measured; small
+49c3ccfdd	checked expert copies	CANDIDATE	as 82a103375: single checked copy helper and STRATA_PREFILL_FAULT_COPY injection not found in DS	reliability; not measured; small
+8932e7efa	request-end work line	HAVE	DS request-end report lines (HOTROD-DSV41-PORT.md 'Request-end reports'; ds4_model.cu:1932)	-
+549052fbb	elastic K/V (kv-grow)	CANDIDATE	DS K/V has fixed capacity max_context+64 (ds4_model.cu:3212, 2976); no KV_GROW switch (grep: none); main default on 2026-10-11, measured at 131k (2c5247078, 392dd28f8)	usability/memory; 131k context measured on main (Oct 11); medium
+890990bbb	route weight floor (WMAX)	CANDIDATE	no STRATA_ROUTE_WMAX in DS (grep: none); the MTP_KV_FP16 half is NA (Qwen MTP drafter, DS uses DSpark); main status not measured in commit	quality; not measured; small
+bb42e2137	swap cost tiebreak	LOST	removed by 4289eddcb (2026-11-24) as one of seven opt-in switches that lost their tests (9b212e8f8 message)	-
+835fc5faf	residency map monitor	CANDIDATE	DS serve has Monitor (HOTROD doc) but no experts-in-VRAM residency map (no residency view in serve/web)	usability; not measured; medium
+64407eb6e	look-ahead ring	HAVE	DS VRAM ring: DS4_RING slots, guesses 1-2 layers ahead (HOTROD-DSV41-PORT.md; DS4_RING_RANKS, ds4_model.cu)	-
+f4f231d60	look-ahead ring	CANDIDATE	UNSURE: DS ring uses a slot only if its copy landed (HOTROD doc) and has no fetch-now wait for a late guess; main's later non-blocking form lost (fd41f7174, 2026-10-20: 52.5 -> 35.0 tok/s), so only the wait form is open	quality; not measured here; small
+0fd2a1355	look-ahead ring	HAVE	DS ring serves landed slots only; late picks left to CPU lane (HOTROD-DSV41-PORT.md ring description)	-
+2865379e8	GPU look-ahead default	CANDIDATE	DS has GPU stale-router look-ahead DS4_LOOKAHEAD (ds4_model.cu:8752-8756) but it is off by default 'until measured faster'; the ring-node form is not in DS	speed; retest after optimisation; small
+529124d3e	probabilistic draft acceptance	CANDIDATE	no spec_prob or probabilistic acceptance in DS (grep: none); DS drafter has DSpark sampling switch only (DS4_DSPARK_SAMPLE)	speed; greedy 57.6 vs 57.6 tok/s (Qwen, 17 Oct, byte-identical); sampled gain not in commit; medium
+cdc659f92	route parity tests	HOUSEKEEPING	test file for route_resident_parity	-
+5e9b91177	route parity tests	HOUSEKEEPING	test file for route_resident_options_parity	-
+8618f6b65	layer-major prefill	HAVE	DS4_LAYER_MAJOR (ds4_model.cu:13212-13216; DS4_LAYER_MAJOR=0 never)	-
+9f26480d1	O_DIRECT prompt reads	HAVE	DS pool job reads via pread_direct on a direct fd (ds4_pool.hpp:264-273; ds4_os.hpp:114)	-
+553e755c0	layer-major expert map	CANDIDATE	UNSURE: DS layer-major (ds4_model.cu:13212-13216) and DS4_LEND arena exist; no expert map borrowed from the prompt loan found	speed; not measured in commit; small
+aef850fa9	direct read merge gap	CANDIDATE	no merge-gap logic in DS ds4_os.hpp / ds4_pool.hpp / ds4_store.hpp (grep merge: none)	speed; not measured in commit; small
+7157fb37e	layer-major prefill	HAVE	DS4_LAYER_MAJOR on by default (ds4_model.cu:13212-13216); O_DIRECT prompt reads (ds4_pool.hpp:264)	-
+3c9e45d43	O_DIRECT prompt threshold	SUPERSEDED	threshold replaced by every-prompt O_DIRECT in d7ca0084b (2026-10-19)	-
+d7ca0084b	O_DIRECT prompt threshold	LOST	commit subject: 'the threshold A/B lost' (2026-10-19); the threshold variant is not in main's default	-
+3e164ff59	page-cache warm	HAVE	DS4_WARM warm_flow (ds4_model.cu:5196-5205); warm sized from free RAM (ds4_model.cu:3612-3615)	-
+482176051	three-tier expert store	HAVE	upstream three tiers, RAM store (ds4_store.hpp; FEATURES-deepseek.md 'Three tiers')	-
+7e437c0ad	page-cache warm	HAVE	DS4_WARM and pread_direct available in files mode (ds4_model.cu:5196; ds4_pool.hpp:264)	-
+27e3abfc5	page-cache warm	HAVE	warm size from free RAM (ds4_model.cu:3612-3615: 'GB of RAM free to keep them')	-
+aeb53332f	diagnostic timers	HOUSEKEEPING	residual-traffic timers, diagnostic only	-
+cfb739ad2	diagnostic timers	HOUSEKEEPING	prefill phase timers, opt-in diagnostic	-
+d7442dff1	diagnostic timers	HOUSEKEEPING	decode stage timers (DS has DS4_PHASES/DS4_TIMER_MS)	-
+4fc645eab	diagnostic timers	HOUSEKEEPING	fix to the decode stage timer capture	-
+34c0449ba	diagnostic timers	HOUSEKEEPING	decode post-tail stage timers	-
+3fd9890cb	demand-first file reads	CANDIDATE	DS store has demand fills (ds4_store.hpp:593 start_fill(demand)) but no DEMAND_FIRST ordering or fill pool (grep: none); main keeps the switch (d88ed4ff6 2026-10-24)	speed; not measured in commit; small
+5ba7d5462	diagnostic timers	HOUSEKEEPING	timers off by default	-
+78d9994ec	diagnostic timers	HOUSEKEEPING	serve prints IO timers line only when timers run	-
+4671bd05b	predictor experiment	HOUSEKEEPING	offline predictor study outputs and router trace hook; DS has DS4_PRED_DUMP (ds4_model.cu:1729) as dump only	-
+4f0fe4038	diagnostic timers	HOUSEKEEPING	CPU pool per-layer timing and kq_cpu_bench tool	-
+7b52f9b3d	page-cache warm	SUPERSEDED	fixed one-third-of-RAM default replaced by auto sizing in 4205aeafa (2026-10-19)	-
+b3f6d2fad	demand-first file reads	CANDIDATE	as 3fd9890cb: io_enqueue_demand for DEMAND_FIRST not in DS	speed; not measured in commit; small
+4205aeafa	page-cache warm	HAVE	DS warm sized from free RAM at ds4_model.cu:3612-3615, no fixed size	-
+ed3e3f480	need-only read-ahead	SUPERSEDED	reverted by 9fb8803b2 (2026-10-19)	-
+9fb8803b2	need-only read-ahead	HAVE	DS STRATA_LA_TAIL_READ default 2 (ds4_model.cu:1187): reads only guesses the stand-ins would not cover; main re-enabled need-only read-ahead as default (26f10641a, 2026-10-24)	-
+2ff83b676	aux CPU copy threads	CANDIDATE	UNSURE: DS has --aux-cpus per request (serve/server.py:1521-1524) but the prompt copy-thread placement was not checked	speed; not measured in commit; small
+10a161f8b	prefill log	HOUSEKEEPING	log line and comments for layer-major gating	-
+de9284327	GPU look-ahead default	CANDIDATE	DS4_LOOKAHEAD GPU look-ahead exists but off by default (ds4_model.cu:8755); main made it default 2026-10-20 with warm refill; retest the DS default	speed; not measured in commit; small
+438b42eea	K/V streaming default	HAVE	STRATA_KV_HOST on above 131072 tokens (ds4_model.cu:1272, 3273); Qwen threshold was 64k	-
+8aef269be	three-tier expert store	HAVE	VRAM -> RAM -> NVMe tiers: DS upstream tiers and ring (FEATURES-deepseek.md)	-
+8cac5d38f	three-tier expert store	HAVE	RAM store above file reads (ds4_store.hpp; STRATA_DS4_RAM_TIER, ds4_model.cu:1583-1587)	-
+eba710222	look-ahead promotion into RAM tier	CANDIDATE	DS4_STORE_EARLY (guess reads into RAM store) lost on DS (HOTROD doc: 5.25 vs 5.92 tok/s, store crowded); no promotion of predictions into the store; main default 2026-10-20	speed; main default since 10-20 (Qwen); medium
+bab606575	look-ahead promotion into RAM tier	CANDIDATE	as eba710222: promotion copies off the serve thread is the optimised form DS lacks; retest after optimisation	speed; not measured in commit; medium
+d69efcd94	look-ahead node off main stream	LOST	commit: 'two opt-ins measured, both off by default (decode waits on the CPU misses)' (2026-10-20); no later re-enable found	-
+fd41f7174	prompt tail refill	CANDIDATE	DS has no STRATA_PROMPT_TAIL (no tail-expert counting after prompt); learned VRAM reserve part is HAVE (DS vram-reserve.txt); non-blocking ring part LOST (52.5 -> 35.0 tok/s)	speed; 8.5k answer 53.2 -> 55.5 tok/s, 45k 41.5 -> 40.8 (noise), 20 Oct, Qwen; small
+7eaab5526	expert-group overlap	LOST	commit: 'measured, off' 8.5k 17.81 vs 17.72 s (2026-10-20); removed by 9b212e8f8 and 4892fc6c7 (2026-11-24); GDN loop part is NA (GDN layers)	-
+4f63e1d72	RAM floor guard	HAVE	DS store gives back chunks under RAM pressure (HOTROD doc 'RAM store under pressure'; DS4_STORE_FLOOR_GB, DS4_STORE_HEADROOM_GB)	-
+4dd73df79	RAM floor guard	CANDIDATE	UNSURE: DS uses fixed 4 GB and 6 GB thresholds; no learned margin from the second-largest start drop	reliability; 8.5 GiB stayed parked over 210 questions before the fix (Qwen, 20 Oct); small
+59a5f750a	RAM floor route rule	CANDIDATE	UNSURE: no STRATA_ROUTE_RAM_FLOOR in DS (grep: none); DS ranks 0-1 always exact; main keeps it opt-in and off after leaks (project note 20 Oct)	quality; not measured for speed; small
+d923be38b	RAM floor route rule	CANDIDATE	UNSURE: as 59a5f750a: margin variant not in DS; main default off	quality; not measured; small

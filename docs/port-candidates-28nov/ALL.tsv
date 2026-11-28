@@ -1,0 +1,671 @@
+doc-only	265b7a67a	10-10	SPEC: fork Strata and port solid.cpp's wins one by one (decision 2026-10-10), baselines, port order	
+doc-only	cf7a15ca2	10-10	SPEC: link bandwidth is a budgeted resource; step 0 counters bytes per link	
+doc-only	ac314e2b4	10-10	SPEC: link rates measured on the target (NVMe, RAM, PCIe, chain), placement step 1b, bound on the win bar	
+doc-only	0d8c85c8b	10-10	SPEC 13.55: the NVMe bound is on the stock engine's bytes per token, not the design	
+doc-only	a320a3dcf	10-10	SPEC 15.1: step 2 (stand-in mask) design notes from reading layer.cpp and generate.cpp	
+doc-only	15a43874e	10-10	SPEC 16: the fork's defaults and their ledger rows	
+doc-only	eb5531034	10-10	SPEC 18: control arm (GSM8K 48/50, HumanEval 30/30) with the two misses read: one model error, one benchmark label error	
+doc-only	0d49768ac	10-10	SPEC 19: queued tests - misses over PCIe (--pcie-frac), finer swap rounds, a reserved region; what solid's D2D / S2D / prefill prefetch really are	
+doc-only	dc8727a4d	10-10	SPEC 19: GPUDirect Storage checked on this machine: unsupported (GeForce, GDR unsupported, drive on the chipset); cuFile compat mode adds nothing over the staged read	
+doc-only	417892010	10-10	SPEC 19.7: what stands in for GDS here (explicit pread to pinned staging, Strata's staged read) and that it already runs at the drive's ceiling	
+doc-only	e48a6ebe9	10-10	SPEC 19.8: measured drive utilisation with and without stand-ins (65% vs 84% of the ceiling); the floor should follow the drive's load	
+doc-only	51a887a2a	10-10	SPEC 19.2: the RAM-tier test is first in the queue (hot owned in RAM, cold read unbuffered); why: buffered staged reads let cold experts displace hot ones in the page cache	
+doc-only	5479d7185	10-10	SPEC 19.9: what Strata's prefill can take from solid's (wins and losses read from both code bases); the gap is the short prompt	
+doc-only	6a60f69c8	10-10	SPEC 17: implementation state (engine and server code written, tested in part, engine not yet built)	
+doc-only	be43e1f70	10-10	SPEC 17.2: a middle path - the floor follows the model's own confidence (hypothesis, test before building)	
+doc-only	2b2e36309	10-10	SPEC 17.3: what signal says code / reasoning / prose (spec-min-p is not it; the router's own expert picks, test with known-task prompt sets)	
+doc-only	c02be9c3c	10-10	SPEC 17.3: the fence measured in the saved answers (clean in control and B2, missing in 2/30 of E2 and in every stand-in arm's unfenced code); only usable as an escalate-only signal	
+doc-only	99c2b0111	10-10	SPEC 18.1 / 17.3: the unfenced answers read - most are sound code; the claim that the fence goes missing as output degrades corrected	
+doc-only	7494f75f5	10-10	SPEC 18.1: terms - degeneration (artefacts) and degradation (wrong answers / accuracy loss); no more 'damage'	
+doc-only	52ef06f5a	10-10	SPEC 18.1: SPEC 17 runs side by side with the verdict - binary not the cause (R1 29/30), code floor 4 no help, no-content answers read (a hallucinated tool call; one unexplained), the floor is single 	
+doc-only	50f3340ce	10-10	SPEC 19.9: prefill measured - CPU share helps short prompts, forced ring costs a flat 27 s, a fixed 8 s floor is unexplained	
+doc-only	270a8c95c	10-10	Prefill: one schedule for every prompt size on this install (routed-only with the many-reads reader; 8-12% faster to 2,500 tokens, level at 4,000-8,700); outputs read as sound summaries, 2 of 6 identi	
+doc-only	fcb5ee839	10-10	SPEC 20: solid.cpp's page read in full and checked point by point; Foresight in decode measured (0 copies), decode miss cost measured (CPU experts per layer-window)	
+doc-only	7e889b02d	10-10	SPEC 20: per-layer budget experiment (worst layer unmet 16% -> 8-11%, hit rate +0.4 points, speed unchanged); Foresight four slots do not fit	
+doc-only	ec872ed0d	10-10	docs: solid page vs Strata, snapshots 1-2 (line by line, both code bases)	
+doc-only	da4cf8f1c	10-10	docs: solid page vs Strata, snapshot 3 line by line; pending list	
+doc-only	801071b7e	10-10	SPEC 20: margin at 2-9 (no gain), decode-only drive traffic, calibration dropped by the user	
+doc-only	1de04cc24	10-10	docs: solid page vs Strata, snapshot 4 line by line	
+doc-only	34d45bda7	10-10	docs: solid page vs Strata, snapshot 5 line by line	
+doc-only	49660aca0	10-10	docs: one merged pending list (items 1-11)	
+doc-only	4ebfe8250	10-10	docs: solid page vs Strata, snapshot 6 with a better-by-code column; pending 12-13	
+doc-only	3df697efc	10-10	docs: pending 12 built, 14-16 from the user	
+doc-only	0579516df	10-10	docs: pending 17, swap by best-substitute coverage	
+doc-only	20d0d50ec	10-10	SPEC 20 9h: memory cost and quality of the pinned-tier arms; pending 19 eviction protection	
+doc-only	ff8bdaaf1	10-10	docs: correct the stand-in weight statement	
+doc-only	7040a6967	10-10	docs: pending 20, staged PCIe miss path with the confidence gate	
+doc-only	1feeba560	10-10	SPEC 20 9i: staged PCIe path and look-ahead slot fill measured (both lose to the CPU path); where the time goes	
+doc-only	e32ae1e37	10-10	SPEC 20 9i: staged PCIe path and look-ahead slot fill measured (both lose to the CPU path); where the time goes	
+doc-only	a917d2ece	10-10	docs: pending 22-24, the drive-bound finding and the user's order of options	
+doc-only	aca65f20d	10-10	SPEC 20 9j: drive-bound finding, look-ahead narrowed to the floor (+23%), edge gate no gain	
+doc-only	cbb0df9e4	10-10	SPEC 20 9l: correction (WANT_LOW arms were no-ops; rank 2-9 not counted in the plain install), finer swap rounds no longer lose	
+doc-only	0ead39fd3	10-10	SPEC 20 9n: quality swaps lower the poor stand-in rate; the confidence gate	
+doc-only	6a3b34c0a	10-11	SPEC 20 9o: the merged version measured (58.4 tok/s; no floor 27.1; tail skip irrelevant under the floor)	
+doc-only	3392f8f0f	10-11	SPEC 20 9p: Foresight retested with the narrow look-ahead, still loses (35.2 against 58.4)	
+doc-only	1c2265977	10-11	SPEC 20 9q: the elastic K/V at 32k context (+148 expert slots, no speed change)	
+doc-only	6e818dfcf	10-11	docs: solid page snapshot 8	
+doc-only	392dd28f8	10-11	SPEC 20 9r: the 131k context, default against --kv-grow against --kv-resident (short prompts)	
+doc-only	1c44d3749	10-11	docs: correct snapshot 8 row 3 (prefill is done and at the drive's floor); withdraw the pending short-prompt item	
+doc-only	a9b3646d0	10-11	docs: solid page snapshot 9	
+doc-only	f208190ea	10-11	docs: solid page snapshot 11	
+doc-only	2c5247078	10-11	SPEC 20 9s: needle recall at 24k and 100k, kv-grow against kv-resident on a long prompt	
+doc-only	52f3f764e	10-11	docs: ranked candidates from solid page snapshots 13-39	
+doc-only	646f28dfe	10-11	SPEC 9t: spec width 6, low-VRAM 262k window, prefill copy-failure test	
+doc-only	d64f37577	10-11	SPEC 9u: candidates from solid page snapshots 13-39, measured	
+doc-only	9d616b6b8	10-11	SPEC 9v: the look-ahead ring measured (opt-in, loses to the default; answers clean)	
+doc-only	b60673af5	10-11	SPEC 9v: the GPU look-ahead node measured (same result)	
+doc-only	21260eda3	10-17	SPEC 9w: upstream v0.1.45 merged - what was checked, the speeds, which upstream options gave nothing here, the server port note	
+doc-only	63c50bc36	10-18	docs: add the Strata-HotRod landing page (index.html, logo) from aao-is2/Strata-HotRod	
+doc-only	28f346c0d	10-18	docs: remove the Buy Me A Coffee blocks and FUNDING.yml (they point at the upstream author's page)	
+doc-only	d92acae1f	10-18	README: rewritten for the one setup we tested (RTX 3060 12 GB, 30 GB RAM, NVMe, Rocky Linux 9.6, Qwen3.8-Flash-Next IQ3_S); Hot Rod hero GIF	
+doc-only	5d93ddf7a	10-19	README: install, run and update commands	
+doc-only	fe7871d11	10-20	README: 262K context, long-prompt and next-turn speeds (20 Oct), the tiers, layer-major reading, memory safety, the experimental loop	
+doc-only	41455a896	10-20	landing page: 20 Oct numbers (262K, 8.5K/45K prompts, next turn, card/RAM/SSD tiers, hit rate), phone layout divider; README: GPU look-ahead, warm answer start, learned VRAM reserve	
+doc-only	79ffab2cb	10-20	docs: the GDN loop measured on 210 questions (175 vs 180, decode -10%) - stays off; stand-ins-off speed; read-while-typing measured live (16.8 -> 5.8 s)	
+doc-only	76bfe9549	10-21	README: a catchier opening, an at-a-glance list, and stand-in experts rank by rank	
+doc-only	fe7f4256c	10-21	credits: drop the AAO-IS2 credit (the same author's other account), credit solid.cpp and its prior art	
+doc-only	6fe9371c3	10-21	web: the tab icon is the logo's </> - a burning <, a pale /, an icy > on a dark tile	
+doc-only	a024ed7b5	10-21	web: tab icon - a larger / (full height, as thick as the brackets), the brackets moved out so all three stand apart	
+doc-only	0ad26f522	10-24	README: the stand-in guard, brake and explore cuts; read-ahead on 2 threads, next layer first; the Monitor timeline	
+doc-only	03c76cf4c	10-24	docs: DFlash 2 offline replay (4.26 vs 2.58 tokens a step), the helper's VRAM cost, the layer 0-3 token-table check	
+doc-only	0cf8d746e	10-24	docs: window cost by size, the live DFlash 2 A/B (parked: no faster than the MTP here), the MTP's measured worth	
+doc-only	9a53e0fc8	10-24	docs: every expert-predictor experiment so far, the repeat A/B, lessons from the published study, the small-predictor design	
+doc-only	1a1800e1e	10-24	README: ranks 3-9 checked from the first token, the learned look-ahead (defaults since 24 Oct)	
+doc-only	4aa801159	10-24	README: the learned look-ahead's repeat A/B	
+doc-only	dbd384103	10-24	README: the read-ahead gate's 24 Oct result (no gain, opt-in) and the two ported kernel switches	
+doc-only	b80d5a47e	10-24	README: shortened to the important points; the long notes move to docs/HOTROD-DETAILS.md; credit for the expert-trace study	
+doc-only	bd6647081	10-24	README: setup.py --build's engine checked against the measured one (same speed)	
+doc-only	c03de942f	10-24	README: the two ported kernel switches measured (byte-identical, no speed gain), left off	
+doc-only	4d59f0168	10-24	README: redesigned (badges, headline numbers, two-column how-it-works, collapsible details); switches table and older speed tables moved to docs/HOTROD-DETAILS.md	
+doc-only	07a013bac	10-24	README: justified text, centred tables	
+doc-only	3fd029d5d	10-24	README: full-width tables	
+doc-only	1eb06a920	10-31	README: MMLU-Pro 87.1%, what is new in v0.1.45-hotrod.2, every setting (docs/FEATURES-qwen.md), the DeepSeek-V4.1-Flash port	
+doc-only	8ab4be94f	11-01	README: DeepSeek-V4.1-Flash - what the branch adds (ring, sticky, prompt buffers as ring slots, auto copy limit, coldest-chunk give-back, pictures), what was measured and left off, and how to build, p	
+doc-only	e777c2251	11-03	docs: earlier experiments from a separate llama.cpp-based fork (measured results, what carried over)	
+doc-only	a27a41164	11-05	README: lead with running a 78 GB model on 30 GB of RAM, straight from the SSD	
+doc-only	16b0853af	11-05	README: add 12 GB VRAM to the headline; say what upstream's DeepSeek engine does on the same PC	
+doc-only	9a3798a18	11-05	README: simplify the DeepSeek tile	
+doc-only	dbbc205e8	11-05	README: shorten the DeepSeek tile	
+doc-only	27653c408	11-05	README: say streaming from the SSD	
+doc-only	4e6f54be5	11-05	README: correct the claim about upstream's SSD mode; add a FAQ for the RTX 3060 / low-RAM question	
+doc-only	899a6dc51	11-06	docs: STRATA_IO_PF_THREADS=auto measured 6 Nov (-5.6%, stays opt-in) and the variant worth building	
+doc-only	881edc3db	11-07	README: on your own PC - what fits itself to the machine, the learned files and moving an install, the learning set, what to watch	
+doc-only	83457d7b3	11-07	README: the learned mask and the look-ahead weighting are defaults now	
+doc-only	3012f08e2	11-08	docs: design note - a planned MoE (segment-level expert sets, exact pre-gated routing) for ~100 tok/s on one consumer GPU	
+doc-only	b0cb5cf3f	11-08	docs: design note - the living model (learned deltas, a subconscious tier recalled when pushed hard, routing that moves earlier)	
+doc-only	a429d802e	11-08	docs: living model - validation (held-out panel, frozen-base probe, canaries, collapse and reward-hacking watch) and RSI (execution-feedback rewards from structured fields, TTRL-style agreement, weigh	
+doc-only	f8ffeb338	11-08	docs: living model - RSI from the standard RLHF signal (preference pairs, reward-model groups) turned into closed-form weight edits (CAA/BiPO -> Steer2Edit), no fine-tuning, no serving overhead	
+doc-only	b2a18fb3c	11-08	docs: living model - gradient fine-tuning for specific cases and areas (DPO/GRPO on small pieces, idle time, folded at sleep); SPEC-capture (conversation records, preference events, activation sums, r	
+doc-only	8337ac2d3	11-08	docs: SPEC-standin-samples - pooled pair estimates (A) and a clean sample from every stand-in of a cut row via CPU s(x_e) (B)	
+doc-only	86aed311b	11-08	docs: SPEC-tuner-paired-test - the budget and mask tuners move only on a paired sequential win (audit items 5, 6)	
+doc-only	aeab01af4	11-08	docs: SPEC-control-windows - fragile control windows and mask control without the resident rule (audit items 3, 4)	
+doc-only	4ad3fbbde	11-08	docs: SPEC-recheck-cheap - only the re-checked row exact, its experts fetched at the cut, kept rows (stage 2), the tuner sees cuts	
+doc-only	0f6592744	11-08	docs: SPEC-adaptive-la - decode-first stream priority, learner cadence back-off, read-ahead dispatch measured then adapted	
+doc-only	d15c6a825	11-08	docs: SPEC-router-fuse - measure each router-stage kernel, fuse the look-ahead's three distances and the post-routing chain	
+doc-only	28fede9ee	11-08	docs: SPEC-recheck-gated - drafter-confidence gate (confident rows unchecked, uncertain rows exact up front, none rows row-only), audit, learned threshold, early-margin counter	
+doc-only	b5015efc3	11-08	docs: SPEC-recheck-gated step F - per-row shift cap by row class, the row-shift calibration counter	
+doc-only	f2ca33677	11-08	docs: SPEC-recheck-gated step G - the cap multipliers and the prefetch count in the paired tuner's rotation	
+doc-only	69b55697c	11-08	docs: SPEC-recheck-gated step H - k from evidence above the noise floor, its margin in the paired tuner	
+doc-only	513ff8af9	11-08	docs: SPEC-substitute-fit - stage 1: sample logger and offline fit (weight nudge, better substitute) with a go/no-go	
+doc-only	3b8d8f17d	11-09	docs: SPEC-substitute-fit stage 1 as built, stage 2 modes on the shift cap	
+doc-only	c247ad4dd	11-09	README: the re-check is opt-in (with the line for better certainty), 9 Nov changes, the re-check on/off quality check, install notes	
+doc-only	f5d138d5c	11-14	README: how the learned look-ahead is downloaded, checked against the releases and setup.py	
+doc-only	c8216b13c	11-14	README: the disk setup really asks for (about 137 GB for IQ3_S in the low-RAM mode, not 80), and how far the fresh install got	
+doc-only	c9774303e	11-14	README: say clearly that DeepSeek is on the upstream-dsv41 branch	
+doc-only	b84568f55	11-14	README: the full DeepSeek model's speed from the 13 Nov runs (7.5-7.9 over a whole answer, best answers 9.8-10.2), not the 6 Nov 6.33	
+doc-only	e89bd68d0	11-14	README: the headline says what runs and at what speed, per model, with the setup each number was measured on	
+doc-only	616a4fb94	11-14	README: the speed tile no longer carries the UD-Q4_K_XL qualifier in brackets	
+doc-only	1523aa3e8	11-14	Update README.md	
+doc-only	7280c3125	11-14	Update README.md	
+doc-only	a80eb4941	11-15	README: point to the hotrod-edge0 branch (Edge0-145B latent MoE, early support, measured once)	
+doc-only	ded1bd7ce	11-15	README: 'Coming Soon.' before the tagline	
+doc-only	251dec433	11-19	Update README.md	
+doc-only	6119848b5	11-20	Update README.md	
+doc-only	9d3b6c305	11-20	Update README.md	
+doc-only	cb2707856	11-21	docs/SCHEDULER.md: the audit of the expert placement and I/O decisions, what fought what, and the design of one scheduler	
+doc-only	ccdcbe230	11-21	docs: the two guards of the calibration (the default measured at both ends; the final arbiter) and why	
+doc-only	c71374d75	11-21	docs: porting plan toward one engine for Qwen, DeepSeek and Edge0, from the Strataq fork's design (plan only)	
+doc-only	7ac83d8cc	11-21	docs: porting plan updated - hand-port rule, no copied code, no PRs to upstream, his five reasons mapped; port ledger started	
+doc-only	a453b7f23	11-21	docs: measured the three-windows claim on our --batch (200K: expert cache -40%, 4.7 GiB less RAM)	
+doc-only	421a4ea7b	11-21	docs: decode speed of --batch 2 vs none at 200K (single 25 -> 15 tok/s, two at once 20 in all)	
+doc-only	77c12b2a8	11-21	docs: how we make each of the Strataq ideas better (five points recorded)	
+doc-only	c19a11698	11-21	docs: prefill speed under --batch (old slots -62%, cap recovers most; 20% unexplained at 2K)	
+doc-only	54dfbf60d	11-21	docs: design of the live batch command (BATCHSET), from the measurements so far	
+doc-only	7f37ba21e	11-21	docs: live batch - the park hazard (draft K/V) and the revised order	
+doc-only	b8fb3cd10	11-21	docs: live batch - the user decides the slot count; the distinct-prompt curve	
+doc-only	f0d4715f8	11-21	Update README.md	
+doc-only	56b6ca88f	11-21	Update README.md	
+doc-only	f8c9be80e	11-22	docs: INKLING-PORT - the plan for Inkling 2 (a new model path, milestones, oracle, rules)	
+doc-only	5c96ea0cd	11-22	docs: INKLING-PORT - the reuse audit: what the engine already has for each Inkling op, and what is genuinely new	
+doc-only	abd2726ce	11-22	docs: INKLING-PORT - correct the KV audit row: kv_stream_resolve is selection-driven; Inkling's KV is per visit and dense on 8 of them	
+doc-only	4ff207c40	11-22	docs: INKLING-PORT - the window mask, the relative extent and the log scaling are covered (92-token oracle with shrunken values)	
+doc-only	7072d613a	11-22	docs: PORTING_STRATAQ - his code may be used when required (22 Nov, owner's instruction); notice and credit stay with it	
+doc-only	89aa6ffd9	11-22	docs: INKLING-PORT - how Inkling gets all our features: the DeepSeek path is the template, not Qwen3.6's; stages F1-F8	
+doc-only	df7f5d182	11-22	docs: INKLING-PORT - the purpose (find the speed lost on capable systems) and the speed ledger method	
+doc-only	8733a75b2	11-22	docs: Qwen decode profile (graph nodes traced) and how the Inkling steps map to it	
+doc-only	0d489a041	11-22	docs: Qwen decode stage numbers and what they say about the miss path	
+doc-only	8156129ee	11-22	docs: Qwen A/B results (learner, reserve) and how the engine already decides its reserve	
+doc-only	4bc25486f	11-22	docs: Qwen reserve left to the engine (measured) and the Edge0 decode profile	
+doc-only	9a69db6da	11-22	docs: DSpark drafter checkpoint downloaded and its structure; build order	
+doc-only	8c30972bf	11-22	docs: DSpark drafter design read from Maya, and the cost model that sets the build order	
+doc-only	a561f951e	11-22	README: what changed 19-22 Nov, where this came from (the solid.cpp write-up and technical note on the legacy branch), the author's part	
+doc-only	8f6fa4e5e	11-22	README: "Watch this first" on top and the repo's own statement under the logo (so it is not read as NoPlaceLikeLocalhost's words); How fast as two side-by-side tables with the stage progression	
+doc-only	db0e8e4d9	11-22	README: the top block centred (Watch this first and the statement under the logo); every table at full width	
+doc-only	cd788189f	11-22	README: the two speed tables split, centred, full width	
+doc-only	272cca66a	11-22	README: setup does not download the learned look-ahead by default (since 21 Nov); HOTROD_PREDICTOR_DOWNLOAD=1 fetches v3	
+doc-only	5e4be215b	11-22	README: full-width tables (explicit column widths, so GitHub stretches them)	
+doc-only	41a9bdc41	11-22	README: tables stretched to the full width (column widths in pixels, wider than the page)	
+doc-only	3500e6d01	11-23	docs: name the latent-experts branch without a model name	
+doc-only	d318818e7	11-23	docs: restore the latent/Edge0 wording in the PCIe early-fetch row	
+doc-only	641e61633	11-23	README: credit later research that points the same way as the stand-ins; docs: latent packs take their own layer path	
+doc-only	9ff2c3c9a	11-23	bench: community results from issue #7 (RTX 3060 12 GB Proxmox VM, IQ3_S)	
+doc-only	85178420d	11-23	docs: the weight rule skips more missed experts than the rank rule (live counter check)	
+doc-only	ee28de0f3	11-24	docs: STRATA_CROSS_SWAP and STRATA_LAYER_STATS rows, with what was measured and what was not	
+doc-only	23fb7660e	11-24	Update README.md	
+doc-only	c15eac0b8	11-24	Update README.md	
+doc-only	fc8e4d9e4	11-24	hardening: plan and findings after the phase 0 surveys (lead-checked)	
+doc-only	dafa9930b	11-24	hardening: FINDINGS status for F-01, F-05, F-06, F-07 (fixed, with the commits)	
+doc-only	9fc62651f	11-24	SECURITY.md: the browser checks guard against web pages, not local programs; /health is open	
+doc-only	4b47c5a6b	11-24	hardening: F-05 status names the no-fsync follow-up and why	
+doc-only	768169c9d	11-24	hardening: FINDINGS statuses for F-04, S-01..S-04 and the SECURITY.md item	
+doc-only	6221bcb15	11-24	docs: hardening verification (regressions, pre-existing failures, C++ and byte-compile results)	
+doc-only	dce66b1f1	11-24	hardening: record the lead's adversarial checks (async adapt thread, F-01 refill guard, F-05 readers, F-04 lock, S-02 modes)	
+doc-only	80757908e	11-24	hardening: F-08 (the slot -1 engine stop) and F-03 measured	
+doc-only	6cae2e9b9	11-27	Community results: a second RTX 3060 box (VenimK, issue #7)	
+tool	20d20ebbd	10-10	tools/linkbench: NVMe, RAM and PCIe link benchmarks with the 2026-10-10 results from the target	tools/linkbench/nvme_bench.c tools/linkbench/pcie_bench.cu tools/linkbench/run_nvme.sh tools/linkbench/run_pcie.sh
+tool	5cd8449af	10-10	SPEC: decisions stay untested until measured; test ledger (section 15); strata_ab.py interleaved A/B runner	tools/linkbench/strata_ab.py
+tool	98ee5db22	10-10	T1 passed: staged explicit expert reads, 17.0/17.1 -> 27.2/27.5 tok/s, drive reads per token 150 -> 80 MB (no code change)	tools/linkbench/ab_result_T1_2026-10-10.json
+tool	c37b89063	10-10	Memory trace and capped testbed: staged reads +33% / -35% drive reads vs page-fault path under a 25 GB cap; incident record in SPEC 15.2	tools/linkbench/ab_result_capped_24g_staged.json tools/linkbench/ab_result_capped_25g_pagefault.json tools/linkbench/ab_result_capped_25g_staged.json tools/linkbench/live_watch.py tools/linkbench/memtrace.py
+tool	eee678bcb	10-10	T17: --resident-experts (budget from MemAvailable at start) on IQ3_S is slower and leaves the machine nearly out of memory; ledger and trace	tools/linkbench/ab_result_capped_resident_experts.json tools/linkbench/memtrace_resident_experts.csv
+tool	6222bbf9f	10-10	T18: the capped testbed's MemoryHigh throttle caused the 11.4 tok/s; staged default is 27.7 inside a hard cap; AB_NO_HIGH	tools/linkbench/ab_result_nohigh_T18.json tools/linkbench/memtrace_nohigh_T18.csv tools/linkbench/strata_ab.py
+tool	60705912b	10-10	T19: stand-in mask shows no gain in an interleaved A/B (control spread 6.6 tok/s); stays off	tools/linkbench/ab_result_standin_T19.json
+tool	2729a8de9	10-10	T23: the 80-85 tok/s of the full stand-in reproduces on the current build (code); the router kernel is not the slowdown	tools/linkbench/ab_result_T23_repro.json
+tool	0ab5d236a	10-10	T24: what the router substitutes: next-best resident expert, close in score; damage starts when replaced picks carry 10%+ of the weight	tools/linkbench/ab_result_T24_detail.json
+tool	176853511	10-10	SPEC 17: a stand-in floor per task (thinking / prose / code) switched inside one answer, decided; T24 corrected after reading the answers; benchmark runner and question-set fetcher (GSM8K, HumanEval)	tools/linkbench/bench.py tools/linkbench/fetch_bench.py tools/linkbench/strata_ab.py
+tool	45d29cb21	10-10	T25: answers read to the end at ranks 6-9 / 4-9 / 2-9 are correct, +50-150% speed; the stand-in level as a request-level dial (SPEC 17)	tools/linkbench/ab_result_T25_long_read.json
+tool	4cd5f9de0	10-10	T26: ranks 1-9 read to the end: code 1 of 3 correct, reasoning 2 of 3, prose fine; the sound limit for code and reasoning is 2-9	tools/linkbench/ab_result_T26_rank1_9.json
+tool	4788e0623	10-10	T27: ranks 0-9 over full-length answers: 80-85 tok/s, every answer a non-answer (restatement, 6 words, one sentence)	tools/linkbench/ab_result_T27_rank0_9.json
+tool	2ad688604	10-10	SPEC 18: benchmark sweep scores table, rebuilt per arm by bench_table.py	tools/linkbench/bench_table.py
+tool	1f1ac6d04	10-10	SPEC 19: queued tests of the swap budget (adapt-swaps, adapt-every, RAM tier unthrottled) with the link limits worked out; table script reads both result files	tools/linkbench/bench_table.py
+tool	82b47170b	10-10	SPEC 18/19: B2 read (48/50 by reading; time to first token 46% of its request), table with decode and first-token columns, prefill is used (item 9)	tools/linkbench/bench_table.py
+tool	77b8d4505	10-10	SPEC 18: E2 read (44/50, 28/30; four arithmetic slips, a misreading, two failed functions); table fix for an arm that has just started	tools/linkbench/bench_table.py
+tool	43b0ef37e	10-10	SPEC 17 tests: BENCH_FLOORS sends the per-part floors with every benchmark request; seg_probe.py checks the tracker against the real tokens	tools/linkbench/bench.py tools/linkbench/seg_probe.py
+tool	a8914cf6f	10-10	SPEC 18: E1 read (GSM8K 48/50 = control by reading, HumanEval 29/30 with one empty answer); sweep stopped here for SPEC 17; table fix	tools/linkbench/bench_table.py
+tool	d7dc4b6d2	10-10	SPEC 17: engine built; neutral check passed (flag off), tracker verified on the real tokens (248069 </think>, 71093 fence)	tools/linkbench/seg_probe.py
+tool	d0651db5f	10-10	bench.py keeps the whole reply (message incl. reasoning_content / tool_calls, finish_reason, usage): an empty content is not yet an empty answer	tools/linkbench/bench.py
+tool	d224dab85	10-10	SPEC 18.1: the SPEC 17 HumanEval runs side by side (table script, filled in as the arms finish); correction: no visible content is not proven empty	tools/linkbench/s17_table.py
+tool	b446aa3d2	10-10	SPEC 18.1: damage means artefacts (user's definition); artefact scan of every saved answer: no loops in any benchmark arm, leaked think tags and a stray backtick in the 2-9 arms; artefacts.py	tools/linkbench/artefacts.py
+tool	7f15c9efd	10-10	linkbench: prefill_probe.py, time to the first token against prompt length	tools/linkbench/prefill_probe.py
+tool	c82f78388	10-10	strata_ab: a decode line without a median no longer ends the arm's result	tools/linkbench/strata_ab.py
+tool	aaca05d1d	10-22	tools: decode system simulator, read-ahead model, idle-drive promotion trace check	tools/predictor/promote_check.py tools/predictor/sim_readahead.py tools/sysim/ideas.py tools/sysim/idle.py tools/sysim/sysim.py
+tool	eb06241ea	10-22	sysim: 12 seeds per waterfall step; the trained predictor with 3 guess threads	tools/sysim/sysim.py
+tool	4ccd24f1f	10-23	pt_reader: refuse a tensor record past its storage	tools/predictor/pt_reader.py
+tool	d3075ef94	10-24	tools/predictor: promote_check bias and speed fixes (from 0cdf2059)	tools/predictor/promote_check.py
+tool	ced761099	10-24	docs: the branch's NEXT-STEPS and perf-ideas notes, the simulator's decode trace, and the 24 Oct measurements of each step on the box	tools/sysim/decode_trace.html tools/sysim/decode_trace.json
+tool	da378e03c	10-24	predictor replays: lr/margin sweep, all 48 layers, published base at d=1 (trace_tok.bin)	tools/predictor/online_cheap_all.out tools/predictor/online_cheap_lr.out tools/predictor/online_pub.out tools/predictor/pred_mse_all.py
+tool	450bcbab8	10-24	predictor replays: weight decay, prefill topic learning, cross-request transfer, leads 3/4/6 + cascade	tools/predictor/online_decay.out tools/predictor/online_lead.out tools/predictor/online_prefill.out tools/predictor/pred_decay.py tools/predictor/pred_lead.py
+tool	c5f1d87c1	10-30	tools/placement/solve.py: offline expert placement from routing traces (the Taalas lesson)	tools/placement/solve.py
+tool	62e69c9b9	10-31	docs: FEATURES reference (every env switch, flag and server key, generated by tools/features_ref.py)	tools/features_ref.py
+tool	31db99611	11-09	substitute-fit 1b: offline fit tool subfit_fit (ridge weight nudge, oracle candidates, per-rank table, mode estimate on the shift cap)	CMakeLists.txt tools/subfit_fit/fit_math.cpp tools/subfit_fit/fit_math.hpp tools/subfit_fit/subfit_fit.cpp
+tool	c969216c0	11-09	subfit_fit --dump N: the first N records as stored (tag, layer, e, s, rank, w, norms of x, y_s, y_e), no pack needed	tools/subfit_fit/subfit_fit.cpp
+tool	23df84228	11-09	subfit_fit: the oracle takes the first candidate when no cosine is finite (zero y_e segfaulted the analysis)	tools/subfit_fit/subfit_fit.cpp
+tool	d67a0a6d4	11-09	subfit_fit: the stand-in scalar is taken for tag-1 items only (a tag-2 probe has no ys: segfault)	tools/subfit_fit/subfit_fit.cpp
+tool	bfc274bd0	11-21	calibration reaches our defaults: it runs by default, trains the learners on this PC, and measures our features against their off state	setup.py tools/calibrate.py
+tool	88b35a26e	11-21	calibration: opt-in bit-exact switches are measured the other way round (STRATA_POOL_DEP); docs for the feature step and the 3060 numbers	tools/calibrate.py
+tool	5336e50a5	11-21	calibration: the default arm of every restart series is measured at both ends (workers, expert tier, features, opt-in switches)	tools/calibrate.py
+tool	fd6f1af18	11-21	calibration: a final arbiter keeps the chosen set only if it beats the product defaults together by more than 3%	tools/calibrate.py
+tool	f2ca48756	11-21	calibration: close() waits for a killed engine to exit (two engines at once ran the 29 GB memory scope out of memory)	tools/calibrate.py
+tool	4f607b5f5	11-21	calibration: the final check's progress line says what it measures	tools/calibrate.py
+tool	0e45d4d50	11-21	calibration: the final check runs three alternated rounds and includes a prompt with a 3,000-token context	tools/calibrate.py
+tool	f44c2ad2b	11-21	tools: upstream_triage.py - sort upstream commits by overlap with what we changed (read-only)	tools/upstream_triage.py
+tool	e1d7e8d62	11-22	tools/predictor: one online-learning study script for Qwen and Edge0 (pred_online.py <trace> [edge0]); the two copies differed in three places	tools/predictor/pred_online.py
+tool	2765b7dec	11-22	bench: define the port before using it when the bench starts its own server (#6)	tools/strata_bench.py
+engine	88a5feecf	10-10	Staged explicit expert reads on by default (STRATA_IO_PREFETCH=0 / STRATA_IO_PF_STAGE=0 turn them off); runner: memory guard, engine checksum, kernel counters, memory-capped scope with no swap	src/core/expert_source.cpp src/program/generate.cpp tools/linkbench/strata_ab.py
+engine	09d4bed12	10-10	Stand-in mask (SPEC 13.20, step 2): router restricted to VRAM-resident experts, STRATA_STANDIN=1, off by default; built, not yet tested	CMakeLists.txt include/strata/kernels/standin_mask.hpp src/core/layer.cpp src/kernels/cuda/standin_mask.cu src/program/generate.cpp
+engine	543ccf27f	10-10	Stand-in mask in the decode window's router (verify.cpp); T19 rerun: 100% hits, ~90 tok/s, answers degenerate	src/core/verify.cpp tools/linkbench/ab_result_standin_T19_rerun.json tools/linkbench/answers_standin_T19_rerun.json
+engine	6603781c6	10-10	T20: Strata's own STRATA_ROUTE_RESIDENT gives ~36 tok/s warm (control 14-30) with sound-looking answers	include/strata/kernels/standin_mask.hpp src/kernels/cuda/standin_mask.cu tools/linkbench/ab_result_T20_route_resident.json
+engine	7ef838fd6	10-10	Integrate the stand-in into Strata's route_resident (STRATA_STANDIN preset, wanted-expert counter + drain, serve swap trace); remove the separate mask; T21: full stand-in still breaks answers, countin	CMakeLists.txt include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/layer.cpp src/core/verify.cpp
+engine	b0dfa36d3	10-10	T22: rank sweep - quality holds to ranks 4-9, first damage at ranks 2-9, collapse at 0-9; 42% of router weight sits on non-resident experts; more routing detail counters (built next)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp tools/linkbench/ab_result_T22_rank_sweep.json
+engine	d8be35195	10-10	SPEC 17.1: the floor together with the sampling temperature (untested hypothesis); edge margin for fractional floors, no token cap in the benchmark	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu tools/linkbench/bench.py
+engine	b2b2c6ae4	10-10	Floors in a host-mapped device config (RouteCfg: one floor per task, thinking/prose/code, STRATA_ROUTE_FLOORS=t,p,c); behaviour-neutral by default; NOT YET BUILT (the benchmark sweep is running)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	d4ca428ff	10-10	SPEC 17 step 3 (engine, NOT YET BUILT): request keys seg / segids / floors, per-request floors, the segment tracker at both commit sites	include/strata/kernels/native_router.hpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	c26e7dfcd	10-10	SPEC 17: no pattern matching on tokens - the tracker uses only the model's think tokens by id equality; the answer kind (prose/code) is declared by the request (ans=)	serve/server.py src/program/generate.cpp
+engine	d860bcd86	10-10	SPEC 17: the fence rule, built (NOT YET BUILT as a binary): four token ids by equality, fence toggles code state in thinking and answer alike, floor in force never below the code floor inside a fence;	include/strata/kernels/native_router.hpp serve/server.py src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	e5da41faa	10-10	SPEC 17: STRATA_TRACE_SEG logs each change of the thinking / fence state with its token id	src/program/generate.cpp
+engine	2d56c9b7b	10-10	SPEC 17: STRATA_STANDIN_PARTS flag - off (default): one floor for every request and part; on: the per-part floors and the thinking / fence tracker (NOT YET BUILT)	include/strata/kernels/native_router.hpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	2dc1f775e	10-10	Stand-in 2-9 is the install default; remove SPEC 17's per-part floors, tracker, request keys and server field (no gain measured); keep one host-mapped floor	include/strata/kernels/native_router.hpp serve/server.py src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	588c3ef61	10-10	Prefill port 2: many reads in flight for a file-backed pack - 32 copy threads and a 128-deep ring when a quarter or more of the blobs are read from the files (2,000 tokens 29.4-30.2 s -> 20.0-21.0 s)	src/prefill/prefill.cpp
+engine	070aec1aa	10-10	Prefill: router lookahead feeds the prompt path (sample of the layer's router input warms the next two layers' experts); 150-260 tokens 8.4-10.8 s -> 3.8-5.8 s; on in the install config	include/strata/core/expert_source.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	f96f5b565	10-10	Lookahead: measure the prediction per layer (+1 recall 80-87%, +2 75-83%, either 86-91%; 47 of 48 layers predicted); SPEC says where its output goes	include/strata/core/expert_source.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp
+engine	24e2d87a8	10-10	SPEC 20: why Foresight never copied in decode (no pinned experts without the RAM tier); RAM tier and Foresight measured; per-layer unmet-demand trace line (not built yet)	src/program/generate.cpp
+engine	8a58556ed	10-10	SPEC 20: MTP, swap budget, pcie-frac, thinking-on read, small cache measured; swap grace (T6) and kept-rows counting (T5) built behind switches (unbuilt/untested so far)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	9d4b10bc3	10-10	SPEC 20: floor speed cost, near-window prompt, second control (30/30), Foresight budget, T5/T6 results, per-layer unmet share; tools/layer_budget_profile.py; LAYERVEC trace	src/program/generate.cpp tools/layer_budget_profile.py
+engine	7a57808b8	10-10	SPEC 20 9h: substitution with MTP+lookahead+per-layer+pcie 1.0 (no gain); pending 18	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	dad2c08be	10-10	Staged PCIe miss path (STRATA_PCIE_STAGED=1): an unpinned miss is read after the plan is published and copied by DMA; CCE router bias (STRATA_ROUTE_BIAS)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	6e18f9e72	10-10	Rank-distance gate for the stand-in (STRATA_ROUTE_MAXRANK, SPEC 20 item 21)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	686072fee	10-10	staged PCIe path: one-time trace of the plan's decision	src/core/expert_source.cpp
+engine	b7ee9e727	10-10	staged PCIe path: reads land in an own pinned ring by explicit preads (no mapping faults); Foresight filler reads unpinned predictions; STRATA_MADV_RANDOM (opt-in, needs WILLNEED to pay); timers	include/strata/core/expert_source.hpp include/strata/core/foresight_swap.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	e9d87a379	10-10	STRATA_LOOKAHEAD_K=floor (read ahead only the ranks above the floor) and STRATA_WANT_LOW (swap demand weight of replaced ranks)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	7da7f43c5	10-10	Look-ahead breadth defaults to the floor; SPEC 20 9k: all ideas together	src/program/generate.cpp
+engine	ed5a34188	10-10	SWAP2 (opt-in STRATA_SWAP2_MAX): quality swaps of the experts stand-ins replaced, into cold slots only, after the demand swaps	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	33b4b9302	10-10	stand-in counter per request (STRATA_TRACE_ADAPT); SPEC 20 9m: finer swap rounds, SWAP2 cost	src/program/generate.cpp
+engine	485564d0f	10-10	SWAP2 confidence gate (STRATA_SWAP2_GAP) and the poor stand-in counter	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	cb04d589b	10-10	Make the day's wins default: a swap round every window (64), quality swaps (2, gap 1), the prompt look-ahead (512), one routed-only prompt path; install config updated	include/strata/kernels/native_router.hpp src/core/verify.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	7f605429c	10-11	Remove the staged PCIe path and the Foresight reads of unpinned experts (they lost every test: SPEC 20 9i, 9k, 9p)	include/strata/core/expert_source.hpp include/strata/core/foresight_swap.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	82a103375	10-11	prefill: a failed expert-copy call fails the request loudly (solid's silent-corruption class); docs: solid page snapshot 10	src/prefill/prefill.cpp
+engine	49c3ccfdd	10-11	prefill: every expert copy through one checked helper (+ STRATA_PREFILL_FAULT_COPY test injection); a low draft-acceptance warning	src/prefill/prefill.cpp src/program/generate.cpp
+engine	8932e7efa	10-11	serve: an always-on per-request 'work done' line (swap rounds, quality swaps, look-ahead predictions); docs: solid page snapshot 12	src/program/generate.cpp
+engine	549052fbb	10-11	--kv-grow is ON by default (the elastic K/V; a rig that cannot use it falls back silently unless --kv-grow was asked); install config carries it	src/program/generate.cpp
+engine	890990bbb	10-11	candidates from the solid page: STRATA_ROUTE_WMAX (weight floor), STRATA_MTP_KV_FP16 (drafter K/V in FP16), both opt-in	include/strata/kernels/native_router.hpp src/core/mtp.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	bb42e2137	10-11	swap-in cost tiebreak (STRATA_SWAP_COST, opt-in); candidate status table	include/strata/core/expert_source.hpp src/program/generate.cpp
+engine	835fc5faf	10-11	Monitor: experts-in-VRAM residency map (engine snapshot file, /metrics residency, canvas card)	serve/server.py serve/web/app.css serve/web/app.js serve/web/index.html src/program/generate.cpp
+engine	64407eb6e	10-11	Look-ahead ring (STRATA_RING=1, opt-in): rank 0-1 experts predicted two layers ahead and copied from the file tier into Foresight ring slots; the router counts a landed ring expert as resident, so wit	include/strata/core/foresight_swap.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	f4f231d60	10-11	Look-ahead ring: rank 0-1 never gets a stand-in (floor 2-9); an expert whose predicted copy is late is read into a slot at the plan and waited for (fetch_now), so the GPU computes it exactly and the C	include/strata/core/foresight_swap.hpp src/core/expert_source.cpp
+engine	0fd2a1355	10-11	Look-ahead ring hybrid (STRATA_RING=2): the ring serves the experts whose predicted copy landed on the GPU; a late one is left to the CPU as without the ring (no GPU wait). STRATA_RING=1 stays the no-	include/strata/core/foresight_swap.hpp src/core/expert_source.cpp
+engine	2865379e8	10-11	Look-ahead ring: the look-ahead as a GPU graph node (STRATA_RING_GPU, default on with the ring): layers +1 and +2's routers on the layer's MoE input, top-10 into host-mapped memory before the doorbell	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	529124d3e	10-17	Probabilistic draft acceptance on by default (STRATA_SPEC_PROB=0 / --no-spec-prob-accept turn it off; --spec-prob-accept names as in solid.cpp); greedy requests byte-identical (9 of 9 answers identica	include/strata/core/coupled_draft.hpp include/strata/core/spec_prob.hpp src/program/generate.cpp
+engine	cdc659f92	10-17	route_resident_parity: call our config-based stand-in kernel (route_cfg_init, every option of ours off) so upstream's parity test matches the merged signature	src/kernels/route_resident_parity.cu
+engine	5e9b91177	10-17	route_resident_options_parity: the merged one-warp-per-token stand-in kernel against our previous kernel (copied unchanged as the reference), 600 random cases over every option of ours (edge rank, CCE	CMakeLists.txt src/kernels/route_resident_options_parity.cu
+engine	8618f6b65	10-19	prefill: opt-in layer-major path (STRATA_PREFILL_LAYER_MAJOR=1)	src/prefill/prefill.cpp
+engine	9f26480d1	10-19	prompt reads through the O_DIRECT reader (STRATA_PROMPT_DIRECT=1): ExpertSource::prompt_copies	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/prefill/prefill.cpp
+engine	553e755c0	10-19	prefill: layer-major expert map borrowed from the prompt loan (STRATA_PREFILL_LM_MAP_MIB, default 700)	src/prefill/prefill.cpp
+engine	aef850fa9	10-19	read_direct (Linux): STRATA_DIRECT_MERGE_GAP_KIB merge gap; direct reads requested vs read counter	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	7157fb37e	10-19	prefill: layer-major, O_DIRECT prompt reads and no prompt look-ahead ON by default; layer-major wins over the CPU share	src/prefill/prefill.cpp src/program/generate.cpp
+engine	3c9e45d43	10-19	prefill: O_DIRECT prompt reads only for prompts of STRATA_PROMPT_DIRECT_MIN_TOKENS (default 16384); look-ahead 0 only on those runs	include/strata/core/expert_source.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	d7ca0084b	10-19	prefill: STRATA_PROMPT_DIRECT_MIN_TOKENS defaults to 0 (every prompt O_DIRECT); the threshold A/B lost	src/prefill/prefill.cpp
+engine	3e164ff59	10-19	page cache: STRATA_PAGECACHE_WARM_GIB warms the files-tier experts; STRATA_PROMPT_DIRECT_CACHED reads cached prompt blobs from the mapping (both opt-in, off by default)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	482176051	10-19	engine defaults: the hybrid tier on, the RAM tier unpinned, a bare --prefill auto up to 16384	src/core/expert_source.cpp src/program/generate.cpp
+engine	7e437c0ad	10-19	files mode: O_DIRECT prompt reader and page-cache warm without --resident-budget-gib	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	27e3abfc5	10-19	files: STRATA_PAGECACHE_WARM_GIB=auto sizes the warm from MemAvailable	src/core/expert_source.cpp
+engine	aeb53332f	10-19	prefill: time and count layer-major's residual traffic (host<->device copies on the compute stream)	src/prefill/prefill.cpp
+engine	cfb739ad2	10-19	prefill: STRATA_PREFILL_PHASE_TIMERS=1 splits the layer-major compute by category	src/prefill/prefill.cpp
+engine	d7442dff1	10-19	decode: STRATA_DECODE_STAGE_TIMERS splits the window's GPU time by stage	include/strata/core/verify.hpp src/core/verify.cpp
+engine	4fc645eab	10-19	verify: record the shared stream's stage end before its join (STRATA_DECODE_STAGE_TIMERS capture failed: unjoined work)	src/core/verify.cpp
+engine	34c0449ba	10-19	decode: STRATA_DECODE_STAGE_TIMERS splits post-tail into its seven stages	include/strata/core/verify.hpp src/core/verify.cpp
+engine	3fd9890cb	10-19	file tier: STRATA_IO_DEMAND_FIRST (demand reads before read-ahead), STRATA_FILL_POOL (persistent fill helpers), timers for blob()/prefetch() (opt-in; unset = same reads)	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	5ba7d5462	10-19	timers off by default: the layer-major residual traffic under STRATA_PREFILL_PHASE_TIMERS, blob()/prefetch() timers under STRATA_IO_TIMERS	src/core/expert_source.cpp src/prefill/prefill.cpp
+engine	78d9994ec	10-19	serve: print the STRATA_IO_TIMERS blob()/prefetch() split on the file-tier request line (only when the timers ran)	src/program/generate.cpp
+engine	4671bd05b	10-18	predictor experiment: STRATA_ROUTER_TRACE hook (off by default) and the offline analysis of expert predictors	src/core/expert_source.cpp tools/predictor/arms_full.out tools/predictor/baseline_full.out tools/predictor/online_full.out tools/predictor/pred_arms.py
+engine	4f0fe4038	10-19	Decode diagnostics: CPU pool time per layer by expert count and its phases; kq_cpu_bench for IQ3_S	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/kernels/cpu/kq_cpu_bench.cpp src/program/generate.cpp
+engine	7b52f9b3d	10-19	page-cache warm: unset = a third of this machine's RAM (capped at what is free beyond 4 GiB), not a fixed 10 GiB	src/core/expert_source.cpp
+engine	b3f6d2fad	10-19	file tier: io_enqueue_demand for STRATA_IO_DEMAND_FIRST (production has no read-ahead positions)	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	4205aeafa	10-19	page-cache warm: default auto, sized from this machine with no constants; IO statistics off by default	include/strata/core/expert_source.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	ed3e3f480	10-19	look-ahead read-ahead: only the ranks that can become demand reads	src/core/expert_source.cpp
+engine	9fb8803b2	10-19	Revert "look-ahead read-ahead: only the ranks that can become demand reads"	src/core/expert_source.cpp
+engine	2ff83b676	10-19	prompt copy threads leave the host's CPU; page-cache counter counts copy decisions only	include/strata/core/expert_source.hpp include/strata/platform/aux_cpus.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	10a161f8b	10-19	prefill: log why layer-major is not taken; lookahead start line and comments state the real rule	src/prefill/prefill.cpp src/program/generate.cpp
+engine	de9284327	10-20	engine: GPU look-ahead default; warm sized by the memory limit and refilled after requests; RAM trace; layer-major with streamed K/V	include/strata/core/expert_source.hpp include/strata/core/verify.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	438b42eea	10-20	engine: K/V streaming on by default from 64k context; layer-major state on the GPU (device-to-device); setup's RAM test for files mode	setup.py src/prefill/prefill.cpp src/program/generate.cpp
+engine	8aef269be	10-20	engine: VRAM -> RAM -> NVMe expert tier (opt-in --resident-budget-gib auto); layer-major copies overlapped, state is R only	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	8cac5d38f	10-20	engine: RAM tier as an overlay on files mode; tier gives RAM back to long prompts; layer-pass progress; tier fixes	include/strata/core/expert_source.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	eba710222	10-20	engine: RAM tier on by default in files mode; the look-ahead promotes its predictions into the tier	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	bab606575	10-20	engine: look-ahead promotion copies off the serve thread (io thread fills free tier places; serve thread only publishes)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	d69efcd94	10-20	verify: look-ahead node off the main stream - two opt-ins measured, both off by default (decode waits on the CPU misses)	include/strata/core/verify.hpp src/core/verify.cpp
+engine	fd41f7174	10-20	engine: prompt-informed decode start; session saves get RAM from the tier; learned VRAM reserve; ring non-blocking (off)	include/strata/core/foresight_swap.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	7eaab5526	10-20	prefill/verify: expert-group overlap and GDN-mixer damped loop (both opt-in, measured, off); wider RAM give-back margin	include/strata/core/verify.hpp include/strata/kernels/verify_kernels.hpp src/core/verify.cpp src/kernels/cuda/verify_kernels.cu src/prefill/prefill.cpp
+engine	4f63e1d72	10-20	engine: RAM floor held each request (parked give-backs, measured margins), prompt read-ahead, review fixes, norm-preserving loop (opt-in)	.gitignore include/strata/core/expert_source.hpp include/strata/core/verify.hpp include/strata/kernels/verify_kernels.hpp include/strata/prefill/prefill.hpp
+engine	4dd73df79	10-20	RAM guard: the margin is a start's recurring (second-largest) drop and corrects itself both ways	src/program/generate.cpp
+engine	59a5f750a	10-20	route: STRATA_ROUTE_RAM_FLOOR (opt-in) - a rank 0-1 pick missing from VRAM stays exact only when its expert is in the RAM tier	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	d923be38b	10-20	route: RAM floor safety margin (rank 0-1 stand-in only within STRATA_ROUTE_RAM_FLOOR_MARGIN logits, default 1), rank 0 opt-in, any-tier opt-in	src/kernels/cuda/native_router.cu
+engine	c7981db2a	10-20	engine: the E1 stand-in rule is the engine's own default	include/strata/kernels/native_router.hpp src/kernels/cuda/native_router.cu
+engine	0870a77bb	10-20	stand-ins: rank 0-1 rule off by default again	include/strata/kernels/native_router.hpp setup.py
+engine	76cc18915	10-21	measured instead of fixed: read threads by drive kind, RAM floor from the RAM, K/V cells from the card	CMakeLists.txt include/strata/platform/direct_file.hpp src/platform/direct_file.cpp src/program/generate.cpp
+engine	bea6fadbe	10-21	look-ahead edge skip and prompt stand-ins on by default; restores no longer refused for RAM; conversation preload after a restore	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp include/strata/prefill/kernels.hpp include/strata/prefill/prefill.hpp src/core/expert_source.cpp
+engine	024f64478	10-24	stand-ins by router confidence, fragile tokens re-decided exactly, self-tuning budget (default on)	.gitignore include/strata/core/verify.hpp include/strata/kernels/native_router.hpp include/strata/kernels/verify_kernels.hpp include/strata/prefill/kernels.hpp
+engine	33529ca80	10-22	serve loop fixes: a parked conversation saved with another's K/V, overflow, stop handling	src/program/generate.cpp
+engine	a3011e704	10-22	prefill: a stager read error fails the request instead of aborting the engine	src/prefill/prefill.cpp
+engine	43fc9ceb4	10-22	batch: keep a slot's draft K/V for the solo path (--batch without --batch-mtp)	src/program/generate.cpp
+engine	3eddb43ee	10-22	engine fixes from a correctness review: a build break, hangs on error paths, split-window counting	src/core/expert_source.cpp src/core/verify.cpp src/program/generate.cpp
+engine	0243d82ac	10-22	prompt reading fixes: layer-major mid-prompt checkpoints, early-exit drain, LM_MAP_MIB=0	include/strata/prefill/prefill.hpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	8f97eb8f3	10-22	engine: compile-check follow-ups - ~Verifier releases only a busy window, warning-clean casts	src/core/expert_source.cpp src/core/verify.cpp
+engine	5dd25e4a9	10-22	CUDA decode fixes from a kernel review: batch GDN state, multi-GPU scratch, forced tokens	src/core/verify.cpp src/kernels/cuda/native_router.cu src/kernels/cuda/sampler.cu
+engine	8e1f42c98	10-22	session files: SAVE/RESTORE without --mtp, fingerprint the asked --kv-resident	include/strata/core/conversation_snapshot.hpp src/core/conversation_snapshot_test.cpp src/core/conversation_state.cpp src/program/generate.cpp
+engine	1757a7d3f	10-24	fragile re-check: k no longer ratchets down - explore cuts above k, update only from this run's flips, K0 pins	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	655acb19c	10-22	decode read-ahead: opt-in arrival counters, next-layer-first order, yield, trained predictor	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	d88ed4ff6	10-24	read-ahead: the review fixes that belong to it - one window per layer descent (--spec-split), the YIELD + DEMAND_FIRST note, casts	src/core/expert_source.cpp src/kernels/cuda/native_router.cu
+engine	1104af54f	10-24	read-ahead: 2 I/O threads (was 8) and next-layer-first order (STRATA_IO_EDF) by default	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	e778fdd10	10-24	monitor: the decode timeline below the experts map (Record switch, double-click / wheel zoom, drag pan, Reset view)	include/strata/core/expert_source.hpp serve/server.py serve/web/app.css serve/web/app.js serve/web/index.html
+engine	26ae427f8	10-24	stand-ins: a per-request flip-rate brake and a quality condition in the budget search; the timeline's engine tick	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	42d3071e3	10-24	expert reads: opt-in STRATA_DIRECT_ZEROCOPY - O_DIRECT reads land in place when aligned	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	96c10a2db	10-24	stand-in brake and budget guard act on evidence: 15+ re-checks and a 90% Wilson bound past 20% (brake), 20+ re-checks each and non-overlapping bounds (guard); long answers reach the learned budget aft	src/core/verify.cpp
+engine	340746fc3	10-23	predictor and drafter measurement: the trained predictor for prompt reads, setup --expert-predictor, token and draft traces	include/strata/core/expert_source.hpp include/strata/core/verify.hpp setup.py src/core/expert_source.cpp src/core/verify.cpp
+engine	4dbeab4dc	10-24	prefill: opt-in STRATA_PREFILL_LM_MAP_AUTO=1 - a learned per-prompt choice of the layer-major expert map (off by default)	include/strata/prefill/prefill.hpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	a2e244a6e	10-24	stand-in guard and brake judge flips per committed token; a learned ceiling (2 x the highest budget proven clean)	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	9b8e3aef5	10-24	stand-ins: learned budget levels per prompt-size class (start fraction and proven-clean level), the brake drops to the class's clean level	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	824bfd49d	10-24	stand-in tuning kept per model fingerprint (standin-tune-<fp>.txt); look-ahead edge skip off by default	.gitignore src/core/verify.cpp src/program/generate.cpp
+engine	79b879653	10-24	fragile re-check: flips judged on the argmax, a noise control, k changes capped (fixes the runaway under sampling)	include/strata/core/verify.hpp include/strata/kernels/verify_kernels.hpp src/core/verify.cpp src/kernels/cuda/verify_kernels.cu src/program/generate.cpp
+engine	19e966703	10-24	verify: a switched-off stand-in feature holds no buffer pointer (with STRATA_FRAGILE_RECHECK=0 every token was '!')	src/core/verify.cpp
+engine	11a2b14ba	10-24	stand-ins: ranks 3-9 keep the old any-stand-in rule until the re-check sees flips (the tail never stricter than before); opt-in STRATA_ROUTE_LOW_OPEN=1 experiment	src/core/verify.cpp
+engine	6264cfc4b	10-24	opt-in STRATA_ROLLBACK=1: on a stand-in brake, rewind to a restore point before the first flip and regenerate with the tighter budget	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	808f67f58	10-24	opt-in STRATA_LA_TAIL_SKIP=1: decode read-ahead skips rank>=lo picks a card stand-in will serve	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp src/program/generate.cpp
+engine	667bfa671	10-24	predictor-online: prefill router trace (STRATA_ROUTER_TRACE_PREFILL, RTR2 request/prefill records), reader + tests, PREFILL prompt set, runner; cheap online learners + top-32 MSE loss + non-resident m	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/prefill/prefill.cpp tools/predictor/online_cheap.out tools/predictor/pred_online.py
+engine	c46acfa99	10-24	opt-in STRATA_LA_LEARN=1: the GPU look-ahead learns live (router + low-rank correction, r chosen by a live contest of 4/8/16 vs the plain router, top-32 MSE + hinge, AdamW), reset on falling behind, s	include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	44566bb34	10-24	STRATA_LA_LEARN: training batched at the window end on a side stream (8 kernels/window instead of ~430 on the main stream); frozen layers train the leader only, every 4th window; timing = side-stream 	include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	6daf5add6	10-24	STRATA_LA_LEARN: measured main-stream wait, freeze persisted in the file (v2), tiled A update, per-kernel batch timing, reset records	src/kernels/cuda/native_router.cu
+engine	dccd5d01c	10-24	stand-ins: ranks >= lo take the request's budget from the first window again (malformed JSON/code seen with the open tail); STRATA_ROUTE_TAIL_OPEN=1 brings back the open tail	src/core/verify.cpp
+engine	6ca32a431	10-24	opt-in STRATA_LA_TAIL_READ=1: read ahead the rank >= lo picks the stand-in check will compute exactly	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	d36aed0c8	10-24	opt-in STRATA_ROUTE_BRAKE_STEP=1: ranks >= lo start open and each brake moves the floor one rank up	src/core/verify.cpp
+engine	9d94876db	10-24	STRATA_LA_LEARN: head 4 layers ahead (look-ahead table [layer][3][8][10], warm after dist 1-2 with a cross-dispatch mark, file v3)	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	5cd390e69	10-24	STRATA_LA_TAIL_READ=2: ranks below lo take the predicted stand-in test too (only picks that will be computed exactly are read ahead)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	26f10641a	10-24	defaults: the learned look-ahead (STRATA_LA_LEARN, =0 off) and need-only read-ahead (STRATA_LA_TAIL_READ=2; 0/1 off/tail only) are on	include/strata/core/expert_source.hpp src/core/verify.cpp src/program/generate.cpp
+engine	c489b17fa	10-24	opt-in STRATA_IO_GATE=1: the decode read-ahead learns each guess position's (dist, rank) use rate and reads a guess only when that rate is at least the drive's load ((in progress + queued) / workers)	include/strata/core/expert_source.hpp include/strata/core/remote_experts.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	bef0cb8a2	10-19	fused_gr: STRATA_GR_DOWN_WPC (8 default, 4, 2) warps per staged down block	src/kernels/cuda/fused_gr.cu
+engine	58c8be77c	10-19	router: STRATA_ROUTER_FUSED=1 fuses the 512 x 10 router GEMV and top-10 into one launch	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	f9de57460	10-24	review fixes: learner block-sum race, batch capture clearing the learner flag, vision prompt past the positions table, look-ahead x_ resized while its thread reads it	src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	245ac57b4	10-24	learned look-ahead: STRATA_LA_LEARN unset = auto (on only when a learned predictor data/predictor-*.bin is kept; =1 starts one, =0 off)	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	4e1701e8f	10-25	learned look-ahead: reset a layer to the plain router only after two failing 500-pick checks in a row (one 90% test per block over 144 pairs fired ~1 in 20 by chance: 35 false resets in a 62K-token ru	src/kernels/cuda/native_router.cu
+engine	3bbd39194	10-25	stand-ins: ranks below STRATA_ROUTE_RESIDENT_RANKS follow the configured rank rule again (ranks 0-1 exact, the edge rank within STRATA_ROUTE_RESIDENT_EDGE logits); the confidence budget acts on ranks 	src/core/verify.cpp
+engine	38b8b6cea	10-29	Monitor: the decode timeline runs always and scrolls live	include/strata/core/expert_source.hpp serve/server.py serve/web/app.js serve/web/index.html src/core/expert_source.cpp
+engine	f63dbe924	10-30	learned look-ahead: STRATA_LA_EXACT_W=<w> weighs the true picks below the stand-in floor in the loss (opt-in, 1 = as before)	src/kernels/cuda/native_router.cu
+engine	1e5d546b3	10-31	mtp: STRATA_MTP_TALLY (measurement only): the drafter's router weight per rank and expert, and its routed tokens in order	include/strata/kernels/native_router.hpp src/core/mtp.cpp src/kernels/cuda/native_router.cu
+engine	8423fd685	10-31	mtp: STRATA_MTP_SLOTS=<n> (opt-in): n drafter experts on the GPU, a rank 0-1 miss loads its expert, other misses take a stand-in	include/strata/core/mtp.hpp include/strata/kernels/native_router.hpp src/core/mtp.cpp src/kernels/cuda/native_router.cu
+engine	f61106f18	10-31	mtp slots: a fresh install starts with its CLOCK reference bit set (a second install in the same service could evict it unused)	src/core/mtp.cpp
+engine	df8855b08	10-31	mtp: STRATA_MTP_LA=1 (opt-in): a look-ahead learner for the drafter's first step, trained online like the main one, its predictions loaded before the drafter runs	include/strata/core/mtp.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/mtp.cpp src/core/verify.cpp
+engine	5e13e762c	10-31	mtp: STRATA_MTP_ZC=1 (opt-in, with STRATA_MTP_SLOTS): a drafter miss is computed exactly from pinned RAM (zero-copy), rank 0-1 misses promoted into slots from RAM	include/strata/core/mtp.hpp include/strata/kernels/native_router.hpp include/strata/kernels/s2_expert_grouped.hpp src/core/mtp.cpp src/kernels/cuda/native_router.cu
+engine	cb59a8130	10-31	mtp: the default is 256 drafter slots with zero-copy misses (exact; 338 MiB of VRAM to the expert cache); STRATA_MTP_SLOTS=0 keeps all 512 on the GPU, STRATA_MTP_ZC=0 the stand-in mode; without the RA	include/strata/core/mtp.hpp src/core/mtp.cpp
+engine	8df38c1d6	10-31	mtp: the drafter slots + zero-copy are opt-in again for Qwen (STRATA_MTP_SLOTS=<n>; unset: all 512 on the GPU); kept for the DeepSeek drafter's port	src/core/mtp.cpp
+engine	7ed95c406	10-31	ring: STRATA_RING_COST=1 (opt-in): the look-ahead ring's copies and evictions by each layer's live CPU cost per MB (its expert types differ)	include/strata/core/foresight_swap.hpp src/core/expert_source.cpp
+engine	ad48d04d6	11-01	RAM tier: STRATA_PIN_SEGS - the pageable tier page-locked in place, in segments	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	4ef6fd2f7	11-01	RAM tier: STRATA_PIN_SEGS gives back one segment at a time	src/core/expert_source.cpp
+engine	296772ef8	11-01	RAM tier: STRATA_PIN_SEGS copies of an edge blob split at the lock boundary	include/strata/core/dma_batch.hpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/verify.cpp src/prefill/prefill.cpp
+engine	59ef923ab	11-01	RAM tier: STRATA_PIN_SEGS and STRATA_PCIE_BALANCE on by default (+9% on the RTX 3060 PC)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	9bf7551ee	11-06	expert_source: STRATA_IO_PF_THREADS=auto (opt-in)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	c4ce865fe	11-06	expert_source: STRATA_IO_PF_THREADS=auto - the floor follows the windows' lower edge (a tenth of the way down per faster window), so one page-cache window cannot pin the cap at 1	src/core/expert_source.cpp
+engine	afef0efb9	11-06	STRATA_MASK=<share> (opt-in): mask the least-used experts at the router	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	9184afa98	11-06	STRATA_STANDIN_LEARN=1 (opt-in): each stand-in learns its (layer, true expert, stand-in) correction	include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	ead5a18f2	11-06	STRATA_STANDIN_BALANCE=1 (opt-in, needs STRATA_STANDIN_LEARN): risk by measured error, and tier keep / give-up per expert	include/strata/core/expert_source.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	cbf165434	11-06	verify: STRATA_STANDIN_LEARN=observe - samples collected and the table saved, no correction applied and no balance (the answers stay the default's), so a server always learns	src/core/verify.cpp
+engine	cc12cf892	11-06	STRATA_STANDIN_LEARN: the y_s / y_e copies ride the combine kernels; hits_in_combine stays on	include/strata/kernels/learn_tap.hpp include/strata/kernels/native_moe.hpp include/strata/kernels/native_router.hpp include/strata/kernels/shared_expert.hpp src/core/verify.cpp
+engine	6f3c36b21	11-06	STRATA_MASK: masked experts are the first to leave the RAM tier	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	f3062fd40	11-06	generate: the look-ahead learners' save + stats line at most every 2 minutes, not after every request (6 Nov overhead audit: a device sync, reads and a multi-MB file each time)	src/program/generate.cpp
+engine	4ba5eaa51	11-06	STRATA_MASK=learn (opt-in): the mask learns from the output divergence of the flip re-checks	include/strata/core/verify.hpp include/strata/kernels/native_router.hpp include/strata/kernels/verify_kernels.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	150b52768	11-06	STRATA_MASK=learn: the share follows the flips the mask ADDS - cut re-checks with a mask move against those without (the stand-ins' own rate): > 2 SE above -> p -0.05, within 1 SE -> p +0.025; p floor	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	f888963f8	11-06	STRATA_MASK=learn: the mask's depth balanced by an interleaved speed test (the budget test's method)	src/core/verify.cpp
+engine	3829bb7ec	11-06	STRATA_LA_LEARN: an expert the mask prunes at every rank (STRATA_MASK level 2) has no weight in the learner's loss	src/kernels/cuda/native_router.cu
+engine	330a6dc34	11-06	STRATA_MASK=learn: the depth balance's mask test runs 384 windows per arm (4x the budget test) and a move needs two wins in a row in the same direction	src/core/verify.cpp
+engine	f91e31e9c	11-07	STRATA_MASK=learn: the mask test's step grows - x2 after a move the same way as the last (to 8: p 0.2, g 0.8), halved after a loss (to 1)	src/core/verify.cpp
+engine	f619a814f	11-07	Defaults: STRATA_MASK=learn (when route-resident stand-ins are configured; =0 off) and STRATA_LA_EXACT_W=4; review fixes	include/strata/core/verify.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	566ea9da1	10-31	port of upstream ed76b12f9: penalties count the reply's tokens by default (STRATA_PENALTY_PROMPT=1 = old window)	CMakeLists.txt include/strata/kernels/sampler.hpp src/kernels/penalty_window_test.cpp src/program/generate.cpp
+engine	274cc4eb4	11-02	port of upstream 62e861c99: a continued leg names where its reply began (pen_from)	serve/server.py src/program/generate.cpp
+engine	97e9894ef	11-07	serve: the look-ahead learners are saved when the serve loop ends (QUIT or stdin EOF)	src/program/generate.cpp
+engine	640c7c585	11-07	mask learn: table version 4 keeps the mask test's progress (step, direction state, unconfirmed win)	src/core/verify.cpp
+engine	987f8bae6	11-07	mask learn: resident swap, expensive experts, live (STRATA_MASK_RESIDENT, default on)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	14fa351ac	11-07	serve: the mask line says what a move is under STRATA_MASK_RESIDENT (off the SSD onto a cheap expert)	src/program/generate.cpp
+engine	33436e78f	11-07	mask resident: control windows (every 8th decode window runs with the mask's moves off)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	c208ba660	11-07	mask resident: the control share follows the evidence (1 window in 4 while the without side has < kMlMinSide re-checks); README tagline	src/core/verify.cpp
+engine	a460a9600	11-07	mask resident: the flip split that moves p and g is halved 4x less often than the scores (it was halved back below kMlMinSide before it could act)	src/core/verify.cpp
+engine	12c375a34	11-07	mask smaller: RAM eviction takes only level 2 first; SSD-demand cost counts only ranks below the stand-ins' first rank; STRATA_MASK_FLOOR (standin, all, or 0..10) sets the mask's floor; levels changed	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	927f00485	11-07	mask: a fixed STRATA_MASK=<share> keeps its eviction preference (the level-2 rule is the learner's); STRATA_MASK_FLOOR takes a number only when it is all digits	include/strata/core/expert_source.hpp src/program/generate.cpp
+engine	25d7233ba	11-07	mask resident: below the stand-ins' first rank a mask move needs a substitute within the stand-ins' edge, at every level (STRATA_MASK_FLOOR=all keeps the top ranks' logit check)	src/kernels/cuda/native_router.cu
+engine	a43947b1e	11-07	mask: the resident rule is opt-in (STRATA_MASK_RESIDENT=1); unset keeps the learned mask's old rule (7 Nov: SSD reads down ~20%, decode time not, longer reasoning with floor all)	include/strata/core/expert_source.hpp src/core/verify.cpp src/program/generate.cpp
+engine	f27ee1ca5	11-08	serve: stop re-check - a stand-in-moved row whose token is a stop id is cut and re-decided exactly	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	4e0b5d18d	11-08	standin learn: pooled estimates (A)	CMakeLists.txt include/strata/core/standin_pool.hpp src/core/verify.cpp
+engine	8d788837a	11-08	tuners: the budget and mask tests move only on a paired sequential win (audit 5, 6)	CMakeLists.txt include/strata/core/paired_test.hpp src/core/verify.cpp
+engine	76b84506d	11-08	serve: control windows for the fragile re-check and the mask baselines (SPEC-control-windows)	CMakeLists.txt include/strata/core/route_control.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/route_control_test.cpp
+engine	a55452c61	11-08	standin balance: rank only experts with their own data (their (layer, e) group or a pair with >= 32 samples), not those known only by the layer's mean	include/strata/core/standin_pool.hpp src/core/verify.cpp
+engine	625c19635	11-08	serve: the re-check by draft confidence - per request, moved / cut / flipped rows bucketed by the MTP drafter's probability (counters only)	src/program/generate.cpp
+engine	f4dcc9ddd	11-08	recheck-cheap: exact successor makes only row 0 exact; cut prefetch; tuner sees cuts	CMakeLists.txt include/strata/core/paired_test.hpp include/strata/core/recheck_cheap.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp
+engine	db8a29093	11-08	moe-la: decode streams at the greatest priority, the learner's batch stream at the least (STRATA_LA_PRIO, default on)	src/core/verify.cpp
+engine	5025cb55f	11-08	look-ahead learner: frozen leader's cadence backs off, batch not launched when no set trains (STRATA_LA_CADENCE, default on)	CMakeLists.txt include/strata/kernels/la_cadence.hpp src/kernels/cuda/native_router.cu
+engine	93a0cf911	11-08	read-ahead dispatch: host time measured and printed; STRATA_TAIL_ADAPT (opt-in, default off) restricts the tail	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	704f037d1	11-08	bench: router_stage_bench - each router-stage kernel at the live shapes (SPEC-router-fuse step 0)	CMakeLists.txt src/kernels/router_stage_bench.cpp
+engine	b3185dc05	11-08	look-ahead learner: scoring and cadence run every window; only the training kernels are gated	include/strata/kernels/la_cadence.hpp src/kernels/cuda/native_router.cu
+engine	8c22af6f0	11-08	look-ahead node fused: one router GEMV for the three dists, one selection kernel (SPEC-router-fuse step 1)	CMakeLists.txt include/strata/kernels/bf16_gemv.hpp include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_bf16.cu
+engine	27a18889b	11-08	own routing: the mask, the stand-in stage and the learner label in one launch (SPEC-router-fuse step 2)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/kernels/router_fuse_parity.cu
+engine	0bb1769b0	11-08	recheck-gated step A: the fragile hold as a u32 row bitmask (route_fragile_hold); route_fragile_rows is its count form; parity for the bitmask on both kernels	include/strata/kernels/native_router.hpp src/kernels/cuda/native_router.cu src/kernels/route_rows_parity.cu
+engine	ae47f36fd	11-08	recheck-gated: rules 1-4, eligibility, threshold mover, rank-wise flips (D), ranked prefetch (E)	CMakeLists.txt include/strata/core/recheck_cheap.hpp include/strata/core/recheck_gate.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp
+engine	ad13c8c46	11-08	recheck-gated step F: per-row shift cap, calibration by shift decile, persisted gate state	include/strata/core/recheck_gate.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp src/core/recheck_gate_test.cpp src/core/verify.cpp
+engine	905476858	11-08	step F: the shift cap's median takes only uncapped shifts (audit windows, and the first 64 samples) - capped shifts would ratchet the caps down	src/core/verify.cpp
+engine	43d803f24	11-08	recheck-gated step G: the paired tuner's rotation gets the cap multipliers and the prefetch count	include/strata/core/recheck_gate.hpp include/strata/core/tune_steps.hpp src/core/recheck_gate_test.cpp src/core/verify.cpp src/program/generate.cpp
+engine	5839758f1	11-08	recheck-gated step H: k from evidence above the noise floor; the margin m in the paired tuner	include/strata/core/recheck_gate.hpp include/strata/core/tune_steps.hpp src/core/recheck_gate_test.cpp src/core/verify.cpp
+engine	a12e15c38	11-08	step H fix: k is lowered only with >= 20 control samples and never below 0.005 (live: k fell 0.039 -> 0.0012 on an empty control ring)	include/strata/core/recheck_gate.hpp src/core/recheck_gate_test.cpp src/core/verify.cpp
+engine	6fa52a9c5	11-08	persist the control re-checks with the gate state; seed the noise floor at load; early control cadence	include/strata/core/recheck_gate.hpp src/core/recheck_gate_test.cpp src/core/verify.cpp
+engine	4cae18ee8	11-09	substitute-fit: stage 1 work in progress	CMakeLists.txt include/strata/core/risk_concentration.hpp include/strata/core/subfit_samples.hpp include/strata/core/verify.hpp include/strata/kernels/cpu/native_expert.hpp
+engine	3f50a53f2	11-09	substitute-fit 1a: capture kernel wrappers take void* streams (callable from the C++ verify path)	include/strata/kernels/subfit_capture.hpp src/kernels/cuda/subfit_capture.cu
+engine	021c2aca6	11-09	substitute-fit: swap risk concentration counter (STRATA_MASK=learn), request-end line	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	9c77ed4ca	11-09	stand-in learner: the y_e capture follows the fragile successor, not win_exact	src/core/verify.cpp
+engine	42fe932ad	11-09	substitute-fit stage 2 step 1: the live per-pair learner (streaming ridge on A_l x, scalar, held-out gate, eviction, slot table, persistence)	CMakeLists.txt include/strata/core/subfit_learn.hpp src/core/subfit_learn.cpp
+engine	d13212f15	11-09	substitute-fit stage 2 step 3 (gate): k raises only on >= 30 re-checks behind r*; k and the control ring per APPLY mode in the gate file	include/strata/core/recheck_gate.hpp src/core/recheck_gate_test.cpp
+engine	2d8124cd4	11-09	substitute-fit stage 2 step 3 (verify): the process's APPLY mode slot takes its own k and control ring from the gate file	src/core/verify.cpp
+engine	b919a6db8	11-09	substitute-fit stage 2 step 1 wiring: the live learner (STRATA_SUBFIT_LEARN=1, opt-in) takes each settled stand-in sample; the layer input is captured for it; refit, file and the request-end subfit li	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	850ddf078	11-09	STRATA_SUBFIT_LEARN=1 alone starts the stand-in learner in observe mode (no correction applied); before, it did nothing without STRATA_STANDIN_LEARN	src/core/verify.cpp
+engine	0b5e5b5df	11-09	stand-in learner: the y_e capture follows the fragile successor, not win_exact	src/core/verify.cpp
+engine	7c567e0dd	11-09	substitute-fit stage 2 steps 2-5 (host): shared shift rule, upload packer with LUT mirror and fitted counts, slot residual, fp16 features; pairs default 512	CMakeLists.txt include/strata/core/subfit_learn.hpp include/strata/core/subfit_rule.hpp src/core/subfit_learn.cpp
+engine	d8bcc6f7b	11-09	substitute-fit stage 2 steps 3-5: the apply kernel (per layer, before the combine), the router's cap decision through subfit_rule (dynamic: fitted moves past the cap taken corrected; all: every fitted	CMakeLists.txt include/strata/core/subfit_learn.hpp include/strata/core/verify.hpp include/strata/kernels/native_router.hpp include/strata/kernels/subfit_apply.hpp
+engine	870e32b4b	11-09	substitute-fit stage 2: shadow samples and the fallback ladder	CMakeLists.txt include/strata/core/subfit_learn.hpp include/strata/core/subfit_shadow.hpp include/strata/core/verify.hpp include/strata/kernels/subfit_apply.hpp
+engine	9514498fe	11-09	shadow samples: STRATA_SUBFIT_SHADOW_CPU_YE=1 (opt-in) computes y_e on the CPU for substitutions the exact row did not pick	include/strata/core/subfit_shadow.hpp src/core/subfit_shadow.cpp src/core/verify.cpp
+engine	aa797a106	11-09	substitute-fit: the correction tables fall back to pinned host memory when VRAM is full	include/strata/kernels/subfit_apply.hpp src/core/verify.cpp src/kernels/cuda/subfit_apply.cu
+engine	1b83500a3	11-09	shift cap: opt-in (STRATA_SHIFT_CAP=1); the re-check on flip alone is the default	src/core/verify.cpp
+engine	b7bd02f5b	11-09	substitute-fit: STRATA_SUBFIT_APPLY=flip - the correction only in the flip re-check's window	include/strata/core/recheck_gate.hpp include/strata/core/subfit_learn.hpp include/strata/core/subfit_rule.hpp include/strata/kernels/subfit_apply.hpp src/core/subfit_learn.cpp
+engine	7af6bdb47	11-09	shadow samples: lighter - the CPU evaluation waits while a request decodes, same stand-in batched, 16 per cut	include/strata/core/subfit_shadow.hpp src/core/subfit_shadow.cpp src/core/verify.cpp
+engine	d3b34a33a	11-09	substitute-fit: the LUT and B tables always in pinned host memory (VRAM margin for the window graphs)	src/core/verify.cpp src/kernels/cuda/subfit_apply.cu
+engine	fb9b44242	11-09	substitute-fit: the fit bar is a setting (STRATA_SUBFIT_GAIN_FIT / _GAIN_REVOKE); the ladder line reports every ready group's held-out gain	include/strata/core/subfit_learn.hpp src/core/subfit_learn.cpp src/core/verify.cpp
+engine	9883ee5dc	11-09	substitute-fit: pairs only by default (the pooled ladder is opt-in, STRATA_SUBFIT_LADDER=1); pair admission STRATA_SUBFIT_PAIR_MIN_SEEN	include/strata/core/subfit_learn.hpp src/core/subfit_learn.cpp src/core/verify.cpp
+engine	a2ef1638c	11-09	re-check opt-in (STRATA_FRAGILE_RECHECK=1); off by default	src/core/verify.cpp
+engine	7cf5e8d71	11-09	re-check off: the learned stand-in budget is a fixed bound (default); the stand-in learner's scale and risk factor are no longer clamped	include/strata/core/standin_pool.hpp src/core/verify.cpp
+engine	95a924b02	11-09	re-check off: the learned budget is really loaded (the tune loader was only called with the re-check on)	src/program/generate.cpp
+engine	32fe2a3df	11-13	upstream ports 13 Nov (1): the prompt MMQ row table's over-read margin, and the serve stop bound	CMakeLists.txt include/strata/core/serve_stop_bound.hpp include/strata/prefill/mmq_ids_margin.hpp include/strata/prefill/moe_mmq.hpp src/prefill/moe_mmq.cu
+engine	7b0d56469	11-13	upstream ports 13 Nov (2): flag B stays behind queued copies; the adaptive-copy range covers the whole round	CMakeLists.txt include/strata/core/flag_order.hpp include/strata/core/verify.hpp include/strata/program/adaptive_range.hpp src/core/verify.cpp
+engine	6f3eb2dc4	11-13	upstream ports 13 Nov (3): CUDA reads the hyper-connection projections as Q8_0 by default when the GGUF carries them as Q8_0	include/strata/core/native_dense.hpp src/core/native_dense.cpp src/program/generate.cpp
+engine	ac1ade5f2	11-15	review fixes: read-ahead copy race, stale pin on a failed read, STOP before QUIT, prompt-cache metadata	serve/prompt_cache.py serve/server.py src/core/expert_source.cpp
+engine	7f890fc06	11-15	edge0-latent step 1: read Edge0's latent A-only packs (native_experts.txt v6); the engine refuses to run them yet	CMakeLists.txt include/strata/kernels/cpu/expert_layout.hpp src/kernels/cpu/expert_layout.cpp src/program/generate.cpp
+engine	afb01a648	11-15	edge0-latent step 2: the latent MoE layer (D -> A -> U -> combine) on the GPU, checked against a CPU reference	CMakeLists.txt include/strata/core/latent_dense.hpp include/strata/latent/latent_moe.hpp src/core/latent_dense.cpp src/latent/latent_moe.cpp
+engine	bfaf48b2a	11-15	edge0-latent step 3a: the decode path's two latent kernels (latent_plan_rows, latent_u_grouped), tested in the decode form	CMakeLists.txt include/strata/kernels/latent.hpp src/kernels/cuda/latent.cu
+engine	9b9ff4605	11-15	edge0-latent step 3b-1: the session-level latent table (LatentTab), every size read off the pack	CMakeLists.txt include/strata/core/latent_dense.hpp include/strata/core/latent_share.hpp include/strata/core/latent_tab.hpp src/core/latent_dense.cpp
+engine	c513f2aea	11-15	hotrod-edge0 step 3b-2/3: the decode path runs the latent experts (D, A at the latent width, U, the CPU pool's share); the prompt path is not ported	CMakeLists.txt include/strata/core/latent_dense.hpp include/strata/core/latent_share.hpp include/strata/core/latent_tab.hpp include/strata/core/verify.hpp
+engine	691481d6b	11-15	hotrod-edge0: first end-to-end run - a latent pack reads its prompt in verify windows (no chunked prompt path yet) and generates coherent text	src/program/generate.cpp
+engine	db3d4c483	11-15	hotrod-edge0: serve runs a latent pack - every prompt is read in verify windows (read_windows), the batched prompt path's buffers are not made	src/program/generate.cpp
+engine	14648aa98	11-15	hotrod-edge0: stand-ins on by default for a latent pack; group-aware stand-in rule (opt-in) with a cross-group counter	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	813525c18	11-15	hotrod-edge0: latent U by group (STRATA_LATENT_U_BY_GROUP, default on): each U row read once and dotted against all routed entries of its group	include/strata/kernels/latent.hpp src/core/verify.cpp src/kernels/cuda/latent.cu
+engine	11d973f49	11-15	hotrod-edge0: packed Q4 U (STRATA_LATENT_U_PACK, default on); the by-group U kernel it replaces was slower and is removed	include/strata/core/latent_share.hpp include/strata/core/verify.hpp include/strata/kernels/latent.hpp src/core/latent_tab.cpp src/core/verify.cpp
+engine	74218bc23	11-15	hotrod-edge0: the learned look-ahead starts by itself for a latent pack (STRATA_LA_LEARN=0 turns it off)	src/program/generate.cpp
+engine	2d0fca7d1	11-15	hotrod-edge0: the residency profile learns by default for a latent pack in serve mode (profile-learned.bin; STRATA_LATENT_LEARN_PROFILE=0 turns it off)	src/program/generate.cpp
+engine	90c352284	11-15	hotrod-edge0: with K/V streaming on, the draft head's window is the resident cells; soft same-group stand-in preference (flag)	include/strata/kernels/native_router.hpp src/core/verify.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	2bef2a994	11-15	hotrod-edge0: the chunked prompt path runs latent experts (D by one GEMM over the chunk, the fp16 expert branch at the latent width, U per row)	include/strata/kernels/latent.hpp src/kernels/cuda/latent.cu src/prefill/prefill.cpp src/program/generate.cpp
+engine	5429803c4	11-15	hotrod-edge0: latent prompt path - U as one GEMM per group, a learned prompt chunk, the loan up to the floor	include/strata/kernels/latent.hpp src/kernels/cuda/latent.cu src/prefill/prefill.cpp src/program/generate.cpp
+engine	5fd864489	11-15	hotrod-edge0: NVFP4 expert dequant to f16, one thread per 16-value sub-block (STRATA_DQ_NVFP4_FAST=0 keeps the old kernel)	src/kernels/cuda/iq_kernels.cu
+engine	6bce61728	11-15	hotrod-edge0: latent MMQ prompt path (opt-in: STRATA_PREFILL_NVFP4=w4a8); the rows of U regrouped by a permutation; fp16 stays the default	include/strata/kernels/latent.hpp src/kernels/cuda/latent.cu src/prefill/prefill.cpp src/program/generate.cpp
+engine	b8b351c2d	11-20	generate: the learned residency profile is on by default for every model; the chunk learner and the draft-window rule are opt-in outside latent packs	src/program/generate.cpp
+engine	746356037	11-21	CPU pool: STRATA_POOL_DEP=1 (opt-in), a native layer call as one batch with per-expert dependencies	include/strata/kernels/cpu/pool.hpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_tasks_test.cpp
+engine	c3e3cc03c	11-21	calibration: the PCIe share's default is the engine's own (PcieAuto / STRATA_PCIE_BALANCE); a fixed share must beat it by more than 3%	src/program/generate.cpp tools/calibrate.py
+engine	2185121db	11-21	the engine tunes itself while it decodes (online tuner); calibration drives the same tuner as a burst, with no restarts	CMakeLists.txt include/strata/core/online_tuner.hpp src/core/online_tuner_test.cpp src/program/generate.cpp tools/calibrate.py
+engine	8496f87a1	11-21	the engine tunes itself; calibration runs by default as the same tuner in a burst; the CPU pool's dependency queue; learned residency profile on by default	CMakeLists.txt include/strata/core/online_tuner.hpp include/strata/kernels/cpu/pool.hpp setup.py src/core/online_tuner_test.cpp
+engine	986b55f41	11-20	Engine: read the available RAM on sysvinit + elogind hosts (#1)	src/core/expert_source.cpp
+engine	3f35ba3b2	11-21	 Windows build: `--resident-budget-gib auto` sizes itself, and `native_router.cu` compiles. (#4)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/kernels/cuda/native_router.cu src/program/generate.cpp
+engine	44220ff73	11-21	storage profile: the file tier says where every expert lives and whether any read from the files can ever be needed (scheduler step 0)	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	d7f9dc4bb	11-21	two-card findings from a community report (issue #2): a peer-mode config, the 12 GB reserve, the measured run, and a failure message that says how much room the peer's prompt buffers need	src/prefill/prefill.cpp
+engine	35b96bc1a	11-21	batch: slot sessions sized by --batch-context, routing that keeps long requests out of slots, and layer-major prefill back under --batch on one GPU	include/strata/program/batch_read.hpp serve/server.py src/core/verify.cpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	da38fb80e	11-21	online tuner: two measures, no weights - a candidate must win on one measure and not lose on the other	include/strata/core/online_tuner.hpp
+engine	d250aa397	11-21	batch: probabilistic draft acceptance in batch windows, a VRAM floor for the batch graphs, a solo-loop gate, release_slots, an elastic switch (WIP: not built yet)	include/strata/core/verify.hpp src/core/verify.cpp src/program/generate.cpp
+engine	3961ea487	11-21	verify: qualify kVerifyMaxT in the batch sampling code (the build now compiles: 0 warnings)	src/core/verify.cpp
+engine	22d59d0fe	11-21	co-prefill (opt-in STRATA_COPREFILL=1, --batch without --batch-mtp): short waiting prompts read into their slots in one layer-major run	include/strata/prefill/prefill.hpp serve/server.py src/prefill/prefill.cpp src/program/generate.cpp
+engine	13866bd4e	11-21	co-prefill: fix the server's INFO check (digits are stored as ints), drop a wrong pf_parts guard, log why it is skipped	serve/server.py src/program/generate.cpp
+engine	2f0a4fa9e	11-21	co-prefill: feed the slot drafter so the default config (slot draft keep on) can use it	include/strata/prefill/prefill.hpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	cbecbb357	11-21	co-prefill: set the main drafter's K/V aside around the warm so a request that continues the held conversation can use it	src/program/generate.cpp
+engine	f6dfc9778	11-21	co-prefill: on by default (STRATA_COPREFILL=0 turns it off)	serve/server.py src/program/generate.cpp
+engine	920f3afb0	11-21	batch: a read policy (interleave only while it pays, else Smith's order), multi-chunk reads, safe RAM take-back, quantum option	include/strata/program/batch_read.hpp serve/server.py src/program/generate.cpp
+engine	a6beddffd	11-21	batch: an opt-in ramp log after reads (STRATA_RAMP_LOG=1); port doc: the measured fast start, Edge0's architecture	src/program/generate.cpp
+engine	52724784c	11-21	prefill stand-ins: an expert is read or replaced for every token alike (on by default, STRATA_PREFILL_STANDIN_AGREE=0 turns it off)	include/strata/prefill/kernels.hpp src/prefill/kernels.cu src/prefill/prefill.cpp
+engine	d82d53321	11-21	swap round: lent experts are never candidates, the balance's keep factors apply to the VRAM round, an opt-in prefill swap (STRATA_PREFILL_SWAP=N), an after-read diagnostic	include/strata/prefill/prefill.hpp src/prefill/prefill.cpp src/program/generate.cpp
+engine	2b61c8de0	11-21	stand-in learner: Verifier::standin_learn_add_sums, the pair update as an entry point (a refactor, no behaviour change)	include/strata/core/verify.hpp src/core/verify.cpp
+engine	d5de3f455	11-21	pin segments: the reserve is computed (one segment + the kernel's min_free), on by default; the guard is unchanged	src/core/expert_source.cpp
+engine	d5d97f50b	11-21	pin segments: the reserve is computed (one segment + the kernel's min_free), on by default; the guard is unchanged	src/core/expert_source.cpp
+engine	8ee4f075c	11-21	--peer-device 0 is refused with a message; docs: the peer-device index rule and the PEP 668 note for setup.py	src/program/generate.cpp
+engine	3f23133ea	11-21	--peer-device 0 is refused with a message; docs: the peer-device index rule and the PEP 668 note for setup.py	src/program/generate.cpp
+engine	4c5d3e5a0	11-21	The peer tier raises its own reserve when its prompt buffers do not fit (#5)	CMakeLists.txt include/strata/core/peer_retry.hpp include/strata/prefill/prefill.hpp src/core/peer_retry_test.cpp src/prefill/prefill.cpp
+engine	51d1cc268	11-19	--ple-gguf: the PLE shard is compared by file identity, not by path string (#5326)	src/program/generate.cpp
+engine	f89b0f1a5	11-19	gguf_reader: the header bounds check cannot wrap on a huge string length (#4536)	include/strata/artifact/gguf_reader.hpp src/artifact/gguf_reader_test.cpp
+engine	d50f93908	11-22	f32 to bf16 in the PLE and prefill paths keeps a NaN a NaN	src/kernels/cuda/ple.cu src/prefill/kernels.cu src/prefill/prefill.cpp
+engine	0ae3618a5	11-22	CUDA: the gated shared-expert combine rounds its product on its own	src/kernels/cuda/native_moe.cu
+engine	e762913db	11-22	inkling2: the GGUF reader and layout (M1 of docs/INKLING-PORT.md); the family is recognised, not run	CMakeLists.txt include/strata/artifact/model_family.hpp
+engine	9beb76e8e	11-22	dsv41: the DeepSeek branch's tier components, byte for byte from upstream-dsv41 (F1 of docs/INKLING-PORT.md)	src/dsv41/ds4_experts_rule.hpp src/dsv41/ds4_lalearn.cu src/dsv41/ds4_lalearn.cuh src/dsv41/ds4_launch.h src/dsv41/ds4_os.hpp
+engine	b0e87632c	11-22	inkling2: model-independent MoE kernels (router with score mode, grouped experts, selectable activation) as strata_moe_group; engine uses them; parity test; L1 ledger row	CMakeLists.txt include/strata/kernels/moe_group.hpp src/kernels/cuda/moe_group.cu src/kernels/moe_group_parity.cpp
+engine	b3780100e	11-22	moe: model-independent VRAM slot cache (moe::SlotCache, STRATA_MOE_SLOTS) + scales-only expert prepare; inkling2 engine uses it; L2 ledger row	include/strata/kernels/moe_group.hpp include/strata/kernels/moe_slot_cache.hpp src/kernels/cuda/moe_group.cu
+engine	01deca104	11-22	moe: look-ahead prefetch control arm (STRATA_MOE_PREFETCH, off by default) in SlotCache + inkling2 engine; measured, no speed gain	include/strata/kernels/moe_slot_cache.hpp
+engine	ef6520e10	11-22	moe_group: unroll the expert dot loops (cold 41.1 -> 40.4 ms/token); ledger	src/kernels/cuda/moe_group.cu
+engine	8881110fb	11-22	moe_group: int8-activation expert kernels (table lookup + dp4a), engine default on (STRATA_MOE_INT8=0 for exact); cold 40.7 -> 35.8 ms/token	include/strata/kernels/moe_group.hpp src/kernels/cuda/moe_group.cu src/kernels/moe_group_parity.cpp
+engine	953415e9e	11-22	inkling2: VRAM cache sized from free memory minus a reserve (Qwen's rule), embedding table on the host, inkling2_serve (engine protocol); ledger and the plan to move to our tiers	CMakeLists.txt include/strata/kernels/moe_slot_cache.hpp
+engine	46bf1e691	11-22	inkling2: usage profile + cache warm start (STRATA_MOE_PROFILE), heap top-k sampler	include/strata/kernels/moe_slot_cache.hpp
+engine	e00efa605	11-22	inkling2: block step shares the experts across tokens (bit-identical), multi-row expert kernels	include/strata/kernels/moe_group.hpp include/strata/kernels/moe_slot_cache.hpp src/kernels/cuda/moe_group.cu
+engine	e4d12f151	11-22	inkling2: expert-grouped block kernels (bit-identical, opt-in: not faster, the block is compute-bound); block-only profiling; notes	include/strata/kernels/moe_group.hpp src/kernels/cuda/moe_group.cu
+engine	1c79ead34	11-22	kernels: tensor-core Q8_0 matmul (kernels::mma::q8_matmul) with a CPU-reference parity test; opt-in in the Inkling block path (not faster); notes on what the measurements rule out	CMakeLists.txt include/strata/kernels/q8_mma.hpp src/kernels/cuda/q8_mma.cu src/kernels/q8_mma_parity.cpp
+engine	0b5ba3565	11-22	inkling2: per-visit timeline (host timers, miss-stall line fit), q8_mma parity on Qwen's real Q8_0 shapes, strict parity test	src/kernels/q8_mma_parity.cpp
+engine	97c3946aa	11-22	q8_mma behind native_mmvq (STRATA_Q8_MMA, off) + head-to-head on Qwen's Q8_0 shapes: loses on 9 of 11	CMakeLists.txt include/strata/kernels/native_mmvq.hpp src/kernels/cuda/native_mmvq.cu src/kernels/q8_mma_vs_native.cpp
+engine	8f91f6203	11-22	inkling2: the learned look-ahead (ds4_lalearn, Qwen's design) wired per visit, opt-in; learns, but gains only +2 picks named and costs launches	CMakeLists.txt include/strata/kernels/moe_group.hpp src/kernels/cuda/moe_group.cu
+engine	2e06d6b00	11-22	learned look-ahead: on by default, learns from scratch when no saved predictor exists (STRATA_LA_LEARN=0 turns it off)	src/core/verify.cpp src/program/generate.cpp
+engine	d7072b8f9	11-22	Remove the Inkling engine and everything that exists only for it (kept under the tag inkling-engine)	CMakeLists.txt include/strata/artifact/model_family.hpp include/strata/kernels/moe_group.hpp include/strata/kernels/moe_slot_cache.hpp include/strata/kernels/native_mmvq.hpp
+engine	07f52d929	11-23	verify: STRATA_PCIE_EARLY - the PCIe share's fetch runs beside the VRAM experts (opt-in); STRATA_PCIE_STATS counter	include/strata/core/verify.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	87d096f0b	11-23	PCIe early fetch on by default (CUDA); STRATA_PCIE_STATS diagnostics; opt-in promotion by miss score and a read-ahead gate	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	10e80c9dc	11-23	reader skips guesses at ranks the plan never computes; stand-ins at any expert count; STRATA_TAIL_CPU / STRATA_RANK_CUTOFF (opt-in)	include/strata/core/expert_source.hpp include/strata/kernels/native_router.hpp src/core/expert_source.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	09e1d4f7a	11-23	reader: skip tail guesses only for STRATA_RANK_CUTOFF; STRATA_TAIL_READ=0 opt-in; plan-miss rank histogram; docs	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	1340e0c3f	11-23	STRATA_TAIL_CPU=0 is the default when the stand-ins exist and some experts are not resident	src/program/generate.cpp
+engine	8e9ff1bfd	11-23	Remove the porting plan; reword comments that name the latent-experts model and branch	CMakeLists.txt include/strata/core/latent_tab.hpp include/strata/core/verify.hpp include/strata/kernels/cpu/expert_layout.hpp include/strata/kernels/latent.hpp
+engine	dbeb2905c	11-23	STRATA_TAIL_WEIGHT=tau (opt-in): skip a missed expert by router weight, not rank	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp src/program/generate.cpp
+engine	e4c267e46	11-23	Per-request tail rule keys and tools/quality_audit.py: a cheap per-model quality table	serve/server.py src/program/generate.cpp tools/audit_text.json tools/quality_audit.py
+engine	f576b124d	11-23	STRATA_TAIL_WEIGHT=0.02 is the default tail rule (editable); audit tool scores a growing conversation	src/program/generate.cpp tools/quality_audit.py
+engine	ea7bb8743	11-23	STRATA_TAIL_WEIGHT skips from the stand-ins' floor rank (from the setting), not a fixed rank 2	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	5a65e2d43	11-23	STRATA_MTP_SOFT=k (opt-in): soft draft chain, the first step of soft thinking on the MTP drafter	include/strata/core/mtp.hpp include/strata/kernels/verify_kernels.hpp src/core/mtp.cpp src/kernels/cuda/verify_kernels.cu
+engine	61da672f5	11-23	Revert "STRATA_MTP_SOFT=k (opt-in): soft draft chain, the first step of soft thinking on the MTP drafter"	include/strata/core/mtp.hpp include/strata/kernels/verify_kernels.hpp src/core/mtp.cpp src/kernels/cuda/verify_kernels.cu
+engine	7fb4a7fc5	11-23	STRATA_LAYER_SENS=<file> (opt-in): the weight rule's threshold scales per layer (pseudo-RCO); README credits	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	80b2a3dfc	11-23	tools/layer_table.py: make and refresh the per-layer sensitivity table; the engine finds it beside the expert profile and reloads it live	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp tools/layer_table.py
+engine	ee14a3a91	11-23	Live layer capture and STRATA_LAYER_LIVE: the router's own confidence as a running per-layer signal, calibrated by the layer table	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp tools/layer_table.py
+engine	7bfa736b3	11-23	Layer thresholds: equal-skip allocation, earn mode (every layer starts at 0), debug counters; table tool drops the statistic column	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp tools/layer_table.py
+engine	ed608360b	11-23	Fix: the default publish never copied the router weights to the host, so STRATA_TAIL_WEIGHT read 0 for every pick; live per-layer thresholds and per-layer stand-in budget (opt-in)	include/strata/core/expert_source.hpp include/strata/kernels/elementwise.hpp include/strata/kernels/native_router.hpp serve/layer_maint.py serve/server.py
+engine	0170a408c	11-23	System-driven weight rule is the default (skips STRATA_LAYER_SHARE of the missed tail picks, default 0.5, spread over the layers by the router's own weights); flat STRATA_TAIL_WEIGHT when STRATA_LAYER	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp src/program/generate.cpp
+engine	c39063d2b	11-23	Live thresholds: smoothed, and they settle (no layer moved more than 3% over 6 re-solves: the histogram is fed 1 window in 16 and re-solved every 1024; a move over 10% wakes it)	src/core/expert_source.cpp
+engine	20e4f763d	11-23	Stop asking: once the live thresholds settle nothing is rewritten while they stay within 3%, and the per-layer stand-in budget is pushed to the kernel's configuration only when the thresholds changed 	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	6f6c97618	11-23	Count which missed experts the weight rule skips, per layer (layer-skips.bin beside the histogram, fed and faded like it): what a low-rank copy of the real expert would serve	src/core/expert_source.cpp
+engine	6cd16415c	11-23	Per-layer learning (full by default when on, sample on request), low-rank copy path, stand-in budget from the measured cost, debug counters removed; docs: what the layers settled on and the measured c	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/core/verify.cpp
+engine	e3cf91d7f	11-24	STRATA_LAYER_STATS=1 (opt-in diagnostic): per depth band, how the routed picks were served (VRAM hit / PCIe / CPU exact / skipped), printed every 1024 windows; off by default (one branch per pick)	src/core/expert_source.cpp
+engine	22f967028	11-24	STRATA_CROSS_SWAP=1 (opt-in): the adaptive tier moves VRAM slots between layers, continuously, toward the layers that miss more of what cannot be skipped	include/strata/core/expert_cache.hpp include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	9818c9981	11-24	STRATA_CROSS_SWAP is on by default (=0 turns it off): the maintainer's choice, not a proven A/B	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	9f56e6ebb	11-24	Cross-layer swap: move toward a target and settle; fit-aware pairing; normalised targets	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	f243869f7	11-24	Layout by miss: the cache's slots follow each layer's measured miss share (model agnostic, on by default; STRATA_LAYOUT_BY_MISS=0 off)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	444e4bbff	11-24	Layout weights: save at most once a minute from the cumulative counters (not at the first moment the counters are ready)	src/program/generate.cpp
+engine	db643e0ce	11-24	Double slots (STRATA_DOUBLE_SLOTS=1, opt-in): a big expert that fits no single slot takes two adjacent cold ones, live, with no restart and no change to any offset	include/strata/core/expert_cache.hpp src/core/expert_cache.cpp src/program/generate.cpp
+engine	9279a5e90	11-24	Double slots on by default (STRATA_DOUBLE_SLOTS=0 turns them off); docs row with the measured result and what is not shown	src/program/generate.cpp
+engine	eb8762752	11-24	F-01: a VRAM shrink also evicts a double whose neighbour slot is now past the end, and clears its spill flag; a grow refills an evicted expert only into a free slot it fits (a double is not refilled i	src/program/generate.cpp
+engine	980316ff2	11-24	F-06: the layer capture comment says it is opt-in (STRATA_LAYER_CAPTURE=1), as the code does	src/core/expert_source.cpp
+engine	45094c891	11-24	recheck_gate_test: mode slots clamp to 0..3 (flip is the fourth apply mode); header comment lists flip	include/strata/core/recheck_gate.hpp src/core/recheck_gate_test.cpp
+engine	4092a4a21	11-24	F-07: STRATA_ADAPT_CHECKRES is on only when its value starts with 1 (=0 no longer turns the debug check on)	src/program/generate.cpp
+engine	9a5a15ce4	11-24	F-05: learner state files are written whole or not at all, and a short file is rejected as a whole	src/core/expert_source.cpp
+engine	23e5ff166	11-24	F-05: no fsync on the learner saves (decode-path mutex)	src/core/expert_source.cpp
+engine	ad5831c81	11-24	adaptive swaps: a double slot's second victim is 'taken' for SWAP2, and a guard drops any swap that reuses a victim or finds it not resident	src/program/generate.cpp
+engine	9df0c5766	11-24	ratrod: remove STRATA_GDN_LOOP (+ _K, _LAYERS, _NORM) dead code	include/strata/core/verify.hpp include/strata/kernels/verify_kernels.hpp src/core/verify.cpp src/kernels/cuda/verify_kernels.cu
+engine	4892fc6c7	11-24	ratrod: remove STRATA_PF_GROUP_OVERLAP dead code (prefill)	src/prefill/prefill.cpp
+engine	367d777fd	11-24	ratrod: remove STRATA_PROMO_NETGAIN and STRATA_PROMO_GUESS_MIN (promotion net-gain)	include/strata/core/expert_source.hpp src/core/expert_source.cpp
+engine	c8d673e78	11-24	ratrod: remove STRATA_IO_GATE (read-ahead gate by drive load)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	4289eddcb	11-24	ratrod: remove STRATA_SWAP_GRACE and STRATA_SWAP_COST (swap victim grace, cost-aware swap-in)	src/program/generate.cpp
+engine	d0a58a2f7	11-24	ratrod: remove unused CUDA helpers softplus_f (gdn.cu) and dot8v (fused_gr.cu)	src/kernels/cuda/fused_gr.cu src/kernels/cuda/gdn.cu
+engine	3d28ebbd0	11-24	Settled means quiet: the cross-layer counters sample every 16th window once settled; the layout weights are written only on a real move	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	d6ea24943	11-24	Layout weights from the settled layout, not a compounding miss-factor update	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	bfb9f5ffa	11-27	Learned state files are replaced on Windows too: std::filesystem::rename instead of std::rename (issue #8)	src/core/expert_source.cpp src/core/mtp.cpp src/core/subfit_learn.cpp src/core/verify.cpp src/kernels/cuda/native_router.cu
+engine	3f587e01e	11-27	Layer split: the look-ahead's scratch accessors answer null on any GPU but the one that allocated it (issue #10)	src/kernels/cuda/native_router.cu
+engine	307cc45c7	11-27	A cancelled prompt read no longer drives the end-of-read slot plan; STRATA_RAM_STATS diagnostics (issue #9, from jonotonfoto)	include/strata/core/expert_source.hpp src/core/expert_source.cpp src/program/generate.cpp
+engine	923725274	11-28	K/V streaming: the resolve kernel's miss list is bounded (a write past it was possible), with a one-time warning on the host	src/kernels/cuda/kv_stream.cu
+engine	52e5551b5	11-28	K/V streaming: an overflow is reported in the request it happens in; the resolve epoch cannot overflow	include/strata/kernels/kv_stream.hpp src/kernels/cuda/kv_stream.cu src/program/generate.cpp
+engine	6ead55049	11-28	AMD (HIP) builds again: the look-ahead learner and stand-in code compiled for NVIDIA only	include/strata/core/subfit_rule.hpp include/strata/hip_compat/cuda_runtime.h include/strata/kernels/la_cadence.hpp src/kernels/cuda/native_router.cu
+engine	e90913b11	11-28	AMD gfx906 (MI50, Radeon VII) builds again	CMakeLists.txt include/strata/core/subfit_rule.hpp include/strata/kernels/la_cadence.hpp include/strata/platform/hip_compat/cublas_v2.h include/strata/platform/hip_compat/strata_hip.h
+engine	6ba8fc118	11-28	STRATA_LAYER_STATS=1 also reports every layer (VRAM / PCIe / CPU / skipped, cumulative)	src/core/expert_source.cpp
+engine	078e70f6e	11-28	AMD: the Linux parts of upstream's RX 9060 XT (gfx1200) fix, in HIP builds only	src/core/verify.cpp src/kernels/cuda/native_mmvq.cu src/program/generate.cpp
+serve	6e8596f26	10-10	SPEC 17 (server): strata_standin_floors in a request -> seg / segids / floors keys for the engine; segment token ids from the tokenizer; unchanged without the field	serve/server.py
+serve	5887cb290	10-10	SPEC 17.3: atlas-style signal withdrawn (13.12 decided no atlas); the code fence is not a signal for code; stale fence comment removed from server.py	serve/server.py
+serve	9c2b3d218	10-10	Prefill port 1: solid's disk prompt cache on top of Strata's save/restore - saved after a long read, restored before a request that continues it, also after a restart (23.7 s -> 1.75 s measured)	serve/prompt_cache.py serve/server.py
+serve	e4c3cfdc8	10-11	prompt cache owner-only (dir 700, entries 600, sidecars 600); docs: solid page snapshot 7	serve/prompt_cache.py
+serve	a3333b86e	10-17	web: the Experts-in-VRAM map as square cells (one 32x16 block per layer, tiled 8 across); the answer's footer shows the engine's prompt and decode speeds (the stream's timings), as llama.cpp's page do	serve/web/app.css serve/web/app.js serve/web/index.html
+serve	e6058d21e	10-17	web: live speeds while it runs - under your message the prompt being read, then its read speed; under the answer the tokens so far and the live decode speed	serve/web/app.js
+serve	b6f73c09a	10-18	serve: a thinking-budget wrap-up keeps the engine's whole window, so the next pass is reused	serve/server.py
+serve	13a1a7b96	10-19	serve: the prompt cache's fingerprint leaves out speed-only engine arguments	serve/server.py
+serve	84e271acf	10-19	serve: prompt cache saves on switch, CPU image encoder loads on demand, stale residency files removed	serve/prompt_cache.py serve/server.py setup.py
+serve	4d6b900b5	10-19	serve: a CPU image encoder starts with the first picture without vram_elastic (it needs no VRAM)	serve/server.py
+serve	5a18da509	10-19	serve: the elastic image encoder's start line does not claim VRAM for a CPU encoder	serve/server.py
+serve	8d4e280f3	10-19	serve: prompt cache back to saving after the response (save-on-switch did not work); only 16k+ token reads are saved	serve/prompt_cache.py serve/server.py
+serve	2a4513f01	10-20	serve: prompt cache restores a reasoning model's next turn (turn checkpoint match); length-stopped answers saved	serve/prompt_cache.py serve/server.py
+serve	d0aa072f6	10-20	serve: read the prompt while the user types (warm requests); silent engine QUIT then always killed	serve/prompt_cache.py serve/server.py serve/web/app.js
+serve	7b392a7a5	10-20	web: read a draft typed during an answer as soon as the answer ends	serve/web/app.js
+serve	f41cc6cb8	10-21	prompt cache: entries an older engine build wrote count against the size limit and are dropped first	serve/prompt_cache.py
+serve	c01084982	10-21	web: the header reads HotRod, the page titles Strata HotRod	serve/web/index.html serve/web/monitor.html
+serve	3b632d0aa	10-21	web: HotRod in the header - Hot in red, Rod in blue (lighter shades in the dark theme)	serve/web/components.css serve/web/index.html
+serve	ff3b012dd	10-21	web: HotRod colours from the README logo - HOT a yellow-orange-red flame, ROD cyan-to-blue ice (gradients clipped to the text)	serve/web/components.css
+serve	69aa19f73	10-21	web: Hot </> Rod in the header, as on the logo - a red <, a pale /, a blue >	serve/web/components.css serve/web/index.html
+serve	4974a36ea	10-21	Revert "web: Hot </> Rod in the header, as on the logo - a red <, a pale /, a blue >"	serve/web/components.css serve/web/index.html
+serve	a9f81cf4d	10-22	serve: send the reply's end before the prompt-cache save; Nagle off; faster prefix scan	serve/prompt_cache.py serve/server.py
+serve	c7900d7b9	10-22	serve: the API monitor appends streamed text as pieces, joined when read	serve/server.py
+serve	d97b81b34	10-22	serve fixes from a correctness review: an image-job deadlock, errors inside streams, Windows cleanup	serve/images.py serve/prompt_cache.py serve/server.py
+serve	c77b9f227	10-24	web: a white / between Hot and Rod in the header, as on the tab icon (a thin dark edge on the light theme)	serve/web/components.css serve/web/index.html
+serve	1009f8480	10-24	monitor: the timeline switch is written in place (no rename, no truncation) and a failed write answers 503 (from 61f3b552)	serve/server.py
+serve	49ffed15f	10-25	server: drop a client that stops reading or sending for 60 s (CLIENT_TIMEOUT_S)	serve/server.py
+serve	b3e780881	10-30	Monitor: the decode timeline is off until Record (config "timeline": true: on from the start)	serve/server.py
+serve	c6a65ede9	10-31	serve: a blank or null config env value means the engine's default (the variable is dropped, an inherited one too)	serve/server.py
+serve	c5fbada14	11-01	web: the generating bar on a log scale of max_tokens (the rest of the context when no cap is sent): fast at first, full at the total	serve/web/app.js
+serve	25d7938eb	11-07	server: the client timeout is the config's "client_timeout_s", default 600 s (was a fixed 60 s)	serve/server.py
+serve	a29a1bd51	11-04	port of upstream 8181522f1: Pillow 13.0.0 on Python 3.11+ and a picture format allowlist	serve/server.py
+serve	8a93614ed	11-07	port of upstream 9aea047ee (server part): an ERR ends the request, a trailing DONE of it is dropped	serve/server.py
+serve	c4364340a	11-07	port of upstream a8767488c: a request that ended without its end event ends the engine only if it is still its process and nobody has the turn	serve/server.py
+serve	6981ee68e	11-07	port of upstream 74f390538: the error of a request that ended without an answer says the next request restarts the engine only where it really was ended	serve/server.py
+serve	cfdeebf2d	11-07	port of upstream 0d922698f: a failed engine start uses its own process handle	serve/server.py
+serve	500a4fa42	11-07	port of upstream b3c633868 (server part): engine output with a non-UTF-8 byte is read; a refused batch admission is an error row	serve/server.py
+serve	901a2f0dc	11-07	port of upstream f1fd753de (server part): a request waiting for the control lines does not miss a wake-up	serve/server.py
+serve	9355918d7	11-07	port of upstream 43f32b304 (server part): only a one-token end marker is a stop id	serve/server.py
+serve	fc6c23cc3	11-07	serve: start_exit_note takes the engine path its caller passes (a failed start raised TypeError instead of reporting why; 5 server tests)	serve/server.py
+serve	602b130d2	11-08	prompt cache: save a conversation before a switch, latest save per conversation, fingerprint without binary size/mtime, age limit	serve/prompt_cache.py serve/server.py
+serve	1bb182c8a	11-09	serve/server.py: import prompt_cache as the serve package (python -c 'import serve.server' from the repo root failed: the bare import ran before serve/ was on the path)	serve/server.py
+serve	8a21d150d	11-09	serve/server.py: import prompt_cache as the serve package (python -c 'import serve.server' from the repo root failed: the bare import ran before serve/ was on the path)	serve/server.py
+serve	0d9f4ce49	11-21	server: a solo request is moved into a slot only for a waiter that fits one; "parallel_context" sets the slot size (the user decides)	serve/server.py
+serve	4a5a07d89	11-22	serve: Inkling 2 on HotRod's own server (serve/inkling.py: segment rewriter ahead of OutputParser, template conversion, stop marker) + tests	serve/frontend.py serve/server.py
+serve	acb434a95	11-23	Low-rank copy sidecar, first half (offline + idle job, opt-in STRATA_LOWRANK=1): tools/lowrank_fit.py fits data-aware 4-bit copies of the most-skipped experts into lowrank.bin; serve/lowrank_maint.py 	serve/lowrank_maint.py serve/server.py tools/lowrank_fit.py
+serve	815dbbf43	11-24	serve: every engine stdin write goes through the write lock (F-04)	serve/server.py
+serve	ac0c41ea4	11-24	config files that hold the API key are written 0600 (S-02)	serve/runconfig.py setup.py
+serve	2f9d62ca8	11-24	max_tokens 1e400 (inf) is a 400, not an uncaught OverflowError (S-03)	serve/server.py
+serve	f39cbfa58	11-24	timeline switch file: open without following a symlink, 0600 (S-04, TIMELINE_CTL only)	serve/server.py
+setup-build	a08653afe	10-10	SPEC 20: T11 and T13 default settings stand; rebalanced profile HumanEval 28/30 with the usual artefact rate; ledger status; optional data/expert-profile-b25.bin	data/expert-profile-b25.bin
+setup-build	c23c618b0	10-19	README: speeds as measured, first ask and repeats apart; setup writes the measured stand-in settings for IQ3_S	setup.py
+setup-build	7cdd0d3db	10-19	setup: IQ3_S prompt chunks up to 16384 tokens (--prefill auto:16384)	setup.py
+setup-build	696a35d09	10-19	setup: IQ3_S keeps a 10 GiB unpinned RAM tier of the most-used experts (--resident-budget-gib 10)	setup.py
+setup-build	bf7130613	10-19	setup: IQ3_S RAM tier 10 GiB -> a token 1 GiB; the self-adjusting page cache holds decode's experts	setup.py
+setup-build	9162cddbe	10-19	setup: no RAM tier for IQ3_S - the page cache is the expert tier	setup.py
+setup-build	6ccc80972	10-20	stand-ins: rank 1 may take a stand-in within 1 logit by default (E1), rank 0 exact; docs for the settings and the margin ladder	setup.py
+setup-build	3e1c16956	10-20	stand-ins: r01any is the default - ranks 0 and 1 take a stand-in only within 1 logit (any tier)	setup.py
+setup-build	f67780c08	10-20	stand-ins: default back to E1 - rank 0 always exact, rank 1 within 1 logit	setup.py
+setup-build	63f36b058	10-21	stand-ins: rank 2 takes a stand-in only within 1 logit by default	setup.py
+setup-build	cf94822b7	10-22	setup fixes from an installer review	setup.py
+setup-build	c5d414718	10-24	gitignore: data/expert-predictor/ (the downloaded predictor tar and the converted la_model.bin)	.gitignore
+setup-build	880d91fea	10-24	gitignore: learned predictor files (per model fingerprint) stay local	.gitignore
+setup-build	27be75ba0	10-19	bench: hotrod_kernel_ab, byte-exact A/B of the three hot-rod kernel switches	CMakeLists.txt
+setup-build	952c0f8ed	10-25	setup: download the learned look-ahead's trained state for Qwen3.8-Flash-Next IQ3_S (GitHub release predictor-qwen38-iq3s-v1, SHA-256 checked; a PC's own learned file is kept)	setup.py
+setup-build	14c1fb17f	10-25	setup: the learned look-ahead file's SHA-256 (the previous commit left the placeholder)	setup.py
+setup-build	fc5c3107e	10-30	data/expert-profile.bin: the rank-weighted placement from today's routing (tools/placement/solve.py), the default	data/expert-profile.bin
+setup-build	d6890950b	10-30	setup: the learned look-ahead v2 (predictor-qwen38-iq3s-v2), trained with the rank-weighted loss	setup.py
+setup-build	742f49ae0	11-04	Update LICENSE	LICENSE
+setup-build	e85d6ac42	11-08	setup: Hot Rod installs no longer pass --pcie-frac 0, so the PCIe balance (STRATA_PCIE_BALANCE, on by default) runs: 34.3 vs 31.5 tok/s at 60-120K prompts on the RTX 3060 PC	setup.py
+setup-build	075732b18	11-13	install: a clean Rocky Linux 9 box stopped at the first step (Python 3.9); say what the install needs and what was tested	setup.sh
+setup-build	66d64ae0e	11-22	inkling2: CPU ops for layer visit 0, matching the float64 reference's seams (M2a)	CMakeLists.txt
+setup-build	a4493424f	11-22	inkling2: REUSE check 1 - the engine's GDN conv kernel (gdn_conv_step) runs Inkling's static short convs as it is	CMakeLists.txt
+setup-build	083dca407	11-22	inkling2: REUSE check 2 - the engine's NVFP4 kernel (iq_mmvq type 40, Edge0's) runs Inkling's NVFP4 experts as it is	CMakeLists.txt
+setup-build	98b374b2e	11-22	inkling2: the router, hand-ported from the DeepSeek branch's biased top-k, matches the reference's picks	CMakeLists.txt
+setup-build	e727feb76	11-22	dsv41: build the brought-over components' tests (CMake); lalearn_test follows post_launch's mask argument	CMakeLists.txt
+setup-build	47390a26d	11-22	inkling2: the GPU engine runs Inkling-2-Mini end to end on our engine's kernels (F2 of docs/INKLING-PORT.md)	CMakeLists.txt
+setup-build	4e104035d	11-22	inkling2: DSpark drafter (mtp.safetensors), taps, conv rollback, speculative greedy serving with Qwen's DraftPolicy / OnlineTuner / min-p rule; exact, opt-in; measured	CMakeLists.txt
+setup-build	c7e9cd954	11-22	setup and README: the Qwen3.8 IQ3_S learned look-ahead is the v3 release (SHA-256 checked against the downloaded file)	setup.py
+setup-build	57fb654fa	11-23	Untrack the local serve-config backups (strata-iq3_s.json.bak*) and ignore them	.gitignore strata-iq3_s.json.bak strata-iq3_s.json.bak-20261101-before-nolimits strata-iq3_s.json.bak-20261101-before-pinsegs strata-iq3_s.json.bak-20261107-before-pcie-balance
+setup-build	5b062a341	11-24	docker: the run example publishes on this PC only (127.0.0.1:8080)	Dockerfile
+setup-build	2232737e9	11-24	S-02 follow-up: write_config removes its temp file when the write fails; the full-disk test injects at the write that really happens	setup.py
+setup-build	e4cc07cfc	11-28	setup: the Hot Rod settings for AMD cards too (Qwen3.8-Flash-Next IQ3_S), as on NVIDIA	setup.py
+sycl-only	2eb34c23d	10-22	sycl: port today's engine bug fixes to the SYCL copies	
+test-only	2de5d5d6d	10-25	README: the published learned look-ahead for Qwen3.8 IQ3_S and its setup download; tests for the download	
+test-only	c3f29d8b1	11-09	subfit_samples: round trip at distinct layers with distinct non-zero x, y_s, y_e (a swap or zeroed field fails)	
+test-only	9ce8e9904	11-09	serve/test_timeline.py: the snapshot is a valid v 2 chunk; the stale check ages the file before the read (the rows are out of the window: no rows), a fresh chunk shows its rows	
+inkling-edge0-only	dd98c62dd	11-15	tools/predictor: the Edge0-145B expert predictor study (trace driver, router extraction, unified-predictor ablation, stand-in vs router-bias simulation)	
+inkling-edge0-only	88f675643	11-15	tools/predictor: online-learning study on the Edge0 trace: a rank-8 MSE-loss correction is already the best learner; the engine's look-ahead learner is that family	
+inkling-edge0-only	a8d9d2a82	11-22	inkling2: CPU layer visits 0-17 (prelude + the core's first pass) match the reference's seams, chained	
+inkling-edge0-only	4949f0637	11-22	inkling2: the whole looped model in plain C++ (CPU) matches the reference: 48 visits, log-probabilities, top-1	
+inkling-edge0-only	b4103a578	11-22	docs: INKLING-PORT - the Qwen / Edge0 concepts the Inkling engine will reuse, and the loop's expert overlap (measured)	
+inkling-edge0-only	ed9a8a326	11-22	inkling2: a phase profiler and a VRAM-residency measurement for the GPU engine; Maya's decode path traced against ours	
+inkling-edge0-only	c928d4f31	11-22	inkling2 test: STRATA_INKLING2_BENCH engine-only timing (cold/warm); docs: the engine is compute-bound at ~39 ms, so prefetch cannot pay yet	
+inkling-edge0-only	2f238e242	11-22	inkling2 engine: run on an explicit stream (the legacy wrappers device-sync per launch on nullptr: ~371 syncs a token); nsys breakdown in the port doc	
+inkling-edge0-only	d7fbd18a6	11-22	inkling2 engine: spin-wait for the router picks (switchable); ledger	
+inkling-edge0-only	e72b50d2d	11-22	inkling2: block forward (step_block), bit-identical to single steps, with a check	
+inkling-edge0-only	56d880745	11-22	inkling2: batched dense/attention block path (bit-identical), 49 tok/s in blocks of 8; server reads prompts in blocks	
+inkling-edge0-only	8e06c1430	11-22	inkling2: sampled speculation through the pipeline's sample_tokens_spec (probabilistic acceptance); distribution and speed measured	
+inkling-edge0-only	c19bf0e8d	11-22	inkling2 serve: the pipeline's STRATA_SPEC_PROB and STRATA_SPEC_MIN_TEMP choose sampled speculation; the drafter stays off unless STRATA_INKLING2_DRAFT is set	
+inkling-edge0-only	8ead12856	11-22	inkling2: STRATA_MOE_DEPTH multi-visit look-ahead (crude predictor): depth 1 +3%, deeper loses to the PCIe ceiling	

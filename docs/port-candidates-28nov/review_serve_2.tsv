@@ -1,0 +1,65 @@
+77b8d4505	linkbench SPEC bench tables	HOUSEKEEPING	tools/linkbench/bench_table.py table script and SPEC.md text only; test/measurement tooling	-
+43b0ef37e	linkbench SPEC tracker tests	HOUSEKEEPING	tools/linkbench bench.py floors and seg_probe.py check; test-only	-
+a8914cf6f	linkbench SPEC bench tables	HOUSEKEEPING	bench_table.py and SPEC.md notes; test/measurement tooling	-
+d7dc4b6d2	linkbench SPEC tracker tests	HOUSEKEEPING	stat: seg_probe.py and SPEC.md only (no engine file in this commit); test-only	-
+d0651db5f	linkbench reply capture	HOUSEKEEPING	tools/linkbench/bench.py keeps the full reply for the harness; test-only	-
+d224dab85	linkbench SPEC bench tables	HOUSEKEEPING	tools/linkbench/s17_table.py (new table script) and SPEC.md; test-only	-
+b446aa3d2	linkbench artefact scan	HOUSEKEEPING	tools/linkbench/artefacts.py scans saved answers (test-only); SPEC.md note	-
+7f15c9efd	linkbench prefill probe	HOUSEKEEPING	tools/linkbench/prefill_probe.py (measurement script, 46 lines)	-
+c82f78388	linkbench strata_ab parser	HOUSEKEEPING	tools/linkbench/strata_ab.py result parsing in the A/B harness; test-only	-
+aaca05d1d	sysim decode simulator and read-ahead model	HOUSEKEEPING	tools/sysim and tools/predictor simulators only; commit says the models are calibrated to docs, not measurements; DS has no tools/sysim	-
+eb06241ea	sysim seeds and guess threads	HOUSEKEEPING	tools/sysim/sysim.py simulator parameters; model-only	-
+4ccd24f1f	pt_reader bounds check	NA	tools/predictor/pt_reader.py reads torch .pt predictor files exported for Qwen's look-ahead; DS has no tools/predictor and no pt_reader (grep tools serve: none); DS learned state is written by its own ds4_lalearn.cu	-
+d3075ef94	promote_check fixes	HOUSEKEEPING	tools/predictor/promote_check.py offline replay of a Qwen router trace; tool-only	-
+ced761099	NEXT-STEPS and perf-ideas docs	HOUSEKEEPING	docs/NEXT-STEPS-2026-10-22.md, docs/perf-ideas.md, simulator trace html/json	-
+da378e03c	predictor lr and margin sweep	HOUSEKEEPING	offline .out results and pred_mse_all.py replay; the published-base finding (d=1 91.8 vs learned 85.6, Qwen traces) concerns a shipped base, which DS does not ship (docs/HOTROD-DSV41-PORT.md: learned on your PC)	-
+450bcbab8	predictor prefill and cross-request learning	CANDIDATE	UNSURE: prefill-time learning is not in DS; leads 1/2/4 are HAVE (ds4_lalearn.cu), cross-request state is kept (<pack>/hotrod-predictor.bin)	speed; offline replay on Qwen traces only (no engine tok/s): decode-only 76.5, +prefill 77.7 (d=2, lo3); frozen on later requests 71.3 vs 61.4 (commit text); size medium
+c5f1d87c1	rank-weighted expert placement (solver)	CANDIDATE	DS tools/make_profile.py rank_profile() ranks pairs by plain counts (no rank weight: grep rank in make_profile finds none); DS has no held-out placement scorer	speed; commit (Qwen, 30 Oct, held-out trace): exact-rank SSD picks 40.6% (9 Oct profile), 20.3% plain counts, 18.8% rank-weighted beta 0.25; size small
+62e69c9b9	FEATURES reference doc generator	HOUSEKEEPING	docs/FEATURES-qwen.md and tools/features_ref.py; DS already has tools/features_ref.py and docs/FEATURES-deepseek.md	-
+31db99611	substitute fit learner	CANDIDATE	DS has only the per-pair scalar (DS4_STANDIN_LEARN, ds4_model.cu, docs/FEATURES-deepseek.md, untested); grep ridge/nudge in src/dsv41: none; no rank-16 nudge, no oracle candidates, no offline fit tool	quality; SPEC-substitute-fit.md (8 Nov, 120 pairs, Qwen): stand-in error 1.27 as is, 0.99 after the best scalar; size medium
+c969216c0	substitute fit learner	CANDIDATE	same DS gap as 31db99611 (no subfit tool in DS)	usability (dumps the first N stored records for checking); size small
+23df84228	substitute fit learner	CANDIDATE	same DS gap as 31db99611 (no subfit tool in DS)	reliability (zero y_e segfaulted the analysis); size small
+d67a0a6d4	substitute fit learner	CANDIDATE	same DS gap as 31db99611 (no subfit tool in DS)	reliability (tag-2 probe without ys segfaulted); size small
+bfc274bd0	calibration feature step	CANDIDATE	DS tools/calibrate.py (docstring lines 1-30) measures only engine arguments (pcie-frac, spec-min-p, pool-workers, adapt-*, prefill-pipe); no feature on/off step (grep stand/mask/tail: none); DS setup.py:10253 asks whether to tune, it does not run by default. Later main commit 2185121db (online tuner) not reviewed here	speed; commit: video review on a 24 GB card decode 103 -> 87 tok/s with defaults fitted to a 12 GB card; size large
+88b35a26e	calibration opt-in switches measured on/off	CANDIDATE	DS calibrate.py has no opt-in switch step (grep OPT_IN: none)	speed; commit: STRATA_POOL_DEP on 3060 15.4/19.7/23.1/15.9 off vs 16.8/18.8/23.5/16.3 on (tie; the switch stays opt-in); size medium
+5336e50a5	calibration default arm measured at both ends	CANDIDATE	DS calibrate.py restart series (sweep at line 273, restart at 449) measures the default once	reliability; commit: first real run expert tier read 19.1 tok/s first vs 26.3 / 24.6 later (order drift); size small
+fd6f1af18	calibration final arbiter	CANDIDATE	DS calibrate.py has no final check (grep arbiter/final: none)	reliability; commit: a calibrated set decoded 13.6/15.6/17.0/9.8 vs product defaults 15.3/20.6/24.8/14.8 on the 3060 (about -25%); size small
+f2ca48756	calibration close waits for killed engine	CANDIDATE	DS tools/calibrate.py:487-496 close(): proc.wait(60) then proc.kill() without waiting for the exit	reliability; commit: a second engine overlapped a dying one and the 29 GB scope killed it (exit 143); size small
+4f607b5f5	calibration progress line text	HOUSEKEEPING	one-line progress message change in tools/calibrate.py	-
+0e45d4d50	calibration final arbiter	CANDIDATE	DS calibrate.py has no final check (see fd6f1af18)	reliability; commit: a set won +12% on three short prompts but tied on the 13.5K-token document; check now three alternated rounds plus a 3,000-token prompt; size small
+f44c2ad2b	upstream_triage.py	HOUSEKEEPING	tools/upstream_triage.py read-only sort of upstream commits; dev tool	-
+e1d7e8d62	one online-learning study script	HOUSEKEEPING	tools/predictor/pred_online.py merged with the Edge0 copy; study tool; DS has no tools/predictor	-
+2765b7dec	strata_bench port before use	HAVE	DS tools/strata_bench.py:1066-1067 defines port before server_base() (same fix already present)	-
+a08653afe	SPEC 20 and expert-profile-b25 data	HOUSEKEEPING	data/expert-profile-b25.bin and SPEC.md notes (Qwen profile data)	-
+c23c618b0	README and IQ3_S measured settings	NA	setup.py writes Qwen IQ3_S env (stand-ins 2-9, elastic KV, --pcie-frac 0): Qwen config values; DS setup writes its own DS4_ settings	-
+7cdd0d3db	IQ3_S prompt chunks 16384	HAVE	DS setup.py:8233 dsv41_prefill_chunk_args returns 16384 when pool >= 96 GB else 8192 (passed as --prefill-chunk at setup.py:8576)	-
+696a35d09	IQ3_S 10 GiB RAM tier	SUPERSEDED	9162cddbe (no RAM tier: the page cache is the expert tier); also bf7130613 (1 GiB)	-
+bf7130613	IQ3_S 1 GiB RAM tier	SUPERSEDED	9162cddbe (no RAM tier: the page cache is the expert tier)	-
+9162cddbe	no RAM tier, page cache as expert tier	HAVE	DS ds4_model.hpp:39-40 (mmap_experts -1 auto: the page cache keeps what fits), ds4_os.hpp:81-96 (O_DIRECT reads), ds4_pool.hpp:141-153 (buffered when cached, direct otherwise)	-
+6ccc80972	IQ3_S stand-in rank 1 within 1 logit, RAM_FLOOR=1	SUPERSEDED	63f36b058 (rank rule); f67780c08 reverted the rank 0 setting; main no longer writes STRATA_ROUTE_RAM_FLOOR (Edge0 setup.py:2370-2374: r01any leaked at 94K)	-
+3e1c16956	stand-in r01any default (ranks 0-1 within 1 logit)	SUPERSEDED	f67780c08 (reverted: rank 0 exact again; r01any leaked a chat-template token at 94K)	-
+f67780c08	stand-in default back to E1	SUPERSEDED	63f36b058 (rank 2 rule and ranks 3-9 setting replace the rank-1 edge default)	-
+63f36b058	stand-in rank 2 within 1 logit, ranks 3-9 any	HAVE	DS ds4_model.cu:1126-1128 and 3872-3873 (STRATA_ROUTE_RESIDENT_RANKS floor 3, EDGE 1); DS is stricter: from the floor on, weight x logit gap must be within STRATA_ROUTE_BUDGET (0.1), Qwen takes any stand-in	-
+cf94822b7	installer review fixes	CANDIDATE	DS setup.py:6228-6244 move_into has no skip for a destination inside its source; DS root *.bat (START-HERE, SETUP, UPDATE, BENCH) have no chcp 65001 (grep: none). HAVE parts: write_config temp file (setup.py:6410-6424), --gguf-dir copies never deleted (setup.py:3196)	reliability; size small
+c5d414718	gitignore predictor tar	HOUSEKEEPING	.gitignore line only	-
+880d91fea	gitignore learned predictor files	HOUSEKEEPING	.gitignore lines only	-
+27be75ba0	hotrod_kernel_ab byte-exact A/B	HOUSEKEEPING	bench/micro/hotrod_kernel_ab.cpp and .sh with a CMake target; test-only for Qwen kernels	-
+952c0f8ed	download learned look-ahead for IQ3_S	SUPERSEDED	bfc274bd0 (no download of a trained look-ahead state; HOTROD_PREDICTOR_DOWNLOAD=1 keeps the old path)	-
+14c1fb17f	learned look-ahead SHA-256	SUPERSEDED	bfc274bd0 (no download of a trained look-ahead state)	-
+fc5c3107e	expert-profile.bin rank-weighted default	CANDIDATE	DS profile is plain counts (tools/make_profile.py); the shipped data/expert-profile.bin is Qwen's file and not reusable as is	speed; commit: Qwen 8095 at 131K, alternated twice, mean +7.5%, SSD wait -45% / -16%; held-out exact-rank SSD picks 40.6% -> 18.8%; size small
+d6890950b	look-ahead v2 trained with exact_w 4	HAVE	DS ds4_lalearn.cu:154, 225-226, 384 (STRATA_LA_EXACT_W, default 1 = off); DS docs list it as opt-in. Qwen v2 +6% at w=4 (131K, alternated, commit); DS default not changed	-
+742f49ae0	LICENSE breadcrumb	HOUSEKEEPING	LICENSE one line	-
+e85d6ac42	Hot Rod installs no longer pass --pcie-frac 0	HAVE	DS4_PCIE_BALANCE exists: ds4_model.cu:1204 (opt-in with the ring and RAM store), ds4_kernels.cu:1865; default off, no DS measurement in the docs. Qwen: 34.3 vs 31.5 tok/s at 60-120K prompts on 3060 (commit)	-
+075732b18	Rocky Linux 9 Python 3.9 install	CANDIDATE	DS setup.sh:33 looks only for python3 and python; no python3.10-3.13 name search; the dnf branch installs python3 (setup.sh:57), which upgrades 3.9 on Rocky 9	reliability; size small
+66d64ae0e	inkling2 CPU ops (layer visit 0)	NA	Inkling-2-Mini model ops and its float64 oracle; not a DeepSeek feature	-
+a4493424f	REUSE check: GDN conv for Inkling short convs	NA	Inkling static short convs; DS has no GDN/DeltaNet layers (grep src/dsv41: none)	-
+083dca407	REUSE check: NVFP4 kernel for Inkling experts	NA	Inkling's NVFP4 experts; DS experts are IQ2_XXS/IQ1_M/MXFP8 (docs/HOTROD-DSV41-PORT.md)	-
+98b374b2e	Inkling router hand-ported from DS biased top-k	HAVE	DS route kernel src/dsv41/ds4_kernels.cu (selection bias; the lowest-not-yet-picked fallback at lines 599-606 covers the repeat case the commit fixes)	-
+e727feb76	dsv41 component tests in CMake	HOUSEKEEPING	CMakeLists.txt test targets and tests/dsv41/lalearn_test.cu argument fix; test-only	-
+47390a26d	Inkling-2-Mini GPU engine	NA	Inkling-2-Mini engine (48 visits, NVFP4/Q8_0 experts); separate model, not DS	-
+4e104035d	Inkling DSpark drafter and draft policy	CANDIDATE	UNSURE: live-tuned draft confidence (Qwen DraftPolicy / OnlineTuner / min-p); DS has DSpark with a fixed confidence threshold (ds4_model.hpp:56 dspark_conf 0.5; setup.py:8576 --dspark-conf 0.65); grep DraftPolicy/OnlineTuner in DS: none	speed; no number in the commit (subject says measured); size medium
+c7e9cd954	v3 learned look-ahead release SHA	NA	Qwen3.8 IQ3_S release artefact and its download path (HOTROD_PREDICTOR_DOWNLOAD=1 only); DS learns on its own PC	-
+57fb654fa	untrack serve-config backups	HOUSEKEEPING	.gitignore and untracking of *.json.bak files; repo hygiene	-
+5b062a341	docker example binds 127.0.0.1	HAVE	DS Dockerfile:10 already publishes -p 127.0.0.1:8080:8080	-
+2232737e9	write_config temp file removed on failure	HAVE	DS setup.py:6410-6424 (tmp unlink on BaseException; os.open 0600)	-
+e4cc07cfc	Hot Rod settings for AMD cards	NA	Qwen IQ3_S Hot Rod settings written for AMD (commit: measured on NVIDIA only); DS HIP path not measured here	-

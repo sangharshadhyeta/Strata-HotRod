@@ -1,0 +1,66 @@
+6e8596f26	stand-in floor per request	CANDIDATE	DS has only a global floor from env STRATA_ROUTE_RESIDENT_RANKS (src/dsv41/ds4_model.cu:3872, 4524); no strata_standin_floors / strata_seg / segids in serve/server.py or src/dsv41 (grep)	speed; measured on Qwen 10 Oct (45d29cb21): answers read to the end correct at ranks 6-9, +50-150% speed; size medium (per-segment floors in DS router kernel and a segment tracker)
+5887cb290	stand-in floor per request	HOUSEKEEPING	comment and SPEC change only (serve/server.py comment lines); the mechanism is in 6e8596f26	-
+9c2b3d218	disk prompt cache	CANDIDATE	no prompt cache module in DS (no serve/prompt_cache.py; grep prompt_cache finds only responses/prometheus/tools); DS has explicit SAVE/RESTORE only (serve/server.py:2560 session_file, 4625-4670 session endpoint) and the in-RAM conversation cache (server.py:869)	speed; Qwen 10 Oct: 23.7 s -> 1.75 s after a restart (commit msg); size medium
+e4c3cfdc8	disk prompt cache	CANDIDATE	as 9c2b3d218: no disk prompt cache files in DS, so no owner-only modes either	security (once a disk cache exists); size small
+a3333b86e	web speed readouts	CANDIDATE	square Experts-in-VRAM cells already in DS (serve/web/app.js:421-425); the footer's engine prompt/decode speeds from the stream timings are not (no 'timings' use in serve/web/app.js)	usability; size small
+e6058d21e	web live speeds	HAVE	serve/web/app.js:1611-1625 (read and decode speed while running), 791-818 (live metrics)	-
+b6f73c09a	thinking budget wrap-up reuse	CANDIDATE	UNSURE: DS wrap-up at serve/server.py:6158-6165 sends REASONING_WRAP_UP with no tail-token take-over after STOP (no tail_ids in serve/); DS KV may rewind, so the cost may differ from Qwen's recurrent state	speed; Qwen 18 Oct: 2,273 tokens re-read (~15 s) before the fix, 2,363 of 2,382 reused after (commit msg); size small
+13a1a7b96	disk prompt cache	CANDIDATE	as 9c2b3d218: no disk prompt cache fingerprint in DS	speed; 19 Oct: 95 of 488 long prompts re-read from scratch after tuning restarts (commit msg); size small
+84e271acf	disk prompt cache	SUPERSEDED	save-on-switch part reverted by 8d4e280f3 (its msg: save-on-switch never saved). Residency-file cleanup is HAVE (serve/server.py:3768-3773); CPU elastic image encoder part is NA (see 4d6b900b5)	SUPERSEDED by 8d4e280f3
+4d6b900b5	CPU image encoder elastic start	NA	DS pictures use the engine's own tower (serve/server.py:9650-9656, DsPictures, no separate encoder process); the vision section's elastic start (server.py:9552-9562) is for the Qwen mmproj encoder only	-
+5a18da509	CPU image encoder elastic start	NA	start-line text for the separate encoder; DS has no separate encoder for DeepSeek (see 4d6b900b5)	-
+8d4e280f3	disk prompt cache	CANDIDATE	as 9c2b3d218: no disk save after the response, no min_read rule in DS	speed; 19 Oct: only reads whose re-read costs 25+ s are written, so short reads stop costing drive writes (commit msg); size small
+2a4513f01	disk prompt cache	CANDIDATE	DS has a turn checkpoint in the slot path (serve/server.py:2263 TURN_ID, 2295 held prefix) but no disk entry that matches at the turn checkpoint	speed; Qwen 20 Oct: a 45k-token conversation's next turn 65.4 s -> 2.4 s (commit msg); size small
+d0aa072f6	warm prefill read	HAVE	warm reads: serve/server.py:5734 warm(), 7830 and 7903 (/v1/prefill, strata_prefill), 9755 prefill_warm; silent engine end QUIT then kill at server.py:2544-2571 and 2657-2671	-
+7b392a7a5	warm prefill read	HAVE	serve/web/app.js:1717 scheduleWarm(0) at answer end; warmDraft at 1574	-
+f41cc6cb8	disk prompt cache	CANDIDATE	as 9c2b3d218: no disk entries in DS, so no size-limit trim of old-build entries	reliability; Qwen 21 Oct: 83 GB and 116 stale entries on a drive with 9.8 GB free (commit msg); size small
+c01084982	HotRod header branding	HOUSEKEEPING	header and title text only; DS page already titled Strata HotRod (serve/web/index.html:6)	-
+3b632d0aa	HotRod header branding	HOUSEKEEPING	header colour styling only (components.css); no behaviour	-
+ff3b012dd	HotRod header branding	HOUSEKEEPING	header colour styling only (components.css); no behaviour	-
+69aa19f73	HotRod header branding	HOUSEKEEPING	header markup and styling only; reverted by 4974a36ea	-
+4974a36ea	HotRod header branding	HOUSEKEEPING	revert of 69aa19f73; cosmetic	-
+a9f81cf4d	disk prompt cache	CANDIDATE	Nagle off is HAVE (serve/server.py:7127 disable_nagle_algorithm); the reply-end-before-save thread and the prefix scan (PromptCache._prefix_len) are not in DS (no prompt cache)	speed; Qwen 22 Oct: 60K-token prefix scan 1.86 -> 0.47 ms (commit msg); size small
+c7900d7b9	API monitor append	CANDIDATE	DS appends streamed text by concatenation capped by a 256 KiB slice under status_lock (serve/server.py:8214-8216)	speed; Qwen box 22 Oct: lock time 650 ms -> 19 ms over an 80,000-token answer (commit msg); size small
+d97b81b34	image job control lines	CANDIDATE	DS image job holds the control lines while it waits for live_reqs to clear (serve/images.py:376-384); the fix gives them back between checks and waits for the slot table (_slots_idle). Other parts checked: mid-stream error events HAVE (serve/server.py:8309, 8421, 8553), psutil pid check HAVE (3711-3712), web path names HAVE (serve/webfiles.py regex), responses hosted tool names HAVE (serve/responses.py:33). Not checked: conversation-cache log lock	reliability (deadlock with parallel requests, test_image_turn_parallel fails before the fix); size small
+c77b9f227	HotRod header branding	HOUSEKEEPING	header separator styling only (components.css, index.html); no behaviour	-
+1009f8480	timeline control file	HAVE	in-place one-byte switch: serve/server.py:3812-3821; 503 answer on a failed write not checked	-
+49ffed15f	client timeout	HAVE	serve/server.py:279 CLIENT_TIMEOUT_S = 600.0; socket timeout at 7128	-
+b3e780881	timeline control file	HAVE	serve/server.py:3985 set_timeline(cfg.get("timeline") is True): off until asked	-
+c6a65ede9	blank env value	HAVE	serve/server.py:3973-3975 blank or null env value pops the variable	-
+c5fbada14	web generating bar	HAVE	serve/web/app.js:794-796 log-scale bar on max_tokens	-
+25d7938eb	client timeout	HAVE	serve/server.py:3196-3203 client_timeout_s() from the config	-
+a29a1bd51	picture format allowlist	HAVE	serve/ds_pictures.py:22 PICTURE_FORMATS, used at serve/server.py:2989 and 3009	-
+8a93614ed	trailing DONE after ERR	HAVE	serve/server.py:2524 _swallow_trailing_done, called at 2442	-
+c4364340a	ended without end event	CANDIDATE	DS has no answered_done, no end_engine_if_unchanged (grep finds none in serve/server.py); a run that stops without a done event is not answered as an error there	reliability (a silent empty answer, upstream #3961); size small
+6981ee68e	died note restart wording	CANDIDATE	DS always words the error as 'the next request restarts it' (serve/server.py:7972, 8310); no restarts flag or died_note()	reliability (wrong advice to the client); size small
+cfdeebf2d	failed start process handle	HAVE	serve/server.py:1111 proc = self.proc (#4792), used through the start failure path	-
+500a4fa42	non-UTF-8 output and admission row	HAVE	errors="replace" on the engine stdout (serve/server.py:1104) and the encoder (2878); refused admission handled as #3040 (server.py:5852 admission_rejected)	-
+901a2f0dc	control-line wake-up	HAVE	serve/server.py:1846-1849 eligibility re-read under slot_cv before the wait (same #4738 approach)	-
+9355918d7	one-token stop ids	HAVE	serve/server.py:4182-4196 end_token_ids keeps only one-token markers	-
+fc6c23cc3	start exit note path	HAVE	serve/server.py:642 start_exit_note(rc, exe), call at 1180	-
+602b130d2	disk prompt cache	CANDIDATE	as 9c2b3d218: no save before a switch, no latest-per-conversation rule, no age limit in DS	speed (save before a switch; a changed prompt is not saved under old tokens); size medium
+1bb182c8a	disk prompt cache	NA	the import fix is for serve/prompt_cache.py, which DS does not have	-
+8a21d150d	disk prompt cache	NA	same commit message as 1bb182c8a; the module it fixes is absent in DS	-
+0d9f4ce49	solo request demotion	CANDIDATE	DS others() returns self.waiting > 0 (serve/server.py:1958-1960): any waiter moves a solo request into a slot; no per-waiter fit check; no parallel_context key in DS serve/	speed (a solo request finishes at full speed); size small
+4a5a07d89	Inkling 2 template rewriter	NA	segment rewriter and template for the Inkling 2 model family (serve/inkling.py); DS serves family deepseek41 only (serve/server.py:9640-9656) and has no inkling module	-
+acb434a95	low-rank copies	CANDIDATE	UNSURE: no lowrank code in DS (grep serve/, tools/, src/dsv41 finds none); on main only this first half is present (git log), with no measurement in the commit (opt-in STRATA_LOWRANK=1)	speed; size large
+815dbbf43	engine stdin write lock	HAVE	_write_line under wlock at serve/server.py:1561-1571, lock made at 1065-1068	-
+ac0c41ea4	owner-only config	HAVE	serve/runconfig.py:176-179 and setup.py:6413-6417 create with 0600	-
+2f9d62ca8	non-finite max_tokens	HAVE	serve/server.py:8915 not math.isfinite check	-
+f39cbfa58	timeline control file	HAVE	serve/server.py:3816-3818 os.open with O_NOFOLLOW and 0600	-
+20d20ebbd	link benchmarks	HOUSEKEEPING	tools/linkbench NVMe, RAM and PCIe benchmark sources and results; no engine code	-
+5cd8449af	benchmark tooling	HOUSEKEEPING	tools/linkbench/strata_ab.py runner and SPEC text	-
+98ee5db22	staged explicit expert reads	CANDIDATE	UNSURE: this commit is a result file and SPEC line only (no code); DS expert access is in-place reads (--mmap-experts, serve/server.py and src/dsv41/ds4_model.cu:2816-2822) and the RAM store (src/dsv41/ds4_store.hpp); no staged-read path found	speed; Qwen IQ3_S 10 Oct: 17.0/17.1 -> 27.2/27.5 tok/s, drive reads 150 -> 80 MB per token (commit msg); size small-medium
+c37b89063	staged explicit expert reads	HOUSEKEEPING	memory trace and 25 GB capped testbed results and scripts; measurement of the feature in 98ee5db22	-
+eee678bcb	resident experts budget	CANDIDATE	UNSURE: commit is a ledger and trace only; it reports --resident-experts on IQ3_S slower and nearly out of memory; DS has a RAM store under pressure (src/dsv41/ds4_store.hpp) but no MemAvailable budget	reliability; retest after optimisation (main 987548ce2, 1a55fc378, f04ab568f changed the RAM margin and the Windows path); size medium
+6222bbf9f	capped testbed	HOUSEKEEPING	T18 testbed correction: MemoryHigh throttle caused the 11.4 tok/s; AB_NO_HIGH switch in tools	-
+60705912b	stand-in mask	CANDIDATE	UNSURE: T19 A/B on Qwen: 'stand-in mask shows no gain ... control spread 6.6 tok/s; stays off' (commit msg). Later main forms are not in this commit: learned mask default on (f619a814f, 7 Nov), resident swap (987f8bae6), paired tuner (8d788837a), floor rules (12c375a34). DS has DS4_MASK learn default since 7 Nov (src/dsv41/ds4_model.cu:3847-3873) and the floor, but no control windows or paired test (grep)	speed; retest after optimisation (main 83457d7b3, 987f8bae6, 8d788837a); size medium
+2729a8de9	stand-in measurements	HOUSEKEEPING	T23 reproduction of the 80-85 tok/s full stand-in; measurement only	-
+0ab5d236a	stand-in measurements	HOUSEKEEPING	T24 measurement of what the router substitutes (next-best resident expert; damage at 10%+ replaced weight); measurement only	-
+176853511	benchmark tooling	HOUSEKEEPING	tools/linkbench bench.py and fetch_bench.py (test tools) and SPEC 17 text	-
+45d29cb21	stand-in floor per request	HOUSEKEEPING	T25 result file and SPEC line; the mechanism is 6e8596f26	-
+4cd5f9de0	stand-in floor per request	HOUSEKEEPING	T26 result file; the mechanism is 6e8596f26	-
+4788e0623	stand-in floor per request	HOUSEKEEPING	T27 result file; the mechanism is 6e8596f26	-
+2ad688604	benchmark tooling	HOUSEKEEPING	SPEC 18 table script and text	-
+1f1ac6d04	benchmark tooling	HOUSEKEEPING	SPEC 19 queued tests and table script	-
+82b47170b	benchmark tooling	HOUSEKEEPING	SPEC 18/19 table script and B2 read	-

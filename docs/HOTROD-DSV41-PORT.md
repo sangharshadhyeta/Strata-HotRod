@@ -287,3 +287,25 @@ Single runs: `DS4_STORE_EARLY=4` 5.25 vs 5.92 (lost: the early reads crowded the
 copy 22-27%, yet copying only 4-ahead lost 15%: a missed next-layer expert lands on the CPU lane on the critical path, which a paid
 share per copy does not see. `DS4_RING_WORTH=2` raised the paid copies by a third without raising the speed: the ring is not where the
 token's time goes. All stay opt-in; none is re-run as it is. Next: a per-token time breakdown (card, CPU lane, drive waits, attention).
+
+## 28 November: ports from Strata-HotRod main and from upstream
+
+Reliability and security fixes; no measured speed change.  What is still missing from main: `PORT-CANDIDATES-28NOV.md`.
+
+- Server (from main): every engine stdin write under one lock; config files with the API key written 0600; `max_tokens`
+  1e400 is a 400; the timeline switch file never follows a symlink; a request that ends without its end event is an
+  error, not an empty answer; the restart wording only where the engine really ended; the picture job no longer
+  deadlocks with parallel requests; errors inside a begun stream end it with the API's error event.
+- Engine: learned-state files are written whole or not at all and a cut-short file is refused; the model-file header
+  check cannot overflow; the experts' size on the card reaches the Monitor.
+- From upstream Strata: thread pool wake-up fence; no sticky CUDA error after a failed picture-tower take; after a fatal
+  graphics error the engine ends and the server restarts it (three in ten minutes stop the restarts); a NaN router ends
+  the request; `engine_ready_s` counts from the last sign of life.
+- Switches: `DS4_LANE_SPIN_MS` (the CPU lane's spin before it naps, 2 as before); `DS4_INJECT_FATAL=N` (test only);
+  `STRATA_ROUTE_RESIDENT_RANKS` / `_EDGE` are written by setup, and `STRATA_DS4_DISK_SKIP_W` never leaves out a pick
+  below that rank floor.
+
+Alternated rounds on Maya-XS IQ1_S (RTX 3060 12 GB, 32K, four prompts, decode tok/s, two rounds each): default 6.94 and
+7.13; `DS4_SETTLE_MS=800` 6.95 and 7.22; `DS4_LANE_SPIN_MS=250` 7.03 and 7.14; `STRATA_DS4_DISK_SKIP_W=0.05` 7.21 and
+7.27 (measured before the rank floor).  All within the run-to-run spread of the default (6.70-7.13 that evening).
+

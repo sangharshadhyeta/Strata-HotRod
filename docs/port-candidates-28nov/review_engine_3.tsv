@@ -1,0 +1,87 @@
+12c375a34	mask RAM eviction and SSD-demand cost	CANDIDATE	DS has no RAM-tier mask hook (ds4_store.hpp has none); DS mcost counts every off-card pick (ds4_kernels.cu:1764-1767), not only ranks below the stand-ins' floor. Main later narrowed it to opt-in (a43947b1e); newest measure 7 Nov (SSD reads -20%, decode time unchanged). Later mask tuner and control-window work (8 Nov) was never re-measured with this rule: retest after optimisation	speed: SSD reads -20%, decode not faster (8095, Qwen, 7 Nov); small-medium
+927f00485	mask RAM eviction and SSD-demand cost	CANDIDATE	same mechanism as 12c375a34: DS fixed-share mask (DS4_MASK) has no store eviction preference; main limited the level-2 rule to the learner. Retest with the resident rule	speed: as 12c375a34; small
+25d7233ba	mask resident gate	HAVE	ds4_kernels.cu:576-581 (rm.gate: a move below the stand-ins' floor needs a substitute within rm.edge, at any level; the comment cites the same 7 Nov fix)	-
+a43947b1e	mask resident switch	HAVE	ds4_model.cu:3857-3858 DS4_MASK_RESIDENT read as opt-in (=1), same default as main	-
+f27ee1ca5	stop re-check	HAVE	ds4_model.cu:12032-12034 stop_tok: a stop id on top of the flip re-check is re-run exactly whatever its gap (DS re-checks per token, so the row-window part does not apply)	-
+4e0b5d18d	stand-in pair pooling	CANDIDATE	DS per-pair estimates only: a pair is ready at its own 32 samples (ds4_kernels.cuh:316-321, pair_err -1 until ready); no parent (layer, expert) or layer prior in src/dsv41	quality: risk and balance estimates; no measured number in the commit; small-medium
+8d788837a	paired sequential tuner test	CANDIDATE	DS auto mask test decides on a point comparison (DS4_MASK=learn doc: win = candidate at >= 1.02 x base); no paired or sequential test in src/dsv41	reliability: zero true difference won 25-35% of point tests at noise sd 1-2 tok/s (commit message, Qwen box); small
+76b84506d	control windows	HAVE	DS has fragile control windows (ds4_model.cu:4551 STRATA_FRAGILE_CTRL_EVERY) and mask control tokens (ds4_model.cu:13777, ml_ctrl_n)	-
+a55452c61	stand-in balance own-data rule	HAVE	DS balance and risk use only ready pairs (ds4_kernels.cuh:316-321 pair_err -1 until ready; ds4_model.cu:1336-1337); no layer-mean fallback exists	-
+625c19635	re-check gate	CANDIDATE	no drafter-confidence bucketing in src/dsv41; the gate it feeds (ae47f36fd) is absent too	speed: counters only, feeds the confidence gate; small
+f4dcc9ddd	re-check cut prefetch	CANDIDATE	DS re-check reruns the whole token exactly (ds4_model.cu:12040-12062); no warm-up of the cut row's replaced picks found. The re-check was later turned off on main (a2ef1638c), so retest after optimisation	speed: not measured in the commit; small-medium
+db8a29093	look-ahead stream priority	CANDIDATE	grep for cudaStreamCreateWithPriority / cudaDeviceGetStreamPriorityRange in src/dsv41: none; all DS streams use default priority	speed: no number in commit; small
+5025cb55f	look-ahead learner cadence	CANDIDATE	ds4_lalearn.cuh trains every window: no cadence or frozen-leader back-off in src/dsv41	speed: no number in commit; small-medium
+93a0cf911	tail read adapt	CANDIDATE	DS has tail read modes 2/3 (ds4_model.cu:1184-1201) but no quiet-window restriction of the tail; STRATA_TAIL_ADAPT was never measured on main (opt-in, default off)	speed: unmeasured (commit says so); small
+704f037d1	router stage bench	HOUSEKEEPING	bench tool src/kernels/router_stage_bench.cpp only	-
+b3185dc05	look-ahead learner cadence	CANDIDATE	same as 5025cb55f: the DS learner gate is absent; scoring every window is part of the same change	speed: no number in commit; small
+8c22af6f0	router stage fusion	CANDIDATE	UNSURE: DS learner launches a forward per dist (ds4_lalearn.cuh forward(s, dist, ...)); did not confirm whether DS fuses the three dists' GEMVs. The Qwen parity test was built, not run (GPU busy)	speed: not measured in commit; medium
+27a18889b	router stage fusion	CANDIDATE	DS mask, stand-in and label are separate launches (route_mask_apply and the resident path in ds4_kernels.cu; ds4_model.cu:14452); no post launch. The Qwen parity test was built, not run	speed: not measured in commit; medium
+0bb1769b0	re-check row bitmask	NA	Qwen verify window: the fragile hold is a bitmask over the window's rows; DS re-checks one decode token, so there are no rows to hold	-
+ae47f36fd	re-check gate	CANDIDATE	DS has no per-row confidence rules, eligibility, audit cadence or P_HI mover (grep recheck/gate in src/dsv41: only the flat k test). The re-check as a whole was measured slower on main (a2ef1638c, 9 Nov); retest the gate	speed: gate limits re-checks; retest needed (see a2ef1638c); medium
+ad13c8c46	shift cap	SUPERSEDED	replaced on main by the opt-in form (1b83500a3, 9 Nov); DS has no shift cap (no STRATA_SHIFT_CAP or shift_cap in src/dsv41)	-
+905476858	shift cap	LOST	cap median fix for a mechanism whose latest form measured slower on main: 1b83500a3 (8-9 Nov, 8095 Qwen): cap off faster in both frozen-state A/Bs (+3.5%, +3.7%); no later cap optimisation in main history	-
+43d803f24	re-check paired tuner for cap and prefetch	CANDIDATE	DS tuner covers the budget only (ds4_standin_tune.hpp); no cap or prefetch-count test. It depends on the re-check that main measured slower (a2ef1638c), so retest	speed: no number in commit; medium
+5839758f1	re-check k margin	CANDIDATE	H1 (k from evidence above the noise floor) is on DS (ds4_standin_tune.hpp:258-262, 495-529). H2/H3, the margin m as a paired-test kind, is absent in DS	quality: margin test; small-medium
+a12e15c38	re-check k evidence	HAVE	ds4_standin_tune.hpp:260-261 kCtrlMin=20 and kKFloor=0.005 (k lowered only with controls, never below the floor)	-
+6fa52a9c5	re-check control state	CANDIDATE	DS tune file keeps budget, k, step and counts (ds4_standin_tune.hpp:165-193) but no control ring is saved or seeded (no ctrl in save/load). The early cadence part is HAVE (ds4_standin_tune.hpp:145)	reliability: the noise floor restarts empty after each start; small
+4cae18ee8	substitute fit learner	CANDIDATE	DS has a scalar per-pair correction (STRATA_STANDIN_LEARN, ds4_model.cu:1303-1306); no ridge fit on the layer input and no subfit tables or apply kernel in src/dsv41. Main's early layer-group form measured no gain (fb9b44242, 9 Nov): retest after optimisation	quality: substitution error; large
+3f50a53f2	substitute fit learner	CANDIDATE	capture-kernel wrappers for subfit; DS has standin_capture (ds4_kernels.cuh:322) but no subfit capture. See 4cae18ee8	quality; large
+021c2aca6	risk concentration counter	CANDIDATE	no top-k risk-share counter in src/dsv41 (grep 'concentration' gives none); DS prints mask and stand-in counters only	usability: request-end diagnostic; small
+9c77ed4ca	y_e capture from successor	HAVE	ds4_model.cu:1303-1306: the re-checked token's exact re-run captures y_e (learn_pass 2); DS re-checks the whole token, so the row-only successor bug does not arise	-
+42fe932ad	substitute fit learner	CANDIDATE	streaming ridge per pair with held-out gate and slot table: absent in DS (see 4cae18ee8). Main's pooled ladder built on it lost 28.8 vs 30.5 tok/s (9883ee5dc)	quality; large
+d13212f15	re-check k raise minimum	HAVE	ds4_standin_tune.hpp:258-260 kKRaiseMinN=30 (k raises only on >= 30 re-checks)	-
+2d8124cd4	substitute fit learner	CANDIDATE	per-APPLY-mode k slots belong to the subfit apply modes, absent in DS (see 4cae18ee8)	quality; medium
+b919a6db8	substitute fit learner	CANDIDATE	live subfit learner wiring; DS has no subfit (see 4cae18ee8)	quality; medium
+850ddf078	substitute fit learner	CANDIDATE	observe-mode switch of the subfit learner; DS has no subfit (see 4cae18ee8)	quality; medium
+0b5e5b5df	y_e capture from successor	HAVE	same change as 9c77ed4ca (duplicate commit): ds4_model.cu:1303-1306 exact re-run captures y_e	-
+7c567e0dd	substitute fit learner	CANDIDATE	upload packer, LUT mirror and fp16 features for subfit; absent in DS (see 4cae18ee8)	quality; large
+d8bcc6f7b	substitute fit learner	CANDIDATE	apply kernel per layer before the combine; absent in DS (no subfit apply in ds4_kernels.cu; see 4cae18ee8)	quality; large
+870e32b4b	substitute fit shadow samples	CANDIDATE	shadow samples and fallback ladder absent in DS. The ladder part lost on main (9883ee5dc: 28.8 vs 30.5 tok/s); default now off	quality; large
+9514498fe	substitute fit shadow samples	CANDIDATE	opt-in CPU y_e for shadow samples, never measured (commit says unchanged when off)	quality: unmeasured; small
+aa797a106	substitute fit pinned tables	CANDIDATE	DS has no correction tables to place; relevant only once subfit exists (see 4cae18ee8)	reliability: on 8095 the tables did not fit VRAM and the apply did nothing; small
+1b83500a3	shift cap	LOST	latest form on main measured slower: commit message, two frozen-state A/Bs on 8095 (8-9 Nov, Qwen): cap off faster +3.5% and +3.7%; no later cap optimisation in main history (last shift-cap commit 9 Nov)	-
+b7bd02f5b	substitute fit flip apply	CANDIDATE	flip-window-only correction (apply only in the flip re-check window); absent in DS (see 4cae18ee8). Optimisation of the pairs learner: retest	quality: 9 Nov 29.0 vs 29.9 tok/s (noise) for the layer-group form; medium
+7af6bdb47	substitute fit shadow samples	CANDIDATE	shadow worker pauses during decode (its SSD reads competed with decode); absent in DS (see 870e32b4b)	speed: shadow reads no longer compete with decode; small
+d3b34a33a	substitute fit pinned tables	CANDIDATE	tables in pinned host memory to keep VRAM margin for the window graphs; absent in DS (see aa797a106)	reliability: 'out of memory' on second request in flip mode (9 Nov, Qwen); flip mode 31.7 tok/s, final 31.9, answers correct; small
+fb9b44242	substitute fit fit bar	CANDIDATE	fit bar setting and per-group held-out gain line. The measured layer form gave no gain: layer groups median held-out -0.04 (best +0.03), flip mode 29.0 vs 29.9 tok/s (noise) (9 Nov). The pairs-only form is the optimisation that followed	quality; no speed gain measured for the layer form (9 Nov, 8095); medium
+9883ee5dc	substitute fit pairs only	CANDIDATE	pooled (layer, expert)/layer ladder lost: 28.8 vs 30.5 tok/s, 7.0 vs 5.6 cuts and 47 vs 22 flips per 100 tokens (commit message, Qwen IQ3_S). Pairs-only default is the optimisation: retest on DS	quality: fewer flips and cuts per commit message; medium
+a2ef1638c	re-check opt-in switch	LOST	latest form on main measured slower: 9 Nov A/B on 8095 (Qwen IQ3_S, same build): re-check off 42.4 and 43.6 tok/s vs on 31.0 and 33.7 (commit message), answers correct in both. Main keeps it opt-in. DS keeps it on with stand-ins (ds4_model.cu:4543-4549), so DS's default needs its own A/B	-
+7cf5e8d71	budget with re-check off	CANDIDATE	UNSURE: on main this is the re-check-off path (route_budget_window). On DS the budget tuner is configured only in the flip re-check block (ds4_model.cu:4543-4549); whether a no-re-check path with stand-ins exists was not confirmed	reliability: open tail broke JSON and code (24 Oct, Qwen); small
+95a924b02	budget with re-check off	CANDIDATE	UNSURE: same as 7cf5e8d71; main's tune loader was called only with the re-check on. DS tune configure sits at ds4_model.cu:4549	reliability: learned budget not loaded when re-check off (Qwen); small
+32fe2a3df	prefill MMQ margin and serve stop bound	CANDIDATE	UNSURE: part 1 (MMQ row table over-read margin) is Qwen prefill only (NA); part 2 (speculative window commits only accepted rows up to the first EOS) may apply to the DS drafter windows; not checked against the DS commit path	reliability: upstream: 4 of 16 continuations fell back without it, 0 of 16 with it (upstream numbers); small
+7b0d56469	copy flag B ordering	CANDIDATE	UNSURE: DS publishes copy completion via per-slot flags (ds4_model.cu:1218 pc_done, seq), not a flag B counter; whether an empty plan can raise the flag early was not checked	reliability: data race on layer uploads in Qwen; medium
+6f3eb2dc4	hyper-connection Q8 default	NA	Unsloth UD-* Q8 hyper-connection tensors; the DS model is Starw1 GSQ-RCO with its own tensor types, and the DS loader does not use this switch	-
+ac1ade5f2	read-ahead copy race fixes	CANDIDATE	UNSURE: main's take_read_ahead stage pointer race in expert_source.cpp; DS store (ds4_store.hpp) was not checked for the same unlocked stage pointer	reliability: race fix; small
+7f890fc06	edge0 latent MoE	NA	Edge0 latent A-only pack format (native_experts.txt v6); DS packs are not latent	-
+afb01a648	edge0 latent MoE	NA	latent MoE layer (D -> A -> U) for Edge0 packs; DS experts are full width	-
+bfaf48b2a	edge0 latent MoE	NA	latent decode kernels for Edge0 packs	-
+9b9ff4605	edge0 latent MoE	NA	latent table for Edge0 packs	-
+c513f2aea	edge0 latent MoE	NA	latent expert decode path for Edge0 packs	-
+691481d6b	edge0 latent MoE	NA	first end-to-end latent pack run	-
+db3d4c483	edge0 latent MoE	NA	latent pack serve path (verify-window prompt reads)	-
+14648aa98	edge0 latent stand-in default	NA	default stand-in settings for latent packs and the latent group rule; DS already runs stand-ins (STRATA_STANDIN) and the group rule needs latent labels	-
+813525c18	edge0 latent MoE	NA	latent U-by-group kernel	-
+11d973f49	edge0 latent MoE	NA	packed Q4 U for latent packs	-
+74218bc23	look-ahead cold start	CANDIDATE	DS learner is on only when its file exists (STRATA_LA_LEARN, FEATURES-deepseek); main starts it cold for latent packs; no cold-start default in ds4_lalearn.cuh	speed: hit rate 90.7/84.5/78.6 vs 85.2/76.5/70.0 at 1/2/4 layers ahead (Edge0 on RTX 3060, 15 Nov); decode within noise; small
+2d0fca7d1	learned residency profile	CANDIDATE	DS has STRATA_RESIDENCY_FILE only for the Monitor (ds4_model.cu:9389-9394) and no saved learned profile loaded at start (no profile-learned in src/dsv41)	speed: Edge0 on RTX 3060, 15 Nov: short 14.6/15.0 -> 20.0/21.9 tok/s, code 16.3/16.2 -> 18.2/19.6, long first 22.9/23.0 -> 25.1/25.3, long second equal; small
+90c352284	K/V streaming draft window	CANDIDATE	UNSURE: DS has K/V streaming (STRATA_KV_HOST) and a DSpark drafter; whether its draft window is capped to resident cells was not checked	speed: Edge0 on RTX 3060: 13.2-13.5 -> 15.39 tok/s with the window at resident cells; small-medium
+2bef2a994	edge0 latent MoE	NA	latent chunked prompt path (D GEMM, latent-width experts)	-
+5429803c4	edge0 latent MoE	NA	latent prompt path with U per group	-
+5fd864489	NVFP4 expert dequant	NA	NVFP4 experts (Edge0 type 40); DS experts are IQ/MXFP types	-
+6bce61728	edge0 latent MoE	NA	latent MMQ prompt path; measured equal to fp16 (329 vs 332 tok/s), opt-in	-
+b8b351c2d	learned residency profile	CANDIDATE	same mechanism as 2d0fca7d1; DS has no default learned profile	speed: Qwen UD-Q4_K_XL 262K: 22.3/24.6 vs 20.7/24.3 tok/s, one draw, within noise (main commit); small
+746356037	CPU pool per-expert dependencies	LOST	latest form measured a tie: 8496f87a1 (21 Nov): 'A tie on the 3060 (two alternated pairs), so it stays opt-in'	-
+c3e3cc03c	calibration PCIe share default	CANDIDATE	DS tools/calibrate.py sweeps pcie_frac with the engine's printed value as a default (calibrate.py:314-333), so the same bug applies: a fixed share replaces the automatic balance	reliability: a wrong default would be written as a fixed share; small
+2185121db	online tuner	LOST	latest measured form (21 Nov, Qwen UD-Q4_K_XL 262K, RTX 3060): tuner settled on the defaults, 25.6 vs 25.4 tok/s with it off; no gain (commit message)	-
+8496f87a1	online tuner	LOST	carries 2185121db: 'nothing was >3% faster', 25.6 vs 25.4 tok/s with the tuner off (21 Nov). Its CPU pool dependency queue is the tie in 746356037	-
+986b55f41	cgroup memory read on sysvinit	HAVE	ds4_model.cu:209-219: a cgroup with no memory.max is skipped (read_file returns empty), so a missing file does not turn into unknown	-
+3f35ba3b2	Windows build	NA	Windows build fix and native_router.cu compile; Qwen kernel file	-
+44220ff73	storage profile	CANDIDATE	no tier report of experts in GPU / RAM / file-only in src/dsv41 (grep storage / all_in_ram: none); the commit only reports, it does not gate reads	usability: diagnostic for the scheduler; small
+d7f9dc4bb	two-card peer docs	HOUSEKEEPING	docs (SECOND_GPU.md, README) and an error message in prefill.cpp	-
+35b96bc1a	batch slot sessions	NA	Qwen --batch slot engine (verify.cpp slot sessions, server routing); DS serves requests without slots (not checked further)	-
+da38fb80e	online tuner	CANDIDATE	UNSURE: two-measure adoption rule (decode ms/token and prefill ms/token), not wired into the engine and not measured; the main tuner had no measured gain (2185121db)	speed: not measured; medium
+d250aa397	batch probabilistic acceptance	NA	Qwen batch slots (--batch-mtp) acceptance and batch graph floor; DS has no slot batching	-
+3961ea487	batch build fix	HOUSEKEEPING	build fix: qualify kVerifyMaxT	-
+22d59d0fe	co-prefill	CANDIDATE	UNSURE: short waiting prompts read layer-major together (Prefill::run_multi); DS has a layer-major switch (DS4_LAYER_MAJOR) but no multi-prompt read was checked	speed: one run only (3 prompts, 217 tokens in 2.84 s); medium
+13866bd4e	co-prefill	CANDIDATE	UNSURE: same feature as 22d59d0fe (server INFO bug fix)	speed: one run, not an A/B; small
+2f0a4fa9e	co-prefill	CANDIDATE	UNSURE: same feature as 22d59d0fe (feeds the slot drafter)	speed: not measured; small

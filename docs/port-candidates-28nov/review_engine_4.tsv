@@ -1,0 +1,87 @@
+cbecbb357	co-prefill	NA	Qwen --batch co-prefill in src/program/generate.cpp; DS engine has no --batch slots (no --batch in src/dsv41/ds4_main.cpp; one request at a time)	-
+f6dfc9778	co-prefill	NA	default-on switch of the Qwen --batch co-prefill (generate.cpp); DS has no batch slots (src/dsv41/ds4_main.cpp)	-
+920f3afb0	batch read policy	NA	Qwen --batch read interleave with decode slots (batch_read.hpp); DS engine is single-request, no --batch in src/dsv41/ds4_main.cpp	-
+a6beddffd	batch read policy	NA	opt-in ramp log of the Qwen --batch read path; diagnostic only; DS has no such read path	-
+52724784c	prefill stand-ins	CANDIDATE	DS stand-ins run on decode tokens only: src/dsv41/ds4_model.cu:14452 passes d_standin only for T==1; forward_chunks (ds4_model.cu:13315) has no stand-in use; grep standin in chunk path empty	speed (Qwen UD-Q4_K_XL 12 GB, 13.5K-token doc: picks replaced ~1.55M -> ~1,700 per prompt, prompt time ~55 s per question unchanged, answers read correct); medium
+d82d53321	prefill swap round	CANDIDATE	UNSURE: lent-expert exclusion already on DS (DS4_LEND, ds4_model.cu:10547, swaps and ring skip lent experts); DS has no balance keep factors on the VRAM round (DS4_STANDIN_BALANCE at ds4_model.cu:11788 is a different rule) and no prefill swap (grep empty); commit: prefill swap unmeasured, A/B invalid, little to do after refill	speed (unmeasured); medium
+2b61c8de0	stand-in learner	HOUSEKEEPING	refactor, no behaviour change (pair update as an entry point); DS learner is DS4_STANDIN_LEARN at src/dsv41/ds4_model.cu:11578	-
+d5de3f455	pin segments	CANDIDATE	UNSURE: DS page-locks its store chunks whole with cudaHostRegister (ds4_model.cu:7108, 3642) under the DS4_COPY_PIN auto rule (7096-7100); no 1 GiB segment pin with a computed reserve (grep pin_seg, segment empty); commit: at a 2 GiB reserve half of 14 starts left the 16.6 GiB tier unpinned (Qwen, 31 GB host, 21 Nov)	reliability; small
+d5d97f50b	pin segments	CANDIDATE	UNSURE: same as d5de3f455 (identical commit message); DS page-locks chunks whole (ds4_model.cu:7108), no segment reserve rule	reliability; small
+8ee4f075c	peer-device index	NA	Qwen second-card peer expert tier (--peer-device); DS engine has no peer tier (grep peer-device in src/dsv41 empty)	-
+3f23133ea	peer-device index	NA	same as 8ee4f075c (identical commit message); Qwen peer tier only	-
+4c5d3e5a0	peer tier reserve retry	NA	Qwen peer tier prompt-buffer reserve retry (peer_retry.hpp); DS engine has no peer tier (grep peer empty in src/dsv41)	-
+51d1cc268	ple-gguf path identity	NA	--ple-gguf is the Qwen/Gemma per-layer embedding (PLE) shard; DS uses Engram instead (grep ple in src/dsv41 empty)	-
+f89b0f1a5	gguf header bounds	CANDIDATE	core reader still tests pos_ + n > size_ at include/strata/artifact/gguf_reader.hpp:298 on the DS branch; DS code uses it via core/geometry.hpp, family_layout.hpp, dequant.hpp	security (64-bit wrap of the length check on a hostile GGUF); small
+d50f93908	bf16 NaN	HAVE	DS already keeps NaN: src/dsv41/ds4_numerics.cuh:19-25 bf16_rn (CUDA __float2bfloat16_rn; HIP branch tests the NaN magnitude first); PLE and prefill copies are Qwen-only	-
+0ae3618a5	gated shared-expert combine	CANDIDATE	UNSURE: DS has shared experts (ffn.shared_experts w1-w3, src/dsv41/ds4_model.cu:3019, 6253) but I did not locate the routed+shared combine kernel or check its fp contraction	quality (1 ulp per output); small
+e762913db	inkling2 GGUF reader	SUPERSEDED	Inkling engine removed by d7072b8f9	-
+9beb76e8e	dsv41 tier components (copy)	HAVE	the copied files exist on the DS branch: src/dsv41/ds4_store.hpp, ds4_standin_tune.hpp, ds4_lalearn.cu, ds4_pool.hpp, ds4_timeline.hpp, ds4_experts_rule.hpp; removed from main by d7072b8f9	-
+b0e87632c	inkling2 moe_group kernels	SUPERSEDED	Inkling-only kernels; removed by d7072b8f9	-
+b3780100e	moe slot cache	SUPERSEDED	Inkling-only slot cache (moe::SlotCache); removed by d7072b8f9	-
+01deca104	moe look-ahead prefetch control	SUPERSEDED	Inkling-only control arm; commit: measured no speed gain; removed by d7072b8f9	-
+ef6520e10	moe_group unroll	SUPERSEDED	Inkling-only kernel; removed by d7072b8f9	-
+8881110fb	moe_group int8 kernels	SUPERSEDED	Inkling-only (int8 activation, dp4a; cold 40.7 -> 35.8 ms/token on Inkling); removed by d7072b8f9; the dp4a idea for DS IQ kernels not checked	-
+953415e9e	inkling2 VRAM cache and server	SUPERSEDED	Inkling-only; removed by d7072b8f9	-
+46bf1e691	inkling2 usage profile and warm start	SUPERSEDED	Inkling-only; removed by d7072b8f9	-
+e00efa605	inkling2 block step	SUPERSEDED	Inkling-only; removed by d7072b8f9	-
+e4d12f151	inkling2 expert-grouped block kernels	SUPERSEDED	Inkling-only; commit: bit-identical, not faster; removed by d7072b8f9	-
+1c79ead34	tensor-core Q8_0 matmul	SUPERSEDED	Inkling block path only; removed by d7072b8f9 (STRATA_Q8_MMA branch removed)	-
+0b5ba3565	inkling2 timeline and q8 parity	SUPERSEDED	Inkling-only; removed by d7072b8f9	-
+97c3946aa	q8_mma behind native_mmvq	SUPERSEDED	commit: loses on 9 of 11 Qwen Q8_0 shapes; removed by d7072b8f9 (STRATA_Q8_MMA removed)	-
+8f91f6203	inkling2 learned look-ahead	SUPERSEDED	Inkling-only wiring; commit: +2 picks named, costs launches; removed by d7072b8f9	-
+2e06d6b00	learned look-ahead default	HAVE	DS default is on and learns from scratch when no file: src/dsv41/ds4_model.cu:3797-3801 la_init (STRATA_LA_LEARN, 0 turns it off)	-
+d7072b8f9	inkling engine removal	HOUSEKEEPING	removes the Inkling engine and the src/dsv41 copies from main only; the DS branch keeps them	-
+07f52d929	pcie early fetch	HAVE	DS4_PCIE_BALANCE=1 runs the PCIe share on its own non-blocking stream pc_st (src/dsv41/ds4_model.cu:1242, pcie_init at 4877); opt-in in DS	-
+87d096f0b	pcie early fetch	CANDIDATE	DS default is off (DS4_PCIE_BALANCE=1 only, ds4_model.cu:4877); main makes the early fetch the CUDA default; commit: on Qwen RTX 3060 pcie-experts 19.9 -> 1.8 ms/window, mirrored A/B 19.5 -> 20.2 tok/s (from 07f52d929). Promotion and gate parts are LOST (367d777fd, c8d673e78)	speed; small
+10e80c9dc	tail rank skip	LOST	rank rule (STRATA_TAIL_CPU=0, STRATA_RANK_CUTOFF): commit says RANK_CUTOFF measured slower than TAIL_CPU=0 alone; docs/HOTROD-DETAILS.md:222 on the TAIL_CPU=0 rank rule: no gain in later paired runs (+25% only in one early run with the mask off)	-
+09e1d4f7a	tail read	HAVE	DS la_tail_read default 2 reads only guesses below the stand-in floor (src/dsv41/ds4_model.cu:1187, 10868 lim = min(m, standin_floor)); mode 0 also exists (4776)	-
+1340e0c3f	tail rank skip	LOST	commit: rank rule default when stand-ins exist: the paired A/B runs showed no measurable speed difference; docs/HOTROD-DETAILS.md:222 no gain in later paired runs. The later weight rule is CANDIDATE (dbeb2905c line and later rows)	-
+8e9ff1bfd	porting plan removal	HOUSEKEEPING	docs and comments only	-
+dbeb2905c	tail weight skip	HAVE	DS skips a missed pick by router weight: STRATA_DS4_DISK_SKIP_W (src/dsv41/ds4_model.cu:1609-1611), rule at 10984-11016 (weight below w x wsum and not in RAM). Default off in DS. Caveat: DS rule has no rank floor (see ea7bb8743)	-
+e4c267e46	quality audit	CANDIDATE	DS has no tools/quality_audit.py and no per-request tail keys (serve/server.py strata_tune keys are Qwen); grep quality_audit in Strata-ds empty	quality; small
+f576b124d	tail weight skip	CANDIDATE	DS weight rule is default off; main default tau 0.02 when stand-ins exist and some experts are not resident; commit: 48-problem table 28 correct vs 26 exact, speed gain unconfirmed. Retest after optimisation (ed608360b and 0170a408c came later)	quality (speed unconfirmed); small
+ea7bb8743	tail weight skip	CANDIDATE	DS rule (ds4_model.cu:11016) takes any pick with low weight, no rank floor, so a stand-in-floor-rank pick can be skipped; main starts the skip at STRATA_ROUTE_RESIDENT_RANKS (commit: edge rank could be skipped)	quality; small
+5a65e2d43	MTP soft draft chain	NA	Qwen MTP drafter (src/core/mtp.cpp); DS drafter is DSpark; reverted by 61da672f5	-
+61da672f5	MTP soft draft chain	NA	revert of Qwen MTP soft chain (5a65e2d43); Qwen MTP drafter only	-
+7fb4a7fc5	layer thresholds	CANDIDATE	DS has one global weight threshold (STRATA_DS4_DISK_SKIP_W, ds4_model.cu:1609) for every layer; no per-layer sensitivity scale (grep sens and layer table empty); early opt-in form was unmeasured, later optimised on main	quality; small
+80b2a3dfc	layer thresholds	CANDIDATE	per-layer sensitivity table made from traffic (tools/layer_table.py); DS has no layer table (grep layer_table empty in Strata-ds); later optimised by ee14a3a91 and 7bfa736b3	quality; medium
+ee14a3a91	layer thresholds	CANDIDATE	live per-layer capture and statistic (STRATA_LAYER_LIVE); DS has no per-layer statistic; later optimised by 7bfa736b3 and c39063d2b	quality; medium
+7bfa736b3	layer thresholds	CANDIDATE	equal-skip allocation: offline on Qwen real weights 0.44 of the flat rule's block-output error at the same skip count; DS flat threshold only (ds4_model.cu:1609)	quality; medium
+ed608360b	tail weight skip	NA	bug fix in Qwen doorbell_publish_res (router weights not published, so the weight rule acted as the rank rule); DS keeps router weights on the host (r.w read by the skip at ds4_model.cu:11016). Its live per-layer part is CANDIDATE under layer thresholds	-
+0170a408c	layer thresholds	CANDIDATE	system-driven weight rule default: skips STRATA_LAYER_SHARE (0.5) of missed tail picks spread over layers by router weight (docs/HOTROD-DETAILS.md:226); DS has no per-layer allocation. Docs: the 0.5 share is a choice, not a measured optimum. Retest after optimisation	quality; medium
+c39063d2b	layer thresholds	CANDIDATE	smoothed live thresholds that settle (no layer moved over 3% in 6 re-solves); DS has none	speed; small
+20e4f763d	layer thresholds	CANDIDATE	stop rewriting settled thresholds; stand-in budget pushed only on change; DS has none	speed; small
+6f6c97618	low-rank copies	CANDIDATE	per-layer count of missed experts the weight rule skips (what a low-rank copy would serve); DS has no expert low-rank copies (lowrank only in the DS look-ahead predictor, ds4_lalearn.cuh)	speed; medium
+6cd16415c	layer learn	CANDIDATE	per-layer learning of skip cost (full by default, docs/HOTROD-DETAILS.md:228: 38 of 48 layers settle in 90 s; skip error by depth 0.08-0.18 low layers, 0.45-0.67 top layers); DS has no per-layer learner; low-rank copy path also here	quality; large
+e3cf91d7f	layer served stats	CANDIDATE	opt-in per depth band table of VRAM / PCIe / CPU / skipped picks; DS counts skips only (st.skipped, ds4_model.cu:11017), no band table	usability; small
+22f967028	cross-layer swap	CANDIDATE	DS slot swap is per table (ds4_model.cu:1577 heat and margin rule); no victim from another layer (grep cross empty); commit: 1,013 cross-layer swaps, decode hit 95.2% vs 93.6%, 22.7 vs 21.4 tok/s (Qwen, 24 Nov, one run, cold start)	speed; medium
+9818c9981	cross-layer swap	CANDIDATE	default on, commit: maintainer's choice, not a proven A/B; same DS gap as 22f967028	speed (unproven); medium
+9f56e6ebb	cross-layer swap	CANDIDATE	move toward target and settle; commit: the continuous version churned (103,000 slot moves in 370 requests); DS has no cross-layer targets	speed; medium
+f243869f7	layout by miss	CANDIDATE	slots laid out by each layer's measured miss share; DS lays out from profile order only; docs: band 0-7 VRAM hit 72% -> 80.3% (Qwen, one machine, 24 Nov), tok/s not shown to gain	speed; medium
+444e4bbff	layout by miss	CANDIDATE	layout weights saved on a time basis; part of layout by miss; DS none	speed; small
+db643e0ce	double slots	CANDIDATE	a big expert takes two adjacent cold slots live; DS slots are per layer and DS experts differ by layer type (IQ1_M / IQ2_XXS / IQ2_XS); grep double empty in DS cache	speed; medium
+9279a5e90	double slots	CANDIDATE	default on; docs row with measured hit rate (80.3% vs 72% band 0-7, Qwen, 24 Nov); DS none	speed; medium
+eb8762752	double slots	CANDIDATE	F-01: shrink evicts a double whose neighbour is past the end (unmapped read or write); DS none	reliability; medium
+980316ff2	layer capture comment	HOUSEKEEPING	comment only	-
+45094c891	recheck gate test	HOUSEKEEPING	test expectation only	-
+4092a4a21	ADAPT_CHECKRES parse	NA	STRATA_ADAPT_CHECKRES is not read anywhere in src/dsv41 (grep empty)	-
+9a5a15ce4	learner state writes	CANDIDATE	UNSURE: DS writes tmp then rename and checks fwrite (src/dsv41/ds4_standin_tune.hpp:164-184, ds4_lalearn.cu:735-756, ds4_model.cu:4066-4077); not checked whether DS rejects a short file on read	reliability; small
+23e5ff166	learner state writes	HAVE	DS has no fsync in src/dsv41 (grep empty), i.e. no sync on the save path	-
+ad5831c81	swap victim guard	CANDIDATE	UNSURE: DS has no SWAP2 and no double slots, but several swaps can be in flight (DS4_CACHE_INFLIGHT, ds4_model.cu:1578) and I did not check whether two swaps can pick one victim	reliability; small
+9df0c5766	GDN loop removal	NA	GDN mixer loop (Qwen gated delta net layers); DS V4.1 has no GDN layers	-
+4892fc6c7	prefill group overlap	LOST	commit: two-stream expert-group overlap measured no gain, 17.81/17.72 s and 93.96/94.21 s on the 8.5k prompt (docs/perf-ideas.md); removed; no later optimisation	-
+367d777fd	promotion net-gain	LOST	commit (docs/HOTROD-DETAILS.md): NETGAIN no speed gain (12x promotions, misses down 10-14%); GUESS_MIN slightly slower, 21.1 vs 21.6 tok/s over six legs; removed; no later optimisation	-
+c8d673e78	read-ahead gate	LOST	commit (docs/HOTROD-DETAILS.md): 58.5 and 57.4 tok/s against 57.7 (SSD wait rose); removed; no later optimisation	-
+4289eddcb	swap grace and cost	LOST	commit: SPEC.md ledger T6 built behind switches, no gain, off; docs/solid-page-vs-strata.md measured no gain; removed; no later optimisation	-
+d0a58a2f7	dead CUDA helpers	HOUSEKEEPING	removes unused softplus_f and dot8v	-
+3d28ebbd0	cross-layer swap	CANDIDATE	part of cross-layer swap: counters sampled every 16th window once settled, layout weights written only on a real move; DS none	speed; small
+d6ea24943	layout by miss	CANDIDATE	part of layout by miss: weights from the settled layout, not a compounding update (commit: weights climbed to x2.9 over a day); DS none	speed; small
+bfb9f5ffa	windows rename	HAVE	DS already replaces with std::filesystem::rename: src/dsv41/ds4_standin_tune.hpp:184, ds4_lalearn.cu:755, ds4_model.cu:4077	-
+3f587e01e	layer split look-ahead scratch	NA	DS look-ahead is off unless all trunk layers are on one GPU (ds4_model.cu la_init, "off (the trunk is not on one GPU)"); issue #10 is a Qwen layer split	-
+307cc45c7	cancelled read tail guard	NA	end-of-read tail plan of Qwen lent slots; DS4_LEND replans from its own profile (ds4_model.cu:10547), not from prompt-read counts; RAM stats diagnostics are Qwen	-
+923725274	K/V resolve miss list	NA	DS K/V rows are host-mapped whole (STRATA_KV_HOST, ds4_model.cu:3272, 4577); no resolve kernel with a miss list (grep resolve empty in DS kernels)	-
+52e5551b5	K/V overflow report	NA	same as 923725274: no K/V slot resolve in DS	-
+6ead55049	AMD look-ahead build	NA	AMD (HIP) build fix for Qwen look-ahead and stand-in headers; AMD is outside this comparison	-
+e90913b11	AMD gfx906 build	NA	AMD gfx906 build fix; AMD is outside this comparison	-
+6ba8fc118	layer served stats	CANDIDATE	opt-in per-layer VRAM / PCIe / CPU / skipped table; DS counts skips only (ds4_model.cu:11017)	usability; small
+078e70f6e	AMD gfx1200 fix	NA	AMD RDNA4 and HIP queue fix (upstream 53f59c064); AMD is outside this comparison	-
