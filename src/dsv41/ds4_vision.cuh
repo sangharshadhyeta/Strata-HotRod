@@ -81,7 +81,7 @@ private:
     VisionGeo g_;
     bool lazy_ = false, ready_ = false;   // (ready_: the device side is allocated)
     int dev_ = -1, at_ = -1, max_n_ = 0, qb_ = 0, rb_ = 0, cells_ = 0;   // (at_: the device its memory is on)
-    size_t dev_bytes_ = 0, slot_n_ = 0;
+    size_t dev_bytes_ = 0, need_bytes_ = 0, slot_n_ = 0;
     std::vector<void*> dallocs_;
     uint8_t* borrow_base_ = nullptr;   // (set_borrow) the caller's block the buffers are carved from; not in dallocs_, never cudaFree'd here
     size_t borrow_bytes_ = 0, borrow_used_ = 0;
