@@ -1989,8 +1989,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
     if (strata::kernels::native_router_fused_on()) strata::kernels::native_router_fused_init();   // STRATA_ROUTER_FUSED: its counter, before any capture
-    if (route_resident_cfg().margin > 0.0f && route_resident_cfg().count)
+    // (STRATA_PROFILE_RECORD=wanted counts the router's picks too; without STRATA_ROUTE_RESIDENT_COUNT for the profile only)
+    const char* prec = std::getenv("STRATA_PROFILE_RECORD");
+    const bool record = prec != nullptr && std::strcmp(prec, "wanted") == 0;
+    if (route_resident_cfg().margin > 0.0f && (route_resident_cfg().count || record)) {
         strata::kernels::route_want_alloc((size_t) (g.n_layers * g.n_expert));
+        strata::kernels::route_want_swaps(route_resident_cfg().count);
+    }
     if (route_resident_cfg().margin > 0.0f && strata::kernels::route_swap2_max() > 0)
         strata::kernels::route_repl_alloc((size_t) (g.n_layers * g.n_expert));
     // SPEC 13.40 (T5): STRATA_COUNT_KEPT=1 counts only the kept rows of a verify window (the host applies them after the acceptance)

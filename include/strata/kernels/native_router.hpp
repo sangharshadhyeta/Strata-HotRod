@@ -329,8 +329,13 @@ const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the lay
 /// cannot tell the swap round which expert to bring in). Allocated once (outside graph capture), n_layers * n_expert floats.
 void route_want_alloc(size_t n);
 float* route_want_layer(int64_t layer, int64_t n_expert);   ///< nullptr when not allocated
-bool route_want_active();
-/// Adds the counts since the last call to the host `usage` table (n_layers * n_expert) and clears them.
+bool route_want_active();                                   ///< the counts feed the swap round
+/// Whether the counts feed the swap round (default).  false: they are counted only for route_want_record.
+void route_want_swaps(bool on);
+/// STRATA_PROFILE_RECORD=wanted: every drain also adds the counts to `dst` (at least the allocated size; nullptr: off).
+void route_want_record(double* dst, size_t n);
+/// Adds the counts since the last call to the host `usage` table (n_layers * n_expert; only when they feed the swap
+/// round) and to the recording table, and clears them.
 void route_want_drain(float* usage, size_t n);
 /// STRATA_TRACE_ADAPT: cumulative counters of the decode rows' router picks (16 uint64): [0..9] picks of rank r that were not
 /// resident, [10] router weight on them (x1e6), [11] rows, [12] rows with the top-1 not resident, [13] rows with a

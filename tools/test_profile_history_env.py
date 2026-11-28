@@ -14,11 +14,11 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 
-KEYS = {"STRATA_PROFILE_HALFLIFE", "STRATA_PROFILE_SEED"}
+KEYS = {"STRATA_PROFILE_HALFLIFE", "STRATA_PROFILE_SEED", "STRATA_PROFILE_RECORD"}
 
 
 class ProfileHistory(unittest.TestCase):
-    def test_the_qwen_families_get_both_settings(self):
+    def test_the_qwen_families_get_the_settings(self):
         for family in ("qwen", "unsloth"):
             self.assertEqual(set(setup.profile_history_env(family)), KEYS, family)
 
@@ -30,6 +30,11 @@ class ProfileHistory(unittest.TestCase):
         new = {"env": setup.profile_history_env("qwen"), "model_name": "m"}
         setup.carry_over(old, new)
         self.assertEqual((new["env"]["STRATA_PROFILE_HALFLIFE"], new["env"]["STRATA_PROFILE_SEED"]), ("0", "500"))
+
+    def test_a_rerun_keeps_served_recording(self):
+        new = {"env": setup.profile_history_env("qwen"), "model_name": "m"}
+        setup.carry_over({"env": {"STRATA_PROFILE_RECORD": "served"}}, new)
+        self.assertEqual(new["env"]["STRATA_PROFILE_RECORD"], "served")
 
     def test_an_older_config_gets_the_new_settings(self):
         new = {"env": setup.profile_history_env("unsloth"), "model_name": "m-unsloth-q4"}

@@ -1839,14 +1839,21 @@ void route_want_alloc(size_t n) {
     note_scratch_dev();
 }
 float* route_want_layer(int64_t layer, int64_t n_expert) { return g_want && scratch_here() ? g_want + (size_t) (layer * n_expert) : nullptr; }
-bool route_want_active() { return g_want != nullptr; }
+static bool g_want_swaps = true;
+static double* g_want_rec = nullptr;
+bool route_want_active() { return g_want != nullptr && g_want_swaps; }
+void route_want_swaps(bool on) { g_want_swaps = on; }
+void route_want_record(double* dst, size_t n) { g_want_rec = dst != nullptr && n >= g_want_n ? dst : nullptr; }
 // A pick counted between the copy and the clear is lost: the counts are approximate by nature.
 void route_want_drain(float* usage, size_t n) {
     if (g_want == nullptr || usage == nullptr || n < g_want_n) return;
     std::vector<float> h(g_want_n);
     if (cudaMemcpy(h.data(), g_want, g_want_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
     cudaMemset(g_want, 0, g_want_n * sizeof(float));
-    for (size_t i = 0; i < g_want_n; ++i) usage[i] += h[i];
+    if (g_want_swaps)
+        for (size_t i = 0; i < g_want_n; ++i) usage[i] += h[i];
+    if (g_want_rec != nullptr)
+        for (size_t i = 0; i < g_want_n; ++i) g_want_rec[i] += (double) h[i];
 }
 // ---- SPEC 13.40 (T5): the router's original top-10 per window row and layer ([layer][8 rows][10]), for counting only the rows whose input
 // token was kept.  The kernel writes it every window (rows beyond the window keep older values: the host reads only the kept rows).
