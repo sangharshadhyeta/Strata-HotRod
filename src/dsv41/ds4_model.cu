@@ -14806,11 +14806,13 @@ struct Model::Impl {
         std::vector<std::string> v;
         int nh = 0;
         for (const Layer& l : L) nh += l.n_exp - l.n_vram;
+        size_t ecb = 0;   // the experts' bytes on the cards (the Monitor's "Experts in VRAM" size; the ring's slots are not in it)
+        for (const Dev& d : devs) ecb += d.experts;
         char b[512];
         // kv=fp4: DeepSeek's own cache layout (the compressed KV and the index keys FP4, the window FP8)
-        std::snprintf(b, sizeof b, "INFO context=%lld kv=fp4 kv_resident=%lld expert_slots=%d engine_kind=ds4 "
+        std::snprintf(b, sizeof b, "INFO context=%lld kv=fp4 kv_resident=%lld expert_slots=%d expert_cache_mib=%lld engine_kind=ds4 "
                                    "cpu_experts=%d ram_experts=%d engine=ds4-0.1",
-                      (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, nh, ram_held);
+                      (long long) o.max_context, (long long) o.max_context, g.nl * g.n_exp - nh, (long long) (ecb >> 20), nh, ram_held);
         v.push_back(b);
         if (commit_kept > 0) {   // (Windows, an integrated GPU: the commit kept experts off the GPU - the server says so)
             std::snprintf(b, sizeof b,
