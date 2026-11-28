@@ -10862,6 +10862,30 @@ int main(int argc, char** argv) {
             else
                 heat.assign(drive.d.usage.size(), 0.0);
         }
+        // STRATA_PROFILE_HALFLIFE=<tokens> (a setting; unset or 0: as before): the profile is ranked by routing scores that
+        // lose half their weight every <tokens> routed tokens and are carried across starts (<profile>.scores), so a short
+        // session hardly moves a long history and sustained new work replaces it.  STRATA_PROFILE_HALFLIFE_CARD=<tokens>:
+        // a second, faster score ranks the experts that start on the card.  STRATA_PROFILE_SEED=<tokens>: with no scores file
+        // yet, the profile the engine started from counts as that many tokens of history.
+        const auto tokens_of = [](const char* k) { const char* v = std::getenv(k); return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0; };
+        const double fade_slow = tokens_of("STRATA_PROFILE_HALFLIFE");
+        const double fade_card = fade_slow > 0 ? tokens_of("STRATA_PROFILE_HALFLIFE_CARD") : 0.0;
+        const std::string score_path = o.expert_profile_save + ".scores";
+        std::vector<float> score_slow, score_card;
+        if (fade_slow > 0 && !heat.empty()) {
+            const bool read = strata::core::read_profile_scores(score_path, g.n_layers, g.n_expert, score_slow, score_card);
+            const double seed = tokens_of("STRATA_PROFILE_SEED");
+            if (!read && seed > 0 && !profile_loaded.empty()) {
+                score_slow = strata::core::seed_profile_scores(g.n_layers, g.n_expert, profile_loaded,
+                                                               seed * (double) (g.n_layers * g.n_expert_used));
+                std::fprintf(stderr, "strata serve: the profile scores start from the loaded profile, counted as %.0f tokens\n", seed);
+            }
+            if (fade_card <= 0) score_card.clear();
+            else if (score_card.empty()) score_card = score_slow;   // (a file without the card's score starts it from the slow one)
+            std::fprintf(stderr, "strata serve: profile scores fade (half-life %.0f tokens%s%s); %s %s\n", fade_slow,
+                         fade_card > 0 ? ", card " : "", fade_card > 0 ? std::to_string((long long) fade_card).c_str() : "",
+                         read ? "carried on from" : "starting new in", score_path.c_str());
+        }
         Clock::time_point profile_saved_at = Clock::now();
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -12194,11 +12218,30 @@ int main(int argc, char** argv) {
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             std::string e;
-            const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                                   profile_loaded);
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            double faded_tokens = 0;
+            if (fade_slow > 0) {
+                // (`heat` counts each pick about 1 / (1 - --adapt-decay) times; a token routes n_expert_used picks a layer)
+                const size_t n = (size_t) (g.n_layers * g.n_expert);
+                const double unit = std::max(0.01, 1.0 - (double) o.adapt_decay);
+                std::vector<double> picks(n, 0.0);
+                double total = 0;
+                for (size_t i = 0; i < n && i < heat.size(); ++i) total += (picks[i] = heat[i] * unit);
+                faded_tokens = total / (double) std::max<int64_t>(1, g.n_layers * g.n_expert_used);
+                strata::core::fade_profile_scores(score_slow, picks, faded_tokens, fade_slow);
+                if (fade_card > 0) strata::core::fade_profile_scores(score_card, picks, faded_tokens, fade_card);
+                std::fill(heat.begin(), heat.end(), 0.0);   // (in the scores now: the next save adds only what comes after)
+                size_t n_card = 0;
+                for (size_t i = 0; i < n && i < resident.size(); ++i) n_card += resident[i];
+                ranked = strata::core::rank_faded_profile(g.n_layers, g.n_expert, score_slow, score_card, n_card, profile_loaded);
+                if (!strata::core::write_profile_scores(score_path, g.n_layers, g.n_expert, score_slow, score_card))
+                    std::fprintf(stderr, "strata serve: the profile scores were not saved to %s\n", score_path.c_str());
+            } else {
+                ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat, profile_loaded);
+            }
             if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
-                             why);
+                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s%s)\n", o.expert_profile_save.c_str(),
+                             why, fade_slow > 0 ? (", " + std::to_string((long long) faded_tokens) + " tokens added to the scores").c_str() : "");
             else
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();

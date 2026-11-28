@@ -2359,6 +2359,18 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
     return env
 
 
+# Hot Rod: the learned expert profile keeps all its history (a half-life so long that nothing fades) and starts it from the
+# profile already there, counted as 20,000 tokens.  28 Nov 2026, Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 3060, two alternated
+# rounds: +9% decode returning to the same work after a restart, +12% on unrelated topics, six checked answers all right.
+# A value the person changed stays through a setup run (carry_over); STRATA_PROFILE_HALFLIFE=0 gives the old profile rule.
+PROFILE_HISTORY_SETTINGS = {"STRATA_PROFILE_HALFLIFE": "1000000000000", "STRATA_PROFILE_SEED": "20000"}
+
+
+def profile_history_env(family: str) -> dict:
+    """The run-config "env" for the Qwen3.8-Flash-Next engine's learned profile (any of its quantizations)."""
+    return dict(PROFILE_HISTORY_SETTINGS) if family in ("qwen", "unsloth") else {}
+
+
 def hotrod_default_env(family: str, model: str, intel: bool) -> dict:
     """Hot Rod: the run-config "env" this fork's measured setup ran with (Qwen3.8-Flash-Next IQ3_S on an RTX 3060, README):
     stand-ins for ranks 2-9 (an unlimited margin: a pick not on the card gets the best resident expert; ranks 0-1 stay
@@ -4696,6 +4708,11 @@ def carry_over(old: dict, cfg: dict) -> list[str]:
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
+    if isinstance(old.get("env"), dict):      # the person's profile-history values win over setup's
+        for k in PROFILE_HISTORY_SETTINGS:
+            if k in old["env"] and k in (cfg.get("env") or {}):
+                cfg["env"][k] = old["env"][k]
+                kept.append(f"env {k}")
     ov, nv = old.get("vision"), cfg.get("vision")
     if isinstance(ov, dict) and isinstance(nv, dict):
         for k, v in ov.items():
@@ -7193,6 +7210,8 @@ def main() -> int:
     if la_model is not None:                           # --expert-predictor
         cfg.setdefault("env", {})["STRATA_LA_MODEL"] = str(la_model)
     # an Intel card comes through the AMD path too (sycl/setup_intel.py): its arch is its driver's name, an AMD one "gfx..."
+    if not (hip and not str(gpu.get("arch") or "").startswith("gfx")) and (penv := profile_history_env(family)):
+        cfg["env"] = {**(cfg.get("env") or {}), **penv}
     if (henv := hotrod_default_env(family, model, hip and not str(gpu.get("arch") or "").startswith("gfx"))):
         cfg["env"] = {**(cfg.get("env") or {}), **henv}
         # no --pcie-frac: any --pcie-frac (0 included) turns STRATA_PCIE_BALANCE off, and the balance sets each layer's PCIe share from

@@ -65,6 +65,30 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior);
 
+/// STRATA_PROFILE_HALFLIFE: routing scores that fade by tokens, carried across starts.  `score` (n_layers x n_expert, in
+/// router picks) becomes score x 0.5^(tokens / half_life) + picks; an empty `score` starts from zero.  A short run
+/// hardly moves a long history, sustained new work replaces it.
+void fade_profile_scores(std::vector<float>& score, const std::vector<double>& picks, double tokens, double half_life);
+
+/// The first scores from an existing profile (an order, with no counts): `picks` router picks spread over its ranked pairs,
+/// falling evenly from the first rank to the last, so the history it holds carries into the scores.
+std::vector<float> seed_profile_scores(int64_t n_layers, int64_t n_expert,
+                                       const std::vector<std::pair<int32_t, int32_t>>& prior, double picks);
+
+/// A profile ranking every (layer, expert) pair by faded scores: first `n_card` pairs by `card` (the fast-fading
+/// score that fills the GPU cache; empty: by `slow`), then the rest by `slow`; ties by `prior`, then by index.
+std::vector<std::pair<int32_t, int32_t>> rank_faded_profile(int64_t n_layers, int64_t n_expert,
+                                                            const std::vector<float>& slow, const std::vector<float>& card,
+                                                            size_t n_card,
+                                                            const std::vector<std::pair<int32_t, int32_t>>& prior);
+
+/// The faded scores' file ("SPSC", version, layers, experts, vectors, then each vector as n_layers x n_expert floats),
+/// written whole or not at all.  A read takes nothing from a file of another shape or one cut short.
+bool write_profile_scores(const std::string& path, int64_t n_layers, int64_t n_expert, const std::vector<float>& slow,
+                          const std::vector<float>& card);
+bool read_profile_scores(const std::string& path, int64_t n_layers, int64_t n_expert, std::vector<float>& slow,
+                         std::vector<float>& card);
+
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table
 /// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,

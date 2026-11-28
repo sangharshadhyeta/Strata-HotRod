@@ -42,6 +42,35 @@ int main() {
     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&
           r0[3] == Pair(1, 3) && r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0), "without heat: resident, then prior");
 
+    {   // STRATA_PROFILE_HALFLIFE: scores fade by tokens, rank first by the card's score then by the slow one
+        std::vector<float> s;
+        std::vector<double> a(12, 0.0), b(12, 0.0);
+        a[1] = 100.0;
+        b[5] = 10.0;
+        strata::core::fade_profile_scores(s, a, 1000.0, 1000.0);
+        check(s.size() == 12 && s[1] == 100.0f, "the first counts start the scores");
+        strata::core::fade_profile_scores(s, b, 10.0, 1000.0);
+        check(s[1] > 99.0f && s[5] == 10.0f, "a short run hardly fades the history");
+        strata::core::fade_profile_scores(s, b, 4000.0, 1000.0);
+        check(s[1] < 7.0f && s[5] > s[1], "sustained new work replaces it");
+        std::vector<float> slow(12, 0.0f), card(12, 0.0f);
+        slow[1] = 9.0f; slow[2] = 8.0f; card[7] = 5.0f;
+        const auto f = strata::core::rank_faded_profile(L, E, slow, card, 1, {{2, 3}});
+        check(f.size() == 12 && f[0] == Pair(7 / E, 7 % E) && f[1] == Pair(1 / E, 1 % E) && f[2] == Pair(2 / E, 2 % E) &&
+              f[3] == Pair(2, 3), "the card's score fills the head, then the slow score, then the prior");
+        const auto sd = strata::core::seed_profile_scores(L, E, {{2, 3}, {0, 1}, {1, 0}}, 60.0);
+        check(sd.size() == 12 && sd[11] == 30.0f && sd[1] == 20.0f && sd[4] == 10.0f && sd[0] == 0.0f,
+              "an existing order seeds the scores, falling by rank");
+        const std::string sp = (std::filesystem::temp_directory_path() / "strata_profile_scores_test.bin").string();
+        std::vector<float> r1, r2;
+        check(strata::core::write_profile_scores(sp, L, E, slow, card), "scores written");
+        check(strata::core::read_profile_scores(sp, L, E, r1, r2) && r1 == slow && r2 == card, "scores read back");
+        check(!strata::core::read_profile_scores(sp, L, E + 1, r1, r2), "another shape is refused");
+        std::filesystem::resize_file(sp, std::filesystem::file_size(sp) - 3);
+        check(!strata::core::read_profile_scores(sp, L, E, r1, r2), "a cut file is refused");
+        std::filesystem::remove(sp);
+    }
+
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "strata_profile_save_test";
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "learned.bin").string();

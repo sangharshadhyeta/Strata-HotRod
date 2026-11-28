@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <cstdlib>
@@ -168,6 +169,101 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     for (size_t r = 0; r < n; ++r)
         ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
     return ranked;
+}
+
+void fade_profile_scores(std::vector<float>& score, const std::vector<double>& picks, double tokens, double half_life) {
+    score.resize(picks.size(), 0.0f);
+    const double keep = half_life > 0.0 ? std::pow(0.5, std::max(0.0, tokens) / half_life) : 0.0;
+    for (size_t i = 0; i < score.size(); ++i) score[i] = (float) ((double) score[i] * keep + picks[i]);
+}
+
+std::vector<float> seed_profile_scores(int64_t n_layers, int64_t n_expert,
+                                       const std::vector<std::pair<int32_t, int32_t>>& prior, double picks) {
+    std::vector<float> s((size_t) (n_layers * n_expert), 0.0f);
+    const double n = (double) prior.size();
+    const double unit = n > 0 ? picks / (n * (n + 1.0) / 2.0) : 0.0;   // (the weights n, n - 1, ..., 1 add up to `picks`)
+    for (size_t r = 0; r < prior.size(); ++r) {
+        const auto [l, e] = prior[r];
+        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) s[(size_t) (l * n_expert + e)] = (float) (unit * (n - (double) r));
+    }
+    return s;
+}
+
+std::vector<std::pair<int32_t, int32_t>> rank_faded_profile(int64_t n_layers, int64_t n_expert,
+                                                            const std::vector<float>& slow, const std::vector<float>& card,
+                                                            size_t n_card,
+                                                            const std::vector<std::pair<int32_t, int32_t>>& prior) {
+    const size_t n = (size_t) (n_layers * n_expert);
+    std::vector<int64_t> prior_rank(n, INT64_MAX);
+    for (size_t r = 0; r < prior.size(); ++r) {
+        const auto [l, e] = prior[r];
+        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
+            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
+            if (pr == INT64_MAX) pr = (int64_t) r;
+        }
+    }
+    std::vector<int64_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
+    auto by = [&](const std::vector<float>& s) {
+        return [&, p = &s](int64_t a, int64_t b) {
+            const float x = (size_t) a < p->size() ? (*p)[(size_t) a] : 0.0f, y = (size_t) b < p->size() ? (*p)[(size_t) b] : 0.0f;
+            if (x != y) return x > y;
+            if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
+            return a < b;
+        };
+    };
+    std::stable_sort(order.begin(), order.end(), by(card.empty() ? slow : card));
+    const size_t head = card.empty() ? n : std::min(n_card, n);
+    std::stable_sort(order.begin() + (std::ptrdiff_t) head, order.end(), by(slow));
+    std::vector<std::pair<int32_t, int32_t>> ranked(n);
+    for (size_t r = 0; r < n; ++r)
+        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
+    return ranked;
+}
+
+bool write_profile_scores(const std::string& path, int64_t n_layers, int64_t n_expert, const std::vector<float>& slow,
+                          const std::vector<float>& card) {
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (slow.size() != n || (!card.empty() && card.size() != n)) return false;
+    const uint32_t hdr[4] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, card.empty() ? 1u : 2u};
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) return false;
+    bool ok = std::fwrite("SPSC", 1, 4, f) == 4 && std::fwrite(hdr, 4, 4, f) == 4 && std::fwrite(slow.data(), 4, n, f) == n &&
+              (card.empty() || std::fwrite(card.data(), 4, n, f) == n);
+    ok = (std::fclose(f) == 0) && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool read_profile_scores(const std::string& path, int64_t n_layers, int64_t n_expert, std::vector<float>& slow,
+                         std::vector<float>& card) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    const size_t n = (size_t) (n_layers * n_expert);
+    char magic[4];
+    uint32_t hdr[4] = {0, 0, 0, 0};
+    std::vector<float> a(n), b;
+    bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "SPSC", 4) == 0 && std::fread(hdr, 4, 4, f) == 4 &&
+              hdr[0] == 1u && hdr[1] == (uint32_t) n_layers && hdr[2] == (uint32_t) n_expert && (hdr[3] == 1u || hdr[3] == 2u) &&
+              std::fread(a.data(), 4, n, f) == n;
+    if (ok && hdr[3] == 2u) {
+        b.resize(n);
+        ok = std::fread(b.data(), 4, n, f) == n;
+    }
+    std::fclose(f);
+    if (!ok) return false;
+    for (const std::vector<float>* v : {&a, &b})
+        for (float x : *v)
+            if (!std::isfinite(x) || x < 0.0f) return false;
+    slow = std::move(a);
+    card = std::move(b);
+    return true;
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
