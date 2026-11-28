@@ -970,8 +970,6 @@ struct Model::Impl {
         err = kHalted;
         return false;
     }
-    std::vector<cudaEvent_t> chunk_done;     // on the last layer's device: chunk k through every layer
-    std::unique_ptr<std::atomic<int>[]> chunk_rec;   // chunk k's event recorded
     // a prompt the flow could take: the flow or windows of 16, whichever this PC runs it faster (pick_path) - this
     // PC's speeds measured at load (calibrate_paths), each path's predictions scaled by how long it really took
     struct PathModel {
@@ -991,7 +989,7 @@ struct Model::Impl {
     } pm;
     static constexpr int kPickMax = 2048;   // (from here on the flow: windows' work grows with every 16 tokens)
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
-    std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
+    std::atomic<int64_t> prog_rows{0};       // the running pass's prompt progress: rows x layers issued (every chunk's every layer)
     WinPlan wplan;
     int head_dev = 0;
     x3::Mat head;
@@ -12789,6 +12787,7 @@ struct Model::Impl {
                 }
                 const bool kvo = run.kv_only(k, il);
                 if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                prog_rows.fetch_add(T, std::memory_order_relaxed);
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
@@ -12798,10 +12797,6 @@ struct Model::Impl {
                     continue;
                 }
                 // through every layer: the chunk's end, and the logits
-                if ((size_t) k < chunk_done.size()) {
-                    CK(cudaEventRecord(chunk_done[(size_t) k], s));
-                    chunk_rec[(size_t) k].store(1, std::memory_order_release);
-                }
                 if (logits_all) {   // every row's logits (tests): the head over the chunk's rows, 16 at a time
                     const size_t base = (size_t) (p0 - run.p0[0]) * g.vocab;
                     for (int r0 = 0; r0 < T; r0 += kWin) {
@@ -12818,7 +12813,6 @@ struct Model::Impl {
                     if (!head_share(d, d.mi, d.x, n_logits, err)) return false;
                 }
             }
-            lm_layers.store((int) li + 1, std::memory_order_release);
         }
         return true;
     }
@@ -12983,6 +12977,7 @@ struct Model::Impl {
                     }
                 }
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (mi == 0) prog_rows.fetch_add(T, std::memory_order_relaxed);
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
@@ -12990,10 +12985,6 @@ struct Model::Impl {
                     if (k >= 2) wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
                 }
-            }
-            if (di == head_dev && (size_t) k < chunk_done.size()) {
-                CK(cudaEventRecord(chunk_done[(size_t) k], s));
-                chunk_rec[(size_t) k].store(1, std::memory_order_release);
             }
             if (d.grp == devs[(size_t) head_dev].grp) {   // the head group: each member its share of the logits
                 if (logits_all) {   // every row's logits (tests): the head over the chunk's rows, 16 at a time
@@ -13366,7 +13357,6 @@ struct Model::Impl {
         c.lc_of.assign(n_exp, -1);
         c.lc_writer.assign(n_exp, -1);
         c.lm = true;
-        lm_layers.store(0);
         return true;
     }
     void lm_end() {
@@ -13484,16 +13474,6 @@ struct Model::Impl {
         pf_end = pos + n - n_logits;   // (STRATA_PREFILL_STANDIN: the rows whose logits are returned route exactly)
         const int64_t pf_gone0 = pf_saved;
         const double tl = now_ms();
-        {   // each chunk's end on the head device, for the progress reports
-            cudaSetDevice(devs[(size_t) head_dev].id);
-            while (chunk_done.size() < run.T.size()) {
-                cudaEvent_t e = nullptr;
-                CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-                chunk_done.push_back(e);
-            }
-            chunk_rec.reset(new std::atomic<int>[chunk_done.size()]);
-            for (size_t i = 0; i < chunk_done.size(); ++i) chunk_rec[i].store(0);
-        }
         prof_chunk = prof_on;
         const bool lm = lm_begin(run);
         struct LmEnd {   // (every way out: its host memory freed once the device is done with it)
@@ -13512,12 +13492,16 @@ struct Model::Impl {
             halt_seen = -1;
         }
         bool halting = false;
+        prog_rows.store(0, std::memory_order_relaxed);
+        int64_t prog_all = 0, prog_said = 0;   // (the rows x layers the pass runs; the tokens' worth last reported)
+        for (size_t k = 0; k < run.T.size(); ++k)
+            for (int il = 0; il < g.nl; ++il)
+                if (run.runs((int) k, il)) prog_all += run.T[k];
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
                 if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
-        size_t reported = 0;
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
@@ -13527,15 +13511,14 @@ struct Model::Impl {
                 halt_k = halt_seen + 1;
                 halt.store(true, std::memory_order_release);
             }
-            if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
-                const int nd = lm_layers.load(std::memory_order_acquire);
-                if (nd > 0 && nd < g.nl) progress((int64_t) n * nd / g.nl);
-            } else if (progress) {   // chunks through every layer (the last layer's device past their event)
-                while (reported < run.T.size() && chunk_rec[reported].load(std::memory_order_acquire) &&
-                       cudaEventQuery(chunk_done[reported]) == cudaSuccess)
-                    ++reported;
-                if (reported > 0 && reported < run.T.size())
-                    progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
+            // the prompt's progress: the share of the layer steps done, as tokens - and only when it moved: a report that repeats
+            // the same count makes the reader's tokens-per-second sag until the next step lands
+            if (progress && prog_all > 0) {
+                const int64_t got = (int64_t) ((double) n * (double) prog_rows.load(std::memory_order_relaxed) / (double) prog_all);
+                if (got > prog_said && got < n) {
+                    prog_said = got;
+                    progress(got);
+                }
             }
             if (all) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
