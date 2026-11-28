@@ -377,6 +377,8 @@ function render(m) {
   if (tab === "monitor") renderResidency(m.residency);
   if (tab === "monitor") renderTimeline(m.timeline);
   if (tab === "about") renderAbout(eng, hw, st);
+  // the Monitor's recorder (recorder.js) draws from the same poll: the raw histories, the live state, the numbers the cards just got
+  document.dispatchEvent(new CustomEvent("strata:metrics", {detail: {m, live, hw, st, eng, h, last}}));
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
