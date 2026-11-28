@@ -18,7 +18,7 @@ import setup  # noqa: E402
 
 ONE = [{"vendor": "nvidia", "uma": False, "index": 0}]
 SIX = {"DS4_RING", "DS4_RING_PIN", "STRATA_STANDIN", "DS4_LEND", "DS4_LEND_RING", "DS4_RING_STICKY"}
-SETTINGS = {"STRATA_ROUTE_RESIDENT_RANKS", "STRATA_ROUTE_RESIDENT_EDGE"}
+SETTINGS = {"STRATA_ROUTE_RESIDENT_RANKS", "STRATA_ROUTE_RESIDENT_EDGE", "DS4_PICK_MIN"}
 
 
 class RingEnv(unittest.TestCase):
@@ -54,10 +54,11 @@ class RingEnv(unittest.TestCase):
         self.assertEqual(new["env"], {"MY_VAR": "1"})   # (the ring is off on this run: its old keys do not linger)
 
     def test_a_rerun_keeps_the_persons_rank_floor_and_edge(self):
-        old = {"arch": "deepseek41", "env": {"STRATA_ROUTE_RESIDENT_RANKS": "4", "STRATA_ROUTE_RESIDENT_EDGE": "0"}}
+        old = {"arch": "deepseek41", "env": {"STRATA_ROUTE_RESIDENT_RANKS": "4", "STRATA_ROUTE_RESIDENT_EDGE": "0", "DS4_PICK_MIN": "96"}}
         new = {"arch": "deepseek41", "env": self.env(ONE), "model_name": "m"}
         setup.carry_over(old, new)
         self.assertEqual((new["env"]["STRATA_ROUTE_RESIDENT_RANKS"], new["env"]["STRATA_ROUTE_RESIDENT_EDGE"]), ("4", "0"))
+        self.assertEqual(new["env"]["DS4_PICK_MIN"], "96")
 
     def test_another_models_standin_key_is_the_persons_own(self):
         old = {"arch": "qwen35moe", "env": {"STRATA_STANDIN": "1"}}

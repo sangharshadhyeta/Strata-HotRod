@@ -6462,8 +6462,8 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
-    if cfg.get("arch") == "deepseek41" and isinstance(old.get("env"), dict):   # the person's rank floor and edge win over setup's
-        for k in DSV41_STANDIN_SETTINGS:
+    if cfg.get("arch") == "deepseek41" and isinstance(old.get("env"), dict):   # the person's values win over setup's
+        for k in [*DSV41_STANDIN_SETTINGS, *DSV41_PROMPT_SETTINGS]:
             if k in old["env"] and k in (cfg.get("env") or {}):
                 cfg["env"][k] = old["env"][k]
                 kept.append(f"env {k}")
@@ -8257,6 +8257,11 @@ def dsv41_config_env(cards) -> dict:
 # changed there stays through a setup run (carry_over)
 DSV41_STANDIN_SETTINGS = {"STRATA_ROUTE_RESIDENT_RANKS": "3", "STRATA_ROUTE_RESIDENT_EDGE": "1"}
 
+# every prompt of two tokens or more through the chunked pass (Strata-HotRod's Qwen engine streams every prompt).  Upstream's
+# rule reads below 96 tokens in windows of 16.  28 Nov 2026, RTX 3060, Maya-XS, two alternated rounds: reading 45 / 69 / 87
+# tokens 6.6 / 9.5 / 11.5 s in windows against 4.9 / 6.2 / 7.1 s streamed; follow-up turns of 17-19 new tokens 2.2 vs 2.0 s.
+DSV41_PROMPT_SETTINGS = {"DS4_PICK_MIN": "2"}
+
 
 def dsv41_ring_env(cards) -> dict:
     """The VRAM staging ring, the arena lend and the stand-ins: the switches the speeds in the README were measured with (RTX 3060 12 GB,
@@ -8272,7 +8277,7 @@ def dsv41_ring_env(cards) -> dict:
     if len(cards or []) != 1 or cards[0].get("vendor") != "nvidia" or cards[0].get("uma"):
         return {}
     return {"DS4_RING": asked.strip() if asked is not None else "32", "DS4_RING_PIN": "1", "STRATA_STANDIN": "1", "DS4_LEND": "1",
-            "DS4_LEND_RING": "1", "DS4_RING_STICKY": "1", **DSV41_STANDIN_SETTINGS}
+            "DS4_LEND_RING": "1", "DS4_RING_STICKY": "1", **DSV41_STANDIN_SETTINGS, **DSV41_PROMPT_SETTINGS}
 
 
 def dsv41_engine_env(lib_dirs) -> dict:

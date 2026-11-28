@@ -301,6 +301,10 @@ Reliability and security fixes; no measured speed change.  What is still missing
 - From upstream Strata: thread pool wake-up fence; no sticky CUDA error after a failed picture-tower take; after a fatal
   graphics error the engine ends and the server restarts it (three in ten minutes stop the restarts); a NaN router ends
   the request; `engine_ready_s` counts from the last sign of life.
+- Setup writes `DS4_PICK_MIN=2`: every prompt of two tokens or more takes the chunked pass (upstream: from 96 tokens,
+  windows of 16 below).  Two alternated rounds: 45 / 69 / 87 tokens read in 4.9 / 6.2 / 7.1 s against 6.6 / 9.5 / 11.5 s;
+  follow-up turns (17-19 new tokens) 2.0 against 2.2 s; 124 tokens (the chunked pass either way) 8.0 and 7.9 s.  The two
+  paths round differently, so answers can differ.
 - Switches: `DS4_LANE_SPIN_MS` (the CPU lane's spin before it naps, 2 as before); `DS4_INJECT_FATAL=N` (test only);
   `STRATA_ROUTE_RESIDENT_RANKS` / `_EDGE` are written by setup, and `STRATA_DS4_DISK_SKIP_W` never leaves out a pick
   below that rank floor.
