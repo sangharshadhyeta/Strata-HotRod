@@ -4073,7 +4073,13 @@ struct Model::Impl {
                   std::fwrite(ml_lv.data(), 1, ml_lv.size(), f) == ml_lv.size() &&
                   std::fwrite(ml_cost.data(), sizeof(double), ml_cost.size(), f) == ml_cost.size();
         ok = std::fclose(f) == 0 && ok;
-        if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) std::fprintf(stderr, "ds4: DS4_MASK=learn: %s not written\n", path.c_str());
+        std::error_code ec;
+        if (ok) std::filesystem::rename(tmp, path, ec);
+        if (!ok || ec) {   // (the temp file goes; the table on disk stays as it was)
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            std::fprintf(stderr, "ds4: DS4_MASK=learn: %s not written\n", path.c_str());
+        }
     }
     // the saved table, when its shape and version are this model's (else the start is fresh)
     bool ml_load() {
@@ -4577,9 +4583,15 @@ struct Model::Impl {
     std::map<std::string, int64_t> vram_reserve_read() const {
         std::map<std::string, int64_t> m;
         std::ifstream f(o.pack + "/vram-reserve.txt");
-        std::string k;
-        long long v = 0;
-        while (f >> k >> v) m[k] = v;
+        std::string line;
+        while (std::getline(f, line)) {   // whole or nothing: a file cut short (no newline at its end, a line without its number) is none
+            if (f.eof()) return {};
+            std::istringstream ls(line);
+            std::string k, extra;
+            long long v = 0;
+            if (!(ls >> k >> v) || (ls >> extra)) return {};
+            m[k] = v;
+        }
         return m;
     }
     void vram_reserve_apply() {
@@ -4618,12 +4630,12 @@ struct Model::Impl {
         {
             std::ofstream f(tmp, std::ios::trunc);
             for (const auto& kv : m) f << kv.first << " " << kv.second << "\n";
-            f.flush();
+            f.close();   // (the close is checked too: a full disk can fail there)
             wrote_ok = static_cast<bool>(f);   // a write that failed (a full disk) must not replace the good file with a short one
         }
         std::error_code ec;
         if (wrote_ok) std::filesystem::rename(tmp, path, ec);
-        else std::filesystem::remove(tmp, ec);
+        if (!wrote_ok || ec) std::filesystem::remove(tmp, ec);   // (a temp file a failed rename leaves goes too)
         std::fprintf(stderr, "ds4: VRAM reserve: the load ended with %lld MiB free%s; the next start keeps %lld MiB (was %lld)\n",
                      (long long) free_mib, ring_bytes != 0 ? " (the ring's slots counted as free)" : "", (long long) now, (long long) old);
     }
@@ -4650,20 +4662,34 @@ struct Model::Impl {
             if (c == ' ') c = '_';
         return name + "/" + std::to_string(devs[0].total >> 20) + "MiB";
     }
+    // the file's lines: key, chunk, settled, f_ref.  Whole or nothing: a file cut short (no newline at its end, a line without its four
+    // fields) is read as empty
+    std::map<std::string, std::array<long long, 3>> chunk_learn_read() const {
+        std::map<std::string, std::array<long long, 3>> m;
+        std::ifstream f(chunk_learn_path());
+        std::string line;
+        while (std::getline(f, line)) {
+            if (f.eof()) return {};
+            std::istringstream ls(line);
+            std::string k, extra;
+            long long v = 0, s = 0, fr = 0;
+            if (!(ls >> k >> v >> s >> fr) || (ls >> extra)) return {};
+            m[k] = {v, s, fr};
+        }
+        return m;
+    }
     bool chunk_learned_read(int& val, int& settled, double& fref) const {
         const std::string key = chunk_learn_key();
         if (key.empty()) return false;
-        std::ifstream f(chunk_learn_path());
-        std::string k;
-        long long v = 0, s = 0, fr = 0;
-        while (f >> k >> v >> s >> fr)
-            if (k == key && v >= 256 && v <= (1 << 20)) {   // (bounded before the cast: a damaged file's 2^32 + 1024 must not become 1024)
-                val = (int) v;
-                settled = (int) s;
-                fref = (double) fr / 1000.0;
-                return true;
-            }
-        return false;
+        const auto m = chunk_learn_read();
+        const auto it = m.find(key);
+        if (it == m.end()) return false;
+        const long long v = it->second[0];
+        if (v < 256 || v > (1 << 20)) return false;   // (bounded before the cast: a damaged file's 2^32 + 1024 must not become 1024)
+        val = (int) v;
+        settled = (int) it->second[1];
+        fref = (double) it->second[2] / 1000.0;
+        return true;
     }
     int chunk_eff = 0;               // the chunk a pass is cut in (<= chunk, the arena's): the search's candidate; 0: chunk
     int chunk_settled = 0;           // 1: the file (or the search) settled it
@@ -4673,25 +4699,19 @@ struct Model::Impl {
     bool cl_done = false;            // settled: never tested again (delete prefill-chunk.txt to search anew)
     int chunk_rule = 4096;           // the rule's chunk: the search starts here and does not go above it
     void chunk_learn_write(int value, int settled) {
-        std::map<std::string, std::array<long long, 3>> m;
-        {
-            std::ifstream f2(chunk_learn_path());
-            std::string k;
-            long long v = 0, s = 0, fr = 0;
-            while (f2 >> k >> v >> s >> fr) m[k] = {v, s, fr};
-        }
+        auto m = chunk_learn_read();
         m[chunk_learn_key()] = {(long long) value, (long long) settled, std::llround(cl_fref * 1000.0)};
         const std::string path = chunk_learn_path(), tmp = path + ".tmp";
         bool wrote_ok = false;
         {
             std::ofstream f3(tmp, std::ios::trunc);
             for (const auto& kv : m) f3 << kv.first << " " << kv.second[0] << " " << kv.second[1] << " " << kv.second[2] << "\n";
-            f3.flush();
+            f3.close();   // (the close is checked too: a full disk can fail there)
             wrote_ok = static_cast<bool>(f3);   // a failed write (a full disk) must not replace the settled chunk with a short file
         }
         std::error_code ec;
         if (wrote_ok) std::filesystem::rename(tmp, path, ec);
-        else std::filesystem::remove(tmp, ec);
+        if (!wrote_ok || ec) std::filesystem::remove(tmp, ec);   // (a temp file a failed rename leaves goes too)
     }
     void chunk_learn_pass(int n, double ms, double wait_ms) {
         static const bool off = std::getenv("DS4_CHUNK_LEARN") != nullptr && std::atoi(std::getenv("DS4_CHUNK_LEARN")) == 0;
@@ -5221,12 +5241,12 @@ struct Model::Impl {
         {
             std::ofstream f(tmp, std::ios::trunc);
             for (const auto& kv : m) f << kv.first << " " << kv.second << "\n";
-            f.flush();
+            f.close();   // (the close is checked too: a full disk can fail there)
             wrote_ok = static_cast<bool>(f);   // a write that failed (a full disk) must not replace the good file with a short one
         }
         std::error_code ec;
         if (wrote_ok) std::filesystem::rename(tmp, path, ec);
-        else std::filesystem::remove(tmp, ec);
+        if (!wrote_ok || ec) std::filesystem::remove(tmp, ec);   // (a temp file a failed rename leaves goes too)
         std::fprintf(stderr, "ds4: the picture tower needs %lld MiB free at rest (%lld + %lld) and %lld MiB are free: the next start keeps %lld MiB (was %lld)\n",
                      (long long) need, (long long) (vt.device_bytes() >> 20), (long long) VisionTower::kLazyMargin / 2, (long long) free_mib, (long long) now,
                      (long long) old);
@@ -7336,6 +7356,8 @@ struct Model::Impl {
         std::stringstream ss;
         ss << f.rdbuf();
         const std::string s = ss.str();
+        const size_t last = s.find_last_not_of(" \t\r\n");
+        if (last == std::string::npos || s[last] != '}') return m;   // whole or nothing: the file ends with its "}" (a cut-short file is none)
         size_t i = 0;
         while (i < s.size()) {
             const size_t q1 = s.find('"', i);
@@ -7457,13 +7479,13 @@ struct Model::Impl {
             size_t n = 0;
             for (const auto& kv : m) f << "  \"" << kv.first << "\": " << kv.second << (++n < m.size() ? ",\n" : "\n");
             f << "}\n";
-            f.flush();
+            f.close();   // (the close is checked too: a full disk can fail there)
             wrote_ok = static_cast<bool>(f);   // a failed write (a full disk) must not replace the good file with a short one
         }
         std::error_code ec;
         if (wrote_ok) std::filesystem::rename(tmp, path, ec);
-        else {
-            std::filesystem::remove(tmp, ec);
+        if (!wrote_ok || ec) {
+            std::filesystem::remove(tmp, ec);   // (a temp file a failed rename leaves goes too)
             ec = std::make_error_code(std::errc::io_error);
         }
         if (ec) std::fprintf(stderr, "ds4: RAM store: %s cannot be written (the learned values stay for this run)\n", path.c_str());
@@ -11588,23 +11610,31 @@ struct Model::Impl {
         uint32_t hd[4] = {0, 0, 0, 0};
         size_t got = 0;
         const int nl = g.nl, n = g.n_exp;
-        if (std::fread(hd, 4, 4, f) == 4 && hd[0] == kLearnMagic && (int) hd[1] == nl && (int) hd[2] == n) {
-            for (uint32_t i = 0; i < hd[3]; ++i) {
-                uint64_t key = 0;
-                LearnPair p;
-                if (std::fread(&key, 8, 1, f) != 1 || std::fread(&p.num, 8, 1, f) != 1 || std::fread(&p.den, 8, 1, f) != 1 ||
-                    std::fread(&p.ee, 8, 1, f) != 1 || std::fread(&p.n, 4, 1, f) != 1 || std::fread(&p.c, 4, 1, f) != 1)
-                    break;
-                const int il = (int) (key >> 40), e = (int) ((key >> 20) & 0xFFFFFu), s = (int) (key & 0xFFFFFu);
-                if (il >= nl || e >= n || s >= n || learn_count[(size_t) il] >= kLearnPerLayer || !std::isfinite(p.c)) continue;
-                p.used = ++learn_tick;
-                learn_pairs[key] = p;
-                ++learn_count[(size_t) il];
-                if (p.n >= kLearnReady) c[((size_t) il * n + e) * n + s] = p.c;
-                ++got;
-            }
+        // whole or nothing: every pair is read first, and a file cut short takes none (the learner starts fresh)
+        std::vector<std::pair<uint64_t, LearnPair>> rows;
+        bool whole = std::fread(hd, 4, 4, f) == 4 && hd[0] == kLearnMagic && (int) hd[1] == nl && (int) hd[2] == n;
+        for (uint32_t i = 0; whole && i < hd[3]; ++i) {
+            uint64_t key = 0;
+            LearnPair p;
+            if (std::fread(&key, 8, 1, f) != 1 || std::fread(&p.num, 8, 1, f) != 1 || std::fread(&p.den, 8, 1, f) != 1 ||
+                std::fread(&p.ee, 8, 1, f) != 1 || std::fread(&p.n, 4, 1, f) != 1 || std::fread(&p.c, 4, 1, f) != 1)
+                whole = false;
+            else
+                rows.emplace_back(key, p);
         }
         std::fclose(f);
+        if (!whole) return 0;
+        for (auto& row : rows) {
+            const uint64_t key = row.first;
+            LearnPair& p = row.second;
+            const int il = (int) (key >> 40), e = (int) ((key >> 20) & 0xFFFFFu), s = (int) (key & 0xFFFFFu);
+            if (il >= nl || e >= n || s >= n || learn_count[(size_t) il] >= kLearnPerLayer || !std::isfinite(p.c)) continue;
+            p.used = ++learn_tick;
+            learn_pairs[key] = p;
+            ++learn_count[(size_t) il];
+            if (p.n >= kLearnReady) c[((size_t) il * n + e) * n + s] = p.c;
+            ++got;
+        }
         return got;
     }
     void learn_save() const {
@@ -14745,8 +14775,9 @@ struct Model::Impl {
         const std::string tmp = o.profile + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (f == nullptr) return;
-        const bool ok = std::fwrite(prof.data(), 4, prof.size(), f) == prof.size();
-        std::fclose(f);
+        const bool wrote = std::fwrite(prof.data(), 4, prof.size(), f) == prof.size();
+        const bool closed = std::fclose(f) == 0;   // (a write that only fails at the close, on a full disk, counts too)
+        const bool ok = wrote && closed;
         // (the old profile replaced: std::rename does not replace an existing file on Windows, so there the profile
         // never moved on and only .tmp files were left)
         if (!ok || !os::replace_file(tmp, o.profile)) std::remove(tmp.c_str());

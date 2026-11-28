@@ -29,6 +29,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <utility>
@@ -178,29 +180,33 @@ public:
             if (!bits.empty()) ok = ok && std::fprintf(f, "ctrl %s\n", bits.c_str()) > 0;
         }
         ok = std::fclose(f) == 0 && ok;
-        if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+        std::error_code ec;
+        if (ok) std::filesystem::rename(tmp, path, ec);   // (std::filesystem, not std::rename: Windows' rename fails on an existing file)
+        if (ok && !ec) return true;
         std::remove(tmp.c_str());
         return false;
     }
 
-    // Reads the state from path.  False when the file is missing or has no budget line.  b and clean, step, tests and lastwin are
-    // taken as saved; k is taken unless k is pinned.  Call before the first request.
+    // Reads the state from path.  False when the file is missing, has no budget line, or is cut short (a line without its newline:
+    // then nothing is taken).  b and clean, step, tests and lastwin are taken as saved; k is taken unless k is pinned.  Call before the
+    // first request.
     bool load(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "r");
-        if (f == nullptr) return false;
-        char line[kCtrlRing + 16];   // the saved 'ctrl ' line is up to kCtrlRing characters long (256 held the first 250 only)
+        std::ifstream f(path);
+        if (!f) return false;
         double budget = -1.0, k = -1.0, step = -1.0, clean = -1.0, tests = -1.0, lastwin = 2.0, alltok = 0.0, allfl = 0.0;
-        while (std::fgets(line, sizeof line, f) != nullptr) {
+        std::string ctrl;   // the control ring (0/1 characters, oldest first): applied only once the whole file has been read
+        bool has_ctrl = false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (f.eof()) return false;   // the last line has no newline: the file was cut short
             char key[32] = "";
             double v = 0.0;
-            if (std::strncmp(line, "ctrl ", 5) == 0) {   // the control ring (0/1 characters, oldest first)
-                ctrl_cnt_ = 0;
-                ctrl_pos_ = 0;
-                for (const char* q = line + 5; *q == '0' || *q == '1'; ++q) note_control(*q == '1');
-                ctrl_req_ = 0;
+            if (line.compare(0, 5, "ctrl ") == 0) {
+                ctrl = line.substr(5);
+                has_ctrl = true;
                 continue;
             }
-            if (std::sscanf(line, "%31s %lf", key, &v) != 2) continue;
+            if (std::sscanf(line.c_str(), "%31s %lf", key, &v) != 2) continue;
             if (std::strcmp(key, "budget") == 0) budget = v;
             else if (std::strcmp(key, "k") == 0) k = v;
             else if (std::strcmp(key, "step") == 0) step = v;
@@ -210,7 +216,6 @@ public:
             else if (std::strcmp(key, "alltok") == 0) alltok = v;
             else if (std::strcmp(key, "allfl") == 0) allfl = v;
         }
-        std::fclose(f);
         if (budget < 0.0) return false;
         b_ = clamp_b(budget);
         req_b_ = brake_on_ ? 0.5f * b_ : b_;
@@ -221,6 +226,15 @@ public:
         if (lastwin == -1.0 || lastwin == 0.0 || lastwin == 1.0) last_win_ = (int) lastwin;
         all_tok_ = alltok > 0.0 ? (long long) alltok : 0;   // (a missing line is 0)
         all_fl_ = allfl > 0.0 ? (long long) allfl : 0;
+        if (has_ctrl) {
+            ctrl_cnt_ = 0;
+            ctrl_pos_ = 0;
+            for (char c : ctrl) {
+                if (c != '0' && c != '1') break;
+                note_control(c == '1');
+            }
+            ctrl_req_ = 0;
+        }
         return true;
     }
 

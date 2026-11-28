@@ -36,11 +36,19 @@ inline bool write(const std::string& path, const std::string& identity, const st
         f.write((const char*) &nc, 8);
         f.write((const char*) cks.data(), (std::streamsize) (nc * sizeof(int64_t)));
         f.write((const char*) &kMagic, 8);
-        f.flush();
-        if (!f) return false;
+        f.close();   // (a write that failed, or a close that failed on a full disk, shows here)
+        if (!f) {
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            return false;
+        }
     }
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code rm;
+        std::filesystem::remove(tmp, rm);
+    }
     return !ec;
 }
 

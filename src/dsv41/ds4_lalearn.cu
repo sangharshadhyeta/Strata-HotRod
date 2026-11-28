@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -750,7 +751,9 @@ bool save(const char* path, std::string& msg) {
     }
     const bool closed = std::fclose(f) == 0;
     if (!ok || !closed) { std::remove(tmp.c_str()); msg = "write failed"; return false; }
-    if (std::rename(tmp.c_str(), path) != 0) { std::remove(tmp.c_str()); msg = "rename failed"; return false; }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);   // (std::filesystem: Windows' rename fails on an existing file)
+    if (ec) { std::remove(tmp.c_str()); msg = "rename failed"; return false; }
     return true;
 }
 

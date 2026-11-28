@@ -534,7 +534,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         {
             std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
             f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
-            f.flush();
+            f.close();   // (the close is checked too: a full disk can fail there)
             if (!f) {
                 std::filesystem::remove(path + ".tmp", ec);
                 std::fprintf(stderr, "ds4 slots: writing %s.tmp failed (disk full?)\n", path.c_str());

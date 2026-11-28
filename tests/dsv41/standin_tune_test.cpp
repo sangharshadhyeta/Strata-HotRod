@@ -410,7 +410,34 @@ static void test_lifetime() {
     std::filesystem::remove(c_path);
 }
 
+// 7. A state file cut short is refused as a whole: a line without its newline is not taken, and the state keeps what it had.
+static void test_truncated() {
+    const std::string a_path = tmp_path("ds4_standin_tune_cut_a.txt");
+    const std::string c_path = tmp_path("ds4_standin_tune_cut_c.txt");
+    StandinTune a;
+    a.configure(0.2f, 4.0f, false, true);
+    CHECK(a.save(a_path));
+    const std::string full = slurp(a_path);
+    StandinTune r;
+    r.configure(0.3f, 3.0f, false, true);
+    const float b0 = r.b(), k0 = r.k();
+    const long long t0 = r.lifetime_tok();
+    // no final newline; cut inside the last line; cut inside the k line (after its key)
+    const size_t cuts[] = {full.size() - 1, full.size() - 3, full.find('\n') + 2};
+    for (size_t cut : cuts) {
+        { std::ofstream f(c_path, std::ios::binary); f << full.substr(0, cut); }
+        CHECK(!r.load(c_path));
+        CHECK(r.b() == b0 && r.k() == k0 && r.lifetime_tok() == t0);
+    }
+    CHECK(r.load(a_path));   // the whole file is still taken
+    CHECK(r.b() == a.b());
+    CHECK(r.k() == a.k());
+    std::filesystem::remove(a_path);
+    std::filesystem::remove(c_path);
+}
+
 int main() {
+    test_truncated();
     test_climb_ceiling(true);
     test_climb_ceiling(false);
     test_climb_to_knee(true);
