@@ -1605,7 +1605,8 @@ struct Model::Impl {
     // weights is below this and whose pages are not in RAM now (the page cache or the RAM tier; os::in_ram - Linux every
     // page, Windows sampled pages of the working set), so a token waits on the SSD only for the experts that weigh; the
     // weight it carried is lost (no renormalisation).  On layers from STRATA_DS4_DISK_SKIP_FROM (0) on.  An expert left
-    // out still counts as used (the expert cache, the profile).
+    // out still counts as used (the expert cache, the profile).  The top ranks are never left out (Strata-HotRod's rank
+    // floor): only picks from the stand-ins' floor rank on (STRATA_ROUTE_RESIDENT_RANKS; 2 without stand-ins).
     const float disk_skip_w = [] {
         const char* v = std::getenv("STRATA_DS4_DISK_SKIP_W");
         return v != nullptr ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
@@ -10982,6 +10983,7 @@ struct Model::Impl {
                     std::fwrite(rec.data(), 1, rec.size(), trace_f);
                 }
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                const int dsk_rank = d_standin != nullptr ? standin_floor : 2;   // (DISK_SKIP_W: the first rank it may leave out)
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     if (dsk)
@@ -11013,7 +11015,7 @@ struct Model::Impl {
                                 ++st.store_zc;
                                 continue;
                             }
-                            if (dsk && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
+                            if (dsk && i >= dsk_rank && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
                                 ++st.skipped;
                                 continue;
                             }
