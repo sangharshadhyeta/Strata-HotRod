@@ -8065,6 +8065,23 @@ struct Model::Impl {
         return (uint64_t) off;
     }
 
+    // a device's router that had no pick to make (every score NaN: the gate's input went non-finite) since the last call: the
+    // kernels took a stand-in expert so nothing read out of bounds, and this is how the request hears of it (ds4_main polls
+    // it a few tokens apart) - once per device in the log, and the caller ends the request with an error
+    bool router_nonfinite() {
+        bool bad = false;
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            if (router_nonfinite_take(d.st)) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "ds4: WARNING: the router met scores that are not numbers (NaN) on CUDA%d - the model's "
+                                         "activations went non-finite; its picks are stand-ins and the answer is not reliable\n", d.id);
+                bad = true;
+            }
+        }
+        return bad;
+    }
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
         size_t off = 0;
         bool wrote = false, ok = false;
@@ -10887,16 +10904,18 @@ struct Model::Impl {
     }
 
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
-    // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
+    // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one (DS4_LANE_SPIN_MS
+    // sets the spin in ms: a decode layer can take longer than 2 ms on some cards, then the thread naps before every request).
     void serve_lane() {
         unsigned next = 1;
         auto last = std::chrono::steady_clock::now();
         std::vector<Ent> ents;
+        static const long spin_ms = std::getenv("DS4_LANE_SPIN_MS") ? std::atol(std::getenv("DS4_LANE_SPIN_MS")) : 2;
         while (!quit.load(std::memory_order_relaxed)) {
             Req& r = reqs[next % kRing];
             if (*(volatile unsigned*) &r.seq != next) {
                 cpu_relax();
-                if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(2))
+                if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(spin_ms))
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
                 continue;
             }
@@ -14912,6 +14931,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::save_profile() const { p_->save_profile(); }
+bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::request_end(int64_t generated) { p_->request_end(generated); }
 void Model::request_begin() { p_->request_begin(); }
 const Stats& Model::stats() const {
