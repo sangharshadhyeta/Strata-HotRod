@@ -325,3 +325,11 @@ Maya-XS (RTX 3060 12 GB), prompts read in tokens a second, off -> on: 77 tokens 
 every leg.  A short date puzzle ran past the 2500-token limit while still thinking in both "on" rounds; "off" finished
 at 2058 and 1866 tokens with the right dates.  One question cannot tell whether that is the switch, so it stays off:
 the gain is under a second, and only on short prompts.
+
+**Prompt tail** (`STRATA_PROMPT_TAIL=1`, opt-in, off by default).  After the chunked pass of a prompt's end, the experts
+its last chunk routed to (ranks 0-1 counted twice, as main) get the heat a decode picking them at that rate would hold
+(`picks / rows x 256 / (1 - DS4_CACHE_DECAY)`) before the settle's swap rounds; a fixed `DS4_LEND` plan takes them first.
+No change to which experts a token computes.  Two alternated rounds, five long prompts with a follow-up each (Maya-XS,
+RTX 3060 12 GB), decode tok/s off / on: 5.60-6.58 / 5.46-6.81, the same spread; only 12-225 of 4000-11000 tail experts
+not on the card landed there after the settle (one swap per layer per round), and with the ring's arena no fixed plan
+exists.  No gain measured, so it stays off.

@@ -1593,6 +1593,19 @@ struct Model::Impl {
     const float c_margin = env_f("DS4_CACHE_MARGIN", 1.25f), c_bonus = env_f("DS4_CACHE_BONUS", 1.0f),
                 c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
     const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
+    static constexpr int kDecayTokens = 256;   // the tokens between two decays of the heat
+    // STRATA_PROMPT_TAIL=1 (opt-in; unset or 0: nothing here runs) - main's prompt tail: the experts the prompt's last chunk (a
+    // chunked pass of feed_mark, the prompt's end) routed to get, on top of the heat the pass gave them, the heat a decode that
+    // kept picking them at that rate would hold: picks / rows (ranks 0-1 count twice, main's rule) x kDecayTokens / (1 - c_decay),
+    // before cache_settle's swap rounds; the next lend plan (DS4_LEND's fixed experts) takes them first.  A stopped or failed
+    // read seeds nothing.  No change to which experts a token computes.
+    const bool tail_on = env_f("STRATA_PROMPT_TAIL", 0.0f) != 0.0f;
+    int tail_k = -1;                 // the running pass's chunk whose picks are counted (its last); -1: none
+    std::vector<float> tail_n;       // its picks per (trunk layer, expert)
+    std::vector<int> tail_rows;      // ... and the rows each trunk layer routed in it (a long prompt's skip: fewer in some)
+    std::vector<float> tail_rate;    // picks / rows, for the lend plan after the pass; empty: none
+    int tail_tok = 0;                // the seeded pass's tail tokens (0: nothing seeded)
+    size_t tail_cold = 0, tail_vram = 0, tail_lent = 0;   // its experts not in VRAM then; of them in VRAM after the settle, planned to be lent
     // the RAM tier (a GGUF's in-place experts, as GLM's: the hottest in VRAM, the next hottest here, the coldest in the
     // files): RAM slots of one expert blob each, filled at load with the hottest experts VRAM does not hold, so the
     // CPU lane reads them from RAM; between windows (cache_tick) a hotter expert from the files takes the place of the
@@ -9437,6 +9450,40 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: expert cache: %lld swaps after the prompt (%.0f ms)\n", (long long) (st.swaps - s0),
                          now_ms() - t0);
     }
+    // (STRATA_PROMPT_TAIL; the host, after a chunked pass that read every layer of its last chunk, of T tokens) that chunk's
+    // routing into the heat and the next lend plan's order (see the members); cold: its experts not in VRAM now.  A Stop that
+    // arrived meanwhile: nothing
+    void tail_seed(int T, std::vector<std::pair<int, int>>& cold) {
+        tail_k = -1;
+        if (cancel && cancel()) return;
+        const float keep = 1.0f - c_decay;   // (<= 1e-3, as main: no steady state, the heat as it is)
+        tail_rate.assign(tail_n.size(), 0.0f);
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& l = L[(size_t) il];
+            const int rows = tail_rows[(size_t) il];
+            for (int e = 0; rows > 0 && e < l.n_exp; ++e) {
+                const size_t j = (size_t) il * g.n_exp + e;
+                if (tail_n[j] <= 0.0f) continue;
+                tail_rate[j] = tail_n[j] / (float) rows;
+                if (keep > 1e-3f) l.heat[(size_t) e] += tail_rate[j] * (float) kDecayTokens / keep;
+                if (l.slot[(size_t) e] < 0) cold.push_back({il, e});
+            }
+        }
+        tail_tok = T;
+        tail_cold = cold.size();
+    }
+    // (STRATA_PROMPT_TAIL) the request's line, after the prompt's last run and its lend plan
+    void tail_report() {
+        if (!tail_on) return;
+        if (tail_tok > 0)
+            std::fprintf(stderr, "ds4: prompt tail: %d tokens, %zu experts not in VRAM among those they routed to; heat %s; %zu of them in "
+                                 "VRAM after the settle, %zu planned to be lent%s\n",
+                         tail_tok, tail_cold, 1.0f - c_decay > 1e-3f ? "seeded" : "not seeded (DS4_CACHE_DECAY)", tail_vram, tail_lent,
+                         lend_on && lend_ring ? " (the arena is the ring's: no fixed plan)" : "");
+        else
+            std::fprintf(stderr, "ds4: prompt tail: none (the prompt's last run was not a chunked pass, or it was stopped or failed)\n");
+        tail_tok = 0;
+    }
     void cache_tick(int T) {
         cache_tick_swaps(T);
         store_sync();
@@ -9644,7 +9691,7 @@ struct Model::Impl {
         }
         if (lend_on) lend_publish();   // (DS4_LEND: the copies the fill made, into the table - between windows, as the swaps)
         decay_tokens += T;
-        if (decay_tokens >= 256) {   // older use counts less: x0.9 every 256 tokens
+        if (decay_tokens >= kDecayTokens) {   // older use counts less: x0.9 every 256 tokens
             decay_tokens = 0;
             for (Layer& l : L)
                 for (float& h : l.heat) h *= c_decay;
@@ -10733,6 +10780,7 @@ struct Model::Impl {
         struct Cand {
             float heat;
             int il, e;
+            float tail;   // (STRATA_PROMPT_TAIL: its rate in the prompt's last chunk; 0: none, or the switch off)
         };
         std::vector<Cand> cand;
         for (size_t il = 0; il < L.size(); ++il) {
@@ -10748,10 +10796,16 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || lend_of[il][(size_t) e] != -1) continue;
                 if (ring_on && ring_own[il][(size_t) e] != -1) continue;
-                cand.push_back({l.heat[(size_t) e], (int) il, e});
+                const size_t j = il * g.n_exp + (size_t) e;
+                cand.push_back({l.heat[(size_t) e], (int) il, e, j < tail_rate.size() ? tail_rate[j] : 0.0f});
             }
         }
-        std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.heat > b.heat; });
+        // (STRATA_PROMPT_TAIL, as main's refill: the tail's experts first, the highest rate first, ties by the lower index; the rest by
+        // heat - all of them when there is no tail)
+        std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+            return a.tail != b.tail ? a.tail > b.tail : a.tail == 0.0f && a.heat > b.heat;
+        });
+        tail_rate.clear();   // (this plan only)
         size_t tot = 0;
         for (const Cand& c : cand) {
             const size_t need = align256(lend_esize(L[(size_t) c.il]));
@@ -10759,6 +10813,7 @@ struct Model::Impl {
             tot += need;
             lend_plan.push_back({c.il, c.e});
             lend_of[(size_t) c.il][(size_t) c.e] = -2;
+            tail_lent += c.tail > 0.0f;
         }
         lend_plan_n = lend_plan.size();
         lend_plan_bytes = tot;
@@ -12591,6 +12646,22 @@ struct Model::Impl {
             }
             st.experts += (int64_t) T * l.k_exp;
         }
+        if (mi == 0 && wp.k == tail_k && !l.mtp) {   // (STRATA_PROMPT_TAIL: the last chunk's picks by rank; s is idle since the bounds' sync)
+            std::vector<int> ri((size_t) T * kPicks);
+            if (sa_rows > 0) {   // (the router's own picks, not the prompt stand-ins')
+                std::memcpy(ri.data(), pf_pre_h, ri.size() * 4);
+            } else {
+                CK(cudaMemcpyAsync(ri.data(), c.ridx, ri.size() * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+            }
+            float* tn = tail_n.data() + (size_t) l.il * g.n_exp;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < l.k_exp; ++i) {
+                    const int e = ri[(size_t) t * kPicks + i];
+                    if (e >= 0 && e < l.n_exp) tn[e] += i < 2 ? 2.0f : 1.0f;
+                }
+            tail_rows[(size_t) l.il] += T;
+        }
         if (c.flow) {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
             if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
@@ -13412,6 +13483,10 @@ struct Model::Impl {
         flow_used.store(true);
         std::lock_guard<std::mutex> warm_lk(warm_mu);   // (the warm-up, if it is running, finishes first)
         if (lend_on) lend_reclaim();   // (DS4_LEND: the warm-up's end may have asked for a fill after the feed's reclaim: stopped before the pass writes the arena)
+        tail_k = -1;   // (STRATA_PROMPT_TAIL: nothing of an earlier pass's tail is left)
+        tail_tok = 0;
+        tail_cold = tail_vram = tail_lent = 0;
+        tail_rate.clear();
         if (pos + n > o.max_context) {
             err = "the context is full";
             return false;
@@ -13473,6 +13548,11 @@ struct Model::Impl {
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
         pf_end = pos + n - n_logits;   // (STRATA_PREFILL_STANDIN: the rows whose logits are returned route exactly)
         const int64_t pf_gone0 = pf_saved;
+        if (tail_on && snap_slot >= 0) {   // (STRATA_PROMPT_TAIL: the prompt's end - feed_mark's run: its last chunk's picks are counted)
+            tail_n.assign((size_t) g.nl * g.n_exp, 0.0f);
+            tail_rows.assign((size_t) g.nl, 0);
+            tail_k = (int) run.T.size() - 1;
+        }
         const double tl = now_ms();
         prof_chunk = prof_on;
         const bool lm = lm_begin(run);
@@ -13655,7 +13735,10 @@ struct Model::Impl {
             lm_end();
             lm_end_.on = false;
         }
+        std::vector<std::pair<int, int>> cold;   // (STRATA_PROMPT_TAIL: after the tick's decay, before the settle's swap rounds)
+        if (tail_k >= 0) tail_seed(T_last, cold);
         cache_settle();
+        for (const auto& x : cold) tail_vram += L[(size_t) x.first].slot[(size_t) x.second] >= 0;
         const int nr = std::min(T_last, tap_cap);
         if (!seed_drafter(pos - nr, nr, 0, err)) return false;
         if (snap_slot >= 0) {   // checkpoint `snap_slot` from what the layers kept (the drafter's blocks: as they are -
@@ -14968,12 +15051,14 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
         if (p.lend_on) p.lend_reclaim();   // (DS4_LEND: as feed's)
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
         if (p.lend_on) p.lend_request();
+        p.tail_report();
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
     if (n > 1 && !p.feed_windows(tokens, n - 1, 0, err)) return false;
     p.checkpoint(slot);
     const bool ok = n < 1 || p.feed_windows(tokens + n - 1, 1, logits_rows, err);
+    p.tail_report();
     if (ok) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
     return ok;
 }
