@@ -194,6 +194,7 @@ class Generate(unittest.TestCase):
         e.proc = __import__("types").SimpleNamespace(
             stdin=__import__("io").StringIO(), poll=lambda: None)
         e.lines, e.can_stop, e.max_context, e.silence_s = queue.Queue(), False, 262144, 0
+        e.wlock = threading.Lock()                       # (every stdin write takes it)
         for line in lines:
             e.lines.put(line)
         return e
