@@ -1129,6 +1129,21 @@ struct Model::Impl {
     // Its block is device memory on the trunk's GPU (null: off, the router as it was); a single-GPU trunk only (the members of a
     // tensor-parallel layer must make the same plan).
     Standin* d_standin = nullptr;
+    // STRATA_PREFILL_STANDIN=1 (opt-in; unset or 0: nothing of it runs), with the decode stand-ins on (Strata-HotRod's prompt
+    // stand-ins and their agree rule): every layer chunk's picks take the stand-in rule with the settings' floor, edge and budget (not
+    // the tuner's live budget), then route_standin_agree.  The counts (profile, heat, CPU-lane hits, trace, the path model) keep the
+    // router's own picks.  The flow's path only: the batched stream (DS4_FLOW=0) copies every CPU-lane expert, whatever is picked.
+    // pf_end: this run's rows from this position on (the ones whose logits are returned) route exactly.  pf_exact
+    // (Model::set_prompt_exact): runs that route exactly (DS4_KV_REFRESH).  pf_pre / pf_pre_h: the router's picks of a layer's chunk
+    // (device, pinned host); pf_need / pf_need_h: the agree rule's marks (the off-card experts some row still takes after the
+    // stand-ins).  An expert flow_spec queued before the layer routed is read whatever is picked, so the agree rule counts it as
+    // needed.  pf_chunks .. pf_kept, since the last report (a request's): layer chunks, picks replaced, expert reads saved, and
+    // queued experts no row took after the stand-ins, whose picks went back for the queue alone.
+    bool pf_on = false, pf_exact = false;
+    float standin_edge = 0.0f, standin_budget = 0.0f;   // (the settings' values, as standin_init read them)
+    int64_t pf_end = 0;
+    int *pf_pre = nullptr, *pf_pre_h = nullptr, *pf_need = nullptr, *pf_need_h = nullptr;
+    int64_t pf_chunks = 0, pf_picks = 0, pf_saved = 0, pf_kept = 0;
     // DS4_MASK=<fraction> (opt-in; unset or 0: the router as it was): per trunk layer the least-picked experts of the profile are masked, and the
     // router moves a masked pick by the stand-ins' ranks (STRATA_ROUTE_RESIDENT_RANKS / _EDGE, read as standin_init reads them; see RouteMask).
     // d_mask: one device block [nl][n_exp] on the trunk's GPU (null: off); d_mask_moved: the picks moved so far (device counter).
@@ -1884,6 +1899,7 @@ struct Model::Impl {
     // stay; the destructor reports the same at a clean shutdown, which a server's kill never reaches)
     void request_end(int64_t generated) {
         (void) generated;   // (the RAM store's learning is at the next request's start: request_begin)
+        pf_report();   // (STRATA_PREFILL_STANDIN: this request's prompt)
         if (d_standin != nullptr) {
             cudaSetDevice(devs[(size_t) L[0].dev].id);
             Standin h{};
@@ -1948,6 +1964,7 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        pf_report();   // (STRATA_PREFILL_STANDIN: a run without request_end)
         if (d_standin != nullptr) {   // the stand-ins' counts by rank, before the devices go
             cudaSetDevice(devs[(size_t) L[0].dev].id);
             Standin h{};
@@ -3777,6 +3794,7 @@ struct Model::Impl {
         lend_init();   // (DS4_LEND: the arena's fill thread and its streams; the first fill is asked for once the warm-up is done)
         la_init();   // (STRATA_LA_LEARN: the learner, on the trunk's GPU; on unless STRATA_LA_LEARN=0)
         standin_init();
+        pf_init();     // (STRATA_PREFILL_STANDIN: after the stand-ins and the chunk buffers)
         mask_init();   // (DS4_MASK: after the placement, which says which experts are on the card; the profile is loaded by now)
         if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
             for (size_t di = 0; di < devs.size(); ++di) {
@@ -4541,6 +4559,8 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: stand-ins: on (ranks below %d exact, rank %d within %.2f logits, from rank %d w x gap <= %.3f)\n",
                      std::max(0, h.floor - 1), h.floor - 1, h.edge, h.floor, h.budget);
         standin_floor = h.floor;
+        standin_edge = h.edge;
+        standin_budget = h.budget;
         const char* fr = std::getenv("STRATA_FRAGILE_RECHECK");
         if (fr == nullptr || std::atoi(fr) != 0) {
             cudaSetDevice(devs[(size_t) head_dev].id);
@@ -4567,6 +4587,40 @@ struct Model::Impl {
         }
         if (fr_on) learn_init();   // (DS4_STANDIN_LEARN: the flip re-check gives its samples)
         bal_init();                // (DS4_STANDIN_BALANCE: needs the learner)
+    }
+    // STRATA_PREFILL_STANDIN's start, after standin_init (whose rule it takes): see pf_on
+    void pf_init() {
+        const char* on = std::getenv("STRATA_PREFILL_STANDIN");
+        if (on == nullptr || std::atoi(on) == 0) return;
+        const char* why = nullptr;
+        const size_t di = (size_t) L[0].dev;
+        if (d_standin == nullptr)
+            why = "the decode stand-ins are off";
+        else if (chunk <= 0 || di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->flow)
+            why = "the prompt path does not stream experts by their picks";
+#if defined(STRATA_METAL)
+        why = "not on Metal";
+#endif
+        std::string e;
+        if (why == nullptr && !(dalloc(devs[di], pf_pre, (size_t) chunk * kPicks, e) && dalloc(devs[di], pf_need, (size_t) g.n_exp, e) &&
+                                halloc(pf_pre_h, (size_t) chunk * kPicks, e) && halloc(pf_need_h, (size_t) g.n_exp, e)))
+            why = "no memory";
+        if (why != nullptr) {
+            std::fprintf(stderr, "ds4: prompt stand-ins: off (%s)\n", why);
+            return;
+        }
+        pf_on = true;
+        std::fprintf(stderr, "ds4: prompt stand-ins: on, agree (ranks below %d exact, rank %d within %.2f logits, from rank %d w x gap <= %.3f; "
+                             "the rows whose logits are returned exact)\n",
+                     std::max(0, standin_floor - 1), standin_floor - 1, standin_edge, standin_floor, standin_budget);
+    }
+    // the prompt stand-ins since the last report, in one line (nothing when no layer chunk took them)
+    void pf_report() {
+        if (pf_chunks == 0) return;
+        std::fprintf(stderr, "ds4: request: prompt stand-ins: %lld picks replaced, %lld expert reads saved (%lld experts kept only because "
+                             "their read was queued already) (STRATA_PREFILL_STANDIN, agree)\n",
+                     (long long) pf_picks, (long long) pf_saved, (long long) pf_kept);
+        pf_chunks = pf_picks = pf_saved = pf_kept = 0;
     }
     // ---- the learned VRAM reserve (Strata-HotRod): <pack>/vram-reserve.txt, "<key> <MiB>" a line.  The key: the first GPU's name (spaces as
     // _), its total MiB, the context, where the compressed K/V rows live (STRATA_KV_HOST: ram / card) and whether the drafter loads.
@@ -5892,6 +5946,7 @@ struct Model::Impl {
         const int* vs = member(l, mi).vs_pin;
         for (size_t i = c.spec_begin; i < c.spec_begin + (size_t) c.n_spec; ++i) {
             const int v = fit(c, i).v;
+            // (STRATA_PREFILL_STANDIN moves no pick away from a queued expert, so unused still means the router did not pick it)
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
@@ -7421,6 +7476,7 @@ struct Model::Impl {
     //   and from the second measured request the margin in use is the second-largest drop; the file keeps the largest it saw
     // Then the guard, then the reference for the next request (available and free given-back RAM, after the guard).
     void request_begin() {
+        pf_chunks = pf_picks = pf_saved = pf_kept = 0;   // (STRATA_PREFILL_STANDIN: a request stopped in its prompt never reported)
         if (!store || !store_watch_on()) return;
         const uint64_t avail0 = ram_avail();
         if (avail0 == ~uint64_t{0}) return;
@@ -12397,6 +12453,29 @@ struct Model::Impl {
         }
         const int n_vs = L0.n_slots + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+        // STRATA_PREFILL_STANDIN: the stand-ins on this chunk's picks (after the mask, which route() applied), before they are
+        // sorted and streamed: the first sa_rows rows (up to pf_end), then the agree rule over all T.  On the card here: a virtual
+        // slot below n_slots, what is not streamed (the ring's and DS4_LEND's table entries do not serve a chunk).  n_queued: the
+        // experts flow_spec queued for this layer's chunk (virtual slots from n_slots on), read whatever is picked.  spec_k, spec_il,
+        // n_spec and vs_pin are this thread's alone (flow_spec runs on it, before this layer): the readers see the items only, and
+        // what is queued does not depend on how far they are
+        const int sa_rows = pf_on && !pf_exact && c.flow ? (int) std::max<int64_t>(0, std::min<int64_t>(T, pf_end - p0)) : 0;
+        const int n_queued = sa_rows > 0 && c.spec_k == wp.k && c.spec_il == L0.il ? c.n_spec : 0;
+        if (sa_rows > 0) {
+            const size_t nb = (size_t) T * kPicks * 4;
+            CK(cudaMemcpyAsync(pf_pre, c.ridx, nb, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(pf_pre_h, c.ridx, nb, cudaMemcpyDeviceToHost, s));   // (the router's own: the counts')
+            for (int r0 = 0; r0 < sa_rows; r0 += kVlRows) {
+                const int nr = std::min(kVlRows, sa_rows - r0);
+                VlBits vb;
+                const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
+                route_standin(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, c.ridx + (size_t) r0 * kPicks,
+                              c.rw + (size_t) r0 * kPicks, l.vs_dev, L0.n_slots, standin_floor, standin_edge, standin_budget,
+                              rmk.m != nullptr, s, l.gate_bias_vl, vl ? &vb : nullptr);
+            }
+            route_standin_agree(c.ridx, pf_pre, T, l.k_exp, l.vs_dev, L0.n_slots, l.n_exp, pf_need, s, n_queued);
+            CK(cudaMemcpyAsync(pf_need_h, pf_need, (size_t) l.n_exp * 4, cudaMemcpyDeviceToHost, s));   // (for the report)
+        }
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         prof_mark(d, 10);
@@ -12472,7 +12551,10 @@ struct Model::Impl {
         }
         if (mi == 0 && trace_f != nullptr && !l.mtp) {   // DS4_TRACE: a chunk's picks, u8 (layer | 0x80), u16 T, T x k int16 ids
             std::vector<int> ri((size_t) T * kPicks);
-            CK(cudaMemcpy(ri.data(), c.ridx, ri.size() * 4, cudaMemcpyDeviceToHost));
+            if (sa_rows > 0)   // (the router's own picks, not the prompt stand-ins')
+                std::memcpy(ri.data(), pf_pre_h, ri.size() * 4);
+            else
+                CK(cudaMemcpy(ri.data(), c.ridx, ri.size() * 4, cudaMemcpyDeviceToHost));
             std::lock_guard<std::mutex> lk(dump_mu);
             const uint8_t hd[3] = {(uint8_t) (l.il | 0x80), (uint8_t) (T & 255), (uint8_t) (T >> 8)};
             std::fwrite(hd, 1, 3, trace_f);
@@ -12484,9 +12566,25 @@ struct Model::Impl {
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            // STRATA_PREFILL_STANDIN: the counts keep the router's own picks (own; b holds the dispatched ones)
+            std::vector<int> own(sa_rows > 0 ? (size_t) l.n_exp : 0, 0);
+            for (int t = 0; t < T && sa_rows > 0; ++t)
+                for (int i = 0; i < l.k_exp; ++i) {
+                    const int e = pf_pre_h[(size_t) t * kPicks + i];
+                    if (e >= 0 && e < l.n_exp) ++own[(size_t) e];
+                }
+            pf_chunks += sa_rows > 0;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
-                const int cnt = b[(size_t) v + 1] - b[(size_t) v];
+                int cnt = b[(size_t) v + 1] - b[(size_t) v];
+                if (sa_rows > 0) {
+                    if (v >= L0.n_slots) {   // (only picks off the card are ever replaced)
+                        pf_picks += own[(size_t) e] - cnt;
+                        if (own[(size_t) e] > 0 && cnt == 0) ++pf_saved;   // (never a queued one: its picks all went back)
+                        if (own[(size_t) e] > 0 && v - L0.n_slots < n_queued && pf_need_h[e] == 0) ++pf_kept;
+                    }
+                    cnt = own[(size_t) e];
+                }
                 pr[e] += (uint32_t) cnt;
                 if (cnt > 0) {   // (the expert cache learns from a chunked prompt as from windows: heat, and the CPU lane's hits)
                     l.heat[(size_t) e] += (float) cnt;
@@ -13383,6 +13481,8 @@ struct Model::Impl {
         }
         const int T_last = run.T.back();
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
+        pf_end = pos + n - n_logits;   // (STRATA_PREFILL_STANDIN: the rows whose logits are returned route exactly)
+        const int64_t pf_gone0 = pf_saved;
         const double tl = now_ms();
         {   // each chunk's end on the head device, for the progress reports
             cudaSetDevice(devs[(size_t) head_dev].id);
@@ -13562,7 +13662,7 @@ struct Model::Impl {
             double picked = 0;
             for (const auto& cp : chunks)
                 if (cp != nullptr && cp->flow) picked += (double) (cp->it_file + cp->it_ram) - (double) cp->it_spec_unused;
-            if (!tp) pm_learn(n, picked);
+            if (!tp) pm_learn(n, picked + (double) (pf_saved - pf_gone0));   // (the router's picks, stand-ins or not)
         }
         if (logits_all) n_logits = (T_last - 1) % kWin + 1;   // (sample() takes the last row of d.logits)
         pos += n;
@@ -14897,6 +14997,7 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
+void Model::set_prompt_exact(bool on) { p_->pf_exact = on; }
 bool Model::cancelled() const { return p_->halted; }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample(t, tp, tk, mp, seed, counter);

@@ -674,6 +674,102 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
     }
 }
 
+// STRATA_PREFILL_STANDIN: route_publish_kernel's stand-in rule on a chunk row's picks, after route_kernel (one block a row).  On
+// the card: a virtual slot below n_res.  Candidates: the on-card experts the row did not pick, best selection score first; masked
+// (route() ran with a mask): the router's own k best before its moves are no candidates either, as in route_publish.  A pick keeps
+// its weight (w is the picks' own, as route_publish's wk), so a swap, or a swap undone, changes the id alone.
+__global__ void __launch_bounds__(512) route_standin_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                            int n, int k, int* idx, const float* __restrict__ w,
+                                                            const int* __restrict__ vs, int n_res, int floor, float edge,
+                                                            float budget, int masked, const float* __restrict__ bias_vl,
+                                                            const VlBits vl) {
+    __shared__ float bs[1024];
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int pick[kPicks], cand[kPicks], n_cand, rounds;
+    const int t = blockIdx.x;
+    logits += (size_t) t * 1024;
+    idx += (size_t) t * kPicks;
+    w += (size_t) t * kPicks;
+    if (bias_vl != nullptr && ((vl.w[t >> 5] >> (t & 31)) & 1u)) bias = bias_vl;
+    const int r0 = max(0, floor - (edge > 0.0f ? 1 : 0));
+    const int skip = masked ? k : 0;   // (the rounds that only take the router's own picks out)
+    if (threadIdx.x == 0) {
+        int m = 0;
+        for (int r = 0; r < k; ++r) pick[r] = idx[r];
+        for (int r = r0; r < k; ++r) m += vs[pick[r]] >= n_res;
+        rounds = m > 0 ? skip + m : 0;   // (searched only when there is a rank that may swap)
+        n_cand = 0;
+    }
+    __syncthreads();
+    if (rounds == 0) return;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float l = logits[i];
+        const float sp = l > 20.0f ? l : log1pf(expf(l));
+        bs[i] = sqrtf(sp) + bias[i];
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    for (int c = 0; c < rounds; ++c) {
+        if (c == skip) {   // the row's picks are no candidates
+            if (threadIdx.x == 0)
+                for (int r = 0; r < k; ++r) bs[pick[r]] = -FLT_MAX;
+            __syncthreads();
+        }
+        const bool own = c < skip;
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            if ((own || vs[i] < n_res) && (bs[i] > best || (bs[i] == best && i < bix))) best = bs[i], bix = i;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+        }
+        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float b = -FLT_MAX;
+            int ix = 0x7fffffff;
+            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
+                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            if (ix < n && b > -FLT_MAX) {
+                if (!own) cand[n_cand++] = ix;
+                bs[ix] = -FLT_MAX;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {   // the ids swap where the rule allows, nearest rank first
+        int c = 0;
+        for (int r = r0; r < k && c < n_cand; ++r) {
+            const int p = pick[r];
+            if (vs[p] < n_res) continue;
+            const float gap = fmaxf(0.0f, logits[p] - logits[cand[c]]);
+            if (!(r < floor ? gap <= edge : w[r] * gap <= budget)) continue;
+            idx[r] = cand[c++];
+        }
+    }
+}
+// The agree rule over a chunk (n = T k picks, rows kPicks apart): an expert is read or replaced for every row alike.  First the
+// off-card experts some row still takes are marked (they are read anyway) ...
+__global__ void standin_mark_kernel(const int* __restrict__ idx, int n, int k, const int* __restrict__ vs, int n_res, int* need) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= n) return;
+    const int e = idx[(size_t) (q / k) * kPicks + q % k];
+    if (vs[e] >= n_res) need[e] = 1;
+}
+// ... then the router's own pick (pre) goes back wherever it was replaced away from a marked one, or from one queued to be read
+// already (the off-card virtual slots n_res .. n_res + n_queued - 1: read whatever is picked)
+__global__ void standin_restore_kernel(int* idx, const int* __restrict__ pre, int n, int k, const int* __restrict__ vs, int n_res,
+                                       const int* __restrict__ need, int n_queued) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= n) return;
+    const size_t a = (size_t) (q / k) * kPicks + q % k;
+    const int p = pre[a];
+    if (idx[a] != p && vs[p] >= n_res && (vs[p] - n_res < n_queued || need[p] != 0)) idx[a] = p;
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
                               float* __restrict__ h) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2749,6 +2845,33 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 #endif
     strata_ds4_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
                                    vl != nullptr ? *vl : none, rmask != nullptr ? *rmask : no_mask);
+}
+
+void route_standin(const float* logits, const float* bias, int n, int k, int T, int* idx, const float* w, const int* vs,
+                   int n_res, int floor, float edge, float budget, bool masked, cudaStream_t s, const float* bias_vl,
+                   const VlBits* vl) {
+#if defined(STRATA_METAL)
+    // CUDA and HIP only (the Metal selection has no stand-ins: the engine leaves the prompt's off there)
+    (void) logits; (void) bias; (void) n; (void) k; (void) T; (void) idx; (void) w; (void) vs; (void) n_res; (void) floor;
+    (void) edge; (void) budget; (void) masked; (void) s; (void) bias_vl; (void) vl;
+#else
+    static const VlBits none = {};
+    if (T > 0)
+        strata_ds4_launch(route_standin_kernel, T, 512, 0, s, logits, bias, n, k, idx, w, vs, n_res, floor, edge, budget,
+                          masked ? 1 : 0, vl != nullptr ? bias_vl : nullptr, vl != nullptr ? *vl : none);
+#endif
+}
+
+void route_standin_agree(int* idx, const int* pre, int T, int k, const int* vs, int n_res, int n_exp, int* need, cudaStream_t s,
+                         int n_queued) {
+#if defined(STRATA_METAL)
+    (void) idx; (void) pre; (void) T; (void) k; (void) vs; (void) n_res; (void) n_exp; (void) need; (void) s; (void) n_queued;
+#else
+    if (T <= 0) return;
+    cudaMemsetAsync(need, 0, (size_t) n_exp * sizeof(int), s);
+    strata_ds4_launch(standin_mark_kernel, cdiv(T * k, kThreads), kThreads, 0, s, idx, T * k, k, vs, n_res, need);
+    strata_ds4_launch(standin_restore_kernel, cdiv(T * k, kThreads), kThreads, 0, s, idx, pre, T * k, k, vs, n_res, need, n_queued);
+#endif
 }
 
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {

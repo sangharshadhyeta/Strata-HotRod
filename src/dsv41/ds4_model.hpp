@@ -154,6 +154,8 @@ public:
     /// prompt's start is then not usable: restore() a checkpoint kept before the feed, or reset().
     void set_cancel(std::function<bool()> f);
     bool cancelled() const;   // the last feed() / feed_mark() ended early on a Stop
+    /// true: the following feeds route exactly - without the prompt stand-ins (STRATA_PREFILL_STANDIN) - until false again.
+    void set_prompt_exact(bool on);
     int64_t pos() const;
     int64_t max_context() const;
     int vocab() const;

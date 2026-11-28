@@ -123,6 +123,18 @@ struct RouteMask {
 };
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl = nullptr, const VlBits* vl = nullptr, const RouteMask* rmask = nullptr);
+/// STRATA_PREFILL_STANDIN: the stand-ins' rank rule (route_publish's, see Standin below) on the T rows route() just routed, idx in
+/// place (rows kPicks apart) with route()'s weights w, which stay: a pick keeps its weight.  An expert e is on the card when its
+/// virtual slot vs[e] < n_res (the chunk path's).  masked: route() ran with a mask, so the router's own k best never stand in.
+void route_standin(const float* logits, const float* bias, int n, int k, int T, int* idx, const float* w, const int* vs,
+                   int n_res, int floor, float edge, float budget, bool masked, cudaStream_t s, const float* bias_vl = nullptr,
+                   const VlBits* vl = nullptr);
+/// The agree rule, over a whole chunk after route_standin (pre: its picks before that): where an off-card expert is read anyway -
+/// some row still takes it, or it is queued to be read already (n_queued: those of virtual slots n_res .. n_res + n_queued - 1) -
+/// every row that was moved away from it gets it back.  need: n_exp ints of device scratch, left 1 for the off-card experts some
+/// row still took after route_standin (before the restore), 0 for the others.
+void route_standin_agree(int* idx, const int* pre, int T, int k, const int* vs, int n_res, int n_exp, int* need, cudaStream_t s,
+                         int n_queued = 0);
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);

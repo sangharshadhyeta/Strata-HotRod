@@ -313,3 +313,15 @@ Alternated rounds on Maya-XS IQ1_S (RTX 3060 12 GB, 32K, four prompts, decode to
 7.13; `DS4_SETTLE_MS=800` 6.95 and 7.22; `DS4_LANE_SPIN_MS=250` 7.03 and 7.14; `STRATA_DS4_DISK_SKIP_W=0.05` 7.21 and
 7.27 (measured before the rank floor).  All within the run-to-run spread of the default (6.70-7.13 that evening).
 
+
+## 29 November
+
+**Stand-ins while reading the prompt** (`STRATA_PREFILL_STANDIN=1`, opt-in, off by default and not written by setup).
+In the chunked pass, a pick that is not on the card may be answered by a resident expert when the agree rule allows it
+(the stand-ins' own rank floor, edge and budget; an expert whose read is already queued counts as needed).  The profile
+counts keep the router's own picks, and the rows whose logits are returned route exactly.  Two alternated rounds on
+Maya-XS (RTX 3060 12 GB), prompts read in tokens a second, off -> on: 77 tokens 9.3 -> 10.2, 160: 15.8 -> 17.0,
+494: 32.9 -> 34.3, 1965: 99.6 -> 100.5, 7986: 186 -> 188.  A question on 2101 tokens of code was answered correctly in
+every leg.  A short date puzzle ran past the 2500-token limit while still thinking in both "on" rounds; "off" finished
+at 2058 and 1866 tokens with the right dates.  One question cannot tell whether that is the switch, so it stays off:
+the gain is under a second, and only on short prompts.

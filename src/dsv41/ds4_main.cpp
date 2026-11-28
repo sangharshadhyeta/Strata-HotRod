@@ -1120,7 +1120,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         // DS4_KV_REFRESH=1 (opt-in; Strata addition): the K/V rows of this answer were written by decode steps of one token, the only steps that
         // take stand-ins (feed_windows: d_standin && T == 1).  While the server is idle (DS4_KV_REFRESH_IDLE_MS of silence, default 3000), the
-        // answer's tokens are read again through feed() - windows or chunks of two or more tokens, which route exactly - from the checkpoint at
+        // answer's tokens are read again through feed() - windows or chunks of two or more tokens, which route exactly (set_prompt_exact:
+        // chunks without STRATA_PREFILL_STANDIN) - from the checkpoint at
         // the prompt's end, so the conversation the next turn continues holds exact rows.  Best effort: a request that arrives first stops it
         // (the state is back at the prompt's end and the next request reads the answer again, as it does after a stop).  The next-token
         // logits before and after are compared and logged: the measure of what the noise was.
@@ -1158,7 +1159,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const bool protect = (double) n_ref / 40.0 <= max_wait_s;
                 m.set_cancel([&in, protect] { return in.stop.load() || (!protect && in.pending()); });
                 bool rok = m.restore((int64_t) total) && m.pos() == (int64_t) total;
+                m.set_prompt_exact(true);   // (STRATA_PREFILL_STANDIN: not for this re-read)
                 if (rok) rok = m.feed(gen.data(), (int) n_ref, 1, rerr);
+                m.set_prompt_exact(false);
                 const bool cut = !rok && m.cancelled();
                 m.set_cancel(nullptr);
                 if (!rok) {
