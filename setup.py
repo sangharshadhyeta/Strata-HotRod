@@ -6462,6 +6462,11 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
+    if cfg.get("arch") == "deepseek41" and isinstance(old.get("env"), dict):   # the person's rank floor and edge win over setup's
+        for k in DSV41_STANDIN_SETTINGS:
+            if k in old["env"] and k in (cfg.get("env") or {}):
+                cfg["env"][k] = old["env"][k]
+                kept.append(f"env {k}")
     ov, nv = old.get("vision"), cfg.get("vision")
     if isinstance(ov, dict) and isinstance(nv, dict):
         for k, v in ov.items():
@@ -8248,6 +8253,11 @@ def dsv41_config_env(cards) -> dict:
     return {} if value == "8" else {"DS4_ASYNC_T": value}
 
 
+# the stand-ins' rank floor and edge, written into the config so the engine takes them from the settings; a value the person
+# changed there stays through a setup run (carry_over)
+DSV41_STANDIN_SETTINGS = {"STRATA_ROUTE_RESIDENT_RANKS": "3", "STRATA_ROUTE_RESIDENT_EDGE": "1"}
+
+
 def dsv41_ring_env(cards) -> dict:
     """The VRAM staging ring, the arena lend and the stand-ins: the switches the speeds in the README were measured with (RTX 3060 12 GB,
     one card, CUDA).  They are opt-in in the engine, so without them a fresh install runs the slower path.
@@ -8262,7 +8272,7 @@ def dsv41_ring_env(cards) -> dict:
     if len(cards or []) != 1 or cards[0].get("vendor") != "nvidia" or cards[0].get("uma"):
         return {}
     return {"DS4_RING": asked.strip() if asked is not None else "32", "DS4_RING_PIN": "1", "STRATA_STANDIN": "1", "DS4_LEND": "1",
-            "DS4_LEND_RING": "1", "DS4_RING_STICKY": "1"}
+            "DS4_LEND_RING": "1", "DS4_RING_STICKY": "1", **DSV41_STANDIN_SETTINGS}
 
 
 def dsv41_engine_env(lib_dirs) -> dict:
