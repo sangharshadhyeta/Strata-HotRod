@@ -212,6 +212,9 @@ ANSWER_RESERVE_MIN = 512     # #984: the tokens kept for the answer when a think
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+# the tokens the engine emitted after the thinking budget's STOP (a verify window's accepted drafts) are kept in the
+# reply and the next pass reuses them; STRATA_BUDGET_TAIL=0 drops them as before
+BUDGET_TAIL = os.environ.get("STRATA_BUDGET_TAIL", "1") != "0"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -2340,6 +2343,7 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
+        self.tail_ids = []                              # the tokens emitted after a STOP (see the drain below)
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -2480,6 +2484,11 @@ class StrataEngine:
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break
+                    if self.can_stop and line.startswith("T "):   # emitted before the STOP was seen: the engine holds them
+                        try:
+                            self.tail_ids.append(int(line[2:]))
+                        except ValueError:
+                            pass
                     if not self.can_stop:
                         heard = time.monotonic()
 
@@ -5195,9 +5204,20 @@ class Service:
         self.request_trace.record = record
         return record
 
+    @staticmethod
+    def _join_record(record):
+        """The monitor record's streamed pieces into its output / reasoning strings (called with status_lock held)."""
+        for name in ("output", "reasoning"):
+            parts = record.get("_" + name)
+            if parts:
+                record[name] += "".join(parts)
+                parts.clear()
+
     def request_records(self, request_id=None):
         with self.status_lock:
             records = list(self.api_requests)
+            for r in records:
+                self._join_record(r)
             if request_id:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
@@ -6118,6 +6138,36 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        # The budget's cut can fall inside a verify window: the engine finishes the window (its accepted
+                        # drafts) before it sees the STOP and holds those tokens.  Take them into this pass, so the next
+                        # pass's prompt is exactly the engine's sequence and is reused; dropped, the engine's state
+                        # cannot step back to the cut and it reads the pass again from its last checkpoint.
+                        closed_itself = False
+                        tail_ids = list(getattr(self.engine, "tail_ids", None) or []) \
+                            if BUDGET_TAIL and wrap and not cancel.is_set() else []
+                        for t in tail_ids:
+                            n += 1
+                            raw_ids.append(t)
+                            if t in self.stop_ids:      # the model ended its reply within the window
+                                finish = "stop"
+                                wrap = False
+                                break
+                            seg.append(t)
+                            thinking_n += parser.state in ("reasoning", "rcall")
+                            piece = detok.push(t)
+                            tail = (tail + piece)[-2:]
+                            evs = cut(parser.feed(piece))
+                            self._note(n, evs, st, rate)
+                            for ev in evs:
+                                if ev.kind in ("content", "tool_start", "tool_call"):
+                                    answered = True
+                                yield "event", ev
+                            if stops is not None and stops.hit is not None:
+                                finish = "stop"
+                                wrap = False
+                                break
+                        if wrap and tail_ids and parser.state != "reasoning":
+                            closed_itself = True        # it closed its thinking itself in those tokens: no wrap-up
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -6191,7 +6241,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = (force or "") if closed_itself else REASONING_WRAP_UP + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -8047,6 +8097,7 @@ def make_handler(svc: Service):
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
+                        svc._join_record(record)                 # a finished record holds whole strings
                     svc.request_trace.record = None
 
         def _images(self, req):
@@ -8293,10 +8344,13 @@ def make_handler(svc: Service):
                             usage, timings = event.get("usage"), None
                         with svc.status_lock:
                             for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    combined = self.record[name] + value
-                                    self.record[name] = combined[:262144]
-                                    self.record[name + "_truncated"] |= len(combined) > 262144
+                                if value and not self.record[name + "_truncated"]:
+                                    # pieces, joined when the record is read (request_records): a string grown by
+                                    # += per token was copied whole each time, under the status lock
+                                    room = 262144 - self.record.get("_n_" + name, 0)
+                                    self.record.setdefault("_" + name, []).append(value[:room])
+                                    self.record["_n_" + name] = self.record.get("_n_" + name, 0) + min(len(value), room)
+                                    self.record[name + "_truncated"] = len(value) > room
                             if usage:
                                 self.record["usage"] = usage
                             if timings:

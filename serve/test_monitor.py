@@ -153,9 +153,27 @@ class Monitor(unittest.TestCase):
         handler.record = self.svc.api_requests[-1]
         chunk = {"choices": [{"delta": {"content": huge, "reasoning_content": huge}}]}
         list(handler._capture((item for item in [chunk]), "openai"))
+        record = self.svc.request_records(handler.record["id"])        # the monitor's reader joins the streamed pieces
         for field in ("output", "reasoning"):
-            self.assertEqual(len(handler.record[field]), 262144)
-            self.assertTrue(handler.record[field + "_truncated"])
+            self.assertEqual(len(record[field]), 262144)
+            self.assertTrue(record[field + "_truncated"])
+        # pieces after the cap are not kept (they were copied under the status lock on every token before)
+        list(handler._capture((item for item in [{"choices": [{"delta": {"content": "more"}}]}]), "openai"))
+        self.assertEqual(len(self.svc.request_records(handler.record["id"])["output"]), 262144)
+
+    def test_streamed_pieces_are_joined_in_order_and_bounded_per_field(self):
+        # many small pieces (a long answer): the joined text is the pieces in order, and the cap counts each field alone
+        handler = object.__new__(self.httpd.RequestHandlerClass)
+        handler.record = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        pieces = [f"<{i}>" for i in range(5000)]
+        list(handler._capture((item for item in [{"choices": [{"delta": {"content": p, "reasoning_content": "r"}}]}
+                                                  for p in pieces]), "openai"))
+        record = self.svc.request_records(handler.record["id"])
+        self.assertEqual(record["output"], "".join(pieces))
+        self.assertEqual(record["reasoning"], "r" * 5000)
+        self.assertFalse(record["output_truncated"])
+        self.assertNotIn("_output", record)                              # internal pieces are never shown
+        self.assertNotIn("_n_output", record)
 
     def test_queue_wait_and_loading_are_attributed_separately(self):
         self.engine.unload()
