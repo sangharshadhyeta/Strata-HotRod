@@ -145,6 +145,13 @@ public:
     /// S13: DS4_RA_ORDER / DS4_RA_YIELD as the read queue has them; the guess reads taken and those taken out of queue order
     bool ra_order_on() const { return io_ && io_->edf_on(); }
     bool ra_yield_on() const { return io_ && io_->yield_on(); }
+    /// FILE-READ: the read queue's name in its counter line, and a hook for the owner to place its threads (DS4_IO_CPUS)
+    void set_io_name(const std::string& n) {
+        if (io_) io_->set_name(n);
+    }
+    void place_io(const std::function<void(IoQueue&)>& f) {
+        if (io_) f(*io_);
+    }
     void ra_order_counts(uint64_t& picks, uint64_t& moved) {
         if (io_) io_->order_counts(picks, moved);
         else picks = moved = 0;

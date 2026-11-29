@@ -18,6 +18,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -137,6 +138,16 @@ private:
     std::condition_variable cv_;
 };
 
+/// DS4_IO_CPUS=free: the CPUs the read threads (IoQueue) may take - `allowed` (the process's CPUs) without `used` (the lane's pinned
+/// workers and the host's own), ascending, each once.  Empty when none is left: the caller then leaves the threads where they are.
+inline std::vector<int> io_free_cpus(const std::vector<int>& allowed, const std::vector<int>& used) {
+    std::vector<int> out;
+    for (int c : allowed)
+        if (std::find(used.begin(), used.end(), c) == used.end() && std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 /// File reads on threads of their own, in the order they were pushed, the pusher never waiting: the prompt path's
 /// streamed experts (each part of an expert a job), unbuffered where the job has a direct descriptor and its range is
 /// not all in the page cache already (the disk straight into dst, the cache neither used nor disturbed), buffered
@@ -173,6 +184,7 @@ public:
     explicit IoQueue(int n) {
         edf_ = env_switch("DS4_RA_ORDER", true);
         yield_ = env_switch("DS4_RA_YIELD", false);
+        stats_on_ = env_switch("DS4_IO_STATS", true);
         // DS4_IO_GUESS_MAX: at most N guess jobs (the low queue) on the drive at once, so a demand read always finds a thread free
         // instead of waiting behind guesses that took every thread - Qwen's 24 Oct lesson (STRATA_IO_PF_THREADS=2: its 8 read-ahead
         // threads' wasted reads queued in front of the decode's own; +8-15%).  An expert is 3 jobs (its parts).
@@ -197,6 +209,58 @@ public:
     }
     bool edf_on() const { return edf_; }
     bool yield_on() const { return yield_; }
+    /// FILE-READ counters (since start; relaxed atomics, one add per read).  Every read a job asked for is counted once:
+    ///  direct   - read unbuffered (the disk straight into the buffer): `asked` the jobs' bytes, `span` the aligned bytes the drive delivered
+    ///             (span - asked is the 4 KiB rounding: the drive's read amplification; nothing else is read twice or merged in)
+    ///  fallback - an unbuffered read was tried and failed (short or error): the job was read again buffered, so no slot is left half written
+    ///  cached   - not tried unbuffered: every page was in the page cache already (or no direct handle): read buffered
+    ///  mem      - a copy from memory (the RAM tier), no read
+    ///  failed   - the job did not get its bytes (its `bad` is set: the owner stops the request with an error, or frees the slot; the bytes are never used)
+    ///  jumped   - demand reads taken while a guess was still waiting: they went ahead of it (the demand-first queue)
+    struct Counts {
+        uint64_t direct = 0, asked = 0, span = 0, fallback = 0, cached = 0, jumped = 0, eintr = 0, mem = 0, failed = 0;
+    };
+    Counts counts() {
+        Counts c;
+        c.direct = n_direct_.load(std::memory_order_relaxed);
+        c.asked = asked_.load(std::memory_order_relaxed);
+        c.span = span_.load(std::memory_order_relaxed);
+        c.fallback = n_fallback_.load(std::memory_order_relaxed);
+        c.cached = n_cached_.load(std::memory_order_relaxed);
+        c.mem = n_mem_.load(std::memory_order_relaxed);
+        c.failed = n_failed_.load(std::memory_order_relaxed);
+        c.eintr = os::io_eintr_retries().load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            c.jumped = jumped_;
+        }
+        return c;
+    }
+    /// One line: what the reads since `base` did (a request's prompt stream passes the counts it started with)
+    std::string delta_line(const Counts& base) {
+        const Counts c = counts();
+        char b[640];
+        const double ask = (double) (c.asked - base.asked) / 1e6, span = (double) (c.span - base.span) / 1e6;
+        std::snprintf(b, sizeof b,
+                      "%s: %llu unbuffered reads (%.1f MB asked, %.1f MB read from the drive: +%.2f%% for the 4 KiB rounding), %llu buffered "
+                      "(page cache / no handle), %llu unbuffered ones failed and were read buffered, %llu memory copies, %llu demand reads "
+                      "went ahead of a waiting guess, %llu interrupted reads repeated, %llu reads failed",
+                      name_.c_str(), (unsigned long long) (c.direct - base.direct), ask, span, ask > 0 ? 100.0 * (span - ask) / ask : 0.0,
+                      (unsigned long long) (c.cached - base.cached), (unsigned long long) (c.fallback - base.fallback),
+                      (unsigned long long) (c.mem - base.mem), (unsigned long long) (c.jumped - base.jumped),
+                      (unsigned long long) (c.eintr - base.eintr), (unsigned long long) (c.failed - base.failed));
+        return b;
+    }
+    void set_name(const std::string& n) { name_ = n; }
+    const std::string& name() const { return name_; }
+    /// DS4_IO_CPUS=free: the read threads on exactly these CPUs (Linux; elsewhere none moves).  Returns the threads moved.
+    int place(const std::vector<int>& cpus) {
+        int n = 0;
+        for (std::thread& t : th_)
+            if (os::pin_thread_set(t, cpus)) ++n;
+        return n;
+    }
+    size_t threads() const { return th_.size(); }
     /// S13: the guess reads taken, and those taken out of the queue's own order (both since start)
     void order_counts(uint64_t& picks, uint64_t& moved) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -264,6 +328,7 @@ private:
                 } else {
                     j = q_.front();
                     q_.pop_front();
+                    if (!ql_.empty()) ++jumped_;   // (a guess waits: this demand read goes first)
                     ++demand_busy_;
                     if (auto_) auto_demand(j);   // (a demand read's wait in the queue: the auto cap's signal)
                 }
@@ -285,32 +350,38 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             const uint64_t lead = j.off % os::kDirectAlign;
             bool ok = false;
+            // whether this read goes to the drive unbuffered: a direct handle, and some page of the range not in the page cache (mincore, once)
+            const bool direct_try = j.mem == nullptr && j.dfd != os::kBadFd && !(j.map != nullptr && os::resident(j.map, (size_t) j.len));
             if (j.mem != nullptr) {
                 std::memcpy(j.dst, j.mem, (size_t) j.len);
                 ok = true;
+                n_mem_.fetch_add(1, std::memory_order_relaxed);
             } else if (j.exact) {
                 // unbuffered through a bounce buffer (the disk reads aligned spans), then the bytes to where they belong
                 thread_local std::vector<uint8_t> bounce;
                 const uint64_t span = os::direct_span(j.off, j.len);
                 if (bounce.size() < span + os::kDirectAlign) bounce.resize((size_t) span + 2 * os::kDirectAlign);
                 uint8_t* bp = (uint8_t*) (((uintptr_t) bounce.data() + os::kDirectAlign - 1) & ~(uintptr_t) (os::kDirectAlign - 1));
-                if (j.dfd != os::kBadFd && !(j.map != nullptr && os::resident(j.map, (size_t) j.len)) &&
-                    os::pread_direct(j.dfd, bp, j.len, j.off)) {
+                if (direct_try && os::pread_direct(j.dfd, bp, j.len, j.off)) {
                     std::memcpy(j.dst, bp + lead, (size_t) j.len);
                     ok = true;
                     direct_.fetch_add(j.len, std::memory_order_relaxed);
-                } else if (os::pread_par(j.fd, j.dst, j.len, j.off)) {
+                    count_direct(j.len, span);
+                } else if (os::pread_par(j.fd, j.dst, j.len, j.off)) {   // (all len bytes of dst rewritten: a failed unbuffered try leaves nothing)
                     ok = true;
                     buffered_.fetch_add(j.len, std::memory_order_relaxed);
+                    count_buffered(direct_try);
                 }
-            } else if (j.dfd != os::kBadFd && !(j.map != nullptr && os::resident(j.map, (size_t) j.len)) &&
-                       os::pread_direct(j.dfd, j.dst, j.len, j.off)) {   // (the page cache's ones: buffered, below)
+            } else if (direct_try && os::pread_direct(j.dfd, j.dst, j.len, j.off)) {   // (the page cache's ones: buffered, below)
                 ok = true;
                 direct_.fetch_add(j.len, std::memory_order_relaxed);
-            } else if (os::pread_par(j.fd, j.dst + lead, j.len, j.off)) {
+                count_direct(j.len, os::direct_span(j.off, j.len));
+            } else if (os::pread_par(j.fd, j.dst + lead, j.len, j.off)) {   // (all len bytes rewritten here too, from dst + lead)
                 ok = true;
                 buffered_.fetch_add(j.len, std::memory_order_relaxed);
+                count_buffered(direct_try);
             }
+            if (!ok) n_failed_.fetch_add(1, std::memory_order_relaxed);
             if (ok && j.keep != nullptr && j.mem == nullptr) std::memmove(j.keep, j.exact ? j.dst : j.dst + lead, (size_t) j.len);   // (keep may overlap dst: the store reads in place and moves up)
             if (j.tl_layer >= 0 && j.mem == nullptr && tl::on()) tl::read(j.tl_layer, j.tl_demand, tl::ns(t0));
             busy_us_.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
@@ -405,6 +476,29 @@ private:
         cv_.notify_one();
     }
     std::atomic<uint64_t> busy_us_{0}, direct_{0}, buffered_{0};
+    // FILE-READ counters (see Counts); jumped_ under mu_
+    std::atomic<uint64_t> n_direct_{0}, asked_{0}, span_{0}, n_fallback_{0}, n_cached_{0}, n_mem_{0}, n_failed_{0};
+    uint64_t jumped_ = 0;
+    // DS4_IO_STATS (default on, =0 off): one line on stderr every kReportEvery unbuffered reads, the counts since the line before
+    static constexpr uint64_t kReportEvery = 1024;
+    bool stats_on_ = true;
+    std::string name_ = "ds4: io";
+    std::mutex rep_mu_;
+    Counts rep_last_{};
+    void count_direct(uint64_t asked, uint64_t span) {
+        asked_.fetch_add(asked, std::memory_order_relaxed);
+        span_.fetch_add(span, std::memory_order_relaxed);
+        const uint64_t n = n_direct_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (stats_on_ && n % kReportEvery == 0) {
+            std::lock_guard<std::mutex> lk(rep_mu_);
+            std::fprintf(stderr, "%s\n", delta_line(rep_last_).c_str());
+            rep_last_ = counts();
+        }
+    }
+    void count_buffered(bool direct_was_tried) {
+        if (direct_was_tried) n_fallback_.fetch_add(1, std::memory_order_relaxed);   // (tried unbuffered, did not work: read again buffered)
+        else n_cached_.fetch_add(1, std::memory_order_relaxed);
+    }
 };
 
 }  // namespace strata::ds4
