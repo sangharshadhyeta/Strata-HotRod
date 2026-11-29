@@ -407,9 +407,9 @@
       ctx.restore();
       ctx.save();
       rrect(rx, top, rw, hgt, rw * 0.45); ctx.clip();
-      const step = Math.PI / 11, turn = ((pn / 1000) * (pps / rad)) % (2 * step * 11);        // the paper's speed over the radius: it runs left, so the front turns left
+      const step = Math.PI / 11, turn = ((pn / 1000) * (pps / rad)) % (2 * step * 11);        // the paper's speed over the radius: the front of the reel turns right, against the paper running left onto its far side
       for (let k = 0; k < 22; k++) {
-        const th = ((k * step - turn) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI), s = Math.sin(th), c = Math.cos(th);
+        const th = ((k * step + turn) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI), s = Math.sin(th), c = Math.cos(th);
         if (c <= 0.02) continue;                                                            // behind the cylinder
         const x = cx + rad * 0.94 * s, mark = k % 6 === 0;                                  // a darker, wider layer now and then, so the turning reads
         ctx.strokeStyle = mark ? `rgba(60,40,16,${(0.22 + 0.3 * c).toFixed(3)})` : `rgba(60,44,20,${(0.1 + 0.26 * c).toFixed(3)})`;
