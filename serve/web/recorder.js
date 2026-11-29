@@ -32,7 +32,7 @@
     </div>
 `;
   const canvas = root.querySelector(".rec__canvas");
-  const ctx = canvas.getContext("2d");
+  let ctx = canvas.getContext("2d");                                      // (swapped for an offscreen one while a cached layer is painted)
 
   // ------------------------------------------------------------------ the data: the poll's histories
   const S = {decode: [], prefill: [], pollT: performance.now(), dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
@@ -115,6 +115,9 @@
   const DISPLAY = "'Bebas Neue', 'Arial Narrow', Impact, sans-serif";
   const fmt = (v, max) => (max <= 20 ? v.toFixed(1) : String(Math.round(v)));
   const rrect = (x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
+
+  let cacheKey = "", layerUnder = null, layerOver = null;
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { cacheKey = ""; });   // the display face arrived: repaint the cached text
 
   function draw(elapsed) {
     const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
@@ -205,6 +208,8 @@
     }
     ctx.restore();
 
+    // ---- the layers that never move, painted once (and again when the size, theme or scale changes)
+    const paintUnder = () => {
     // ---- the dial face: the same window, at its round end; the ruler is the contact line
     ctx.save();
     win(Rw); ctx.closePath(); ctx.clip();
@@ -226,18 +231,11 @@
       ctx.fillStyle = C.teal; ctx.textAlign = "left"; ctx.font = `400 ${13.5 * sc}px ${DISPLAY}`; ctx.fillText(String(+(S.pMax * i / 4).toFixed(1)), xc + 14 * sc, y);
       ctx.font = `400 ${15 * sc}px ${DISPLAY}`;
     }
-    // the pen arms: from the hub to the contact line - each tip is the pen, writing on the paper
-    for (const [key, colour, max] of [["prefill", C.teal, S.pMax], ["decode", C.red, S.dMax]]) {
-      const y = yv(S.pen[key], max);
-      ctx.save();
-      ctx.lineCap = "round"; ctx.shadowColor = "rgba(0,0,0,.4)"; ctx.shadowBlur = 3 * sc; ctx.shadowOffsetX = 1; ctx.shadowOffsetY = 2;
-      const ang = Math.atan2(y - hy, xc - hx);
-      ctx.strokeStyle = colour; ctx.lineWidth = 3.2 * sc;
-      ctx.beginPath(); ctx.moveTo(hx - Math.cos(ang) * 16 * sc, hy - Math.sin(ang) * 16 * sc); ctx.lineTo(xc, y); ctx.stroke();    // the arm, with a short counterweight tail
       ctx.restore();
-      ctx.beginPath(); ctx.arc(xc, y, 5.2 * sc, 0, 6.2832); ctx.fillStyle = colour; ctx.fill();
-      ctx.lineWidth = 1.4 * sc; ctx.strokeStyle = "#1b1712"; ctx.stroke();                                                       // the nib
-    }
+    };
+    const paintOver = () => {
+    ctx.save();
+    win(Rw); ctx.closePath(); ctx.clip();
     ctx.textAlign = "center"; ctx.textBaseline = "alphabetic"; ctx.fillStyle = C.ink;
     ctx.globalAlpha = .78; ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.fillText("S T R A T A", hx + R * 0.22, hy + R * 0.44);
     ctx.globalAlpha = .55; ctx.font = `400 ${10 * sc}px ${DISPLAY}`; ctx.fillText("TOK / S  ·  HOT ROD", hx + R * 0.22, hy + R * 0.58);
@@ -294,6 +292,37 @@
       ctx.beginPath(); ctx.ellipse(rx + rw / 2, yy, rw * 0.55, bw * 0.62, 0, 0, 6.2832); ctx.fillStyle = cg; ctx.fill();
       ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();
     }
+    };
+    const key = [W, H, dpr, C.paper, C.ink, C.red, C.teal, S.dMax, S.pMax].join("|");
+    if (key !== cacheKey) {
+      const mk = (fn) => {
+        const c = document.createElement("canvas");
+        c.width = canvas.width; c.height = canvas.height;
+        const saved = ctx;
+        ctx = c.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        try { fn(); } finally { ctx = saved; }
+        return c;
+      };
+      layerUnder = mk(paintUnder); layerOver = mk(paintOver); cacheKey = key;
+    }
+    const blit = (c) => { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(c, 0, 0); ctx.restore(); };
+    blit(layerUnder);
+    // the pen arms: from the hub to the contact line - each tip is the pen, writing on the paper
+    ctx.save();
+    win(Rw); ctx.closePath(); ctx.clip();
+    for (const [key, colour, max] of [["prefill", C.teal, S.pMax], ["decode", C.red, S.dMax]]) {
+      const y = yv(S.pen[key], max);
+      ctx.save();
+      ctx.lineCap = "round"; ctx.shadowColor = "rgba(0,0,0,.4)"; ctx.shadowBlur = 3 * sc; ctx.shadowOffsetX = 1; ctx.shadowOffsetY = 2;
+      const ang = Math.atan2(y - hy, xc - hx);
+      ctx.strokeStyle = colour; ctx.lineWidth = 3.2 * sc;
+      ctx.beginPath(); ctx.moveTo(hx - Math.cos(ang) * 16 * sc, hy - Math.sin(ang) * 16 * sc); ctx.lineTo(xc, y); ctx.stroke();    // the arm, with a short counterweight tail
+      ctx.restore();
+      ctx.beginPath(); ctx.arc(xc, y, 5.2 * sc, 0, 6.2832); ctx.fillStyle = colour; ctx.fill();
+      ctx.lineWidth = 1.4 * sc; ctx.strokeStyle = "#1b1712"; ctx.stroke();                                                       // the nib
+    }
+    ctx.restore();
+    blit(layerOver);
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
@@ -303,8 +332,8 @@
     raf = 0;
     if (!visible()) return;
     raf = requestAnimationFrame(frame);
-    if (ts - last < 28) return;
-    const dt = Math.min(0.05, (ts - (last || ts - 28)) / 1000);
+    if (ts - last < 41) return;                                            // ~24 fps: the paper moves a few pixels a second
+    const dt = Math.min(0.08, (ts - (last || ts - 41)) / 1000);
     last = ts;
     const f = 1 - Math.exp(-dt / 0.16);
     S.pen.decode += (S.v.decode - S.pen.decode) * f;

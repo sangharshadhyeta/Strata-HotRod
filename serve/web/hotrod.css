@@ -179,7 +179,7 @@ body { background: var(--st-bg); }
 .rec__sw--gen { background: var(--rec-band-red); box-shadow: inset 0 0 0 1px var(--rec-red); }
 .rec { --rec-h: clamp(176px, 15vw, 236px); }
 .rec__body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(170px, 210px); gap: var(--st-s-5); align-items: center; }
-.rec__paper { position: relative; height: var(--rec-h); overflow: visible; background: transparent; filter: drop-shadow(0 3px 6px rgba(0, 0, 0, .5)); }
+.rec__paper { position: relative; height: var(--rec-h); overflow: visible; background: transparent; }
 .rec__canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
 .rec__reads { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--st-s-4); min-width: 0; }
