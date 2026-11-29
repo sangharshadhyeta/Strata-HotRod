@@ -127,40 +127,28 @@
     const pad = 6, R = Math.round(Math.min(H / 2 - pad, W * 0.2)), sc = Math.max(0.62, R / 100);   // the dial scales with the instrument: its height, and on a narrow one its width
     const hx = W - R - pad, hy = H / 2, xc = hx - Math.round(R * 0.5);          // the hub, and the contact line the pens write on
     const roll = Math.round(26 * sc), plotL = pad + roll + Math.round(34 * sc);
-    const yTop = hy - 0.70 * R, yBot = hy + 0.70 * R, ph = yBot - yTop;
+    const yTop = hy - 0.60 * R, yBot = hy + 0.60 * R, ph = yBot - yTop;
     const pps = (xc - plotL) / WINDOW_S;
     const now = Date.now(), n = Math.max(S.decode.length, S.prefill.length);
     const yv = (v, max) => yBot - (Math.max(0, Math.min(max, v)) / max) * ph;
-    const paperR = hx + R - 8;
-
-    // ---- the housing: one outline round the paper and the dial - square at the reel's end, a half circle round the dial
-    const hT = hy - R + 1.5, hB = hy + R - 1.5, housing = () => {             // the round end is the dial's own bezel
-      ctx.beginPath(); ctx.moveTo(6, hT); ctx.lineTo(hx, hT); ctx.arc(hx, hy, R - 1.5, -Math.PI / 2, Math.PI / 2);
-      ctx.lineTo(6, hB); ctx.arcTo(1.5, hB, 1.5, hB - 4.5, 4.5); ctx.lineTo(1.5, hT + 4.5); ctx.arcTo(1.5, hT, 6, hT, 4.5); ctx.closePath();
+    const bw = 10 * sc, Rw = R - bw, Rm = R - bw / 2, L = pad + roll * 0.6;   // the trim's width; the window; the trim's centre line
+    // the window the paper shows through: open at the reel, round at the dial
+    const win = (r0) => {
+      ctx.beginPath(); ctx.moveTo(L, hy - r0); ctx.lineTo(hx, hy - r0); ctx.arc(hx, hy, r0, -Math.PI / 2, Math.PI / 2); ctx.lineTo(L, hy + r0);
     };
-    const tray = ctx.createLinearGradient(0, 0, 0, H);
-    tray.addColorStop(0, "#2b2418"); tray.addColorStop(1, "#14110c");
-    housing(); ctx.fillStyle = tray; ctx.fill();
 
-    // ---- the paper (inside the housing: the half circle trims its corners at the dial's end)
-    ctx.save(); housing(); ctx.clip();
+    // ---- the paper
     ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
-    ctx.fillStyle = C.paper; rrect(pad + roll * 0.6, pad - 2, paperR - pad - roll * 0.6, H - 2 * pad + 4, 3); ctx.fill();
-    ctx.restore();
-    ctx.save();
-    ctx.restore();
-    ctx.save();
-    housing(); ctx.clip();
-    ctx.beginPath(); ctx.rect(pad + roll * 0.6, pad - 2, paperR - pad - roll * 0.6, H - 2 * pad + 4); ctx.clip();
+    win(Rw); ctx.closePath(); ctx.fillStyle = C.paper; ctx.fill();
+    win(Rw); ctx.closePath(); ctx.clip();
     // the paper curls down into the take-up reel
-    const curl = ctx.createLinearGradient(pad + roll * 0.6, 0, pad + roll + 30 * sc, 0);
+    const curl = ctx.createLinearGradient(L, 0, pad + roll + 30 * sc, 0);
     curl.addColorStop(0, "rgba(40,28,10,.55)"); curl.addColorStop(1, "rgba(40,28,10,0)");
-    ctx.fillStyle = curl; ctx.fillRect(pad + roll * 0.6, pad - 2, roll + 30 * sc, H - 2 * pad + 4);
+    ctx.fillStyle = curl; ctx.fillRect(L, 0, roll + 30 * sc, H);
 
     // sprocket holes along both edges, moving with the paper (one every 2.5 s of the wall clock)
     const hole = 2.5 * pps, hOff = ((now / 1000) % 2.5) * pps;
-    for (const hyy of [pad + 6 * sc, H - pad - 6 * sc]) {
+    for (const hyy of [hy - Rw + 6 * sc, hy + Rw - 6 * sc]) {
       for (let x = xc - hOff; x > plotL - 14; x -= hole) {
         ctx.beginPath(); ctx.arc(x, hyy, 3.2 * sc, 0, 6.2832); ctx.fillStyle = "#2a2116"; ctx.fill();
         ctx.beginPath(); ctx.arc(x, hyy + .6, 3.2 * sc, 0.1, 3.0); ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = .8; ctx.stroke();
@@ -217,21 +205,12 @@
     }
     ctx.restore();
 
-    // ---- the take-up reel: the old paper winds away on the left
-    const rx = pad, rw = roll, g1 = ctx.createLinearGradient(rx, 0, rx + rw, 0);
-    g1.addColorStop(0, "#6e6150"); g1.addColorStop(.18, "#d9cfb6"); g1.addColorStop(.45, "#f7f0da"); g1.addColorStop(.75, "#cdbf9f"); g1.addColorStop(1, "#7a6c58");
-    ctx.save(); ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 8; ctx.shadowOffsetX = 2;
-    ctx.fillStyle = g1; rrect(rx, pad - 3, rw, H - 2 * pad + 6, rw * 0.45); ctx.fill(); ctx.restore();
-    ctx.strokeStyle = "rgba(60,44,20,.32)"; ctx.lineWidth = 1;
-    for (let k = 1; k <= 4; k++) { const x = rx + (rw * k) / 5; ctx.beginPath(); ctx.moveTo(x, pad); ctx.lineTo(x, H - pad); ctx.stroke(); }
-
-    // ---- the dial: the paper's right end, a round window in a chrome bezel; the ruler is the contact line
-    const Rw = R - 10 * sc;
+    // ---- the dial face: the same window, at its round end; the ruler is the contact line
     ctx.save();
-    ctx.beginPath(); ctx.arc(hx, hy, Rw, 0, 6.2832); ctx.clip();
+    win(Rw); ctx.closePath(); ctx.clip();
     const vg = ctx.createRadialGradient(hx, hy, Rw * 0.45, hx, hy, Rw);
-    vg.addColorStop(0, "rgba(255,255,255,.10)"); vg.addColorStop(1, "rgba(70,48,14,.28)");
-    ctx.fillStyle = vg; ctx.fillRect(hx - Rw, hy - Rw, 2 * Rw, 2 * Rw);
+    vg.addColorStop(0, "rgba(255,255,255,.10)"); vg.addColorStop(1, "rgba(70,48,14,.22)");
+    ctx.beginPath(); ctx.arc(hx, hy, Rw, 0, 6.2832); ctx.fillStyle = vg; ctx.fill();
     // the ruler: both scales on the contact line
     ctx.strokeStyle = C.ink; ctx.lineWidth = 1.4 * sc;
     ctx.beginPath(); ctx.moveTo(xc, yTop - 3); ctx.lineTo(xc, yBot + 3); ctx.stroke();
@@ -268,52 +247,53 @@
     ctx.beginPath(); ctx.arc(hx, hy, 10 * sc, 0, 6.2832); ctx.fillStyle = hg; ctx.fill(); ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();
     ctx.strokeStyle = "rgba(20,16,12,.65)"; ctx.lineWidth = 1.6 * sc;                    // the slot of the hub's screw
     ctx.beginPath(); ctx.moveTo(hx - 5.5 * sc, hy + 2.5 * sc); ctx.lineTo(hx + 5.5 * sc, hy - 2.5 * sc); ctx.stroke();
-    // the glass
-    const gl = ctx.createLinearGradient(hx - Rw, hy - Rw, hx, hy);
-    gl.addColorStop(0, "rgba(255,255,255,.42)"); gl.addColorStop(1, "rgba(255,255,255,0)");
-    ctx.beginPath(); ctx.ellipse(hx - Rw * 0.28, hy - Rw * 0.5, Rw * 0.66, Rw * 0.32, -0.5, 0, 6.2832); ctx.fillStyle = gl; ctx.fill();
+    // the glass over the whole window: a long reflection along the top, a short one at the dial's foot
+    const gl = ctx.createLinearGradient(0, hy - Rw, 0, hy - Rw * 0.35);
+    gl.addColorStop(0, "rgba(255,255,255,.30)"); gl.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = gl; ctx.fillRect(L, hy - Rw, hx + Rw - L, Rw * 0.65);
     const gl2 = ctx.createLinearGradient(hx, hy + Rw, hx + Rw * .6, hy + Rw * .2);
     gl2.addColorStop(0, "rgba(255,255,255,.22)"); gl2.addColorStop(1, "rgba(255,255,255,0)");
     ctx.beginPath(); ctx.ellipse(hx + Rw * 0.46, hy + Rw * 0.52, Rw * 0.38, Rw * 0.12, -0.75, 0, 6.2832); ctx.fillStyle = gl2; ctx.fill();
     ctx.restore();
-    // the chrome bezel: a knurled outer lip, the polished ring, a thin inner step and a black gasket against the glass
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = 14 * sc; ctx.shadowOffsetY = 5;
-    ctx.beginPath(); ctx.arc(hx, hy, R - 5 * sc, 0, 6.2832); ctx.lineWidth = 10 * sc;
-    let ring;
-    if (ctx.createConicGradient) {
-      ring = ctx.createConicGradient(-0.7, hx, hy);
-      [[0, "#f6f8fa"], [.1, "#8c929a"], [.22, "#fbfcfd"], [.36, "#555a62"], [.5, "#dde1e5"], [.64, "#767c84"], [.8, "#f1f3f5"], [1, "#f6f8fa"]].forEach(([o, c]) => ring.addColorStop(o, c));
-    } else {
-      ring = ctx.createLinearGradient(hx - R, hy - R, hx + R, hy + R);
-      [[0, "#fff"], [.25, "#8c929a"], [.5, "#e9ecef"], [.75, "#5c6169"], [1, "#f6f8fa"]].forEach(([o, c]) => ring.addColorStop(o, c));
-    }
-    ctx.strokeStyle = ring; ctx.stroke();
-    ctx.restore();
-    ctx.lineWidth = Math.max(1, sc);                                       // the knurling on the outer lip
-    for (let k = 0; k < 120; k++) {
-      const a = (k / 120) * 6.2832, c = Math.cos(a), s = Math.sin(a);
-      ctx.strokeStyle = k % 2 ? "rgba(0,0,0,.28)" : "rgba(255,255,255,.55)";
-      ctx.beginPath(); ctx.moveTo(hx + c * (R - 1.5 * sc), hy + s * (R - 1.5 * sc)); ctx.lineTo(hx + c * (R - 3.6 * sc), hy + s * (R - 3.6 * sc)); ctx.stroke();
-    }
-    ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = .8;                       // the inner step
-    ctx.beginPath(); ctx.arc(hx, hy, Rw + 1.6 * sc, 0, 6.2832); ctx.stroke();
-    ctx.strokeStyle = "#0c0b0a"; ctx.lineWidth = 2.6 * sc;                              // the gasket
-    ctx.beginPath(); ctx.arc(hx, hy, Rw + .4 * sc, 0, 6.2832); ctx.stroke();
-    ctx.lineWidth = 1; ctx.strokeStyle = "#17130f";
-    ctx.beginPath(); ctx.arc(hx, hy, R, 0, 6.2832); ctx.stroke();
 
-    // the housing's chrome edge: a polished rim with a dark inner line, lit from above
-    const rim = ctx.createLinearGradient(0, 0, 0, H);
-    rim.addColorStop(0, "#f4f6f8"); rim.addColorStop(.18, "#9aa0a7"); rim.addColorStop(.5, "#e3e6e9"); rim.addColorStop(.82, "#5f646b"); rim.addColorStop(1, "#c9ced3");
-    // the straight edges only, ending where they meet the bezel (the bezel is the round end)
-    const edge = (o) => {
-      const xe = hx - Math.sqrt(Math.max(0, (R - 4 * sc) ** 2 - (R - 1.5 - o) ** 2));
-      ctx.beginPath(); ctx.moveTo(xe, hT + o); ctx.lineTo(6, hT + o); ctx.arcTo(1.5 + o, hT + o, 1.5 + o, hT + 4.5, 4.5 - o);
-      ctx.lineTo(1.5 + o, hB - 4.5); ctx.arcTo(1.5 + o, hB - o, 6, hB - o, 4.5 - o); ctx.lineTo(xe, hB - o);
-    };
-    edge(0); ctx.lineWidth = 3; ctx.strokeStyle = rim; ctx.stroke();
-    edge(2); ctx.lineWidth = 1; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.stroke();
+    // ---- the chrome trim: the bezel's band, along the paper and round the dial, open at the reel
+    const band = ctx.createLinearGradient(0, hy - R, 0, hy + R);
+    [[0, "#f6f8fa"], [.03, "#8c929a"], [.06, "#fbfcfd"], [.1, "#5d626a"], [.3, "#dde1e5"], [.5, "#9aa0a7"], [.7, "#f1f3f5"],
+     [.9, "#6a7078"], [.94, "#e9ecef"], [.97, "#767c84"], [1, "#c9ced3"]].forEach(([o, c]) => band.addColorStop(o, c));
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = 12 * sc; ctx.shadowOffsetY = 4;
+    win(Rm); ctx.lineWidth = bw; ctx.lineCap = "butt"; ctx.strokeStyle = band; ctx.stroke();
+    ctx.restore();
+    // the knurling on the outer lip: along both straight edges and round the dial, at one pitch
+    const pitch = (Math.PI * R) / 60, k0 = R - 1.5 * sc, k1 = R - 3.6 * sc;
+    ctx.lineWidth = Math.max(1, sc);
+    let k = 0;
+    for (let x = hx; x >= L; x -= pitch, k++) {
+      ctx.strokeStyle = k % 2 ? "rgba(0,0,0,.28)" : "rgba(255,255,255,.55)";
+      ctx.beginPath(); ctx.moveTo(x, hy - k0); ctx.lineTo(x, hy - k1); ctx.moveTo(x, hy + k0); ctx.lineTo(x, hy + k1); ctx.stroke();
+    }
+    for (let j = 0; j <= 60; j++) {
+      const a = -Math.PI / 2 + (j / 60) * Math.PI, c = Math.cos(a), s = Math.sin(a);
+      ctx.strokeStyle = j % 2 ? "rgba(0,0,0,.28)" : "rgba(255,255,255,.55)";
+      ctx.beginPath(); ctx.moveTo(hx + c * k0, hy + s * k0); ctx.lineTo(hx + c * k1, hy + s * k1); ctx.stroke();
+    }
+    win(Rw + 1.6 * sc); ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = .8; ctx.stroke();      // the inner step
+    win(Rw + .4 * sc); ctx.strokeStyle = "#0c0b0a"; ctx.lineWidth = 2.6 * sc; ctx.stroke();              // the gasket
+    win(R); ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();                                // the outer edge
+
+    // ---- the take-up reel at the open end: the old paper winds away on the left, its spindle seated in the trim
+    const rx = pad, rw = roll, g1 = ctx.createLinearGradient(rx, 0, rx + rw, 0);
+    g1.addColorStop(0, "#6e6150"); g1.addColorStop(.18, "#d9cfb6"); g1.addColorStop(.45, "#f7f0da"); g1.addColorStop(.75, "#cdbf9f"); g1.addColorStop(1, "#7a6c58");
+    ctx.save(); ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 8; ctx.shadowOffsetX = 2;
+    ctx.fillStyle = g1; rrect(rx, hy - Rw - 2, rw, 2 * Rw + 4, rw * 0.45); ctx.fill(); ctx.restore();
+    ctx.strokeStyle = "rgba(60,44,20,.32)"; ctx.lineWidth = 1;
+    for (let q = 1; q <= 4; q++) { const x = rx + (rw * q) / 5; ctx.beginPath(); ctx.moveTo(x, hy - Rw); ctx.lineTo(x, hy + Rw); ctx.stroke(); }
+    for (const yy of [hy - R + bw / 2, hy + R - bw / 2]) {                                              // the spindle's chrome caps
+      const cg = ctx.createRadialGradient(rx + rw / 2 - 2, yy - 2, 1, rx + rw / 2, yy, bw * 0.8);
+      cg.addColorStop(0, "#ffffff"); cg.addColorStop(.5, "#a7adb4"); cg.addColorStop(1, "#3e434a");
+      ctx.beginPath(); ctx.ellipse(rx + rw / 2, yy, rw * 0.55, bw * 0.62, 0, 0, 6.2832); ctx.fillStyle = cg; ctx.fill();
+      ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();
+    }
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
