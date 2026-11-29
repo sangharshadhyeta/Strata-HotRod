@@ -318,6 +318,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # --lora: the adapter loader refuses what it cannot apply (wrong base model, routed experts, a shape that does not
+  # fit, a rank above 64, a NaN) and the float reference of the low-rank apply holds (synthetic GGUF files)
+  add_executable(lora_adapter_test src/artifact/lora_adapter_test.cpp)
+  target_link_libraries(lora_adapter_test PRIVATE strata_artifact)
+  add_test(NAME lora_adapter_test COMMAND lora_adapter_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)

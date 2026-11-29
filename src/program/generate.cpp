@@ -96,6 +96,7 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/lora_adapter.hpp"
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
@@ -598,6 +599,10 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
+    // --lora FILE: a LoRA adapter (GGUF, llama.cpp format), validated at startup; the run-time apply is not built,
+    // so the option refuses after validation (docs/LORA-design.md).  Unset: nothing changes.
+    std::string lora;
+    float lora_scale = 1.0f;           // --lora-scale F: multiplies the adapter's own alpha / rank
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -2857,6 +2862,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
+        else if (a == "--lora") o.lora = next("--lora");
+        else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
@@ -3182,6 +3189,29 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    if (const char* st = std::getenv("STRATA_LORA_SELFTEST"); st != nullptr && st[0] == '1') {   // GPU-free, then exit
+        std::string why;
+        const bool ok = strata::lora::selftest_reference(why);
+        std::fprintf(stderr, "lora selftest: %s\n", ok ? "PASS" : "FAIL");
+        if (!ok) std::fprintf(stderr, "lora selftest: %s\n", why.c_str());
+        return ok ? 0 : 1;
+    }
+    if (!o.lora.empty()) {   // --lora: validate the whole file against the compiled geometry, then refuse (no apply yet)
+        if (!std::isfinite(o.lora_scale)) {
+            std::fprintf(stderr, "strata generate: --lora-scale must be a finite number\n");
+            return 2;
+        }
+        strata::lora::Adapter adapter;
+        std::string lerr;
+        if (!strata::lora::load_adapter(o.lora, strata::core::kCompiledGeometry, adapter, lerr)) {
+            std::fprintf(stderr, "strata generate: --lora %s refused: %s\n", o.lora.c_str(), lerr.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: --lora %s refused: the run-time apply is not built yet (the adapter "
+                             "passed validation: %zu dense projections); see docs/LORA-design.md\n",
+                     o.lora.c_str(), adapter.pairs.size());
+        return 2;
     }
     if (o.conversation_cache_min_free_mib < 0) {   // auto (--conversation-cache-min-free-mib -1 or the default): 8% of MemTotal in 256 MiB steps
         unsigned long long mem_total_kb = 0;
