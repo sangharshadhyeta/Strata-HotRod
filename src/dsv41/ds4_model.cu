@@ -768,6 +768,8 @@ struct Layer {
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
+    // DS4_SWAP_SECOND_PASS (S9): per expert, the replaced picks the stand-ins hid from the heat (decayed with it); empty when the switch is off
+    std::vector<float> rep2;
     bool swap_pending = false;
     unsigned long long* tab_pin = nullptr;      // pinned: the table entries a swap writes
     // a speculative window's backups (trunk layers): the ring rows it replaced, and a compressor's state before it and
@@ -1588,6 +1590,8 @@ struct Model::Impl {
     struct Swap {
         int layer = 0, in = -1, out = -1;
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
+        bool p2 = false;    // S9 (DS4_SWAP_SECOND_PASS): a second-pass swap; a failed copy of it means nothing is switched
+        bool bad = false;   // S9: that copy failed (cache_loop / swap_in_mx); cache_tick_swaps only undoes the queue's marks
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -1597,6 +1601,19 @@ struct Model::Impl {
                 c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
     const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
     static constexpr int kDecayTokens = 256;   // the tokens between two decays of the heat
+    // S9 (DS4_SWAP_SECOND_PASS=1, opt-in; unset or 0: nothing of it runs): the router's pick that a stand-in replaced is demand the swap round never
+    // saw - the heat and the CPU-lane hits count the substitute.  Its expert is counted in Layer::rep2 (only where the stand-in's logit gap is at least
+    // DS4_SWAP2_GAP), decayed with the heat; after the demand swaps, a layer whose spare slot is free takes its hottest replaced expert that is off
+    // the card in place of its coldest card expert below DS4_SWAP2_COLD, at most DS4_SWAP2_MAX a tick.  The units are the heat's (about ten times the
+    // picks of the last 256 tokens); the defaults are not measured.  It needs the stand-ins (STRATA_STANDIN=1): nothing is replaced without them.
+    static constexpr int kSwap2Every = 1024;       // windows between two log lines
+    static constexpr int kSwap2MaxDefault = 2;     // second-pass swaps a tick
+    static constexpr float kSwap2MinDefault = 3.0f, kSwap2ColdDefault = 1.0f, kSwap2GapDefault = 1.0f;
+    const bool swap2_on = env_f("DS4_SWAP_SECOND_PASS", 0.0f) != 0.0f;
+    const int swap2_max = std::max(0, (int) env_f("DS4_SWAP2_MAX", (float) kSwap2MaxDefault));
+    const float swap2_min = env_f("DS4_SWAP2_MIN", kSwap2MinDefault), swap2_cold = env_f("DS4_SWAP2_COLD", kSwap2ColdDefault),
+                swap2_gap = env_f("DS4_SWAP2_GAP", kSwap2GapDefault);
+    uint64_t swap2_win = 0;   // the windows the cache has ticked (the log line every kSwap2Every)
     // STRATA_PROMPT_TAIL=1 (opt-in; unset or 0: nothing here runs) - main's prompt tail: the experts the prompt's last chunk (a
     // chunked pass of feed_mark, the prompt's end) routed to get, on top of the heat the pass gave them, the heat a decode that
     // kept picking them at that rate would hold: picks / rows (ranks 0-1 count twice, main's rule) x kDecayTokens / (1 - c_decay),
@@ -4573,7 +4590,10 @@ struct Model::Impl {
     }
     void standin_init() {
         const char* on = std::getenv("STRATA_STANDIN");
-        if (on == nullptr || std::atoi(on) == 0) return;
+        if (on == nullptr || std::atoi(on) == 0) {
+            if (swap2_on) std::fprintf(stderr, "ds4: second-pass swaps: on, but the stand-ins are off (STRATA_STANDIN=1): no pick is replaced, nothing is counted\n");
+            return;
+        }
         for (int il = 0; il < g.nl; ++il)
             if (L[(size_t) il].dev != L[0].dev || L[(size_t) il].nm != 1) {
                 std::fprintf(stderr, "ds4: stand-ins: off (the trunk is not on one GPU)\n");
@@ -4584,6 +4604,7 @@ struct Model::Impl {
         h.floor = std::max(0, (int) envf("STRATA_ROUTE_RESIDENT_RANKS", 3.0f));
         h.edge = std::max(0.0f, envf("STRATA_ROUTE_RESIDENT_EDGE", 1.0f));
         h.budget = std::max(0.0f, envf("STRATA_ROUTE_BUDGET", 0.1f));
+        h.gap_on = swap2_on ? 1 : 0;   // S9: the kernel writes each stand-in's logit gap (Req::gap) only then
         cudaSetDevice(devs[(size_t) L[0].dev].id);
         if (cudaMalloc(&d_standin, sizeof(Standin)) != cudaSuccess ||
             cudaMemcpy(d_standin, &h, sizeof h, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -6762,6 +6783,7 @@ struct Model::Impl {
                 x.vram_base = (uint8_t*) v;
             }
             l.heat.assign((size_t) l.n_exp, 0.0f);
+            if (swap2_on) l.rep2.assign((size_t) l.n_exp, 0.0f);   // S9: the replaced picks (empty when the switch is off)
             {   // the profile as the starting heat: its counts scaled to ~512 hits a layer
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -9291,11 +9313,13 @@ struct Model::Impl {
                 const Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
                 cudaStream_t cs = B.st[(size_t) l.dev];
-                cudaMemcpyAsync(l.vram_base + (size_t) l.spare_vram * l.blob, B.a, l.blob, cudaMemcpyHostToDevice, cs);
+                const bool c_in = cudaMemcpyAsync(l.vram_base + (size_t) l.spare_vram * l.blob, B.a, l.blob, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                bool c_out = true;
                 if (!file_experts)
-                    cudaMemcpyAsync(B.b, l.vram_base + (size_t) l.slot[(size_t) sw.out] * l.blob, l.blob,
-                                    cudaMemcpyDeviceToHost, cs);
-                cudaStreamSynchronize(cs);
+                    c_out = cudaMemcpyAsync(B.b, l.vram_base + (size_t) l.slot[(size_t) sw.out] * l.blob, l.blob,
+                                            cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+                const bool c_sync = cudaStreamSynchronize(cs) == cudaSuccess;
+                if (sw.p2 && !(c_in && c_out && c_sync)) sw.bad = true;   // S9: a failed second-pass copy: the switch is not made (ready pass)
             } else {   // a group: each member's part in, each member's part out
                 for (int m = 0; m < l.nm; ++m) {
                     const Layer& x = member(l, m);
@@ -9374,6 +9398,7 @@ struct Model::Impl {
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
         }
+        if (sw.p2 && !ok) sw.bad = true;   // S9: a failed second-pass read or copy: the switch is not made (ready pass)
         if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
             for (int m = 0; m < l.nm && got; ++m) {
@@ -9656,6 +9681,12 @@ struct Model::Impl {
             ++st.ram_moves;
         }
         for (const Swap& sw : ready) {
+            if (sw.bad) {   // S9: the second-pass copy failed: nothing moved, the layer's spare slot is free again
+                L[(size_t) sw.layer].swap_pending = false;
+                --sw_inflight;
+                ++st.swap2_copy_err;
+                continue;
+            }
             Layer& l = L[(size_t) sw.layer];
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
@@ -9715,6 +9746,7 @@ struct Model::Impl {
             l.swap_pending = false;
             --sw_inflight;
             ++st.swaps;
+            if (sw.p2) ++st.swap2_done;
         }
         if (lend_on) lend_publish();   // (DS4_LEND: the copies the fill made, into the table - between windows, as the swaps)
         decay_tokens += T;
@@ -9722,6 +9754,9 @@ struct Model::Impl {
             decay_tokens = 0;
             for (Layer& l : L)
                 for (float& h : l.heat) h *= c_decay;
+            if (swap2_on)   // (S9: the replaced picks age with the heat)
+                for (Layer& l : L)
+                    for (float& h : l.rep2) h *= c_decay;
         }
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
@@ -9768,6 +9803,39 @@ struct Model::Impl {
             std::lock_guard<std::mutex> lk(sw_mu);
             ram_queue.push_back(rs);
             rqueued = true;
+        }
+        if (swap2_on) {   // S9 (DS4_SWAP_SECOND_PASS=1): after the demand swaps, see the notes on swap2_on
+            if (++swap2_win % kSwap2Every == 0)
+                std::fprintf(stderr, "ds4: second-pass swaps: %lld replaced picks counted, %lld queued, %lld made, %lld copies failed (%llu windows)\n",
+                             (long long) st.swap2_repl, (long long) st.swap2_queued, (long long) st.swap2_done, (long long) st.swap2_copy_err,
+                             (unsigned long long) swap2_win);
+            int nq = 0;
+            for (Layer& l : L) {
+                if (nq >= swap2_max || sw_inflight >= c_inflight) break;
+                // one swap a layer at a time (the spare slot is the layer's one); only the trunk's single-GPU layers move (the copy's failure is checked there;
+                // ring_own is sized for the trunk alone, and the stand-ins never replace an MTP layer's pick)
+                if (l.mtp || l.rep2.empty() || l.nm != 1 || l.spare_vram < 0 || l.swap_pending) continue;
+                int in = -1, out = -1;
+                for (int e = 0; e < l.n_exp; ++e) {   // the hottest replaced expert that is off the card and may move
+                    if (l.slot[(size_t) e] >= 0 || l.host[(size_t) e] == nullptr || l.rep2[(size_t) e] < swap2_min || lend_has(l.il, e)) continue;
+                    if (ring_on && ring_own[(size_t) l.il][(size_t) e] >= 0) continue;
+                    if (in < 0 || l.rep2[(size_t) e] > l.rep2[(size_t) in]) in = e;
+                }
+                if (in < 0) continue;
+                for (int e = 0; e < l.n_exp; ++e)   // the coldest card expert, when it is cold enough
+                    if (l.slot[(size_t) e] >= 0 && l.heat[(size_t) e] < swap2_cold && (out < 0 || l.heat[(size_t) e] < l.heat[(size_t) out])) out = e;
+                if (out < 0) continue;
+                Swap sw{l.il, in, out};
+                if (copy_mode && !l.ram.empty() && l.ram[(size_t) in] >= 0) sw.ram = copy_spare[(size_t) l.il];   // (-1: none)
+                sw.p2 = true;
+                l.swap_pending = true;
+                ++sw_inflight;
+                ++nq;
+                ++st.swap2_queued;
+                std::lock_guard<std::mutex> lk(sw_mu);
+                sw_queue.push_back(sw);
+                queued = true;
+            }
         }
         if (queued) sw_cv.notify_all();
         if (rqueued) ram_cv.notify_one();
@@ -11134,6 +11202,12 @@ struct Model::Impl {
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
                         l.heat[(size_t) e] += 1.0f;
+                        // S9 (DS4_SWAP_SECOND_PASS): a pick a stand-in replaced is demand for the expert it replaced (the second pass of the swap round),
+                        // where the stand-in's logit gap is at least DS4_SWAP2_GAP; the heat above counted the substitute
+                        if (swap2_on && r.sub[t][i] == 1 && r.gap[t][i] >= swap2_gap && r.orig[t][i] >= 0 && r.orig[t][i] < l.n_exp && !l.rep2.empty()) {
+                            l.rep2[(size_t) r.orig[t][i]] += 1.0f;
+                            ++st.swap2_repl;
+                        }
                         if (bal_on && T == 1 && !l.mtp && li < g.nl) {   // (DS4_STANDIN_BALANCE: the decode picks' router weights; the serve lane is the only writer)
                             std::atomic<float>& u = bal_use[(size_t) li * g.n_exp + (size_t) e];
                             u.store(u.load(std::memory_order_relaxed) + r.w[t][i], std::memory_order_relaxed);
