@@ -489,7 +489,7 @@ void free_learner(LaLearn* s) {
 bool timing_on() {
     static const bool on = [] {
         const char* v = std::getenv("DS4_LEARN_TIMING");
-        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;   // S13: opt-in (no Qwen win recorded for it yet)
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;   // S13: default ON like main's STRATA_LA_PRIO / STRATA_LA_CADENCE; =0 off
     }();
     return on;
 }

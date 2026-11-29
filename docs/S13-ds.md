@@ -159,3 +159,5 @@ Risks:
   can be late, not lost.
 - Not compiled. The lead builds; expect to fix any compile error in the new code first, most likely in
   `ds4_lalearn.cu` (the cadence block in `la_b_decide_k`, the new `LaBatch` fields).
+
+> Update 29 Nov: DS4_LEARN_TIMING is ON by default (main's STRATA_LA_PRIO and STRATA_LA_CADENCE are default on; `=0` turns it off). DS4_RA_YIELD stays off by default, as main's STRATA_IO_PF_YIELD does. DS4_RA_ORDER is on by default.
