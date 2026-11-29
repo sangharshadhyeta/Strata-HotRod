@@ -30,6 +30,7 @@
 #include "ds4_standin_tune.hpp"
 #include "ds4_layer_rule.hpp"
 #include "ds4_subfit.hpp"
+#include "ds4_standin_pool.hpp"
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -1671,6 +1672,24 @@ struct Model::Impl {
         uint64_t used = 0;
     };
     std::unordered_map<uint64_t, LearnPair> learn_pairs;   // key: layer << 40 | e << 20 | s
+    // Q6 (4e0b5d18d, docs/Q6-ds.md): pooled estimates.  The same decayed sums per layer and per (layer, e); a pair with few samples borrows its
+    // parent's mean (ds4_standin_pool.hpp).  DS4_STANDIN_POOL=0 turns it off (each pair on its own, as before); the balance's err always takes
+    // the pooled estimate when on; the corrections table takes the pooled c only with DS4_STANDIN_POOL_APPLY=1 (main's default: off).
+    std::vector<pool::Sums> learn_layer_g;
+    std::unordered_map<uint64_t, pool::Sums> learn_exp_g;
+    bool pool_on = true, pool_apply = false;
+    long long pool_borrowed = 0;   // balance rounds' ready pairs that rest on a parent's prior (the pair's own count is under kLearnReady)
+    pool::Est learn_est(uint64_t key, const LearnPair& p) const {
+        const pool::Sums* eg = nullptr;
+        const pool::Sums* lg = nullptr;
+        if (pool_on) {
+            const int64_t l = (int64_t) (key >> 40), e = (int64_t) ((key >> 20) & 0xFFFFFu);
+            const auto it = learn_exp_g.find(pool::expert_key(l, e));
+            if (it != learn_exp_g.end()) eg = &it->second;
+            if (l >= 0 && l < (int64_t) learn_layer_g.size()) lg = &learn_layer_g[(size_t) l];
+        }
+        return pool::estimate(p.num, p.den, p.ee, p.n, eg, lg);
+    }
     std::vector<int> learn_count;                          // the pairs held per layer
     uint64_t learn_tick = 0;
     long long learn_samples_req = 0;
@@ -4794,10 +4813,11 @@ struct Model::Impl {
     // the verdict: a win keeps the candidate's (p, g); the levels are recomputed for the final (p, g) and uploaded; the table is saved
     void mask_test_end(const StandinTune::MaskEnd& r) {
         const double base_p = mask_p, base_g = ml_g;
-        // a move needs two wins in a row in the same direction: a first win is remembered and the next mask test repeats it against the
-        // same base; a loss forgets it (6 Nov night on Qwen: single short tests walked the depth back and forth on noise)
+        // Point mode (STRATA_TUNE_PAIRED=0): a move needs two wins in a row in the same direction: a first win is remembered and the next
+        // mask test repeats it against the same base; a loss forgets it (6 Nov night on Qwen: single short tests walked the depth back and forth
+        // on noise).  Paired mode (default, Q6): the paired sequential test already decided on the pairs' evidence - a win is a move.
         bool moved = false;
-        if (r.won && mt_win_d == mt_d) {
+        if (r.won && (r.paired || mt_win_d == mt_d)) {
             mask_p = mt_cand_p;
             ml_g = mt_cand_g;
             moved = true;
@@ -4814,9 +4834,10 @@ struct Model::Impl {
         ml_relevel();
         ml_upload();
         const double fc = r.tok[1] > 0 ? 100.0 * r.pc : 0.0, fb = r.tok[0] > 0 ? 100.0 * r.pb : 0.0;
-        std::fprintf(stderr, "ds4: request: auto mask test (%.3f,%.3f) vs (%.3f,%.3f): %.1f vs %.1f tok/s over %lld+%lld tokens -> (%.3f,%.3f)%s; "
-                     "flips/100 tok %.2f vs %.2f (%lld vs %lld re-checks)%s\n",
-                     mt_cand_p, mt_cand_g, base_p, base_g, r.sc, r.sb, r.tok[1], r.tok[0], mask_p, ml_g,
+        std::fprintf(stderr, "ds4: request: auto mask test (%.3f,%.3f) vs (%.3f,%.3f): pairs %lld, mean d %+.4f (se %.4f), -> %s (%s); "
+                     "%.1f vs %.1f tok/s over %lld+%lld tokens -> (%.3f,%.3f)%s; flips/100 tok %.2f vs %.2f (%lld vs %lld re-checks)%s\n",
+                     mt_cand_p, mt_cand_g, base_p, base_g, r.pairs, r.mean_d, r.se_d, moved ? "move" : "keep",
+                     r.paired ? paired::reason_name((paired::Reason) r.reason) : "point test", r.sc, r.sb, r.tok[1], r.tok[0], mask_p, ml_g,
                      r.won && !moved ? " (a first win: the next test repeats it)" : "",
                      fc, fb, r.rc[1], r.rc[0], r.quality ? "" : ", quality lost");
         ml_save();
@@ -5037,8 +5058,24 @@ struct Model::Impl {
                     tune_path = o.pack + "/standin-tune.txt";
                     if (const char* ce = std::getenv("STRATA_FRAGILE_CTRL_EVERY")) tune.set_ctrl_every(std::atoll(ce));
                     if (const char* bl = std::getenv("STRATA_FRAGILE_BRAKE_LEGACY")) if (std::atoi(bl) != 0) tune.set_brake_legacy(true);
+                    // Q6 (docs/Q6-ds.md): the paired sequential tests (default on, =0 the point comparison of before), the minimum effect, the
+                    // cut guard (default on), the explore cuts (opt-in: about 1/n extra exact passes) and the margin test (opt-in; needs them)
+                    if (const char* tp = std::getenv("STRATA_TUNE_PAIRED")) tune.set_paired(std::atoi(tp) != 0);
+                    if (const char* te = std::getenv("STRATA_TUNE_MIN_EFFECT")) tune.set_min_effect(std::atof(te));
+                    if (const char* tg = std::getenv("STRATA_TUNE_CUT_GUARD")) tune.set_cut_guard(std::atoi(tg) != 0);
+                    if (const char* tx = std::getenv("STRATA_FRAGILE_EXPLORE_EVERY")) tune.set_explore_every(std::atoll(tx));
+                    const char* tk = std::getenv("STRATA_TUNE_K");
+                    const bool want_margin = tk != nullptr && std::atoi(tk) != 0;
+                    tune.set_margin_test(want_margin, envf("STRATA_FRAGILE_K_MULT", 1.0f));
                     const bool loaded = tune.load(tune_path);
                     tune_on = true;
+                    {
+                        const std::string xs = tune.explore_every() > 0 ? "every " + std::to_string(tune.explore_every()) : std::string("off");
+                        std::fprintf(stderr, "ds4: stand-ins: tuner tests: %s, cut guard %s, explore cuts %s, margin test %s\n",
+                                     tune.paired_mode() ? "paired sequential (STRATA_TUNE_MIN_EFFECT, default 3%)" : "point comparison (STRATA_TUNE_PAIRED=0)",
+                                     tune.paired_mode() ? "on" : "off", xs.c_str(),
+                                     tune.margin_on() ? "on" : (want_margin ? "off (needs the paired test and STRATA_FRAGILE_EXPLORE_EVERY)" : "off"));
+                    }
                     std::fprintf(stderr, "ds4: stand-ins: the budget tunes itself (%s): %s\n", loaded ? ("loaded " + tune_path).c_str() : "new",
                                  tune.stats().c_str());
                 }
@@ -13017,9 +13054,15 @@ struct Model::Impl {
         for (int il = 0; il < kLearnMaxL; ++il) learn_want_r[il].store(-1, std::memory_order_relaxed);
         learn_ye.assign((size_t) D, 0.0f);
         learn_count.assign((size_t) nl, 0);
+        learn_layer_g.assign((size_t) nl, pool::Sums{});
+        learn_exp_g.clear();
+        if (const char* pe = std::getenv("DS4_STANDIN_POOL")) pool_on = std::atoi(pe) != 0;
+        if (const char* pa = std::getenv("DS4_STANDIN_POOL_APPLY")) pool_apply = pool_on && std::atoi(pa) != 0;
         learn_lane.store(true, std::memory_order_release);
         learn_on = true;
         const size_t got = learn_load(one);
+        std::fprintf(stderr, "ds4: stand-ins: learn pooling %s (DS4_STANDIN_POOL), corrections %s (DS4_STANDIN_POOL_APPLY)\n",
+                     pool_on ? "on: the balance's err borrows from the pair's expert / layer" : "off", pool_apply ? "pooled" : "per pair");
         if (got > 0 && cudaMemcpy(d_pair_c, one.data(), tab, cudaMemcpyHostToDevice) != cudaSuccess) (void) cudaGetLastError();
         std::fprintf(stderr, learn_observe ? "ds4: stand-ins: learn on, OBSERVE only (samples collected and saved, no correction applied; table %.0f MB; "
                                            : "ds4: stand-ins: learn on (each stand-in's weight scaled by its pair's learned correction; table %.0f MB; "
@@ -13060,6 +13103,15 @@ struct Model::Impl {
             ++learn_count[(size_t) il];
             if (p.n >= kLearnReady) c[((size_t) il * n + e) * n + s] = p.c;
             ++got;
+        }
+        // the groups are rebuilt from the pairs (the file keeps no groups; samples of pairs the LRU dropped before the save are not in them)
+        pool::rebuild_groups(learn_pairs, learn_layer_g, learn_exp_g);
+        if (pool_apply) {
+            for (const auto& kv : learn_pairs) {
+                const int il = (int) (kv.first >> 40), e = (int) ((kv.first >> 20) & 0xFFFFFu), s = (int) (kv.first & 0xFFFFFu);
+                const pool::Est es = learn_est(kv.first, kv.second);
+                if (il < nl && e < n && s < n && es.ready) c[((size_t) il * n + e) * n + s] = (float) es.c;
+            }
         }
         return got;
     }
@@ -13183,7 +13235,21 @@ struct Model::Impl {
         p.used = ++learn_tick;
         ++p.n;
         ++learn_samples_req;
-        if (p.n >= kLearnReady) {
+        if (il < (int) learn_layer_g.size()) {   // (the pooled sums: every sample updates the layer's and the expert's group; evicted pairs keep theirs)
+            pool::add_sample(learn_layer_g[(size_t) il], sxy, sxx, syy);
+            pool::add_sample(learn_exp_g[pool::expert_key(il, e)], sxy, sxx, syy);
+        }
+        if (pool_apply) {
+            // the pooled c of every pair in the layer may have moved: the layer's slab, one upload (opt-in)
+            std::vector<float> slab((size_t) n * n, 1.0f);
+            for (const auto& kv : learn_pairs) {
+                if ((int) (kv.first >> 40) != il) continue;
+                const pool::Est es = learn_est(kv.first, kv.second);
+                if (es.ready) slab[(size_t) ((kv.first >> 20) & 0xFFFFFu) * n + (size_t) (kv.first & 0xFFFFFu)] = (float) es.c;
+            }
+            CK(cudaMemcpyAsync(d_pair_c + (size_t) il * n * n, slab.data(), sizeof(float) * slab.size(), cudaMemcpyHostToDevice, ld.st));
+            CK(cudaStreamSynchronize(ld.st));
+        } else if (p.n >= kLearnReady) {
             const float c = (float) std::max(0.0, p.num / std::max(p.den, 1e-30));   // the measured scale (9 Nov: no [0.5, 2] clip; a weight is >= 0)
             if (c != p.c) {
                 p.c = c;
@@ -13416,12 +13482,14 @@ struct Model::Impl {
         bal_ready = 0;
         for (const auto& kv : learn_pairs) {
             const LearnPair& p = kv.second;
-            if (p.n < kLearnReady || !(p.ee > 0.0) || !std::isfinite(p.ee)) continue;
+            if (!(p.ee > 0.0) || !std::isfinite(p.ee)) continue;
             const int il = (int) (kv.first >> 40), e = (int) ((kv.first >> 20) & 0xFFFFFu), s = (int) (kv.first & 0xFFFFFu);
             if (il >= nl || e >= n || s >= n) continue;
-            const double c = p.c;
-            const double q = (p.ee - 2.0 * c * p.num + c * c * p.den) / p.ee;
-            bal_err_new[((size_t) il * n + e) * n + s] = (float) std::sqrt(std::max(0.0, q));
+            // Q6: the pooled estimate (a pair under kLearnReady samples is ready when its expert / layer group is); off: the pair's own, as before
+            const pool::Est es = learn_est(kv.first, p);
+            if (!es.ready) continue;
+            if (p.n < kLearnReady) ++pool_borrowed;
+            bal_err_new[((size_t) il * n + e) * n + s] = (float) es.err;
             ++bal_ready;
         }
         // (6 Nov review: the kernel scales the gap by the pair's error RELATIVE to its layer's mean, so the budget keeps the gap's units -
@@ -13530,7 +13598,11 @@ struct Model::Impl {
                 ++ready;
                 dev += std::fabs((double) kv.second.c - 1.0);
             }
-        std::fprintf(stderr, "ds4: request: stand-in learn: %d pairs ready, %lld samples this request, mean |c-1| %.4f\n", ready,
+        size_t pooled = 0;
+        for (const auto& kv : learn_exp_g)
+            if (kv.second.n >= pool::kReady) ++pooled;
+        std::fprintf(stderr, "ds4: request: stand-in learn: %d pairs ready (own), %zu experts pooled, %lld balance-ready pairs borrowed since start, "
+                     "%lld samples this request, mean |c-1| %.4f\n", ready, pooled, pool_borrowed,
                      learn_samples_req, ready > 0 ? dev / ready : 0.0);
         learn_samples_req = 0;
     }
@@ -13547,7 +13619,7 @@ struct Model::Impl {
         if (bal_on && ++bal_toks % kBalRound == 0 && !bal_round(err)) return false;   // (DS4_STANDIN_BALANCE: between tokens)
         const int64_t p0 = pos;
         const double t_step = now_ms();
-        bool rc = false, flipped = false;
+        bool rc = false, flipped = false, explore_cut = false;
         float gap = 0.0f, rk = 0.0f;
         if (tune_on) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
             if (p0 != tune_last_pos) tune.begin_request();
@@ -13569,13 +13641,14 @@ struct Model::Impl {
             const float& gap;
             const float& risk;
             const bool& flipped;
+            const bool& explore;
             ~Report() {
                 if (!m->tune_on) return;
                 m->tune_last_pos = m->pos;
-                m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped);
+                m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);
             }
-        } report{this, t_step, rc, gap, rk, flipped};
+        } report{this, t_step, rc, gap, rk, flipped, explore_cut};
         // (the record needs no reset: this pass's router writes every trunk layer's entry - its first stand-in, or -1 - 6 Nov review)
         if (sf_on && ++sf_windows % ds4sf::kReportEvery == 0) subfit_report();
         if (learn_on) learn_pass = 1;   // this pass keeps each layer's per-slot down outputs in its own slice (gg::moe_part_override)
@@ -13613,9 +13686,16 @@ struct Model::Impl {
         // a stop id on top (the reply's end) is re-run exactly whatever its gap: a stand-in's error can turn a token into the end (8 Nov)
         const bool stop_tok = stop_ids.count((int) t2[2]) > 0;
         if (gap >= fr_k * risk && !stop_tok) {
-            if (mask_learn_on && ++ml_nrc % kMlSampleEvery == 0) ml_sample();
-            study_quiet();
-            return true;
+            // Q6 (STRATA_FRAGILE_EXPLORE_EVERY, opt-in): every n-th such token with gap / risk in [k, 8k) is re-checked anyway, so the ring
+            // sees flips above k too (1757a7d3f); the tuner counts it as an explore cut
+            if (tune_on && tune.explore_due(gap, risk)) {
+                explore_cut = true;
+            } else {
+                if (tune_on) tune.note_skipped();   // (the k gate: it took stand-ins, its gap is not a close call)
+                if (mask_learn_on && ++ml_nrc % kMlSampleEvery == 0) ml_sample();
+                study_quiet();
+                return true;
+            }
         }
         rc = true;
         const int before = (int) t2[2];

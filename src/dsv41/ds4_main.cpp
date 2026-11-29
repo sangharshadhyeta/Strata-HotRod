@@ -30,6 +30,7 @@
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
+#include "ds4_tune_selftest.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1479,6 +1480,10 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
 #endif
 int main(int argc, char** argv) {
     strata::ds4::os::fine_timer();
+    if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
+        const bool pass = strata::ds4::tune_selftest();
+        if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
 #if defined(STRATA_METAL)
     if (argc > 1 && std::string(argv[1]) == "--sampler-test") return sampler_stat::run(argc - 1, argv + 1);   // (the sampler's statistics harness)
 #endif

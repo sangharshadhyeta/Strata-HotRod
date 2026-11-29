@@ -1,8 +1,9 @@
 // Strata. src/dsv41/ds4_standin_tune.hpp - the DeepSeek engine's stand-in budget tuner (host logic, no CUDA).
 //
 // The rules are the Qwen engine's (src/core/verify.cpp: STRATA_ROUTE_BUDGET_AUTO, STRATA_FRAGILE_BRAKE, the fragile_k learning,
-// the standin-tune.txt file), ported to one token per decode step.  Left out on purpose: the per-size-class learning, the control
-// ring (the noise floor), the explore cuts, the rollback and the DYN budget.
+// the standin-tune.txt file), ported to one token per decode step.  Left out on purpose: the per-size-class learning, the rollback and
+// the DYN budget.  (The control ring is here since 9 Nov; Q6, 29 Nov: the paired sequential tests, the cut guard, the explore cuts and the
+// margin test, docs/Q6-ds.md.)
 //
 // The engine asks budget_for_next_token() before each decode token, runs the token at that budget, and reports it with
 // end_token(): its wall seconds, whether stand-ins were taken and, when the token was re-checked, its top-two logit gap, its risk
@@ -12,7 +13,9 @@
 //  - The AUTO search keeps ONE base budget b.  An INTERLEAVED test runs two arms over the same stretch of decode, so content drift
 //    cancels: the base arm at req_b and the candidate arm at req_b * s^d (s: the step, 1.25 at the start; d: the direction, +1 up
 //    or -1 down).  Runs of kAutoRun tokens alternate between the arms.  A test ends when both arms have kAutoMin tokens.  The
-//    candidate wins at >= 1.02 times the base's speed (tokens per second); then b moves to it.
+//    candidate wins at >= 1.02 times the base's speed (tokens per second); then b moves to it.  (Q6: STRATA_TUNE_PAIRED, default on:
+//    every pair of runs, one per arm, gives d = ln(rate_cand / rate_base) and the test decides on mean(d) +- 2 se against ln(1.03)
+//    - ds4_paired_test.hpp; =0 restores the point comparison above.)
 //  - The BRAKE gives each request its own budget req_b, which the arms scale.  It brakes on evidence against measured references
 //    (no fixed thresholds): band re-checks that flip against the control re-checks' noise floor, or a request's flip rate against
 //    the lifetime's.  Clean stretches grow it back.  set_brake_legacy(true) restores the old fixed-threshold rule.
@@ -27,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -34,6 +38,8 @@
 #include <functional>
 #include <string>
 #include <utility>
+
+#include "ds4_paired_test.hpp"
 
 namespace strata::ds4 {
 
@@ -81,6 +87,11 @@ public:
         double sb = 0.0, sc = 0.0;                 ///< base and candidate tokens per second
         double pb = 0.0, pc = 0.0;                 ///< base and candidate flips per token
         long long tok[2] = {0, 0}, rc[2] = {0, 0}; ///< tokens and re-checks per arm (0 base, 1 candidate)
+        // Q6 (the paired test): won is then the paired verdict (a move), and the model keeps the candidate at once (no "two wins" rule)
+        bool paired = false;                       ///< the verdict is the paired sequential test's
+        long long pairs = 0;                       ///< pairs made
+        double mean_d = 0.0, se_d = 0.0;           ///< mean of d = ln(rate_cand / rate_base) and its standard error
+        int reason = 0;                            ///< paired::Reason as an int (paired::reason_name)
     };
     void mask_learn(std::function<bool()> begin, std::function<void(const MaskEnd&)> end) {
         mask_begin_ = std::move(begin);
@@ -88,7 +99,44 @@ public:
         mask_ok_ = true;
     }
 
-    float k() const { return k_; }
+    // ---- Q6 switches (docs/Q6-ds.md); call after configure(), before the first request ----
+    // The paired sequential test (default on): a budget / mask / margin test decides on the pairs' mean log speed ratio (ds4_paired_test.hpp);
+    // off: the point comparison of before (candidate >= 1.02 x base) and, for the mask, the model's two-wins rule.
+    void set_paired(bool on) { paired_on_ = on; }
+    bool paired_mode() const { return paired_on_; }
+    // The minimum effect of a move (a fraction: 0.03 = 3%); values outside (0, 1) are ignored.
+    void set_min_effect(double me) {
+        if (me > 0.0 && me < 1.0) min_effect_ = me;
+    }
+    // The cut guard (default on, with the paired test): the candidate's re-checks per token against twice the base's blocks a move.
+    void set_cut_guard(bool on) { cut_guard_ = on; }
+    // Explore cuts (default off, 0): with no normal cut, every n-th token that took stand-ins and has gap / risk in [k_eff, 8 k_eff) is
+    // re-checked anyway (explore_due), so the ring sees flips ABOVE k and k can rise as well as fall.  Costs about 1/n extra exact passes.
+    void set_explore_every(long long n) { explore_every_ = n < 0 ? 0 : n; }
+    long long explore_every() const { return explore_every_; }
+    // The margin test (default off; needs the paired test and the explore cuts): k_eff = m x k_safe is the cut threshold; m (0.6 .. 1.5,
+    // start m0) is a third kind of test in the rotation budget -> mask -> margin -> budget.
+    void set_margin_test(bool on, double m0 = 1.0) {
+        margin_want_ = on;
+        m_ = std::max(paired::kMarginLo, std::min(paired::kMarginHi, m0));
+    }
+    bool margin_on() const { return margin_want_ && paired_on_ && explore_every_ > 0; }
+    double margin() const { return m_; }
+
+    // The token's re-check is skipped by the k gate (it took stand-ins; its gap is not a close call): a counter for the report line.
+    void note_skipped() { ++stat_skipped_; }
+    // True when this token (no normal cut: gap >= k x risk) is an explore cut: every explore_every-th such token whose gap / risk lies in
+    // [k, 8k).  The caller then re-checks it and reports end_token(..., explore = true).  Deterministic, not a random draw.
+    bool explore_due(float gap, float risk) {
+        if (explore_every_ <= 0 || !(risk > 0.0f) || !std::isfinite(gap / risk)) return false;
+        if (++explore_elig_ % explore_every_ != 0) return false;
+        const double ke = (double) k(), ratio = (double) (gap / risk);
+        return ratio >= ke && ratio < 8.0 * ke;
+    }
+
+    /// The close-call factor the next token is cut at: k_safe (the evidence's) times the arm's margin m.  Valid after budget_for_next_token.
+    float k() const { return (float) ((double) k_ * (margin_testing_ && arm_ == 1 ? cand_m_ : m_eff())); }
+    float k_safe() const { return k_; }      ///< the evidence's k (what is saved, what the ring and the band brake use)
     float b() const { return b_; }           ///< the base budget (the search's b)
     bool mask_testing() const { return mask_testing_; }   ///< the running test is a mask test
     int arm() const { return arm_; }                      ///< the arm of the token being run (valid after budget_for_next_token)
@@ -100,16 +148,27 @@ public:
 
     // After a decode token.  secs: its wall time, a re-run included.  rechecked: stand-ins were taken and the gap test sent it to a
     // re-run; gap / risk: its top-two logit gap and risk (used when rechecked); flipped: the re-run's top token differs.
-    void end_token(double secs, bool rechecked, float gap, float risk, bool flipped) {
+    // explore (Q6): the re-check was an explore cut (explore_due), not a normal one.
+    void end_token(double secs, bool rechecked, float gap, float risk, bool flipped, bool explore = false) {
         const int a = arm_;
         if (testing_) {   // an arm's time and tokens: the test's own tokens only
             secs_[a] += secs;
+            pt_secs_[a] += secs;
             ++tok_[a];
+            pt_tok_[a] += 1.0;
             ++n_[a];
         }
         ++req_tok_;
         ++req_tok_all_;
         if (rechecked) {
+            ++stat_rechecks_;
+            if (explore) {
+                ++stat_explore_;
+                if (testing_) {   // the margin test's quality veto: the explore cuts of the arm and their flips
+                    ++xrc_[a];
+                    if (flipped) ++xfl_[a];
+                }
+            }
             ++req_rc_;
             if (flipped) {
                 ++req_fl_;
@@ -131,8 +190,16 @@ public:
             if (++rc_total_ % kKWindow == 0) k_update();
             brake_check();
         }
-        const long long need = mask_testing_ ? (long long) kMaskMin : (long long) kAutoMin;   // (a mask test: 4x, see kMaskMin)
-        if (testing_ && n_[0] >= need && n_[1] >= need) test_done();
+        if (testing_) {
+            if (paired_on_) {
+                // the second run of a pair (runs 2j, 2j+1: one run per arm) ended with this token: one more sample, then the look
+                if (run_left_ == 0 && (runs_ - 1) % 2 == 1) pair_done();
+            } else {
+                const long long need = mask_testing_ ? (long long) kMaskMin : (long long) kAutoMin;   // (a mask test: 4x, see kMaskMin)
+                if (n_[0] >= need && n_[1] >= need) test_done_point();
+            }
+        }
+        if (++stat_tok_ % kReportEvery == 0) report_line();
     }
 
     // ---- the noise floor (9 Nov, the Qwen engine's control re-checks): a control re-check runs the exact pass a second time and
@@ -146,12 +213,16 @@ public:
         return ++ctrl_tick_ % every == 0;
     }
     void note_control(bool differed) {
-        ctrl_ring_[ctrl_pos_] = differed;
-        ctrl_pos_ = (ctrl_pos_ + 1) % kCtrlRing;
-        if (ctrl_cnt_ < kCtrlRing) ++ctrl_cnt_;
+        push_ctrl(differed);
         ++ctrl_req_;
+        // 6fa52a9c5 (Q6): the cumulative count and flips of every control ever kept (saved), beside the last kCtrlRing in the ring
+        ++ctrl_seen_;
+        if (differed) ++ctrl_flips_;
+        ++stat_controls_;
     }
     int ctrl_count() const { return ctrl_cnt_; }
+    long long ctrl_seen() const { return ctrl_seen_; }      ///< all control re-checks kept (this and earlier processes)
+    long long ctrl_flips() const { return ctrl_flips_; }    ///< and how many of them differed
     double ctrl_hi() const {
         long long f = 0;
         for (int i = 0; i < ctrl_cnt_; ++i) f += ctrl_ring_[i] ? 1 : 0;
@@ -174,10 +245,17 @@ public:
         ok = ok && std::fprintf(f, "lastwin %d\n", last_win_) > 0;
         ok = ok && std::fprintf(f, "alltok %lld\n", all_tok_) > 0;
         ok = ok && std::fprintf(f, "allfl %lld\n", all_fl_) > 0;
-        {   // the control ring, oldest first, as 0/1 characters
+        // Q6: the margin m and its step (m is kept whether or not the margin test is on: the file never loses what was learned)
+        ok = ok && std::fprintf(f, "margin %.9g\n", m_) > 0;
+        ok = ok && std::fprintf(f, "mstep %.9g\n", (double) mstep_.step) > 0;
+        {   // the control ring, oldest first, as 0/1 characters; and the cumulative counts of every control kept (6fa52a9c5)
             std::string bits;
             for (int i = 0; i < ctrl_cnt_; ++i) bits += ctrl_ring_[(ctrl_pos_ - ctrl_cnt_ + i + kCtrlRing) % kCtrlRing] ? '1' : '0';
             if (!bits.empty()) ok = ok && std::fprintf(f, "ctrl %s\n", bits.c_str()) > 0;
+            if (ctrl_seen_ > 0) {
+                ok = ok && std::fprintf(f, "ctrlseen %lld\n", ctrl_seen_) > 0;
+                ok = ok && std::fprintf(f, "ctrlflips %lld\n", ctrl_flips_) > 0;
+            }
         }
         ok = std::fclose(f) == 0 && ok;
         std::error_code ec;
@@ -194,6 +272,7 @@ public:
         std::ifstream f(path);
         if (!f) return false;
         double budget = -1.0, k = -1.0, step = -1.0, clean = -1.0, tests = -1.0, lastwin = 2.0, alltok = 0.0, allfl = 0.0;
+        double margin = -1.0, mstep = -1.0, ctrlseen = 0.0, ctrlflips = 0.0;   // (Q6; a file of before has none of them)
         std::string ctrl;   // the control ring (0/1 characters, oldest first): applied only once the whole file has been read
         bool has_ctrl = false;
         std::string line;
@@ -215,8 +294,17 @@ public:
             else if (std::strcmp(key, "lastwin") == 0) lastwin = v;
             else if (std::strcmp(key, "alltok") == 0) alltok = v;
             else if (std::strcmp(key, "allfl") == 0) allfl = v;
+            else if (std::strcmp(key, "margin") == 0) margin = v;
+            else if (std::strcmp(key, "mstep") == 0) mstep = v;
+            else if (std::strcmp(key, "ctrlseen") == 0) ctrlseen = v;
+            else if (std::strcmp(key, "ctrlflips") == 0) ctrlflips = v;
         }
         if (budget < 0.0) return false;
+        // the control ring is checked whole before anything is applied (6fa52a9c5: refuses values other than 0/1 and more than the ring
+        // holds): a bad ring is ignored - the controls are measured again - and the rest of the file is still taken
+        bool ctrl_ok = has_ctrl && ctrl.size() <= (size_t) kCtrlRing;
+        for (size_t i = 0; ctrl_ok && i < ctrl.size(); ++i) ctrl_ok = ctrl[i] == '0' || ctrl[i] == '1';
+        if (has_ctrl && !ctrl_ok) ++ctrl_refused_;
         b_ = clamp_b(budget);
         req_b_ = brake_on_ ? 0.5f * b_ : b_;
         if (k > 0.0 && !k_pinned_) k_ = clamp_k(k);
@@ -226,26 +314,37 @@ public:
         if (lastwin == -1.0 || lastwin == 0.0 || lastwin == 1.0) last_win_ = (int) lastwin;
         all_tok_ = alltok > 0.0 ? (long long) alltok : 0;   // (a missing line is 0)
         all_fl_ = allfl > 0.0 ? (long long) allfl : 0;
-        if (has_ctrl) {
+        if (margin >= paired::kMarginLo && margin <= paired::kMarginHi) m_ = margin;
+        if (mstep > 0.0) mstep_.step = std::min(2.0f, std::max(1.1f, (float) mstep));
+        if (ctrl_ok) {
             ctrl_cnt_ = 0;
             ctrl_pos_ = 0;
+            long long fl = 0;
             for (char c : ctrl) {
-                if (c != '0' && c != '1') break;
-                note_control(c == '1');
+                push_ctrl(c == '1');
+                if (c == '1') ++fl;
             }
             ctrl_req_ = 0;
+            // the cumulative counts: the saved ones when they hold together (seen >= the ring, flips between the ring's and seen), else the ring's
+            const long long n = (long long) ctrl.size();
+            const long long seen = ctrlseen >= (double) n && ctrlseen < 1e15 ? (long long) ctrlseen : n;
+            long long cf = ctrlflips >= (double) fl && ctrlflips <= (double) seen ? (long long) ctrlflips : fl;
+            if (seen == n) cf = fl;
+            ctrl_seen_ = seen;
+            ctrl_flips_ = cf;
         }
         return true;
     }
 
     // One line: b, k, req_b, tests, wins, brakes.
     std::string stats() const {
-        char buf[256];
+        char buf[384];
         const double all_rate = all_tok_ > 0 ? (double) all_fl_ / (double) all_tok_ : 0.0;
         std::snprintf(buf, sizeof buf,
                       "b %.3f k %.3f req_b %.3f tests %lld wins %lld brakes %lld; noise floor %.3f from %d control re-checks"
-                      "; lifetime flips/token %.4f over %lld tokens",
-                      (double) b_, (double) k_, (double) req_b_, tests_, wins_, brakes_, ctrl_hi(), ctrl_cnt_, all_rate, all_tok_);
+                      "; lifetime flips/token %.4f over %lld tokens; %s tests, margin %.3f, %lld controls ever",
+                      (double) b_, (double) k_, (double) req_b_, tests_, wins_, brakes_, ctrl_hi(), ctrl_cnt_, all_rate, all_tok_,
+                      paired_on_ ? "paired" : "point", m_eff(), ctrl_seen_);
         return buf;
     }
 
@@ -257,7 +356,8 @@ private:
     enum { kBrakeMin = 15, kBrakeWindows = 64, kBrakeTokMin = 100, kBrakeFlips = 3, kKWindow = 50 };
     // the k evidence (9 Nov port): the ring keeps kKRing re-checks; a threshold needs kEvidenceMinN entries, a raise kKRaiseMinN; the
     // lowering needs kKRingMin ring entries and kCtrlMin controls and stops at kKFloor
-    enum { kKRing = 200, kEvidenceMinN = 8, kKRaiseMinN = 30, kKRingMin = 50, kCtrlMin = 20, kCtrlRing = 256 };
+    enum { kKRing = 200, kEvidenceMinN = 8, kKRaiseMinN = 30, kKRingMin = 50, kCtrlMin = 20, kCtrlRing = 400 };   // (kCtrlRing 400: 6fa52a9c5 keeps the last 400 controls; was 256)
+    enum { kReportEvery = 1024, kKindBudget = 0, kKindMask = 1, kKindMargin = 2 };   // (the report line's period in tokens; the test kinds)
     static constexpr float kKFloor = 0.005f;
     static constexpr double kZ = 1.6448536;   // the Wilson score's z for 90%
 
@@ -285,10 +385,32 @@ private:
     int run_arm_ = 0;                  ///< the current run's arm
     int arm_ = 0;                      ///< the arm of the token being run (set by budget_for_next_token)
     bool mask_testing_ = false;        ///< the running test is a mask test (both arms at req_b; the model's levels differ per arm)
+    bool margin_testing_ = false;      ///< the running test is a margin test (both arms at req_b; arm 1 cuts at k_safe x cand_m_)
+    int kind_ = kKindBudget;           ///< the running test's kind
+    int next_kind_ = kKindBudget;      ///< the kind the next test is (the rotation budget -> mask -> margin -> budget)
+
+    // ---- Q6: the paired test, the cut guard, the explore cuts, the margin ----
+    bool paired_on_ = true;            ///< STRATA_TUNE_PAIRED (default on)
+    bool cut_guard_ = true;            ///< STRATA_TUNE_CUT_GUARD (default on, with the paired test)
+    double min_effect_ = paired::kMinEffectDefault;
+    paired::PairStats pair_;           ///< the running test's pair statistics
+    double pt_tok_[2] = {0.0, 0.0}, pt_secs_[2] = {0.0, 0.0};   ///< the running pair's tokens and seconds per arm
+    long long explore_every_ = 0, explore_elig_ = 0;
+    long long xrc_[2] = {0, 0}, xfl_[2] = {0, 0};               ///< the running test's explore cuts and their flips per arm
+    bool margin_want_ = false;
+    double m_ = 1.0;                   ///< the margin m (k_eff = m x k_safe)
+    double cand_m_ = 1.0;              ///< the running margin test's candidate
+    paired::BudgetStep mstep_;         ///< the margin test's step factor
+    paired::DirState mdir_;            ///< and its direction state
+    // counters for the report line (one line per kReportEvery tokens)
+    long long stat_tok_ = 0, stat_rechecks_ = 0, stat_controls_ = 0, stat_explore_ = 0, stat_skipped_ = 0;
+    long long stat_pairs_ = 0, stat_tests_ = 0, stat_changed_ = 0, stat_k_moves_ = 0;
+    long long stat_reason_[6] = {0, 0, 0, 0, 0, 0};
+    long long ctrl_seen_ = 0, ctrl_flips_ = 0, ctrl_refused_ = 0;   ///< every control kept (saved) and how many differed; refused ring loads
+    double m_eff() const { return margin_on() ? m_ : 1.0; }
 
     // ---- the mask learner's hooks (mask_learn) ----
     bool mask_ok_ = false;             ///< the mask learner is on: the tests alternate
-    bool mask_next_ = false;           ///< the next test is a mask test (set when a budget test ends)
     std::function<bool()> mask_begin_;
     std::function<void(const MaskEnd&)> mask_end_;
 
@@ -335,7 +457,7 @@ private:
 
     // The budget of the arm of the token being run: the base arm runs at req_b, the candidate at req_b * s^d (clamped; 0 stays 0).
     float arm_budget() const {
-        if (arm_ == 0 || req_b_ <= 0.0f || mask_testing_) return req_b_;   // (a mask test runs both arms at req_b)
+        if (arm_ == 0 || req_b_ <= 0.0f || kind_ != kKindBudget) return req_b_;   // (a mask or margin test runs both arms at req_b)
         return clamp_b((double) req_b_ * std::pow((double) step_, (double) dir_));
     }
 
@@ -345,12 +467,49 @@ private:
         secs_[0] = secs_[1] = 0.0;
         runs_ = 0;
         run_left_ = 0;
+        pair_ = paired::PairStats();
+        pt_tok_[0] = pt_tok_[1] = 0.0;
+        pt_secs_[0] = pt_secs_[1] = 0.0;
+        xrc_[0] = xrc_[1] = xfl_[0] = xfl_[1] = 0;
         testing_ = true;
+    }
+
+    void push_ctrl(bool differed) {
+        ctrl_ring_[ctrl_pos_] = differed;
+        ctrl_pos_ = (ctrl_pos_ + 1) % kCtrlRing;
+        if (ctrl_cnt_ < kCtrlRing) ++ctrl_cnt_;
+    }
+
+    // The rotation: the kind after cur (budget -> mask -> margin -> budget), skipping the kinds that are off; budget is always on.
+    int rot_next(int cur) const {
+        const bool on[3] = {true, mask_ok_, margin_on()};
+        for (int s = 1; s <= 3; ++s) {
+            const int k = (cur + s) % 3;
+            if (on[k]) return k;
+        }
+        return kKindBudget;
+    }
+
+    // A margin test: the candidate m x step^d of its direction; at a bound it is a loss at once (no test, false).
+    bool margin_begin() {
+        const int d = mdir_.dir();
+        double cand = 0.0;
+        if (!paired::margin_candidate(m_, (double) mstep_.step, d, cand)) {
+            mdir_.update(false, d);
+            return false;
+        }
+        dir_ = d;
+        cand_m_ = cand;
+        margin_testing_ = true;
+        kind_ = kKindMargin;
+        reset_arms();
+        return true;
     }
 
     // Starts a budget test of direction d at the base b.
     void begin_test(int d) {
         dir_ = d;
+        kind_ = kKindBudget;
         cand_b_ = clamp_b((double) b_ * std::pow((double) step_, (double) d));
         reset_arms();
     }
@@ -374,12 +533,21 @@ private:
     // clamps to the base is not tested, nor is one above the ceiling (2 * b_clean, or 2 * b0 while none is learned).  Each call tries
     // both directions at most once; when neither can be tested the token runs the base arm unscheduled.
     void schedule() {
-        if (!testing_ && mask_next_) {   // STRATA_MASK=learn: after a budget test, the mask's depth is tested when it can be now
-            mask_next_ = false;
-            if (mask_begin_ && mask_begin_()) {
-                mask_testing_ = true;
-                reset_arms();
+        // after a test the rotation (budget -> mask -> margin -> budget) names the next kind; a kind that cannot start now is skipped
+        for (int guard = 0; guard < 3 && !testing_ && next_kind_ != kKindBudget; ++guard) {
+            const int k = next_kind_;
+            bool started = false;
+            if (k == kKindMask) {   // DS4_MASK=learn: the mask's depth is tested when it can be now
+                if (mask_begin_ && mask_begin_()) {
+                    mask_testing_ = true;
+                    kind_ = kKindMask;
+                    reset_arms();
+                    started = true;
+                }
+            } else if (k == kKindMargin) {
+                started = margin_begin();
             }
+            next_kind_ = started ? (int) kKindBudget : rot_next(k);
         }
         for (int tries = 0; !testing_ && tries < 2; ++tries) {
             const int d = stage_ == 0 ? first_ : -first_;
@@ -530,26 +698,56 @@ private:
             target = old > kKFloor ? std::max(kKFloor, 0.5f * old) : old;
         }
         k_ = clamp_k((double) std::min(1.5f * old, std::max(0.5f * old, target)));
+        if (k_ != old) {
+            ++stat_k_moves_;
+            ++stat_changed_;
+        }
     }
 
-    // The test's end (both arms have kAutoMin tokens): the candidate wins at >= 1.02 times the base's speed, unless its quality is lost.
-    // Quality (Wilson 90% on flips per token, once both arms have kAutoTokMin tokens): lost when the candidate's lower bound is above
-    // the base's upper bound, or its rate is above 1.5 times the base's with >= kBrakeFlips flips.  A candidate with <= 0.5 flips per
-    // 100 tokens over >= kCleanTok tokens raises the learned ceiling b_clean.  The step: a win in the same direction as the last win
-    // grows it (x 1.25, to 2); a loss shrinks it toward 1.1 (square root, at least 1.1).
-    void test_done() {
+    // Paired mode: the pair block that just ended is one more sample, then the look (paired::decide).  Quality first (the quality veto: flips
+    // per token with >= kAutoTokMin tokens per arm; for a margin test also the explore veto), then the cut guard, then the sequential rule.
+    void pair_done() {
+        double d = 0.0;
+        if (paired::pair_diff(pt_tok_[0], pt_secs_[0], pt_tok_[1], pt_secs_[1], d)) pair_.add(d);
+        pt_tok_[0] = pt_tok_[1] = 0.0;
+        pt_secs_[0] = pt_secs_[1] = 0.0;
+        ++stat_pairs_;
+        bool blocked = paired::quality_veto(fl_[0], tok_[0], fl_[1], tok_[1], kAutoTokMin, kBrakeFlips);
+        if (kind_ == kKindMargin)   // (speed alone never passes a margin test: the explore cuts' flips are its quality)
+            blocked = blocked || paired::explore_veto(xfl_[0], xrc_[0], xfl_[1], xrc_[1], ctrl_hi(), paired::kExploreMinRc);
+        const bool cuts_blocked = cut_guard_ && paired::cut_veto(rc_[0], tok_[0], rc_[1], tok_[1], kAutoTokMin);
+        const paired::Rule rule = kind_ == kKindMask ? paired::mask_rule(min_effect_) : paired::budget_rule(min_effect_);
+        paired::Reason why = paired::Reason::None;
+        const paired::Verdict v = paired::decide(pair_, rule, blocked, &why, cuts_blocked);
+        if (v != paired::Verdict::Continue) finish_test(v == paired::Verdict::Move, why != paired::Reason::Quality, why);
+    }
+
+    // Point mode (STRATA_TUNE_PAIRED=0, the rule of before): both arms have kAutoMin tokens (a mask test kMaskMin): the candidate wins at
+    // >= 1.02 times the base's speed, unless its quality is lost.  Quality (Wilson 90% on flips per token, once both arms have kAutoTokMin
+    // tokens): lost when the candidate's lower bound is above the base's upper bound, or its rate is above 1.5 times the base's with
+    // >= kBrakeFlips flips.
+    void test_done_point() {
+        const double sb = secs_[0] > 0.0 ? (double) tok_[0] / secs_[0] : 0.0;
+        const double sc = secs_[1] > 0.0 ? (double) tok_[1] / secs_[1] : 0.0;
+        const bool quality = !paired::quality_veto(fl_[0], tok_[0], fl_[1], tok_[1], kAutoTokMin, kBrakeFlips);
+        finish_test(sc >= sb * 1.02 && quality, quality, paired::Reason::None);
+    }
+
+    // The end of a test, either mode.  A candidate with <= 0.5 flips per 100 tokens over >= kCleanTok tokens raises the learned ceiling b_clean.
+    // The step: a win in the same direction as the last win grows it (x 1.25, to 2); a loss shrinks it toward 1.1 (square root, at least 1.1).
+    void finish_test(bool won, bool quality, paired::Reason why) {
         const int d = dir_;
         const double sb = secs_[0] > 0.0 ? (double) tok_[0] / secs_[0] : 0.0;
         const double sc = secs_[1] > 0.0 ? (double) tok_[1] / secs_[1] : 0.0;
         const double pb = tok_[0] > 0 ? (double) fl_[0] / (double) tok_[0] : 0.0;
         const double pc = tok_[1] > 0 ? (double) fl_[1] / (double) tok_[1] : 0.0;
-        double base_lo = 0.0, base_hi = 0.0, cand_lo = 0.0, cand_hi = 0.0;
-        wilson90(fl_[0], tok_[0], base_lo, base_hi);
-        wilson90(fl_[1], tok_[1], cand_lo, cand_hi);
-        const bool enough = tok_[0] >= kAutoTokMin && tok_[1] >= kAutoTokMin;
-        const bool quality = !(enough && (cand_lo > base_hi || (pc > 1.5 * pb && fl_[1] >= kBrakeFlips)));
-        const bool won = sc >= sb * 1.02 && quality;
-        if (mask_testing_) {   // a mask test decides the mask's (p, g); the budget's state does not move
+        const double cb = tok_[0] > 0 ? 100.0 * (double) rc_[0] / (double) tok_[0] : 0.0;   // re-checks per 100 tokens
+        const double cc = tok_[1] > 0 ? 100.0 * (double) rc_[1] / (double) tok_[1] : 0.0;
+        ++stat_tests_;
+        ++stat_reason_[(int) why];
+        if (won) ++stat_changed_;
+        const char* mode = paired_on_ ? "paired" : "point";
+        if (kind_ == kKindMask) {   // a mask test decides the mask's (p, g); the budget's state does not move (the model prints its line)
             MaskEnd r;
             r.won = won;
             r.quality = quality;
@@ -561,14 +759,36 @@ private:
                 r.tok[a] = tok_[a];
                 r.rc[a] = rc_[a];
             }
+            r.paired = paired_on_;
+            r.pairs = pair_.n;
+            r.mean_d = pair_.mean;
+            r.se_d = pair_.se();
+            r.reason = (int) why;
             mask_testing_ = false;
             testing_ = false;
-            mask_next_ = false;   // a budget test next
+            kind_ = kKindBudget;
+            next_kind_ = rot_next(kKindMask);
             if (mask_end_) mask_end_(r);
+            return;
+        }
+        if (kind_ == kKindMargin) {
+            std::fprintf(stderr,
+                         "ds4: tune: margin test m %.3f vs %.3f (k_eff %.4f vs %.4f): %s, pairs %lld, mean d %+.4f (se %.4f), -> %s (%s); "
+                         "explore flips %lld/%lld vs %lld/%lld; %.1f vs %.1f tok/s over %lld+%lld tokens; re-checks/100 tok %.1f vs %.1f\n",
+                         cand_m_, m_, cand_m_ * (double) k_, m_ * (double) k_, mode, pair_.n, pair_.mean, pair_.se(), won ? "move" : "keep",
+                         paired::reason_name(why), xfl_[1], xrc_[1], xfl_[0], xrc_[0], sc, sb, tok_[1], tok_[0], cc, cb);
+            mstep_.update(won, d);
+            mdir_.update(won, d);
+            if (won) m_ = cand_m_;
+            margin_testing_ = false;
+            testing_ = false;
+            kind_ = kKindBudget;
+            next_kind_ = rot_next(kKindMargin);
             return;
         }
         if (tok_[1] >= kCleanTok && 100.0 * (double) fl_[1] <= 0.5 * (double) tok_[1] && (double) cand_b_ > b_clean_)
             b_clean_ = (double) cand_b_;
+        const float b_old = b_, cand = cand_b_, step = step_;
         if (won) {
             if (d == last_win_) step_ = std::min(step_ * 1.25f, 2.0f);
             last_win_ = d;
@@ -577,9 +797,25 @@ private:
             step_ = std::max((float) std::sqrt((double) step_), 1.1f);
         }
         next_stage(won, d);
+        std::fprintf(stderr,
+                     "ds4: tune: budget test %.3f vs %.3f: %s, pairs %lld, mean d %+.4f (se %.4f), -> %s (%s); %.1f vs %.1f tok/s over %lld+%lld "
+                     "tokens, step %.2f -> %.3f; flips/100 tok %.2f vs %.2f; re-checks/100 tok %.1f vs %.1f\n",
+                     (double) cand, (double) b_old, mode, pair_.n, pair_.mean, pair_.se(), won ? "move" : "keep", paired::reason_name(why), sc, sb,
+                     tok_[1], tok_[0], (double) step, (double) b_, 100.0 * pc, 100.0 * pb, cc, cb);
         testing_ = false;
         ++tests_;
-        mask_next_ = mask_ok_;   // with the mask learner on, the next test is a mask test
+        next_kind_ = rot_next(kKindBudget);   // with the mask learner on, the next test is a mask test
+    }
+
+    // One line per kReportEvery tokens (cumulative): the counters that show the re-check logic acts.
+    void report_line() const {
+        std::fprintf(stderr,
+                     "ds4: tune: %lld tokens: re-checks %lld (controls %lld, explore %lld), skipped by the k gate %lld; paired pairs %lld in %lld tests "
+                     "(keeps: below effect %lld, cap %lld, quality %lld, cuts %lld); decisions changed %lld (k moves %lld); k_safe %.3f x margin %.3f\n",
+                     stat_tok_, stat_rechecks_, stat_controls_, stat_explore_, stat_skipped_, stat_pairs_, stat_tests_,
+                     stat_reason_[(int) paired::Reason::BelowDelta], stat_reason_[(int) paired::Reason::Cap],
+                     stat_reason_[(int) paired::Reason::Quality], stat_reason_[(int) paired::Reason::Cuts], stat_changed_, stat_k_moves_,
+                     (double) k_, m_eff());
     }
 };
 
