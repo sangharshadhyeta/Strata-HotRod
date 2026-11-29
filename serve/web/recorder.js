@@ -35,7 +35,7 @@
   let ctx = canvas.getContext("2d");                                      // (swapped for an offscreen one while a cached layer is painted)
 
   // ------------------------------------------------------------------ the data: the poll's histories
-  const S = {decode: [], prefill: [], pollT: performance.now(), dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
+  const S = {decode: [], prefill: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
   const peak = (a) => a.reduce((m, x) => (x > m ? x : m), 0);
   const num = (a) => (a || []).map((x) => (x == null || !isFinite(x) ? 0 : x));
   const lead = (id) => { const e = $(id); return e && e.firstChild && e.firstChild.nodeValue ? e.firstChild.nodeValue : "–"; };
@@ -51,11 +51,33 @@
   plateMount.appendChild(plate);
   if (plateHost) plateHost.appendChild(plateMount); else plateMount.hidden = true;
 
+  // how many one-second samples the new history has beyond the last one (the histories carry no timestamps): -1 when it cannot tell
+  function arrived(a, b, expect) {
+    if (!a.length || !b.length) return -1;
+    if (b.length > a.length) {                                              // still filling: the new ones are appended
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return -1;
+      return b.length - a.length;
+    }
+    if (b.length < a.length) return -1;
+    const fits = (k) => { for (let i = 0; i + k < a.length; i++) if (a[i + k] !== b[i]) return false; return true; };
+    if (expect >= 0 && expect <= 6 && fits(expect)) return expect;           // the count the elapsed time predicts, when the data agrees
+    for (let k = 0; k <= 6; k++) if (fits(k)) return k;
+    return -1;
+  }
+
   function onMetrics(e) {
     const {live, h, eng} = e.detail;
+    const prevD = S.decode, nowT = performance.now();
     S.decode = num(h && h.tok_s);
     S.prefill = num(h && h.prefill_tok_s_mean);
-    S.pollT = performance.now();
+    const k = arrived(prevD, S.decode, Math.round((nowT - S.pollT) / 1000));
+    if (S.headT == null || k < 0) S.headT = nowT;                          // the clock of the newest sample
+    else {
+      S.headT += k * 1000;
+      const err = nowT - S.headT;
+      S.headT = Math.abs(err) > 2500 ? nowT : S.headT + err * 0.1;
+    }
+    S.pollT = nowT;
     S.dMax = nice(Math.max(10, peak(S.decode) * 1.15));
     S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15));
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
@@ -116,6 +138,25 @@
   const fmt = (v, max) => (max <= 20 ? v.toFixed(1) : String(Math.round(v)));
   const rrect = (x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
 
+  // a monotone cubic (Fritsch-Carlson) through the points, added to the current path: smooth, and never over- or undershooting a sample
+  function smooth(pts) {
+    const n = pts.length;
+    if (n < 2) return;
+    const dx = [], m = [], tg = new Array(n);
+    for (let i = 0; i < n - 1; i++) { dx[i] = Math.max(1e-6, pts[i + 1][0] - pts[i][0]); m[i] = (pts[i + 1][1] - pts[i][1]) / dx[i]; }
+    tg[0] = m[0]; tg[n - 1] = m[n - 2];
+    for (let i = 1; i < n - 1; i++) tg[i] = m[i - 1] * m[i] <= 0 ? 0 : (m[i - 1] + m[i]) / 2;
+    for (let i = 0; i < n - 1; i++) {
+      if (m[i] === 0) { tg[i] = 0; tg[i + 1] = 0; continue; }
+      const a = tg[i] / m[i], b = tg[i + 1] / m[i], s = a * a + b * b;
+      if (s > 9) { const k = 3 / Math.sqrt(s); tg[i] = k * a * m[i]; tg[i + 1] = k * b * m[i]; }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      const h = dx[i];
+      ctx.bezierCurveTo(pts[i][0] + h / 3, pts[i][1] + (tg[i] * h) / 3, pts[i + 1][0] - h / 3, pts[i + 1][1] - (tg[i + 1] * h) / 3, pts[i + 1][0], pts[i + 1][1]);
+    }
+  }
+
   let cacheKey = "", layerUnder = null, layerOver = null;
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { cacheKey = ""; });   // the display face arrived: repaint the cached text
 
@@ -162,7 +203,9 @@
     ctx.save();
     ctx.beginPath(); ctx.rect(plotL, yTop - 12 * sc, xc - plotL, ph + 24 * sc); ctx.clip();
     const phase = (i) => ((S.decode[i] || 0) > 0 ? 2 : (S.prefill[i] || 0) > 0 ? 1 : 0);
-    const xi = (i) => xc - ((n - 1 - i) + elapsed) * pps;
+    const pn = performance.now(), head = S.headT == null ? pn : S.headT;
+    const xAt = (i, len) => xc - ((pn - (head - (len - 1 - i) * 1000)) / 1000) * pps;      // each sample at its own time
+    const xi = (i) => xAt(i, n);
     ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.textBaseline = "top"; ctx.textAlign = "left";
     for (let i = 0; i < n;) {
       const p = phase(i);
@@ -185,15 +228,16 @@
     for (const [key, colour, max, arr] of [["prefill", C.teal, S.pMax, S.prefill], ["decode", C.red, S.dMax, S.decode]]) {
       const m = arr.length;
       if (!m) continue;
-      const pts = arr.map((v, i) => [xc - ((m - 1 - i) + elapsed) * pps, yv(v, max)]);
-      pts.push([xc, yv(S.pen[key], max)]);                     // the last stretch runs up to the pen as it settles
+      let pts = arr.map((v, i) => [xAt(i, m), yv(v, max)]).filter((p, i, all) => p[0] > plotL - 3 * pps || i === all.length - 1 || all[i + 1][0] > plotL);
+      const penP = [xc, yv(S.pen[key], max)];                  // the last stretch glides up to the pen as it settles
+      if (pts.length && penP[0] - pts[pts.length - 1][0] < 1) pts[pts.length - 1] = penP; else pts.push(penP);
       const g = ctx.createLinearGradient(0, yTop, 0, yBot);
       g.addColorStop(0, colour + "38"); g.addColorStop(1, colour + "00");
-      ctx.beginPath(); ctx.moveTo(pts[0][0], yBot);
-      for (const p of pts) ctx.lineTo(p[0], p[1]);
+      ctx.beginPath(); ctx.moveTo(pts[0][0], yBot); ctx.lineTo(pts[0][0], pts[0][1]);
+      smooth(pts);
       ctx.lineTo(xc, yBot); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
-      ctx.beginPath();
-      pts.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+      ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+      smooth(pts);
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
     }
     ctx.restore();
@@ -335,7 +379,7 @@
     if (ts - last < 41) return;                                            // ~24 fps: the paper moves a few pixels a second
     const dt = Math.min(0.08, (ts - (last || ts - 41)) / 1000);
     last = ts;
-    const f = 1 - Math.exp(-dt / 0.16);
+    const f = 1 - Math.exp(-dt / 0.32);
     S.pen.decode += (S.v.decode - S.pen.decode) * f;
     S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));

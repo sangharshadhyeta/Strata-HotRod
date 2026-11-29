@@ -75,7 +75,7 @@ body { background: var(--st-bg); }
 }
 /* the wordmark: the logo's Hot </> Rod - forward-slanted and bevelled */
 .st-header__brand { position: relative; display: inline-flex; align-items: baseline; font-size: 25px; font-weight: 900; letter-spacing: -.015em;
-  transform: skewX(-9deg); filter: drop-shadow(0 1px 0 rgba(0, 0, 0, .55)); }
+  transform: translate(0, 2px) skewX(-9deg); margin-left: 6px; padding-top: 3px; filter: drop-shadow(0 1px 0 rgba(0, 0, 0, .55)); }
 .st-header__brand-hot, .st-header__brand-rod { -webkit-text-stroke: .6px rgba(20, 10, 6, .55); paint-order: stroke fill; }
 .st-header__brand-slash { font-weight: 900; margin: 0 .1em; letter-spacing: -.02em; color: #fff; -webkit-text-stroke: 0;
   text-shadow: 0 0 1px rgba(0, 0, 0, .6); }
@@ -184,13 +184,13 @@ body { background: var(--st-bg); }
 
 .rec__reads { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--st-s-4); min-width: 0; }
 .rec__read { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto auto; column-gap: 7px; align-items: baseline; min-width: 0; }
-.rec__read b { font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
-.rec__read small { font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
-.rec__read span { grid-column: 1 / -1; font: 400 17px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-top: 3px; }
-.rec__read em { grid-column: 1 / -1; font: normal 400 12px var(--st-font); color: var(--st-ink-muted); min-height: 1.2em; }
-.rec__read--red b, .rec__read--red span { color: var(--candy-hi); }
-.rec__read--teal b, .rec__read--teal span { color: var(--teal); }
-:root:not([data-theme="dark"]) .rec__read--red b, :root:not([data-theme="dark"]) .rec__read--red span { color: var(--candy); }
+.rec__read b { grid-row: 2; font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.rec__read small { grid-row: 2; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
+.rec__read > span { grid-column: 1 / -1; grid-row: 1; margin: 0 0 6px; font: 400 17px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-top: 3px; }
+.rec__read em { grid-row: 3; margin-top: 6px; grid-column: 1 / -1; font: normal 400 12px var(--st-font); color: var(--st-ink-muted); min-height: 1.2em; }
+.rec__read--red b, .rec__read--red > span { color: var(--candy-hi); }
+.rec__read--teal b, .rec__read--teal > span { color: var(--teal); }
+:root:not([data-theme="dark"]) .rec__read--red b, :root:not([data-theme="dark"]) .rec__read--red > span { color: var(--candy); }
 
 /* ------------------------------------------------------------ the controls (controls.js): real switches where the buttons were */
 .tog-src, .knob-src { position: absolute !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important;
@@ -389,3 +389,66 @@ body::after {
   .plate-mount { order: -1; width: 100%; margin: 0 0 var(--st-s-2); }
   .plate-mount .plate { flex: 1; width: auto; }
 }
+
+/* ------------------------------------------------------------ the header: tabs keep their whole width; what yields is the pill's text and the switch's name */
+@media (max-width: 955px) {
+  .st-header .st-tabs { overflow: visible; min-width: max-content; flex: 0 1 auto; margin-left: var(--st-s-2); }
+  .st-header { padding-left: var(--st-s-4); }
+}
+@media (max-width: 700px) {
+  .st-header .tog__label { display: none; }
+  .st-header .st-tab { padding: 0 8px; }
+}
+@media (max-width: 560px) {
+  .st-header .st-tabs { min-width: 0; flex: 1 1 auto; }
+  .st-header { padding-left: var(--st-s-3); }
+  .st-header__brand { margin-left: 2px; }
+}
+
+/* ------------------------------------------------------------ About: every dial on one centre line, each row centred on its label */
+.cfg-form { grid-template-columns: minmax(0, 1fr) 184px minmax(0, 1fr) 184px; align-items: center; column-gap: var(--st-s-4); }
+.cfg-form > label { align-self: center; }
+.cfg-form > .knob, .cfg-form > .sel { justify-self: center; margin: 0; }
+.cfg-form > input.counter, .cfg-form > input.st-input:not(.knob-src) { justify-self: center; width: 100%; max-width: 184px; }
+@media (max-width: 900px) {
+  .cfg-form { grid-template-columns: minmax(0, 1fr) 184px; }
+}
+
+/* ------------------------------------------------------------ flip-clock numerals (flip.js): split-flap cards in dark frames */
+.sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.flip { display: inline-flex; align-items: center; gap: .05em; vertical-align: middle; font-size: 1em; line-height: 1; letter-spacing: 0; }
+.fd { font: 400 .62em/1 var(--st-font-display); color: var(--st-ink); align-self: flex-end; padding: 0 .02em .12em; }
+.fc { --fc-ink: #1b1712; position: relative; display: inline-block; width: .66em; height: .98em; padding: .065em; box-sizing: border-box;
+  border-radius: .15em; background: linear-gradient(180deg, #2a2724, #0c0b0a); color: var(--fc-ink);
+  box-shadow: 0 .05em .09em rgba(0, 0, 0, .55), inset 0 .02em 0 rgba(255, 255, 255, .14), 0 0 0 .02em #050504; }
+.fc__face { position: relative; display: block; width: 100%; height: 100%; border-radius: .08em; perspective: 4.5em;
+  background: #f4f0e4; box-shadow: inset 0 0 .1em rgba(0, 0, 0, .28); }
+.fc__t, .fc__b, .fc__ft, .fc__fb { position: absolute; left: 0; right: 0; height: 50%; overflow: hidden; background: #f6f2e6; }
+.fc__t, .fc__ft { top: 0; border-radius: .08em .08em 0 0; background: linear-gradient(180deg, #fbf9f1, #efeadb); }
+.fc__b, .fc__fb { bottom: 0; border-radius: 0 0 .08em .08em; background: linear-gradient(180deg, #e8e3d3, #f4f0e4); }
+.fc i { position: absolute; left: 0; right: 0; height: 200%; display: flex; align-items: center; justify-content: center;
+  font: normal 400 .86em/1 var(--st-font-display); letter-spacing: 0; padding-top: .02em; }
+.fc__t i, .fc__ft i { top: 0; }
+.fc__b i, .fc__fb i { bottom: 0; }
+/* the hinge: a dark line across the middle with a light edge under it, and a notch at each side */
+.fc__face::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: .028em; margin-top: -.014em; z-index: 5;
+  background: #14110d; box-shadow: 0 .02em 0 rgba(255, 255, 255, .65); }
+.fc__face::before { content: ""; position: absolute; left: -.03em; right: -.03em; top: 50%; height: .09em; margin-top: -.045em; z-index: 5;
+  background: radial-gradient(circle at 0 50%, #0c0b0a 0 .04em, transparent .045em), radial-gradient(circle at 100% 50%, #0c0b0a 0 .04em, transparent .045em); }
+.fc__ft, .fc__fb { z-index: 3; backface-visibility: hidden; }
+.fc__ft { transform-origin: 50% 100%; }
+.fc__fb { transform-origin: 50% 0; transform: rotateX(90deg); }
+.fc.go .fc__ft { animation: fc-top 210ms cubic-bezier(.5, 0, .9, .55) forwards; }
+.fc.go .fc__fb { animation: fc-bot 240ms 205ms cubic-bezier(.2, .85, .35, 1.12) both; }
+@keyframes fc-top { to { transform: rotateX(-90deg); filter: brightness(.82); } }
+@keyframes fc-bot { from { transform: rotateX(90deg); filter: brightness(.82); } to { transform: rotateX(0); filter: none; } }
+
+/* the big readings carry the pen's colour in their digits; the vitals' digits are ink */
+.rec__read--red .fc { --fc-ink: #b0161e; }
+.rec__read--teal .fc { --fc-ink: #0b6f6a; }
+.rec__read b { display: inline-flex; align-items: center; line-height: 1; }
+.rec__read b .flip { font-size: 1em; }
+.metrics .st-metric__value { display: flex; align-items: center; gap: 6px; }
+.metrics .st-metric__value .flip { font-size: 30px; }
+@media (max-width: 560px) { .metrics .st-metric__value .flip { font-size: 26px; } }
+@media (prefers-reduced-motion: reduce) { .fc.go .fc__ft, .fc.go .fc__fb { animation: none; } }
