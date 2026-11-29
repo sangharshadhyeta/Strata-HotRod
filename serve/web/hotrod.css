@@ -454,3 +454,22 @@ body::after {
 .metrics .st-metric__value .flip { font-size: 30px; }
 @media (max-width: 560px) { .metrics .st-metric__value .flip { font-size: 26px; } }
 @media (prefers-reduced-motion: reduce) { .fc.go .fc__ft, .fc.go .fc__fb { animation: none; } }
+
+/* ------------------------------------------------------------ the dials (web/gauges.js): every metric card carries a dial and its graph with a toggle
+   (.mview); .is-dial shows the gauge in the recorder's housing, .is-graph the number and its sparkline.  Defaults: dials for the state-like readings,
+   graphs for the bursty rates (PCIe, disk read). */
+.metrics { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--st-s-4); }
+.metrics > .metric-card { position: relative; flex: 1 1 200px; max-width: 250px; order: 1; }
+.metrics > .metric-card.is-graph { flex: 1 1 42%; max-width: none; order: 2; }
+.metrics > .metric-card:first-child { display: none; }
+.metric-card .gauge { display: none; width: 100%; max-width: 224px; aspect-ratio: 1; margin: 0 auto; }
+.metric-card.is-dial .gauge { display: block; }
+.metric-card.is-dial .st-metric { align-items: center; text-align: center; gap: 4px; }
+.metric-card.is-dial .st-metric__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }   /* the dial prints its own name */
+.metric-card.is-dial .st-metric__spark, .metric-card.is-dial .vital__trace { display: none; }   /* (the graph's wrapper too: its end dot would hang under the dial) */
+.metric-card.is-dial .st-metric__value { justify-content: center; }
+.mview { position: absolute; top: 8px; right: 8px; z-index: 2; width: 28px; height: 28px; padding: 4px; display: grid; place-items: center; border-radius: 50%;
+  border: 1px solid var(--st-line, rgba(128,128,128,.35)); background: transparent; color: var(--st-ink-muted); cursor: pointer; }
+.mview:hover, .mview:focus-visible { color: var(--candy, var(--st-accent)); border-color: currentColor; }
+.mview svg { width: 100%; height: 100%; grid-area: 1 / 1; }
+.is-dial .mv-dial, .is-graph .mv-graph { display: none; }   /* the icon shows the view a click gives */

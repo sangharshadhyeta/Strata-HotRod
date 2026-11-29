@@ -128,16 +128,21 @@ async function loadHealth() {
 // ------------------------------------------------------------------ Monitor
 const METRICS = [
   {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
-  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100},
-  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
-  {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
+  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100, dial: true},
+  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used", dial: true},
+  {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn", dial: true},
+  {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power", dial: true},
   {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
-  {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
+  {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100, dial: true},
   {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
 ];
+// each card carries a dial and a graph with a toggle; the choice is kept per card (strata.metricView)
+const mview = (() => { try { return JSON.parse(localStorage.getItem("strata.metricView") || "{}") || {}; } catch (e) { return {}; } })();
+const viewOf = (m) => (mview[m.key] === "dial" || mview[m.key] === "graph" ? mview[m.key] : m.dial ? "dial" : "graph");
 $("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card"><div class="st-metric">
+  <div class="st-card metric-card${m.key === "speed" ? "" : ` is-${viewOf(m)}`}" data-m="${m.key}"><div class="st-metric">
+    ${m.key === "speed" ? "" : `<canvas class="gauge" data-g="${m.key}" role="img" aria-label="${esc(m.label)}"></canvas>
+    <button type="button" class="mview" data-m="${m.key}" aria-label="${viewOf(m) === "dial" ? "Show as a graph" : "Show as a dial"}" title="${viewOf(m) === "dial" ? "Show as a graph" : "Show as a dial"}"><svg class="mv-graph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 18.5l5-6.5 4 3 4-8.5 4 5.5"/></svg><svg class="mv-dial" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 18a8.5 8.5 0 1 1 15 0"/><path d="M12 14.5l3.6-5"/><circle cx="12" cy="14.5" r="1.3" fill="currentColor"/></svg></button>`}
     <span class="st-metric__label">${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
     ${m.key === "speed" ? `<div class="speed-values">
       <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span></div>
