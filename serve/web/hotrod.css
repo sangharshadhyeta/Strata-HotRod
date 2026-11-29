@@ -284,9 +284,8 @@ input.counter::placeholder, #s-max::placeholder, #s-seed::placeholder { color: c
 }
 .rec[data-state="generating"]::after { opacity: .9; }
 @media (prefers-reduced-motion: no-preference) {
-  .rec[data-state="generating"]::after { animation: hr-flow 5s linear infinite, hr-flicker 1.3s ease-in-out infinite alternate; }
-  @keyframes hr-flow { from { background-position-x: 0; } to { background-position-x: 240px; } }
-  @keyframes hr-flicker { from { transform: scaleY(.9); } to { transform: scaleY(1.04); } }
+  .rec[data-state="generating"]::after { animation: hr-flicker 1.1s ease-in-out infinite alternate; transform-origin: 50% 100%; }
+  @keyframes hr-flicker { from { transform: scaleY(.82) translateX(0); } to { transform: scaleY(1.05) translateX(-8px); } }
 }
 
 /* ------------------------------------------------------------ the vital signs: the hardware cards, with their captions and traces */
