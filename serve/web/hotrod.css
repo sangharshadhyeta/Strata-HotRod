@@ -77,11 +77,6 @@ body { background: var(--st-bg); }
 .st-header__brand { position: relative; display: inline-flex; align-items: baseline; font-size: 25px; font-weight: 900; letter-spacing: -.015em;
   transform: translate(0, 2px) skewX(-9deg); margin-left: 6px; padding-top: 3px; filter: drop-shadow(0 1px 0 rgba(0, 0, 0, .55)); }
 .st-header__brand-hot, .st-header__brand-rod { -webkit-text-stroke: .6px rgba(20, 10, 6, .55); paint-order: stroke fill; }
-.st-header__brand-slash { font-weight: 900; margin: 0 .1em; letter-spacing: -.02em; color: #fff; -webkit-text-stroke: 0;
-  text-shadow: 0 0 1px rgba(0, 0, 0, .6); }
-:root:not([data-theme="dark"]) .st-header__brand-slash { color: #1b1712; }
-.st-header__brand-slash .lt { color: #ff5a14; text-shadow: 0 0 8px rgba(255, 90, 20, .55); }
-.st-header__brand-slash .gt { color: #1a7dff; text-shadow: 0 0 8px rgba(26, 125, 255, .55); }
 .st-tabs { background: transparent; border: 0; padding: 0; gap: 2px; }
 .st-tab { font: 400 20px/1 var(--st-font-display); letter-spacing: .09em; text-transform: uppercase; border-radius: var(--st-r-sm); position: relative; height: 40px; padding: 0 16px; }
 .st-tab[aria-selected="true"] { background: transparent; box-shadow: none; color: var(--st-ink); }
@@ -483,3 +478,28 @@ body::after {
 .metrics > .metric-card.is-graph { flex: 1 1 320px; max-width: 560px; }
 .metric-card.is-graph .vital__trace { flex: 1 1 auto; height: auto; min-height: 96px; }
 .res-canvas { display: block; max-width: 920px; margin-inline: auto; }
+
+/* the cards keep their size: a dial card is one fixed width, a graph card another, so flipping one card moves only that card (each used to grow to fill its row,
+   and a toggle re-sized every card in it) */
+.metrics > .metric-card.is-dial { flex: 0 0 236px; max-width: 236px; }
+.metrics > .metric-card.is-graph { flex: 0 1 456px; min-width: 280px; max-width: 456px; }
+.metric-card.is-dial .st-metric__sub { min-height: 1.2em; text-align: center; }
+
+/* narrow screens: a dial keeps its size and wraps; the GRAPH cards pair up, two per row to 1000 px (they do not take a row and grow tall);
+   below 560 px the dials go two to a row and the graphs one */
+@media (max-width: 1000px) {
+  .metrics > .metric-card.is-graph { flex: 1 1 calc(50% - 8px); max-width: calc(50% - 8px); min-width: 0; }
+  .metric-card.is-graph .vital__trace { min-height: 72px; }
+}
+@media (max-width: 560px) {
+  .metrics > .metric-card.is-dial { flex: 1 1 calc(50% - 8px); max-width: calc(50% - 8px); min-width: 0; }
+  .metrics > .metric-card.is-graph { flex: 1 1 100%; max-width: 100%; }
+}
+
+/* a dial card is only the dial: its reading and caption are printed on the face (gauges.js); the page keeps them for screen readers */
+.metric-card.is-dial .st-metric__value, .metric-card.is-dial .st-metric__sub {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.metric-card.is-dial { padding-block: var(--st-s-3); }
+
+/* a card alone in its row takes the whole row (gauges.js measures it) */
+.metrics > .metric-card.is-solo { flex-grow: 1; max-width: none; }
