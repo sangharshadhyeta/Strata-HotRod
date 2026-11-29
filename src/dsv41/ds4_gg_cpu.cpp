@@ -280,6 +280,15 @@ bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out) {
     }
     return true;
 }
+
+// a row of any ggml block type -> F32 (ggml's own to_float, no rounding; the Q4 builder's decode)
+bool gg_row_to_float(int type, const uint8_t* row, int k, float* out) {
+    init_once();
+    const ggml_type_traits* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr) return false;
+    t->to_float(row, out, k);
+    return true;
+}
 }  // namespace strata::ds4::gguf
 #else
 namespace strata::ds4::gguf {
@@ -292,5 +301,6 @@ void gg_cpu_quant(int, const float*, int, void*) {}
 void gg_cpu_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int, float) {}
 void gg_cpu_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool gg_row_to_bf16(int, const uint8_t*, int, uint16_t*) { return false; }
+bool gg_row_to_float(int, const uint8_t*, int, float*) { return false; }
 }  // namespace strata::ds4::gguf
 #endif

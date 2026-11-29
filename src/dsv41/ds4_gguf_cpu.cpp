@@ -415,4 +415,24 @@ void mx_rows(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* con
     mx_rows_tier(mx_tier(), w, rb, k, r0, r1, act, n, y, pf);
 }
 
+// ---- the Q4 builder's decode (one row to F32).  MXFP4: the arithmetic of rows_scalar above (the block's e8m0 scale times the
+// E2M1 value of each nibble; nibble j is value j, its high nibble value j + 16).  ggml's MXFP4 type id (ds4_gguf.cuh's kTypeMXFP4).
+namespace {
+constexpr int kMxfp4TypeId = 39;
+}  // namespace
+
+bool row_to_float(int type, const uint8_t* row, int k, float* out) {
+    if (type != kMxfp4TypeId) return gg_row_to_float(type, row, k, out);
+    if (k % kBlock != 0) return false;
+    const float* ev = e8().v;
+    for (int b = 0; b < k / kBlock; ++b, row += kBytes) {
+        const float d = ev[row[0]];
+        for (int j = 0; j < 16; ++j) {
+            out[b * kBlock + j] = kValues[row[1 + j] & 15] * d;
+            out[b * kBlock + j + 16] = kValues[row[1 + j] >> 4] * d;
+        }
+    }
+    return true;
+}
+
 }  // namespace strata::ds4::gguf

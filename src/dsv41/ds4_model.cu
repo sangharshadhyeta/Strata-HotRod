@@ -70,6 +70,7 @@ extern "C" void ds4_busy_end();
 #include <queue>
 #include <future>
 #include <map>
+#include <memory>   // std::align (the Q4 builder's aligned scratch)
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -1642,6 +1643,7 @@ struct Model::Impl {
     bool ws_on = false;        // Q7: STRATA_ROUTE_WMAX or STRATA_ROUTE_MAXRANK set (the stand-ins' counters are reported every 1024 decode steps)
     long long ws_steps = 0;
     LowRank lr;                // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped routed experts and their skip counts
+    bool lr_builder_tried = false;   // (Q4: the builder is started once, at the first request, when the layers are loaded)
     float fr_k = 4.0f;
     float* d_top2 = nullptr;
     long long fr_used = 0, fr_checks = 0, fr_flips = 0;
@@ -2386,6 +2388,7 @@ struct Model::Impl {
     // stay; the destructor reports the same at a clean shutdown, which a server's kill never reaches)
     void request_end(int64_t generated) {
         (void) generated;   // (the RAM store's learning is at the next request's start: request_begin)
+        lr.set_busy(false);   // (Q4 builder: may run again between requests)
         pf_report();   // (STRATA_PREFILL_STANDIN: this request's prompt)
         if (lr.on()) lr.save_skips();   // (Q4: the skip counts so far, so a restart keeps them)
         if (d_standin != nullptr) {
@@ -2462,6 +2465,7 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        lr.stop_builder();   // (Q4: the builder thread reads the layers and the pack: it stops before they go)
         pf_report();   // (STRATA_PREFILL_STANDIN: a run without request_end)
         if (d_standin != nullptr) {   // the stand-ins' counts by rank, before the devices go
             cudaSetDevice(devs[(size_t) L[0].dev].id);
@@ -3092,6 +3096,101 @@ struct Model::Impl {
     // (copy_mode) matrix r's rows, and the rows of one NUMA part of it
     int mx_n(int r) const { return r < 2 ? g.ff : g.dim; }
     size_t mx_row_b(const Layer& l, int r) const { return mx_part_bytes(l, r) / (size_t) mx_n(r); }
+    // (Q4 builder, on its thread) an EXL3 part as its dense matrix: Wp[o][i] = output o for the unit input i, through the CPU lane's
+    // own kernels (prepare: the input's suh scale and Hadamard; band_gemm: the byte-sum products; band_out: the codebook's affine
+    // form, the Hadamard and svh).  The map is linear, so the unit inputs give the part's whole matrix.  False (err): a bad shape,
+    // or the builder is stopping.  Wp: n x k floats, row-major.
+    bool exl3_unit_map(const kc::Exl3Part& p, float* Wp, std::string& err) {
+        const int k = p.k, n = p.n, nb = n / 128;
+        if (k < 1 || n < 128 || k % 128 != 0 || n % 128 != 0) {
+            err = "an EXL3 part's shape is not whole 128-blocks";
+            return false;
+        }
+        const int G = LowRank::kUnitBatch;
+        std::vector<float> xh((size_t) G * (size_t) k), acc((size_t) G * (size_t) n), unit((size_t) k, 0.0f), xs((size_t) G), y(128);
+        std::vector<const float*> xp((size_t) G);
+        std::vector<float*> ap((size_t) G);
+        const size_t scratch = kc::exl3_cpu_gemm_scratch();   // (floats; 64-byte aligned for the GEMM)
+        std::vector<float> wc_raw(scratch + 16);
+        void* wp = wc_raw.data();
+        size_t space = (scratch + 16) * sizeof(float);
+        void* wa = std::align(64, scratch * sizeof(float), wp, space);
+        if (wa == nullptr) {
+            err = "no aligned scratch for the EXL3 GEMM";
+            return false;
+        }
+        float* wc = static_cast<float*>(wa);
+        for (int i0 = 0; i0 < k; i0 += G) {
+            if (!lr.wait_idle()) {   // (paused while a request runs; false: stopping)
+                err = "stopping";
+                return false;
+            }
+            const int c = std::min(G, k - i0);
+            for (int i = 0; i < c; ++i) {
+                unit[(size_t) (i0 + i)] = 1.0f;
+                xs[(size_t) i] = kc::exl3_cpu_prepare(p, unit.data(), xh.data() + (size_t) i * (size_t) k);
+                unit[(size_t) (i0 + i)] = 0.0f;
+                xp[(size_t) i] = xh.data() + (size_t) i * (size_t) k;
+                ap[(size_t) i] = acc.data() + (size_t) i * (size_t) n;
+            }
+            kc::exl3_cpu_band_gemm(p, xp.data(), c, 0, nb, ap.data(), wc);
+            for (int i = 0; i < c; ++i)
+                for (int b = 0; b < nb; ++b) {
+                    kc::exl3_cpu_band_out(p, ap[(size_t) i] + 128 * b, xs[(size_t) i], 128 * b, y.data());
+                    for (int o = 0; o < 128; ++o) Wp[(size_t) (128 * b + o) * (size_t) k + (size_t) (i0 + i)] = y[(size_t) o];
+                }
+        }
+        return true;
+    }
+    // (Q4 builder, on its thread) expert e of trunk layer li: matrix `which` (0 gate, 1 up, 2 down) as F32, row-major (gate and up:
+    // ff x dim; down: dim x ff).  A GGUF expert: the file's own matrix (the mapping, never the RAM tier's copy), row by row through
+    // row_to_float.  An EXL3 expert: each part X (rows [X rows/NH, ..)) through exl3_unit_map.  False (err): no host decode.
+    bool lr_decode(int li, int e, int which, std::vector<float>& W, std::string& err) {
+        const Layer& l = L[(size_t) li];
+        const int D = g.dim, I = g.ff;
+        const int rows = which < 2 ? I : D, cols = which < 2 ? D : I;
+        W.assign((size_t) rows * (size_t) cols, 0.0f);
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            const int type = gg::expert_type(l.lay, which);
+            if (l.mx_file[which] < 0) {
+                err = "layer " + std::to_string(li) + ": the expert matrices are not in a file";
+                return false;
+            }
+            const uint8_t* mat = pk.at(l.mx_file[which], l.mx_off[which] + (uint64_t) e * l.mx_stride[which]);
+            const size_t rb = gg::type_row_bytes(type, cols);
+            for (int r = 0; r < rows; ++r)
+                if (!gg::row_to_float(type, mat + (size_t) r * rb, cols, W.data() + (size_t) r * (size_t) cols)) {
+                    err = "expert type " + std::to_string(type) + " (layer " + std::to_string(li) + ") has no host decode";
+                    return false;
+                }
+            return true;
+        }
+        if (l.hh.size() <= (size_t) e) {
+            err = "layer " + std::to_string(li) + ": no host parts for the expert";
+            return false;
+        }
+        const int prow = rows / NH;   // the rows of each part
+        for (int X = 0; X < NH; ++X) {
+            const uint8_t* b = l.hh[(size_t) e][(size_t) X];
+            if (b == nullptr) {
+                err = "layer " + std::to_string(li) + ": an expert part is not resident";
+                return false;
+            }
+            kc::Exl3Part p;
+            p.trellis = (const uint32_t*) (b + l.hl.trellis[which]);
+            p.suh = (const uint16_t*) (b + l.hl.suh[which]);
+            p.svh = (const uint16_t*) (b + l.hl.svh[which]);
+            p.k = l.hl.k[which];
+            p.n = l.hl.n[which];
+            p.K = l.lay.K[which];
+            if (p.k != cols || p.n != prow || p.K < 1 || p.K > 8) {
+                err = "layer " + std::to_string(li) + ": an EXL3 part is not the matrix's shape";
+                return false;
+            }
+            if (!exl3_unit_map(p, W.data() + (size_t) X * (size_t) prow * (size_t) cols, err)) return false;
+        }
+        return true;
+    }
     // part X's rows [X n / NH, ..) of expert e's matrix r: its copy's part on node X, else where the file has them
     const uint8_t* mx_part_ptr(const Layer& l, int e, int r, int X) const {
         if (copy_mode && l.ram[(size_t) e] >= 0)
@@ -8291,6 +8390,15 @@ struct Model::Impl {
     //   and from the second measured request the margin in use is the second-largest drop; the file keeps the largest it saw
     // Then the guard, then the reference for the next request (available and free given-back RAM, after the guard).
     void request_begin() {
+        lr.set_busy(true);   // (Q4 builder: paused while a request runs, prompt and decode)
+        if (lr.on() && !lr_builder_tried) {   // the builder starts once, here: the layers it decodes from are loaded by now
+            lr_builder_tried = true;
+            const char* bv = std::getenv("STRATA_LOWRANK_BUILD");   // (0: copies only from a builder run elsewhere)
+            if (bv == nullptr || bv[0] != '0')
+                lr.start_builder([this](int layer, int expert, int which, std::vector<float>& W, std::string& err) {
+                    return lr_decode(layer, expert, which, W, err);
+                });
+        }
         tune_req_open = false;   // (DS4_ROLLBACK: the tuner's next request begins at the next decode step)
         pf_chunks = pf_picks = pf_saved = pf_kept = 0;   // (STRATA_PREFILL_STANDIN: a request stopped in its prompt never reported)
         if (!store || !store_watch_on()) return;
@@ -10004,6 +10112,7 @@ struct Model::Impl {
     void cpu_experts(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
         if (ldx == 0) ldx = (size_t) g.dim;
+        if (lr.builder_on() && !ents.empty()) lr.note_input(l.il, x + (size_t) ents[0].tok[0] * ldx);   // (Q4 builder: a real input of this layer)
         if (l.lay.fmt == gg::kFmtMXFP4) {
             StoreHold hold(this, l, ents);
             static const bool split = std::getenv("DS4_MISS_SPLIT") == nullptr || std::atoi(std::getenv("DS4_MISS_SPLIT")) != 0;
