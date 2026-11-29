@@ -473,3 +473,13 @@ body::after {
 .mview:hover, .mview:focus-visible { color: var(--candy, var(--st-accent)); border-color: currentColor; }
 .mview svg { width: 100%; height: 100%; grid-area: 1 / 1; }
 .is-dial .mv-dial, .is-graph .mv-graph { display: none; }   /* the icon shows the view a click gives */
+
+/* ------------------------------------------------------------ large screens: the Monitor keeps a readable width; a graph card fills the height of the dials
+   beside it (its graph grows with the card, never a thin strip); the VRAM map is capped (it scales a 263-cell-wide canvas to the card) */
+.monitor { width: 100%; max-width: 1500px; margin-inline: auto; }
+.metrics { max-width: 1500px; margin-inline: auto; }
+.metrics > .metric-card { display: flex; flex-direction: column; }
+.metrics > .metric-card > .st-metric { flex: 1 1 auto; display: flex; flex-direction: column; }
+.metrics > .metric-card.is-graph { flex: 1 1 320px; max-width: 560px; }
+.metric-card.is-graph .vital__trace { flex: 1 1 auto; height: auto; min-height: 96px; }
+.res-canvas { display: block; max-width: 920px; margin-inline: auto; }
