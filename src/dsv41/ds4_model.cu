@@ -765,6 +765,9 @@ struct Layer {
     // the expert cache: one VRAM slot and one set of host parts kept free, so an expert can move in while the one it
     // replaces moves out; heat is how much each expert was used lately (the profile's share to start with)
     int n_slots = 0, spare_vram = -1;
+    // DS4_CROSS_SWAP (S6): slots that live in ANOTHER layer's arena.  A slot index s >= n_slots names xptr[s - n_slots], a device address
+    // inside some layer's vram_base arena (nullptr: that entry is free).  Sized once, never resized (empty: the feature is off).
+    std::vector<uint8_t*> xptr;
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
@@ -1588,6 +1591,11 @@ struct Model::Impl {
     struct Swap {
         int layer = 0, in = -1, out = -1;
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
+        // DS4_CROSS_SWAP: a cross-layer swap (xdst != nullptr) copies `in` into xdst, the slot a victim of ANOTHER layer left (already evicted
+        // from its own tables); layer's xptr[xidx] names it; `out` is unused.  ok: the copy thread's verdict.
+        uint8_t* xdst = nullptr;
+        int xidx = -1, xfrom = -1;
+        bool ok = true;
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -2148,6 +2156,12 @@ struct Model::Impl {
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
+    // the device address of slot index s of layer l, through member x (x == l alone): an own slot is vram_base + s * u, a slot index
+    // past n_slots (DS4_CROSS_SWAP) a slot that lives in another layer's arena.  The ONE place that turns a slot index into an address.
+    static uint8_t* slot_addr(const Layer& l, const Layer& x, int s, size_t u) {
+        if (s >= l.n_slots && s - l.n_slots < (int) l.xptr.size()) return l.xptr[(size_t) (s - l.n_slots)];
+        return x.vram_base + (size_t) s * u;
+    }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
     // heads and 8 groups: 9 -> 8, 7 or 6 -> 4, 5 -> 4, 3 -> 2); the first members the rest, only their FFN share
     int head_members(int nm) const {
@@ -6523,7 +6537,7 @@ struct Model::Impl {
     }
 #endif
     void set_vm(Layer& l, int e, int slot) {
-        uint8_t* b = l.vram_base + (size_t) slot * l.blob;
+        uint8_t* b = slot_addr(l, l, slot, l.blob);
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r) {
                 x3::Mat& m = l.vm[(size_t) e][(size_t) r];
@@ -6712,6 +6726,7 @@ struct Model::Impl {
                     used += (double) ucount(l);
                 }
             }
+            xs_layout_apply((int) gi, ucount);   // (DS4_SLOT_SHARE / DS4_CROSS_SWAP with a saved layout file: the same total, shared by the layers' miss shares)
         }
         if (kept > 0) {   // the commit kept experts off the GPU: say so, and the page file that keeps them on it
             const os::Commit c = os::commit();
@@ -9280,6 +9295,12 @@ struct Model::Impl {
                 sw_queue.pop_front();
             }
             Layer& l = L[(size_t) sw.layer];
+            if (sw.xdst != nullptr) {   // DS4_CROSS_SWAP: into the slot another layer's victim left (no `out` to keep: the file has it)
+                swap_in_cross(l, sw, B);
+                std::lock_guard<std::mutex> lk(sw_mu);
+                sw_ready.push_back(sw);
+                continue;
+            }
             if (l.lay.fmt == gg::kFmtMXFP4) {   // in: from the file; out: nothing to keep (the file has it)
                 swap_in_mx(l, sw, B);
                 std::lock_guard<std::mutex> lk(sw_mu);
@@ -9291,9 +9312,9 @@ struct Model::Impl {
                 const Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
                 cudaStream_t cs = B.st[(size_t) l.dev];
-                cudaMemcpyAsync(l.vram_base + (size_t) l.spare_vram * l.blob, B.a, l.blob, cudaMemcpyHostToDevice, cs);
+                cudaMemcpyAsync(slot_addr(l, l, l.spare_vram, l.blob), B.a, l.blob, cudaMemcpyHostToDevice, cs);
                 if (!file_experts)
-                    cudaMemcpyAsync(B.b, l.vram_base + (size_t) l.slot[(size_t) sw.out] * l.blob, l.blob,
+                    cudaMemcpyAsync(B.b, slot_addr(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
                                     cudaMemcpyDeviceToHost, cs);
                 cudaStreamSynchronize(cs);
             } else {   // a group: each member's part in, each member's part out
@@ -9324,7 +9345,7 @@ struct Model::Impl {
                         repack(l, reg.data(), blob.data());
                         std::vector<uint8_t> dev(l.blob);
                         if (l.nm == 1)
-                            cudaMemcpy(dev.data(), l.vram_base + (size_t) l.spare_vram * l.blob, l.blob, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(dev.data(), slot_addr(l, l, l.spare_vram, l.blob), l.blob, cudaMemcpyDeviceToHost);
                         else
                             for (int m = 0; m < l.nm; ++m) {   // (the members' parts, put together again)
                                 std::vector<uint8_t> h(member(l, m).hblob);
@@ -9357,6 +9378,27 @@ struct Model::Impl {
         }
     }
 
+    // DS4_CROSS_SWAP's copy: expert sw.in, from its file (a GGUF's MXFP4 by read_mx_file; an in-place EXL3 expert's parts by parts_to_blob), into
+    // sw.xdst - a slot no table names (its victim was evicted between windows).  The copy thread's whole part; sw.ok says whether it landed.
+    void swap_in_cross(Layer& l, Swap& sw, SwapBufs& B) {
+        const double t0 = now_ms();
+        bool ok = true;
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            ok = read_mx_file(l, sw.in, B.a);
+        } else {
+            parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
+        }
+        if (ok) {
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            cudaStream_t cs = B.st[(size_t) l.dev];
+            ok = cudaMemcpyAsync(sw.xdst, B.a, l.blob, cudaMemcpyHostToDevice, cs) == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess;
+        }
+        sw.ok = ok;
+        const double ms = now_ms() - t0;
+        const double prev = xs_copy_ms.load(std::memory_order_relaxed);
+        xs_copy_ms.store(prev <= 0.0 ? ms : 0.8 * prev + 0.2 * ms, std::memory_order_relaxed);   // (the measured cost of one expert's copy)
+    }
+
     // a GGUF's swap: expert sw.in from the file (copy_mode: its copy) into the spare VRAM slot (each member its part);
     // the expert it replaces goes back to the CPU lane, which reads it from the file's mapping - or (copy_mode, sw.ram)
     // from the layer's spare RAM slot, which it is copied into from VRAM here
@@ -9370,7 +9412,7 @@ struct Model::Impl {
             cudaSetDevice(devs[(size_t) x.dev].id);
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
-            ok = cudaMemcpyAsync(x.vram_base + (size_t) l.spare_vram * unit(l), l.nm > 1 ? sw_h : sw_a, unit(l),
+            ok = cudaMemcpyAsync(slot_addr(l, x, l.spare_vram, unit(l)), l.nm > 1 ? sw_h : sw_a, unit(l),
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
         }
@@ -9380,7 +9422,7 @@ struct Model::Impl {
                 const Layer& x = member(l, m);
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 cudaStream_t cs = copy_st[(size_t) x.dev];
-                got = cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, x.vram_base + (size_t) l.slot[(size_t) sw.out] * unit(l),
+                got = cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, slot_addr(l, x, l.slot[(size_t) sw.out], unit(l)),
                                       unit(l), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                       cudaStreamSynchronize(cs) == cudaSuccess;
                 if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
@@ -9395,7 +9437,7 @@ struct Model::Impl {
                 const Layer& x = member(l, 0);
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 cudaStream_t cs = copy_st[(size_t) x.dev];
-                const bool got = cudaMemcpyAsync(dst, x.vram_base + (size_t) l.slot[(size_t) sw.out] * unit(l), l.blob, cudaMemcpyDeviceToHost, cs) ==
+                const bool got = cudaMemcpyAsync(dst, slot_addr(l, x, l.slot[(size_t) sw.out], unit(l)), l.blob, cudaMemcpyDeviceToHost, cs) ==
                                      cudaSuccess &&
                                  cudaStreamSynchronize(cs) == cudaSuccess;
                 store->put_done(l.il, sw.out, got);
@@ -9406,7 +9448,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm && ok; ++m) {
                 const Layer& x = member(l, m);
                 cudaSetDevice(devs[(size_t) x.dev].id);
-                cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), x.vram_base + (size_t) l.spare_vram * unit(l), unit(l),
+                cudaMemcpy(l.nm > 1 ? h.data() : dev.data(), slot_addr(l, x, l.spare_vram, unit(l)), unit(l),
                            cudaMemcpyDeviceToHost);
                 if (l.nm > 1) half_to_blob(l, h.data(), m, dev.data());
             }
@@ -9628,6 +9670,515 @@ struct Model::Impl {
         if (++tick % 16 != 0) return;
         store_guard();
     }
+
+    // ======================= S6: DS4_CROSS_SWAP / DS4_SLOT_SHARE (both opt-in, default off; design: docs/S6-cross-layer-swap-ds.md) =======================
+    // The VRAM slots follow the layers' NON-SKIPPABLE misses (a pick the CPU lane / PCIe computes exactly, as a share of the layer's picks;
+    // a skipped low-weight pick is free).  A layer's factor = its share over the mean of the layers' shares, clamped; swaps rank experts by
+    // heat x factor; a cross-layer swap evicts a victim of ANOTHER layer and copies the candidate into the slot it left (that slot is then
+    // named by the receiver's Layer::xptr, slot index n_slots + k - see slot_addr).  DS4_SLOT_SHARE=1 alone: the counters, the factors, the log
+    // and the layout file (the next start gives the layers slots in proportion), no slot moves.  DS4_CROSS_SWAP=1: also the moves.
+    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 0.0f) != 0.0f;
+    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 0.0f) != 0.0f;
+    const bool xs_any = xs_cross_req || xs_share_req;
+    const int xs_picks_real = std::max(1, (int) env_f("DS4_XS_PICKS", 4000.0f));      // a layer's factor is real after this many counted picks
+    const float xs_budget_frac = env_f("DS4_XS_BUDGET", 0.10f);                       // the copies' share of a window's time
+    const float xs_clamp_lo = env_f("DS4_XS_CLAMP_LO", 0.5f), xs_clamp_hi = env_f("DS4_XS_CLAMP_HI", 2.0f);   // factors AND a layer's count / the mean
+    const int xs_idle_max = std::max(1, (int) env_f("DS4_XS_IDLE", 6.0f));            // calm looks (room to move, nothing moved) before it settles
+    const float xs_wake_frac = env_f("DS4_XS_WAKE", 0.10f);                           // a layer's factor moving this much wakes a settled state
+    const float xs_tol_frac = env_f("DS4_XS_TOL", 0.05f);                             // a layer within this share of the mean (and 2 slots) of its target is on it
+    const int xs_probe = std::max(1, (int) env_f("DS4_XS_PROBE", 4.0f));              // swaps a round until the copy time is measured
+    static constexpr uint32_t kXsSampleEvery = 16, kXsWakeEvery = 64, kXsLogEvery = 1024, kXsSaveEvery = 4096;
+    static constexpr uint32_t kXsHalveAt = 1u << 22;                                   // a layer's counters halve when its picks pass this
+    std::atomic<bool> xs_count{false};     // the serve lanes count picks (read by them; set by cache_tick_swaps)
+    bool xs_inited = false, xs_active = false, xs_settled = false;
+    int xs_n_elig = 0;
+    size_t xs_unit = 0;                    // the one slot size the moves work in
+    std::vector<char> xs_elig;             // [layer] may give and take slots
+    std::unique_ptr<std::atomic<uint32_t>[]> xs_pick, xs_miss;   // [layer] counted picks / non-skippable misses
+    std::vector<float> xs_fac, xs_fac_settled, xs_w_used, xs_w_written;
+    bool xs_w_loaded = false;
+    std::vector<uint8_t*> xs_pool;         // slots whose copy failed: no table names them; the next receiver takes one
+    std::atomic<double> xs_copy_ms{0.0};
+    double xs_win_ms = 0.0;
+    std::chrono::steady_clock::time_point xs_last{};
+    uint32_t xs_round = 0;
+    int xs_idle = 0;
+    int64_t xs_moved = 0, xs_moved_period = 0, xs_errors = 0, xs_noidx = 0, xs_refused_pairs = 0;
+
+    std::string xs_layout_path() const { return o.profile.empty() ? std::string() : o.profile + ".slots"; }
+    // the saved layout weights ("LLW1", n layers, n floats; ratios, mean 1): the shape the next start gives the layers' slots
+    void xs_layout_load() {
+        if (xs_w_loaded) return;
+        xs_w_loaded = true;
+        const std::string path = xs_layout_path();
+        if (path.empty()) return;
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (f == nullptr) return;
+        uint32_t mg = 0, n = 0;
+        std::vector<float> w((size_t) g.nl, 1.0f);
+        bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && mg == 0x31574c4cu && n == (uint32_t) g.nl &&
+                  std::fread(w.data(), 4, (size_t) g.nl, f) == (size_t) g.nl;
+        std::fclose(f);
+        for (float x : w) ok = ok && std::isfinite(x) && x >= 0.1f && x <= 10.0f;
+        if (!ok) {
+            std::fprintf(stderr, "ds4: DS4_SLOT_SHARE: %s is not this model's layout file: ignored\n", path.c_str());
+            return;
+        }
+        xs_w_used = w;
+        xs_w_written = w;
+    }
+    // load time, after a group's per-layer counts are final: the layers of one slot size share the group's slots in proportion to the saved
+    // weights (between lo and hi x the mean, never above the layer's experts); the total is kept, so the bytes are the same
+    void xs_layout_apply(int gi, const std::function<double(const Layer&)>& uc) {
+        if (!xs_any) return;
+        xs_layout_load();
+        if (xs_w_used.empty()) return;
+        std::vector<Layer*> S;
+        double u0 = -1.0;
+        for (Layer& l : L) {
+            if (l.grp != gi || l.mtp || l.cpu_only || l.il >= g.nl || l.n_vram <= 0) continue;
+            const double u = uc(l);
+            if (u0 < 0.0) u0 = u;
+            if (u == u0) S.push_back(&l);
+        }
+        if (S.size() < 2) return;
+        long tot = 0;
+        for (Layer* l : S) tot += l->n_vram;
+        const double mean = (double) tot / (double) S.size();
+        if (mean < 4.0) return;
+        double wm = 0.0;
+        for (Layer* l : S) wm += xs_w_used[(size_t) l->il];
+        wm /= (double) S.size();
+        std::vector<double> t(S.size()), cap(S.size());
+        std::vector<char> fixed(S.size(), 0);
+        for (size_t i = 0; i < S.size(); ++i) {
+            t[i] = mean * xs_w_used[(size_t) S[i]->il] / wm;
+            cap[i] = std::min((double) S[i]->n_exp, (double) xs_clamp_hi * mean);
+        }
+        for (int round = 0; round < 12; ++round) {   // clamp, fix the clamped, spread the rest over the others, repeat
+            double fsum = 0.0, wfree = 0.0;
+            for (size_t i = 0; i < S.size(); ++i) {
+                if (fixed[i]) fsum += t[i];
+                else wfree += xs_w_used[(size_t) S[i]->il];
+            }
+            bool changed = false;
+            for (size_t i = 0; i < S.size(); ++i) {
+                if (fixed[i]) continue;
+                const double v = ((double) tot - fsum) * xs_w_used[(size_t) S[i]->il] / std::max(1e-9, wfree);
+                const double lo = (double) xs_clamp_lo * mean;
+                if (v < lo) { t[i] = lo; fixed[i] = 1; changed = true; }
+                else if (v > cap[i]) { t[i] = cap[i]; fixed[i] = 1; changed = true; }
+                else t[i] = v;
+            }
+            if (!changed) break;
+        }
+        std::vector<int> n(S.size());
+        long sum = 0;
+        for (size_t i = 0; i < S.size(); ++i) { n[i] = std::max(1, (int) std::floor(t[i])); sum += n[i]; }
+        while (sum < tot) {   // the remainder to the largest fractions that still have room
+            int bi = -1;
+            double bf = -1.0;
+            for (size_t i = 0; i < S.size(); ++i)
+                if ((double) n[i] + 1.0 <= cap[i] + 1e-9 && t[i] - n[i] > bf) { bf = t[i] - n[i]; bi = (int) i; }
+            if (bi < 0) break;
+            ++n[(size_t) bi];
+            ++sum;
+        }
+        if (sum > tot) return;   // (never more bytes than before)
+        int mn = 1 << 30, mx = 0;
+        for (size_t i = 0; i < S.size(); ++i) {
+            S[i]->n_vram = n[i];
+            mn = std::min(mn, n[i]);
+            mx = std::max(mx, n[i]);
+        }
+        std::fprintf(stderr, "ds4: DS4_SLOT_SHARE: group %d: %zu layers of one slot size got their VRAM experts by the saved layout weights: %d..%d each (mean %.1f), %ld of %ld places used\n",
+                     gi, S.size(), mn, mx, mean, sum, tot);
+    }
+    // write the next start's weights: used x sqrt(factor), damped, mean 1; whole-or-nothing (a temp file, then rename); nothing when no layer moves 3%
+    void xs_layout_save(const std::vector<float>& fac) {
+        const std::string path = xs_layout_path();
+        if (path.empty() || xs_elig.empty()) return;
+        const size_t NL = xs_elig.size();
+        std::vector<float> nx(NL, 1.0f);
+        double sum = 0.0;
+        int cnt = 0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il]) continue;
+            const float u = xs_w_used.size() == NL ? xs_w_used[il] : 1.0f;
+            nx[il] = std::min(3.0f, std::max(0.5f, u * std::sqrt(std::max(0.01f, fac[il]))));
+            sum += nx[il];
+            ++cnt;
+        }
+        if (cnt == 0) return;
+        for (size_t il = 0; il < NL; ++il)
+            if (xs_elig[il]) nx[il] = (float) (nx[il] / (sum / cnt));
+        double mv = 1.0;
+        if (xs_w_written.size() == NL) {
+            mv = 0.0;
+            for (size_t il = 0; il < NL; ++il) mv = std::max(mv, (double) std::fabs(nx[il] - xs_w_written[il]) / std::max(1e-3, (double) xs_w_written[il]));
+        }
+        if (mv <= 0.03) return;
+        const std::string tmp = path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        bool ok = f != nullptr;
+        const uint32_t mg = 0x31574c4cu, n = (uint32_t) NL;
+        if (ok) ok = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 && std::fwrite(nx.data(), 4, NL, f) == NL;
+        if (f != nullptr) ok = std::fclose(f) == 0 && ok;
+        std::error_code ec;
+        if (ok) std::filesystem::rename(tmp, path, ec);
+        if (!ok || ec) {
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            std::fprintf(stderr, "ds4: DS4_SLOT_SHARE: could not write %s (the file is unchanged)\n", path.c_str());
+        } else {
+            xs_w_written = nx;
+        }
+    }
+    // first tick: which layers take part, the counters, and whether the moves can run at all (else say once why not)
+    void xs_init() {
+        xs_inited = true;
+        const size_t NL = (size_t) g.nl;
+        xs_pick = std::make_unique<std::atomic<uint32_t>[]>(NL);
+        xs_miss = std::make_unique<std::atomic<uint32_t>[]>(NL);
+        xs_elig.assign(NL, 0);
+        xs_fac.assign(NL, 1.0f);
+        const Layer* ref = nullptr;
+        for (const Layer& l : L)
+            if (!l.mtp && !l.cpu_only && l.il < g.nl && l.n_slots > 0 && !l.slot.empty() && l.nm == 1) { ref = &l; break; }
+        if (ref != nullptr) {
+            xs_unit = unit(*ref);
+            for (const Layer& l : L)
+                if (!l.mtp && !l.cpu_only && l.il < g.nl && l.n_slots > 0 && !l.slot.empty() && l.nm == 1 && unit(l) == xs_unit &&
+                    l.blob == ref->blob && l.lay.fmt == ref->lay.fmt && l.dev == ref->dev) {
+                    xs_elig[(size_t) l.il] = 1;
+                    ++xs_n_elig;
+                }
+        }
+        xs_count.store(true, std::memory_order_release);   // (the counters run for DS4_SLOT_SHARE alone as well)
+        if (!xs_cross_req) {
+            std::fprintf(stderr, "ds4: DS4_SLOT_SHARE: counting each layer's non-skippable misses (%d layers take part); no slot moves between layers (DS4_CROSS_SWAP unset)\n", xs_n_elig);
+            return;
+        }
+        const char* why = nullptr;
+        bool any_group = false;
+        for (const Layer& l : L) any_group = any_group || (!l.mtp && l.nm > 1);
+        if (ref == nullptr || xs_n_elig < 2) why = "fewer than two layers share one slot size";
+        else if (devs.size() != 1) why = "more than one GPU";
+        else if (any_group) why = "a layer is split over a group of GPUs";
+        else if (ring_on) why = "DS4_RING is on (its table entries name slots)";
+        else if (lend_on) why = "DS4_LEND is on (its arena lends the slots)";
+        else if (copy_mode) why = "the RAM tier holds copies (copy_mode)";
+        else if (ref->lay.fmt != gg::kFmtMXFP4 && !file_experts) why = "the CPU lane's experts are not read in place from the files (no host copy to give a victim back to)";
+        if (why != nullptr) {
+            std::fprintf(stderr, "ds4: DS4_CROSS_SWAP: refused (%s): every layer keeps its slots\n", why);
+            return;
+        }
+        double mean = 0.0;
+        for (const Layer& l : L)
+            if (l.il < g.nl && xs_elig[(size_t) l.il]) mean += l.n_slots;
+        mean /= xs_n_elig;
+        const size_t cap = (size_t) std::ceil((double) xs_clamp_hi * mean) + 4;
+        for (Layer& l : L)
+            if (l.il < g.nl && xs_elig[(size_t) l.il]) l.xptr.assign(cap, nullptr);   // (sized once: the copy threads read entries, never a reallocation)
+        xs_active = true;
+        std::fprintf(stderr, "ds4: DS4_CROSS_SWAP: on: %d layers of one slot size (%.2f MB) trade slots; factors clamp %.2g..%.2g, copies at most %.0f%% of a window, "
+                             "%d calm looks to settle, %d picks a layer for a real factor%s\n",
+                     xs_n_elig, (double) xs_unit / 1e6, (double) xs_clamp_lo, (double) xs_clamp_hi, 100.0 * xs_budget_frac, xs_idle_max, xs_picks_real,
+                     xs_share_req ? "" : " (DS4_SLOT_SHARE unset: the factors still drive the moves)");
+    }
+    // each eligible layer's factor (its non-skippable miss share over the mean share, clamped); returns how many layers had enough picks
+    int xs_factors(std::vector<float>& f, std::vector<double>* shares) {
+        const size_t NL = xs_elig.size();
+        f.assign(NL, 1.0f);
+        std::vector<double> sh(NL, -1.0);
+        double sum = 0.0;
+        int inf = 0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il]) continue;
+            const uint32_t p = xs_pick[il].load(std::memory_order_relaxed), m = xs_miss[il].load(std::memory_order_relaxed);
+            if (p >= kXsHalveAt) {   // (older picks count less)
+                xs_pick[il].fetch_sub(p / 2, std::memory_order_relaxed);
+                xs_miss[il].fetch_sub(m / 2, std::memory_order_relaxed);
+            }
+            if (p >= (uint32_t) xs_picks_real) {
+                sh[il] = (double) std::min(m, p) / (double) p;
+                sum += sh[il];
+                ++inf;
+            }
+        }
+        if (inf > 0 && sum > 0.0) {
+            const double mean = sum / inf;
+            for (size_t il = 0; il < NL; ++il)
+                if (sh[il] >= 0.0) f[il] = (float) std::min((double) xs_clamp_hi, std::max((double) xs_clamp_lo, sh[il] / mean));
+        }
+        if (shares != nullptr) *shares = sh;
+        return inf;
+    }
+    int xs_resident(const Layer& l) const {
+        int n = 0;
+        for (int e = 0; e < l.n_exp; ++e) n += l.slot[(size_t) e] >= 0;
+        return n;
+    }
+    // a cross-layer swap's table work, between windows: the victim (layer vb, expert vo) leaves its layer - its slot is free - or a pooled slot is
+    // taken (vb < 0); the candidate's copy is queued into that slot.  Returns false (nothing changed) when the receiver has no free xptr entry.
+    bool xs_queue(int la, int in, int vb, int vo) {
+        Layer& A = L[(size_t) la];
+        int xi = -1;
+        for (size_t k = 0; k < A.xptr.size(); ++k)
+            if (A.xptr[k] == nullptr) { xi = (int) k; break; }
+        if (xi < 0) { ++xs_noidx; return false; }
+        uint8_t* dst = nullptr;
+        if (vb < 0) {
+            dst = xs_pool.back();
+            xs_pool.pop_back();
+        } else {
+            Layer& B = L[(size_t) vb];
+            const int iv = B.slot[(size_t) vo];
+            dst = slot_addr(B, B, iv, B.blob);
+            if (iv >= B.n_slots) B.xptr[(size_t) (iv - B.n_slots)] = nullptr;   // (the entry is free; the slot is the receiver's now)
+            B.slot[(size_t) vo] = -1;
+            if (B.lay.fmt == gg::kFmtMXFP4) {   // (the file has it: the CPU lane reads it there)
+                B.host[(size_t) vo] = (uint8_t*) mx_mat(B, vo, 0);
+            } else {
+                B.hh[(size_t) vo] = {file_part(B, vo), nullptr, nullptr, nullptr};
+                B.host[(size_t) vo] = B.hh[(size_t) vo][0];
+            }
+            B.tab_pin[1] = 0ull;
+            cudaSetDevice(devs[(size_t) B.dev].id);   // (stream order: before the next window the victim's table entry is 0 - the CPU lane computes it)
+            cudaMemcpyAsync(B.vram_tab + vo, &B.tab_pin[1], 8, cudaMemcpyHostToDevice, devs[(size_t) B.dev].st);
+            // the copy thread's stream knows nothing of this one: wait here until the entry is 0 and no earlier window still reads the victim's
+            // bytes (between windows the stream is idle, so this costs nothing; same-layer swaps rely on the same quiet but copy later)
+            cudaStreamSynchronize(devs[(size_t) B.dev].st);
+        }
+        A.xptr[(size_t) xi] = dst;
+        A.swap_pending = true;
+        ++sw_inflight;
+        Swap sw;
+        sw.layer = la;
+        sw.in = in;
+        sw.out = -1;
+        sw.xdst = dst;
+        sw.xidx = xi;
+        sw.xfrom = vb;
+        {
+            std::lock_guard<std::mutex> lk(sw_mu);
+            sw_queue.push_back(sw);
+        }
+        return true;
+    }
+    // a cross-layer copy landed (cache_tick_swaps, between windows): the receiver's tables switch to the new slot, or on a failed copy the slot
+    // goes to the pool (nothing names it, the expert stays on the CPU lane) and the error is counted
+    void xs_finish(const Swap& sw) {
+        Layer& l = L[(size_t) sw.layer];
+        l.swap_pending = false;
+        --sw_inflight;
+        if (!sw.ok || l.slot[(size_t) sw.in] >= 0) {
+            l.xptr[(size_t) sw.xidx] = nullptr;
+            xs_pool.push_back(sw.xdst);
+            if (!sw.ok) {
+                ++xs_errors;
+                std::fprintf(stderr, "ds4 cross-swap: layer %d expert %d: the move into a slot of layer %d failed; the slot is pooled for the next move\n", l.il, sw.in, sw.xfrom);
+            }
+            return;
+        }
+        if (!l.ram.empty() && l.ram[(size_t) sw.in] >= 0) {   // (in VRAM now: its RAM slot for the next hottest)
+            ram_free.push_back(l.ram[(size_t) sw.in]);
+            l.ram[(size_t) sw.in] = -1;
+        }
+        l.slot[(size_t) sw.in] = l.n_slots + sw.xidx;
+        if (!l.zc.empty() && l.zc[(size_t) sw.in]) {   // (VRAM's now: not the store's to compute any more)
+            l.zc[(size_t) sw.in] = 0;
+            if (l.zc_tab != nullptr) {
+                cudaSetDevice(devs[0].id);
+                cudaMemsetAsync(l.zc_tab + sw.in, 0, 8, devs[0].st);
+            }
+            store->unmark(l.il, sw.in);
+        }
+        set_vm(l, sw.in, l.slot[(size_t) sw.in]);
+        l.hh[(size_t) sw.in] = {nullptr, nullptr, nullptr, nullptr};
+        l.host[(size_t) sw.in] = nullptr;
+        const Dev& dm = devs[(size_t) l.dev];
+        l.tab_pin[0] = (unsigned long long) sw.xdst;
+        cudaSetDevice(dm.id);
+        cudaMemcpyAsync(l.vram_tab + sw.in, &l.tab_pin[0], 8, cudaMemcpyHostToDevice, dm.st);
+        ++st.swaps;
+        ++xs_moved;
+        ++xs_moved_period;
+    }
+    void xs_log() {
+        const size_t NL = xs_elig.size();
+        int mn = 1 << 30, mx = 0;
+        double tot = 0.0;
+        int nres = 0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il]) continue;
+            const int r = xs_resident(L[il]);
+            mn = std::min(mn, r);
+            mx = std::max(mx, r);
+            tot += r;
+            ++nres;
+        }
+        std::vector<float> f;
+        std::vector<double> sh;
+        const int inf = xs_factors(f, &sh);
+        double smin = 1e30, smax = -1.0;
+        float fmin = 1e30f, fmax = 0.0f;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il] || sh[il] < 0.0) continue;
+            smin = std::min(smin, sh[il]);
+            smax = std::max(smax, sh[il]);
+            fmin = std::min(fmin, f[il]);
+            fmax = std::max(fmax, f[il]);
+        }
+        if (inf == 0) { smin = smax = 0.0; fmin = fmax = 1.0f; }
+        std::fprintf(stderr,
+                     "ds4 cross-swap: %u windows: %lld slots moved between layers (%lld this period), %lld copy errors, %zu slots pooled; resident experts a layer min %d max %d "
+                     "(mean %.1f); non-skippable miss share min %.4f max %.4f spread %.2fx over %d layers with %d+ picks, factors %.2f..%.2f; %s%s\n",
+                     xs_round, (long long) xs_moved, (long long) xs_moved_period, (long long) xs_errors, xs_pool.size(), nres ? mn : 0, mx, nres ? tot / nres : 0.0,
+                     smin, smax, smin > 0.0 ? smax / smin : 0.0, inf, xs_picks_real, fmin, fmax,
+                     !xs_active ? "no moves (counting only)" : xs_settled ? "settled" : "moving",
+                     xs_copy_ms.load(std::memory_order_relaxed) > 0.0 ? "" : " (copy cost not yet measured)");
+        xs_moved_period = 0;
+    }
+    // one window's round (T > 0), after the landed copies were switched
+    void xs_tick(int T) {
+        if (!xs_inited) xs_init();
+        if (T <= 0) return;
+        ++xs_round;
+        const auto now = std::chrono::steady_clock::now();
+        if (xs_round > 1) {
+            const double dt = std::chrono::duration<double, std::milli>(now - xs_last).count();
+            if (dt > 0.0 && dt < 2000.0) xs_win_ms = xs_win_ms <= 0.0 ? dt : 0.9 * xs_win_ms + 0.1 * dt;
+        }
+        xs_last = now;
+        // settled means quiet: the counters sample every kXsSampleEvery-th window (ratios stay comparable between layers)
+        xs_count.store(!xs_settled || (xs_round % kXsSampleEvery) == 0, std::memory_order_release);
+        if ((xs_round % kXsLogEvery) == 0) xs_log();
+        if (!xs_active) {
+            if ((xs_round % kXsSaveEvery) == 0) {
+                std::vector<float> f;
+                if (xs_factors(f, nullptr) >= std::max(1, xs_n_elig * 9 / 10)) xs_layout_save(f);
+            }
+            return;
+        }
+        if (xs_settled && (xs_round % kXsWakeEvery) != 0) return;
+        std::vector<float> fac;
+        const int informed = xs_factors(fac, nullptr);
+        const bool ready = informed >= std::max(1, xs_n_elig * 9 / 10);   // nothing moves or settles before the factors are real
+        if (ready && (xs_round % kXsSaveEvery) == 0) xs_layout_save(fac);
+        const size_t NL = xs_elig.size();
+        if (ready && xs_settled) {
+            double mv = 0.0;
+            for (size_t il = 0; il < NL && il < xs_fac_settled.size(); ++il)
+                if (xs_elig[il]) mv = std::max(mv, (double) std::fabs(fac[il] - xs_fac_settled[il]) / std::max(1e-3, (double) xs_fac_settled[il]));
+            if (mv > xs_wake_frac) {
+                xs_settled = false;
+                xs_idle = 0;
+                xs_count.store(true, std::memory_order_release);
+                std::fprintf(stderr, "ds4 cross-swap: woke (a layer's miss share moved %.0f%%): moving toward the new targets\n", 100.0 * mv);
+            }
+        }
+        if (!ready || xs_settled) return;
+        xs_fac = fac;
+        // each layer's target count: its share of the resident experts in proportion to its factor, kept between lo..hi x the mean; a layer
+        // clamped at a bound is fixed there and the rest are scaled over what remains (repeated), so the targets add up to the total
+        std::vector<int> cnt(NL, 0);
+        long tot = 0;
+        for (size_t il = 0; il < NL; ++il)
+            if (xs_elig[il]) { cnt[il] = xs_resident(L[il]); tot += cnt[il]; }
+        const double mean = (double) tot / (double) xs_n_elig;
+        std::vector<double> target(NL, mean);
+        {
+            std::vector<char> fixed(NL, 0);
+            const double lo = (double) xs_clamp_lo * mean, hi = (double) xs_clamp_hi * mean;
+            for (int round = 0; round < 12; ++round) {
+                double fsum = 0.0, ffree = 0.0;
+                for (size_t il = 0; il < NL; ++il) {
+                    if (!xs_elig[il]) continue;
+                    if (fixed[il]) fsum += target[il];
+                    else ffree += fac[il];
+                }
+                bool changed = false;
+                for (size_t il = 0; il < NL; ++il) {
+                    if (!xs_elig[il] || fixed[il]) continue;
+                    const double t = ((double) tot - fsum) * fac[il] / std::max(1e-9, ffree);
+                    if (t < lo) { target[il] = lo; fixed[il] = 1; changed = true; }
+                    else if (t > hi) { target[il] = hi; fixed[il] = 1; changed = true; }
+                    else target[il] = t;
+                }
+                if (!changed) break;
+            }
+        }
+        const double tol = std::max(2.0, (double) xs_tol_frac * mean);
+        int nd = 0, nr = 0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il]) continue;
+            const double dev = (double) cnt[il] - target[il];
+            nd += dev > tol ? 1 : 0;
+            nr += dev < -tol ? 1 : 0;
+        }
+        if ((nd == 0 && xs_pool.empty()) || nr == 0 || xs_idle >= xs_idle_max) {
+            xs_settled = true;
+            xs_fac_settled = fac;
+            xs_count.store(false, std::memory_order_release);
+            xs_layout_save(fac);
+            std::fprintf(stderr, "ds4 cross-swap: settled (%s): %d layers over their target, %d under, %lld slots moved in all; counters sample every %uth window until a layer's miss share moves %.0f%%\n",
+                         nd == 0 || nr == 0 ? "every layer within its tolerance" : "nothing more could be moved", nd, nr, (long long) xs_moved, kXsSampleEvery,
+                         100.0 * xs_wake_frac);
+            return;
+        }
+        // the copies' allowance: xs_budget_frac of a window at the measured copy time per expert; the moves that fix the allocation keep at least half of it
+        const double cms = xs_copy_ms.load(std::memory_order_relaxed);
+        const int allow = cms > 0.0 && xs_win_ms > 0.0 ? (int) ((double) xs_budget_frac * xs_win_ms / cms) : xs_probe;
+        int budget = std::max(allow / 2, allow - sw_inflight);
+        budget = std::min(budget, c_inflight - sw_inflight);
+        if (budget <= 0) return;   // (no room this round: not counted as a calm look)
+        struct CV { float v; int layer, e; };
+        std::vector<CV> cc, vv;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!xs_elig[il]) continue;
+            Layer& l = L[il];
+            if (l.swap_pending) continue;
+            const double dev = (double) cnt[il] - target[il];
+            const bool recv = dev < -tol, donor = dev > tol;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (recv && l.slot[(size_t) e] < 0) {
+                    if (l.heat[(size_t) e] >= 2.0f) cc.push_back({l.heat[(size_t) e] * fac[il], l.il, e});
+                } else if (donor && l.slot[(size_t) e] >= 0) {
+                    vv.push_back({l.heat[(size_t) e] * fac[il], l.il, e});
+                }
+            }
+        }
+        std::sort(cc.begin(), cc.end(), [](const CV& a, const CV& b) { return a.v > b.v; });
+        std::sort(vv.begin(), vv.end(), [](const CV& a, const CV& b) { return a.v < b.v; });
+        const int floor_cnt = std::max(1, (int) std::floor((double) xs_clamp_lo * mean)), ceil_cnt = (int) std::ceil((double) xs_clamp_hi * mean);
+        int added = 0;
+        std::vector<char> got(NL, 0);   // (a receiver takes one slot a round: its swap_pending)
+        for (const CV& c : cc) {
+            if (added >= budget) break;
+            if (got[(size_t) c.layer] || (double) cnt[(size_t) c.layer] >= target[(size_t) c.layer] || cnt[(size_t) c.layer] >= ceil_cnt) continue;
+            if (!xs_pool.empty()) {   // a pooled slot needs no victim
+                if (xs_queue(c.layer, c.e, -1, -1)) { got[(size_t) c.layer] = 1; ++cnt[(size_t) c.layer]; ++added; }
+                continue;
+            }
+            for (CV& v : vv) {
+                if (v.layer < 0 || v.layer == c.layer) continue;
+                if ((double) cnt[(size_t) v.layer] <= target[(size_t) v.layer] || cnt[(size_t) v.layer] <= floor_cnt) continue;
+                if (c.v <= v.v * c_margin + c_bonus) { ++xs_refused_pairs; break; }   // (the victims only get hotter down the list)
+                if (xs_queue(c.layer, c.e, v.layer, v.e)) {
+                    got[(size_t) c.layer] = 1;
+                    --cnt[(size_t) v.layer];
+                    ++cnt[(size_t) c.layer];
+                    v.layer = -1;
+                    ++added;
+                }
+                break;
+            }
+        }
+        if (added > 0) xs_idle = 0;
+        else ++xs_idle;
+    }
+    // ======================= end S6 =======================
     void cache_tick_swaps(int T) {
         if (!o.expert_cache || cache_ths.empty()) return;
         std::unique_lock<std::mutex> rlk(ring_mu, std::defer_lock);   // (DS4_RING: the ring's table entries are the host thread's too)
@@ -9656,6 +10207,10 @@ struct Model::Impl {
             ++st.ram_moves;
         }
         for (const Swap& sw : ready) {
+            if (sw.xdst != nullptr) {   // DS4_CROSS_SWAP: a landed cross-layer copy (no `out` here: its victim left its layer when it was queued)
+                xs_finish(sw);
+                continue;
+            }
             Layer& l = L[(size_t) sw.layer];
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
@@ -9706,7 +10261,7 @@ struct Model::Impl {
             for (int m = 0; m < l.nm; ++m) {
                 Layer& x = member(l, m);
                 const Dev& dm = devs[(size_t) x.dev];
-                l.tab_pin[2 * m] = (unsigned long long) (x.vram_base + (size_t) l.slot[(size_t) sw.in] * unit(x));
+                l.tab_pin[2 * m] = (unsigned long long) slot_addr(l, x, l.slot[(size_t) sw.in], unit(x));
                 l.tab_pin[2 * m + 1] = 0ull;
                 cudaSetDevice(dm.id);   // (stream order: before the next window)
                 cudaMemcpyAsync(x.vram_tab + sw.in, &l.tab_pin[2 * m], 8, cudaMemcpyHostToDevice, dm.st);
@@ -9723,6 +10278,7 @@ struct Model::Impl {
             for (Layer& l : L)
                 for (float& h : l.heat) h *= c_decay;
         }
+        if (xs_any) xs_tick(T);   // (DS4_CROSS_SWAP / DS4_SLOT_SHARE: unset, this is the only cost - one branch on a const)
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
             if (l.cpu_hits.empty()) continue;
@@ -9769,7 +10325,7 @@ struct Model::Impl {
             ram_queue.push_back(rs);
             rqueued = true;
         }
-        if (queued) sw_cv.notify_all();
+        if (queued || (xs_any && sw_inflight > 0)) sw_cv.notify_all();   // (cross-layer swaps are queued by xs_tick: a notify is harmless when nothing waits)
         if (rqueued) ram_cv.notify_one();
     }
 
@@ -10210,7 +10766,7 @@ struct Model::Impl {
         if (ring_own[(size_t) s.layer][(size_t) s.expert] == k) {
             ring_own[(size_t) s.layer][(size_t) s.expert] = -1;
             const int sl = l.slot[(size_t) s.expert];
-            it.value = sl >= 0 ? (unsigned long long) (uintptr_t) (l.vram_base + (size_t) sl * unit(l)) : 0ull;
+            it.value = sl >= 0 ? (unsigned long long) (uintptr_t) slot_addr(l, l, sl, unit(l)) : 0ull;
             it.slot_seen = sl;
         } else {
             it.clear_only = true;
@@ -10236,7 +10792,7 @@ struct Model::Impl {
         r.expert = s.expert;
         if (ring_own[(size_t) s.layer][(size_t) s.expert] == k) ring_own[(size_t) s.layer][(size_t) s.expert] = -1;
         const int sl = l.slot[(size_t) s.expert];
-        r.value = sl >= 0 ? (unsigned long long) (uintptr_t) (l.vram_base + (size_t) sl * unit(l)) : 0ull;
+        r.value = sl >= 0 ? (unsigned long long) (uintptr_t) slot_addr(l, l, sl, unit(l)) : 0ull;
         r.slot_seen = sl;
         r.seq = ++ring_aseq;
         ring_aq.push_back(r);
@@ -11122,6 +11678,7 @@ struct Model::Impl {
                     std::lock_guard<std::mutex> tk(trace_mu);
                     std::fwrite(rec.data(), 1, rec.size(), trace_f);
                 }
+                const bool xc = xs_any && !l.mtp && l.il < g.nl && xs_count.load(std::memory_order_acquire);   // (DS4_CROSS_SWAP / DS4_SLOT_SHARE: count this window's picks)
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
                 const int dsk_rank = d_standin != nullptr ? standin_floor : disk_skip_rank_set;   // (DISK_SKIP_W: the first rank it may leave out)
                 for (int t = 0; t < T; ++t) {
@@ -11134,6 +11691,7 @@ struct Model::Impl {
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
                         l.heat[(size_t) e] += 1.0f;
+                        if (xc) xs_pick[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);
                         if (bal_on && T == 1 && !l.mtp && li < g.nl) {   // (DS4_STANDIN_BALANCE: the decode picks' router weights; the serve lane is the only writer)
                             std::atomic<float>& u = bal_use[(size_t) li * g.n_exp + (size_t) e];
                             u.store(u.load(std::memory_order_relaxed) + r.w[t][i], std::memory_order_relaxed);
@@ -11153,12 +11711,14 @@ struct Model::Impl {
                             if (T == 1 && !l.zc.empty() && l.zc[(size_t) e]) {   // the device computed it from the store's slot
                                 store->touch(li, e);
                                 ++st.store_zc;
+                                if (xc) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);   // (PCIe exact: a miss that cannot be skipped)
                                 continue;
                             }
                             if (dsk && i >= dsk_rank && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
                                 ++st.skipped;
                                 continue;
                             }
+                            if (xc) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);   // (the CPU lane computes it exactly)
                             if (!l.ram.empty() && l.ram[(size_t) e] >= 0) ++st.ram_experts;
                             else if (fl != nullptr) {
                                 ++st.ahead_cold;
@@ -12731,12 +13291,15 @@ struct Model::Impl {
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
             l.host_list.clear();
+            // (DS4_CROSS_SWAP: an expert in a slot of ANOTHER layer's arena - slot index >= n_slots - is not in the arena the chunk path's
+            // run_set reads for this layer: it is streamed from the file like a CPU-lane expert)
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] < 0) l.host_list.push_back(e);
+                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.n_slots) l.host_list.push_back(e);
             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
                 Layer& x = member(l, m);
                 int j = 0;
-                for (int e = 0; e < l.n_exp; ++e) x.vs_pin[e] = l.slot[(size_t) e] >= 0 ? l.slot[(size_t) e] : l.n_slots + j++;
+                for (int e = 0; e < l.n_exp; ++e)
+                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.n_slots ? l.slot[(size_t) e] : l.n_slots + j++;
             }
         }
     }
@@ -14245,7 +14808,7 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] < 0) continue;
                 std::vector<uint8_t> want(l.blob, 0);
                 read_mx_file(l, e, want.data());
-                const uint8_t* have = (const uint8_t*) strata::gpu::host_view(l.vram_base + (size_t) l.slot[(size_t) e] * unit(l));
+                const uint8_t* have = (const uint8_t*) strata::gpu::host_view(slot_addr(l, l, l.slot[(size_t) e], unit(l)));
                 size_t bad = 0, first = 0;
                 for (size_t i = 0; i < l.blob; ++i)
                     if (want[i] != have[i]) { if (!bad) first = i; ++bad; }
@@ -14829,6 +15392,10 @@ struct Model::Impl {
                 ++pr[e];
                 l.heat[(size_t) e] += 1.0f;
                 if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                if (xs_any && !l.mtp && l.il < g.nl && xs_count.load(std::memory_order_acquire)) {   // (DS4_CROSS_SWAP / DS4_SLOT_SHARE; this path skips nothing)
+                    xs_pick[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);
+                    if (l.slot[(size_t) e] < 0) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);
+                }
                 per[(size_t) e].push_back({t, i});
             }
         }
