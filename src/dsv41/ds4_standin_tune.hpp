@@ -34,11 +34,44 @@
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace strata::ds4 {
 
 class StandinTune {
 public:
+    // Q7 (STRATA_FRAGILE_CLASS=1, opt-in; port of the Qwen engine's per-size-class brake, route_class_end): each request size class
+    // c = floor(log2(state tokens at the decode start)), the last class taking the rest, learns its start fraction s of b (initial 0.5,
+    // x0.8 after a braked request, x1.1 after a clean one, at least 0.05 and at most 1) and its clean level L (the highest budget a clean
+    // request finished at; 0 = unknown).  A clean request: >= kBrakeTokMin tokens and a Wilson 90% upper bound of its flips per token
+    // <= 0.01.  A brake stops at L while L is known; a flip at L lowers L.  Kept in standin-tune.txt as "class <c> start <s> clean <L>".
+    void set_classes(bool on) { classes_on_ = on; }
+    bool classes() const { return classes_on_; }
+    // The request's class learning, once per request: begin_request runs it for the request before, and the engine calls it at a
+    // request's end so the state file holds it.  Off, or no brake: nothing changes.
+    void learn_request() {
+        if (!req_started_ || req_learned_) return;
+        req_learned_ = true;
+        if (!classes_on_ || !brake_on_) return;
+        const int k = req_cls_;
+        cls_seen_[k] = true;
+        double lo = 0.0, hi = 0.0;
+        wilson90(req_fl_all_, req_tok_all_, lo, hi);
+        const bool clean = req_tok_all_ >= kBrakeTokMin && hi <= 0.01;
+        if (req_brakes_ > 0) cls_start_[k] = std::max(0.05f, 0.8f * cls_start_[k]);
+        if (clean) {
+            cls_start_[k] = std::min(1.0f, 1.1f * cls_start_[k]);
+            cls_clean_[k] = std::max(cls_clean_[k], (double) req_b_);
+        }
+    }
+    // The request's class line for the stats.
+    std::string class_line() const {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "size class %d: start %.3f, clean level %.3f", req_cls_, (double) cls_start_[req_cls_],
+                      cls_clean_[req_cls_]);
+        return buf;
+    }
+
     // b0: the start of the base budget (also the ceiling's base while nothing is learned); k0: the start of k (k_pinned: k never
     // learns or updates); brake_on: the per-request brake (off: every request runs at b).  Call once, before the first request.
     void configure(float b0, float k0, bool k_pinned, bool brake_on) {
@@ -53,7 +86,9 @@ public:
     // A request starts: its budget is half the base budget (the class start of the Qwen engine) when the brake is on, else b.
     // The finished request's tokens and flips join the lifetime counts (the brake's reference); when the lifetime passes 200000 tokens
     // both halve, a slow decay.  The request's band counts reset.
-    void begin_request() {
+    // size: the state's tokens at the decode start (the size class of STRATA_FRAGILE_CLASS; ignored when classes are off).
+    void begin_request(long long size = 0) {
+        learn_request();   // (the request before: its class, when on; the counts below are still its own)
         all_tok_ += req_tok_all_;
         all_fl_ += req_fl_all_;
         req_tok_all_ = req_fl_all_ = 0;
@@ -61,9 +96,12 @@ public:
             all_tok_ /= 2;
             all_fl_ /= 2;
         }
-        req_b_ = brake_on_ ? 0.5f * b_ : b_;
+        req_b_ = brake_on_ ? start_budget(size) : b_;
         req_rc_ = req_fl_ = req_tok_ = req_wins_ = 0;
         req_band_n_ = req_band_f_ = 0;
+        req_brakes_ = 0;
+        req_started_ = true;
+        req_learned_ = false;
     }
 
     // The budget the next decode token runs at.  Chooses its arm (a scheduled run of the running test, or the base arm when no test
@@ -174,6 +212,9 @@ public:
         ok = ok && std::fprintf(f, "lastwin %d\n", last_win_) > 0;
         ok = ok && std::fprintf(f, "alltok %lld\n", all_tok_) > 0;
         ok = ok && std::fprintf(f, "allfl %lld\n", all_fl_) > 0;
+        for (int k = 0; k < kClasses && ok; ++k)   // (Q7) the size classes seen: "class <c> start <s> clean <L>"
+            if (cls_seen_[(size_t) k])
+                ok = ok && std::fprintf(f, "class %d start %.9g clean %.9g\n", k, (double) cls_start_[(size_t) k], cls_clean_[(size_t) k]) > 0;
         {   // the control ring, oldest first, as 0/1 characters
             std::string bits;
             for (int i = 0; i < ctrl_cnt_; ++i) bits += ctrl_ring_[(ctrl_pos_ - ctrl_cnt_ + i + kCtrlRing) % kCtrlRing] ? '1' : '0';
@@ -201,6 +242,16 @@ public:
             if (f.eof()) return false;   // the last line has no newline: the file was cut short
             char key[32] = "";
             double v = 0.0;
+            if (line.compare(0, 6, "class ") == 0) {   // (Q7) "class <c> start <s> clean <L>": a size class's learned start and clean level
+                int c = -1;
+                double s = 0.0, cl = -1.0;
+                if (std::sscanf(line.c_str(), "class %d start %lf clean %lf", &c, &s, &cl) == 3 && c >= 0 && c < kClasses && s > 0.0 && cl >= 0.0) {
+                    cls_start_[(size_t) c] = std::min(1.0f, std::max(0.05f, (float) s));
+                    cls_clean_[(size_t) c] = cl;
+                    cls_seen_[(size_t) c] = true;
+                }
+                continue;
+            }
             if (line.compare(0, 5, "ctrl ") == 0) {
                 ctrl = line.substr(5);
                 has_ctrl = true;
@@ -255,6 +306,7 @@ private:
     // kMaskMin: a mask test's tokens per arm, 4x the budget test's - shorter tests walked the mask's depth back and forth on noise (Qwen, 6 Nov)
     enum { kAutoRun = 8, kAutoMin = 400, kAutoTokMin = 200, kCleanTok = 400, kMaskMin = 1600 };
     enum { kBrakeMin = 15, kBrakeWindows = 64, kBrakeTokMin = 100, kBrakeFlips = 3, kKWindow = 50 };
+    enum { kClasses = 32 };   // Q7: request size classes (STRATA_FRAGILE_CLASS)
     // the k evidence (9 Nov port): the ring keeps kKRing re-checks; a threshold needs kEvidenceMinN entries, a raise kKRaiseMinN; the
     // lowering needs kKRingMin ring entries and kCtrlMin controls and stops at kKFloor
     enum { kKRing = 200, kEvidenceMinN = 8, kKRaiseMinN = 30, kKRingMin = 50, kCtrlMin = 20, kCtrlRing = 256 };
@@ -302,6 +354,15 @@ private:
     long long req_band_n_ = 0, req_band_f_ = 0;    ///< this request's boundary band: re-checks at ratio >= 0.5 k, and their flips (reset by a brake)
     long long all_tok_ = 0, all_fl_ = 0;           ///< the lifetime's tokens and flips (finished requests; saved as "alltok" / "allfl")
     bool brake_legacy_ = false;        ///< the legacy fixed-threshold brake (set_brake_legacy)
+    // Q7 (STRATA_FRAGILE_CLASS): per size class, the start fraction, the clean level (0 = none) and whether it was seen; this request's
+    // class and its brakes; the request's begin / learn state.
+    bool classes_on_ = false;
+    bool req_started_ = false, req_learned_ = false;
+    int req_cls_ = 0;
+    long long req_brakes_ = 0;
+    std::vector<float> cls_start_ = std::vector<float>(kClasses, 0.5f);
+    std::vector<double> cls_clean_ = std::vector<double>(kClasses, 0.0);
+    std::vector<bool> cls_seen_ = std::vector<bool>(kClasses, false);
 
     // ---- k ----
     float k_ = 4.0f;
@@ -451,11 +512,39 @@ private:
         }
         if (!brake_on_ || req_b_ <= 0.0f) return;
         if (!band_brake() && !rate_brake()) return;
-        const float cut = req_b_ * 0.5f;
+        float cut = req_b_ * 0.5f;
+        bool at_known = false;
+        if (classes_on_) {   // (Q7) the class's clean level stops the cut; a flip while the request runs at it lowers the level
+            const float known = (float) cls_clean_[req_cls_];
+            at_known = known > 0.0f && req_b_ <= known;
+            if (known > 0.0f && !at_known) cut = std::max(known, cut);
+        }
         req_b_ = cut < 0.01f ? 0.0f : cut;
+        if (classes_on_ && at_known) cls_clean_[req_cls_] = (double) req_b_;
         ++brakes_;
+        ++req_brakes_;
         req_rc_ = req_fl_ = req_tok_ = 0;
         req_band_n_ = req_band_f_ = 0;
+    }
+
+    // Q7: the size class of a state of n tokens: floor(log2(max(1, n))), the last class taking the rest.
+    static int size_class(long long n) {
+        long long v = std::max(1LL, n);
+        int c = 0;
+        while (v > 1) {
+            v >>= 1;
+            ++c;
+        }
+        return std::min(c, kClasses - 1);
+    }
+    // Q7: a request's start budget: its class's start fraction of b, at least the class's clean level when known, never above b.
+    // Classes off: the brake's usual 0.5 b.  Also sets this request's class.
+    float start_budget(long long size) {
+        req_cls_ = size_class(size);
+        if (!classes_on_) return 0.5f * b_;
+        const float start = cls_start_[req_cls_] * b_;
+        const float clean = (float) cls_clean_[req_cls_];
+        return std::min(b_, std::max(clean, start));
     }
 
     // LEGACY (set_brake_legacy): the fixed-threshold grow check. A grow check every kBrakeWindows tokens of the request: with >= kBrakeMin re-checks and the Wilson 90% upper bounds of its flip

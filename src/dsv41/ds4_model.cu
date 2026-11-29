@@ -1495,6 +1495,8 @@ struct Model::Impl {
     float tune_b = -1.0f;
     int64_t tune_last_pos = -1;
     long long tune_toks = 0;
+    bool ws_on = false;        // Q7: STRATA_ROUTE_WMAX or STRATA_ROUTE_MAXRANK set (the stand-ins' counters are reported every 1024 decode steps)
+    long long ws_steps = 0;
     float fr_k = 4.0f;
     float* d_top2 = nullptr;
     long long fr_used = 0, fr_checks = 0, fr_flips = 0;
@@ -2167,6 +2169,8 @@ struct Model::Impl {
             if (bal_on) bal_print();
             if (tune_on) {
                 std::fprintf(stderr, "ds4: request: the budget's search: %s\n", tune.stats().c_str());
+                tune.learn_request();   // (Q7: this request's size class learns now, so the file holds it; a no-op when classes are off)
+                if (tune.classes()) std::fprintf(stderr, "ds4: request: %s\n", tune.class_line().c_str());
                 if (!tune.save(tune_path)) std::fprintf(stderr, "ds4: stand-ins: %s not written\n", tune_path.c_str());
             }
         }
@@ -4822,6 +4826,9 @@ struct Model::Impl {
         h.edge = std::max(0.0f, envf("STRATA_ROUTE_RESIDENT_EDGE", 1.0f));
         h.budget = std::max(0.0f, envf("STRATA_ROUTE_BUDGET", 0.1f));
         h.gap_on = swap2_on ? 1 : 0;   // S9: the kernel writes each stand-in's logit gap (Req::gap) only then
+        h.wmax = std::max(0.0f, envf("STRATA_ROUTE_WMAX", 0.0f));           // Q7 (opt-in, 0 = off)
+        h.maxrank = std::max(0, (int) envf("STRATA_ROUTE_MAXRANK", 0.0f));  // Q7 (opt-in, 0 = off)
+        ws_on = h.wmax > 0.0f || h.maxrank > 0;
         cudaSetDevice(devs[(size_t) L[0].dev].id);
         if (cudaMalloc(&d_standin, sizeof(Standin)) != cudaSuccess ||
             cudaMemcpy(d_standin, &h, sizeof h, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -4833,6 +4840,10 @@ struct Model::Impl {
         }
         std::fprintf(stderr, "ds4: stand-ins: on (ranks below %d exact, rank %d within %.2f logits, from rank %d w x gap <= %.3f)\n",
                      std::max(0, h.floor - 1), h.floor - 1, h.edge, h.floor, h.budget);
+        if (ws_on)   // (Q7) the weight floor and the rank gate, opt-in: decode stand-ins only (the prompt's agree rule is unchanged)
+            std::fprintf(stderr, "ds4: stand-ins: STRATA_ROUTE_WMAX %.3f (a pick whose router weight is at or above it stays exact; %s), "
+                                 "STRATA_ROUTE_MAXRANK %d (a stand-in within the router's first %d places; %s)\n",
+                         (double) h.wmax, h.wmax > 0.0f ? "on" : "off", h.maxrank, h.maxrank, h.maxrank > 0 ? "on" : "off");
         standin_floor = h.floor;
         standin_edge = h.edge;
         standin_budget = h.budget;
@@ -4847,6 +4858,8 @@ struct Model::Impl {
                 if (au == nullptr || std::atoi(au) != 0) {
                     const char* br = std::getenv("STRATA_FRAGILE_BRAKE");
                     tune.configure(h.budget, fr_k, std::getenv("STRATA_FRAGILE_K0") != nullptr, br == nullptr || std::atoi(br) != 0);
+                    const char* cls = std::getenv("STRATA_FRAGILE_CLASS");   // Q7 (opt-in): the brake's start and clean level per request size class
+                    tune.set_classes(cls != nullptr && std::atoi(cls) != 0);
                     tune_path = o.pack + "/standin-tune.txt";
                     if (const char* ce = std::getenv("STRATA_FRAGILE_CTRL_EVERY")) tune.set_ctrl_every(std::atoll(ce));
                     if (const char* bl = std::getenv("STRATA_FRAGILE_BRAKE_LEGACY")) if (std::atoi(bl) != 0) tune.set_brake_legacy(true);
@@ -13164,7 +13177,7 @@ struct Model::Impl {
         bool rc = false, flipped = false;
         float gap = 0.0f, rk = 0.0f;
         if (tune_on) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
-            if (p0 != tune_last_pos) tune.begin_request();
+            if (p0 != tune_last_pos) tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
             const float b = tune.budget_for_next_token();
             fr_k = tune.k();
             if (tune.mask_testing()) mask_test_arm(tune.arm());   // (DS4_MASK=learn: this arm's levels, when the arm changes)
@@ -13184,6 +13197,13 @@ struct Model::Impl {
             const float& risk;
             const bool& flipped;
             ~Report() {
+                if (m->ws_on && ++m->ws_steps % 1024 == 0 && m->d_standin != nullptr) {   // (Q7) one line per 1024 decode steps
+                    cudaSetDevice(m->devs[(size_t) m->L[0].dev].id);
+                    Standin h{};
+                    if (cudaMemcpy(&h, m->d_standin, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess)
+                        std::fprintf(stderr, "ds4: stand-ins: %lld decode steps: picks kept exact by the weight floor %llu, stand-ins refused by the rank gate %llu\n",
+                                     m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
+                }
                 if (!m->tune_on) return;
                 m->tune_last_pos = m->pos;
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped);

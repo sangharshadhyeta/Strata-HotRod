@@ -1921,6 +1921,10 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
             for (int r = r0; r < k && c < n_cand; ++r) {
                 if (vram[pick[r]] != 0ull) continue;
                 atomicAdd(&sti->offered[r], 1ull);
+                if (sti->wmax > 0.0f && wk[r] >= sti->wmax) {   // (Q7, STRATA_ROUTE_WMAX) a heavy pick stays exact: no stand-in
+                    atomicAdd(&sti->refused[0], 1ull);
+                    continue;
+                }
                 const float gap = fmaxf(0.0f, logits[pick[r]] - logits[cand[c]]);
                 // DS4_STANDIN_BALANCE (pair_err, opt-in): a pair with a measured error (ready: >= 0) is exposed by that error (the corrected
                 // stand-in's relative output error) instead of the logit gap; the edge rule (rank floor - 1) keeps the gap
@@ -1928,6 +1932,19 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 const float xr = pe >= 0.0f ? gap * pe : gap;   // (pe: the pair's error relative to its layer's mean - the gap's units kept)
                 const bool ok = r < sti->floor ? gap <= sti->edge : wk[r] * xr <= sti->budget;
                 if (!ok) continue;
+                if (sti->maxrank > 0) {   // (Q7, STRATA_ROUTE_MAXRANK) the candidate's place in the router's ranking of all n experts (sc + bias, ties by index)
+                    const int cc = cand[c];
+                    const float sv = sc[cc] + bias[cc];
+                    int place = 0;
+                    for (int i = 0; i < n; ++i) {
+                        const float si = sc[i] + bias[i];
+                        place += (si > sv || (si == sv && i < cc)) ? 1 : 0;
+                    }
+                    if (place >= sti->maxrank) {
+                        atomicAdd(&sti->refused[1], 1ull);
+                        continue;
+                    }
+                }
                 atomicAdd(&sti->taken[r], 1ull);
                 rgap[r] = gap;
                 if (mev != nullptr) {   // DS4_MASK=learn: the replaced pick (orig[r]) and its risk
