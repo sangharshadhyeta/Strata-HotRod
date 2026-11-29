@@ -4,8 +4,7 @@
    that rolls away to the left, so the pins make the timeline.  The ruler carries both scales (decode on its left, prefill on its right).
    The paper is shaded by what the engine was doing (reading the prompt, generating), worked out from the histories themselves, and its
    sprocket holes move at the paper's speed.  The whole instrument scales with its height.
-   Under it, a bank of chrome toggle switches that press the page's own buttons (theme, model, timeline) with a lamp that tells the real
-   state; the model's name on a licence plate in the state bar.
+   The model's name is on a licence plate in the state bar.
    Everything drawn is a measurement from the poll (strata:metrics, fired by app.js): the 60-second histories, the live state, and the
    numbers and captions the metric cards already show.  The vital-sign cards below get a pen dot on the end of their own traces. */
 (function () {
@@ -31,7 +30,7 @@
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
       </div>
     </div>
-    <div class="rec__bank" role="group" aria-label="Controls"></div>`;
+`;
   const canvas = root.querySelector(".rec__canvas");
   const ctx = canvas.getContext("2d");
 
@@ -47,7 +46,10 @@
   plate.className = "plate";
   plate.innerHTML = '<span class="plate__top">Strata · Hot Rod</span><b class="plate__id">–</b><span class="plate__bot"></span>';
   const plateHost = document.querySelector(".state-card__head");
-  if (plateHost) plateHost.appendChild(plate); else plate.hidden = true;
+  const plateMount = document.createElement("div");                         // the plate and its switch (controls.js puts the Model switch here)
+  plateMount.className = "plate-mount";
+  plateMount.appendChild(plate);
+  if (plateHost) plateHost.appendChild(plateMount); else plateMount.hidden = true;
 
   function onMetrics(e) {
     const {live, h, eng} = e.detail;
@@ -69,44 +71,9 @@
       plate.querySelector(".plate__bot").textContent = eng.max_context ? `${Math.round(eng.max_context / 1024)}K context` : "";
     }
     pens();
-    syncBank();
     if (still) { S.pen.decode = S.v.decode; S.pen.prefill = S.v.prefill; draw(0); } else ensureLoop();
   }
   document.addEventListener("strata:metrics", onMetrics);
-
-  // ------------------------------------------------------------------ the switch bank: each presses a button the page already has
-  const BANK = [
-    {label: "Theme", target: "theme-btn", lamp: "var(--mustard)", on: () => document.documentElement.dataset.theme === "dark", name: "Dark theme"},
-    {label: "Model", target: "unload-btn", lamp: "var(--teal-hi)", on: (t) => /^unload/i.test(t.textContent.trim()), name: "Model loaded"},
-    {label: "Record", target: "tl-engine", lamp: "var(--candy-hi)", on: (t) => t.getAttribute("aria-pressed") === "true", name: "Record the engine's timeline"},
-    {label: "Freeze", target: "tl-btn", lamp: "var(--mustard)", on: (t) => t.getAttribute("aria-pressed") === "true", name: "Freeze the timeline"},
-    {label: "All laps", target: "req-all", lamp: "var(--teal-hi)", on: () => typeof reqShowAll !== "undefined" && !!reqShowAll, name: "Show every request"},
-  ];
-  const bank = root.querySelector(".rec__bank");
-  const sw = BANK.map((b) => {
-    const t = document.createElement("button");
-    t.type = "button"; t.className = "tog"; t.setAttribute("role", "switch"); t.setAttribute("aria-checked", "false");
-    t.style.setProperty("--lamp", b.lamp);
-    t.innerHTML = '<span class="tog__lamp"></span><span class="tog__plate"><span class="tog__lever"></span></span><span class="tog__label"></span>';
-    t.querySelector(".tog__label").textContent = b.label;
-    t.setAttribute("aria-label", b.name);
-    t.addEventListener("click", () => { const x = $(b.target); if (x && !x.disabled && !x.hidden) x.click(); setTimeout(syncBank, 60); });
-    bank.appendChild(t);
-    return t;
-  });
-  function syncBank() {
-    BANK.forEach((b, i) => {
-      const x = $(b.target), t = sw[i];
-      const gone = !x || x.hidden || x.disabled;
-      t.disabled = gone;
-      t.setAttribute("aria-checked", !gone && b.on(x) ? "true" : "false");
-      if (x && x.title) t.title = x.title;
-    });
-  }
-  const mo = new MutationObserver(syncBank);
-  for (const b of BANK) { const x = $(b.target); if (x) mo.observe(x, {attributes: true, childList: true, characterData: true, subtree: true}); }
-  mo.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
-  syncBank();
 
   // the vital-sign cards: a pen dot on the end of each trace (the trace itself is the card's own sparkline)
   const dots = new Map();
@@ -166,12 +133,25 @@
     const yv = (v, max) => yBot - (Math.max(0, Math.min(max, v)) / max) * ph;
     const paperR = hx + R - 8;
 
-    // ---- the paper
+    // ---- the housing: one outline round the paper and the dial - square at the reel's end, a half circle round the dial
+    const hT = hy - R + 1.5, hB = hy + R - 1.5, housing = () => {             // the round end is the dial's own bezel
+      ctx.beginPath(); ctx.moveTo(6, hT); ctx.lineTo(hx, hT); ctx.arc(hx, hy, R - 1.5, -Math.PI / 2, Math.PI / 2);
+      ctx.lineTo(6, hB); ctx.arcTo(1.5, hB, 1.5, hB - 4.5, 4.5); ctx.lineTo(1.5, hT + 4.5); ctx.arcTo(1.5, hT, 6, hT, 4.5); ctx.closePath();
+    };
+    const tray = ctx.createLinearGradient(0, 0, 0, H);
+    tray.addColorStop(0, "#2b2418"); tray.addColorStop(1, "#14110c");
+    housing(); ctx.fillStyle = tray; ctx.fill();
+
+    // ---- the paper (inside the housing: the half circle trims its corners at the dial's end)
+    ctx.save(); housing(); ctx.clip();
     ctx.save();
     ctx.shadowColor = "rgba(0,0,0,.45)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
     ctx.fillStyle = C.paper; rrect(pad + roll * 0.6, pad - 2, paperR - pad - roll * 0.6, H - 2 * pad + 4, 3); ctx.fill();
     ctx.restore();
     ctx.save();
+    ctx.restore();
+    ctx.save();
+    housing(); ctx.clip();
     ctx.beginPath(); ctx.rect(pad + roll * 0.6, pad - 2, paperR - pad - roll * 0.6, H - 2 * pad + 4); ctx.clip();
     // the paper curls down into the take-up reel
     const curl = ctx.createLinearGradient(pad + roll * 0.6, 0, pad + roll + 30 * sc, 0);
@@ -279,17 +259,26 @@
       ctx.beginPath(); ctx.arc(xc, y, 5.2 * sc, 0, 6.2832); ctx.fillStyle = colour; ctx.fill();
       ctx.lineWidth = 1.4 * sc; ctx.strokeStyle = "#1b1712"; ctx.stroke();                                                       // the nib
     }
+    ctx.textAlign = "center"; ctx.textBaseline = "alphabetic"; ctx.fillStyle = C.ink;
+    ctx.globalAlpha = .78; ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.fillText("S T R A T A", hx + R * 0.22, hy + R * 0.44);
+    ctx.globalAlpha = .55; ctx.font = `400 ${10 * sc}px ${DISPLAY}`; ctx.fillText("TOK / S  ·  HOT ROD", hx + R * 0.22, hy + R * 0.58);
+    ctx.globalAlpha = 1;
     const hg = ctx.createRadialGradient(hx - 3 * sc, hy - 3 * sc, 1, hx, hy, 11 * sc);
     hg.addColorStop(0, "#ffffff"); hg.addColorStop(.5, "#a7adb4"); hg.addColorStop(1, "#3e434a");
     ctx.beginPath(); ctx.arc(hx, hy, 10 * sc, 0, 6.2832); ctx.fillStyle = hg; ctx.fill(); ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = "rgba(20,16,12,.65)"; ctx.lineWidth = 1.6 * sc;                    // the slot of the hub's screw
+    ctx.beginPath(); ctx.moveTo(hx - 5.5 * sc, hy + 2.5 * sc); ctx.lineTo(hx + 5.5 * sc, hy - 2.5 * sc); ctx.stroke();
     // the glass
     const gl = ctx.createLinearGradient(hx - Rw, hy - Rw, hx, hy);
     gl.addColorStop(0, "rgba(255,255,255,.42)"); gl.addColorStop(1, "rgba(255,255,255,0)");
     ctx.beginPath(); ctx.ellipse(hx - Rw * 0.28, hy - Rw * 0.5, Rw * 0.66, Rw * 0.32, -0.5, 0, 6.2832); ctx.fillStyle = gl; ctx.fill();
+    const gl2 = ctx.createLinearGradient(hx, hy + Rw, hx + Rw * .6, hy + Rw * .2);
+    gl2.addColorStop(0, "rgba(255,255,255,.22)"); gl2.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.beginPath(); ctx.ellipse(hx + Rw * 0.46, hy + Rw * 0.52, Rw * 0.38, Rw * 0.12, -0.75, 0, 6.2832); ctx.fillStyle = gl2; ctx.fill();
     ctx.restore();
-    // the chrome bezel
+    // the chrome bezel: a knurled outer lip, the polished ring, a thin inner step and a black gasket against the glass
     ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 12 * sc; ctx.shadowOffsetY = 4;
+    ctx.shadowColor = "rgba(0,0,0,.55)"; ctx.shadowBlur = 14 * sc; ctx.shadowOffsetY = 5;
     ctx.beginPath(); ctx.arc(hx, hy, R - 5 * sc, 0, 6.2832); ctx.lineWidth = 10 * sc;
     let ring;
     if (ctx.createConicGradient) {
@@ -301,9 +290,30 @@
     }
     ctx.strokeStyle = ring; ctx.stroke();
     ctx.restore();
+    ctx.lineWidth = Math.max(1, sc);                                       // the knurling on the outer lip
+    for (let k = 0; k < 120; k++) {
+      const a = (k / 120) * 6.2832, c = Math.cos(a), s = Math.sin(a);
+      ctx.strokeStyle = k % 2 ? "rgba(0,0,0,.28)" : "rgba(255,255,255,.55)";
+      ctx.beginPath(); ctx.moveTo(hx + c * (R - 1.5 * sc), hy + s * (R - 1.5 * sc)); ctx.lineTo(hx + c * (R - 3.6 * sc), hy + s * (R - 3.6 * sc)); ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = .8;                       // the inner step
+    ctx.beginPath(); ctx.arc(hx, hy, Rw + 1.6 * sc, 0, 6.2832); ctx.stroke();
+    ctx.strokeStyle = "#0c0b0a"; ctx.lineWidth = 2.6 * sc;                              // the gasket
+    ctx.beginPath(); ctx.arc(hx, hy, Rw + .4 * sc, 0, 6.2832); ctx.stroke();
     ctx.lineWidth = 1; ctx.strokeStyle = "#17130f";
     ctx.beginPath(); ctx.arc(hx, hy, R, 0, 6.2832); ctx.stroke();
-    ctx.beginPath(); ctx.arc(hx, hy, Rw, 0, 6.2832); ctx.lineWidth = 1.6; ctx.stroke();
+
+    // the housing's chrome edge: a polished rim with a dark inner line, lit from above
+    const rim = ctx.createLinearGradient(0, 0, 0, H);
+    rim.addColorStop(0, "#f4f6f8"); rim.addColorStop(.18, "#9aa0a7"); rim.addColorStop(.5, "#e3e6e9"); rim.addColorStop(.82, "#5f646b"); rim.addColorStop(1, "#c9ced3");
+    // the straight edges only, ending where they meet the bezel (the bezel is the round end)
+    const edge = (o) => {
+      const xe = hx - Math.sqrt(Math.max(0, (R - 4 * sc) ** 2 - (R - 1.5 - o) ** 2));
+      ctx.beginPath(); ctx.moveTo(xe, hT + o); ctx.lineTo(6, hT + o); ctx.arcTo(1.5 + o, hT + o, 1.5 + o, hT + 4.5, 4.5 - o);
+      ctx.lineTo(1.5 + o, hB - 4.5); ctx.arcTo(1.5 + o, hB - o, 6, hB - o, 4.5 - o); ctx.lineTo(xe, hB - o);
+    };
+    edge(0); ctx.lineWidth = 3; ctx.strokeStyle = rim; ctx.stroke();
+    edge(2); ctx.lineWidth = 1; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.stroke();
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
