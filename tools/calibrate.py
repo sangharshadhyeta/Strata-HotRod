@@ -527,7 +527,17 @@ def apply_env(env: dict | None, calibrated: dict | None) -> dict:
 
 
 if __name__ == "__main__":
+    # DeepSeek-V4.1 has its own opt-in measurement (tools/calibrate_ds.py: DS4_READERS); it never runs by default
+    if len(sys.argv) >= 3 and sys.argv[1] == "--engine":
+        if sys.argv[2] != "dsv41":
+            sys.exit(f"--engine {sys.argv[2]}: the only engine with its own calibration here is dsv41 (DeepSeek)")
+        import calibrate_ds
+        sys.exit(calibrate_ds.main(sys.argv[3:]))
     if len(sys.argv) != 2:
-        sys.exit("usage: calibrate.py <strata-*.json>")
-    res = run(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig")))
+        sys.exit("usage: calibrate.py <strata-*.json>  |  calibrate.py --engine dsv41 <strata-ds*.json> [--readers 8,16]")
+    cfg_in = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+    if cfg_in.get("arch") == "deepseek41":
+        sys.exit("this is a DeepSeek config: its calibration is opt-in and separate: "
+                 "python3 tools/calibrate.py --engine dsv41 <config.json>")
+    res = run(cfg_in)
     print(json.dumps(res, indent=1))
