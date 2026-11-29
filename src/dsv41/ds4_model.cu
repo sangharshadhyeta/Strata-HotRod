@@ -10214,20 +10214,42 @@ struct Model::Impl {
                     c_out = cudaMemcpyAsync(B.b, slot_addr(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
                                             cudaMemcpyDeviceToHost, cs) == cudaSuccess;
                 const bool c_sync = cudaStreamSynchronize(cs) == cudaSuccess;
-                if (sw.p2 && !(c_in && c_out && c_sync)) sw.bad = true;   // S9: a failed second-pass copy: the switch is not made (ready pass)
+                if (!(c_in && c_out && c_sync)) sw.bad = true;   // a failed copy (a second-pass swap or a demand one): the switch is not made, the spare slot is free again
+                                                                  // (a demand swap used to be published with whatever the failed copy left in the slot)
             } else {   // a group: each member's part in, each member's part out
+                // every copy's result is checked (as the single-device branch above does): a failed copy stops the group's
+                // copies, the swap is not published (sw.bad: cache_tick_swaps frees the spare slot), and one line says so
+                constexpr int kGrpCopyIn = 0, kGrpCopyOut = 1;   // (the copy that failed)
+                int failed = -1;
                 for (int m = 0; m < l.nm; ++m) {
                     const Layer& x = member(l, m);
                     cudaSetDevice(devs[(size_t) x.dev].id);
                     cudaStream_t cs = B.st[(size_t) x.dev];
                     blob_to_half(l, B.a, m, B.h);
-                    cudaMemcpyAsync(x.vram_base + (size_t) l.spare_vram * x.hblob, B.h, x.hblob, cudaMemcpyHostToDevice, cs);
-                    cudaStreamSynchronize(cs);
+                    const bool c_in = cudaMemcpyAsync(x.vram_base + (size_t) l.spare_vram * x.hblob, B.h, x.hblob,
+                                                      cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                    const bool s_in = cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (!(c_in && s_in)) {
+                        failed = kGrpCopyIn;
+                        break;
+                    }
                     if (file_experts) continue;
-                    cudaMemcpyAsync(B.h, x.vram_base + (size_t) l.slot[(size_t) sw.out] * x.hblob, x.hblob,
-                                    cudaMemcpyDeviceToHost, cs);
-                    cudaStreamSynchronize(cs);
+                    const bool c_out = cudaMemcpyAsync(B.h, x.vram_base + (size_t) l.slot[(size_t) sw.out] * x.hblob, x.hblob,
+                                                       cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+                    const bool s_out = cudaStreamSynchronize(cs) == cudaSuccess;
+                    if (!(c_out && s_out)) {
+                        failed = kGrpCopyOut;
+                        break;
+                    }
                     half_to_blob(l, B.h, m, B.b);
+                }
+                if (failed >= 0) {
+                    sw.bad = true;   // not published: nothing switched, the spare slot is free again (cache_tick_swaps)
+                    static std::atomic<bool> said_in{false}, said_out{false};   // (one line per kind, for the whole process)
+                    std::atomic<bool>& said = failed == kGrpCopyIn ? said_in : said_out;
+                    if (!said.exchange(true))
+                        std::fprintf(stderr, "ds4 cache: layer %d expert %d: a group member's copy %s VRAM failed (%d members); the move is not made\n",
+                                     l.il, sw.in, failed == kGrpCopyIn ? "into" : "out of", l.nm);
                 }
             }
             if (!file_experts)
@@ -11108,7 +11130,7 @@ struct Model::Impl {
             if (sw.bad) {   // S9: the second-pass copy failed: nothing moved, the layer's spare slot is free again
                 L[(size_t) sw.layer].swap_pending = false;
                 --sw_inflight;
-                ++st.swap2_copy_err;
+                if (sw.p2) ++st.swap2_copy_err;   // (the second-pass counter: a demand swap's failed copy is not one of those)
                 continue;
             }
             if (sw.xdst != nullptr) {   // DS4_CROSS_SWAP: a landed cross-layer copy (no `out` here: its victim left its layer when it was queued)
