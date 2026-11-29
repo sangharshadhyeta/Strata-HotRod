@@ -28,6 +28,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "ds4_standin_tune.hpp"
+#include "ds4_layer_rule.hpp"
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -270,6 +271,130 @@ bool xs_selftest() {
                  cnt[(size_t) top], after[(size_t) top], to_top ? "yes" : "NO", top_ok ? "yes" : "NO", roles_ok ? "yes" : "NO");
     std::fprintf(stderr, "ds4 XS-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
     return ok;
+}
+
+// ---- DS4_LAYER_SELFTEST=1: the per-layer thresholds, cost learning, budget multipliers and the state file (ds4_layer_rule.hpp) on a built-in example, no GPU ----
+// 12 layers; layer l's picks have shares of x = s_l (0.2 + 1.6 u), s_l = 0.02 + 0.012 (l % 6), 3000 picks a layer (layers 10, 11: 40, too few); the true cost of
+// dropping a pick in layer l is made to grow as s_l^2, so the shape taken from the router weights alone should put the tight thresholds on the costly layers.
+bool lr_selftest() {
+    namespace lr = strata::ds4::lr;
+    bool all = true;
+    auto chk = [&all](const char* what, bool ok, double a, double b) {
+        std::fprintf(stderr, "ds4 LAYER-SELFTEST: %-62s %s (%.5g vs %.5g)\n", what, ok ? "ok" : "FAIL", a, b);
+        all = all && ok;
+    };
+    const int NL = 12;
+    const double tau = 0.05;
+    uint64_t seed = 88172645463325252ull;
+    auto u01 = [&seed]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return (double) ((seed >> 11) + 1ull) / 9007199254740993.0;
+    };
+    std::vector<lr::Hist> h((size_t) NL);
+    std::vector<std::vector<double>> xs((size_t) NL);
+    std::vector<double> cost((size_t) NL), sc((size_t) NL);
+    for (int l = 0; l < NL; ++l) {
+        sc[(size_t) l] = 0.02 + 0.012 * (double) (l % 6);
+        cost[(size_t) l] = (sc[(size_t) l] / 0.02) * (sc[(size_t) l] / 0.02);
+        const int n = l < 10 ? 3000 : 40;
+        for (int i = 0; i < n; ++i) {
+            const double x = sc[(size_t) l] * (0.2 + 1.6 * u01());
+            xs[(size_t) l].push_back(x);
+            lr::hist_add(h[(size_t) l], x);
+        }
+    }
+    const std::vector<char> elig((size_t) NL, 1);
+    const lr::Solve s = lr::solve(h, elig, tau, 0.0);
+    chk("solve ok, 10 layers covered (2 have too few picks)", s.ok && s.covered == 10, (double) s.covered, 10.0);
+    chk("a layer with too few picks keeps the flat threshold", s.tau[10] == tau && s.tau[11] == tau, s.tau[10], tau);
+    double f = 0.0, fixed = 0.0;
+    for (int l = 0; l < NL; ++l) {
+        if (s.shape[(size_t) l] > 0.0) f += lr::hist_below(h[(size_t) l], s.tau[(size_t) l]);
+        else fixed += lr::hist_below(h[(size_t) l], tau);
+    }
+    chk("equal skip count: the layers together skip what the flat rule skips", std::fabs(f - (s.target - fixed)) <= 0.005 * s.target + 1.0, f, s.target - fixed);
+    bool mono = true;
+    for (int l = 1; l < 6; ++l) mono = mono && s.tau[(size_t) l] < s.tau[(size_t) l - 1];
+    chk("a layer whose weakest picks weigh more gets a tighter threshold", mono, s.tau[0], s.tau[5]);
+    auto proxy = [&](const std::vector<double>& t) {
+        double p = 0.0;
+        for (int l = 0; l < NL; ++l)
+            for (double x : xs[(size_t) l])
+                if (x < t[(size_t) l]) p += cost[(size_t) l] * x * x;
+        return p;
+    };
+    const double pl = proxy(s.tau), pf = proxy(std::vector<double>((size_t) NL, tau));
+    chk("cost-weighted error of the skipped picks: per-layer <= flat", pl <= pf, pl, pf);
+    const lr::Solve sh = lr::solve(h, elig, tau, 0.3);
+    double fs = 0.0, total = 0.0;
+    for (int l = 0; l < NL; ++l) {
+        fs += lr::hist_below(h[(size_t) l], sh.tau[(size_t) l]);
+        total += lr::hist_total(h[(size_t) l]);
+    }
+    chk("share mode: 30% of the picks are left out", sh.ok && std::fabs(fs - 0.3 * total) <= 0.01 * total, fs, 0.3 * total);
+    // learning, the hold-out check, the budget
+    lr::LayerRule::Cfg c;
+    c.nl = 4;
+    c.tau = tau;
+    c.learn = true;
+    c.sub = true;
+    c.fp = 7;
+    lr::LayerRule a;
+    a.configure(c);
+    for (int i = 0; i < 600; ++i) {
+        a.note_cost(0, 1.0 * (0.5 + u01()));
+        a.note_cost(3, 4.0 * (0.5 + u01()));
+    }
+    for (int i = 0; i < 4096; ++i) a.note_cost(1, (i & 1) ? 3.0 : 1.0);   // the two halves disagree: never settles, starts over at the cap
+    for (int i = 0; i < 10; ++i) a.note_cost(2, 1.0);
+    chk("stable layers settle (0 and 3)", a.settled_layer(0) && a.settled_layer(3), a.settled_layer(0), a.settled_layer(3));
+    chk("a layer whose halves disagree does not settle and starts over", !a.settled_layer(1) && a.resets(1) == 1u, (double) a.resets(1), 1.0);
+    chk("a layer with 10 samples does not settle", !a.settled_layer(2), (double) a.cost_samples(2), 10.0);
+    chk("a settled layer is not asked to learn, the others are", !a.learning(0) && a.learning(1) && a.learning(2), 0.0, 0.0);
+    const double b0 = a.budget_mult(0), b3 = a.budget_mult(3);
+    chk("budget: the layer that costs 4x gets the tighter budget", b3 < b0 && std::fabs(0.5 * (b0 + b3) - 1.0) < 1e-3, b3, b0);
+    chk("budget: unsettled layers keep 1", a.budget_mult(1) == 1.0f && a.budget_mult(2) == 1.0f, a.budget_mult(1), a.budget_mult(2));
+    // the state file: whole or nothing, kept aside when it does not fit
+    namespace fsys = std::filesystem;
+    const std::string p = (fsys::temp_directory_path() / "ds4-layer-rule-selftest.bin").string();
+    std::error_code ec;
+    fsys::remove(p, ec);
+    fsys::remove(p + ".rejected", ec);
+    fsys::remove(p + ".tmp", ec);
+    c.path = p;
+    lr::LayerRule w;
+    w.configure(c);
+    for (int i = 0; i < 600; ++i) w.note_cost(0, 1.0 * (0.5 + u01()));
+    for (int l = 0; l < 4; ++l) {
+        std::vector<float> x(500);
+        for (float& v : x) v = (float) (0.02 + 0.05 * u01());
+        w.note_candidates(l, x.data(), (int) x.size());
+    }
+    w.save();
+    lr::LayerRule r;
+    r.configure(c);
+    chk("state file: a fresh run reads back what was saved", r.settled_layer(0) && r.picks_seen(2) == 500.0 && r.cost_samples(0) == w.cost_samples(0), r.picks_seen(2), 500.0);
+    lr::LayerRule::Cfg c2 = c;
+    c2.fp = 8;
+    lr::LayerRule r2;
+    r2.configure(c2);
+    chk("state file: another model's fingerprint is not applied, file kept aside", !r2.settled_layer(0) && r2.picks_seen(2) == 0.0 && fsys::exists(p + ".rejected", ec), r2.picks_seen(2), 0.0);
+    fsys::remove(p + ".rejected", ec);
+    const float one_x = 0.03f;
+    w.note_candidates(0, &one_x, 1);
+    w.save();
+    const uintmax_t sz = fsys::file_size(p, ec);
+    fsys::resize_file(p, sz > 10 ? sz - 10 : 0, ec);
+    lr::LayerRule r3;
+    r3.configure(c);
+    chk("state file: a file cut short is rejected as a whole, kept aside", !r3.settled_layer(0) && r3.picks_seen(2) == 0.0 && fsys::exists(p + ".rejected", ec), r3.picks_seen(2), 0.0);
+    fsys::remove(p, ec);
+    fsys::remove(p + ".rejected", ec);
+    fsys::remove(p + ".tmp", ec);
+    std::fprintf(stderr, "ds4 LAYER-SELFTEST: %s\n", all ? "PASS" : "FAIL");
+    return all;
 }
 
 double now_ms() {
@@ -1868,6 +1993,9 @@ struct Model::Impl {
         const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
+    // DS4_LAYER_LIVE / _SHARE / _LEARN / _SUB (ds4_layer_rule.hpp): the weight rule's threshold per layer (equal skip count), the per-layer cost of a
+    // drop measured from the CPU lane's own outputs, and a per-layer multiplier of the stand-ins' budget.  Null: none of them is on.
+    std::unique_ptr<strata::ds4::lr::LayerRule> lrule;
     const int disk_skip_from = [] {
         const char* v = std::getenv("STRATA_DS4_DISK_SKIP_FROM");
         return v != nullptr ? std::max(0, std::atoi(v)) : 0;
@@ -4041,6 +4169,7 @@ struct Model::Impl {
         lend_init();   // (DS4_LEND: the arena's fill thread and its streams; the first fill is asked for once the warm-up is done)
         la_init();   // (STRATA_LA_LEARN: the learner, on the trunk's GPU; on unless STRATA_LA_LEARN=0)
         standin_init();
+        layer_rule_init();   // (DS4_LAYER_*: after the stand-ins, whose floor and budget it refines)
         fuse_init();   // (S11 / S12: after the learner is known; one start line says which launch fusions are on)
         pf_init();     // (STRATA_PREFILL_STANDIN: after the stand-ins and the chunk buffers)
         mask_init();   // (DS4_MASK: after the placement, which says which experts are on the card; the profile is loaded by now)
@@ -4804,6 +4933,49 @@ struct Model::Impl {
             r.scale = g.route_scale;
         }
         return r;
+    }
+    // DS4_LAYER_SELFTEST=1: the pure per-layer computation on a built-in example (=2 also ends the process)
+    void layer_rule_init() {
+        {
+            static bool st_done = false;
+            const char* st = std::getenv("DS4_LAYER_SELFTEST");
+            if (!st_done && st != nullptr && std::atoi(st) != 0) {
+                st_done = true;
+                const bool pass = lr_selftest();
+                if (std::atoi(st) >= 2) std::exit(pass ? 0 : 1);
+            }
+        }
+        strata::ds4::lr::LayerRule::Cfg c;
+        c.nl = g.nl;
+        c.first = disk_skip_from;
+        c.tau = disk_skip_w;
+        c.live = env_tri("DS4_LAYER_LIVE") != 0;   // (default on, with the weight rule)
+        const char* sh = std::getenv("DS4_LAYER_SHARE");
+        c.share = sh != nullptr ? std::min(0.95, std::max(0.0, std::atof(sh))) : 0.0;
+        c.learn = env_tri("DS4_LAYER_LEARN") == 1;
+        c.sub = env_tri("DS4_LAYER_SUB") == 1;
+        c.verbose = env_tri("DS4_LAYER_LOG_LAYERS") == 1;
+        if (g.nl > strata::ds4::lr::kMaxLayers) {
+            if (c.learn || c.sub || (c.live && c.tau > 0.0)) std::fprintf(stderr, "ds4: layer rule: off (%d layers, at most %d)\n", g.nl, strata::ds4::lr::kMaxLayers);
+            return;
+        }
+        if (c.sub && d_standin == nullptr) {
+            std::fprintf(stderr, "ds4: layer rule: DS4_LAYER_SUB=1 has no effect: the stand-ins are off (STRATA_STANDIN=1)\n");
+            c.sub = false;
+        }
+        if (!o.pack.empty()) c.path = o.pack + "/layer-rule.bin";
+        uint64_t fp = 1469598103934665603ull;   // FNV-1a over what identifies the model's geometry and expert format
+        auto mix = [&fp](uint64_t v) {
+            for (int b = 0; b < 8; ++b) fp = (fp ^ ((v >> (8 * b)) & 0xffu)) * 1099511628211ull;
+        };
+        uint32_t rs = 0;
+        std::memcpy(&rs, &g.route_scale, sizeof rs);
+        mix((uint64_t) g.nl); mix((uint64_t) g.n_exp); mix((uint64_t) g.k_exp); mix((uint64_t) g.dim); mix((uint64_t) rs);
+        if (!L.empty()) mix((uint64_t) L[0].blob);
+        c.fp = fp;
+        auto r = std::make_unique<strata::ds4::lr::LayerRule>();
+        r->configure(c);
+        if (r->active()) lrule = std::move(r);
     }
     void standin_init() {
         const char* on = std::getenv("STRATA_STANDIN");
@@ -12156,12 +12328,20 @@ struct Model::Impl {
                 }
                 const bool xc = xs_any && !l.mtp && l.il < g.nl && xs_count.load(std::memory_order_acquire);   // (DS4_CROSS_SWAP / DS4_SLOT_SHARE: count this window's picks)
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
+                // DS4_LAYER_*: this trunk layer's per-layer rule (null: the flat rule as before)
+                const bool lrt = lrule != nullptr && !l.mtp && li < g.nl;
+                if (lrt && li == 0) lrule->window_begin();
+                const bool lr_feed = lrt && li >= disk_skip_from && lrule->feeding();
+                const bool lr_exact = lrt && lrule->learning(li);   // (DS4_LAYER_LEARN: not settled yet: no weight-rule skip here, the CPU lane's picks are measured)
+                const float dsk_tau = lrt ? lrule->tau(li) : disk_skip_w;
+                float lr_x[kWin * kPicks];
+                int lr_n = 0;
                 const int dsk_rank = d_standin != nullptr ? standin_floor : disk_skip_rank_set;   // (DISK_SKIP_W: the first rank it may leave out)
                 const bool plo = pl_on && !l.mtp && li < g.nl;   // DS4_PLACE_BY_MISS: this trunk layer's picks and non-skippable misses (flushed after the loop)
                 uint32_t pk_n = 0, ms_n = 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
-                    if (dsk)
+                    if (dsk || lr_feed)
                         for (int i = 0; i < l.k_exp; ++i)
                             if (r.ids[t][i] >= 0 && r.ids[t][i] < l.n_exp) wsum += r.w[t][i];
                     for (int i = 0; i < l.k_exp; ++i) {
@@ -12200,9 +12380,16 @@ struct Model::Impl {
                                 if (xc) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);   // (PCIe exact: a miss that cannot be skipped)
                                 continue;
                             }
-                            if (dsk && i >= dsk_rank && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
-                                ++st.skipped;
-                                continue;
+                            if (lr_feed && i >= dsk_rank && wsum > 0.0f && lr_n < kWin * kPicks) lr_x[lr_n++] = r.w[t][i] / wsum;   // (the candidate's share of its token's weights)
+                            if (dsk && !lr_exact && i >= dsk_rank) {
+                                const bool sk_lay = r.w[t][i] < dsk_tau * wsum, sk_flat = r.w[t][i] < disk_skip_w * wsum;
+                                if ((sk_lay || sk_flat) && !in_ram(l, e)) {
+                                    if (lrt) lrule->note_decision(sk_lay, sk_flat);
+                                    if (sk_lay) {
+                                        ++st.skipped;
+                                        continue;
+                                    }
+                                }
                             }
                             if (xc) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);   // (the CPU lane computes it exactly)
                             if (!l.ram.empty() && l.ram[(size_t) e] >= 0) ++st.ram_experts;
@@ -12215,6 +12402,7 @@ struct Model::Impl {
                         }
                     }
                 }
+                if (lr_n > 0) lrule->note_candidates(li, lr_x, lr_n);
                 if (plo) {   // DS4_PLACE_BY_MISS: the counts of this pass (relaxed; the save and the log read them)
                     pl_pick[(size_t) li].fetch_add(pk_n, std::memory_order_relaxed);
                     pl_miss[(size_t) li].fetch_add(ms_n, std::memory_order_relaxed);
@@ -12308,6 +12496,14 @@ struct Model::Impl {
                         }
                         rp.cpu[t] = 1;
                     }
+                    if (lr_exact)   // (DS4_LAYER_LEARN: what dropping each pick at or above the floor would have cost: w^2 |y_e|^2, from the output the CPU lane just computed)
+                        for (int sl = 0; sl < nslots; ++sl) {
+                            if (picks[(size_t) sl].second % kPicks < dsk_rank) continue;
+                            const float* y = c_yd.data() + (size_t) sl * D;
+                            double s2 = 0.0;
+                            for (int e = 0; e < D; ++e) s2 += (double) y[e] * y[e];
+                            lrule->note_cost(li, (double) wv[sl] * wv[sl] * s2);
+                        }
                     if (learn_sl >= 0) {   // (DS4_STANDIN_LEARN: the pick's own down output, before its weight; the host reads it after the layer's wait)
                         std::memcpy(learn_ye.data(), c_yd.data() + (size_t) learn_sl * D, sizeof(float) * (size_t) D);
                         learn_ye_ok.store(1, std::memory_order_release);
@@ -15717,7 +15913,7 @@ struct Model::Impl {
                           lrn && bal_on ? d_pair_err + (size_t) l.il * g.n_exp * g.n_exp : nullptr,   // (stand-ins: decode tokens of the trunk only)
                           mlv ? d_mev : nullptr, l.il, l.il == 0,   // (DS4_MASK=learn: the first trunk layer resets the token's list)
                           mlv ? d_mcost : nullptr, mlv ? l.il : -1,   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
-                          fuse_route_on);
+                          fuse_route_on, lrule != nullptr && lrule->sub_on() && T == 1 && !l.mtp && !standin_bypass ? lrule->budget_mult(l.il) : 1.0f);   // (DS4_LAYER_SUB)
             if (fuse_route_on) fuse_publish_note(lead && T == 1, lead && l.il == 0 && !l.mtp);   // (T == 1 with a request: the publish launch folded into the router's)
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
@@ -16192,6 +16388,7 @@ struct Model::Impl {
 
     void save_profile() const {
         learn_save();   // (DS4_STANDIN_LEARN: the learned pairs, with the profile after each request)
+        if (lrule) lrule->save();   // (DS4_LAYER_*: the per-layer state, whole or not at all)
         pl_save();      // (DS4_PLACE_BY_MISS: the counts beside the profile; it checks its own flag and --profile-readonly)
         if (o.profile.empty() || o.profile_readonly) return;   // (--profile-readonly: a test keeps the file it read)
         const std::string tmp = o.profile + ".tmp";

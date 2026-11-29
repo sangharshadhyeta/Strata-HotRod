@@ -334,7 +334,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const PcieRoute* pc = nullptr, const RouteMask* rmask = nullptr,
                    float* pair_c = nullptr, int* cap_rec = nullptr,
                    const float* pair_err = nullptr, MaskEvs* mev = nullptr, int mev_layer = 0, bool mev_reset = false,
-                   unsigned* mcost = nullptr, int mcost_layer = -1, bool fuse_publish = false);
+                   unsigned* mcost = nullptr, int mcost_layer = -1, bool fuse_publish = false, float budget_mult = 1.0f);
+/// (DS4_LAYER_SUB: budget_mult scales the stand-ins' budget for this layer's picks only; 1 = the shared budget.)
 /// (DS4_FUSE_ROUTE, fuse_publish: for a one-token window the kernel's one block also publishes T and seq (publish_kernel's work) after its
 /// own request writes, so the separate publish launch is not made; a window of several tokens ignores it and launches publish_kernel.)
 /// (DS4_MASK_RESIDENT: mcost [nl][n] u32 (device), mcost_layer >= 0: each of the token's router picks off the card adds one to

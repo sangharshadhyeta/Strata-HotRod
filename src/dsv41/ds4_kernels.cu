@@ -1807,7 +1807,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             const float* __restrict__ pair_c, int* cap_rec,
                                                             const float* __restrict__ pair_err, MaskEvs* __restrict__ mev,
                                                             int mev_layer, bool mev_reset, unsigned* __restrict__ mcost,
-                                                            int mcost_layer, const PubTail pt) {
+                                                            int mcost_layer, const PubTail pt, float budget_mult) {
     __shared__ float sc[1024], bs[1024];
     __shared__ float bv[32];
     __shared__ int bi[32];
@@ -1926,7 +1926,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 // stand-in's relative output error) instead of the logit gap; the edge rule (rank floor - 1) keeps the gap
                 const float pe = pair_err != nullptr ? pair_err[(size_t) orig[r] * n + cand[c]] : -1.0f;
                 const float xr = pe >= 0.0f ? gap * pe : gap;   // (pe: the pair's error relative to its layer's mean - the gap's units kept)
-                const bool ok = r < sti->floor ? gap <= sti->edge : wk[r] * xr <= sti->budget;
+                const bool ok = r < sti->floor ? gap <= sti->edge : wk[r] * xr <= sti->budget * budget_mult;
                 if (!ok) continue;
                 atomicAdd(&sti->taken[r], 1ull);
                 rgap[r] = gap;
@@ -2559,7 +2559,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, int na2, Standin* standin, const PcieRoute* pc, const RouteMask* rmask,
                    float* pair_c, int* cap_rec, const float* pair_err, MaskEvs* mev, int mev_layer, bool mev_reset,
-                   unsigned* mcost, int mcost_layer, bool fuse_publish) {
+                   unsigned* mcost, int mcost_layer, bool fuse_publish, float budget_mult) {
 #if defined(STRATA_METAL)
     // selection only: the prefetch schedule (req) is published by the CUDA kernel, and is turned on separately here
     // (the Metal selection has no DS4_MASK: rmask is for the CUDA kernels only)
@@ -2583,7 +2583,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     strata_ds4_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                                            vl != 0 ? bias_vl : nullptr, vl, standin, pc != nullptr ? *pc : no_pcie,
                                            rmask != nullptr ? *rmask : no_mask, pair_c, cap_rec, pair_err, mev, mev_layer, mev_reset,
-                                           mcost, mcost_layer, pt);
+                                           mcost, mcost_layer, pt, budget_mult);
     if (req != nullptr && !pt.on) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, na2);
 }
 /// STRATA_STANDIN_LEARN: dst[e] = part[r][e] for the slot r the device's record names (sel[0]; -1: nothing copied), part the per-slot
