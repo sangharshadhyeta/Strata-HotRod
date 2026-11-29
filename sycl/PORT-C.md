@@ -69,7 +69,7 @@ Added after that run, also not yet run on an Intel card:
 - One change per pull request, with the card, the model file, prompt and decode tokens/s before and after, and whether
   the answers to a few checkable questions were right.
 
-Added by the prompt-reading port (docs/INTEL-PROMPT-PORT.md), not compiled and not run on an Intel GPU:
+Added by the prompt-reading port (docs/INTEL-PROMPT-PORT.md), compiled (the `strata` target links), not run on an Intel GPU:
 
 - prompt attention on the int8 DPAS (ESIMD), Battlemage, default on (`STRATA_PROMPT_ATTN_ESIMD=0` off; build option `STRATA_SYCL_I8_ESIMD`)
 - lane-cell score phase for prompt batches, Battlemage default (`STRATA_ATTN_LANECELL=0/1`)
@@ -81,5 +81,4 @@ Open work:
 
 - the int8 DPAS expert products (upstream esimd_moe, 2856a8045 .. c765c5f87), upstream PR #6567 (grouped and paired expert
   prompt paths; IQ2_XXS, IQ2_S or IQ1_M gate/up only) and the rest are listed in docs/INTEL-PROMPT-PORT.md as not ported
-- compile check of the prompt-reading port (paused: not built yet)
 - measuring the stand-ins and the learning on Intel; the opt-in switches above
