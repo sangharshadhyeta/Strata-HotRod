@@ -9,6 +9,7 @@
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn_xmx.hpp"
+#include "strata/kernels/qsa_prompt_attn_esimd.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -3293,6 +3294,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         (void) cc[dev];
         // SYCL: the mma.sync kernel below is not ported (upstream's Turing/sm_80 split - `turing` - does not
         // apply); its XMX port takes the same arguments
+        if (qsa_prompt_attn_esimd(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;   // Battlemage: the int8 DPAS (default; STRATA_PROMPT_ATTN_ESIMD=0 off)
         if (qsa_prompt_attn_xmx(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;
         return false;   // the caller takes the older kernel
     }
