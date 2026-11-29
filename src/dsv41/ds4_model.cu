@@ -1158,6 +1158,9 @@ struct Model::Impl {
     // masked set is the experts whose picks cost the most reads. d_mcost [nl][n_exp] u32 (trunk GPU): each decode pick off the card, counted
     // by route_publish; ml_cost (host, decayed) and ml_cost_last (the counter's value at the last fold) take its deltas in ml_fold_cost.
     bool mask_resident = false;
+    // DS4_MASK_FIRST (opt-in; unset: as now): the masked experts are the first to leave the RAM store (mask_low_push). DS4_MASK_POOL (opt-in, with
+    // DS4_MASK_RESIDENT; unset: as now): the learner's candidate pool is the first pool_n experts not masked yet by cost (ml_levels).
+    bool mask_first = false, mask_pool = false;
     unsigned* d_mcost = nullptr;
     std::vector<double> ml_cost;            // [nl][n_exp]
     std::vector<uint32_t> ml_cost_last;     // [nl][n_exp]
@@ -3950,6 +3953,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: DS4_MASK_RESIDENT: the old rule (no device memory for the cost counter)\n");
             }
         }
+        mask_pool = mask_resident && std::getenv("DS4_MASK_POOL") != nullptr && std::atoi(std::getenv("DS4_MASK_POOL")) != 0;
         if (learn) {
             ml_init();   // the saved scores (or none) and the levels they give now; the profile's counts seed the candidates
             host = ml_lv;
@@ -4036,6 +4040,7 @@ struct Model::Impl {
         mask_floor = mask_fl;
         mask_gate = floor_r;   // (the stand-ins' own floor, whatever DS4_MASK_FLOOR says)
         mask_edge = edge;
+        mask_first = std::getenv("DS4_MASK_FIRST") != nullptr && std::atoi(std::getenv("DS4_MASK_FIRST")) != 0;
         for (int il = 0; il < g.nl; ++il) L[(size_t) il].route_mask = dm + (size_t) il * ne;
         if (learn) {
             d_logit0 = l0;
@@ -4251,9 +4256,19 @@ struct Model::Impl {
                 std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return pr[a] < pr[b]; });
             }
             cand.clear();
-            for (int q = 0; q < pool_n; ++q)
-                if (nlv[(size_t) ord[(size_t) q]] == 0 && (!mask_resident || ex[ord[(size_t) q]] >= kMlMinAg))
-                    cand.push_back(ord[(size_t) q]);
+            if (mask_pool) {   // DS4_MASK_POOL: the first pool_n experts not masked yet, in the cost order (main's mlr_levels), not the first pool_n
+                int64_t pooled = 0;
+                for (int q = 0; q < ne && pooled < pool_n; ++q) {
+                    const int e = ord[(size_t) q];
+                    if (nlv[(size_t) e] != 0) continue;
+                    ++pooled;
+                    if (ex[e] >= kMlMinAg) cand.push_back(e);
+                }
+            } else {
+                for (int q = 0; q < pool_n; ++q)
+                    if (nlv[(size_t) ord[(size_t) q]] == 0 && (!mask_resident || ex[ord[(size_t) q]] >= kMlMinAg))
+                        cand.push_back(ord[(size_t) q]);
+            }
             std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return rate[(size_t) a] < rate[(size_t) b]; });
             for (int e : cand) {
                 if (masked >= per) break;
@@ -4270,6 +4285,16 @@ struct Model::Impl {
             }
         }
     }
+    // DS4_MASK_FIRST: the store's masked set by the level rule - a level 2 expert only under DS4_MASK_RESIDENT (the learner's rule; a fixed share and
+    // the old rule keep "every masked expert"). The learner's table (ml_lv) while it learns, else the fixed mask (mask_host). A no-op unless the
+    // setting is on, the mask is set and the store exists; called at each change of the levels and once the store is made (init_store).
+    void mask_low_push() {
+        if (!mask_first || !store || d_mask == nullptr) return;
+        const std::vector<uint8_t>& lv = mask_learn_on ? ml_lv : mask_host;
+        std::vector<uint8_t> low(lv.size(), 0);
+        for (size_t i = 0; i < lv.size(); ++i) low[i] = ((mask_resident ? (lv[i] == 2) : (lv[i] != 0))) ? 1 : 0;
+        store->set_mask_low(low, g.n_exp);
+    }
     // the levels for the table's (p, g); true when they changed
     bool ml_relevel() {
         std::vector<uint8_t> nlv;
@@ -4282,6 +4307,7 @@ struct Model::Impl {
                 ml_lv_down += nlv[i] < ml_lv[i];
             }
         ml_lv = std::move(nlv);
+        if (changed) mask_low_push();   // (DS4_MASK_FIRST: the store's masked set follows the levels)
         return changed;
     }
     // the levels to the device (the rows the router reads) and the Monitor's map: only the layers whose row differs from the device's
@@ -7708,6 +7734,7 @@ struct Model::Impl {
             return;
         }
         store = std::move(st);
+        mask_low_push();   // (DS4_MASK_FIRST: the masked set, now that the store exists; a no-op otherwise)
         if (store_watch_on()) {   // (the marks the watcher uses from here on, once)
             const uint64_t low = store_low_bytes();
             std::fprintf(stderr, "ds4: RAM store: gives back below %.1f GB available, takes back above %.1f GB\n", low / 1e9,

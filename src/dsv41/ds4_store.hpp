@@ -159,6 +159,21 @@ public:
         prio_[(size_t) layer][(size_t) e] = (double) dir * kPrioStep;
         prio_on_ = true;
     }
+    /// (DS4_MASK_FIRST) the masked experts, flat [layers][n_exp] (1 = masked by the model's rule; the store does not decide what is masked).
+    /// A masked expert is the first victim of the eviction (take_slot, the visible give-back), before any other: its place goes to an expert the
+    /// router still picks.  Called only when DS4_MASK_FIRST is on; never called otherwise, so the store's order is as it was.  Any thread.
+    void set_mask_low(const std::vector<uint8_t>& flat, int n_exp) {
+        std::lock_guard<std::mutex> lk(mu_);
+        mlow_.resize(geo_.size());
+        for (size_t l = 0; l < geo_.size(); ++l) {
+            mlow_[l].assign((size_t) geo_[l].n_exp, 0);
+            for (int e = 0; e < geo_[l].n_exp && e < n_exp; ++e) {
+                const size_t i = l * (size_t) n_exp + (size_t) e;
+                mlow_[l][(size_t) e] = i < flat.size() && flat[i] != 0 ? 1 : 0;
+            }
+        }
+        mlow_on_ = true;
+    }
     /// (DS4_STANDIN_BALANCE) the demand misses of each expert of `layer` so far (cumulative), copied into out (its size is the experts).
     void miss_counts(int layer, std::vector<uint32_t>& out) {
         out.clear();
@@ -580,7 +595,8 @@ private:
     static int vis_hash(int layer, int e) { return (int) (((unsigned) layer * 2654435761u + (unsigned) e * 40503u) >> 7) % 100; }
     static constexpr double kPrioStep = 1e12;   // (DS4_STANDIN_BALANCE: a priority class is larger than any tick or heat, so it orders the eviction first)
     double score(const Slot& sp) const {
-        const double b = prio_on_ ? prio_[(size_t) sp.layer][(size_t) sp.expert] : 0.0;
+        double b = prio_on_ ? prio_[(size_t) sp.layer][(size_t) sp.expert] : 0.0;
+        if (mlow_on_ && mlow_[(size_t) sp.layer][(size_t) sp.expert] != 0) b -= kPrioStep;   // (DS4_MASK_FIRST: a masked expert goes first)
         if (cfg_.policy == kLru) return (double) sp.tick + b;
         return (double) heat_[(size_t) sp.layer][(size_t) sp.expert] + 1e-9 * (double) sp.tick + b;
     }
@@ -768,6 +784,8 @@ private:
     std::vector<std::vector<uint32_t>> miss_n_;   // [layer][e]: demand misses (begin), cumulative
     std::vector<std::vector<double>> prio_;       // [layer][e]: the eviction bias (set_prio); sized on first use
     bool prio_on_ = false;
+    std::vector<std::vector<uint8_t>> mlow_;      // [layer][e]: DS4_MASK_FIRST's masked experts (set_mask_low); sized on first use
+    bool mlow_on_ = false;
     std::vector<uint64_t> hits_in_layer_;
     uint64_t clock_ = 0;
     std::atomic<uint64_t> now_pos_{0};   // (DS4_STORE_PROTECT) the decode position now, set by the serve thread
