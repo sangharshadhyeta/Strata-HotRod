@@ -998,10 +998,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_executable(ds4_tune_selftest tests/dsv41/ds4_tune_selftest.cpp)
       target_include_directories(ds4_tune_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
       target_compile_features(ds4_tune_selftest PRIVATE cxx_std_17)
+<<<<<<< HEAD
       # S14: a request's own stand-in strictness - the clamping and the apply / restore on built-in cases (the same run as DS4_STANDIN_REQ_SELFTEST=2)
       add_executable(ds4_standin_req_selftest tests/dsv41/ds4_standin_req_selftest.cpp)
       target_include_directories(ds4_standin_req_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
       target_compile_features(ds4_standin_req_selftest PRIVATE cxx_std_17)
+=======
+      # DS4_ROLLBACK (opt-in stand-in rollback, docs/ROLLBACK-ds.md): the restore-point ring, the choice of point and the hold-back on synthetic positions (the same run as DS4_RB_SELFTEST=2)
+      add_executable(ds4_rollback_selftest tests/dsv41/ds4_rollback_selftest.cpp)
+      target_include_directories(ds4_rollback_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41)
+      target_compile_features(ds4_rollback_selftest PRIVATE cxx_std_17)
+>>>>>>> ds-rb
       # the learned look-ahead (ds4_lalearn.cu) on synthetic routers: a GPU, no model; built, not run by the build (not a ctest)
       if(STRATA_ENABLE_CUDA)
         add_executable(ds4_lalearn_test tests/dsv41/lalearn_test.cu src/dsv41/ds4_lalearn.cu)

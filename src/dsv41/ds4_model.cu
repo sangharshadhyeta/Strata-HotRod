@@ -28,6 +28,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "ds4_standin_tune.hpp"
+#include "ds4_rollback.hpp"
 #include "ds4_layer_rule.hpp"
 #include "ds4_subfit.hpp"
 #include "ds4_standin_pool.hpp"
@@ -1397,6 +1398,11 @@ struct Model::Impl {
                                       // server said the prompt's shared start - system prompt and tools - ends: another
                                       // agent behind the same start goes back to it)
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
+    // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the restore points of the request being decoded (host RAM; empty and unused when off)
+    bool rb_armed = false;            // rollback_arm accepted: the serve loop takes points and rewinds on a brake
+    rb::Ring<Check> rb_ring;
+    size_t rb_bytes = 0;              // one point's bytes (check_bytes at the arm)
+    bool tune_req_open = false;       // (rollback only) the tuner's request is open: begun at the first decode step after request_begin, not at every position jump
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
     // DS4_PLACE_BY_MISS: per trunk layer, this run's routed picks and non-skippable misses (the picks the CPU lane computes:
     // not in VRAM, not skipped), relaxed atomics, counted only when pl_on.  pl_w: the weights this run places by (the
@@ -8285,6 +8291,7 @@ struct Model::Impl {
     //   and from the second measured request the margin in use is the second-largest drop; the file keeps the largest it saw
     // Then the guard, then the reference for the next request (available and free given-back RAM, after the guard).
     void request_begin() {
+        tune_req_open = false;   // (DS4_ROLLBACK: the tuner's next request begins at the next decode step)
         pf_chunks = pf_picks = pf_saved = pf_kept = 0;   // (STRATA_PREFILL_STANDIN: a request stopped in its prompt never reported)
         if (!store || !store_watch_on()) return;
         const uint64_t avail0 = ram_avail();
@@ -8752,6 +8759,11 @@ struct Model::Impl {
     void checkpoint(int slot) {
         Check& c = ck[slot & (kChecks - 1)];
         c.pos = pos;
+        (void) check_capture(c);
+    }
+    // the layers' window rings and compressors' partial groups at the current position into `c` (its pos is the caller's); false when a copy failed
+    bool check_capture(Check& c) {
+        bool ok = true;
         c.win.resize(L.size());
         c.comp.resize(L.size() * 2);
         for (size_t i = 0; i < L.size(); ++i) {
@@ -8759,19 +8771,20 @@ struct Model::Impl {
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
             c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
+            ok = cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st) == cudaSuccess && ok;
             if (l.c_kv) {
                 c.comp[2 * i].resize((size_t) l.ratio * g.hd);
                 c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
+                ok = cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess && ok;
+                ok = cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
+                                     cudaMemcpyDeviceToHost, d.st) == cudaSuccess && ok;
             }
         }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            ok = cudaStreamSynchronize(d.st) == cudaSuccess && ok;
         }
+        return ok;
     }
 
     // the checkpoint at or before position limit (the state's tokens agree with a new prompt up to there), or -1
@@ -8813,26 +8826,33 @@ struct Model::Impl {
         return n;
     }
 
-    bool restore(int64_t limit) {
-        const int b = best_check(limit);
-        if (b < 0) return false;
-        const Check& c = ck[b];
+    // `c`'s window rings and partial groups back into the layers (every member of a group); false when a copy failed
+    bool check_apply(const Check& c) {
+        bool ok = true;
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                ok = cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st) == cudaSuccess && ok;
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    ok = cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st) == cudaSuccess && ok;
+                    ok = cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                         cudaMemcpyHostToDevice, d.st) == cudaSuccess && ok;
                 }
             }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            ok = cudaStreamSynchronize(d.st) == cudaSuccess && ok;
         }
+        return ok;
+    }
+
+    bool restore(int64_t limit) {
+        const int b = best_check(limit);
+        if (b < 0) return false;
+        const Check& c = ck[b];
+        (void) check_apply(c);
         pos = c.pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
@@ -8840,6 +8860,93 @@ struct Model::Impl {
         for (Check& o2 : ck)   // a later checkpoint saw tokens the state no longer has
             if (o2.pos > pos) o2.pos = -1;
         return true;
+    }
+
+    // ---- DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): restore points of the request being decoded, and the rewind on a stand-in brake.
+    // A restore point is the state a decode token leaves that cannot be rewritten by position: every layer's window ring (the DSpark
+    // blocks' included) and the compressors' partial groups (a Check, the checkpoint machinery's copy), with the position; the tokens and
+    // the Engram history (toks, ctoks) are cut by position, the compressed KV and the index keys of the source layers are written again by the
+    // positions decoded after the point (as restore() relies on), and the sampler keeps no state of its own (seed and counter, held by the
+    // caller).  Host RAM only.  Everything below is untouched while rb_armed is false.
+    // Arms the switch for this process: false with the reason when the engine cannot honour it (nothing is allocated then).
+    bool rollback_arm(std::string& why) {
+        if (!tune_on) why = "the stand-in re-check and its tuner are off (STRATA_FRAGILE_RECHECK, STRATA_ROUTE_BUDGET_AUTO), so nothing brakes";
+        else if (!tune.brake_enabled()) why = "the tuner's per-request brake is off (STRATA_FRAGILE_BRAKE=0), so nothing brakes";
+        else if (L.empty() || devs.empty()) why = "the engine holds no layers";
+        else {
+            rb_bytes = check_bytes();
+            tune.set_rollback(true);
+            rb_armed = true;
+            return true;
+        }
+        return false;
+    }
+    size_t rollback_point_bytes() const { return rb_bytes; }
+    // a request's decode start: the points of the request before are dropped
+    void rollback_begin() {
+        if (rb_armed) rb_ring.clear();
+    }
+    // a restore point is due: the request has none, or `tag` tokens were emitted and the next one's step has come
+    bool rollback_due(int64_t tag) const { return rb_armed && rb_ring.due(tag); }
+    // takes a restore point at the current position: `tag` = the tokens the caller emitted before the token it resumes with.  False (err) when
+    // the state cannot be copied exactly: the request then runs on without a point.
+    bool rollback_point(int64_t tag, std::string& err) {
+        if (!rb_armed) return false;
+        if ((int64_t) toks.size() != pos || (int64_t) ctoks.size() != pos) {
+            err = "the state's tokens do not match its position";
+            return false;
+        }
+        rb::Point<Check> pt;
+        pt.tag = tag;
+        pt.pos = pos;
+        pt.payload.pos = pos;
+        if (!check_capture(pt.payload)) {
+            err = std::string("the state could not be copied: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        rb_ring.add(std::move(pt));
+        return true;
+    }
+    // the evidence of a brake that happened since the last call (the tuner's), false when none
+    bool rollback_brake(int64_t& first, int64_t& last, float& old_b, float& new_b) {
+        if (!rb_armed) return false;
+        long long f = -1, l = -1;
+        if (!tune.take_brake(f, l, old_b, new_b)) return false;
+        first = (int64_t) f;
+        last = (int64_t) l;
+        return true;
+    }
+    // Puts the state back to a restore point before the brake's first flip (rb::Ring::pick: the newest one at or before it whose output the
+    // client has not received, tag >= min_tag).  Returns 1 rewound (tag, from_pos, to_pos set), 0 no point to go back to (nothing changed),
+    // -1 the copy back failed (err): the state is not usable and the caller ends the request and drops the conversation.
+    int rollback_rewind(int64_t first_flip_pos, int64_t min_tag, int64_t& tag, int64_t& from_pos, int64_t& to_pos, std::string& err) {
+        if (!rb_armed) return 0;
+        const rb::Point<Check>* pt = rb_ring.pick(first_flip_pos, min_tag);
+        if (pt == nullptr) return 0;
+        const int64_t ptag = pt->tag, ppos = pt->pos;
+        if ((int64_t) toks.size() < ppos || (int64_t) ctoks.size() < ppos || ppos > pos) {
+            err = "the restore point is past the state";
+            return 0;
+        }
+        if (!check_apply(pt->payload)) {
+            err = std::string("the restore point could not be put back: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        from_pos = pos;
+        pos = ppos;
+        toks.resize((size_t) pos);
+        ctoks.resize((size_t) pos);
+        slot_held = false;
+        for (Check& o2 : ck)   // a later checkpoint saw tokens the state no longer has
+            if (o2.pos > pos) o2.pos = -1;
+        rb_ring.rewound_to(ptag);   // (pt is not used after this)
+        tune.rollback_reset();
+        tune_last_pos = pos;
+        fr_prev = 0;           // (the re-check study: the token before the point's is not the one just before the next)
+        fr_prev_flip = 0;
+        tag = ptag;
+        to_pos = pos;
+        return 1;
     }
 
     // ---- the kept conversations (a slot): the state out of the model and back, through a file or a host buffer.
@@ -13781,7 +13888,12 @@ struct Model::Impl {
         const bool mlr = mask_learn_on && !req_loose;   // (S14: nor the mask learner)
         const bool lrn_ok = learn_on && !req_loose;     // (S14: nor the pair learner / the substitute fit)
         if (tu) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
-            if (p0 != tune_last_pos) tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
+            // (DS4_ROLLBACK: the request is the server's - request_begin() - so a spec round's position jump or a rewind does not begin a new one,
+            //  which would give the tighter budget back; off: a request starts when this step does not follow the last decode step, as before)
+            if (rb_armed ? !tune_req_open : p0 != tune_last_pos) {
+                tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
+                tune_req_open = true;
+            }
             const float b = tune.budget_for_next_token();
             fr_k = tune.k();
             if (tune.mask_testing()) mask_test_arm(tune.arm());   // (DS4_MASK=learn: this arm's levels, when the arm changes)
@@ -13802,6 +13914,7 @@ struct Model::Impl {
             const float& risk;
             const bool& flipped;
             const bool& explore;
+            const int64_t p0;   // the state position this token was fed at (DS4_ROLLBACK's flip positions)
             ~Report() {
                 m->lr.tick();   // (Q4: the copies' line every 1024 decode steps, the skip counts' halving and save every 4096; off: nothing)
                 if (m->ws_on && ++m->ws_steps % 1024 == 0 && m->d_standin != nullptr) {   // (Q7) one line per 1024 decode steps
@@ -13813,10 +13926,11 @@ struct Model::Impl {
                 }
                 if (!tu) return;
                 m->tune_last_pos = m->pos;
+                if (m->rb_armed) m->tune.token_pos((long long) p0);
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);
             }
-        } report{this, tu, t_step, rc, gap, rk, flipped, explore_cut};
+        } report{this, tu, t_step, rc, gap, rk, flipped, explore_cut, p0};
         // (the record needs no reset: this pass's router writes every trunk layer's entry - its first stand-in, or -1 - 6 Nov review)
         if (sf_on && ++sf_windows % ds4sf::kReportEvery == 0) subfit_report();
         if (lrn_ok) learn_pass = 1;   // this pass keeps each layer's per-slot down outputs in its own slice (gg::moe_part_override)
@@ -16992,6 +17106,15 @@ void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err) { return p_->slot_save(out, err); }
+bool Model::rollback_arm(std::string& why) { return p_->rollback_arm(why); }
+size_t Model::rollback_point_bytes() const { return p_->rollback_point_bytes(); }
+void Model::rollback_begin() { p_->rollback_begin(); }
+bool Model::rollback_due(int64_t tag) const { return p_->rollback_due(tag); }
+bool Model::rollback_point(int64_t tag, std::string& err) { return p_->rollback_point(tag, err); }
+bool Model::rollback_brake(int64_t& first, int64_t& last, float& old_b, float& new_b) { return p_->rollback_brake(first, last, old_b, new_b); }
+int Model::rollback_rewind(int64_t first_flip_pos, int64_t min_tag, int64_t& tag, int64_t& from_pos, int64_t& to_pos, std::string& err) {
+    return p_->rollback_rewind(first_flip_pos, min_tag, tag, from_pos, to_pos, err);
+}
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
     return p_->slot_load(data, bytes, n_pos, err);
 }

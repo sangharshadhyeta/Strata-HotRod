@@ -185,6 +185,21 @@ public:
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix).
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err);
+    /// DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md).  On a stand-in brake the serve loop rewinds the request to a restore point before the first
+    /// flip and decodes on with the tighter budget.  A restore point holds every layer's window ring (the DSpark blocks' included) and the
+    /// compressors' partial groups, in host RAM; the tokens, the Engram history and the compressed KV / index keys are cut or rewritten by position.
+    /// rollback_arm: false with the reason (one line for the log) when the engine cannot honour it; nothing is allocated then, and every call
+    /// below does nothing while it is not armed.  rollback_begin: a request's decode start.  rollback_due / rollback_point: a point at the current
+    /// position, `tag` = the tokens the caller emitted before the one it resumes with.  rollback_brake: the evidence of a brake since the last call
+    /// (the first and last flip's state position, the budget before and after).  rollback_rewind: 1 rewound to the newest point at or before
+    /// `first_flip_pos` whose tag >= min_tag (the output the client has not got), 0 no such point (nothing changed), -1 the state is lost.
+    bool rollback_arm(std::string& why);
+    size_t rollback_point_bytes() const;
+    void rollback_begin();
+    bool rollback_due(int64_t tag) const;
+    bool rollback_point(int64_t tag, std::string& err);
+    bool rollback_brake(int64_t& first, int64_t& last, float& old_b, float& new_b);
+    int rollback_rewind(int64_t first_flip_pos, int64_t min_tag, int64_t& tag, int64_t& from_pos, int64_t& to_pos, std::string& err);
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
