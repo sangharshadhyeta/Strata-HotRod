@@ -325,6 +325,18 @@ struct PubTail {
     unsigned seq = 0;
     int na0 = 0, na1 = 0, na2 = 0;
 };
+/// Q1 (DS4_SUBFIT): the per-pair fit's route-side tables.  fit [n][n] int16 (this layer's slice: true expert e, stand-in s -> fit slot, -1 none;
+/// read only where pair_c is, so not in observe mode); slot [kPicks] (written: the fit slot of each pick of the decode token, -1 none - the
+/// combine reads it); xbank [dim] (written: the token's layer input, kept for the learner's sample); cnt (device, +1 per corrected pick).
+/// A pick with a fit slot keeps its own weight (the fit's scalar is applied in the combine); every other pick is as before.
+struct SubfitRoute {
+    const short* fit = nullptr;
+    int* slot = nullptr;
+    float* xbank = nullptr;
+    unsigned long long* cnt = nullptr;
+};
+/// Q1: z[m] = sum_j A[m][j] x[j] (A fp16, r rows of dim) when any of the k picks has a fit slot (slot[i] >= 0); else nothing is done.
+void subfit_z(const float* x, const unsigned short* A, const int* slot, int k, int dim, int r, float* z, cudaStream_t s);
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
@@ -334,7 +346,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const PcieRoute* pc = nullptr, const RouteMask* rmask = nullptr,
                    float* pair_c = nullptr, int* cap_rec = nullptr,
                    const float* pair_err = nullptr, MaskEvs* mev = nullptr, int mev_layer = 0, bool mev_reset = false,
-                   unsigned* mcost = nullptr, int mcost_layer = -1, bool fuse_publish = false);
+                   unsigned* mcost = nullptr, int mcost_layer = -1, bool fuse_publish = false,
+                   const SubfitRoute* sfr = nullptr);
 /// (DS4_FUSE_ROUTE, fuse_publish: for a one-token window the kernel's one block also publishes T and seq (publish_kernel's work) after its
 /// own request writes, so the separate publish launch is not made; a window of several tokens ignores it and launches publish_kernel.)
 /// (DS4_MASK_RESIDENT: mcost [nl][n] u32 (device), mcost_layer >= 0: each of the token's router picks off the card adds one to
