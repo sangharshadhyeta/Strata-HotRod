@@ -1329,6 +1329,7 @@ struct Model::Impl {
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
+    int* d_pen_hist = nullptr;        // on the head device: a request's penalty window (penalty::kWindowCap ints), copied per pick only when a penalty is on
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
@@ -2463,6 +2464,11 @@ struct Model::Impl {
 
     ~Impl() {
         pf_report();   // (STRATA_PREFILL_STANDIN: a run without request_end)
+        if (d_pen_hist != nullptr) {   // the penalty window's buffer (only ever allocated on the head device)
+            cudaSetDevice(devs[(size_t) head_dev].id);
+            cudaFree(d_pen_hist);
+            d_pen_hist = nullptr;
+        }
         if (d_standin != nullptr) {   // the stand-ins' counts by rank, before the devices go
             cudaSetDevice(devs[(size_t) L[0].dev].id);
             Standin h{};
@@ -16799,7 +16805,8 @@ struct Model::Impl {
         return true;
     }
 
-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
+               const penalty::Params* pen = nullptr, const int32_t* window = nullptr) {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         strata::dsv41k::SamplerParams sp;
@@ -16810,7 +16817,25 @@ struct Model::Impl {
         sp.min_p = min_p;
         sp.seed = seed;
         sp.counter = counter;
-        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, nullptr, 0,
+        const int* hist = nullptr;   // the penalty window on the device; null = no penalties (the plain launch, as before)
+        int hist_n = 0;
+        if (pen != nullptr && pen->active() && window != nullptr) {
+            // the request's window goes to the device for this pick only (last_n int32s, -1 padded at the front);
+            // the same kernels apply it to the sampled and to the greedy pick, before the filters
+            hist_n = pen->last_n;
+            if (d_pen_hist == nullptr &&
+                cudaMalloc(&d_pen_hist, (size_t) penalty::kWindowCap * sizeof(int32_t)) != cudaSuccess) {
+                std::fprintf(stderr, "ds4: the penalty window's device buffer could not be allocated\n");
+                std::exit(1);
+            }
+            cudaMemcpyAsync(d_pen_hist, window, (size_t) hist_n * sizeof(int32_t), cudaMemcpyHostToDevice, d.st);
+            sp.penalty_last_n = hist_n;
+            sp.penalty_repeat = pen->repeat;
+            sp.penalty_freq = pen->freq;
+            sp.penalty_present = pen->present;
+            hist = d_pen_hist;
+        }
+        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, hist, hist_n,
                                        sp, d.tok, d.st);
         int t = -1;
 #if defined(STRATA_METAL)
@@ -17070,8 +17095,9 @@ void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::m
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_prompt_exact(bool on) { p_->pf_exact = on; }
 bool Model::cancelled() const { return p_->halted; }
-int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
-    return p_->sample(t, tp, tk, mp, seed, counter);
+int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, const penalty::Params* pen,
+                  const int32_t* window) {
+    return p_->sample(t, tp, tk, mp, seed, counter, pen, window);
 }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
 int Model::image_token() const { return p_->img_tok; }
