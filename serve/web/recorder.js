@@ -215,7 +215,10 @@
         const x0 = xi(i) - pps, x1 = xi(j), w = x1 - x0;
         ctx.fillStyle = p === 1 ? C.bandTeal : C.bandRed;
         ctx.fillRect(x0, yTop - 12 * sc, w, ph + 24 * sc);
-        if (w > 64 * sc) { ctx.fillStyle = p === 1 ? C.teal : C.red; ctx.globalAlpha = .9; ctx.fillText(p === 1 ? "READING" : "GENERATING", x0 + 6, yTop - 9 * sc); ctx.globalAlpha = 1; }
+        const word = p === 1 ? "READING" : "GENERATING", lw = ctx.measureText(word).width, vis0 = Math.max(x0, plotL);
+        let lx = vis0 + 6;                                   // the word keeps to the left of what is visible of its band...
+        if (lx + lw > x1 - 4) lx = x1 - 4 - lw;              // ...and leaves with the band's end, never jumping ahead of it
+        if (x1 - vis0 > lw * 0.5 && lx > x0 + 2) { ctx.fillStyle = p === 1 ? C.teal : C.red; ctx.globalAlpha = .9; ctx.fillText(word, lx, yTop - 9 * sc); ctx.globalAlpha = 1; }
       }
       i = j + 1;
     }
@@ -242,8 +245,17 @@
     }
     ctx.restore();
     // the scales on the paper's left: decode (the red pen's), and the clock under the paper
-    ctx.font = `400 ${15 * sc}px ${DISPLAY}`; ctx.textBaseline = "middle"; ctx.textAlign = "right"; ctx.fillStyle = C.red;
-    for (let i = 0; i <= 4; i += 2) ctx.fillText(String(+(S.dMax * i / 4).toFixed(1)), plotL - 6, yBot - (ph * i) / 4);
+    {
+      const fs = 15 * sc, capH = 0.7 * fs;                   // the digits' own height: their centre sits on the grid line
+      ctx.font = `400 ${fs}px ${DISPLAY}`; ctx.textBaseline = "alphabetic"; ctx.textAlign = "right"; ctx.fillStyle = C.red;
+      ctx.strokeStyle = C.red; ctx.lineWidth = 1.2; ctx.globalAlpha = .75;
+      for (let i = 0; i <= 4; i++) {
+        const y = Math.round(yBot - (ph * i) / 4) + .5;
+        ctx.beginPath(); ctx.moveTo(plotL - (i % 2 ? 4 : 7) * sc, y); ctx.lineTo(plotL, y); ctx.stroke();    // a tick at every quarter, longer at the numbered ones
+      }
+      ctx.globalAlpha = 1;
+      for (let i = 0; i <= 4; i += 2) ctx.fillText(String(+(S.dMax * i / 4).toFixed(1)), plotL - 11 * sc, Math.round(yBot - (ph * i) / 4) + capH / 2);
+    }
     ctx.font = `500 ${9.5 * sc}px ${MONO}`; ctx.fillStyle = C.text; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
     for (let k = 0; k <= 5; k++) {
       const t = Math.floor(now / 10000) * 10000 - k * 20000, x = xc - ((now - t) / 1000) * pps;
