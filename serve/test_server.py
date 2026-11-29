@@ -23,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service,
+                          PP_DONE_TAIL, RB_MARK_S, Service, rb_apply, rb_rate, rb_state,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
@@ -1615,6 +1615,46 @@ class ToolArguments(unittest.TestCase):
                 m = anthropic_to_messages({"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": [
                     {"type": "tool_use", "id": "t", "name": "f", "input": bad}]}]})[0]
                 self.assertIn("arguments", m[1]["tool_calls"][0]["function"]["arguments"])
+
+
+class RollbackMonitor(unittest.TestCase):
+    """DS4_ROLLBACK as the Monitor sees it: held-back tokens are decoding (not reading), a rewind shows as itself and then as redoing until the
+    request is back where it was, and the speed is the engine's own production rate, not the bursts the hold-back sends."""
+
+    def test_nothing_before_the_first_line(self):
+        self.assertEqual(rb_state(None, 10.0), 0)
+        self.assertIsNone(rb_rate(None, 10.0))
+        self.assertIsNone(rb_apply(None, "T 5", 1.0))          # not an RB line: nothing is made of it
+
+    def test_tokens_then_a_rewind(self):
+        rb = None
+        for k in range(1, 31):                                  # 30 tokens, 2 per second, all held back
+            rb = rb_apply(rb, f"RB T {k} {k}", 100.0 + k * 0.5)
+        self.assertEqual((rb["produced"], rb["held"], rb["steps"]), (30, 30, 30))
+        self.assertEqual(rb_state(rb, 116.0), 0)               # decoding normally
+        self.assertAlmostEqual(rb_rate(rb, 115.0), 2.0, places=1)
+        rb = rb_apply(rb, "RB R 12 18 1", 116.0)               # back to 18: 12 tokens are redone
+        self.assertEqual((rb["produced"], rb["rewinds"], rb["discarded"], rb["target"]), (18, 1, 12, 30))
+        self.assertEqual(rb_state(rb, 116.0 + RB_MARK_S - 0.1), 2)      # the rewind itself
+        self.assertEqual(rb_state(rb, 116.0 + RB_MARK_S + 0.1), 1)      # redoing
+        for k in range(19, 31):
+            rb = rb_apply(rb, f"RB T {k} {k}", 117.0 + (k - 18) * 0.5)
+        self.assertEqual(rb["steps"], 42)                       # the redone tokens count as decoded
+        self.assertEqual(rb_state(rb, 124.0), 0)               # caught up again: back at 30, and the mark has passed
+        rb = rb_apply(rb, "RB R 5 25 2", 130.0)                # a second rewind
+        self.assertEqual((rb["rewinds"], rb["discarded"], rb["target"]), (2, 17, 30))
+
+    def test_bad_lines_change_nothing(self):
+        rb = rb_apply(None, "RB T 3 3", 1.0)
+        before = (rb["produced"], rb["rewinds"], rb["steps"])
+        for bad in ("RB", "RB T x y", "RB R 1", "RB Z 1 2 3", "RB R a b c"):
+            rb = rb_apply(rb, bad, 2.0)
+        self.assertEqual((rb["produced"], rb["rewinds"], rb["steps"]), before)
+
+    def test_old_readings_do_not_make_a_rate(self):
+        rb = rb_apply(None, "RB T 1 1", 1.0)
+        rb = rb_apply(rb, "RB T 2 2", 1.5)
+        self.assertEqual(rb_rate(rb, 100.0), None)             # both are older than the window
 
 
 class SamplingKeys(unittest.TestCase):

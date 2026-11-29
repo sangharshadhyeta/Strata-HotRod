@@ -1076,6 +1076,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             rb_hold.push(t);
             int out_t = 0;
             while (rb_hold.next_ready(out_t)) std::printf("T %d\n", out_t);
+            // (the Monitor's view: this token exists but may be held back, so the server could not tell reading from decoding, nor the engine's
+            //  own speed from the bursts the hold-back makes: produced = tokens in this request now, held = the ones not sent yet)
+            std::printf("RB T %lld %lld\n", (long long) rb_hold.emitted(), (long long) (rb_hold.emitted() - rb_hold.released()));
         };
         for (;;) {
             if (in.stop.load()) {
@@ -1162,6 +1165,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                      "%lld..%lld), budget %.3f -> %.3f\n",
                                              dropped, (long long) rto, (long long) rfrom, (long long) rto, (long long) bf, (long long) bl,
                                              (double) bo, (double) bn);
+                                // (the Monitor's view: the rewind itself, with how many tokens are redone and the position the request is back at)
+                                std::printf("RB R %lld %lld %d\n", dropped, (long long) rtag, rb_rewinds);
+                                std::fflush(stdout);
                                 continue;   // (the loop's top sends the point's token again)
                             }
                             if (rr < 0) {

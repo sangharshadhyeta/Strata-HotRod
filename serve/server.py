@@ -287,6 +287,55 @@ CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > co
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
+
+# ---- DS4_ROLLBACK as the Monitor sees it.  The engine holds the newest tokens back (they may be rewound), so the server hears of them first
+# from `RB T <produced> <held>` lines and of a rewind from `RB R <dropped> <produced_after> <rewinds>`.
+RB_MARK_S = 2.0          # how long a rewind shows as the rewind itself (the telemetry samples once a second)
+RB_RATE_WINDOW_S = 6.0   # the engine's production speed is read over this long
+
+
+def rb_apply(rb, line, now):
+    """The state after one `RB ...` line (rb is None before the first one).  Unreadable lines change nothing."""
+    f = line.split()
+    if len(f) < 2 or f[0] != "RB":
+        return rb
+    if rb is None:
+        rb = {"produced": 0, "held": 0, "steps": 0, "rewinds": 0, "discarded": 0, "target": 0, "rewound_at": None,
+              "samples": collections.deque(maxlen=128)}
+    try:
+        if f[1] == "T" and len(f) >= 4:
+            rb["produced"], rb["held"] = int(f[2]), int(f[3])
+            rb["steps"] += 1                                   # every token the engine decodes, redone ones included
+            rb["samples"].append((now, rb["steps"]))
+        elif f[1] == "R" and len(f) >= 5:
+            dropped, after, n = int(f[2]), int(f[3]), int(f[4])
+            rb["target"] = max(rb["target"], after + dropped)  # the request is caught up again when it is back here
+            rb["produced"], rb["rewinds"], rb["discarded"] = after, n, rb["discarded"] + dropped
+            rb["rewound_at"] = now
+    except ValueError:
+        pass
+    return rb
+
+
+def rb_rate(rb, now):
+    """The engine's own decode speed (tokens it decoded per second, redone ones included), or None without two readings in the window."""
+    if not rb:
+        return None
+    recent = [(t, n) for t, n in rb["samples"] if now - t <= RB_RATE_WINDOW_S]
+    if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.5:
+        return 0.0 if recent else None
+    return max(0.0, (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0]))
+
+
+def rb_state(rb, now):
+    """0 nothing special, 1 redoing the tokens a rewind discarded, 2 the rewind itself (for RB_MARK_S)."""
+    if not rb:
+        return 0
+    if rb["rewound_at"] is not None and now - rb["rewound_at"] < RB_MARK_S:
+        return 2
+    return 1 if rb["produced"] < rb["target"] else 0
+
+
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 # #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
@@ -1110,6 +1159,7 @@ class StrataEngine:
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
+        self.rb = None                   # DS4_ROLLBACK progress (RB lines) of the running request, else None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
@@ -2404,6 +2454,7 @@ class StrataEngine:
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
+        self.rb = None
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
         # flush), read here before the token is yielded, so whoever takes the token finds its line in
         # lp_lines.  Not asked for = the deque stays empty and nothing on this path changes.
@@ -2494,6 +2545,11 @@ class StrataEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
+                    yield None
+                elif line.startswith("RB "):              # DS4_ROLLBACK: a produced (maybe held) token, or a rewind: the Monitor's view
+                    self.rb = rb_apply(self.rb, line, time.monotonic())
+                    if cancel.is_set():
+                        return
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
@@ -5196,7 +5252,8 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(),
+                                                    "rb": self._rb_state()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -5205,9 +5262,24 @@ class Service:
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
 
+    def _rb_active(self):
+        """DS4_ROLLBACK: the running request has produced tokens the hold-back has not sent yet (so it is decoding, not reading)."""
+        rb = getattr(self.engine, "rb", None)
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+        return bool(busy and rb and rb["produced"] > 0)
+
+    def _rb_state(self):
+        """The telemetry's `rb` series: 0, 1 redoing, 2 the rewind itself."""
+        return rb_state(getattr(self.engine, "rb", None), time.monotonic()) if self._rb_active() else 0
+
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
-        the sum of theirs."""
+        the sum of theirs.  A request with rollback on: the engine's own production speed (the held-back output arrives in bursts)."""
+        if self._rb_active():
+            r = rb_rate(getattr(self.engine, "rb", None), time.monotonic())
+            if r is not None:
+                return r
         with self.status_lock:
             many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
         if many:
@@ -5239,6 +5311,8 @@ class Service:
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+        if reading and self._rb_active():
+            reading = False                                  # DS4_ROLLBACK: the first tokens exist, they are only held back
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def begin_request(self, path, req):
@@ -5294,7 +5368,8 @@ class Service:
             totals = dict(self.totals)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
-        if s.get("busy") and s.get("first_token") is None:
+        rb_now = self._rb_active()
+        if s.get("busy") and s.get("first_token") is None and not rb_now:
             state = "reading"
         elif s.get("busy"):
             state = "generating"
@@ -5311,6 +5386,10 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+        if rb_now:                                       # DS4_ROLLBACK: what the engine has decoded, the rewinds so far, the state
+            rb = self.engine.rb
+            live["generated"] = rb["produced"]
+            live["rollback"] = {"state": self._rb_state(), "rewinds": rb["rewinds"], "discarded": rb["discarded"], "held": rb["held"]}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -5773,7 +5852,11 @@ class Service:
         with self.status_lock:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
-        if s.get("first_token") is None:
+        if s.get("first_token") is None and getattr(self.engine, "rb", None) and self.engine.rb["produced"] > 0:
+            rb = self.engine.rb                                # DS4_ROLLBACK: decoding, the newest tokens held back
+            print(f"[strata] decoding (rollback on): {rb['produced']} tokens made, {rb['held']} held back, {rb['rewinds']} rewinds, "
+                  f"{el:.0f} s", flush=True)
+        elif s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)

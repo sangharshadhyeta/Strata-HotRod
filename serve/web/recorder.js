@@ -21,7 +21,7 @@
   root.innerHTML = `
     <div class="rec__head">
       <span class="card-title">Throughput</span>
-      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating</span>
+      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span></span>
     </div>
     <div class="rec__body">
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
@@ -35,7 +35,7 @@
   let ctx = canvas.getContext("2d");                                      // (swapped for an offscreen one while a cached layer is painted)
 
   // ------------------------------------------------------------------ the data: the poll's histories
-  const S = {decode: [], prefill: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
+  const S = {decode: [], prefill: [], rb: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
   const peak = (a) => a.reduce((m, x) => (x > m ? x : m), 0);
   const num = (a) => (a || []).map((x) => (x == null || !isFinite(x) ? 0 : x));
   const lead = (id) => { const e = $(id); return e && e.firstChild && e.firstChild.nodeValue ? e.firstChild.nodeValue : "–"; };
@@ -70,6 +70,7 @@
     const prevD = S.decode, nowT = performance.now();
     S.decode = num(h && h.tok_s);
     S.prefill = num(h && h.prefill_tok_s_mean);
+    S.rb = num(h && h.rb);                                                   // DS4_ROLLBACK: 0 nothing, 1 redoing, 2 the rewind
     const k = arrived(prevD, S.decode, Math.round((nowT - S.pollT) / 1000));
     if (S.headT == null || k < 0) S.headT = nowT;                          // the clock of the newest sample
     else {
@@ -86,6 +87,10 @@
     $("rec-prefill").textContent = lead("mv-prefill");
     $("rec-decode-cap").textContent = cap("ms-speed");
     $("rec-prefill-cap").textContent = cap("ms-prefill");
+    const anyRb = S.rb.some((v) => v > 0);                                    // the legend entry shows only once rollback has acted in this window
+    for (const el of root.querySelectorAll(".rec__sw--redo, .rec__redo")) el.hidden = !anyRb;
+    const rbk = live && live.rollback;                                        // what the engine is doing now, in words, under the decode figure
+    if (rbk && rbk.rewinds > 0) $("rec-decode-cap").textContent = (rbk.state === 2 ? "rewound" : rbk.state === 1 ? "redoing" : "decoding") + `, ${rbk.rewinds} rewind${rbk.rewinds === 1 ? "" : "s"}`;
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
     root.dataset.state = live.state;
     if (eng) {
@@ -128,7 +133,8 @@
   let C = null;
   const colours = () => {
     C = {red: css("--rec-red"), teal: css("--rec-teal"), grid: css("--rec-grid"), grid2: css("--rec-grid2"), text: css("--rec-text"), paper: css("--rec-paper"),
-         bandRed: css("--rec-band-red"), bandTeal: css("--rec-band-teal"), ink: css("--rec-ink")};
+         bandRed: css("--rec-band-red"), bandTeal: css("--rec-band-teal"), ink: css("--rec-ink"),
+         amber: css("--rec-amber"), bandAmber: css("--rec-band-amber"), bandAmber2: css("--rec-band-amber2")};
   };
   colours();
   new MutationObserver(colours).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
@@ -175,10 +181,10 @@
     // the geometry scales with the height: the dial's radius, the paper, the roll, the pens' contact line
     const pad = 6, R = Math.round(Math.min(H / 2 - pad, W * 0.2)), sc = Math.max(0.62, R / 100);   // the dial scales with the instrument: its height, and on a narrow one its width
     const hx = W - R - pad, hy = H / 2, xc = hx - Math.round(R * 0.5);          // the hub, and the contact line the pens write on
-    const roll = Math.round(26 * sc), plotL = pad + roll + Math.round(34 * sc);
+    const roll = Math.round(26 * sc), plotL = pad + roll;          // the paper (bands, ruling, traces) runs right up to the take-up reel
     const yTop = hy - 0.60 * R, yBot = hy + 0.60 * R, ph = yBot - yTop;
     const pps = (xc - plotL) / WINDOW_S;
-    const now = Date.now(), n = Math.max(S.decode.length, S.prefill.length);
+    const now = Date.now(), n = Math.max(S.decode.length, S.prefill.length, S.rb.length);
     const yv = (v, max) => yBot - (Math.max(0, Math.min(max, v)) / max) * ph;
     const bw = 10 * sc, Rw = R - bw, Rm = R - bw / 2, L = pad + roll * 0.6;   // the trim's width; the window; the trim's centre line
     // the window the paper shows through: open at the reel, round at the dial
@@ -207,23 +213,25 @@
     // ---- what the engine was doing: the paper's shading, from the readings
     ctx.save();
     ctx.beginPath(); ctx.rect(plotL, yTop - 12 * sc, xc - plotL, ph + 24 * sc); ctx.clip();
-    const phase = (i) => ((S.decode[i] || 0) > 0 ? 2 : (S.prefill[i] || 0) > 0 ? 1 : 0);
+    const phase = (i) => ((S.rb[i] || 0) >= 2 ? 4 : (S.rb[i] || 0) === 1 ? 3 : (S.decode[i] || 0) > 0 ? 2 : (S.prefill[i] || 0) > 0 ? 1 : 0);   // 3 redoing, 4 the rewind
     const pn = performance.now(), head = S.headT == null ? pn : S.headT;
     const xAt = (i, len) => xc - ((pn - (head - (len - 1 - i) * 1000)) / 1000) * pps;      // each sample at its own time
     const xi = (i) => xAt(i, n);
     ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.textBaseline = "top"; ctx.textAlign = "left";
+    const BAND = {1: [C.bandTeal, C.teal, "READING"], 2: [C.bandRed, C.red, "GENERATING"], 3: [C.bandAmber, C.amber, "REDOING"], 4: [C.bandAmber2, C.amber, "REWOUND"]};
     for (let i = 0; i < n;) {
       const p = phase(i);
       let j = i;
       while (j + 1 < n && phase(j + 1) === p) j++;
       if (p) {
         const x0 = xi(i) - pps, x1 = xi(j), w = x1 - x0;
-        ctx.fillStyle = p === 1 ? C.bandTeal : C.bandRed;
+        ctx.fillStyle = BAND[p][0];
         ctx.fillRect(x0, yTop - 12 * sc, w, ph + 24 * sc);
-        const word = p === 1 ? "READING" : "GENERATING", lw = ctx.measureText(word).width, vis0 = Math.max(x0, plotL);
+        if (p === 4) { ctx.fillStyle = C.amber; ctx.fillRect(x0, yTop - 12 * sc, Math.max(1.5, 1.6 * sc), ph + 24 * sc); }   // the rewind's own rule
+        const word = BAND[p][2], lw = ctx.measureText(word).width, vis0 = Math.max(x0, plotL);
         let lx = vis0 + 6;                                   // the word keeps to the left of what is visible of its band...
         if (lx + lw > x1 - 4) lx = x1 - 4 - lw;              // ...and leaves with the band's end, never jumping ahead of it
-        if (x1 - vis0 > lw * 0.5 && lx > x0 + 2) { ctx.fillStyle = p === 1 ? C.teal : C.red; ctx.globalAlpha = .9; ctx.fillText(word, lx, yTop - 9 * sc); ctx.globalAlpha = 1; }
+        if (x1 - vis0 > lw * 0.5 && lx > x0 + 2) { ctx.fillStyle = BAND[p][1]; ctx.globalAlpha = .9; ctx.fillText(word, lx, yTop - 9 * sc); ctx.globalAlpha = 1; }
       }
       i = j + 1;
     }
@@ -237,6 +245,7 @@
       const m = arr.length;
       if (!m) continue;
       let pts = arr.map((v, i) => [xAt(i, m), yv(v, max)]).filter((p, i, all) => p[0] > plotL - 3 * pps || i === all.length - 1 || all[i + 1][0] > plotL);
+      if (pts.length && pts[0][0] > plotL - 2) pts.unshift([plotL - 2, pts[0][1]]);    // the oldest reading runs flat to the reel: the trace never starts short of it
       const penP = [xc, yv(S.pen[key], max)];                  // the last stretch glides up to the pen as it settles
       if (pts.length && penP[0] - pts[pts.length - 1][0] < 1) pts[pts.length - 1] = penP; else pts.push(penP);
       const g = ctx.createLinearGradient(0, yTop, 0, yBot);

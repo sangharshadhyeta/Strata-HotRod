@@ -168,6 +168,7 @@ body { background: var(--st-bg); }
   --rec-ink: #1b1712; --rec-red: #a8121a; --rec-teal: #0b7a74; --rec-track: #cdbf9a;
   --rec-paper: #f5eed6; --rec-grid: #a89870; --rec-grid2: #e0d4b2; --rec-text: #6a5f45; --rec-flag: rgba(252, 247, 232, .96);
   --rec-band-red: rgba(168, 18, 26, .10); --rec-band-teal: rgba(11, 122, 116, .14);
+  --rec-amber: #b4690e; --rec-band-amber: rgba(180, 105, 14, .17); --rec-band-amber2: rgba(180, 105, 14, .32);
   padding: var(--st-s-4) var(--st-s-5) 34px; display: flex; flex-direction: column; gap: var(--st-s-3); overflow: hidden;
 }
 .rec > * { position: relative; z-index: 1; }
@@ -177,6 +178,8 @@ body { background: var(--st-bg); }
 .rec__sw:first-child { margin-left: 0; }
 .rec__sw--read { background: var(--rec-band-teal); box-shadow: inset 0 0 0 1px var(--rec-teal); }
 .rec__sw--gen { background: var(--rec-band-red); box-shadow: inset 0 0 0 1px var(--rec-red); }
+.rec__sw--redo { background: var(--rec-band-amber); box-shadow: inset 0 0 0 1px var(--rec-amber); }
+.rec__sw[hidden], .rec__redo[hidden] { display: none; }   /* (the display above would otherwise win over the hidden attribute) */
 .rec { --rec-h: clamp(176px, 15vw, 236px); }
 .rec__body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(170px, 210px); gap: var(--st-s-5); align-items: center; }
 .rec__paper { position: relative; height: var(--rec-h); overflow: visible; background: transparent; }
