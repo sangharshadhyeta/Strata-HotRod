@@ -11845,6 +11845,7 @@ int main(int argc, char** argv) {
         // STRATA_RAM_STATS (counted only when it is on): windows that found the tier idle / busy at the RAM upkeep's check, where the
         // tier's evicted experts went, RAM places the refills freed
         int64_t rs_idle = 0, rs_busy = 0, rs_out_ram = 0, rs_out_file = 0, rs_out_kept = 0, rs_refill_freed = 0;
+        int64_t rs_pub_wait = 0;          // STRATA_RAM_STATS: windows with promotions waiting while an adaptive round was in flight (publish held)
         double a_ms = 0;                  // wall time from a round's start to its flip, summed (the "ms/round" stat)
         Clock::time_point a_t0;
         std::atomic<bool> a_err{false};
@@ -17502,6 +17503,7 @@ int main(int argc, char** argv) {
                 if (ram_stats_env() && ajob) {   // STRATA_RAM_STATS: could the RAM copy's upkeep run before this window?
                     if (astate == AState::Idle) ++rs_idle;
                     else ++rs_busy;
+                    if (astate != AState::Idle && src.promotions_pending()) ++rs_pub_wait;   // the publish below is held by the round
                 }
                 if (src.promotions_pending() && pending.empty() && (!ajob || astate == AState::Idle) && !multi_gpu && !peer.valid() &&
                     !remote_opt && (o.batch == 0 || !batch_on())) {   // (batch_on: only while slots decode; a batch-capable engine's solo decode keeps this)
@@ -18417,6 +18419,9 @@ int main(int argc, char** argv) {
                                      "%lld to the file tier, %lld kept a RAM copy; the refills freed %lld RAM places\n",
                              (long long) held, (long long) free_places, (long long) rs_idle, (long long) rs_busy,
                              (long long) rs_out_ram, (long long) rs_out_file, (long long) rs_out_kept, (long long) rs_refill_freed);
+                if (rs_pub_wait > 0)   // (printed only when it happened: the line above is unchanged for runs without it)
+                    std::fprintf(stderr, "strata serve: RAM stats: %lld windows had promotions waiting while an adaptive round was "
+                                         "in flight (their publish into the RAM tier was held back)\n", (long long) rs_pub_wait);
             }
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
                 std::fprintf(stderr, "strata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
