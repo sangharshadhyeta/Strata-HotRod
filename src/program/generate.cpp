@@ -79,6 +79,7 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/prefill/share_rules.hpp"
+#include "strata/prefill/chunk_learn.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/draft_kv_plan.hpp"
@@ -1668,7 +1669,8 @@ struct ChunkLearn {
     int chosen = 0, c_a = 0, c_b = 0, probe = 0;
     double us_a = 0, us_b = 0, eps = 0.05;
 };
-static std::string chunk_learn_key() {
+namespace cl_pure = strata::prefill::chunk_learn;   // the pure part (include/strata/prefill/chunk_learn.hpp)
+static std::string chunk_learn_key(const Options& o) {
     cudaDeviceProp pr{};
     std::string name = "unknown";
     int dev = 0;
@@ -1677,7 +1679,15 @@ static std::string chunk_learn_key() {
     for (char& c : name) if (c == ' ') c = '_';
     const long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
     const long long ram_gib = pages > 0 && psz > 0 ? ((long long) pages * psz) >> 30 : 0;
-    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB";
+    // the read time depends on the expert cache the chunk leaves, and the context, the K/V residency and format, the batch slots and a
+    // draft take that cache (vram_reserve_key's terms): a chunk learned under one of them is not used under another
+    std::string kv = o.kv;
+    for (char& c : kv) if (c == ' ' || c == '\t') c = '_';
+    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB/ctx" +
+           std::to_string((long long) o.max_context) + "/kv" + std::to_string((long long) o.kv_resident) + kv + "/b" +
+           std::to_string((long long) o.batch) +
+           (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
+           (o.mtp.empty() ? "/nodraft" : "/draft");
 }
 static bool chunk_learn_eligible(const Options& o) {
     // a latent pack: on by default (measured on the 145B latent model); any other model: opt-in until it has been measured there (STRATA_PREFILL_CHUNK_LEARN=1)
@@ -1688,36 +1698,44 @@ static bool chunk_learn_eligible(const Options& o) {
 static void chunk_learn_load(ChunkLearn& L, const Options& o) {
     L = ChunkLearn{};
     if (!chunk_learn_eligible(o)) return;
-    L.on = true;
     L.path = o.pack + "/prefill-chunk.txt";
-    L.key = chunk_learn_key();
-    if (const char* v = std::getenv("STRATA_PREFILL_CHUNK_COST")) L.eps = std::min(0.5, std::max(0.01, std::atof(v)));
-    std::ifstream f(L.path);
-    std::string k;
-    int settled = 0, chosen = 0, ca = 0, cb = 0;
-    double ua = 0, ub = 0;
-    while (f >> k >> settled >> chosen >> ca >> ua >> cb >> ub)
-        if (k == L.key) {
-            L.settled = settled != 0; L.chosen = chosen; L.c_a = ca; L.us_a = ua; L.c_b = cb; L.us_b = ub;
-            if (!L.settled && L.c_a > 0 && L.c_b == 0) L.probe = std::max(512, (int) (std::lround(0.67 * L.c_a / 256.0) * 256));
+    // whole or nothing: a damaged file is not learned over and not written (the engine never deletes it; delete it to search anew)
+    std::map<std::string, std::string> lines;
+    {
+        std::ifstream f(L.path);
+        if (!cl_pure::read_file(f, lines)) {
+            std::fprintf(stderr, "strata serve: %s is damaged: the prompt chunk is not learned on this start (the file is left as it is)\n", L.path.c_str());
+            return;   // L.on stays false: no sample, no store
         }
+    }
+    L.on = true;
+    L.key = chunk_learn_key(o);
+    if (const char* v = std::getenv("STRATA_PREFILL_CHUNK_COST")) L.eps = std::min(0.5, std::max(0.01, std::atof(v)));
+    const auto it = lines.find(L.key);
+    if (it != lines.end()) {
+        std::string k;
+        cl_pure::Entry e;
+        if (cl_pure::parse_line(it->second, k, e)) {
+            L.settled = e.settled != 0; L.chosen = e.chosen; L.c_a = e.c_a; L.us_a = e.us_a; L.c_b = e.c_b; L.us_b = e.us_b;
+        }
+    }
+    if (!L.settled && L.c_a > 0 && L.c_b == 0) L.probe = cl_pure::probe_for(L.c_a);   // 0: no room below the reference (not used)
 }
 static void chunk_learn_store(const ChunkLearn& L) {
     if (!L.on) return;
     std::map<std::string, std::string> m;
     {
         std::ifstream f(L.path);
-        std::string k, rest;
-        while (f >> k) { std::getline(f, rest); m[k] = rest; }
+        if (!cl_pure::read_file(f, m)) return;   // damaged since the load: left as it is
     }
-    char buf[160];
-    std::snprintf(buf, sizeof buf, " %d %d %d %.2f %d %.2f", L.settled ? 1 : 0, L.chosen, L.c_a, L.us_a, L.c_b, L.us_b);
-    m[L.key] = buf;
+    char nums[160];
+    std::snprintf(nums, sizeof nums, " %d %d %d %.2f %d %.2f", L.settled ? 1 : 0, L.chosen, L.c_a, L.us_a, L.c_b, L.us_b);
+    m[L.key] = L.key + nums;
     const std::string tmp = L.path + ".tmp";
     bool ok = false;
     {
         std::ofstream f(tmp, std::ios::trunc);
-        for (const auto& kv : m) f << kv.first << kv.second << "\n";
+        for (const auto& kv : m) f << kv.second << "\n";   // (each value is the whole line, key first)
         f.flush();
         ok = static_cast<bool>(f);
     }
@@ -1736,14 +1754,13 @@ static void chunk_learn_apply(Options& o) {
 }
 // after a batched read of `tokens` tokens in `ms` ms, cut in chunks of about c_used tokens
 static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_used) {
-    if (!L.on || L.settled || tokens < 6 * (int64_t) c_used || ms <= 0 || c_used < 256) return;
+    if (!L.on || L.settled || tokens < cl_pure::kSampleChunks * (int64_t) c_used || ms <= 0 || c_used < cl_pure::kGrid) return;
     const double us = ms * 1000.0 / (double) tokens;
-    auto r256 = [](double c) { return (int) (std::lround(c / 256.0) * 256); };
     if (L.c_a == 0 || c_used == L.c_a) {
         L.us_a = L.c_a == 0 ? us : 0.5 * (L.us_a + us);
         L.c_a = c_used;
-        const int p = r256(0.67 * c_used);
-        if (L.c_b == 0 && (p < 512 || p >= c_used)) {   // no room to go down: settled at the reference
+        const int p = cl_pure::probe_for(c_used);
+        if (L.c_b == 0 && p == 0) {   // no room to go down: settled at the reference
             L.settled = true; L.chosen = 0; L.probe = 0;   // (0: nothing smaller is acceptable: no cap at the next start)
             std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens; no smaller chunk to test: settled\n", c_used, us, (long long) tokens);
         } else if (L.c_b == 0) {
@@ -1754,16 +1771,11 @@ static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_u
         return;
     }
     L.c_b = c_used; L.us_b = us; L.probe = 0;
-    const double ia = 1.0 / L.c_a, ib = 1.0 / L.c_b;
-    const double b = (L.us_b - L.us_a) / (ib - ia), a = L.us_a - b * ia;
-    auto t = [&](double c) { return a + b / c; };
-    const int lo = std::max(512, r256(0.75 * std::min(L.c_a, L.c_b)));
-    int best = L.c_a;
-    if (b > 0) { for (int c = lo; c < L.c_a; c += 256) if (t(c) <= (1.0 + L.eps) * t(L.c_a)) { best = c; break; } }
-    else best = std::min(L.c_a, std::max(lo, std::min(L.c_a, L.c_b)));
-    L.settled = true; L.chosen = best < L.c_a ? best : 0;   // a value below the reference caps the next start; none: the auto chunk stays free
-    std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d, %.1f at %d (model %.1f + %.0f / chunk): settled at %d (read cost accepted: %.0f%%)%s\n",
-                 L.us_a, L.c_a, L.us_b, L.c_b, a, b, best, 100.0 * L.eps, best < L.c_a ? "; the arena follows at the next start" : "; no cap");
+    // the settle rule (cl_pure::settle_pair): 0 = no cap, the auto chunk stays (also when the smaller chunk did not cost more a token)
+    const int best = cl_pure::settle_pair(L.us_a, L.c_a, L.us_b, L.c_b, L.eps);
+    L.settled = true; L.chosen = best;   // a value below the reference caps the next start; none: the auto chunk stays free
+    std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d, %.1f at %d: settled at %d (read cost accepted: %.0f%%)%s\n",
+                 L.us_a, L.c_a, L.us_b, L.c_b, best > 0 ? best : L.c_a, 100.0 * L.eps, best > 0 ? "; the arena follows at the next start" : "; no cap");
     chunk_learn_store(L);
 }
 
@@ -15589,7 +15601,7 @@ int main(int argc, char** argv) {
                         }
                         strata::prefill::Prefill::set_lm_map_store(lm_map_path(o), lm_key);
                     }
-                    if (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && (r - q) >= 6 * (int64_t) chunk_learn.probe)
+                    if (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && (r - q) >= cl_pure::kSampleChunks * (int64_t) chunk_learn.probe)
                         sp.force_chunk(chunk_learn.probe, false, false);   // the learner's second point
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
                     strata::prefill::Prefill::set_on_layer_pass(nullptr);
@@ -16374,13 +16386,16 @@ int main(int argc, char** argv) {
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
+                const int64_t il_parts_before = il_parts;   // (a slot's decode inside this read is not the read's time: no sample then)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
-                if (sp_ok && !win && chunk_learn.on && !chunk_learn.settled && read_to > at) {   // hotrod: a batched read is a sample for the chunk learner
+                // a sample is a read that ran alone, in the chunks the learner set: no slot decoded inside it, and no layer split's pipe planned its chunks
+                if (sp_ok && !win && chunk_learn.on && !chunk_learn.settled && read_to > at && il_parts == il_parts_before &&
+                    (sp.stage_count() == 1 || strata::prefill::Prefill::pipe_setting() <= 0.0)) {   // hotrod: a batched read is a sample for the chunk learner
                     const int64_t rt = read_to - at;
-                    const int64_t C = (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && rt >= 6 * (int64_t) chunk_learn.probe) ? chunk_learn.probe : sp.chunk();
+                    const int64_t C = (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && rt >= cl_pure::kSampleChunks * (int64_t) chunk_learn.probe) ? chunk_learn.probe : sp.chunk();
                     const int64_t nch = (rt + C - 1) / C;
                     chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
                 }

@@ -335,6 +335,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
+  # the learned prompt chunk's settle rule, probe and whole-or-nothing file read (generate.cpp ChunkLearn): header-only, no GPU
+  add_executable(chunk_learn_test tests/prefill/chunk_learn_test.cpp)
+  target_include_directories(chunk_learn_test PRIVATE include)
+  add_test(NAME chunk_learn_test COMMAND chunk_learn_test)
+
   # PR #5108 (upstream f225844d1): the MMQ row table's over-read margin follows the backend tile bound; every fixup read stays inside (header-only, no GPU)
   add_executable(mmq_ids_margin_test tests/prefill/mmq_ids_margin_test.cpp)
   target_include_directories(mmq_ids_margin_test PRIVATE include)

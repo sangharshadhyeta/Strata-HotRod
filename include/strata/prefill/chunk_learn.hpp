@@ -1,0 +1,87 @@
+// include/strata/prefill/chunk_learn.hpp - the pure part of the learned prompt chunk (no GPU, no model).
+//
+// generate.cpp (ChunkLearn) measures the microseconds a token a batched prompt read takes at two chunk sizes and keeps the
+// smallest chunk whose modelled cost is within the accepted read cost of the reference chunk's.  This header holds the
+// arithmetic and the file format, so that a GPU-free test can check them (tests/prefill/chunk_learn_test.cpp).
+//
+// The file is <pack>/prefill-chunk.txt, one line per machine key:
+//     <key> <settled 0|1> <chosen> <c_a> <us_a> <c_b> <us_b>
+// Whole or nothing: any line that does not parse, or a last line without its newline, makes the whole file unusable.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <istream>
+#include <map>
+#include <sstream>
+#include <string>
+
+namespace strata::prefill::chunk_learn {
+
+constexpr int kGrid = 256;             // chunks are multiples of this
+constexpr int kMinChunk = 512;         // no probe and no cap below this
+constexpr int kSampleChunks = 6;       // a read is a sample only when it is this many chunks long
+constexpr double kProbeFrac = 0.67;    // the second point is this fraction of the reference chunk
+constexpr double kLowFrac = 0.75;      // the search starts no lower than this fraction of the smaller sample
+constexpr double kDefaultCost = 0.05;  // the read cost accepted (STRATA_PREFILL_CHUNK_COST)
+
+inline int round_grid(double c) { return (int) (std::lround(c / kGrid) * kGrid); }
+
+// The second point for a reference of c_a tokens: 0 when no grid chunk between kMinChunk and c_a is left (the chunk is
+// settled at the reference: nothing smaller is tested).
+inline int probe_for(int c_a) {
+    const int p = round_grid(kProbeFrac * c_a);
+    return p < kMinChunk || p >= c_a ? 0 : p;
+}
+
+// The chunk the model t(c) = a + b / c settles at, fitted through (c_a, us_a) and (c_b, us_b) (microseconds a token):
+// the smallest grid chunk from the search's start up to c_a whose modelled cost is within (1 + eps) of us_a.
+// Returns 0 for "no cap" (the auto chunk stays): nothing smaller is acceptable, or the smaller chunk did not cost more
+// a token (b <= 0: noise or a warm cache, which is no evidence for a cap), or the points are not usable.
+inline int settle_pair(double us_a, int c_a, double us_b, int c_b, double eps) {
+    if (c_a <= 0 || c_b <= 0 || c_b >= c_a || !(us_a > 0.0) || !(us_b > 0.0)) return 0;
+    const double ia = 1.0 / c_a, ib = 1.0 / c_b;
+    const double b = (us_b - us_a) / (ib - ia);
+    if (!(b > 0.0)) return 0;
+    const double a = us_a - b * ia;
+    const int lo = std::max(kMinChunk, round_grid(kLowFrac * std::min(c_a, c_b)));
+    for (int c = lo; c < c_a; c += kGrid)
+        if (a + b / c <= (1.0 + eps) * us_a) return c;
+    return 0;
+}
+
+// One line of the file.
+struct Entry {
+    int settled = 0, chosen = 0, c_a = 0, c_b = 0;
+    double us_a = 0.0, us_b = 0.0;
+};
+
+// Seven fields and nothing else; no negative number; settled is 0 or 1.
+inline bool parse_line(const std::string& line, std::string& key, Entry& e) {
+    std::istringstream ls(line);
+    std::string extra;
+    Entry x;
+    if (!(ls >> key >> x.settled >> x.chosen >> x.c_a >> x.us_a >> x.c_b >> x.us_b) || (ls >> extra)) return false;
+    if (key.empty() || x.settled < 0 || x.settled > 1 || x.chosen < 0 || x.c_a < 0 || x.c_b < 0 || x.us_a < 0.0 || x.us_b < 0.0)
+        return false;
+    e = x;
+    return true;
+}
+
+// The whole file, whole or nothing: false when a line does not parse or the file ends without a newline (cut short).
+// An absent or empty file is an empty file (true).  `lines` maps each key to its line; a later line for a key wins.
+inline bool read_file(std::istream& in, std::map<std::string, std::string>& lines) {
+    lines.clear();
+    std::string line;
+    while (std::getline(in, line)) {
+        if (in.eof()) return false;   // no newline at the end: the file was cut short
+        std::string key;
+        Entry e;
+        if (!parse_line(line, key, e)) return false;
+        lines[key] = line;
+    }
+    return true;
+}
+
+}  // namespace strata::prefill::chunk_learn
