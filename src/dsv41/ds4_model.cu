@@ -9393,6 +9393,17 @@ struct Model::Impl {
             cudaStream_t cs = B.st[(size_t) l.dev];
             ok = cudaMemcpyAsync(sw.xdst, B.a, l.blob, cudaMemcpyHostToDevice, cs) == cudaSuccess && cudaStreamSynchronize(cs) == cudaSuccess;
         }
+        if (ok && check_swaps) {   // DS4_CHECK_SWAPS: the slot read back and compared with the bytes just read from the file (B.a)
+            std::vector<uint8_t> back(l.blob);
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            const bool got = cudaMemcpy(back.data(), sw.xdst, l.blob, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if (!got || std::memcmp(back.data(), B.a, l.blob) != 0) {
+                ok = false;
+                xs_mismatch.fetch_add(1, std::memory_order_relaxed);
+                std::fprintf(stderr, "ds4 cross-swap: layer %d expert %d: BYTE MISMATCH in the slot %p (xptr[%d] of layer %d; it left layer %d)%s\n", l.il, sw.in,
+                             (void*) sw.xdst, sw.xidx, l.il, sw.xfrom, got ? "" : " (the read-back failed)");
+            }
+        }
         sw.ok = ok;
         const double ms = now_ms() - t0;
         const double prev = xs_copy_ms.load(std::memory_order_relaxed);
@@ -9697,8 +9708,10 @@ struct Model::Impl {
     std::unique_ptr<std::atomic<uint32_t>[]> xs_pick, xs_miss;   // [layer] counted picks / non-skippable misses
     std::vector<float> xs_fac, xs_fac_settled, xs_w_used, xs_w_written;
     bool xs_w_loaded = false;
+    std::string ring_lend_why;
     std::vector<uint8_t*> xs_pool;         // slots whose copy failed: no table names them; the next receiver takes one
     std::atomic<double> xs_copy_ms{0.0};
+    std::atomic<int64_t> xs_mismatch{0};   // DS4_CHECK_SWAPS: cross-layer copies whose bytes differed from the file's
     double xs_win_ms = 0.0;
     std::chrono::steady_clock::time_point xs_last{};
     uint32_t xs_round = 0;
@@ -9865,9 +9878,11 @@ struct Model::Impl {
         if (ref == nullptr || xs_n_elig < 2) why = "fewer than two layers share one slot size";
         else if (devs.size() != 1) why = "more than one GPU";
         else if (any_group) why = "a layer is split over a group of GPUs";
-        else if (ring_on) why = "DS4_RING is on (its table entries name slots)";
-        else if (lend_on) why = "DS4_LEND is on (its arena lends the slots)";
-        else if (copy_mode) why = "the RAM tier holds copies (copy_mode)";
+        else if (ring_on || lend_on) {
+            ring_lend_why = std::string("blocked by ") + (ring_on ? "DS4_RING (its table entries name slots)" : "") + (ring_on && lend_on ? " and by " : "") +
+                            (lend_on ? "DS4_LEND (its arena lends the slots)" : "") + ": in the ring/lend configuration this feature does not run";
+            why = ring_lend_why.c_str();
+        } else if (copy_mode) why = "the RAM tier holds copies (copy_mode)";
         else if (ref->lay.fmt != gg::kFmtMXFP4 && !file_experts) why = "the CPU lane's experts are not read in place from the files (no host copy to give a victim back to)";
         if (why != nullptr) {
             std::fprintf(stderr, "ds4: DS4_CROSS_SWAP: refused (%s): every layer keeps its slots\n", why);
@@ -10032,9 +10047,9 @@ struct Model::Impl {
         }
         if (inf == 0) { smin = smax = 0.0; fmin = fmax = 1.0f; }
         std::fprintf(stderr,
-                     "ds4 cross-swap: %u windows: %lld slots moved between layers (%lld this period), %lld copy errors, %zu slots pooled; resident experts a layer min %d max %d "
+                     "ds4 cross-swap: %u windows: %lld slots moved between layers (%lld this period), %lld copy errors, %lld byte mismatches, %zu slots pooled; resident experts a layer min %d max %d "
                      "(mean %.1f); non-skippable miss share min %.4f max %.4f spread %.2fx over %d layers with %d+ picks, factors %.2f..%.2f; %s%s\n",
-                     xs_round, (long long) xs_moved, (long long) xs_moved_period, (long long) xs_errors, xs_pool.size(), nres ? mn : 0, mx, nres ? tot / nres : 0.0,
+                     xs_round, (long long) xs_moved, (long long) xs_moved_period, (long long) xs_errors, (long long) xs_mismatch.load(std::memory_order_relaxed), xs_pool.size(), nres ? mn : 0, mx, nres ? tot / nres : 0.0,
                      smin, smax, smin > 0.0 ? smax / smin : 0.0, inf, xs_picks_real, fmin, fmax,
                      !xs_active ? "no moves (counting only)" : xs_settled ? "settled" : "moving",
                      xs_copy_ms.load(std::memory_order_relaxed) > 0.0 ? "" : " (copy cost not yet measured)");

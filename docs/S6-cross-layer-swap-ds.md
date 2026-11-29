@@ -76,7 +76,7 @@ address. No arena is ever reallocated, so every device table address stays valid
 * **Copy thread**: it reads `l.xptr[k]` only for the layer it is swapping, and a layer with a swap pending is neither
   receiver nor donor (`swap_pending` check), so `xptr` entries it reads are never written concurrently; `xptr` is
   never resized. Swap carries the destination address, so the copy thread needs no table.
-* **DS4_LEND, DS4_RING**: refused (once, with the reason) - their table entries and arenas name slots by layer.
+* **DS4_LEND, DS4_RING**: in the ring/lend configuration the feature does not run (it prints which flag blocked it, naming DS4_RING and DS4_LEND separately, and every layer keeps its slots). Refused (once, with the reason) - their table entries and arenas name slots by layer.
   `slot_addr` is still used at the ring's two sites so a future lift is not silently wrong.
 * **RAM tier**: copy_mode (the tier holds copies of experts) is refused. The non-copy RAM tier works: `in`'s RAM slot
   is freed on arrival like a same-layer swap; a victim goes back to the file, no RAM exchange.
@@ -108,7 +108,7 @@ overwrites a file of a different layer count (ignored with a line).
     ds4: DS4_SLOT_SHARE: group G: ... layout weights: ...         at load when a layout file was read
 
 "Does it act": M grows then stops, `max - min` of resident experts widens beyond what the load gave, spread of the
-miss share narrows over time, copy errors stay 0.
+miss share narrows over time, copy errors stay 0. With DS4_CHECK_SWAPS set, `swap_in_cross` also reads each landed slot back and compares it with the file bytes: a mismatch prints `BYTE MISMATCH`, counts into `N byte mismatches` in the log line, and pools the slot (the expert stays on the CPU lane).
 
 ## Failure modes and what could not be removed
 
