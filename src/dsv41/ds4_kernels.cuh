@@ -265,6 +265,9 @@ struct Req {
     short orig[kWin][kPicks];
     // DS4_PCIE_BALANCE: 1 = the pick's blob is copied into this use's staging (PcieRoute) and computed on the device after the copy's flag
     unsigned char pcie[kWin][kPicks];
+    // DS4_SWAP_SECOND_PASS (S9): where sub is 1, the logit gap between the router's pick and the stand-in that replaced it (written only when
+    // Standin::gap_on is set; the host counts a replaced pick for the second pass when the gap is at least DS4_SWAP2_GAP)
+    float gap[kWin][kPicks];
 };
 /// DS4_PCIE_BALANCE, per layer use (decode tokens of the trunk): the host decides `allow` before the route (the staging of the use is free and the
 /// copy queue has room; else 0 and nothing is marked). The device marks the last m of the token's eligible misses in routing order (el: the expert
@@ -299,6 +302,7 @@ struct Standin {
     unsigned long long offered[kPicks], taken[kPicks];
     int used[kWin];
     float risk[kWin];
+    int gap_on;   // DS4_SWAP_SECOND_PASS (S9): 1 = route_publish writes each stand-in's logit gap into Req::gap (0: nothing written)
 };
 /// DS4_MASK=learn (opt-in): one decode token's replaced picks, written by route_publish (the mask's moves and the stand-ins' swaps): one entry
 /// per replaced pick - its layer, the replaced expert, and its risk (weight x gap, the same term the token's risk takes). n counts every

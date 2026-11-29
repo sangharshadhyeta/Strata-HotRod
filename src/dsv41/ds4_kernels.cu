@@ -1913,6 +1913,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         // cap_rec (the learner's record of this layer's token): the first stand-in's slot, true expert and stand-in, slot -1 for none
         float csc[kPicks];
         for (int r = 0; r < k; ++r) csc[r] = 1.0f;
+        float rgap[kPicks] = {};   // DS4_SWAP_SECOND_PASS (S9): each taken stand-in's logit gap (the rank's pick minus the stand-in), for Req::gap
         int first_r = -1, first_e = -1, first_s = -1;
         if (sti != nullptr) {   // the weights stay the picks' own; the ids swap where the rule allows, nearest rank first
             int c = 0, took = 0;
@@ -1928,6 +1929,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 const bool ok = r < sti->floor ? gap <= sti->edge : wk[r] * xr <= sti->budget;
                 if (!ok) continue;
                 atomicAdd(&sti->taken[r], 1ull);
+                rgap[r] = gap;
                 if (mev != nullptr) {   // DS4_MASK=learn: the replaced pick (orig[r]) and its risk
                     const unsigned q = atomicAdd(&mev->n, 1u);
                     if (q < kMaskEvCap) mev->e[q] = MaskEv{mev_layer, orig[r], wk[r] * xr, 0};
@@ -1990,6 +1992,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 // the stand-in outcome (learning only; no routing decision reads it): 0 when the stand-ins were not evaluated
                 req->sub[t][r] = sti == nullptr ? 0 : pick[r] != orig[r] ? 1 : vram[pick[r]] == 0ull ? 2 : 0;
                 req->orig[t][r] = (short) orig[r];
+                if (sti != nullptr && sti->gap_on) req->gap[t][r] = rgap[r];   // DS4_SWAP_SECOND_PASS (S9): the gap (read only where sub is 1)
             }
         }
         on_cpu = cpu;
