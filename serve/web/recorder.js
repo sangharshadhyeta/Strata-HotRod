@@ -136,7 +136,12 @@
   const MONO = "ui-monospace, 'Cascadia Code', Consolas, monospace";
   const DISPLAY = "'Bebas Neue', 'Arial Narrow', Impact, sans-serif";
   const fmt = (v, max) => (max <= 20 ? v.toFixed(1) : String(Math.round(v)));
-  const rrect = (x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
+  const rrect = (x, y, w, h, r) => {                                  // (arcTo, not roundRect: older browsers have no roundRect)
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath(); ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
 
   // a monotone cubic (Fritsch-Carlson) through the points, added to the current path: smooth, and never over- or undershooting a sample
   function smooth(pts) {
@@ -157,7 +162,7 @@
     }
   }
 
-  let cacheKey = "", layerUnder = null, layerOver = null;
+  let cacheKey = "", layerUnder = null, layerOver = null, layerWarned = false;
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { cacheKey = ""; });   // the display face arrived: repaint the cached text
 
   function draw(elapsed) {
@@ -370,7 +375,9 @@
         c.width = canvas.width; c.height = canvas.height;
         const saved = ctx;
         ctx = c.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        try { fn(); } finally { ctx = saved; }
+        try { fn(); }
+        catch (e) { if (!layerWarned) { layerWarned = true; console.error("recorder: a cached layer failed to paint:", e); } }   // what it drew before failing still shows
+        finally { ctx = saved; }
         return c;
       };
       layerUnder = mk(paintUnder); layerOver = mk(paintOver); cacheKey = key;
