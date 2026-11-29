@@ -61,6 +61,7 @@ extern "C" void ds4_busy_end();
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <queue>
 #include <future>
 #include <map>
 #include <mutex>
@@ -6994,6 +6995,69 @@ struct Model::Impl {
                          "VRAM experts per layer %d..%d (uniform %.1f); %d layers at the low end, %d at the high end; %.2f of %.2f GB\n",
                          gi, pl_path.c_str(), wlo, whi, n, mn, mx, ref_sum / (double) n, at_lo, at_hi, used / 1e9, budget_t / 1e9);
         };
+        // DS4_PLACE_BY_VALUE (default ON, =0 off): the VRAM slots by marginal value.  The profile counts every (layer, expert) pick; the next slot goes to
+        // the layer whose next-best uncached expert is hottest (per byte), until the budget is used - the allocation that maximises the profile's picks served from
+        // VRAM.  A layer's count stays within kPlaceBandLo .. kPlaceBandHi of the uniform one.  It reads the profile only, so there is no feedback to oscillate and
+        // nothing to settle.  Returns false (the original split runs) when the group's layers have no counts yet (a first start) or the floors would not fit.
+        const bool place_val_on = env_f("DS4_PLACE_BY_VALUE", 1.0f) != 0.0f;
+        auto split_by_value = [&](int gi, double frac, double budget_t) -> bool {
+            std::vector<size_t> el;
+            for (size_t i = 0; i < L.size(); ++i)
+                if (L[i].grp == gi && !L[i].mtp && !L[i].cpu_only) el.push_back(i);
+            if (el.empty()) return false;
+            const size_t n = el.size();
+            std::vector<std::vector<uint32_t>> sc(n);
+            std::vector<double> cost(n), ref(n);
+            std::vector<int> lo_n(n), hi_n(n), cnt(n), uni(n);
+            uint64_t any = 0;
+            for (size_t k = 0; k < n; ++k) {
+                const Layer& l = L[el[k]];
+                const uint32_t* pp = prof.data() + (size_t) l.il * g.n_exp;
+                sc[k].assign(pp, pp + l.n_exp);
+                std::sort(sc[k].begin(), sc[k].end(), std::greater<uint32_t>());
+                for (uint32_t v : sc[k]) any += v;
+                cost[k] = (double) ucount(l);
+                ref[k] = frac * l.n_exp;
+                lo_n[k] = (int) std::floor(kPlaceBandLo * ref[k]);
+                hi_n[k] = std::min(l.n_exp, (int) std::ceil(kPlaceBandHi * ref[k]));
+                uni[k] = std::min(l.n_exp, (int) std::floor(ref[k]));
+                cnt[k] = lo_n[k];
+            }
+            if (any == 0) return false;
+            double used = 0.0;
+            for (size_t k = 0; k < n; ++k) used += cost[k] * cnt[k];
+            if (used > budget_t) return false;
+            using Cand = std::pair<double, size_t>;   // (value per byte of the layer's next expert, n - layer: the lower layer first on a tie)
+            std::priority_queue<Cand> pq;
+            auto push = [&](size_t k) {
+                if (cnt[k] < hi_n[k]) pq.push({(double) sc[k][(size_t) cnt[k]] / cost[k], n - k});
+            };
+            for (size_t k = 0; k < n; ++k) push(k);
+            while (!pq.empty()) {
+                const size_t k = n - pq.top().second;
+                pq.pop();
+                if (used + cost[k] > budget_t) continue;   // (this layer's slot does not fit; a cheaper layer's may)
+                ++cnt[k];
+                used += cost[k];
+                push(k);
+            }
+            double hit_v = 0.0, hit_u = 0.0, tot = 0.0;
+            int mn = INT_MAX, mx = 0;
+            for (size_t k = 0; k < n; ++k) {
+                L[el[k]].n_vram = cnt[k];
+                mn = std::min(mn, cnt[k]);
+                mx = std::max(mx, cnt[k]);
+                for (size_t e = 0; e < sc[k].size(); ++e) {
+                    tot += sc[k][e];
+                    if ((int) e < cnt[k]) hit_v += sc[k][e];
+                    if ((int) e < uni[k]) hit_u += sc[k][e];
+                }
+            }
+            std::fprintf(stderr, "ds4 place-by-value (DS4_PLACE_BY_VALUE): group %d: VRAM experts per layer %d..%d (uniform %.1f); the profile's picks served from VRAM %.2f%% "
+                                 "(uniform split %.2f%%); %.2f of %.2f GB\n", gi, mn, mx, ref[0], tot > 0 ? 100.0 * hit_v / tot : 0.0, tot > 0 ? 100.0 * hit_u / tot : 0.0,
+                         used / 1e9, budget_t / 1e9);
+            return true;
+        };
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             double budget = 1e300;
             bool charged = false;
@@ -7060,7 +7124,9 @@ struct Model::Impl {
             double used = 0;
             for (Layer& l : L)
                 if (l.grp == (int) gi) used += (double) ucount(l) * l.n_vram;
-            if (pl_on && pl_loaded) {   // DS4_PLACE_BY_MISS: the split by the measured misses (its own band and budget) replaces the floors-left pass
+            if (place_val_on && split_by_value((int) gi, frac, budget_t)) {
+                // DS4_PLACE_BY_VALUE: the split by the profile's marginal value (its own band and budget) replaced the floors-left pass
+            } else if (pl_on && pl_loaded) {   // DS4_PLACE_BY_MISS: the split by the measured misses (its own band and budget) replaces the floors-left pass
                 split_by_miss((int) gi, frac, budget_t);
             } else {
                 // what the floors left: whole experts, layer by layer
@@ -16004,7 +16070,7 @@ struct Model::Impl {
     // it is further than kPlaceWake from the mean.  Whole-or-nothing: a file that does not read in full is ignored.
     void pl_setup(int nl) {
         const char* v = std::getenv("DS4_PLACE_BY_MISS");
-        pl_on = (v == nullptr || std::atoi(v) != 0) && !o.profile.empty() && nl > 0;   // (default ON; =0 off)
+        pl_on = v != nullptr && std::atoi(v) != 0 && !o.profile.empty() && nl > 0;   // (OFF by default: its weights did not settle - DS4_PLACE_BY_VALUE replaces it)
         if (!pl_on) return;
         pl_pick = std::vector<std::atomic<uint64_t>>((size_t) nl);
         pl_miss = std::vector<std::atomic<uint64_t>>((size_t) nl);
