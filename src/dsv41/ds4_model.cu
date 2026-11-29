@@ -105,6 +105,172 @@ int env_tri(const char* name) {
     return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
 }
 
+// ---- S6 (DS4_CROSS_SWAP): the pure target / role / pairing computation (no engine state; DS4_XS_SELFTEST=1 runs it on a built-in example) ----
+// Integer targets, one per layer (non-eligible layers 0): each eligible layer's share of the TOTAL resident count in proportion to its factor, kept
+// within clamp_lo..clamp_hi x the mean (as whole experts: ceil(lo)..floor(hi)); a layer clamped at a bound is fixed there and the rest are scaled
+// over what remains (repeated); the sum of the targets is EXACTLY the total (largest remainder), so a layer above its target always has a layer below.
+std::vector<int> xs_targets(const std::vector<int>& cnt, const std::vector<float>& fac, const std::vector<char>& elig, double clamp_lo, double clamp_hi) {
+    const size_t NL = cnt.size();
+    std::vector<int> ti(NL, 0);
+    long tot = 0;
+    int n = 0;
+    for (size_t il = 0; il < NL; ++il)
+        if (elig[il]) { tot += cnt[il]; ++n; }
+    if (n == 0) return ti;
+    const double mean = (double) tot / n, lo = clamp_lo * mean, hi = clamp_hi * mean;
+    const int lo_i = (int) std::ceil(lo - 1e-9), hi_i = std::max(lo_i, (int) std::floor(hi + 1e-9));
+    std::vector<double> t(NL, mean);
+    std::vector<char> fixed(NL, 0);
+    for (int round = 0; round < 16; ++round) {
+        double fsum = 0.0, ffree = 0.0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il]) continue;
+            if (fixed[il]) fsum += t[il]; else ffree += fac[il];
+        }
+        bool changed = false;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il] || fixed[il]) continue;
+            const double v = ((double) tot - fsum) * fac[il] / std::max(1e-9, ffree);
+            if (v < lo) { t[il] = lo; fixed[il] = 1; changed = true; }
+            else if (v > hi) { t[il] = hi; fixed[il] = 1; changed = true; }
+            else t[il] = v;
+        }
+        if (!changed) break;
+    }
+    long sum = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        ti[il] = std::min(hi_i, std::max(lo_i, (int) std::floor(t[il] + 1e-9)));
+        sum += ti[il];
+    }
+    // the remainder, one expert at a time: to the layers whose real target is furthest above their whole one (or from those furthest below)
+    for (long guard = 0; sum != tot && guard < 4L * (long) NL + std::labs(tot - sum); ++guard) {
+        const bool add = sum < tot;
+        int best = -1;
+        double bv = 0.0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il] || (add ? ti[il] >= hi_i : ti[il] <= lo_i)) continue;
+            const double r = t[il] - (double) ti[il];   // (>0: the layer's real target is above its whole one)
+            const double v = add ? r : -r;
+            if (best < 0 || v > bv) { best = (int) il; bv = v; }
+        }
+        if (best < 0) break;
+        ti[(size_t) best] += add ? 1 : -1;
+        sum += add ? 1 : -1;
+    }
+    return ti;
+}
+// each layer's role against its target: +1 donor, -1 receiver, 0 on target.  A layer is outside its tolerance when its count differs from its target by
+// more than tol (tol_frac of the mean, at least ONE slot - not two: with a mean of 7 resident experts a layer, factors of +-25% are +-2 slots, which
+// a floor of 2 hid completely).  When one side is empty but the other is not (a layer far over and every other within tolerance, or the reverse) the
+// within-tolerance layers on the missing side that are off target at all are taken as that side, so a layer outside its tolerance always finds a
+// partner and the state is never settled while a donor-receiver pair exists.  Returns {donors, receivers}.
+std::pair<int, int> xs_roles(const std::vector<int>& cnt, const std::vector<int>& target, const std::vector<char>& elig, double tol, std::vector<signed char>& role) {
+    const size_t NL = cnt.size();
+    role.assign(NL, 0);
+    int nd = 0, nr = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        const double dev = (double) (cnt[il] - target[il]);
+        nd += dev > tol ? 1 : 0;
+        nr += dev < -tol ? 1 : 0;
+    }
+    const bool relax_r = nd > 0 && nr == 0, relax_d = nr > 0 && nd == 0;
+    nd = nr = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        const double dev = (double) (cnt[il] - target[il]);
+        if (dev > (relax_d ? 0.0 : tol)) { role[il] = 1; ++nd; }
+        else if (dev < -(relax_r ? 0.0 : tol)) { role[il] = -1; ++nr; }
+    }
+    return {nd, nr};
+}
+// the whole plan as {from layer, to layer, slots}: the most over-target donor gives to the receiver with the highest factor (its miss share), each
+// move as many slots as both can take; the counts after the plan are returned in `after`
+std::vector<std::array<int, 3>> xs_plan_moves(const std::vector<int>& cnt, const std::vector<int>& target, const std::vector<float>& fac, const std::vector<char>& elig,
+                                              double tol, std::vector<int>& after) {
+    std::vector<signed char> role;
+    xs_roles(cnt, target, elig, tol, role);
+    after = cnt;
+    std::vector<std::array<int, 3>> mv;
+    const size_t NL = cnt.size();
+    for (;;) {
+        int d = -1, r = -1;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il]) continue;
+            if (role[il] > 0 && after[il] > target[il] && (d < 0 || after[il] - target[il] > after[(size_t) d] - target[(size_t) d])) d = (int) il;
+            if (role[il] < 0 && after[il] < target[il] && (r < 0 || fac[il] > fac[(size_t) r])) r = (int) il;
+        }
+        if (d < 0 || r < 0) break;
+        const int k = std::min(after[(size_t) d] - target[(size_t) d], target[(size_t) r] - after[(size_t) r]);
+        mv.push_back({d, r, k});
+        after[(size_t) d] -= k;
+        after[(size_t) r] += k;
+    }
+    return mv;
+}
+// DS4_XS_SELFTEST=1: Maya-XS's logged situation (28 layers of one slot size; resident counts mostly 6-8, one layer holding 39; miss shares 0.37..0.89)
+// run through the functions above.  Prints the targets, the planned moves and PASS / FAIL.  Returns true on PASS.
+bool xs_selftest() {
+    const int NL = 28;
+    std::vector<int> cnt((size_t) NL, 6);
+    cnt[0] = 39;
+    for (int i : {3, 8, 12, 17, 21, 26}) cnt[(size_t) i] = 7;
+    for (int i : {5, 10, 15, 20}) cnt[(size_t) i] = 8;   // (17 layers of 6, six of 7, four of 8, one of 39: 215 in all, mean 7.68)
+    std::vector<double> share((size_t) NL);
+    for (int i = 0; i < NL; ++i) share[(size_t) i] = 0.37 + 0.52 * (double) ((i * 11) % NL) / (NL - 1);   // (a spread of 0.37..0.89; layer 0 the lowest)
+    double sm = 0.0;
+    for (double s : share) sm += s;
+    sm /= NL;
+    std::vector<float> fac((size_t) NL);
+    for (int i = 0; i < NL; ++i) fac[(size_t) i] = (float) std::min(2.0, std::max(0.5, share[(size_t) i] / sm));
+    const std::vector<char> elig((size_t) NL, 1);
+    long tot = 0;
+    for (int c : cnt) tot += c;
+    const double mean = (double) tot / NL;
+    const std::vector<int> tg = xs_targets(cnt, fac, elig, 0.5, 2.0);
+    const double tol = std::max(1.0, 0.05 * mean);
+    std::vector<int> after;
+    const auto mv = xs_plan_moves(cnt, tg, fac, elig, tol, after);
+    std::vector<signed char> role;
+    const auto nr = xs_roles(cnt, tg, elig, tol, role);
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %d layers, %ld resident experts (mean %.2f), tolerance %.2f; before the plan: %d donors, %d receivers\n", NL, tot, mean, tol, nr.first, nr.second);
+    for (int i = 0; i < NL; ++i)
+        std::fprintf(stderr, "ds4 XS-SELFTEST: layer %2d share %.3f factor %.2f count %2d target %2d after %2d\n", i, share[(size_t) i], (double) fac[(size_t) i], cnt[(size_t) i], tg[(size_t) i], after[(size_t) i]);
+    long moved = 0;
+    int from0 = 0;
+    for (const auto& m : mv) {
+        std::fprintf(stderr, "ds4 XS-SELFTEST: move %2d slots: layer %2d (share %.3f) -> layer %2d (share %.3f)\n", m[2], m[0], share[(size_t) m[0]], m[1], share[(size_t) m[1]]);
+        moved += m[2];
+        if (m[0] == 0) from0 += m[2];
+    }
+    const int lo_i = (int) std::ceil(0.5 * mean - 1e-9), hi_i = (int) std::floor(2.0 * mean + 1e-9);
+    long tsum = 0, asum = 0;
+    bool in_bounds = true;
+    int top = 0;
+    for (int i = 0; i < NL; ++i) {
+        tsum += tg[(size_t) i];
+        asum += after[(size_t) i];
+        in_bounds = in_bounds && tg[(size_t) i] >= lo_i && tg[(size_t) i] <= hi_i && after[(size_t) i] >= lo_i && after[(size_t) i] <= hi_i;
+        if (share[(size_t) i] > share[(size_t) top]) top = i;
+    }
+    const bool conserved = tsum == tot && asum == tot;
+    const bool from_pile = from0 == cnt[0] - tg[0] && after[0] == tg[0];       // (the 39-layer gives everything above its target)
+    const bool to_top = after[(size_t) top] > cnt[(size_t) top];               // (the highest-share layer gains)
+    bool top_ok = true;                                                        // (every layer with a share of 0.80+ ends at or above the mean's floor)
+    for (int i = 0; i < NL; ++i)
+        if (share[(size_t) i] >= 0.80 && after[(size_t) i] < (int) std::floor(mean)) top_ok = false;
+    bool roles_ok = true;                                                      // (only donors give, only receivers take)
+    for (const auto& m : mv) roles_ok = roles_ok && role[(size_t) m[0]] > 0 && role[(size_t) m[1]] < 0;
+    const bool ok = conserved && in_bounds && from_pile && to_top && top_ok && roles_ok && nr.first > 0 && nr.second > 0 && moved > 0;
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %ld slots planned in %zu moves; total conserved %s (targets %ld, after %ld, before %ld); every count within %d..%d: %s; "
+                         "layer 0 gives its %d surplus: %s; highest-share layer %d %d -> %d: %s; shares >= 0.80 end >= floor(mean): %s; only donors give, only receivers take: %s\n",
+                 moved, mv.size(), conserved ? "yes" : "NO", tsum, asum, tot, lo_i, hi_i, in_bounds ? "yes" : "NO", cnt[0] - tg[0], from_pile ? "yes" : "NO", top,
+                 cnt[(size_t) top], after[(size_t) top], to_top ? "yes" : "NO", top_ok ? "yes" : "NO", roles_ok ? "yes" : "NO");
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -6833,11 +6999,17 @@ struct Model::Impl {
                 split_by_miss((int) gi, frac, budget_t);
             } else {
                 // what the floors left: whole experts, layer by layer
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.cpu_only) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
-                        ++l.n_vram;
-                        used += (double) ucount(l);
+                // (one expert per layer per round, in layer order, so the leftovers spread evenly: a layer-by-layer fill piled about 40 on the first
+                // layer against a mean of 7; same total and the same budget test, cpu_only layers (and the drafter's, which got its share above) untouched)
+                for (bool grew = true; grew;) {
+                    grew = false;
+                    for (Layer& l : L) {
+                        if (l.grp != (int) gi || l.cpu_only || l.mtp) continue;
+                        if (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                            ++l.n_vram;
+                            used += (double) ucount(l);
+                            grew = true;
+                        }
                     }
                 }
             }
@@ -9862,6 +10034,15 @@ struct Model::Impl {
     // load time, after a group's per-layer counts are final: the layers of one slot size share the group's slots in proportion to the saved
     // weights (between lo and hi x the mean, never above the layer's experts); the total is kept, so the bytes are the same
     void xs_layout_apply(int gi, const std::function<double(const Layer&)>& uc) {
+        {   // DS4_XS_SELFTEST=1: the pure target / pairing code on a built-in example (once, at the first group's placement); =2 also ends the process
+            static bool st_done = false;
+            const char* st = std::getenv("DS4_XS_SELFTEST");
+            if (!st_done && st != nullptr && std::atoi(st) != 0) {
+                st_done = true;
+                const bool pass = xs_selftest();
+                if (std::atoi(st) >= 2) std::exit(pass ? 0 : 1);
+            }
+        }
         if (!xs_any) return;
         xs_layout_load();
         if (xs_w_used.empty()) return;
@@ -10214,51 +10395,27 @@ struct Model::Impl {
         }
         if (!ready || xs_settled) return;
         xs_fac = fac;
-        // each layer's target count: its share of the resident experts in proportion to its factor, kept between lo..hi x the mean; a layer
-        // clamped at a bound is fixed there and the rest are scaled over what remains (repeated), so the targets add up to the total
+        // each layer's target count (xs_targets, above: integer, normalised to the layers' total, kept between lo..hi x the mean) and its role
         std::vector<int> cnt(NL, 0);
         long tot = 0;
         for (size_t il = 0; il < NL; ++il)
             if (xs_elig[il]) { cnt[il] = xs_resident(L[il]); tot += cnt[il]; }
         const double mean = (double) tot / (double) xs_n_elig;
-        std::vector<double> target(NL, mean);
-        {
-            std::vector<char> fixed(NL, 0);
-            const double lo = (double) xs_clamp_lo * mean, hi = (double) xs_clamp_hi * mean;
-            for (int round = 0; round < 12; ++round) {
-                double fsum = 0.0, ffree = 0.0;
-                for (size_t il = 0; il < NL; ++il) {
-                    if (!xs_elig[il]) continue;
-                    if (fixed[il]) fsum += target[il];
-                    else ffree += fac[il];
-                }
-                bool changed = false;
-                for (size_t il = 0; il < NL; ++il) {
-                    if (!xs_elig[il] || fixed[il]) continue;
-                    const double t = ((double) tot - fsum) * fac[il] / std::max(1e-9, ffree);
-                    if (t < lo) { target[il] = lo; fixed[il] = 1; changed = true; }
-                    else if (t > hi) { target[il] = hi; fixed[il] = 1; changed = true; }
-                    else target[il] = t;
-                }
-                if (!changed) break;
-            }
-        }
-        const double tol = std::max(2.0, (double) xs_tol_frac * mean);
-        int nd = 0, nr = 0;
-        for (size_t il = 0; il < NL; ++il) {
-            if (!xs_elig[il]) continue;
-            const double dev = (double) cnt[il] - target[il];
-            nd += dev > tol ? 1 : 0;
-            nr += dev < -tol ? 1 : 0;
-        }
+        const std::vector<int> target = xs_targets(cnt, fac, xs_elig, (double) xs_clamp_lo, (double) xs_clamp_hi);
+        const double tol = std::max(1.0, (double) xs_tol_frac * mean);   // (one slot at least: the old floor of 2 was a quarter of a 7-expert layer)
+        std::vector<signed char> role;
+        const std::pair<int, int> ndr = xs_roles(cnt, target, xs_elig, tol, role);
+        const int nd = ndr.first, nr = ndr.second;
+        // settled only when no layer is left outside its tolerance with a partner (xs_roles pairs a layer far off target with any layer off target
+        // on the other side), or when a pooled slot has nobody to take it, or after xs_idle_max calm looks (room to move, nothing could be moved)
         if ((nd == 0 && xs_pool.empty()) || nr == 0 || xs_idle >= xs_idle_max) {
             xs_settled = true;
             xs_fac_settled = fac;
             xs_count.store(false, std::memory_order_release);
             xs_layout_save(fac);
-            std::fprintf(stderr, "ds4 cross-swap: settled (%s): %d layers over their target, %d under, %lld slots moved in all; counters sample every %uth window until a layer's miss share moves %.0f%%\n",
-                         nd == 0 || nr == 0 ? "every layer within its tolerance" : "nothing more could be moved", nd, nr, (long long) xs_moved, kXsSampleEvery,
-                         100.0 * xs_wake_frac);
+            std::fprintf(stderr, "ds4 cross-swap: settled (%s): %d layers over their target, %d under, %lld slots moved in all, %lld pairs refused (too hot a victim), %lld without a free table entry; counters sample every %uth window until a layer's miss share moves %.0f%%\n",
+                         nd == 0 || nr == 0 ? "every layer within its tolerance" : "nothing more could be moved", nd, nr, (long long) xs_moved, (long long) xs_refused_pairs,
+                         (long long) xs_noidx, kXsSampleEvery, 100.0 * xs_wake_frac);
             return;
         }
         // the copies' allowance: xs_budget_frac of a window at the measured copy time per expert; the moves that fix the allocation keep at least half of it
@@ -10273,8 +10430,7 @@ struct Model::Impl {
             if (!xs_elig[il]) continue;
             Layer& l = L[il];
             if (l.swap_pending) continue;
-            const double dev = (double) cnt[il] - target[il];
-            const bool recv = dev < -tol, donor = dev > tol;
+            const bool recv = role[il] < 0, donor = role[il] > 0;
             for (int e = 0; e < l.n_exp; ++e) {
                 if (recv && l.slot[(size_t) e] < 0) {
                     if (l.heat[(size_t) e] >= 2.0f) cc.push_back({l.heat[(size_t) e] * fac[il], l.il, e});
@@ -10285,19 +10441,19 @@ struct Model::Impl {
         }
         std::sort(cc.begin(), cc.end(), [](const CV& a, const CV& b) { return a.v > b.v; });
         std::sort(vv.begin(), vv.end(), [](const CV& a, const CV& b) { return a.v < b.v; });
-        const int floor_cnt = std::max(1, (int) std::floor((double) xs_clamp_lo * mean)), ceil_cnt = (int) std::ceil((double) xs_clamp_hi * mean);
+        const int floor_cnt = std::max(1, (int) std::ceil((double) xs_clamp_lo * mean - 1e-9)), ceil_cnt = std::max(floor_cnt, (int) std::floor((double) xs_clamp_hi * mean + 1e-9));   // (whole experts: a layer is never taken below ceil(lo) nor given above floor(hi))
         int added = 0;
         std::vector<char> got(NL, 0);   // (a receiver takes one slot a round: its swap_pending)
         for (const CV& c : cc) {
             if (added >= budget) break;
-            if (got[(size_t) c.layer] || (double) cnt[(size_t) c.layer] >= target[(size_t) c.layer] || cnt[(size_t) c.layer] >= ceil_cnt) continue;
+            if (got[(size_t) c.layer] || cnt[(size_t) c.layer] >= target[(size_t) c.layer] || cnt[(size_t) c.layer] >= ceil_cnt) continue;
             if (!xs_pool.empty()) {   // a pooled slot needs no victim
                 if (xs_queue(c.layer, c.e, -1, -1)) { got[(size_t) c.layer] = 1; ++cnt[(size_t) c.layer]; ++added; }
                 continue;
             }
             for (CV& v : vv) {
                 if (v.layer < 0 || v.layer == c.layer) continue;
-                if ((double) cnt[(size_t) v.layer] <= target[(size_t) v.layer] || cnt[(size_t) v.layer] <= floor_cnt) continue;
+                if (cnt[(size_t) v.layer] <= target[(size_t) v.layer] || cnt[(size_t) v.layer] <= floor_cnt) continue;
                 if (c.v <= v.v * c_margin + c_bonus) { ++xs_refused_pairs; break; }   // (the victims only get hotter down the list)
                 if (xs_queue(c.layer, c.e, v.layer, v.e)) {
                     got[(size_t) c.layer] = 1;
