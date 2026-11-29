@@ -26,6 +26,7 @@
 #endif
 #include "ds4_launch.h"   // ds4_dbg
 #include "ds4_model.hpp"
+#include "ds4_penalty.hpp"   // the request's repetition / frequency / presence penalties (pure; DS4_PEN_SELFTEST)
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
@@ -231,7 +232,8 @@ static unsigned long long rt_seq() {
 static double rt_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f,
+           const strata::ds4::penalty::Params* pen = nullptr, const std::vector<int32_t>* pen_hist = nullptr) {
     out.clear();
     offered = accepted = 0;
     if (spec && room > 1 && m.draft_block() > 0) {
@@ -280,7 +282,12 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     const double rt2 = rt_now();
     const unsigned long long rs2 = rt_seq();
     if (!m.step(tok, true, err)) return false;
-    out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
+    if (pen != nullptr && pen->active() && pen_hist != nullptr) {   // the request's penalties: this pick's window, the history with the token just fed
+        std::vector<int32_t> win((size_t) pen->last_n);
+        strata::ds4::penalty::window_row(*pen_hist, pen->last_n, win.data());
+        out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++, pen, win.data()));
+    } else
+        out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     g_rt.step += rt_now() - rt2;
     g_rt.step_d += rt_seq() - rs2;
     ++g_rt.steps;
@@ -302,6 +309,10 @@ struct Req {
     // bounded by STRATA_REQ_STANDIN_MIN_FLOOR / _MAX_MULT; absent = the engine's own (today's behaviour).  Never read from the prompt.
     int standin_floor = strata::ds4::standin_req::kAbsent;
     float standin_mult = strata::ds4::standin_req::kMultAbsent;
+    // penalty_repeat / penalty_freq / penalty_present / penalty_last_n (the Qwen engine's keys, the same names): the window and the
+    // penalties of this request, off by default; pen_from=N: a continued request whose reply began at prompt token N.  See ds4_penalty.hpp.
+    strata::ds4::penalty::Params pen;
+    long long pen_from = -1;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -403,6 +414,16 @@ struct SpanCache {
     }
 };
 
+// A penalty value the engine cannot use (not finite, or a penalty_repeat of 0 or less): the penalty stays off and the first one is
+// said on stderr; the rest are not reported (once per process).
+static void pen_reject(const std::string& key, const std::string& val) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    std::fprintf(stderr, "ds4: request: %s '%s' is not a usable penalty (a finite number; penalty_repeat above 0): ignored, that penalty stays off (later ones are not reported)\n",
+                 key.c_str(), val.c_str());
+}
+
 bool parse_gen(const std::string& line, Req& r, bool geni) {
     const char* p = line.c_str() + (geni ? 5 : 4);
     char* e = nullptr;
@@ -434,6 +455,15 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "pin") r.pin = std::atoll(v.c_str());
         else if (k == "dspark_cum" || k == "spec_cum") r.cum = std::strtof(v.c_str(), nullptr);
+        else if (k == "penalty_last_n") r.pen.last_n = strata::ds4::penalty::window_len(std::atoll(v.c_str()));
+        else if (k == "penalty_repeat" || k == "penalty_freq" || k == "penalty_present") {
+            const float x = std::strtof(v.c_str(), nullptr);
+            const bool ok = k == "penalty_repeat" ? strata::ds4::penalty::usable_repeat(x) : strata::ds4::penalty::usable_additive(x);
+            if (!ok) pen_reject(k, v);
+            else if (k == "penalty_repeat") r.pen.repeat = x;
+            else if (k == "penalty_freq") r.pen.freq = x;
+            else r.pen.present = x;
+        } else if (k == "pen_from") r.pen_from = std::atoll(v.c_str());
         else if (k == "standin_floor") {   // (S14: a value that is not a whole number leaves the engine's own setting, and says so)
             int f = 0;
             if (strata::ds4::standin_req::parse_int(v, 0, 1000000, f)) r.standin_floor = f;
@@ -1019,7 +1049,30 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         long long d_off = 0, d_acc = 0;
         bool cool = false;
         bool nan_stop = false;
-        int tok = m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+        // The request's penalties (ds4_penalty.hpp, the Qwen engine's semantics): the history starts at the request's last prompt
+        // token (the one the first step feeds in; STRATA_PENALTY_PROMPT=1 the whole prompt, pen_from=N an earlier start), grows
+        // with every token the request emits, and is rebuilt from its prompt for every request.  Off (no penalty key, or all of
+        // them at their identity values): pen_p is null and nothing below touches pen_seq.
+        static const bool pen_prompt = strata::ds4::penalty::counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+        const bool pen_on = r.pen.active();
+        const strata::ds4::penalty::Params* pen_p = pen_on ? &r.pen : nullptr;
+        std::vector<int32_t> pen_seq;
+        if (pen_on) {
+            for (size_t i = strata::ds4::penalty::history_start(r.ids.size(), pen_prompt, r.pen_from); i < r.ids.size(); ++i)
+                pen_seq.push_back((int32_t) r.ids[i]);
+            if (r.spec < 0 ? spec : r.spec != 0)
+                std::fprintf(stderr, "ds4 serve: penalties (penalty_last_n=%d) on this request: its drafts are off (the drafted-token verify does not penalise), so it decodes one token a step\n",
+                             r.pen.last_n);
+        }
+        // one pick: the plain launch when no penalty is on (as before), else the window of the history as it stands
+        std::vector<int32_t> pen_win;
+        auto pick = [&]() -> int {
+            if (!pen_on) return m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++);
+            pen_win.resize((size_t) r.pen.last_n);
+            strata::ds4::penalty::window_row(pen_seq, r.pen.last_n, pen_win.data());
+            return m.sample(r.temperature, r.top_p, r.top_k, r.min_p, r.seed, counter++, pen_p, pen_win.data());
+        };
+        int tok = pick();
         std::vector<int> got;
         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
         // VRAM hit, promotions a token) and DeepSeek's own - experts a token on the CPU lane, MB a token the storage
@@ -1058,10 +1111,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const bool rb_req = rb_on && held.empty();
         if (rb_on && !rb_req) std::fprintf(stderr, "ds4 serve: rollback: this conversation holds pictures: no restore points for this request\n");
         strata::ds4::rb::HoldBack rb_hold;
-        struct RbAux {   // what the serve loop adds to a restore point (the engine keeps the state): the token it resumes with and the sampler's counter
+        struct RbAux {   // what the serve loop adds to a restore point (the engine keeps the state): the token it resumes with, the sampler's counter,
+                         // and the penalty history's length at the point (it ends with that token: the rewind re-emits it)
             int64_t tag;
             int tok;
             unsigned long long counter;
+            size_t pen_len;
         };
         std::vector<RbAux> rb_aux;
         int rb_rewinds = 0;
@@ -1097,6 +1152,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             emit(tok);
             ++produced;
+            if (pen_on) pen_seq.push_back((int32_t) tok);   // the history: this token is fed by the next round, so it is in that pick's window
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);
             bool end = false;
@@ -1110,7 +1166,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (rb_req && m.rollback_due(produced - 1)) {   // DS4_ROLLBACK: a restore point here - tok is not fed yet, the state is what it left
                     std::string rerr;
                     if (m.rollback_point(produced - 1, rerr)) {
-                        rb_aux.push_back({produced - 1, tok, counter});
+                        rb_aux.push_back({produced - 1, tok, counter, pen_on ? pen_seq.size() : (size_t) 0});
                         if (rb_aux.size() > strata::ds4::rb::kRingSize + 1) rb_aux.erase(rb_aux.begin() + 1);   // (the first is the request's start)
                     } else {
                         std::fprintf(stderr, "ds4 serve: rollback: a restore point at token %lld failed (%s); the request runs on without it\n",
@@ -1121,10 +1177,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
                 // (a request's spec / dspark_conf keys over the engine's: the speed calibration measures both ways)
-                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
+                // (a request with penalties takes the plain step: the drafted-token verify takes no penalty window, so it cannot
+                // penalise the tokens it accepts; the request's other keys are unchanged)
+                const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool && !pen_on;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum)) {
+                           off, acc, err, r.cum, pen_p, &pen_seq)) {
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
@@ -1155,6 +1213,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                 const long long dropped = produced - rtag;
                                 tok = ax->tok;
                                 counter = ax->counter;
+                                if (pen_on) pen_seq.resize(ax->pen_len - 1);   // the history as the point saw it, without `tok` (the loop's top emits it again)
                                 rb_aux.erase(std::remove_if(rb_aux.begin(), rb_aux.end(), [&](const RbAux& a) { return a.tag > rtag; }), rb_aux.end());
                                 produced = rtag;
                                 got.clear();
@@ -1635,6 +1694,10 @@ int main(int argc, char** argv) {
     }
     if (const char* st = std::getenv("DS4_RB_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (DS4_ROLLBACK's ring, choice and hold-back on synthetic positions; =2 ends here)
         const bool pass = strata::ds4::rb::selftest();
+        if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
+    if (const char* st = std::getenv("DS4_PEN_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (the request penalties' arithmetic, windows and parsing values on hand-computed examples, no GPU; =2 ends here)
+        const bool pass = strata::ds4::penalty::selftest();
         if (std::atoi(st) >= 2) return pass ? 0 : 1;
     }
     if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
