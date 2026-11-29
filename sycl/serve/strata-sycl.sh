@@ -25,14 +25,16 @@ for a in "$@"; do args+=" $(printf '%q' "$a")"; done
 declare -A setting=([STRATA_VERIFY_DEVICE_PLAN]=1 [STRATA_VERIFY_NO_HOST]=1 [STRATA_STAGER_THREADS]=12)
 while IFS= read -r k; do
     case "$k" in
-        STRATA_SYCL_*) ;;                                 # this script's own settings
+        # this script's own settings; every other STRATA_SYCL_* name is an engine switch and goes in
+        STRATA_SYCL_ROOT|STRATA_SYCL_IMAGE|STRATA_SYCL_BIN|STRATA_SYCL_NAME) ;;
         STRATA_*|ONEAPI_*|UR_*|IGC_*|SYCL_*|ZES_*|NEOReadDebugKeys|OverrideDefaultFP64Settings) setting[$k]=${!k} ;;
     esac
 done < <(compgen -e)
 envs=()
 for k in "${!setting[@]}"; do
-    # the engine tests the switches by presence: a value of 0 (or empty) means "not set", so it is not passed on
-    case "${setting[$k]}" in 0|"") ;; *) envs+=(-e "$k=${setting[$k]}") ;; esac
+    # as the CUDA engine gets them: a 0 is passed on (many switches are on by default and 0 turns them off; dropping it
+    # left them on, issue #7). An empty value means "not set".
+    case "${setting[$k]}" in "") ;; *) envs+=(-e "$k=${setting[$k]}") ;; esac
 done
 exec docker run --rm -i --name "$name" --device /dev/dri --oom-score-adj 1000 --stop-timeout 30 --no-healthcheck \
     --ulimit memlock=-1 \

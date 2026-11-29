@@ -7,6 +7,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cstdio>
@@ -185,7 +186,18 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
     }
 }
 
-template <int TYPE, typename T>
+/// `VEC` (fork, Daily be4cf1c, sm_75 only): the group is dequantised into a register buffer and flushed with 16-byte
+/// stores.  The plain form writes each element where it is computed, which for a warp means 32 store instructions
+/// whose lanes are 64 bytes apart - 32 two-byte transactions per instruction.  **The values are identical** (the
+/// same arithmetic, the same order), only the stores are wider; the Turing build measured this kernel at 18% of the
+/// row's bandwidth.  (0.1.42's Q8_0 kernel below already writes coalesced and is left as it is.)
+template <int TYPE, typename T, bool VEC>
+/*
+DPCT1110: The total declared local variable size in device function
+dequant_kernel exceeds 128 bytes and may cause high register pressure. Consult
+with your hardware vendor to find the total register size available and adjust
+the code, or use smaller sub-group size to avoid high register pressure.
+*/
 __dpct_inline__ void dequant_kernel(const uint8_t *__restrict__ blocks,
                                     int64_t row_bytes, int64_t row0,
                                     int64_t rows, int64_t groups_per_row,
@@ -196,7 +208,19 @@ __dpct_inline__ void dequant_kernel(const uint8_t *__restrict__ blocks,
         item_ct1.get_local_id(2);
     if (g >= rows * groups_per_row) return;
     const int64_t r = g / groups_per_row, gi = g % groups_per_row;
-    group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, out + r * ld + gi * 32);
+    T* dst = out + r * ld + gi * 32;
+    if constexpr (!VEC) {
+        group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, dst);
+    } else {
+        __dpct_align__(16)
+            T buf[32]; // the uint4 flush below reads it as 16-byte vectors
+        group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, buf);
+        // 32 elements: 64 B for the 16-bit forms (4 x uint4), 128 B for the float one (8 x uint4)
+        constexpr int CHUNKS = (sizeof(T) == 2 ? 4 : 8);
+#pragma unroll
+        for (int c = 0; c < CHUNKS; ++c) reinterpret_cast<sycl::uint4 *>(
+            dst)[c] = reinterpret_cast<const sycl::uint4 *>(buf)[c];
+    }
 }
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
@@ -217,8 +241,8 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
 }
 
 template <typename T>
-void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream,
-            int64_t ld = 0) {
+void launch(int type, const void *blocks, int64_t row0, int64_t rows,
+            int64_t cols, T *out, void *stream, int64_t ld = 0) try {
     int be = 0, bb = 0;
     if (!geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
         std::fprintf(stderr, "dequant: unsupported type %d or shape %lld x %lld\n", type, (long long) rows,
@@ -230,8 +254,9 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     dpct::queue_ptr st = strata::q_of(stream);
+    const bool vec = false;   // the vectorised stores are the Turing (cc 7.5) form only; Xe keeps the plain kernel
 #define STRATA_DQ(TY)                                                          \
-    {                                                                          \
+    if (vec) {                                                                 \
         auto exp_props = sycl::ext::oneapi::experimental::properties{          \
             sycl::ext::oneapi::experimental::use_root_sync};                   \
                                                                                \
@@ -244,17 +269,45 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             auto ld_ct5 = ld;                                                  \
             auto out_ct6 = out;                                                \
                                                                                \
-            cgh.parallel_for<dpct_kernel_name<class dequant_kernel_ec9311,     \
-                                              dpct_kernel_scalar<TY>, T>>(     \
+            cgh.parallel_for<dpct_kernel_name<class dequant_kernel_050109,     \
+                                              dpct_kernel_scalar<TY>, T,       \
+                                              dpct_kernel_scalar<true>>>(      \
                 sycl::nd_range<3>(sycl::range(1, 1, grid) *                    \
                                       sycl::range(1, 1, 256),                  \
                                   sycl::range(1, 1, 256)),                     \
                 exp_props, [=](sycl::nd_item<3> item_ct1) {                    \
-                    dequant_kernel<TY, T>(p_ct0, row_bytes_ct1, row0_ct2,      \
-                                          rows_ct3, gpr_ct4, ld_ct5, out_ct6); \
+                    dequant_kernel<TY, T, true>(p_ct0, row_bytes_ct1,          \
+                                                row0_ct2, rows_ct3, gpr_ct4,   \
+                                                ld_ct5, out_ct6);              \
                 });                                                            \
         });                                                                    \
-    } break
+    } else {                                                                   \
+        auto exp_props = sycl::ext::oneapi::experimental::properties{          \
+            sycl::ext::oneapi::experimental::use_root_sync};                   \
+                                                                               \
+        st->submit([&](sycl::handler &cgh) {                                   \
+            auto p_ct0 = p;                                                    \
+            auto row_bytes_ct1 = row_bytes;                                    \
+            auto row0_ct2 = row0;                                              \
+            auto rows_ct3 = rows;                                              \
+            auto gpr_ct4 = gpr;                                                \
+            auto ld_ct5 = ld;                                                  \
+            auto out_ct6 = out;                                                \
+                                                                               \
+            cgh.parallel_for<dpct_kernel_name<class dequant_kernel_104662,     \
+                                              dpct_kernel_scalar<TY>, T,       \
+                                              dpct_kernel_scalar<false>>>(     \
+                sycl::nd_range<3>(sycl::range(1, 1, grid) *                    \
+                                      sycl::range(1, 1, 256),                  \
+                                  sycl::range(1, 1, 256)),                     \
+                exp_props, [=](sycl::nd_item<3> item_ct1) {                    \
+                    dequant_kernel<TY, T, false>(p_ct0, row_bytes_ct1,         \
+                                                 row0_ct2, rows_ct3, gpr_ct4,  \
+                                                 ld_ct5, out_ct6);             \
+                });                                                            \
+        });                                                                    \
+    }                                                                          \
+    break
     switch (type) {
     case 2: STRATA_DQ(2);
     case 6: STRATA_DQ(6);
@@ -280,6 +333,11 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     codes. Please replace the "get_error_string_dummy(...)" with a real
     error-handling function.
     */
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
 }
 
 }  // namespace

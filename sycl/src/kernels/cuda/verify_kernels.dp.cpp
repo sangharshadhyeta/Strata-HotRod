@@ -1,32 +1,37 @@
-// src/kernels/cuda/verify_kernels.cu - see include/strata/kernels/verify_kernels.hpp.
+#define DPCT_COMPAT_RT_VERSION 12080
+// src/kernels/cuda/verify_kernels.cu - see
+// include/strata/kernels/verify_kernels.hpp.
 //
-// The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
-// elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+// The per-token arithmetic of every kernel here is transcribed from its
+// single-token original (fused_gdn.cu, elementwise.cu) with the same operation
+// order, so a verify window reproduces plain decode bit for bit.
 #define DPCT_PROFILING_ENABLED
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <thread>
 #include <sycl/sycl.hpp>
-#include "strata/core/geometry.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/sycl_doorbell.hpp"
 #include "strata/kernels/verify_kernels.hpp"
-#include "strata/kernels/resident_plan_mirror.hpp"
+#include "strata/core/geometry.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <algorithm>
+#include <cfloat>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
-#include <atomic>
-#include <chrono>
-#include <memory>
 #include <mutex>
-#include <stdexcept>
-#include <thread>
+#include <utility>
 #include <vector>
+#include <cmath>
 
-#ifndef STRATA_PLAN_LOCAL
-#define STRATA_PLAN_LOCAL 1   // 0: the original one-thread plan kernel (A/B)
-#endif
 namespace strata::kernels {
 namespace {
 
@@ -50,18 +55,23 @@ void check(const char* what) {
 }
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
-__dpct_inline__ void gdn_conv_l2_multi_kernel(float *hist,
-                                              const float *__restrict__ qkv,
-                                              const float *__restrict__ w,
-                                              float *__restrict__ h, int C,
-                                              int qk_heads, float eps,
-                                              int t_begin, bool commit) {
+__dpct_inline__ void gdn_conv_l2_body(const int bx, const int by, float *hist,
+                                      const float *__restrict__ qkv,
+                                      const float *__restrict__ w,
+                                      float *__restrict__ h, int C,
+                                      int qk_heads, float eps, int t_begin,
+                                      bool commit) {
+    /*
+    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
+    used to allocate group-local memory at the none kernel functor scope of a
+    work-group data parallel kernel. You may need to adjust the code.
+    */
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &part =
     *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S / 32]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    const int t = t_begin + item_ct1.get_group(1);
-    const int c = item_ct1.get_group(2) * S + item_ct1.get_local_id(2);
+    const int t = t_begin + by;
+    const int c = bx * S + item_ct1.get_local_id(2);
     // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
     float win[3];
 #pragma unroll
@@ -77,12 +87,12 @@ auto &part =
     }
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
     float y = sum / (1.0f + sycl::native::exp(-sum));
-    if ((int)item_ct1.get_group(2) < qk_heads) {
+    if ((int) bx < qk_heads) {
         float sq = y * y;
         /*
-DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
+DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked
+sub_group function which may not be supported by all compilers or runtimes. You
+may need to adjust the code.
 */
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sq +=
@@ -105,6 +115,17 @@ runtimes. You may need to adjust the code.
         y *= sycl::rsqrt(ss + eps);
     }
     h[(size_t) t * C + c] = y;
+}
+
+__dpct_inline__ void gdn_conv_l2_multi_kernel(float *hist,
+                                              const float *__restrict__ qkv,
+                                              const float *__restrict__ w,
+                                              float *__restrict__ h, int C,
+                                              int qk_heads, float eps,
+                                              int t_begin, bool commit) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    gdn_conv_l2_body(item_ct1.get_group(2), item_ct1.get_group(1), hist, qkv, w,
+                     h, C, qk_heads, eps, t_begin, commit);
 }
 
 __dpct_inline__ void
@@ -130,17 +151,18 @@ gdn_conv_commit_kernel(float *__restrict__ hist, const float *__restrict__ qkv,
 template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
 /*
 DPCT1110: The total declared local variable size in device function
-gdn_ab_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
+gdn_ab_body exceeds 128 bytes and may cause high register pressure. Consult with
+your hardware vendor to find the total register size available and adjust the
+code, or use smaller sub-group size to avoid high register pressure.
 */
-__dpct_inline__ void gdn_ab_multi_kernel(
-    const float *__restrict__ x, const uint16_t *__restrict__ wa,
-    const uint16_t *__restrict__ wb, const float *__restrict__ dt,
-    const float *__restrict__ ssm_a, float *__restrict__ gate,
-    float *__restrict__ beta, int n, int h_v, int T) {
+__dpct_inline__ void
+gdn_ab_body(const int bx, const float *__restrict__ x,
+            const uint16_t *__restrict__ wa, const uint16_t *__restrict__ wb,
+            const float *__restrict__ dt, const float *__restrict__ ssm_a,
+            float *__restrict__ gate, float *__restrict__ beta, int n, int h_v,
+            int T) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int row = item_ct1.get_group(2) * 2 + (item_ct1.get_local_id(2) >> 5),
+    const int row = bx * 2 + (item_ct1.get_local_id(2) >> 5),
               lane = item_ct1.get_local_id(2) & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -220,23 +242,143 @@ __dpct_inline__ void gdn_ab_multi_kernel(
     }
 }
 
+template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
+__dpct_inline__ void gdn_ab_multi_kernel(
+    const float *__restrict__ x, const uint16_t *__restrict__ wa,
+    const uint16_t *__restrict__ wb, const float *__restrict__ dt,
+    const float *__restrict__ ssm_a, float *__restrict__ gate,
+    float *__restrict__ beta, int n, int h_v, int T) {
+    gdn_ab_body<MAX_T, EXACT_T>(
+        sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_group(2), x, wa,
+        wb, dt, ssm_a, gate, beta, n, h_v, T);
+}
+
+// 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
+// projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
+// the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
+template <int MAX_T, bool EXACT_T>
+__dpct_inline__ void gdn_conv_ab_kernel(
+    int conv_blocks, float *hist, const float *__restrict__ qkv,
+    const float *__restrict__ w, float *__restrict__ h, int C, int qk_heads,
+    float eps, int t_begin, bool commit, const float *__restrict__ x,
+    const uint16_t *__restrict__ wa, const uint16_t *__restrict__ wb,
+    const float *__restrict__ dt, const float *__restrict__ ssm_a,
+    float *__restrict__ gate, float *__restrict__ beta, int n, int h_v, int T) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int ab_blocks =
+        (2 * h_v + 1) / 2; // the a/b blocks first: their dot chain is the
+                           // longer one, so it starts with the first wave
+    if ((int)item_ct1.get_group(2) >= ab_blocks) {
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        gdn_conv_l2_body((int)item_ct1.get_group(2) - ab_blocks,
+                         (int)item_ct1.get_group(1), hist, qkv, w, h, C,
+                         qk_heads, eps, t_begin, commit);
+    } else if (item_ct1.get_group(1) == 0 && item_ct1.get_local_id(2) < 64) {
+        gdn_ab_body<MAX_T, EXACT_T>((int)item_ct1.get_group(2), x, wa, wb, dt,
+                                    ssm_a, gate, beta, n, h_v, T);
+    }
+}
+
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
-/*
-DPCT1110: The total declared local variable size in device function
-gdn_step_commit_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
+// DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
+// rows the window holds) is reported and the commit skipped, where the fault would be a memory-aperture violation
+__dpct_inline__ void gdn_step_commit_body(float *__restrict__ state,
+                                          const float *__restrict__ hbuf, int C,
+                                          const float *__restrict__ gate,
+                                          const float *__restrict__ beta,
+                                          int h_k, int h_v, int n);
+
+template <bool DBG>
 __dpct_inline__ void gdn_step_commit_kernel(
     float *__restrict__ state, const float *__restrict__ hbuf, int C,
     const float *__restrict__ gate, const float *__restrict__ beta, int h_k,
-    int h_v, const int32_t *__restrict__ n_keep) {
+    int h_v, const int32_t *__restrict__ n_keep, int n_max,
+    // DBG only, else nullptr: a sycl::stream holds buffers, which a recorded command graph (the verify window's) rejects
+    const sycl::stream *stream_ct1) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int n = *n_keep;
     if (n <= 0) return;
-    auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(
-        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if (DBG && n > n_max) {
+        if constexpr (DBG) {
+            if (item_ct1.get_group(2) == 0 && item_ct1.get_group(1) == 0 &&
+                item_ct1.get_local_id(2) == 0 && item_ct1.get_local_id(1) == 0)
+                *stream_ct1 << "strata DBG: gdn_step_commit: n_keep " << n
+                            << " is past the window's " << n_max
+                            << " rows: commit skipped (#937)\n";
+        }
+        return;
+    }
+    gdn_step_commit_body(state, hbuf, C, gate, beta, h_k, h_v, n);
+}
+
+// engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
+// layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
+__dpct_inline__ void gdn_step_commit_layers_kernel(
+    float *__restrict__ state, long long state_stride,
+    const float *__restrict__ hbuf, long long h_stride, int C,
+    const float *__restrict__ gate, const float *__restrict__ beta,
+    long long gb_stride, int h_k, int h_v, const int32_t *__restrict__ n_keep) {
+    const int n = *n_keep;
+    if (n <= 0) return;
+    const long long z =
+        sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_group(0);
+    gdn_step_commit_body(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
+                         h_v, n);
+}
+
+// engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
+__dpct_inline__ void
+gdn_conv_commit_layers_kernel(float *__restrict__ hist0, long long hist_stride,
+                              const float *__restrict__ qkv0,
+                              long long qkv_stride, int C,
+                              const int32_t *__restrict__ n_keep) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int c = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+                  item_ct1.get_local_id(2);
+    if (c >= C) return;
+    const int n = *n_keep;
+    if (n <= 0) return;
+    float *hist = hist0 + (long long)item_ct1.get_group(1) * hist_stride;
+    const float *qkv = qkv0 + (long long)item_ct1.get_group(1) * qkv_stride;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;          // the last three of [hist(3) | x_0..x_{n-1}]
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
+/*
+DPCT1110: The total declared local variable size in device function
+gdn_step_commit_body exceeds 128 bytes and may cause high register pressure.
+Consult with your hardware vendor to find the total register size available and
+adjust the code, or use smaller sub-group size to avoid high register pressure.
+*/
+__dpct_inline__ void gdn_step_commit_body(float *__restrict__ state,
+                                          const float *__restrict__ hbuf, int C,
+                                          const float *__restrict__ gate,
+                                          const float *__restrict__ beta,
+                                          int h_k, int h_v, int n) {
+    /*
+    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
+    used to allocate group-local memory at the none kernel functor scope of a
+    work-group data parallel kernel. You may need to adjust the code.
+    */
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S]>(
+    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    /*
+    DPCT1115: The sycl::ext::oneapi::group_local_memory_for_overwrite is
+    used to allocate group-local memory at the none kernel functor scope of a
+    work-group data parallel kernel. You may need to adjust the code.
+    */
     auto &red =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[RG][32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -350,10 +492,23 @@ __dpct_inline__ void gdn_step_norm_multi_kernel(
     const float *__restrict__ z, const float *__restrict__ gamma, float eps,
     float *__restrict__ y, int h_k, int h_v, int T,
     const int32_t *__restrict__ n_keep, int t_out_begin,
-    GdnQ81 *__restrict__ xq) {
+    GdnQ81 *__restrict__ xq, GdnGroups grp = {}) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
-    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if (grp.n > 0) { // group blockIdx.y - its slot's state and its rows of the
+                     // window's buffers
+        const int gi = item_ct1.get_group(1), f = grp.first[gi];
+        state = grp.state[gi];
+        hbuf += (size_t) f * C;
+        gate += (size_t) f * h_v;
+        beta += (size_t) f * h_v;
+        z += (size_t) f * S * h_v;
+        y += (size_t) f * S * h_v;
+        T = grp.ntok[gi];
+        n_keep = grp.keep[gi];
+    }
+    auto &sk =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &sq =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -460,9 +615,9 @@ auto &sk = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][S]>(
         // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
         /*
-DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
+DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature masked
+sub_group function which may not be supported by all compilers or runtimes. You
+may need to adjust the code.
 */
 #pragma unroll
         for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part +=
@@ -868,6 +1023,16 @@ fetch_blobs_kernel(const unsigned long long *__restrict__ src,
     }
 }
 
+__dpct_inline__ void res_patch_kernel(int32_t *__restrict__ table,
+                                      const volatile int32_t *pairs, int n) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+#pragma unroll
+    for (int k = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+                 item_ct1.get_local_id(2);
+         k < n; k += item_ct1.get_group_range(2) * item_ct1.get_local_range(2))
+        table[pairs[2 * k]] = pairs[2 * k + 1];
+}
+
 __dpct_inline__ void rebase_ptrs_kernel(unsigned long long *ptr,
                                         const int32_t *n,
                                         unsigned long long base,
@@ -1025,7 +1190,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                 auto blob_bytes_ct3 = (long long)(blob_bytes / 16);
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class fetch_blobs_kernel_14b6f5>>(
+                    dpct_kernel_name<class fetch_blobs_kernel_516f6c>>(
                     sycl::nd_range<3>(sycl::range(1, 1, 48 * 8) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -1038,13 +1203,33 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     check("fetch_blobs");
 }
 
+void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
+    if (n <= 0) return;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class res_patch_kernel_e9a3d1>>(
+                sycl::nd_range<3>(
+                    sycl::range(1, 1,
+                                (n + 255) / 256 < 64 ? (n + 255) / 256 : 64) *
+                        sycl::range(1, 1, 256),
+                    sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    res_patch_kernel(table, pairs, n);
+                });
+    }
+    check("res_patch");
+}
+
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class rebase_ptrs_kernel_436f27>>(
+            ->parallel_for<dpct_kernel_name<class rebase_ptrs_kernel_eb1ac5>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 128),
                                   sycl::range(1, 1, 128)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -1062,7 +1247,7 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class add_streams_broadcast_kernel_7de8f5>>(
+                dpct_kernel_name<class add_streams_broadcast_kernel_0d0268>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n_tok,
                                 (unsigned)((n_embd * hc + 255) / 256)) *
@@ -1087,7 +1272,7 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class ident_hits_kernel_287489>>(
+            ->parallel_for<dpct_kernel_name<class ident_hits_kernel_50fc76>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -1127,7 +1312,7 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class copy_row_to_first_kernel_993785>>(
+                dpct_kernel_name<class copy_row_to_first_kernel_0fc3d0>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 16) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -1145,7 +1330,7 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class mtp_select_kernel_4611fe>>(
+            ->parallel_for<dpct_kernel_name<class mtp_select_kernel_117a32>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -1162,7 +1347,7 @@ void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class force_token_kernel_a9fa72>>(
+            ->parallel_for<dpct_kernel_name<class force_token_kernel_831514>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     force_token_kernel(tok, force, j);
@@ -1182,11 +1367,11 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
             long long row_bytes_ct1 = row_bytes / 16;
 
             cgh.parallel_for<
-                dpct_kernel_name<class gather_rows_kernel_b3ae5a, sycl::uint4>>(
+                dpct_kernel_name<class gather_rows_kernel_f65a4c, sycl::uint4>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 48 * 8) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
-                [=](sycl::nd_item<3> item_ct1) {
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
                     gather_rows_kernel((const sycl::uint4 *)src, row_bytes_ct1,
                                        ids, n, (sycl::uint4 *)dst);
                 });
@@ -1200,11 +1385,11 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
             long long row_bytes_ct1 = row_bytes / 4;
 
             cgh.parallel_for<
-                dpct_kernel_name<class gather_rows_kernel_f256ac, uint32_t>>(
+                dpct_kernel_name<class gather_rows_kernel_740e0f, uint32_t>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 48 * 8) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
-                [=](sycl::nd_item<3> item_ct1) {
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
                     gather_rows_kernel((const uint32_t *)src, row_bytes_ct1,
                                        ids, n, (uint32_t *)dst);
                 });
@@ -1214,11 +1399,11 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class gather_rows_kernel_c5b171, uint8_t>>(
+            dpct_kernel_name<class gather_rows_kernel_c96ce0, uint8_t>>(
             sycl::nd_range<3>(sycl::range(1, 1, 48 * 8) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
-            [=](sycl::nd_item<3> item_ct1) {
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
                 gather_rows_kernel(src, row_bytes, ids, n, dst);
             });
     }
@@ -1231,7 +1416,7 @@ void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class map_ids_kernel_43a113>>(
+            ->parallel_for<dpct_kernel_name<class map_ids_kernel_07182e>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 64), sycl::range(1, 1, 64)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     map_ids_kernel(ids, table, n);
@@ -1251,7 +1436,7 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class row_top_prob_kernel_6adbe2>>(
+            ->parallel_for<dpct_kernel_name<class row_top_prob_kernel_54fcff>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n_rows) *
                                       sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
@@ -1518,7 +1703,7 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class argmax_rows_kernel_d5bcf6>>(
+            ->parallel_for<dpct_kernel_name<class argmax_rows_kernel_f051e6>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n_rows, (unsigned)nb) *
                         sycl::range(1, 1, kArgThreads),
@@ -1544,7 +1729,7 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class row_top_prob_split_kernel_9495b0>>(
+                dpct_kernel_name<class row_top_prob_split_kernel_06a8b4>>(
                 sycl::nd_range<3>(sycl::range(1, (unsigned)n_rows, kTopBlocks) *
                                       sycl::range(1, 1, 1024 / kTopBlocks),
                                   sycl::range(1, 1, 1024 / kTopBlocks)),
@@ -1569,6 +1754,254 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
     row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
 }
 #endif
+
+namespace {
+// grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
+// test is on the bits (exponent all ones), so --use_fast_math cannot fold it away.
+__dpct_inline__ void logits_nonfinite_kernel(const float *__restrict__ logits,
+                                             int n, int per_block,
+                                             uint32_t *flags) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int row = (int)item_ct1.get_group(1), b = (int)item_ct1.get_group(2);
+    const float* l = logits + (size_t) row * n;
+    const int lo = b * per_block, hi = sycl::min(n, lo + per_block);
+    int bad = 0;
+#pragma unroll
+    for (int v = lo + (int)item_ct1.get_local_id(2); v < hi;
+         v += (int)item_ct1.get_local_range(2))
+        bad |=
+            (sycl::bit_cast<unsigned int>(l[v]) & 0x7f800000u) == 0x7f800000u;
+    /*
+    DPCT1065: Consider replacing sycl::nd_item::barrier() with
+    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
+    performance if there is no access to global memory.
+    */
+    bad = (item_ct1.barrier(),
+           sycl::any_of_group(
+               sycl::ext::oneapi::this_work_item::get_work_group<3>(), bad));
+    if (item_ct1.get_local_id(2) == 0) flags[row * kNonfiniteBlocks + b] =
+        bad ? 1u : 0u;
+}
+}  // namespace
+
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<
+                dpct_kernel_name<class logits_nonfinite_kernel_c4d32f>>(
+                sycl::nd_range<3>(sycl::range(1, (unsigned)n_rows,
+                                              (unsigned)kNonfiniteBlocks) *
+                                      sycl::range(1, 1, 256),
+                                  sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    logits_nonfinite_kernel(logits, n, per_block, flags);
+                });
+    }
+    check("logits_nonfinite_rows");
+}
+
+namespace {
+// STRATA_ROUTE_BUDGET_DYN: one block per row.  Each thread keeps the two largest logits of its strided slice (an equal value
+// counts again, as in a sorted list); a tree over the block's (first, second) pairs leaves the row's top two in slot 0.
+// Shared memory only, so it runs the same on CUDA and HIP.
+constexpr int kMarginThreads = 256;
+__dpct_inline__ void logits_margin_kernel(const float *__restrict__ logits,
+                                          int n, float *__restrict__ gap,
+                                          int32_t *__restrict__ top1) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+auto &s1 =
+    *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kMarginThreads]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &s2 = *sycl::ext::oneapi::group_local_memory_for_overwrite<
+        float[kMarginThreads]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &i1 = *sycl::ext::oneapi::group_local_memory_for_overwrite<
+        int[kMarginThreads]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const float *l = logits + (size_t)item_ct1.get_group(2) * (size_t)n;
+    float m1 = -INFINITY, m2 = -INFINITY;
+    int j1 = -1;
+    for (int v = (int)item_ct1.get_local_id(2); v < n; v += kMarginThreads) {
+        const float x = l[v];
+        if (x > m1 || j1 < 0) { m2 = m1; m1 = x; j1 = v; }
+        else if (x > m2) m2 = x;
+    }
+    s1[item_ct1.get_local_id(2)] = m1;
+    s2[item_ct1.get_local_id(2)] = m2;
+    i1[item_ct1.get_local_id(2)] = j1;
+    for (int s = kMarginThreads / 2; s > 0; s >>= 1) {
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        if ((int)item_ct1.get_local_id(2) < s) {
+            const float a1 = s1[item_ct1.get_local_id(2)],
+                        a2 = s2[item_ct1.get_local_id(2)],
+                        b1 = s1[item_ct1.get_local_id(2) + s],
+                        b2 = s2[item_ct1.get_local_id(2) + s];
+            const int ai = i1[item_ct1.get_local_id(2)],
+                      bi = i1[item_ct1.get_local_id(2) + s];
+            // the top-1 id: the larger first value; on a tie the smaller id (the same rule for every window, so stand-in and exact agree)
+            const bool take_b = b1 > a1 || (b1 == a1 && bi >= 0 && (ai < 0 || bi < ai));
+            i1[item_ct1.get_local_id(2)] = take_b ? bi : ai;
+            s1[item_ct1.get_local_id(2)] = sycl::fmax(a1, b1);
+            s2[item_ct1.get_local_id(2)] =
+                sycl::fmax(sycl::fmin(a1, b1), sycl::fmax(a2, b2));
+        }
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    if (item_ct1.get_local_id(2) == 0) {
+        gap[item_ct1.get_group(2)] = s1[0] - s2[0];
+        top1[item_ct1.get_group(2)] = i1[0];
+    }
+}
+}  // namespace
+
+void logits_margin_rows(const float* logits, int n_rows, int n, float* gap, int32_t* top1, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class logits_margin_kernel_d111e9>>(
+                sycl::nd_range<3>(sycl::range(1, 1, (unsigned)n_rows) *
+                                      sycl::range(1, 1, kMarginThreads),
+                                  sycl::range(1, 1, kMarginThreads)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    logits_margin_kernel(logits, n, gap, top1);
+                });
+    }
+    check("logits_margin_rows");
+}
+
+// STRATA_MASK=learn: KL(p || q), p = softmax(e), q = softmax(f): sum p (e - f) - lse(e) + lse(f). One block of 1024 threads; the sums are double.
+namespace {
+inline double logit_kl_block_sum(double v, double *sh) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    sh[item_ct1.get_local_id(2)] = v;
+    /*
+    DPCT1065: Consider replacing sycl::nd_item::barrier() with
+    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
+    performance if there is no access to global memory.
+    */
+    item_ct1.barrier();
+#pragma unroll
+    for (int s = item_ct1.get_local_range(2) >> 1; s > 0; s >>= 1) {
+        if (item_ct1.get_local_id(2) < s) sh[item_ct1.get_local_id(2)] +=
+            sh[item_ct1.get_local_id(2) + s];
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        /*
+        DPCT1065: Consider replacing sycl::nd_item::barrier() with
+        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
+        better performance if there is no access to global memory.
+        */
+        item_ct1.barrier();
+    }
+    const double r = sh[0];
+    /*
+    DPCT1065: Consider replacing sycl::nd_item::barrier() with
+    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
+    performance if there is no access to global memory.
+    */
+    item_ct1.barrier();
+    return r;
+}
+__dpct_inline__ void logit_kl_kernel(const float *__restrict__ e,
+                                     const float *__restrict__ f, int n,
+                                     float *__restrict__ out) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+auto &shf = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[1024]>(
+    sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &shd =
+        *sycl::ext::oneapi::group_local_memory_for_overwrite<double[1024]>(
+            sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const int tid = item_ct1.get_local_id(2);
+    float me = -FLT_MAX, mf = -FLT_MAX;
+#pragma unroll
+    for (int i = tid; i < n; i += item_ct1.get_local_range(2)) {
+        me = sycl::fmax(me, e[i]);
+        mf = sycl::fmax(mf, f[i]);
+    }
+    shf[tid] = me;
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int s = item_ct1.get_local_range(2) >> 1; s > 0; s >>= 1) {
+        if (tid < s) shf[tid] = sycl::fmax(shf[tid], shf[tid + s]);
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+    }
+    me = shf[0];
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    shf[tid] = mf;
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int s = item_ct1.get_local_range(2) >> 1; s > 0; s >>= 1) {
+        if (tid < s) shf[tid] = sycl::fmax(shf[tid], shf[tid + s]);
+        /*
+        DPCT1118: SYCL group functions and algorithms must be encountered in
+        converged control flow. You may need to adjust the code.
+        */
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+    }
+    mf = shf[0];
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    double se = 0.0, sf = 0.0, st = 0.0;
+    for (int i = tid; i < n; i += item_ct1.get_local_range(2)) {
+        const float ei = e[i], fi = f[i];
+        const double a = sycl::native::exp(ei - me),
+                     b = sycl::native::exp(fi - mf);
+        se += a;
+        sf += b;
+        st += a * (double) (ei - fi);
+    }
+    se = logit_kl_block_sum(se, shd);
+    sf = logit_kl_block_sum(sf, shd);
+    st = logit_kl_block_sum(st, shd);
+    if (tid == 0) {
+        const double kl = st / se - ((double)me + sycl::log(se)) +
+                          ((double)mf + sycl::log(sf));
+        out[0] = (float) (kl > 0.0 ? kl : 0.0);
+    }
+}
+}  // namespace
+
+void logit_kl(const float* exact, const float* first, int n, float* out, void* stream) {
+    if (n <= 0) return;
+    /*
+    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
+    limit. To get the device limit, query info::device::max_work_group_size.
+    Adjust the work-group size if needed.
+    */
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(
+            strata::q_of(stream)->get_device(),
+            {sycl::aspect::fp64});
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class logit_kl_kernel_d33581>>(
+                sycl::nd_range<3>(sycl::range(1, 1, 1024),
+                                  sycl::range(1, 1, 1024)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    logit_kl_kernel(exact, first, n, out);
+                });
+    }
+    check("logit_kl");
+}
 
 bool multi_block_head_ops() {
 #if defined(__HIPCC__)
@@ -1636,7 +2069,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class window_ids_kernel_581536>>(
+            ->parallel_for<dpct_kernel_name<class window_ids_kernel_05354c>>(
                 sycl::nd_range<3>(sycl::range(1, (unsigned)n, 8) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -1654,7 +2087,7 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class dense_steps_kernel_fd7245>>(
+            ->parallel_for<dpct_kernel_name<class dense_steps_kernel_47252e>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 64), sycl::range(1, 1, 64)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     dense_steps_kernel(cells, n, steps);
@@ -1676,7 +2109,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class gdn_conv_l2_multi_kernel_b3f737>>(
+                dpct_kernel_name<class gdn_conv_l2_multi_kernel_e1d3a8>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n_tok, (unsigned)(channels / S)) *
                         sycl::range(1, 1, S),
@@ -1692,6 +2125,143 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_l2_multi");
 }
 
+void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                       float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
+                       const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
+                       int h_v, void* stream) {
+    if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd % 8 != 0 ||
+        (commit && (n_tok != 1 || t_begin != 0))) {
+        std::fprintf(stderr, "gdn_conv_ab_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    const int conv_blocks = channels / S, ab_blocks = (2 * h_v + 1) / 2;
+    const dpct::dim3 grid((unsigned)(conv_blocks + ab_blocks), (unsigned)n_tok);
+    dpct::queue_ptr st = strata::q_of(stream);
+    float* hist = const_cast<float*>(history);
+    switch (n_tok) {
+    case 1: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_c32fda,
+                             dpct_kernel_scalar<1>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<1, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    case 2: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_f5350d,
+                             dpct_kernel_scalar<2>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<2, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    case 3: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_92584b,
+                             dpct_kernel_scalar<3>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<3, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    case 4: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_dde9c0,
+                             dpct_kernel_scalar<4>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<4, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    case 5: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_b7bf39,
+                             dpct_kernel_scalar<5>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<5, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    case 6: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_conv_ab_kernel_614e8b,
+                             dpct_kernel_scalar<6>, dpct_kernel_scalar<true>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<6, true>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    default: {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<dpct_kernel_name<class gdn_conv_ab_kernel_522045,
+                                          dpct_kernel_scalar<kVerifyMaxT>,
+                                          dpct_kernel_scalar<false>>>(
+            sycl::nd_range<3>(grid * sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                gdn_conv_ab_kernel<kVerifyMaxT, false>(
+                    conv_blocks, hist, qkv, conv_w, h, channels, qk_heads, eps,
+                    t_begin, commit, x, w_alpha, w_beta, dt, ssm_a, gate, beta,
+                    n_embd, h_v, n_tok);
+            });
+    } break;
+    }
+    check("gdn_conv_ab_multi");
+}
+
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream) {
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -1699,7 +2269,7 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class gdn_conv_commit_kernel_dc1d7f>>(
+                dpct_kernel_name<class gdn_conv_commit_kernel_4ec9d6>>(
                 sycl::nd_range<3>(
                     sycl::range(1, 1, (unsigned)((channels + 255) / 256)) *
                         sycl::range(1, 1, 256),
@@ -1709,6 +2279,62 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
                 });
     }
     check("gdn_conv_commit");
+}
+
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+    // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
+    static const bool per_layer = [] {
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+    }();
+    if (per_layer || n_layers <= 0 || n_layers > 65535 || n_max < 1 || n_max > kVerifyMaxT || n_keep == nullptr ||
+        h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+        return false;
+    dpct::queue_ptr st = strata::q_of(stream);
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->submit([&](sycl::handler &cgh) {
+            auto state_conv_off_ct0 = state + conv_off;
+
+            cgh.parallel_for<
+                dpct_kernel_name<class gdn_conv_commit_layers_kernel_b42a75>>(
+                sycl::nd_range<3>(
+                    sycl::range(1, (unsigned)n_layers,
+                                (unsigned)((conv_channels + 255) / 256)) *
+                        sycl::range(1, 1, 256),
+                    sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    gdn_conv_commit_layers_kernel(
+                        state_conv_off_ct0, (long long)state_stride, qkv,
+                        (long long)qkv_stride, conv_channels, n_keep);
+                });
+        });
+    }
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        st->parallel_for<
+            dpct_kernel_name<class gdn_step_commit_layers_kernel_1359f1>>(
+            sycl::nd_range<3>(
+                sycl::range((unsigned)n_layers, 4u, (unsigned)h_v) *
+                    sycl::range(1, RG, 32),
+                sycl::range(1, RG, 32)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                gdn_step_commit_layers_kernel(
+                    state, (long long)state_stride, h, (long long)h_stride,
+                    conv_channels, gate, beta, (long long)gb_stride, h_k, h_v,
+                    n_keep);
+            });
+    }
+    check("gdn_commit_layers");
+    return true;
 }
 
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
@@ -1725,7 +2351,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_035101,
                              dpct_kernel_scalar<1>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1740,7 +2366,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_c39067,
                              dpct_kernel_scalar<2>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1755,7 +2381,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_4b375a,
                              dpct_kernel_scalar<3>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1770,7 +2396,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_db9a49,
                              dpct_kernel_scalar<4>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1785,7 +2411,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_b1344f,
                              dpct_kernel_scalar<5>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1800,7 +2426,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             sycl::ext::oneapi::experimental::use_root_sync};
 
         st->parallel_for<
-            dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+            dpct_kernel_name<class gdn_ab_multi_kernel_635503,
                              dpct_kernel_scalar<6>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
                               sycl::range(1, 1, 64)),
@@ -1814,7 +2440,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        st->parallel_for<dpct_kernel_name<class gdn_ab_multi_kernel_34dcce,
+        st->parallel_for<dpct_kernel_name<class gdn_ab_multi_kernel_69f130,
                                           dpct_kernel_scalar<kVerifyMaxT>,
                                           dpct_kernel_scalar<false>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 64),
@@ -1828,6 +2454,73 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     } break;
     }
     check("gdn_ab_multi");
+}
+
+void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+                          void* stream) {
+    if (groups.n < 1 || groups.n > 8 || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+        std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
+        std::exit(1);
+    }
+    for (int i = 0; i < groups.n; ++i)
+        if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT || (commit && !groups.keep[i])) {
+            std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
+            std::exit(1);
+        }
+    const dpct::dim3 g1((unsigned)h_v, (unsigned)groups.n), b1(S, RG);
+    // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
+    // one-row groups (keep, t_out_begin 0)
+    if (commit)
+        /*
+        DPCT1049: The work-group size passed to the SYCL kernel may exceed
+        the limit. To get the device limit, query
+        info::device::max_work_group_size. Adjust the work-group size if needed.
+        */
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(
+            strata::q_of(stream)->get_device(),
+            {sycl::aspect::fp16});
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<
+                class gdn_step_norm_multi_kernel_c4f298,
+                dpct_kernel_scalar<false>, dpct_kernel_scalar<false>>>(
+                sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        gdn_step_norm_multi_kernel<false, false>(
+                            nullptr, h, conv_channels, gate, beta, z, gamma,
+                            eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+                    });
+    } else
+    /*
+    DPCT1049: The work-group size passed to the SYCL kernel may exceed
+    the limit. To get the device limit, query
+    info::device::max_work_group_size. Adjust the work-group size if needed.
+    */
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(
+            strata::q_of(stream)->get_device(),
+            {sycl::aspect::fp16});
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<
+                class gdn_step_norm_multi_kernel_b02421,
+                dpct_kernel_scalar<true>, dpct_kernel_scalar<false>>>(
+                sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        gdn_step_norm_multi_kernel<true, false>(
+                            nullptr, h, conv_channels, gate, beta, z, gamma,
+                            eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+                    });
+    }
+    check("gdn_step_norm_groups");
 }
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -1856,7 +2549,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 
             strata::q_of(stream)
                 ->parallel_for<
-                    dpct_kernel_name<class gdn_state_replay_kernel_e4d4c4,
+                    dpct_kernel_name<class gdn_state_replay_kernel_8215b1,
                                      dpct_kernel_scalar<kVerifyMaxT>>>(
                     sycl::nd_range<3>(grid * block, block), exp_props,
                     [=](sycl::nd_item<3> item_ct1) {
@@ -1877,7 +2570,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 
                 strata::q_of(stream)
                     ->parallel_for<
-                        dpct_kernel_name<class gdn_step_split_kernel_83c676,
+                        dpct_kernel_name<class gdn_step_split_kernel_217941,
                                          dpct_kernel_scalar<true>>>(
                         sycl::nd_range<3>(grid * block, block), exp_props,
                         [=](sycl::nd_item<3> item_ct1) {
@@ -1896,10 +2589,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             if (xq) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(
+                    strata::q_of(stream)->get_device(),
+                    {sycl::aspect::fp16});
 
                 strata::q_of(stream)
                     ->parallel_for<
-                        dpct_kernel_name<class gdn_out_norm_kernel_a650eb,
+                        dpct_kernel_name<class gdn_out_norm_kernel_1d99e6,
                                          dpct_kernel_scalar<true>>>(
                         sycl::nd_range<3>(ng * sycl::range(1, RG, S),
                                           sycl::range(1, RG, S)),
@@ -1920,10 +2616,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             else {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
+                dpct::has_capability_or_fail(
+                    strata::q_of(stream)->get_device(),
+                    {sycl::aspect::fp16});
 
                 strata::q_of(stream)
                     ->parallel_for<
-                        dpct_kernel_name<class gdn_out_norm_kernel_f6dfab,
+                        dpct_kernel_name<class gdn_out_norm_kernel_be76f4,
                                          dpct_kernel_scalar<false>>>(
                         sycl::nd_range<3>(ng * sycl::range(1, RG, S),
                                           sycl::range(1, RG, S)),
@@ -1944,20 +2643,45 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         return !e || e[0] != '0';
     }();
     if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
-        {
+        static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
+        if (dbg) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
             strata::q_of(stream)
-                ->parallel_for<
-                    dpct_kernel_name<class gdn_step_commit_kernel_5d9da7>>(
-                    sycl::nd_range<3>(sycl::range(1, 4u, (unsigned)h_v) *
-                                          sycl::range(1, RG, 32),
-                                      sycl::range(1, RG, 32)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        gdn_step_commit_kernel(state, h, conv_channels, gate,
-                                               beta, h_k, h_v, n_keep);
-                    });
+                ->submit([&](sycl::handler &cgh) {
+                    sycl::stream stream_ct1(64 * 1024, 80, cgh);
+
+                    cgh.parallel_for<
+                        dpct_kernel_name<class gdn_step_commit_kernel_6df8eb,
+                                         dpct_kernel_scalar<true>>>(
+                        sycl::nd_range<3>(sycl::range(1, 4u, (unsigned)h_v) *
+                                              sycl::range(1, RG, 32),
+                                          sycl::range(1, RG, 32)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            gdn_step_commit_kernel<true>(
+                                state, h, conv_channels, gate, beta, h_k, h_v,
+                                n_keep, n_tok, &stream_ct1);
+                        });
+                });
+        } else {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::use_root_sync};
+
+            strata::q_of(stream)
+                ->submit([&](sycl::handler &cgh) {
+                    cgh.parallel_for<
+                        dpct_kernel_name<class gdn_step_commit_kernel_10409d,
+                                         dpct_kernel_scalar<false>>>(
+                        sycl::nd_range<3>(sycl::range(1, 4u, (unsigned)h_v) *
+                                              sycl::range(1, RG, 32),
+                                          sycl::range(1, RG, 32)),
+                        exp_props, [=](sycl::nd_item<3> item_ct1) {
+                            gdn_step_commit_kernel<false>(
+                                state, h, conv_channels, gate, beta, h_k, h_v,
+                                n_keep, n_tok, nullptr);
+                        });
+                });
         }
         check("gdn_step_commit");
         return;
@@ -1973,17 +2697,20 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         if (all_out) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
+            dpct::has_capability_or_fail(
+                strata::q_of(stream)->get_device(),
+                {sycl::aspect::fp16});
 
             strata::q_of(stream)
                 ->parallel_for<dpct_kernel_name<
-                    class gdn_step_norm_multi_kernel_42ae26,
+                    class gdn_step_norm_multi_kernel_b7a419,
                     dpct_kernel_scalar<true>, dpct_kernel_scalar<true>>>(
                     sycl::nd_range<3>(g1 * b1, b1), exp_props,
                     [=](sycl::nd_item<3> item_ct1)
                         [[sycl::reqd_sub_group_size(32)]] {
                             gdn_step_norm_multi_kernel<true, true>(
                                 state, h, conv_channels, gate, beta, z, gamma,
-                                eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
+                                eps, y, h_k, h_v, n_tok, nullptr, 0, xq, {});
                         });
         }
         /*
@@ -1994,10 +2721,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         else {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
+            dpct::has_capability_or_fail(
+                strata::q_of(stream)->get_device(),
+                {sycl::aspect::fp16});
 
             strata::q_of(stream)
                 ->parallel_for<dpct_kernel_name<
-                    class gdn_step_norm_multi_kernel_42ae26,
+                    class gdn_step_norm_multi_kernel_38396e,
                     dpct_kernel_scalar<false>, dpct_kernel_scalar<true>>>(
                     sycl::nd_range<3>(g1 * b1, b1), exp_props,
                     [=](sycl::nd_item<3> item_ct1)
@@ -2005,7 +2735,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                             gdn_step_norm_multi_kernel<false, true>(
                                 state, h, conv_channels, gate, beta, z, gamma,
                                 eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
-                                xq);
+                                xq, {});
                         });
         }
     } else if (all_out) {
@@ -2016,17 +2746,20 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(
+            strata::q_of(stream)->get_device(),
+            {sycl::aspect::fp16});
 
         strata::q_of(stream)
             ->parallel_for<dpct_kernel_name<
-                class gdn_step_norm_multi_kernel_42ae26,
+                class gdn_step_norm_multi_kernel_04e47f,
                 dpct_kernel_scalar<true>, dpct_kernel_scalar<false>>>(
                 sycl::nd_range<3>(g1 * b1, b1), exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         gdn_step_norm_multi_kernel<true, false>(
                             state, h, conv_channels, gate, beta, z, gamma, eps,
-                            y, h_k, h_v, n_tok, nullptr, 0, nullptr);
+                            y, h_k, h_v, n_tok, nullptr, 0, nullptr, {});
                     });
     } else {
         /*
@@ -2036,17 +2769,21 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
+        dpct::has_capability_or_fail(
+            strata::q_of(stream)->get_device(),
+            {sycl::aspect::fp16});
 
         strata::q_of(stream)
             ->parallel_for<dpct_kernel_name<
-                class gdn_step_norm_multi_kernel_42ae26,
+                class gdn_step_norm_multi_kernel_9fc4fa,
                 dpct_kernel_scalar<false>, dpct_kernel_scalar<false>>>(
                 sycl::nd_range<3>(g1 * b1, b1), exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         gdn_step_norm_multi_kernel<false, false>(
                             state, h, conv_channels, gate, beta, z, gamma, eps,
-                            y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+                            y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr,
+                            {});
                     });
     }
     check("gdn_step_norm_multi");
@@ -2063,7 +2800,165 @@ __dpct_inline__ void wait_flag_ge_kernel(const volatile uint32_t *flag,
     */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
 }
+
+// the GPU's clock in ns (the same sources as gpu_stamp_kernel)
+__dpct_inline__ unsigned long long strata_now_ns() {
+    unsigned long long t;
+#if defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;
+#else
+    /*
+    DPCT1053: Migration of device assembly code is not supported.
+    */
+    t = 0;   // SYCL: no %globaltimer equivalent; the stage profiler is inert on this backend
+#endif
+    return t;
+}
+
+// the overlapped split's hand-off wait, bounded: spin until *flag >= value, or give up after timeout_ns (0: never),
+// marking *err = 1 (mapped) so the host fails the window instead of using a stale hand-off.  The window's later
+// kernels still run (on whatever the hand-off buffer holds) so the graph completes and no stream is left hanging.
+__dpct_inline__ void wait_handoff_kernel(const volatile uint32_t *flag,
+                                         uint32_t value, uint32_t *err,
+                                         unsigned long long timeout_ns) {
+    const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
+    while (*flag < value) {
+        strata_spin_pause();
+        if (timeout_ns && strata_now_ns() - t0 > timeout_ns) {
+            *(volatile uint32_t*) err = 1u;
+            /*
+            DPCT1078: Consider replacing memory_order::acq_rel with
+            memory_order::seq_cst for correctness if strong memory order
+            restrictions are needed.
+            */
+            sycl::atomic_fence(sycl::memory_order::acq_rel,
+                               sycl::memory_scope::system);
+            return;
+        }
+    }
+    /*
+    DPCT1078: Consider replacing memory_order::acq_rel with
+    memory_order::seq_cst for correctness if strong memory order restrictions
+    are needed.
+    */
+    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+}
+
+__dpct_inline__ void
+handoff_publish_kernel(float *dst, const float *__restrict__ a, int64_t na,
+                       const float *__restrict__ b, int64_t nb,
+                       const float *__restrict__ c, int64_t nc,
+                       uint32_t *counter, uint32_t *flag,
+                       const volatile uint32_t *drop) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int64_t n = na + nb + nc;
+    volatile float* const out = dst;
+#pragma unroll
+    for (int64_t i =
+             (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+             item_ct1.get_local_id(2);
+         i < n; i += (int64_t)item_ct1.get_group_range(2) *
+                     item_ct1.get_local_range(2))
+        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
+    /*
+    DPCT1078: Consider replacing memory_order::acq_rel with
+    memory_order::seq_cst for correctness if strong memory order restrictions
+    are needed.
+    */
+    sycl::atomic_fence(
+        sycl::memory_order::acq_rel,
+        sycl::memory_scope::system); // this thread's stores reach host memory
+                                     // before the block counts itself done
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    if (item_ct1.get_local_id(2) == 0) {
+        const uint32_t prev =
+            dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
+                counter, 1u);
+        if (prev ==
+            item_ct1.get_group_range(2) - 1) { // every block's payload is out:
+                                               // raise the next stage's flag
+            *(volatile uint32_t*) counter = 0u;
+            /*
+            DPCT1078: Consider replacing memory_order::acq_rel with
+            memory_order::seq_cst for correctness if strong memory order
+            restrictions are needed.
+            */
+            sycl::atomic_fence(sycl::memory_order::acq_rel,
+                               sycl::memory_scope::system);
+            if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
+                *(volatile uint32_t*) flag = 1u;
+                /*
+                DPCT1078: Consider replacing memory_order::acq_rel with
+                memory_order::seq_cst for correctness if strong memory order
+                restrictions are needed.
+                */
+                sycl::atomic_fence(sycl::memory_order::acq_rel,
+                                   sycl::memory_scope::system);
+            }
+        }
+    }
+}
+
+// wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
+__dpct_inline__ void
+wait_flag_ge_stamped_kernel(const volatile uint32_t *flag, uint32_t value,
+                            volatile unsigned long long *t_in,
+                            volatile unsigned long long *t_out, uint32_t spin_max) {
+    if (t_in != nullptr) *t_in = strata_now_ns();
+    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+    /*
+    DPCT1078: Consider replacing memory_order::acq_rel with
+    memory_order::seq_cst for correctness if strong memory order restrictions
+    are needed.
+    */
+    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+    if (t_out != nullptr) *t_out = strata_now_ns();
+}
 }  // namespace
+
+void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream) {
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class wait_handoff_kernel_fe6d10>>(
+                sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    wait_handoff_kernel(flag, value, err, timeout_ns);
+                });
+    }
+    check("wait_handoff");
+}
+
+void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                     uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
+    const int64_t n = na + nb + nc;
+    if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
+        std::fprintf(stderr, "handoff_publish: invalid arguments\n");
+        std::exit(1);
+    }
+    const int64_t nb256 = (n + 255) / 256;
+    const int blocks = (int) (nb256 < 64 ? nb256 : 64);
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<
+                dpct_kernel_name<class handoff_publish_kernel_652c92>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks) *
+                                      sycl::range(1, 1, 256),
+                                  sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    handoff_publish_kernel(dst, a, na, b, nb, c, nc, counter,
+                                           flag, drop);
+                });
+    }
+    check("handoff_publish");
+}
 
 namespace {
 // one thread per window entry: up to kVerifyMaxT tokens x 10 routed experts (80), so 128 (#646 had 64: a window of
@@ -2391,7 +3286,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class resident_plan_kernel_db6b7a>>(
+            ->parallel_for<dpct_kernel_name<class resident_plan_kernel_563031>>(
                 sycl::nd_range<3>(sycl::range(1, 1, kResidentPlanMax),
                                   sycl::range(1, 1, kResidentPlanMax)),
                 exp_props,
@@ -2412,7 +3307,7 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class wait_flag_ge_or_kernel_2b2de3>>(
+                dpct_kernel_name<class wait_flag_ge_or_kernel_79c4e3>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     wait_flag_ge_or_kernel(flag, value, skip, spin_max);
@@ -2429,7 +3324,7 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class copy_i32_unless_kernel_d9d761>>(
+                dpct_kernel_name<class copy_i32_unless_kernel_71e8af>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 128),
                                   sycl::range(1, 1, 128)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -2450,7 +3345,7 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class copy_or_zero_kernel_5ef081>>(
+            ->parallel_for<dpct_kernel_name<class copy_or_zero_kernel_35fcd6>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -2463,6 +3358,46 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
     check("copy_or_zero_from_mapped");
 }
 
+namespace {
+__dpct_inline__ void wait_copy_i32_kernel(const volatile uint32_t *flag,
+                                          uint32_t value,
+                                          int32_t *__restrict__ dst,
+                                          const volatile int32_t *src, int n, uint32_t spin_max) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    if (item_ct1.get_local_id(2) == 0) {
+        for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+        /*
+        DPCT1078: Consider replacing memory_order::acq_rel with
+        memory_order::seq_cst for correctness if strong memory order
+        restrictions are needed.
+        */
+        sycl::atomic_fence(sycl::memory_order::acq_rel,
+                           sycl::memory_scope::system);
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int i = item_ct1.get_local_id(2); i < n;
+         i += item_ct1.get_local_range(2)) dst[i] = src[i];
+}
+}  // namespace
+void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
+                               void* stream) {
+    const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class wait_copy_i32_kernel_b683a0>>(
+                sycl::nd_range<3>(sycl::range(1, 1, 128),
+                                  sycl::range(1, 1, 128)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    wait_copy_i32_kernel(flag, value, dst, src, (int)n, spin_max);
+                });
+    }
+    check("wait_copy_i32_from_mapped");
+}
+
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
@@ -2470,13 +3405,31 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class wait_flag_ge_kernel_d7debf>>(
+            ->parallel_for<dpct_kernel_name<class wait_flag_ge_kernel_380018>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     wait_flag_ge_kernel(flag, value, spin_max);
                 });
     }
     check("wait_flag_ge");
+}
+
+void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
+                          void* stream) {
+    const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->parallel_for<
+                dpct_kernel_name<class wait_flag_ge_stamped_kernel_f562f5>>(
+                sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    wait_flag_ge_stamped_kernel(flag, value, t_in, t_out, spin_max);
+                });
+    }
+    check("wait_flag_ge_stamped");
 }
 
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
@@ -2488,7 +3441,7 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class embedding_gather_dev_kernel_600016>>(
+                dpct_kernel_name<class embedding_gather_dev_kernel_241020>>(
                 sycl::nd_range<3>(sycl::range(1, (unsigned)n_tok,
                                               (unsigned)((n + 255) / 256)) *
                                       sycl::range(1, 1, 256),
@@ -2509,7 +3462,7 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class broadcast_streams_kernel_aa4f6f>>(
+                dpct_kernel_name<class broadcast_streams_kernel_311009>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n_tok,
                                 (unsigned)((n_embd * hc + 255) / 256)) *
@@ -2529,7 +3482,7 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class copy_indexed_kernel_b12e23>>(
+            ->parallel_for<dpct_kernel_name<class copy_indexed_kernel_8f7878>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -2581,6 +3534,18 @@ uint64_t* profile_clock_word(const sycl::queue& q) {
 }
 }
 
+namespace {
+__dpct_inline__ void noop_kernel() {}
+}  // namespace
+void gpu_noop(void *stream) {
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+  ((sycl::queue*)strata::q_of(stream))->parallel_for<dpct_kernel_name<class noop_kernel_f1c72a>>(
+    sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)), 
+exp_props,     [=](sycl::nd_item<3> item_ct1) {
+        noop_kernel();
+    }); }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     auto& q = *strata::q_of(stream);
     uint64_t* word = profile_clock_word(q);
@@ -2589,5 +3554,200 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
         buf[i] = strata::sys_load_mapped(word);
     });
 }
+
+namespace {
+__dpct_inline__ void
+copy_rows_strided_kernel(sycl::float4 *__restrict__ dst,
+                         const sycl::float4 *__restrict__ src, long long rows,
+                         int w4, int src_w4) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const long long total = rows * w4;
+    for (long long i =
+             (long long)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+             item_ct1.get_local_id(2);
+         i < total; i += (long long)item_ct1.get_group_range(2) *
+                         item_ct1.get_local_range(2)) {
+        const long long r = i / w4, c = i - r * w4;
+        dst[i] = src[r * src_w4 + c];
+    }
+}
+}  // namespace
+void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, int64_t src_w, void* stream) {
+    if (rows <= 0 || w <= 0) return;
+    if ((w & 3) || (src_w & 3) || src_w < w || ((uintptr_t) dst & 15) || ((uintptr_t) src & 15)) {
+        std::fprintf(stderr, "copy_rows_strided: widths must be multiples of 4 floats (src_w >= w), pointers 16-byte "
+                             "aligned\n");
+        std::exit(1);
+    }
+    const long long total = (long long) rows * (w / 4);
+    const unsigned blocks = (unsigned) ((total + 255) / 256 < 256 ? (total + 255) / 256 : 256);
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+
+        strata::q_of(stream)
+            ->submit([&](sycl::handler &cgh) {
+                auto w_ct3 = (int)(w / 4);
+                auto src_w_ct4 = (int)(src_w / 4);
+
+                cgh.parallel_for<
+                    dpct_kernel_name<class copy_rows_strided_kernel_31e291>>(
+                    sycl::nd_range<3>(sycl::range(1, 1, blocks) *
+                                          sycl::range(1, 1, 256),
+                                      sycl::range(1, 1, 256)),
+                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                        copy_rows_strided_kernel((sycl::float4 *)dst,
+                                                 (const sycl::float4 *)src,
+                                                 rows, w_ct3, src_w_ct4);
+                    });
+            });
+    }
+    check("copy_rows_strided");
+}
+
+// ---- programmatic dependent launch (pdl.hpp)
+bool& pdl_scope() {
+    static thread_local bool on = false;
+    return on;
+}
+
+bool pdl_supported() try {
+#if defined(__HIPCC__) || defined(SYCL_LANGUAGE_VERSION) || !defined(DPCT_COMPAT_RT_VERSION) || \
+    DPCT_COMPAT_RT_VERSION < 12030
+    return false;   // SYCL (no PDL); HIP; or a CUDA runtime without the capture-dependency query pdl_launch_ok needs
+#else
+    // per device (a layer split runs on several): 1 = runs, 2 = does not.  sm_90+ (the card's, or STRATA_EMULATE_CC's),
+    // and code built for it: on a build with only older code the driver JIT-compiles PTX without griddepcontrol.
+    static std::atomic<int> state[64];
+    int dev = 0;
+    /*
+    DPCT1026: The call to cudaGetLastError was removed because this
+    functionality is redundant in SYCL.
+    */
+    if (DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) != 0 || dev < 0 ||
+        dev >= 64) {
+        ; return false;
+    }
+    int s = state[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        static const bool env_on = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v != nullptr && std::atoi(v) != 0; }();   // opt-in until the A/B says otherwise
+        int major = 0;
+        dpct::kernel_function_info fa{};
+        const bool on =
+            env_on &&
+            DPCT_CHECK_ERROR(
+                major = dpct::get_device(dev).get_major_version()) == 0 &&
+            strata::cc_major_of(major) >= 9 &&
+            DPCT_CHECK_ERROR(dpct::get_kernel_function_info(
+                &fa, (const void *)gpu_stamp_kernel<true>)) == 0 &&
+            fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+        /*
+        DPCT1026: The call to cudaGetLastError was removed because this
+        functionality is redundant in SYCL.
+        */
+        s = on ? 1 : 2;
+        state[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 1;
+#endif
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
+#if !defined(__HIPCC__)
+bool pdl_launch_ok(const void *kernel, dpct::queue_ptr stream) try {
+#if defined(SYCL_LANGUAGE_VERSION) || !defined(DPCT_COMPAT_RT_VERSION) || DPCT_COMPAT_RT_VERSION < 12030
+    (void) kernel; (void) stream;
+    return false;   // SYCL: no PDL
+#else
+    // the kernel's own code is sm_90+ (each kernel checked once per device: its PTX, or a JIT from older PTX, decides)
+    {
+        static std::mutex mu;
+        static std::vector<std::pair<std::pair<const void*, int>, bool>> seen;
+        int dev = 0;
+        /*
+        DPCT1026: The call to cudaGetLastError was removed because this
+        functionality is redundant in SYCL.
+        */
+        if (DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) != 0) {
+            ; return false;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        bool found = false, ok = false;
+        for (const auto& e : seen)
+            if (e.first.first == kernel && e.first.second == dev) { found = true; ok = e.second; break; }
+        if (!found) {
+            dpct::kernel_function_info fa{};
+            ok = DPCT_CHECK_ERROR(dpct::get_kernel_function_info(
+                     &fa, (const void *)kernel)) == 0 &&
+                 fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+            /*
+            DPCT1026: The call to cudaGetLastError was removed because this
+            functionality is redundant in SYCL.
+            */
+            seen.push_back({{kernel, dev}, ok});
+        }
+        if (!ok) return false;
+    }
+    // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
+    // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
+    // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
+    static const int mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v ? std::atoi(v) : 1; }();
+    sycl::ext::oneapi::experimental::queue_state status =
+        sycl::ext::oneapi::experimental::queue_state::executing;
+    const dpct::experimental::node_ptr *deps = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    size_t n = 0;
+#if DPCT_COMPAT_RT_VERSION >= 13000
+    const cudaError_t e = cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &deps, &edges, &n);
+#else
+    /*
+    DPCT1007: Migration of cudaStreamGetCaptureInfo_v3 is not supported.
+    */
+    const dpct::err0 e = cudaStreamGetCaptureInfo_v3(
+        stream, &status, nullptr, nullptr, &deps, &edges, &n);
+#endif
+    /*
+    DPCT1026: The call to cudaGetLastError was removed because this
+    functionality is redundant in SYCL.
+    */
+    /*
+    DPCT1001: The statement could not be removed.
+    */
+    /*
+    DPCT1000: Error handling if-stmt was detected but could not be
+    rewritten.
+    */
+    if (e != 0) {; return false; }
+    if (status != sycl::ext::oneapi::experimental::queue_state::recording ||
+        n == 0 || deps == nullptr) return false;
+    if (mode == 2 && n != 1) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (edges != nullptr && (edges[i].type != cudaGraphDependencyTypeDefault || edges[i].from_port != 0 ||
+                                 edges[i].to_port != 0))
+            return false;
+        sycl::ext::oneapi::experimental::node_type type;
+        /*
+        DPCT1026: The call to cudaGetLastError was removed because this
+        functionality is redundant in SYCL.
+        */
+        if (DPCT_CHECK_ERROR(type = deps[i]->get_type()) != 0) {
+            ; return false;
+        }
+        if (type !=
+            sycl::ext::oneapi::experimental::node_type::kernel) return false;
+    }
+    return true;
+#endif
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+#endif
 
 }  // namespace strata::kernels

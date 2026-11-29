@@ -49,6 +49,13 @@ bool hc_q8_env() {
     // STRATA_GFX12_DEFAULTS=0, off elsewhere
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HC_Q8");
+#if defined(STRATA_GPU_SYCL)
+        // SYCL engine: the Q8_0 read is opt-in until it has run on an Intel GPU (STRATA_HC_Q8=1; the automatic
+        // switch-on for Q8_0 files is off in generate.cpp)
+        if (v != nullptr && v[0] == '1')
+            std::fprintf(stderr, "strata: STRATA_HC_Q8=1: the Q8_0 hyper-connection read (EXPERIMENTAL on SYCL)\n");
+        return v != nullptr && v[0] == '1';
+#endif
         if (v != nullptr && v[0] == '1') return true;
         if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
 #if defined(STRATA_USE_HIP)
