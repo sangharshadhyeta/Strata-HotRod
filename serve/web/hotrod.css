@@ -73,9 +73,15 @@ body { background: var(--st-bg); }
   height: 62px; border-bottom: 3px solid transparent;
   background: linear-gradient(var(--st-surface), var(--st-surface)) padding-box, var(--chrome) border-box;
 }
-/* the wordmark is components.css's, unchanged (upright; gradient Hot and Rod; a white slash); the slash is </> - a fire < and an ice > */
-.st-header__brand-slash .lt { color: #ff5a14; }
-.st-header__brand-slash .gt { color: #1a7dff; }
+/* the wordmark: the logo's Hot </> Rod - forward-slanted and bevelled */
+.st-header__brand { position: relative; display: inline-flex; align-items: baseline; font-size: 25px; font-weight: 900; letter-spacing: -.015em;
+  transform: translate(0, 2px) skewX(-9deg); margin-left: 6px; padding-top: 3px; filter: drop-shadow(0 1px 0 rgba(0, 0, 0, .55)); }
+.st-header__brand-hot, .st-header__brand-rod { -webkit-text-stroke: .6px rgba(20, 10, 6, .55); paint-order: stroke fill; }
+.st-header__brand-slash { font-weight: 900; margin: 0 .1em; letter-spacing: -.02em; color: #fff; -webkit-text-stroke: 0;
+  text-shadow: 0 0 1px rgba(0, 0, 0, .6); }
+:root:not([data-theme="dark"]) .st-header__brand-slash { color: #1b1712; }
+.st-header__brand-slash .lt { color: #ff5a14; text-shadow: 0 0 8px rgba(255, 90, 20, .55); }
+.st-header__brand-slash .gt { color: #1a7dff; text-shadow: 0 0 8px rgba(26, 125, 255, .55); }
 .st-tabs { background: transparent; border: 0; padding: 0; gap: 2px; }
 .st-tab { font: 400 20px/1 var(--st-font-display); letter-spacing: .09em; text-transform: uppercase; border-radius: var(--st-r-sm); position: relative; height: 40px; padding: 0 16px; }
 .st-tab[aria-selected="true"] { background: transparent; box-shadow: none; color: var(--st-ink); }
@@ -272,8 +278,8 @@ input.counter::placeholder, #s-max::placeholder, #s-seed::placeholder { color: c
 
 /* flames lick along the lower edge while the engine burns */
 .rec::after {
-  content: ""; position: absolute; left: 0; right: 0; bottom: 2px; height: 32px; pointer-events: none; z-index: 0; opacity: 0; transform-origin: 50% 100%;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='40' viewBox='0 0 240 40'%3E%3Cdefs%3E%3ClinearGradient id='f' x1='0' y1='0' x2='1' y2='0'%3E%3Cstop offset='0' stop-color='%23f8d847'/%3E%3Cstop offset='.38' stop-color='%23f39a24'/%3E%3Cstop offset='.72' stop-color='%23e2471b'/%3E%3Cstop offset='1' stop-color='%23a8121a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg fill='url(%23f)' stroke='%232cb8ad' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M-6 40 C30 39 62 33 90 25 C112 19 128 12 150 3 C140 12 134 20 138 28 C124 25 108 28 96 33 C80 38 52 40 -6 40 Z'/%3E%3Cpath d='M60 40 C96 39 124 34 150 29 C170 25 186 20 206 12 C198 20 194 27 198 34 C186 32 172 34 160 37 C146 40 110 40 60 40 Z'/%3E%3Cpath d='M150 40 C176 39 198 36 216 32 C228 29 236 26 246 21 C240 28 238 33 242 38 C232 37 222 38 212 40 Z'/%3E%3C/g%3E%3C/svg%3E") repeat-x left bottom / 240px 32px;
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 36px; pointer-events: none; z-index: 0; opacity: 0; transform-origin: 50% 100%;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='36' viewBox='0 0 120 36'%3E%3Cdefs%3E%3ClinearGradient id='o' x1='0' y1='1' x2='0' y2='0'%3E%3Cstop offset='0' stop-color='%23f6b329'/%3E%3Cstop offset='.5' stop-color='%23ee6a1e'/%3E%3Cstop offset='1' stop-color='%23b3131b'/%3E%3C/linearGradient%3E%3ClinearGradient id='c' x1='0' y1='1' x2='0' y2='0'%3E%3Cstop offset='0' stop-color='%23fff2b0'/%3E%3Cstop offset='1' stop-color='%23f9b933'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg fill='url(%23o)' stroke='%232cb8ad' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M4 36 C6 24 16 20 19 5 C22 20 32 24 34 36 Z'/%3E%3Cpath d='M36 36 C38 22 50 16 56 2 C62 16 74 22 76 36 Z'/%3E%3Cpath d='M78 36 C80 26 90 22 95 9 C100 22 110 26 112 36 Z'/%3E%3C/g%3E%3Cg fill='url(%23c)'%3E%3Cpath d='M11 36 C12 29 17 26 19 17 C21 26 26 29 27 36 Z'/%3E%3Cpath d='M45 36 C47 27 53 23 56 13 C59 23 65 27 67 36 Z'/%3E%3Cpath d='M86 36 C87 30 92 27 95 20 C98 27 103 30 104 36 Z'/%3E%3C/g%3E%3C/svg%3E") repeat-x left bottom / 120px 36px;
   transition: opacity .4s;
 }
 .rec[data-state="generating"]::after { opacity: .9; }
@@ -395,6 +401,7 @@ body::after {
 @media (max-width: 560px) {
   .st-header .st-tabs { min-width: 0; flex: 1 1 auto; }
   .st-header { padding-left: var(--st-s-3); }
+  .st-header__brand { margin-left: 2px; }
 }
 
 /* ------------------------------------------------------------ About: every dial on one centre line, each row centred on its label */
