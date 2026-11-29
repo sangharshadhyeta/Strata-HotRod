@@ -16,7 +16,7 @@ Commits on ds-q47:
 | 890990bbb | STRATA_MTP_KV_FP16: drafter K/V in FP16 | opt-in | none | DSpark drafter, different K/V path | **No**: not in the Q7 list, and it is the drafter's K/V, which this build runs differently |
 | 6e18f9e72 | STRATA_ROUTE_MAXRANK: a stand-in must sit within N places of the router's ranking of all experts (SPEC 20 item 21) | opt-in (0 = any) | none (commit says nothing measured) | no rank gate on the replacement | **Yes**: `STRATA_ROUTE_MAXRANK`, opt-in |
 | 9b8e3aef5 | Per-size-class brake: each class floor(log2(prompt tokens)) learns a start fraction and a clean level, saved in standin-tune.txt | main's brake is on by default, so the class learning is on there too | speed about equal to the old rank rule (31.8 / 39.8 / 30.9 vs 32.1-34.4 / 41.3-45.1 / 26.5-31.1); "45 of 45 answers clean" with no control arm | DeepSeek's tuner header says per-class learning was left out on purpose | **Yes**: `STRATA_FRAGILE_CLASS=1`, opt-in. Main shows no win, so not default |
-| 6264cfc4b | STRATA_ROLLBACK: on a stand-in brake, rewind to a restore point and regenerate with the tighter budget | opt-in | "Not yet run live" (the commit says so) | the checkpoint holds 2 slots (ds4_model.hpp); no restore ring; no serve-side hold-back | **No** (see below) |
+| 6264cfc4b | STRATA_ROLLBACK: on a stand-in brake, rewind to a restore point and regenerate with the tighter budget | opt-in | "Not yet run live" (the commit says so) | the checkpoint holds 2 slots (ds4_model.hpp); no restore ring; no serve-side hold-back | **Yes, opt-in** (`DS4_ROLLBACK=1` / `STRATA_ROLLBACK=1`, branch ds-rb; docs/ROLLBACK-ds.md; not run live) |
 
 ### What each switch does here
 
@@ -52,13 +52,11 @@ Commits on ds-q47:
 - The tune file gains `class` lines. Older files load unchanged (no class lines = every class unknown).
 - The decode step's Report destructor now does a synchronous cudaMemcpy every 1024 steps when WMAX or MAXRANK is set.
 
-### Not ported: rollback (main 6264cfc4b)
+### Rollback (main 6264cfc4b): ported opt-in on branch ds-rb
 
-Not run safely here. It needs (1) a ring of restore points every ~32 decode tokens; DeepSeek's checkpoint keeps two slots
-(`checkpoint(slot)` with slot 0 or 1, ds4_model.hpp), so the model side must grow; (2) the serve loop's 128-token output
-hold-back and the regenerate-with-tighter-budget loop (ds4_main.cpp), which is a serving change; (3) a state rewind for the
-DSpark drafter, which main's commit lists as a known gap. Main's own version is "Not yet run live". The lead may decide to
-do it as a separate opt-in change after a build.
+`DS4_ROLLBACK=1` / `STRATA_ROLLBACK=1`, default off, with a restore-point ring, the serve loop's 128-token hold-back and the regenerate loop.
+See `docs/ROLLBACK-ds.md` (state list, flow, memory, logs, self-test, risks). The DSpark drafter's rings are inside the restore point, so the
+drafter-state gap of main does not exist here. Not run live (nor on main).
 
 ## Q4 - low-rank copies of skipped experts
 

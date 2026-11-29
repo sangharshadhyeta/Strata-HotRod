@@ -106,6 +106,8 @@ public:
         req_rc_ = req_fl_ = req_tok_ = req_wins_ = 0;
         req_band_n_ = req_band_f_ = 0;
         req_brakes_ = 0;
+        rb_flip_pos_.clear();
+        rb_brake_taken_ = rb_brake_seq_;   // (a brake of the request before is not this one's)
         req_started_ = true;
         req_learned_ = false;
     }
@@ -183,6 +185,26 @@ public:
     long long lifetime_fl() const { return all_fl_; }     ///< and its flips
     // The legacy brake (STRATA_FRAGILE_BRAKE_LEGACY=1): the fixed Wilson thresholds of the first port. Default off.
     void set_brake_legacy(bool on) { brake_legacy_ = on; }
+    bool brake_enabled() const { return brake_on_; }   ///< the per-request brake is on (configure's brake_on)
+
+    // DS4_ROLLBACK=1 (opt-in; docs/ROLLBACK-ds.md): the flips' state positions, a faster brake (>= kBrakeFlips flips within the last
+    // kRecentTok positions, besides the evidence brakes) and the brake's evidence for the caller's rewind.  Off: nothing is recorded
+    // and brake_check is unchanged.  token_pos: the state position the token about to be reported was fed at (call before end_token).
+    void set_rollback(bool on) { rb_on_ = on; }
+    bool rollback() const { return rb_on_; }
+    void token_pos(long long p) { rb_tok_pos_ = p; }
+    /// True once per brake since the last call: the first and last flip position the brake rests on, and the budget before and after.
+    bool take_brake(long long& first, long long& last, float& old_b, float& new_b) {
+        if (rb_brake_seq_ == rb_brake_taken_) return false;
+        rb_brake_taken_ = rb_brake_seq_;
+        first = rb_first_;
+        last = rb_last_;
+        old_b = rb_old_;
+        new_b = rb_new_;
+        return true;
+    }
+    /// A rewind: the flips recorded so far belong to tokens that are gone.
+    void rollback_reset() { rb_flip_pos_.clear(); }
 
     // After a decode token.  secs: its wall time, a re-run included.  rechecked: stand-ins were taken and the gap test sent it to a
     // re-run; gap / risk: its top-two logit gap and risk (used when rechecked); flipped: the re-run's top token differs.
@@ -211,6 +233,10 @@ public:
             if (flipped) {
                 ++req_fl_;
                 ++req_fl_all_;
+                if (rb_on_) {   // DS4_ROLLBACK: where the flip is (the state position its token was fed at)
+                    rb_flip_pos_.push_back(rb_tok_pos_);
+                    if ((int) rb_flip_pos_.size() > kFlipPosCap) rb_flip_pos_.erase(rb_flip_pos_.begin());
+                }
             }
             ++rc_[a];
             if (flipped) ++fl_[a];
@@ -405,6 +431,7 @@ private:
     // kMaskMin: a mask test's tokens per arm, 4x the budget test's - shorter tests walked the mask's depth back and forth on noise (Qwen, 6 Nov)
     enum { kAutoRun = 8, kAutoMin = 400, kAutoTokMin = 200, kCleanTok = 400, kMaskMin = 1600 };
     enum { kBrakeMin = 15, kBrakeWindows = 64, kBrakeTokMin = 100, kBrakeFlips = 3, kKWindow = 50 };
+    enum { kRecentTok = 64, kFlipPosCap = 256 };   // DS4_ROLLBACK: the fast brake's window (state positions) and the flip positions kept
     enum { kClasses = 32 };   // Q7: request size classes (STRATA_FRAGILE_CLASS)
     // the k evidence (9 Nov port): the ring keeps kKRing re-checks; a threshold needs kEvidenceMinN entries, a raise kKRaiseMinN; the
     // lowering needs kKRingMin ring entries and kCtrlMin controls and stops at kKFloor
@@ -476,6 +503,14 @@ private:
     long long req_band_n_ = 0, req_band_f_ = 0;    ///< this request's boundary band: re-checks at ratio >= 0.5 k, and their flips (reset by a brake)
     long long all_tok_ = 0, all_fl_ = 0;           ///< the lifetime's tokens and flips (finished requests; saved as "alltok" / "allfl")
     bool brake_legacy_ = false;        ///< the legacy fixed-threshold brake (set_brake_legacy)
+    // DS4_ROLLBACK (set_rollback): the flips' state positions since the last brake, the position of the token being reported, and the
+    // evidence of the last brake (take_brake)
+    bool rb_on_ = false;
+    long long rb_tok_pos_ = 0;
+    std::vector<long long> rb_flip_pos_;
+    long long rb_brake_seq_ = 0, rb_brake_taken_ = 0;
+    long long rb_first_ = -1, rb_last_ = -1;
+    float rb_old_ = 0.0f, rb_new_ = 0.0f;
     // Q7 (STRATA_FRAGILE_CLASS): per size class, the start fraction, the clean level (0 = none) and whether it was seen; this request's
     // class and its brakes; the request's begin / learn state.
     bool classes_on_ = false;
@@ -679,7 +714,10 @@ private:
             return;
         }
         if (!brake_on_ || req_b_ <= 0.0f) return;
-        if (!band_brake() && !rate_brake()) return;
+        const bool by_recent = rb_on_ && recent_brake();   // (DS4_ROLLBACK's faster brake; false when the switch is off)
+        const bool by_evidence = band_brake() || rate_brake();
+        if (!by_evidence && !by_recent) return;
+        const float old_b = req_b_;
         float cut = req_b_ * 0.5f;
         bool at_known = false;
         if (classes_on_) {   // (Q7) the class's clean level stops the cut; a flip while the request runs at it lowers the level
@@ -693,6 +731,31 @@ private:
         ++req_brakes_;
         req_rc_ = req_fl_ = req_tok_ = 0;
         req_band_n_ = req_band_f_ = 0;
+        if (rb_on_) rb_note_brake(old_b, by_recent && !by_evidence);
+    }
+
+    // DS4_ROLLBACK: >= kBrakeFlips flips within the last kRecentTok state positions of the token being reported
+    bool recent_brake() const {
+        int n = 0;
+        for (long long q : rb_flip_pos_)
+            if (q >= rb_tok_pos_ - kRecentTok) ++n;
+        return n >= kBrakeFlips;
+    }
+    // DS4_ROLLBACK: the brake's evidence for the caller: the flips since the last brake (the recent ones only when the fast brake alone fired),
+    // the budget before and after; the flip positions are then spent.
+    void rb_note_brake(float old_b, bool recent_only) {
+        long long first = -1, last = -1;
+        for (long long q : rb_flip_pos_) {
+            if (recent_only && q < rb_tok_pos_ - kRecentTok) continue;
+            if (first < 0 || q < first) first = q;
+            if (q > last) last = q;
+        }
+        rb_first_ = first;
+        rb_last_ = last;
+        rb_old_ = old_b;
+        rb_new_ = req_b_;
+        ++rb_brake_seq_;
+        rb_flip_pos_.clear();
     }
 
     // Q7: the size class of a state of n tokens: floor(log2(max(1, n))), the last class taking the rest.
@@ -742,10 +805,12 @@ private:
         const bool by_recheck = req_rc_ >= kBrakeMin && lo > 0.2;
         const bool by_token = req_tok_ >= kBrakeTokMin && req_fl_ >= kBrakeFlips && tok_lo > 0.01;
         if (!by_recheck && !by_token) return;
+        const float old_b = req_b_;
         const float cut = req_b_ * 0.5f;
         req_b_ = cut < 0.01f ? 0.0f : cut;
         ++brakes_;
         req_rc_ = req_fl_ = req_tok_ = 0;
+        if (rb_on_) rb_note_brake(old_b, false);   // (DS4_ROLLBACK: the legacy brake's evidence too)
     }
 
     // Every kKWindow re-checks (9 Nov: the Qwen engine's rule, which replaced "1.25 x the largest flipped ratio"): r* is the LARGEST

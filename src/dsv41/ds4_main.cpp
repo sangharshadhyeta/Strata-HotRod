@@ -29,6 +29,7 @@
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_rollback.hpp"
 #include "ds4_slotmeta.hpp"
 #include "ds4_tune_selftest.hpp"
 
@@ -441,6 +442,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     in.start();
     std::string line;
     unsigned long long counter = 0;
+    // DS4_ROLLBACK=1 / STRATA_ROLLBACK=1 (opt-in, default off; docs/ROLLBACK-ds.md): on a stand-in brake the request is rewound to a restore point
+    // before its first flip and decoded on with the tighter budget; its output is held back kHoldTokens positions so the client never gets rewound text.
+    // Off: one branch per token below, no allocation, no hold-back.
+    bool rb_on = false;
+    {
+        const char* v = std::getenv("DS4_ROLLBACK");
+        if (v == nullptr) v = std::getenv("STRATA_ROLLBACK");
+        if (v != nullptr && std::atoi(v) != 0) {
+            std::string why;
+            if (m.rollback_arm(why)) {
+                rb_on = true;
+                std::fprintf(stderr, "ds4 serve: rollback: ON (opt-in): a restore point every %lld tokens (the newest %zu and the request's start, %.1f MB each, "
+                                     "host RAM), %lld tokens held back; the tuner also brakes on %d flips in %d positions\n",
+                             (long long) strata::ds4::rb::kStepTokens, strata::ds4::rb::kRingSize, (double) m.rollback_point_bytes() / 1048576.0,
+                             (long long) strata::ds4::rb::kHoldTokens, 3, 64);
+            } else {
+                std::fprintf(stderr, "ds4 serve: rollback: refused (%s); requests run as without it\n", why.c_str());
+            }
+        }
+    }
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
     SpanCache spans;
     const int img_tok = m.image_token();
@@ -1007,6 +1028,30 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             std::printf("%s\n", out.c_str());
         };
+        // DS4_ROLLBACK, this request: restore points and the held-back output (a conversation that holds pictures is not rewound: its state
+        // is not the text's alone)
+        const bool rb_req = rb_on && held.empty();
+        if (rb_on && !rb_req) std::fprintf(stderr, "ds4 serve: rollback: this conversation holds pictures: no restore points for this request\n");
+        strata::ds4::rb::HoldBack rb_hold;
+        struct RbAux {   // what the serve loop adds to a restore point (the engine keeps the state): the token it resumes with and the sampler's counter
+            int64_t tag;
+            int tok;
+            unsigned long long counter;
+        };
+        std::vector<RbAux> rb_aux;
+        int rb_rewinds = 0;
+        long long rb_regen = 0;
+        if (rb_req) m.rollback_begin();
+        // the token goes out now, or into the hold-back (released kHoldTokens positions behind the newest one)
+        auto emit = [&](int t) {
+            if (!rb_req) {
+                std::printf("T %d\n", t);
+                return;
+            }
+            rb_hold.push(t);
+            int out_t = 0;
+            while (rb_hold.next_ready(out_t)) std::printf("T %d\n", out_t);
+        };
         for (;;) {
             if (in.stop.load()) {
                 finish = "cancel";
@@ -1022,7 +1067,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 finish = "cancel";
                 break;
             }
-            std::printf("T %d\n", tok);
+            emit(tok);
             ++produced;
             if (produced % 8 == 0) stat_line();
             std::fflush(stdout);
@@ -1034,6 +1079,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
+                if (rb_req && m.rollback_due(produced - 1)) {   // DS4_ROLLBACK: a restore point here - tok is not fed yet, the state is what it left
+                    std::string rerr;
+                    if (m.rollback_point(produced - 1, rerr)) {
+                        rb_aux.push_back({produced - 1, tok, counter});
+                        if (rb_aux.size() > strata::ds4::rb::kRingSize + 1) rb_aux.erase(rb_aux.begin() + 1);   // (the first is the request's start)
+                    } else {
+                        std::fprintf(stderr, "ds4 serve: rollback: a restore point at token %lld failed (%s); the request runs on without it\n",
+                                     produced - 1, rerr.c_str());
+                    }
+                }
                 const int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 int off = 0, acc = 0;
                 // a round whose drafts were all below the confidence floor: the next one does without the drafter
@@ -1047,6 +1102,56 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     finish = "cancel";
                     break;
                 }
+                if (rb_req) {   // DS4_ROLLBACK: a stand-in brake in this round rewinds the request to a restore point before its first flip
+                    int64_t bf = -1, bl = -1;
+                    float bo = 0.0f, bn = 0.0f;
+                    if (m.rollback_brake(bf, bl, bo, bn)) {
+                        if (rb_rewinds >= strata::ds4::rb::kMaxRewinds) {
+                            std::fprintf(stderr, "ds4 serve: rollback: %d rewinds in this request, no more; the brake's budget %.3f -> %.3f applies from here\n",
+                                         rb_rewinds, (double) bo, (double) bn);
+                        } else {
+                            int64_t rtag = 0, rfrom = 0, rto = 0;
+                            std::string rerr;
+                            const int rr = m.rollback_rewind(bf >= 0 ? bf : (int64_t) m.pos(), rb_hold.released(), rtag, rfrom, rto, rerr);
+                            if (rr > 0) {
+                                const RbAux* ax = nullptr;
+                                for (const RbAux& a : rb_aux)
+                                    if (a.tag == rtag) ax = &a;
+                                if (ax == nullptr || !rb_hold.truncate(rtag)) {   // (cannot happen: every point has its aux and was not released)
+                                    std::printf("ERR rollback: the restore point's bookkeeping was lost, so the conversation is dropped\n");
+                                    std::fflush(stdout);
+                                    nan_stop = true;
+                                    finish = "cancel";
+                                    break;
+                                }
+                                const long long dropped = produced - rtag;
+                                tok = ax->tok;
+                                counter = ax->counter;
+                                rb_aux.erase(std::remove_if(rb_aux.begin(), rb_aux.end(), [&](const RbAux& a) { return a.tag > rtag; }), rb_aux.end());
+                                produced = rtag;
+                                got.clear();
+                                cool = false;
+                                ++rb_rewinds;
+                                rb_regen += dropped;
+                                std::fprintf(stderr, "ds4 serve: rollback: rewound %lld tokens to position %lld (positions %lld -> %lld, flips at positions "
+                                                     "%lld..%lld), budget %.3f -> %.3f\n",
+                                             dropped, (long long) rto, (long long) rfrom, (long long) rto, (long long) bf, (long long) bl,
+                                             (double) bo, (double) bn);
+                                continue;   // (the loop's top sends the point's token again)
+                            }
+                            if (rr < 0) {
+                                std::fprintf(stderr, "ds4 serve: rollback: %s\n", rerr.c_str());
+                                std::printf("ERR rollback: the restore point could not be put back, so the conversation is dropped\n");
+                                std::fflush(stdout);
+                                nan_stop = true;   // (ends the request on its ERR line and drops the conversation, as the NaN stop does)
+                                finish = "cancel";
+                                break;
+                            }
+                            std::fprintf(stderr, "ds4 serve: rollback: no restore point is left unsent%s; the brake's budget %.3f -> %.3f applies from here\n",
+                                         rerr.empty() ? "" : (" (" + rerr + ")").c_str(), (double) bo, (double) bn);
+                        }
+                    }
+                }
                 d_off += off;
                 d_acc += acc;
                 cool = try_spec && off == 0;
@@ -1054,6 +1159,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             tok = got.back();
             got.pop_back();
+        }
+        if (rb_req) {   // DS4_ROLLBACK: the request's end - every held token goes out (an ended request makes no more rewinds); an ERR drops them
+            if (!nan_stop) {
+                int out_t = 0;
+                while (rb_hold.next_flush(out_t)) std::printf("T %d\n", out_t);
+                std::fflush(stdout);
+            }
+            std::fprintf(stderr, "ds4 serve: rollback: %d rewinds, %lld tokens regenerated, hold-back %lld\n", rb_rewinds, rb_regen,
+                         (long long) strata::ds4::rb::kHoldTokens);
         }
         // (a stop within accepted drafts leaves the state past it: the next prompt shares less with it, and goes back to
         //  the checkpoint at this prompt's end)
@@ -1480,6 +1594,10 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
 #endif
 int main(int argc, char** argv) {
     strata::ds4::os::fine_timer();
+    if (const char* st = std::getenv("DS4_RB_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (DS4_ROLLBACK's ring, choice and hold-back on synthetic positions; =2 ends here)
+        const bool pass = strata::ds4::rb::selftest();
+        if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
     if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
         const bool pass = strata::ds4::tune_selftest();
         if (std::atoi(st) >= 2) return pass ? 0 : 1;
