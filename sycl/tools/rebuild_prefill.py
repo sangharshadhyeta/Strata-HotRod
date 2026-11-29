@@ -605,5 +605,68 @@ sub("""    if (impl_->copy) cudaStreamDestroy(impl_->copy);
     impl_->kv_copy = nullptr;
 """)
 
+# 18. upstream 2856a8045 / ebdfaacd1 / 9a01b6e3b / c765c5f87: the fused int8 DPAS expert products (sycl/src/prefill/esimd_moe.dp.cpp),
+#     auto on a Battlemage GPU, STRATA_PREFILL_MMQ=0 (alias STRATA_PF_I8=0) off.  They ride the held group of the STRATA_PF_XMX=2 walk
+#     (step 7), so they run where that walk runs (the streamed walk, no MMQ and no latent layer) and only for the formats they cover
+#     (IQ3_S / IQ3_XXS / IQ2_S gate/up with IQ4_NL / Q2_0 down, the 640 x 2560 expert, no tail); every other layer keeps our path.
+I8_UP = "c765c5f87:sycl/src/prefill/prefill.cpp"   # upstream's prefill.cpp at the commit that made the int8 path automatic
+U = subprocess.run(["git", "-C", W, "show", I8_UP], capture_output=True, text=True, check=True).stdout
+sub('#include "strata/prefill/xmx_moe.hpp"\n', '#include "strata/prefill/xmx_moe.hpp"\n#include "strata/prefill/esimd_moe.hpp"\n')
+sub("#include <algorithm>\n", "#include <algorithm>\n#include <set>\n#include <map>\n#include <stdexcept>\n#include <sys/stat.h>\n#include <tuple>\n")
+a = U.index("// 151-b70: the fused int8 DPAS expert products (prefill/esimd_moe.dp.cpp, Battlemage).")
+b = U.index("constexpr int DQ = 2;")
+blk = U[a:b]
+sub("inline int stage_slots() { return strata::prefill::xmx::mode() == 2 ? STAGE + strata::prefill::xmx::kMaxGroup : STAGE; }\n", blk)
+a = U.index("// ------------------------------------------------------------------------------------------------ 151-b70: int8 or FP16 experts")
+b = U.index("Prefill::Prefill() : impl_(new Impl) {}")
+cal = U[a:b]
+sub("Prefill::Prefill() : impl_(new Impl) {}", cal + "Prefill::Prefill() : impl_(new Impl) {}")
+sub("    cudaGetDevice(&m.device);\n",
+    "    cudaGetDevice(&m.device);\n"
+    "    if (static bool said_i8 = false; !said_i8 && i8_mode(m.cs) != 0) {\n"
+    "        said_i8 = true;\n"
+    "        std::fprintf(stderr, \"strata: int8 prompt experts are on (%s); STRATA_PREFILL_MMQ=0 turns them off\\n\",\n"
+    "                     i8_env() == nullptr ? \"Battlemage default, auto\" : \"STRATA_PREFILL_MMQ set\");\n"
+    "    }\n")
+sub("                        const bool xmx2 = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();\n",
+    """                        const bool xmx2_only = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();
+                        // the fused int8 DPAS products (IQ3_S gate/up, IQ4_NL down, the 640 x 2560 expert), the same held group of
+                        // staged experts as above; only where the XMX=2 walk would run (streamed walk, no MMQ / latent layer, no tail)
+                        const int i8m = i8_mode(m.cs);
+                        const bool i8on = !xmx2_only && i8m != 0 && stream_all && !use_mmq && !latent && lay.native &&
+                                          !lay.fmt[(size_t) l].tail_off &&
+                                          (lay.fmt[(size_t) l].gu_type == 21 || lay.fmt[(size_t) l].gu_type == 18 || lay.fmt[(size_t) l].gu_type == 22) &&
+                                          (lay.fmt[(size_t) l].d_type == 20 || lay.fmt[(size_t) l].d_type == 42) &&
+                                          lay.fmt[(size_t) l].n_ff == 640 && lay.fmt[(size_t) l].n_embd == 2560 &&
+                                          strata::prefill::i8::available(m.cs);
+                        const bool xmx2 = xmx2_only || i8on;
+                        if (i8_env() != nullptr && i8m != 0 && lay.native) {
+                            static std::set<std::tuple<int, int, int, int, int>> said_fmt;
+                            const auto& ff = lay.fmt[(size_t) l];
+                            if (said_fmt.insert({ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, (int) i8on}).second)
+                                std::fprintf(stderr, "strata: layer %lld experts gate/up type %d, down type %d, n_ff %d, n_embd %d -> int8 path %s\\n",
+                                             (long long) l, ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, i8on ? "yes" : "no");
+                        }
+""")
+# the group launch: upstream's int8 branch of xflush, with our FP16 fallback kept in the same place
+a = U.index("                            if (i8on) {\n                                // STRATA_PREFILL_MMQ=1: always;")
+b = U.index("                                xg_n = 0;\n                                xg_ns = 0;\n                                return;\n                            }\n", a) + len("                                xg_n = 0;\n                                xg_ns = 0;\n                                return;\n                            }\n")
+i8blk = U[a:b].replace("dpct::sync_barrier(m.used[rel], m.cs);", "cudaEventRecord(m.used[rel], m.cs);")   # our compat layer's event record
+sub("""                            if (static bool said = false; !said) {
+                                said = true;
+                                std::fprintf(stderr, "strata: prompt experts on the fused grouped XMX (STRATA_PF_XMX=2)\\n");
+                            }
+                            const auto& f = lay.fmt[(size_t) l];
+                            int64_t nr = 0;
+                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+""", """                            const auto& f = lay.fmt[(size_t) l];
+                            int64_t nr = 0;
+                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+""" + i8blk + """                            if (static bool said = false; !said) {
+                                said = true;
+                                std::fprintf(stderr, "strata: prompt experts on the fused grouped XMX (STRATA_PF_XMX=2)\\n");
+                            }
+""")
+
 open(f"{W}/sycl/src/prefill/prefill.cpp", "w").write(s)
 print("prefill.cpp rebuilt:", s.count("\n"), "lines")
