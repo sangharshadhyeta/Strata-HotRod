@@ -244,18 +244,7 @@
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
     }
     ctx.restore();
-    // the scales on the paper's left: decode (the red pen's), and the clock under the paper
-    {
-      const fs = 15 * sc, capH = 0.7 * fs;                   // the digits' own height: their centre sits on the grid line
-      ctx.font = `400 ${fs}px ${DISPLAY}`; ctx.textBaseline = "alphabetic"; ctx.textAlign = "right"; ctx.fillStyle = C.red;
-      ctx.strokeStyle = C.red; ctx.lineWidth = 1.2; ctx.globalAlpha = .75;
-      for (let i = 0; i <= 4; i++) {
-        const y = Math.round(yBot - (ph * i) / 4) + .5;
-        ctx.beginPath(); ctx.moveTo(plotL - (i % 2 ? 4 : 7) * sc, y); ctx.lineTo(plotL, y); ctx.stroke();    // a tick at every quarter, longer at the numbered ones
-      }
-      ctx.globalAlpha = 1;
-      for (let i = 0; i <= 4; i += 2) ctx.fillText(String(+(S.dMax * i / 4).toFixed(1)), plotL - 11 * sc, Math.round(yBot - (ph * i) / 4) + capH / 2);
-    }
+    // the clock under the paper (the scales are the pens' ruler's)
     ctx.font = `500 ${9.5 * sc}px ${MONO}`; ctx.fillStyle = C.text; ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
     for (let k = 0; k <= 5; k++) {
       const t = Math.floor(now / 10000) * 10000 - k * 20000, x = xc - ((now - t) / 1000) * pps;
