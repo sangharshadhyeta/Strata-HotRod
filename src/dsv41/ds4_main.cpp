@@ -35,6 +35,7 @@
 #include "ds4_io_selftest.hpp"
 #include "ds4_standin_req.hpp"   // S14: a request's own stand-in strictness
 #include "ds4_tune_selftest.hpp"
+#include "ds4_lowrank.hpp"   // Q4: the low-rank copies' self-test (DS4_LOWRANK_SELFTEST)
 
 #include <algorithm>
 #include <cmath>
@@ -1702,6 +1703,10 @@ int main(int argc, char** argv) {
     }
     if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
         const bool pass = strata::ds4::tune_selftest();
+        if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
+    if (const char* st = std::getenv("DS4_LOWRANK_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q4: the fit, the record and the reader on synthetic data, GPU-free; =2 ends here)
+        const bool pass = strata::ds4::lowrank_selftest();
         if (std::atoi(st) >= 2) return pass ? 0 : 1;
     }
 #if defined(STRATA_METAL)

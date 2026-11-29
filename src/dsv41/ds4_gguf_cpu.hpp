@@ -51,6 +51,11 @@ bool gg_cpu_type(int type);
 /// One row of a GGUF block type (Q4_K / Q5_K / Q6_K / Q8_0 / any type ggml has a to_float for) -> k values as BF16
 /// (round to nearest even), the host embedding's format.  False: ggml has no decode for this type.
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out);
+/// The same row as F32 (ggml's to_float, no rounding); false: ggml has no decode for the type (ds4_gg_cpu.cpp).
+bool gg_row_to_float(int type, const uint8_t* row, int k, float* out);
+/// One row of any GGUF expert type to F32 (the Q4 builder): MXFP4 by the CPU lane's own arithmetic (ds4_gguf_cpu.cpp), the rest
+/// through gg_row_to_float.  k % 32 == 0 for MXFP4.  False: no host decode for the type.
+bool row_to_float(int type, const uint8_t* row, int k, float* out);
 bool gg_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err);
 void gg_cpu_quant(int act, const float* x, int k, void* dst);
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff,
