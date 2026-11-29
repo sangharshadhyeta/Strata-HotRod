@@ -31,6 +31,7 @@
 #include "ds4_layer_rule.hpp"
 #include "ds4_subfit.hpp"
 #include "ds4_standin_pool.hpp"
+#include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -1622,6 +1623,9 @@ struct Model::Impl {
     float tune_b = -1.0f;
     int64_t tune_last_pos = -1;
     long long tune_toks = 0;
+    bool ws_on = false;        // Q7: STRATA_ROUTE_WMAX or STRATA_ROUTE_MAXRANK set (the stand-ins' counters are reported every 1024 decode steps)
+    long long ws_steps = 0;
+    LowRank lr;                // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped routed experts and their skip counts
     float fr_k = 4.0f;
     float* d_top2 = nullptr;
     long long fr_used = 0, fr_checks = 0, fr_flips = 0;
@@ -2300,6 +2304,7 @@ struct Model::Impl {
     void request_end(int64_t generated) {
         (void) generated;   // (the RAM store's learning is at the next request's start: request_begin)
         pf_report();   // (STRATA_PREFILL_STANDIN: this request's prompt)
+        if (lr.on()) lr.save_skips();   // (Q4: the skip counts so far, so a restart keeps them)
         if (d_standin != nullptr) {
             cudaSetDevice(devs[(size_t) L[0].dev].id);
             Standin h{};
@@ -2329,6 +2334,8 @@ struct Model::Impl {
             if (bal_on) bal_print();
             if (tune_on) {
                 std::fprintf(stderr, "ds4: request: the budget's search: %s\n", tune.stats().c_str());
+                tune.learn_request();   // (Q7: this request's size class learns now, so the file holds it; a no-op when classes are off)
+                if (tune.classes()) std::fprintf(stderr, "ds4: request: %s\n", tune.class_line().c_str());
                 if (!tune.save(tune_path)) std::fprintf(stderr, "ds4: stand-ins: %s not written\n", tune_path.c_str());
             }
         }
@@ -3155,6 +3162,13 @@ struct Model::Impl {
             err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
+        }
+        {   // Q4 (STRATA_LOWRANK=1, opt-in; off: nothing runs): the copies and the skip counts beside the pack's other state
+            const char* lrv = std::getenv("STRATA_LOWRANK");
+            if (lrv != nullptr && lrv[0] == '1') {
+                const char* lv = std::getenv("STRATA_LOWRANK_LAYERS");
+                lr.open(o.pack, g.nl, g.n_exp, g.dim, g.ff, g.lim, lv != nullptr ? std::string(lv) : std::string());
+            }
         }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
@@ -5030,6 +5044,9 @@ struct Model::Impl {
         h.edge = std::max(0.0f, envf("STRATA_ROUTE_RESIDENT_EDGE", 1.0f));
         h.budget = std::max(0.0f, envf("STRATA_ROUTE_BUDGET", 0.1f));
         h.gap_on = swap2_on ? 1 : 0;   // S9: the kernel writes each stand-in's logit gap (Req::gap) only then
+        h.wmax = std::max(0.0f, envf("STRATA_ROUTE_WMAX", 0.0f));           // Q7 (opt-in, 0 = off)
+        h.maxrank = std::max(0, (int) envf("STRATA_ROUTE_MAXRANK", 0.0f));  // Q7 (opt-in, 0 = off)
+        ws_on = h.wmax > 0.0f || h.maxrank > 0;
         cudaSetDevice(devs[(size_t) L[0].dev].id);
         if (cudaMalloc(&d_standin, sizeof(Standin)) != cudaSuccess ||
             cudaMemcpy(d_standin, &h, sizeof h, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -5041,6 +5058,10 @@ struct Model::Impl {
         }
         std::fprintf(stderr, "ds4: stand-ins: on (ranks below %d exact, rank %d within %.2f logits, from rank %d w x gap <= %.3f)\n",
                      std::max(0, h.floor - 1), h.floor - 1, h.edge, h.floor, h.budget);
+        if (ws_on)   // (Q7) the weight floor and the rank gate, opt-in: decode stand-ins only (the prompt's agree rule is unchanged)
+            std::fprintf(stderr, "ds4: stand-ins: STRATA_ROUTE_WMAX %.3f (a pick whose router weight is at or above it stays exact; %s), "
+                                 "STRATA_ROUTE_MAXRANK %d (a stand-in within the router's first %d places; %s)\n",
+                         (double) h.wmax, h.wmax > 0.0f ? "on" : "off", h.maxrank, h.maxrank, h.maxrank > 0 ? "on" : "off");
         standin_floor = h.floor;
         standin_edge = h.edge;
         standin_budget = h.budget;
@@ -5055,6 +5076,8 @@ struct Model::Impl {
                 if (au == nullptr || std::atoi(au) != 0) {
                     const char* br = std::getenv("STRATA_FRAGILE_BRAKE");
                     tune.configure(h.budget, fr_k, std::getenv("STRATA_FRAGILE_K0") != nullptr, br == nullptr || std::atoi(br) != 0);
+                    const char* cls = std::getenv("STRATA_FRAGILE_CLASS");   // Q7 (opt-in): the brake's start and clean level per request size class
+                    tune.set_classes(cls != nullptr && std::atoi(cls) != 0);
                     tune_path = o.pack + "/standin-tune.txt";
                     if (const char* ce = std::getenv("STRATA_FRAGILE_CTRL_EVERY")) tune.set_ctrl_every(std::atoll(ce));
                     if (const char* bl = std::getenv("STRATA_FRAGILE_BRAKE_LEGACY")) if (std::atoi(bl) != 0) tune.set_brake_legacy(true);
@@ -12347,6 +12370,7 @@ struct Model::Impl {
                 int tok_of[kWin * kPicks];
                 int nslots = 0;
                 std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i), CPU-lane only
+                std::vector<LowRank::Pick> lr_list;       // (Q4) this layer's picks the weight rule left out, for their copies' output (empty when off)
                 // (T <= 127 only: the header's T is 7 bits beside the guesses flag - a prompt chunk of more tokens wrapped it and broke every
                 //  record after it, 6 Nov)
                 if (trace_f != nullptr && !l.mtp && T <= 127) {   // DS4_TRACE=file: one record a route request: u8 layer, u8 T, T x k int16 expert ids
@@ -12441,6 +12465,10 @@ struct Model::Impl {
                                     if (lrt) lrule->note_decision(sk_lay, sk_flat);
                                     if (sk_lay) {
                                         ++st.skipped;
+                                        if (lr.on()) {   // (Q4) counted, and computed from its copy at the combine when one exists
+                                            lr.note_skip(li, e);
+                                            lr_list.push_back(LowRank::Pick{t, e, r.w[t][i]});
+                                        }
                                         continue;
                                     }
                                 }
@@ -12564,6 +12592,18 @@ struct Model::Impl {
                     }
                     st.cpu_ms += now_ms() - tc;
                     st.cpu_experts += nslots;
+                }
+                if (!lr_list.empty()) {   // (Q4) a skipped pick's output from its copy, when one exists, weighted as the pick would be; it joins the token's CPU part
+                    std::vector<float> yb((size_t) g.dim);
+                    for (const LowRank::Pick& p : lr_list) {
+                        if (!lr.apply(li, p.e, &r.x[p.t][0], yb.data())) continue;
+                        float* o = rp.part[p.t];
+                        if (rp.cpu[p.t] == 0) {   // no CPU part for this token in this layer yet: it starts from zero
+                            for (int e = 0; e < g.dim; ++e) o[e] = 0.0f;
+                            rp.cpu[p.t] = 1;
+                        }
+                        for (int e = 0; e < g.dim; ++e) o[e] += p.w * yb[(size_t) e];
+                    }
                 }
                 if (tlo) {   // the lane's waits on reads drawn first, then its experts (the two interleave as reads land)
                     tlt[6] = tl::ns();
@@ -13622,7 +13662,7 @@ struct Model::Impl {
         bool rc = false, flipped = false, explore_cut = false;
         float gap = 0.0f, rk = 0.0f;
         if (tune_on) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
-            if (p0 != tune_last_pos) tune.begin_request();
+            if (p0 != tune_last_pos) tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
             const float b = tune.budget_for_next_token();
             fr_k = tune.k();
             if (tune.mask_testing()) mask_test_arm(tune.arm());   // (DS4_MASK=learn: this arm's levels, when the arm changes)
@@ -13643,6 +13683,14 @@ struct Model::Impl {
             const bool& flipped;
             const bool& explore;
             ~Report() {
+                m->lr.tick();   // (Q4: the copies' line every 1024 decode steps, the skip counts' halving and save every 4096; off: nothing)
+                if (m->ws_on && ++m->ws_steps % 1024 == 0 && m->d_standin != nullptr) {   // (Q7) one line per 1024 decode steps
+                    cudaSetDevice(m->devs[(size_t) m->L[0].dev].id);
+                    Standin h{};
+                    if (cudaMemcpy(&h, m->d_standin, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess)
+                        std::fprintf(stderr, "ds4: stand-ins: %lld decode steps: picks kept exact by the weight floor %llu, stand-ins refused by the rank gate %llu\n",
+                                     m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
+                }
                 if (!m->tune_on) return;
                 m->tune_last_pos = m->pos;
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);

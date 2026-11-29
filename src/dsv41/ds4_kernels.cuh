@@ -303,6 +303,9 @@ struct Standin {
     int used[kWin];
     float risk[kWin];
     int gap_on;   // DS4_SWAP_SECOND_PASS (S9): 1 = route_publish writes each stand-in's logit gap into Req::gap (0: nothing written)
+    float wmax;   // STRATA_ROUTE_WMAX (Q7, opt-in; 0 = off): a missed pick whose router weight is at or above it stays exact (no stand-in)
+    int maxrank;  // STRATA_ROUTE_MAXRANK (Q7, opt-in; 0 = off): a stand-in must sit within this many places of the router's ranking of all experts
+    unsigned long long refused[2];   // (Q7) cumulative: [0] picks kept exact by the weight floor, [1] stand-ins refused by the rank gate
 };
 /// DS4_MASK=learn (opt-in): one decode token's replaced picks, written by route_publish (the mask's moves and the stand-ins' swaps): one entry
 /// per replaced pick - its layer, the replaced expert, and its risk (weight x gap, the same term the token's risk takes). n counts every
