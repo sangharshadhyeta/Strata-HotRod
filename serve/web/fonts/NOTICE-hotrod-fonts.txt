@@ -1,0 +1,2 @@
+Bebas Neue (Dharma Type) and Pacifico (Vernon Adams, Jacques Le Bailly, Jasper de Waard, Botjo Nikoltchev) are used under the SIL Open Font License 1.1, the same licence as Outfit (see OFL.txt).
+The fonts are served from this folder; nothing is loaded from another site.

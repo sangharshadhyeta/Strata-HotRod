@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
 <link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/hotrod.css">
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
@@ -19,7 +20,7 @@
 </head>
 <body>
 <header class="st-header">
-  <span class="st-header__brand"><span class="st-header__brand-hot">Hot</span><span class="st-header__brand-slash">/</span><span class="st-header__brand-rod">Rod</span></span>
+  <span class="st-header__brand"><span class="st-header__brand-hot">Hot</span><span class="st-header__brand-slash" aria-hidden="true"><span class="lt">&lt;</span>/<span class="gt">&gt;</span></span><span class="st-header__brand-rod">Rod</span></span>
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg><span data-i18n="tab.chat">Chat</span></button>
@@ -131,6 +132,8 @@
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
+
+      <section class="st-card rec" id="recorder" aria-label="Throughput recorder"></section>
 
       <div class="metrics" id="metrics">
         <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
@@ -350,5 +353,8 @@
 <script src="web/chatstore.js"></script>
 <script src="web/chats-ui.js"></script>
 <script src="web/app.js"></script>
+<script src="web/recorder.js"></script>
+<script src="web/controls.js"></script>
+<script src="web/flip.js"></script>
 </body>
 </html>
