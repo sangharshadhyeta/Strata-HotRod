@@ -10214,7 +10214,8 @@ struct Model::Impl {
                     c_out = cudaMemcpyAsync(B.b, slot_addr(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
                                             cudaMemcpyDeviceToHost, cs) == cudaSuccess;
                 const bool c_sync = cudaStreamSynchronize(cs) == cudaSuccess;
-                if (sw.p2 && !(c_in && c_out && c_sync)) sw.bad = true;   // S9: a failed second-pass copy: the switch is not made (ready pass)
+                if (!(c_in && c_out && c_sync)) sw.bad = true;   // a failed copy (a second-pass swap or a demand one): the switch is not made, the spare slot is free again
+                                                                  // (a demand swap used to be published with whatever the failed copy left in the slot)
             } else {   // a group: each member's part in, each member's part out
                 // every copy's result is checked (as the single-device branch above does): a failed copy stops the group's
                 // copies, the swap is not published (sw.bad: cache_tick_swaps frees the spare slot), and one line says so
@@ -11129,7 +11130,7 @@ struct Model::Impl {
             if (sw.bad) {   // S9: the second-pass copy failed: nothing moved, the layer's spare slot is free again
                 L[(size_t) sw.layer].swap_pending = false;
                 --sw_inflight;
-                if (sw.p2) ++st.swap2_copy_err;   // (a demand swap's failed copy - the group path's - is not a second-pass one)
+                if (sw.p2) ++st.swap2_copy_err;   // (the second-pass counter: a demand swap's failed copy is not one of those)
                 continue;
             }
             if (sw.xdst != nullptr) {   // DS4_CROSS_SWAP: a landed cross-layer copy (no `out` here: its victim left its layer when it was queued)
