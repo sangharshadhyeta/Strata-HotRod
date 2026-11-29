@@ -30,6 +30,7 @@
 #include "ds4_os.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
+#include "ds4_io_selftest.hpp"
 #include "ds4_tune_selftest.hpp"
 
 #include <algorithm>
@@ -1481,6 +1482,10 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
 #endif
 int main(int argc, char** argv) {
     strata::ds4::os::fine_timer();
+    if (const char* st = std::getenv("DS4_IO_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (FILE-READ: the read path, its counters and the DS4_IO_CPUS planner on a scratch file; =2 ends here)
+        const bool pass = strata::ds4::io_selftest();
+        if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
     if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
         const bool pass = strata::ds4::tune_selftest();
         if (std::atoi(st) >= 2) return pass ? 0 : 1;

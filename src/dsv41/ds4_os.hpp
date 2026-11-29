@@ -11,6 +11,8 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -107,6 +109,12 @@ inline fd_t open_direct(const std::string& path) {
 /// direct_span(off, n) bytes: the file read from off rounded down, so the bytes land at dst + (off % kDirectAlign).
 /// False if a read fails (the caller reads buffered instead).
 constexpr uint64_t kDirectAlign = 4096;
+/// Reads that a signal interrupted (EINTR) and pread_direct / pread_par repeated, since the start (Linux; 0 elsewhere).  A read that was
+/// interrupted used to fail the job (its unbuffered try fell back to a buffered read, which failed the same way: the request errored).
+inline std::atomic<uint64_t>& io_eintr_retries() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
 inline uint64_t direct_span(uint64_t off, uint64_t n) {
     const uint64_t a0 = off & ~(kDirectAlign - 1), a1 = (off + n + kDirectAlign - 1) & ~(kDirectAlign - 1);
     return a1 - a0;
@@ -153,7 +161,13 @@ inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
     uint64_t got = 0;
     while (got < need) {
         const ssize_t r = ::pread((int) f, p + got, (size_t) std::min<uint64_t>(need - got, 1ull << 30), (off_t) (a0 + got));
-        if (r < 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) {   // (a signal ended the call before it read anything: the same read again, bytes and offsets unchanged)
+                io_eintr_retries().fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            return false;
+        }
         if (r == 0) break;   // (the file's end: the last aligned read is short)
         got += (uint64_t) r;
         if ((uint64_t) r % kDirectAlign != 0) break;
@@ -229,6 +243,10 @@ inline bool pread_par(fd_t f, void* dst, uint64_t n, uint64_t off) {
     uint8_t* p = (uint8_t*) dst;
     while (n > 0) {
         const ssize_t r = ::pread((int) f, p, (size_t) std::min<uint64_t>(n, 1ull << 30), (off_t) off);
+        if (r < 0 && errno == EINTR) {   // (as in pread_direct: retried, nothing was read)
+            io_eintr_retries().fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         if (r <= 0) return false;
         p += r, off += (uint64_t) r, n -= (uint64_t) r;
     }
@@ -534,6 +552,33 @@ inline void pin_thread(std::thread& t, int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
+#endif
+}
+
+/// The logical CPUs the calling thread may run on (Linux: sched_getaffinity; empty where that is not known - Windows, macOS).
+inline std::vector<int> allowed_cpus() {
+    std::vector<int> out;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0)
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &set)) out.push_back(c);
+#endif
+    return out;
+}
+/// Thread `t` on exactly the logical CPUs `cpus` (Linux; false when empty, elsewhere, or the call fails: the thread stays where it was).
+inline bool pin_thread_set(std::thread& t, const std::vector<int>& cpus) {
+#if defined(__linux__)
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus)
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+    return pthread_setaffinity_np(t.native_handle(), sizeof(set), &set) == 0;
+#else
+    (void) t, (void) cpus;
+    return false;
 #endif
 }
 

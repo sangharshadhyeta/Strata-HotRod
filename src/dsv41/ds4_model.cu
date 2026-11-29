@@ -986,6 +986,7 @@ struct Chunk {
     double dbg_stage_ms = 0, dbg_dma_ms = 0, dbg_evt_ms = 0;
     uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
     uint64_t io_d0 = 0, io_b0 = 0;           // io's unbuffered / buffered bytes when the run started
+    IoQueue::Counts io_c0{};                 // (FILE-READ) io's read counters when the run started: the request's line shows the difference
     double io_busy0 = 0;                     // io's busy time when the run started (DS4_PROF)
     // layer-major (a run of several chunks, every layer on this device): the layers one after another, each through
     // all the chunks; a chunk's state between its layers (h | pre | topk | cand, chunk k at k chunk_hand_bytes()) in
@@ -4136,6 +4137,8 @@ struct Model::Impl {
 #endif
                     cp->dev = (int) di;
                     cp->io = std::make_unique<IoQueue>(n_readers);
+                    cp->io->set_name("ds4 prompt io, CUDA" + std::to_string(devs[di].id));
+                    io_place(*cp->io);   // (DS4_IO_CPUS=free: off by default)
                     cp->stage_item.assign((size_t) cp->S, -1);
                     cp->stage_ev.resize((size_t) cp->S);
                     cp->ring_fill.resize((size_t) cp->ring_n);
@@ -8419,6 +8422,8 @@ struct Model::Impl {
             return;
         }
         store = std::move(st);
+        store->set_io_name("ds4 store io");
+        store->place_io([this](IoQueue& q) { io_place(q); });   // (DS4_IO_CPUS=free: off by default)
         // S13 start line: the read queue's switches (DS4_RA_ORDER on by default, =0 the queue's own FIFO order; DS4_RA_YIELD opt-in)
         std::fprintf(stderr, "ds4: S13 read-ahead: order %s (DS4_RA_ORDER), yield %s (DS4_RA_YIELD)\n", store->ra_order_on() ? "next layer first" : "queue order",
                      store->ra_yield_on() ? "on" : "off");
@@ -8569,6 +8574,29 @@ struct Model::Impl {
         for (const auto& pl : pools) n += pl->size() - 1;
         return n + 1;
     }
+    // FILE-READ, DS4_IO_CPUS=free (opt-in, default off): the read threads (the prompt's IoQueue per device, the RAM store's) on the CPUs the
+    // process may use that the lane's pinned workers and the host's core do not hold.  The lane's workers spin on their cores (20 ms) and a
+    // read thread that shares one takes turns with a spinning thread for its copies (the bounce and `keep` moves, the RAM tier's copies);
+    // the Qwen engine moved its prompt copy threads off the host's CPU for the same reason (main 2ff83b676).  Nothing moves when no CPU is
+    // left (the threads stay where the process put them), on a system with no affinity call, and with the switch unset or 0.
+    std::vector<int> io_lane_cpus;   // the CPU lane's pinned workers' CPUs and the host's core (make_pools)
+    static bool io_cpus_free() {
+        const char* v = std::getenv("DS4_IO_CPUS");
+        return v != nullptr && std::strcmp(v, "free") == 0;
+    }
+    void io_place(IoQueue& q) {
+        if (!io_cpus_free() || io_lane_cpus.empty()) return;
+        const std::vector<int> fr = io_free_cpus(os::allowed_cpus(), io_lane_cpus);
+        if (fr.empty()) {
+            std::fprintf(stderr, "ds4: DS4_IO_CPUS=free: no CPU is left beside the lane's (%zu): the read threads stay where they are\n", io_lane_cpus.size());
+            return;
+        }
+        const int n = q.place(fr);
+        std::string list;
+        for (int c : fr) list += (list.empty() ? "" : ",") + std::to_string(c);
+        std::fprintf(stderr, "ds4: DS4_IO_CPUS=free: %d of %zu read threads (%s) on CPUs %s, off the lane's %zu\n", n, q.threads(), q.name().c_str(),
+                     list.c_str(), io_lane_cpus.size());
+    }
     // the CPU lane's workers: a pool per NUMA node (NH of them) on its cores; in place with one part, one pool over
     // every node's cores (the pages lie where the cache put them)
     void make_pools() {
@@ -8589,7 +8617,10 @@ struct Model::Impl {
             std::vector<int> c = cs[(size_t) X];
             if (file_experts && NH == 1)
                 for (size_t Y = 1; Y < cs.size(); ++Y) c.insert(c.end(), cs[Y].begin(), cs[Y].end());
-            if (X == 0 && !c.empty()) c.erase(c.begin());   // the host thread's core (it helps node 0's pool)
+            if (X == 0 && !c.empty()) {
+                io_lane_cpus.push_back(c.front());   // (FILE-READ: the host's core is the lane's too: DS4_IO_CPUS keeps the read threads off it)
+                c.erase(c.begin());   // the host thread's core (it helps node 0's pool)
+            }
             // cores of the first pool left free beside the host thread's, for the thread that launches the decode's kernels
             // (and waits on the device) and whatever else the PC runs: with a worker spinning on every other logical CPU
             // that thread waits for a core (Project Maya #359, a 20-core Windows 11 PC: decode 28.3 -> 55.5 tok/s).  Only
@@ -8600,6 +8631,7 @@ struct Model::Impl {
             int nw = (int) c.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             pools.push_back(std::make_unique<Pool>(nw, c, 20000));   // spin through a token's layers (20 ms)
+            io_lane_cpus.insert(io_lane_cpus.end(), c.begin(), c.begin() + (std::ptrdiff_t) std::min<size_t>(c.size(), (size_t) nw));   // (the workers' pinned CPUs)
         }
         (void) gg::mx_tier();   // (measured here, not on the first token)
         if (o.verbose) {
@@ -14515,6 +14547,7 @@ struct Model::Impl {
             c.lc_first = c.lc_chk = 0;
             c.io_d0 = c.io->direct_bytes();
             c.io_b0 = c.io->buffered_bytes();
+            c.io_c0 = c.io->counts();
             c.io_busy0 = c.io->busy_ms();
             if (!c.fl_layers.empty()) {
                 flow_spec(c, 0, c.fl_layers[0], run.T[0]);
@@ -15314,6 +15347,9 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms, dbgs);
+                // FILE-READ: what the drive's reads did this request (DS4_IO_STATS=0: not printed) - the rounding of each read to 4 KiB
+                // (the drive's read amplification), reads that failed unbuffered and were read buffered, demand reads ahead of guesses
+                if (IoQueue::env_switch("DS4_IO_STATS", true)) std::fprintf(stderr, "%s\n", c.io->delta_line(c.io_c0).c_str());
             }
         }
         if (pm.on && run.T.size() == 1) {   // (the picks' spread for pick_path: the CPU-lane experts this run picked)
