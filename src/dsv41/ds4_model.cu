@@ -3911,7 +3911,7 @@ struct Model::Impl {
                     return false;
                 }
             if (o.verbose) std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
-            if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
+            if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS; default: the hardware threads, 8..32)
                 size_t mr = 0;
                 for (const Layer& l : L)
                     if (!l.mtp) {
@@ -3922,7 +3922,9 @@ struct Model::Impl {
                         }
                     }
                 const char* nr = std::getenv("DS4_READERS");
-                const int n_readers = std::max(1, nr != nullptr ? std::atoi(nr) : 8);
+                // S5 (main 588c3ef61, prompt read concurrency): the default follows the machine - its hardware threads, kept within 8..32 (the old fixed 8 is
+                // the floor; 8, 16 and 32 tested equal on a 12-thread box where the drive is the floor, so a bigger box is where more readers help); DS4_READERS sets it
+                const int n_readers = std::max(1, nr != nullptr ? std::atoi(nr) : (int) std::min(32u, std::max(8u, std::thread::hardware_concurrency())));
                 const bool flow_on = std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0;
                 // (a tensor-parallel group's members on the flow only with DS4_FLOW_TP=1 for now: each reads the
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
