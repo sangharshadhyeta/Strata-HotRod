@@ -879,6 +879,15 @@ struct Group {
 
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
 
+// DS4_PLACE_BY_MISS (opt-in, default off): the VRAM split and the RAM tier's order by the layers' measured misses (docs/S7-placement-by-miss-ds.md)
+constexpr uint64_t kPlaceMinPicks = 4096;      // a trunk layer's picks in a run before the run's counts are saved (fewer: the file stays as it was)
+constexpr double kPlaceBandLo = 0.5;           // a layer's VRAM count stays within kPlaceBandLo .. kPlaceBandHi of its uniform count (frac x n_exp)
+constexpr double kPlaceBandHi = 2.0;
+constexpr double kPlaceWeightLo = 0.25;        // the stored per-layer weights (mean 1 within a group) stay in this range
+constexpr double kPlaceWeightHi = 4.0;
+constexpr uint64_t kPlaceLogEvery = 1024;      // decode passes between two counter lines
+constexpr uint32_t kPlaceMagic = 0x31534d44u;  // the file's first 4 bytes ("DMS1"); then n layers, weights[n] (float), picks[n] (u64), misses[n] (u64)
+
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
@@ -1085,6 +1094,14 @@ struct Model::Impl {
                                       // agent behind the same start goes back to it)
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
+    // DS4_PLACE_BY_MISS: per trunk layer, this run's routed picks and non-skippable misses (the picks the CPU lane computes:
+    // not in VRAM, not skipped), relaxed atomics, counted only when pl_on.  pl_w: the weights this run places by (the
+    // file's weights, moved by its misses; mean 1 over the trunk), saved with the counts beside the profile (pl_path)
+    bool pl_on = false, pl_loaded = false;
+    std::vector<std::atomic<uint64_t>> pl_pick, pl_miss;   // [nl]
+    std::atomic<uint64_t> pl_win{0};                       // decode passes (layer 0's calls on the serve lane)
+    std::vector<float> pl_w;                               // [nl]
+    std::string pl_path;
     Stats st;
     int cur_topk_n[kWin] = {}, cur_cand_n[kWin] = {};   // what the latest indexer / candidate source left, per query
                                                         // (plan_window's: the windows' plans are made in order)
@@ -3582,6 +3599,7 @@ struct Model::Impl {
                 std::fclose(f);
             }
         }
+        pl_setup(g.nl);   // DS4_PLACE_BY_MISS: the counters, and the weights the last run's file gives (off: nothing is touched)
 
         lend_check();   // (DS4_LEND=1: whether the chunk buffers can be one arena that holds experts between prompt passes)
         // the chunked prompt path's buffers (before the experts: they take what is left)
@@ -6659,6 +6677,74 @@ struct Model::Impl {
             for (int m = 0; m < l.nm; ++m) s += (double) unit(member(l, m));
             return s / l.nm;
         };
+        // DS4_PLACE_BY_MISS (a file was read): a trunk layer's count is its uniform one (frac x n_exp, real) times its weight over
+        // the group's mean, kept within kPlaceBandLo .. kPlaceBandHi of the uniform one (floor of the low end, ceiling of the high
+        // end, never more than n_exp).  The total is then brought under the budget (the layers furthest above their uniform count
+        // give back first), and what is left goes one expert a round to the heaviest layers under their high end.  One line says it.
+        auto split_by_miss = [&](int gi, double frac, double budget_t) {
+            std::vector<size_t> el;   // the group's trunk layers with VRAM experts (a cpu_only layer has none)
+            for (size_t i = 0; i < L.size(); ++i)
+                if (L[i].grp == gi && !L[i].mtp && !L[i].cpu_only) el.push_back(i);
+            if (el.empty()) return;
+            double wm = 0.0;
+            for (size_t i : el) wm += pl_layer_w(L[i]);
+            wm /= (double) el.size();
+            const size_t n = el.size();
+            std::vector<double> w(n), ref(n), cost(n);
+            std::vector<int> lo_n(n), hi_n(n), cnt(n);
+            double wlo = 1e300, whi = -1e300, ref_sum = 0.0;
+            for (size_t k = 0; k < n; ++k) {
+                const Layer& l = L[el[k]];
+                w[k] = wm > 0.0 ? pl_layer_w(l) / wm : 1.0;
+                ref[k] = frac * l.n_exp;
+                cost[k] = (double) ucount(l);
+                lo_n[k] = (int) std::floor(kPlaceBandLo * ref[k]);
+                hi_n[k] = std::min(l.n_exp, (int) std::ceil(kPlaceBandHi * ref[k]));
+                cnt[k] = std::max(lo_n[k], std::min(hi_n[k], (int) std::lround(ref[k] * w[k])));
+                wlo = std::min(wlo, w[k]);
+                whi = std::max(whi, w[k]);
+                ref_sum += ref[k];
+            }
+            double used = 0.0;
+            for (size_t k = 0; k < n; ++k) used += cost[k] * cnt[k];
+            // the low ends fit the budget (their sum is frac x the experts' bytes, at most budget_t), so this stops at the budget
+            while (used > budget_t) {
+                size_t best = n;
+                double bs = -1.0;
+                for (size_t k = 0; k < n; ++k)
+                    if (cnt[k] > lo_n[k] && (double) cnt[k] / std::max(ref[k], 1e-9) > bs) {
+                        bs = (double) cnt[k] / std::max(ref[k], 1e-9);
+                        best = k;
+                    }
+                if (best == n) break;
+                --cnt[best];
+                used -= cost[best];
+            }
+            std::vector<size_t> by_w(n);
+            std::iota(by_w.begin(), by_w.end(), size_t{0});
+            std::stable_sort(by_w.begin(), by_w.end(), [&](size_t a, size_t b) { return w[a] > w[b]; });
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (size_t k : by_w)
+                    if (cnt[k] < hi_n[k] && used + cost[k] <= budget_t) {
+                        ++cnt[k];
+                        used += cost[k];
+                        grew = true;
+                    }
+            }
+            int mn = INT_MAX, mx = 0, at_lo = 0, at_hi = 0;
+            for (size_t k = 0; k < n; ++k) {
+                L[el[k]].n_vram = cnt[k];
+                mn = std::min(mn, cnt[k]);
+                mx = std::max(mx, cnt[k]);
+                at_lo += cnt[k] == lo_n[k] && cnt[k] != hi_n[k];
+                at_hi += cnt[k] == hi_n[k];
+            }
+            std::fprintf(stderr,
+                         "ds4 place-by-miss (DS4_PLACE_BY_MISS=1): group %d: loaded %s; weights x%.2f..x%.2f (mean 1 over %zu layers); "
+                         "VRAM experts per layer %d..%d (uniform %.1f); %d layers at the low end, %d at the high end; %.2f of %.2f GB\n",
+                         gi, pl_path.c_str(), wlo, whi, n, mn, mx, ref_sum / (double) n, at_lo, at_hi, used / 1e9, budget_t / 1e9);
+        };
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             double budget = 1e300;
             bool charged = false;
@@ -6725,12 +6811,16 @@ struct Model::Impl {
             double used = 0;
             for (Layer& l : L)
                 if (l.grp == (int) gi) used += (double) ucount(l) * l.n_vram;
-            // what the floors left: whole experts, layer by layer
-            for (Layer& l : L) {
-                if (l.grp != (int) gi || l.cpu_only) continue;
-                while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
-                    ++l.n_vram;
-                    used += (double) ucount(l);
+            if (pl_on && pl_loaded) {   // DS4_PLACE_BY_MISS: the split by the measured misses (its own band and budget) replaces the floors-left pass
+                split_by_miss((int) gi, frac, budget_t);
+            } else {
+                // what the floors left: whole experts, layer by layer
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.cpu_only) continue;
+                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                        ++l.n_vram;
+                        used += (double) ucount(l);
+                    }
                 }
             }
         }
@@ -6945,7 +7035,7 @@ struct Model::Impl {
                     for (int r = 0; r < 3; ++r)
                         os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
                 } else {
-                    warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
+                    warm.push_back({l.il, e, (sum > 0 ? p[e] / sum : 0.0) * pl_layer_w(l)});   // (DS4_PLACE_BY_MISS: the layer's weight; 1 when off)
                 }
             }
         }
@@ -7258,7 +7348,7 @@ struct Model::Impl {
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0) cand.push_back({sum > 0 ? p[e] / sum : 0.0, Job{l.il, e}});
+                    if (l.slot[(size_t) e] < 0) cand.push_back({(sum > 0 ? p[e] / sum : 0.0) * pl_layer_w(l), Job{l.il, e}});   // (DS4_PLACE_BY_MISS: the layer's weight)
             }
             std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (const auto& c : cand) {
@@ -11192,6 +11282,8 @@ struct Model::Impl {
                 }
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
                 const int dsk_rank = d_standin != nullptr ? standin_floor : disk_skip_rank_set;   // (DISK_SKIP_W: the first rank it may leave out)
+                const bool plo = pl_on && !l.mtp && li < g.nl;   // DS4_PLACE_BY_MISS: this trunk layer's picks and non-skippable misses (flushed after the loop)
+                uint32_t pk_n = 0, ms_n = 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     if (dsk)
@@ -11201,6 +11293,7 @@ struct Model::Impl {
                         const int e = r.ids[t][i];
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
+                        if (plo) ++pk_n;
                         l.heat[(size_t) e] += 1.0f;
                         // S9 (DS4_SWAP_SECOND_PASS): a pick a stand-in replaced is demand for the expert it replaced (the second pass of the swap round),
                         // where the stand-in's logit gap is at least DS4_SWAP2_GAP; the heat above counted the substitute
@@ -11227,6 +11320,7 @@ struct Model::Impl {
                             if (T == 1 && !l.zc.empty() && l.zc[(size_t) e]) {   // the device computed it from the store's slot
                                 store->touch(li, e);
                                 ++st.store_zc;
+                                if (plo) ++ms_n;   // (computed, not skipped: a non-skippable miss)
                                 continue;
                             }
                             if (dsk && i >= dsk_rank && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
@@ -11238,9 +11332,15 @@ struct Model::Impl {
                                 ++st.ahead_cold;
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
+                            if (plo) ++ms_n;
                             picks.push_back({e, t * kPicks + i});
                         }
                     }
+                }
+                if (plo) {   // DS4_PLACE_BY_MISS: the counts of this pass (relaxed; the save and the log read them)
+                    pl_pick[(size_t) li].fetch_add(pk_n, std::memory_order_relaxed);
+                    pl_miss[(size_t) li].fetch_add(ms_n, std::memory_order_relaxed);
+                    if (li == 0) pl_window();   // (one decode pass: layer 0 is every pass's first trunk call)
                 }
                 if (fl != nullptr) {   // the guesses by rank: how many were picked
                     const uint8_t* rk = ahead_rank.data() + (size_t) li * 1024;
@@ -15061,8 +15161,107 @@ struct Model::Impl {
         return cudaMemcpy(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
+    // DS4_PLACE_BY_MISS: the counters, and the next start's weights from the file the last run saved.  That file holds the
+    // run's weights (w0) and its picks and misses per trunk layer.  A layer whose misses per pick ran above the mean (ratio r)
+    // gets sqrt(w0 x r): a damped step, so the weights settle instead of growing (a layer that misses less after it got
+    // slots comes back down).  Whole-or-nothing: a file that does not read in full is ignored.
+    void pl_setup(int nl) {
+        const char* v = std::getenv("DS4_PLACE_BY_MISS");
+        pl_on = v != nullptr && std::atoi(v) != 0 && !o.profile.empty() && nl > 0;
+        if (!pl_on) return;
+        pl_pick = std::vector<std::atomic<uint64_t>>((size_t) nl);
+        pl_miss = std::vector<std::atomic<uint64_t>>((size_t) nl);
+        for (size_t l = 0; l < (size_t) nl; ++l) {
+            pl_pick[l].store(0, std::memory_order_relaxed);
+            pl_miss[l].store(0, std::memory_order_relaxed);
+        }
+        pl_path = o.profile + ".by-miss";
+        std::vector<float> w0((size_t) nl, 1.0f);
+        std::vector<uint64_t> pkc((size_t) nl, 0), msc((size_t) nl, 0);
+        if (std::FILE* f = std::fopen(pl_path.c_str(), "rb")) {
+            uint32_t mg = 0, n = 0;
+            bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && mg == kPlaceMagic && n == (uint32_t) nl;
+            ok = ok && std::fread(w0.data(), 4, (size_t) nl, f) == (size_t) nl;
+            ok = ok && std::fread(pkc.data(), 8, (size_t) nl, f) == (size_t) nl;
+            ok = ok && std::fread(msc.data(), 8, (size_t) nl, f) == (size_t) nl;
+            std::fclose(f);
+            if (!ok) {
+                std::fill(w0.begin(), w0.end(), 1.0f);
+                std::fill(pkc.begin(), pkc.end(), uint64_t{0});
+                std::fill(msc.begin(), msc.end(), uint64_t{0});
+            }
+            pl_loaded = ok;
+        }
+        pl_w = w0;
+        if (!pl_loaded) {   // (the first start, or a file that does not read in full: the uniform split this start, and the run's counts are saved)
+            std::fprintf(stderr, "ds4 place-by-miss (DS4_PLACE_BY_MISS=1): no usable %s: uniform placement this start; the run's misses are saved there\n", pl_path.c_str());
+            return;
+        }
+        double sum = 0.0;
+        int k = 0;
+        for (int l = 0; l < nl; ++l)
+            if (pkc[(size_t) l] >= kPlaceMinPicks) {
+                sum += (double) msc[(size_t) l] / (double) pkc[(size_t) l];
+                ++k;
+            }
+        if (k == 0 || sum <= 0.0) return;   // (no layer with enough picks, or none missed: the weights stay)
+        const double mean = sum / k;
+        for (int l = 0; l < nl; ++l) {
+            if (pkc[(size_t) l] < kPlaceMinPicks) continue;   // (a layer without enough picks keeps its weight)
+            const double r = ((double) msc[(size_t) l] / (double) pkc[(size_t) l]) / mean;
+            pl_w[(size_t) l] = (float) std::min(kPlaceWeightHi, std::max(kPlaceWeightLo, std::sqrt((double) w0[(size_t) l] * r)));
+        }
+    }
+    // a trunk layer's weight for the placement (1 when off, or the layer is the drafter's)
+    double pl_layer_w(const Layer& l) const {
+        return pl_loaded && !l.mtp && l.il >= 0 && l.il < (int) pl_w.size() ? (double) pl_w[(size_t) l.il] : 1.0;
+    }
+    // called by the serve lane once per decode pass (layer 0's call): one counter line every kPlaceLogEvery passes
+    void pl_window() {
+        const uint64_t n = pl_win.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n % kPlaceLogEvery != 0) return;
+        uint64_t P = 0, M = 0;
+        double lo = 0.0, hi = 0.0;
+        int with = 0;
+        for (size_t l = 0; l < pl_pick.size(); ++l) {
+            const uint64_t p = pl_pick[l].load(std::memory_order_relaxed), m = pl_miss[l].load(std::memory_order_relaxed);
+            P += p;
+            M += m;
+            if (p < kPlaceMinPicks) continue;
+            const double r = (double) m / (double) p;
+            lo = with == 0 ? r : std::min(lo, r);
+            hi = with == 0 ? r : std::max(hi, r);
+            ++with;
+        }
+        std::fprintf(stderr, "ds4 place-by-miss: %llu passes: picks %llu, non-skippable misses %llu (%.1f%%); per-layer miss rate %.3f..%.3f over %d of %zu layers\n",
+                     (unsigned long long) n, (unsigned long long) P, (unsigned long long) M,
+                     P > 0 ? 100.0 * (double) M / (double) P : 0.0, lo, hi, with, pl_pick.size());
+    }
+    // this run's counts and weights beside the profile: a .tmp, then renamed over the file (whole-or-nothing).  Nothing is
+    // written until every trunk layer has kPlaceMinPicks picks, so a short run keeps the file it read.  --profile-readonly: never.
+    void pl_save() const {
+        if (!pl_on || o.profile_readonly) return;
+        const size_t nl = pl_pick.size();
+        std::vector<uint64_t> pkc(nl), msc(nl);
+        for (size_t l = 0; l < nl; ++l) {
+            pkc[l] = pl_pick[l].load(std::memory_order_relaxed);
+            msc[l] = pl_miss[l].load(std::memory_order_relaxed);
+            if (pkc[l] < kPlaceMinPicks) return;
+        }
+        const std::string tmp = pl_path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return;
+        const uint32_t mg = kPlaceMagic, n = (uint32_t) nl;
+        const bool wrote = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 &&
+                           std::fwrite(pl_w.data(), 4, nl, f) == nl && std::fwrite(pkc.data(), 8, nl, f) == nl &&
+                           std::fwrite(msc.data(), 8, nl, f) == nl;
+        const bool closed = std::fclose(f) == 0;
+        if (!(wrote && closed) || !os::replace_file(tmp, pl_path)) std::remove(tmp.c_str());
+    }
+
     void save_profile() const {
         learn_save();   // (DS4_STANDIN_LEARN: the learned pairs, with the profile after each request)
+        pl_save();      // (DS4_PLACE_BY_MISS: the counts beside the profile; it checks its own flag and --profile-readonly)
         if (o.profile.empty() || o.profile_readonly) return;   // (--profile-readonly: a test keeps the file it read)
         const std::string tmp = o.profile + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
