@@ -271,7 +271,32 @@
     win(Rw); ctx.closePath(); ctx.clip();
     const vg = ctx.createRadialGradient(hx, hy, Rw * 0.45, hx, hy, Rw);
     vg.addColorStop(0, "rgba(255,255,255,.10)"); vg.addColorStop(1, "rgba(70,48,14,.22)");
-    ctx.beginPath(); ctx.arc(hx, hy, Rw, 0, 6.2832); ctx.fillStyle = vg; ctx.fill();
+    // the dial plate: brushed metal from the contact line to the round end (the paper runs in under its edge)
+    const mx0 = Math.round(xc), mw = hx + Rw - mx0, mT = hy - Rw, mH = 2 * Rw;
+    const mg = ctx.createLinearGradient(0, mT, 0, mT + mH);
+    mg.addColorStop(0, "#8d939a"); mg.addColorStop(.35, "#b3b8bd"); mg.addColorStop(.55, "#a8adb2"); mg.addColorStop(1, "#767c83");
+    ctx.fillStyle = mg; ctx.fillRect(mx0, mT, mw, mH);
+    if (ctx.createConicGradient) {                             // the sheen a brushed face shows: bright wedges about the hub
+      const cg = ctx.createConicGradient(0.45, hx, hy);
+      [[0, "rgba(255,255,255,0)"], [.10, "rgba(255,255,255,.55)"], [.22, "rgba(255,255,255,0)"], [.46, "rgba(0,0,0,.16)"],
+       [.60, "rgba(255,255,255,.5)"], [.74, "rgba(255,255,255,0)"], [1, "rgba(255,255,255,0)"]].forEach(([o, c]) => cg.addColorStop(o, c));
+      ctx.fillStyle = cg; ctx.fillRect(mx0, mT, mw, mH);
+    }
+    let seed = 7;                                               // the brushing: fine hairlines, light and dark, of varying reach (a fixed sequence)
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let y = mT; y < mT + mH; y += 0.8 * Math.max(1, sc)) {
+      const a = rnd(), x0 = mx0 + rnd() * mw * 0.35, len = mw * (0.45 + rnd() * 0.55);
+      ctx.fillStyle = a > 0.5 ? `rgba(255,255,255,${(0.06 + a * 0.16).toFixed(3)})` : `rgba(20,24,30,${(0.04 + a * 0.12).toFixed(3)})`;
+      ctx.fillRect(x0, y, Math.min(len, mx0 + mw - x0), 0.7 * Math.max(1, sc));
+    }
+    const edgeSh = ctx.createLinearGradient(mx0 - 8 * sc, 0, mx0, 0);                     // the plate's edge: a shadow cast on the paper, a bevel on the metal
+    edgeSh.addColorStop(0, "rgba(20,12,4,0)"); edgeSh.addColorStop(1, "rgba(20,12,4,.34)");
+    ctx.fillStyle = edgeSh; ctx.fillRect(mx0 - 8 * sc, mT, 8 * sc, mH);
+    ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.fillRect(mx0, mT, 1.2, mH);
+    // the recess: the window's edge is shaded inward, so the paper and the plate sit down inside the bezel
+    win(Rw);
+    ctx.lineJoin = "round";
+    for (const [w, a] of [[16 * sc, .10], [10 * sc, .12], [5 * sc, .16]]) { ctx.lineWidth = w; ctx.strokeStyle = `rgba(0,0,0,${a})`; ctx.stroke(); }
     // the ruler: both scales on the contact line
     ctx.strokeStyle = C.ink; ctx.lineWidth = 1.4 * sc;
     ctx.beginPath(); ctx.moveTo(xc, yTop - 3); ctx.lineTo(xc, yBot + 3); ctx.stroke();
