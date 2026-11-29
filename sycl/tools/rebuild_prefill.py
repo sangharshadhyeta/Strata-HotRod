@@ -594,5 +594,16 @@ sub("""                            const int64_t nb = std::min(m.attn_batch, T -
                             }
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,""")
 
+# 17. upstream f59c0da97 (#5405): release() destroys only queues the prompt path created.  Our file starts `copy` and `kv_copy` at
+#     nullptr (cudaStream_t 0 = the default queue) and makes them with cudaStreamCreate*, so a borrowed default queue is never
+#     destroyed (cudaStreamDestroy(nullptr) does nothing); this only clears both pointers after the destroy, as upstream does.
+sub("""    if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+""", """    if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    impl_->copy = nullptr;
+    if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+    impl_->kv_copy = nullptr;
+""")
+
 open(f"{W}/sycl/src/prefill/prefill.cpp", "w").write(s)
 print("prefill.cpp rebuilt:", s.count("\n"), "lines")

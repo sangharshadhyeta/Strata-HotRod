@@ -12,6 +12,11 @@
 #include "strata/kernels/ngram.hpp"
 
 #include <cuda_runtime.h>
+#if defined(STRATA_GPU_SYCL)
+#include "strata/core/window_wait.hpp"   // #5160 (upstream bba1a0e92): a GPU wait that runs out fails its token
+#include "strata/sycl_doorbell.hpp"
+#include "strata/sycl_queue.hpp"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -866,6 +871,13 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the parts staging is not mapped pinned memory";
         return false;
     }
+#if defined(STRATA_GPU_SYCL)
+    if (tg.wrec == nullptr) {
+        tg.wrec = (uint32_t*) strata::host_malloc_polled(64, dpct::get_in_order_queue());
+        if (tg.wrec == nullptr) { err = "session_capture_token: the wait record could not be allocated"; return false; }
+        wait_record_arm(tg.wrec, 0);
+    }
+#endif
     cudaStream_t cs = nullptr;
     if (cudaStreamCreate(&cs) != cudaSuccess) { err = "session_capture_token: stream create failed"; return false; }
     if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -892,7 +904,11 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                                                     hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
                                                     hits->x_scale);
         }
+#if defined(STRATA_GPU_SYCL)
+        strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs, tg.wrec);   // a wait that runs out writes the token's record
+#else
         strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
+#endif
         // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
         strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
         if (hits != nullptr)
@@ -930,6 +946,9 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     ++tg.calls;
     stage_token(g, pos, pos_base, s);
     doorbell_reset(*s.db);
+#if defined(STRATA_GPU_SYCL)
+    wait_record_arm(tg.wrec, ++tg.wepoch);   // #5160: the previous token has completed (synced below)
+#endif
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
@@ -940,6 +959,9 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
     using Clock = std::chrono::steady_clock;
+#if defined(STRATA_GPU_SYCL)
+    double tg_pool_max = 0;   // the slowest CPU step of this token (ms), for the message
+#endif
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
         const auto t0 = Clock::now();
@@ -968,7 +990,15 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         }
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
+#if defined(STRATA_GPU_SYCL)
+        // #5160: once a wait of this token has run out the GPU no longer waits for this payload, so the host stops
+        // computing and only answers the doorbell (the graph then finishes at once); the check after the sync fails it
+        if (pool != nullptr && !wait_record_read(tg.wrec).expired())
+            pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
+        tg_pool_max = std::max(tg_pool_max, std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
+#else
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
+#endif
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *flag = want;
@@ -979,6 +1009,19 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     progress_at("token: waiting for the GPU to finish the token");
     const cudaError_t se = cudaStreamSynchronize(cs);
     if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+#if defined(STRATA_GPU_SYCL)
+    if (const WaitExpiry x = wait_record_read(tg.wrec); x.expired()) {   // #5160: the token was computed without the CPU's rows
+        ++tg.waits_expired;
+        char buf[400];
+        std::snprintf(buf, sizeof buf,
+                      "session_run_token: the GPU stopped waiting for %s of layer %u (token at position %lld): the CPU took %.0f ms, "
+                      "longer than the GPU's wait of %u reads; the token was discarded",
+                      wait_site_name(x.site), x.step > 0 ? x.step - 1 : 0u, (long long) pos, tg_pool_max,
+                      (unsigned) strata::spin_max(*(sycl::queue*) cs));
+        err = buf;
+        return false;
+    }
+#endif
     progress_at("decode");
     progress_beat();
     return true;
@@ -986,6 +1029,9 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
 
 void token_graph_free(TokenGraph& tg) {
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
+#if defined(STRATA_GPU_SYCL)
+    if (tg.wrec) strata::host_free_polled(tg.wrec, dpct::get_in_order_queue());
+#endif
     tg = TokenGraph{};
 }
 

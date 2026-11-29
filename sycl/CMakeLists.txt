@@ -35,6 +35,12 @@ set(STRATA_SYCL_AOT "" CACHE STRING "AOT device for the GPU code, e.g. bmg-g31 (
 # time (20,000 reads on a B-series card, 2,000,000 elsewhere; STRATA_SPIN_MAX overrides). STRATA_SYCL_SPIN_MAX fixes one
 # bound for every device in this build.
 set(STRATA_SYCL_SPIN_MAX "" CACHE STRING "fixed bound of the device's spins on host flags, in reads (empty: chosen per device at run time)")
+# A test build only: STRATA_TEST_POOL_DELAY=W:K:MS delays one CPU step of one verify window (verify.cpp, test_pool_delay),
+# for the fault-injection check of #5160. Released engines are built without it and have no such switch.
+option(STRATA_SYCL_TEST_HOOKS "compile the fault-injection test hooks (never in a release build)" OFF)
+if(STRATA_SYCL_TEST_HOOKS)
+  add_compile_definitions(STRATA_SYCL_TEST_HOOKS=1)
+endif()
 if(STRATA_SYCL_SPIN_MAX)
   add_compile_definitions(STRATA_SYCL_SPIN_MAX=${STRATA_SYCL_SPIN_MAX}u)
 endif()
@@ -281,6 +287,15 @@ target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 option(STRATA_SYCL_PARITY "Build the kernel parity tests" ON)
 if(STRATA_SYCL_PARITY)
+  # Host-only: a GPU wait on the host that runs out fails its window (window_wait.hpp; #5160). --legacy replays the old
+  # protocol (a wait that runs out just returns) and must fail.
+  find_package(Threads REQUIRED)
+  add_executable(window_wait_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_wait_test.cpp)
+  target_include_directories(window_wait_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(window_wait_test PRIVATE Threads::Threads)
+  add_test(NAME window_wait_test COMMAND window_wait_test)
+  add_test(NAME window_wait_test_legacy COMMAND window_wait_test --legacy)
+  set_tests_properties(window_wait_test_legacy PROPERTIES WILL_FAIL TRUE)
   enable_testing()
   foreach(probe IN ITEMS bmg_gdn_tiles_parity bmg_gdn_residual_parity)
     add_executable(${probe} src/prefill/${probe}.cpp)

@@ -4,6 +4,8 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
+#include "strata/sycl_doorbell.hpp"
+#include "strata/core/window_wait.hpp"
 #include "strata/sycl_queue.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -983,6 +985,21 @@ const int64_t g_test_drop = [] {
     const char* e = std::getenv("STRATA_TEST_HANDOFF_DROP");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+// #5160 test hook, compiled only into a test build (cmake -DSTRATA_SYCL_TEST_HOOKS=ON; released engines have no such switch):
+// STRATA_TEST_POOL_DELAY=W:K:MS sleeps MS ms after the CPU step K of window W (0-based), so the GPU's wait on that step
+// runs out with a small STRATA_SPIN_MAX.  Without the build option this is an empty function.
+void test_pool_delay(int64_t window, int64_t step) {
+#ifdef STRATA_SYCL_TEST_HOOKS
+    static long long tw = -1, tk = -1, tms = 0;
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_TEST_POOL_DELAY");
+        return e != nullptr && std::sscanf(e, "%lld:%lld:%lld", &tw, &tk, &tms) == 3 && tms > 0;
+    }();
+    if (on && window == tw && step == tk) std::this_thread::sleep_for(std::chrono::milliseconds(tms));
+#else
+    (void) window; (void) step;
+#endif
+}
 }  // namespace
 
 bool Verifier::release_gpu_waits(int timeout_ms) try {
@@ -1012,6 +1029,58 @@ bool Verifier::release_gpu_waits(int timeout_ms) try {
     return true;
 } catch (...) {
     return false;   // the runtime may already be tearing down (the watchdog's path ends the engine)
+}
+
+bool Verifier::drain_failed_window(int timeout_ms) try {
+    trace_ev("DRAIN", -1, -1, timeout_ms);
+    // as release_gpu_waits: every flag past every ring, so the window's remaining waits pass at once (the host has stopped
+    // serving it); then the queues, bounded.  Drained: the next stage_inputs() resets the flags and re-arms the record.
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_})
+        if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    _mm_sfence();
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    for (dpct::queue_ptr q : {cs_, copy_}) {
+        if (q == nullptr) continue;
+        while (!q->ext_oneapi_empty()) {
+            if (ms_since(t0) > timeout_ms) {
+                released_.store(true);   // still running: no later window may share its buffers
+                trace_ev("DRAIN-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    trace_ev("DRAINED", -1, -1, (int64_t) ms_since(t0));
+    return true;
+} catch (...) {
+    released_.store(true);
+    return false;
+}
+
+bool Verifier::wait_failed(int64_t pos0, int T, int G, bool drain, std::string& err) {
+    const WaitExpiry x = wait_record_read(h_wrec_);
+    if (!x.expired()) return false;
+    const bool drained = drain ? drain_failed_window(5000) : true;
+    ++waits_expired;
+    const int g = G > 0 ? G : 1;
+    const int64_t step = x.step > 0 ? (int64_t) x.step - 1 : 0;
+    const int64_t layer = (x.site == kWaitFirst) ? 1 : lb_ + step / g;
+    const int grp = (int) (step % g);
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "verify: the GPU stopped waiting for %s of layer %lld (group %d, window %lld at position %lld, %d tokens, "
+                  "device %d layers [%lld,%lld)): the CPU took %.0f ms, longer than the GPU's wait of %u reads; the window was "
+                  "discarded%s%s%s",
+                  wait_site_name(x.site), (long long) layer, grp, (long long) windows, (long long) pos0, T, device_,
+                  (long long) lb_, (long long) le_, wpool_ms_, (unsigned) strata::spin_max(*cs_),
+                  x.count > 1 ? (" (" + std::to_string(x.count) + " waits ran out)").c_str() : "",
+                  x.epoch != wepoch_ ? " (the record carries another window's epoch)" : "",
+                  drained ? "" : "; the GPU did not finish within 5 s, so this verifier takes no further windows");
+    err = buf;
+    trace_ev("WAIT-EXPIRED", (int64_t) x.step, layer, (int64_t) x.site);
+    return true;
 }
 
 void Verifier::trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const {
@@ -1246,7 +1315,7 @@ Verifier::~Verifier() try {
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_};
     for (void* h : hosts)
         if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
 } catch (...) {
@@ -2232,6 +2301,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+              mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     if (latent_ && (!mapped(T * (uint64_t) lat_G_ * (uint64_t) lat_ELL_ * 4, (void**) &h_latxl_, (void**) &m_latxl_) ||
@@ -2894,7 +2964,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on()) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -3981,7 +4051,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // latent-experts branch: the experts at the latent width.  D ran in `pre` (xlq = the q8_1 rows of xl, row token*G + group).  Here: the GPU's
             // share (the VRAM groups, the PCIe groups) as A, the CPU pool's A rows merged in, then U for every route into `parts_out`, which
             // the combine reads as it reads any expert rows - so none of the old hit-add or CPU-row paths below applies.
-            wait_flag_ge(m_flagA_, ring, cs);                  // the pool published this group's GPU plan
+            wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);   // the pool published this group's GPU plan
             copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
             if (!stage_mark(cs, kStPlan, err)) return false;
             stamp(l, 19, grp);
@@ -3994,7 +4064,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_expert_grouped(La, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, lat_xlq_, hit_scratch_, ylg, cs, 0);   // the VRAM groups
             stamp(l, 20, grp);
             if (!stage_mark(cs, kStVram, err)) return false;
-            wait_flag_ge(m_flagB_, ring, cs);                  // the PCIe share is in staging (DMA) or mapped
+            wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
             if (!stage_mark(cs, kStPcieWait, err)) return false;
             if (sink_.pcie_mode == 2) {                        // stage it with a copy kernel, then point at staging (G == 1 here)
                 uint8_t* stage = staging_ + (size_t) (grp * kStagingBlobs) * lay.max_blob;
@@ -4005,7 +4075,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_expert_grouped(La, p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, cap, cap, lat_xlq_, hit_scratch_, ylg, cs, kPcieGroupRows);
             stamp(l, 22, grp);
             if (!stage_mark(cs, kStPcieExp, err)) return false;
-            wait_flag_ge(m_flag_, ring, cs);                   // the CPU pool's A rows are in the mapped rows (latent width, stride ELL)
+            wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);   // the CPU pool's A rows are in the mapped rows (latent width, stride ELL)
             if (!stage_mark(cs, kStCpuWait, err)) return false;
             stamp(l, 23, grp);
             // the CPU rows into yfull (the GPU's own rows zeroed there), then the GPU's A rows added at their routes: yfull = every route's A row
@@ -4025,16 +4095,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!stage_mark(cs, kStVram, err)) return false;
         } else {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
-                if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
+                if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!lean) copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
-                    wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                    wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs,
+                                              m_wrec_, kWaitPlan);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
-                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
+                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs, m_wrec_, kWaitPlan);
                 else
-                    wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
+                    wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);   // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
@@ -4048,7 +4119,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (pf_early) {
                 cudaEventRecord(ev_pf_fork_, cs);
                 cudaStreamWaitEvent(pf_cs_, ev_pf_fork_, 0);
-                wait_flag_ge(m_flagB_, ring, pf_cs_);
+                wait_flag_ge(m_flagB_, ring, pf_cs_, m_wrec_, kWaitPcie);
                 const int64_t per_e = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage_e = staging_ + (size_t) (grp * per_e) * lay.max_blob;
                 fetch_blobs(p_ptr2, p_counts + 2, stage_e, (int64_t) lay.blob_bytes(l), (int) per_e, pf_cs_);
@@ -4059,10 +4130,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 20, grp);
             if (!stage_mark(cs, kStVram, err)) return false;   // vram-experts: the resident groups
             if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
-            if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs); }
+            if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
             else if (!lean && m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs, m_wrec_, kWaitPcie);
+            else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
             if (!stage_mark(cs, kStPcieWait, err)) return false;   // pcie-wait: the PCIe share's flag
             if (pf_early) {
                 cudaStreamWaitEvent(cs, ev_pf_join_, 0);           // STRATA_PCIE_EARLY: the fetch ran beside the VRAM groups
@@ -4079,7 +4150,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 22, grp);
             if (!stage_mark(cs, kStPcieExp, err)) return false;   // pcie-experts: the fetch and the PCIe groups (no fetch at pcie mode 0)
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
-                if (!lean) wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+                if (!lean) wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!stage_mark(cs, kStCpuWait, err)) return false;
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
@@ -4087,9 +4158,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
-                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
+                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs, m_wrec_, kWaitRows);
                     else
-                        wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                        wait_flag_ge(m_flag_, ring, cs, m_wrec_, kWaitRows);   // the CPU's share is in the mapped rows
                 }
                 if (!stage_mark(cs, kStCpuWait, err)) return false;   // cpu-wait: the CPU's rows (~0 when fused into the copy)
                 stamp(l, 23, grp);
@@ -4097,7 +4168,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
                 else if (fuse_rows)   // the wait folded into the copy's blocks
                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                                p_dst, p_counts + 1, cs);
+                                                p_dst, p_counts + 1, cs, m_wrec_, kWaitRows);
                 else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, cs);
@@ -4663,6 +4734,8 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    wait_record_arm(h_wrec_, ++wepoch_);   // #5160: this window's wait record (the previous window has completed)
+    wpool_ms_ = 0;
     if (h_xlseq_ != nullptr) {   // latent-experts branch: the D stage's doorbell restarts with the window, and the CPU pool finds this verifier's D rows
         *(volatile uint32_t*) h_xlseq_ = 0;
         strata::core::latent_xl_current() = (const uint8_t*) h_latxl_;
@@ -5132,6 +5205,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         strata::core::expert_dispatch_set_weights(nullptr);
         if (remote_opt_) remote_opt_->end();
+        test_pool_delay(windows, k);
+        wpool_ms_ = std::max(wpool_ms_, ms_since(b));
+        if (wait_failed(pos0, T, G, true, err)) return false;   // #5160: the GPU went on without this step: give the window up
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
@@ -5190,6 +5266,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (wait_failed(pos0, T, G, false, err)) return false;   // #5160
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -5232,6 +5309,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = std::string("verify: ") + dpct::get_error_string_dummy(se);
         return false;
     }
+    if (wait_failed(pos0, T, G, false, err)) return false;   // #5160: a wait ran out: the window's tokens are not used
     if (no_host && std::getenv("STRATA_VERIFY_DEBUG") != nullptr) {   // SYCL port: what the window left behind
         const int Gd = groups_[T] > 0 ? groups_[T] : 1;
         std::vector<uint32_t> sk((size_t) Gd, 0);
@@ -7496,6 +7574,8 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    wait_record_arm(h_wrec_, ++wepoch_);   // #5160: this window's wait record (the previous window has completed)
+    wpool_ms_ = 0;
     if (h_xlseq_ != nullptr) {   // latent-experts branch: the D stage's doorbell restarts with the window, and the CPU pool finds this verifier's D rows
         *(volatile uint32_t*) h_xlseq_ = 0;
         strata::core::latent_xl_current() = (const uint8_t*) h_latxl_;
@@ -7584,6 +7664,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
           return false;
         }
         copy_->wait();
+        if (wait_failed(pos[0], S, 1, false, err)) return false;   // #5160
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
@@ -7639,6 +7720,9 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         strata::core::expert_dispatch_set_weights(nullptr);
         if (remote_opt_) remote_opt_->end();
+        test_pool_delay(windows, k);
+        wpool_ms_ = std::max(wpool_ms_, ms_since(b));
+        if (wait_failed(pos[0], S, 1, true, err)) return false;   // #5160
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
@@ -7673,6 +7757,7 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
       return false;
     }
     copy_->wait();
+    if (wait_failed(pos[0], S, 1, false, err)) return false;   // #5160
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
@@ -7859,6 +7944,9 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         strata::core::expert_dispatch_set_weights(nullptr);
         if (remote_opt_) remote_opt_->end();
+        test_pool_delay(windows, k);
+        wpool_ms_ = std::max(wpool_ms_, ms_since(b));
+        // #5160: batch_serve has no error channel; an expired wait is read by batch_poll once the window ends (wait_failed there)
         // with external serving the poll may have released the GPU's waits (flags at UINT32_MAX) while this layer's pool ran: the
         // plain stores below would lower them again and block the GPU at the next layer with nobody serving it
         if (released_.load()) return 1;
@@ -7972,6 +8060,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) try {
     to rewrite this code.
     */
     if (qc == 1) return 0;
+    if (wait_failed(last_pos_b_[0], S, 1, false, err)) { b_running_ = false; return -1; }   // #5160
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
@@ -8254,6 +8343,9 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         strata::core::expert_dispatch_set_weights(nullptr);
+        test_pool_delay(windows, fl_k_);
+        wpool_ms_ = std::max(wpool_ms_, ms_since(b));
+        if (wait_failed(last_pos0_, T, G, true, err)) { fl_active_ = false; return -1; }   // #5160
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
@@ -8321,6 +8413,10 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    {   // #5160: a wait of this window ran out: its tokens are not used
+        const int Gp = groups_[fl_T_] > 0 ? groups_[fl_T_] : 1;
+        if (wait_failed(last_pos0_, fl_T_, Gp, false, err)) return false;
+    }
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));

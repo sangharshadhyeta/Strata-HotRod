@@ -671,6 +671,19 @@ private:
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+#if defined(STRATA_GPU_SYCL)
+    /// #5160 / #6016 (upstream bba1a0e92): this verifier's wait record (strata/core/window_wait.hpp), 4 words of mapped host memory.
+    /// A GPU wait on the host that runs out writes it; stage_inputs() arms it with the window's epoch; wait_failed() reads it and
+    /// fails the window (its tokens are never returned or committed) instead of letting the GPU go on with stale expert rows.
+    uint32_t* h_wrec_ = nullptr; uint32_t* m_wrec_ = nullptr;
+    uint32_t wepoch_ = 0;
+    double wpool_ms_ = 0;   ///< the slowest CPU step of the current window (ms), for the message
+    bool wait_failed(int64_t pos0, int T, int G, bool drain, std::string& err);
+    bool drain_failed_window(int timeout_ms);
+public:
+    int64_t waits_expired = 0;   ///< windows discarded because a GPU wait on the host ran out
+private:
+#endif
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
