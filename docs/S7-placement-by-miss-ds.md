@@ -73,3 +73,12 @@ Lines to look for (stderr):
 - The file `<profile>.by-miss` appears after 4096 picks per trunk layer, and is rewritten at each profile save.
 
 Nothing was built or run for this note. The numbers above are the format of the lines, not measurements.
+
+> Update 29 Nov: S6, S7 and S9 are ON by default (`=0` turns each off); see PORTS-S6-S9-RESULTS-29NOV.md. Statements above that say "default OFF" / "opt-in" are superseded.
+
+> Update 29 Nov (later): the miss-rate weights (DS4_PLACE_BY_MISS) did NOT settle on Maya-XS: over six consecutive starts the weights ran to the clamp
+> (x0.57..x1.44 -> x0.18..x2.8) while the non-skippable miss share stayed flat at 40-41%. The layers' miss rates (0.13..0.80) barely respond to +-5 slots
+> out of 256 experts, so "equalise the miss rates" is the wrong target there. DS4_PLACE_BY_MISS is OFF by default again. It is replaced by
+> DS4_PLACE_BY_VALUE (default ON, =0 off): the next VRAM slot goes to the layer whose next-best uncached expert is hottest by the profile's pick counts
+> (band 0.5x..2x of uniform, same budget guard), which has no feedback loop and nothing to settle. Offline on the Maya-XS profile it raises the picks served
+> from VRAM from 23.0% to 23.7% at 8 slots a layer (+1.0 point at 12): small, because expert popularity is flat there.

@@ -26,6 +26,16 @@ void release();
 // uploaded once.  The learner's resident flags are refreshed from them at each window's end.
 bool set_resident_tables(const unsigned long long* const* host_ptrs, int L);
 
+// S13 learner timing (Qwen's 5025cb55f / db8a29093, opt-in here: DS4_LEARN_TIMING=1; unset or 0: the learner runs as before).
+// timing_on(): read once from the environment.  With it: the decode stream is created at the device's greatest stream priority (the side
+// stream, the batch, keeps the default, which is the least), and a frozen leader trains every 4 windows, every 8 after 2000 more picks
+// and every 16 after 4000 more, back to every 4 at once when its recent hit rate falls below its long-run rate (Newcombe 90%).  The
+// predictions (the forward) run every window as before; only the training batch's sets are held back.  Results do not change: the
+// learner's leaders only pick what the read-ahead reads, never what the lanes compute.
+bool timing_on();
+// The decode stream (cudaStreamNonBlocking): at the greatest priority with timing_on(), else as cudaStreamCreateWithFlags.
+cudaError_t decode_stream_create(cudaStream_t* st);
+
 // The forward of source layer s at distance dist, on cs (n rows): x = the source's MoE input (H per row), gl = the plain logits of
 // layer s+dist on x (row stride 1024, n_exp valid).  Writes the leader's logits back into gl (the first n_exp entries of each row).
 void forward(int s, int dist, const float* x, float* gl, int n, cudaStream_t cs);

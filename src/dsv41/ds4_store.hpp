@@ -142,6 +142,13 @@ public:
     }
     const Stats& stats() const { return st_; }
     double busy_ms() const { return io_ ? io_->busy_ms() : 0.0; }
+    /// S13: DS4_RA_ORDER / DS4_RA_YIELD as the read queue has them; the guess reads taken and those taken out of queue order
+    bool ra_order_on() const { return io_ && io_->edf_on(); }
+    bool ra_yield_on() const { return io_ && io_->yield_on(); }
+    void ra_order_counts(uint64_t& picks, uint64_t& moved) {
+        if (io_) io_->order_counts(picks, moved);
+        else picks = moved = 0;
+    }
     /// The read queue's depth (jobs waiting for a thread; takes the queue's lock) and its limit: the scale STRATA_LA_TAIL_READ=3's threshold reads.
     size_t io_depth() { return io_ ? io_->depth() : 0; }
     size_t io_limit() const { return 4 * (size_t) std::max(1, cfg_.threads); }
@@ -290,7 +297,8 @@ public:
     }
     /// Starts reading (layer, e) if it is neither here nor on its way (a guess: unpinned, may be given up before it is used).
     /// want_pos (DS4_STORE_PROTECT; 0: none): the position the guess is for - the slot, here or read now, is kept until then (see want).
-    void prefetch(int layer, int e, uint64_t want_pos = 0) {
+    /// from (S13, DS4_RA_ORDER): the layer whose look-ahead asks for this guess (-1: none); the read queue orders the guesses by it.
+    void prefetch(int layer, int e, uint64_t want_pos = 0, int from = -1) {
         if (layer < 0 || layer >= (int) geo_.size() || e < 0 || e >= geo_[(size_t) layer].n_exp) return;
         if (where_[(size_t) layer][(size_t) e] >= 0) {
             if (want_pos != 0) want(layer, e, want_pos);
@@ -299,7 +307,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         int s = where_[(size_t) layer][(size_t) e];
         if (s < 0) {
-            s = start_fill(layer, e, false);
+            s = start_fill(layer, e, false, from);
             if (s < 0) return;
             st_.prefetched.fetch_add(1, std::memory_order_relaxed);
         }
@@ -606,7 +614,7 @@ private:
             for (float& h : heat_[(size_t) layer]) h *= cfg_.decay;   // (a linear pass over 384 floats every 240 accesses of that layer)
     }
     // a slot for (layer, e) and its reads started; -1 if there is none to be had.  mu_ held.
-    int start_fill(int layer, int e, bool demand) {
+    int start_fill(int layer, int e, bool demand, int from = -1) {
         int s = take_slot(demand);
         if (s < 0) {
             st_.no_slot.fetch_add(1, std::memory_order_relaxed);
@@ -652,6 +660,7 @@ private:
             j.cancel = demand ? nullptr : &sp.cancel;
             j.tl_layer = layer;
             j.tl_demand = demand;
+            j.from = demand ? -1 : from;
         }
         st_.bytes_read.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
         io_->push(jobs, 3, !demand);   // (a guess waits behind every demand read)

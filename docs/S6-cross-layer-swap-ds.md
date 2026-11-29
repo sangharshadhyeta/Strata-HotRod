@@ -121,3 +121,75 @@ miss share narrows over time, copy errors stay 0. With DS4_CHECK_SWAPS set, `swa
   per layer takes at least a window).
 * Both classification sites count picks (serve lane and the host-routed window path); a pick the device ran from the
   RAM store (zc) counts as a miss (PCIe exact), as in the Qwen engine.
+
+> Update 29 Nov: S6, S7 and S9 are ON by default (`=0` turns each off); see PORTS-S6-S9-RESULTS-29NOV.md. Statements above that say "default OFF" / "opt-in" are superseded.
+
+## 29 Nov (second pass): why the controller moved only 5-8 slots, the fix, the self-test, ring/lend
+
+### Root cause of the under-acting (found by reading xs_tick against the logged numbers)
+
+Maya-XS: 28 layers, mean 7.4 resident experts, one layer holding 39, factors 0.51..1.23, so a layer's target is
+`mean x factor / mean factor` = 3.8..9.1 slots. The tolerance was `max(2, 0.05 x mean)` slots: **2 slots**, 27% of a
+7-expert layer. A layer is a receiver only when `count < target - tol`; the 27 small layers hold 6-8 and their targets are
+3.8..9.1, so a deficit beyond 2 slots needed a factor above ~1.27 and none reached it (the top was 1.23). So `nr == 0` while the
+39-layer was ~30 over target (`nd == 1`), and the settle test `nr == 0` declared "settled (every layer within its tolerance): 1
+layers over their target, 0 under" with ~30 surplus slots never moved. `DS4_XS_TOL=0.001` changed nothing because of the
+`max(2.0, ...)` floor, and `DS4_XS_IDLE` is irrelevant when `nr == 0` settles first. (On the Qwen engine layers hold hundreds of
+experts, so a floor of 2 is under 1% there; that is why the same rule moves many slots on main.)
+
+### What changed (src/dsv41/ds4_model.cu)
+
+* New pure functions in the anonymous namespace (no engine state): `xs_targets` (integer targets summing exactly to the
+  layers' resident total, each clamped to `ceil(0.5 x mean) .. floor(2 x mean)`, clamped layers fixed and the rest rescaled,
+  remainder by largest fractional part), `xs_roles` (+1 donor, -1 receiver, 0 on target) and `xs_plan_moves` (the whole plan as
+  {from, to, n}: the most over-target donor to the highest-factor receiver).
+* Tolerance: `max(1, DS4_XS_TOL x mean)` slots (targets are whole experts now).
+* `xs_roles` relaxes an empty side: if some layer is outside its tolerance as donor and none is outside it as receiver, every
+  layer below its target (by at least 1) counts as a receiver, and the reverse. So the controller is never settled while a layer
+  is outside its tolerance and a partner exists. "Settled" now means: no donor outside tolerance and no pooled slot, or no receiver
+  at all, or `DS4_XS_IDLE` calm looks (room to move, nothing movable, e.g. every pair refused as "victim too hot"; the settle line
+  now also prints the refused-pair and no-free-table-entry counts).
+* `xs_tick`'s candidate and victim loops use the integer targets and the roles; a layer is never taken below `ceil(0.5 mean)`
+  nor given above `floor(2 mean)`. `DS4_CHECK_SWAPS`, the pool of failed-copy slots and all failure handling are untouched.
+* Load, "what the floors left": the leftover whole experts are handed out round-robin (one per eligible layer per round, layer
+  order) instead of layer after layer (the first layer ended with ~40 against a mean of 7.4). Same total and budget test;
+  `cpu_only` and `mtp` layers are not touched. (Committed together with the controller fix.)
+
+### Self-test (no GPU): `DS4_XS_SELFTEST=1`
+
+Runs once at the first group's expert placement during load (`=2` exits the process right after the verdict: code 0 on PASS,
+1 on FAIL). Built-in example: 28 layers, counts 17x6, 6x7, 4x8 and one of 39 (215 in all, mean 7.68), miss shares
+`0.37 + 0.52 x ((11 i) mod 28)/27` (0.37..0.89; layer 0 the lowest, layer 5 the highest). It prints one line per layer (share,
+factor, count, target, count after the plan), one line per planned move, then a verdict line: total conserved (targets and
+after both 215), every count within 4..15, layer 0 gives its whole surplus (to its target), the highest-share layer gains, layers
+with share 0.80+ end at or above `floor(mean)` (7), only donors give and only receivers take; then
+`ds4 XS-SELFTEST: PASS` or `FAIL`. Expected: layer 0 target 4 or 5, gives ~34-35 slots; receivers are the layers with factor
+above ~1.05 (targets 8..11, counts 6-8), served from the highest factor down. Not run by me (no building allowed).
+
+### Ring / lend: still refused, and exactly why
+
+A same-layer swap coexists with the ring and lend because it touches only the layer's own slots, and ring/lend only fill
+experts with `slot < 0`. A cross-layer move writes into a slot that another layer's table entries and in-flight ring writes may
+still name, and the ring's guards are not strong enough for that:
+
+1. **Ring thread stale write (check then write).** The ring thread's free item re-checks `l.slot[e] == slot_seen` under
+   `ring_mu`, releases `ring_mu`, and then does the table `cudaMemcpyAsync` on `ring_st` (value = the old slot's address, computed
+   at queue time with `slot_addr`). `xs_queue` runs under `ring_mu` (inside `cache_tick_swaps`) and gives the victim's slot to
+   another layer; a write that passed its check just before lands on `ring_st`, unordered with `xs_queue`'s zeroing on the layer
+   stream, and leaves the donor's table entry pointing into a slot that now holds the receiver's expert: the donor's kernel then
+   reads another expert's bytes, silently. The same window exists for same-layer swaps, but there the slot stays the same layer's
+   and it needs a ring-owned resident expert (rare); across layers the damage is another layer's weights. The same holds for the
+   `ring_ahead_drain` / `ring_evict_ahead_slot` records (value captured at queue time).
+2. **card_n**: a cross move changes the resident count of two layers; `xs_queue`/`xs_finish` do not maintain `card_n` (the
+   stand-in failure model reads it), while `lend_publish`/`ring_reap` assume they keep it right.
+3. **DS4_LEND**: `xs_finish` does not do what `cache_tick_swaps` does for a receiver expert that has a lent copy
+   (`lend_of[l][in] >= 0`: `card_n -= 1`, `lend_of = -1`); left set, `lend_reclaim` later zeroes the table entry of an expert that
+   is now resident (`host[in]` is null), and the CPU lane would read a null host copy. The candidate filter would also have to skip
+   `lend_has(l, e)`.
+
+To lift it: (a) a "table write in flight" marker published by the ring thread under `ring_mu` before it releases it and cleared
+after the CUDA call plus an event/sync; `xs_queue` refuses a victim that has a marker or a queued item in `ring_q`/`ring_aq`
+(scanned under their locks) and syncs `ring_st` as well as the layer stream before it reuses the slot; (b) `card_n` updates for
+both layers; (c) the `lend_of` handling in `xs_finish` and `lend_has` in the candidate filter; (d) a test with `DS4_CHECK_SWAPS`
+plus a periodic table-versus-slot audit under ring+lend. None of it is written: a wrong write here is silent corruption, so the
+refusal stays (its log line names DS4_RING and DS4_LEND separately).

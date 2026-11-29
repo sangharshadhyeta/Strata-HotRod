@@ -61,6 +61,7 @@ extern "C" void ds4_busy_end();
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <queue>
 #include <future>
 #include <map>
 #include <mutex>
@@ -103,6 +104,172 @@ constexpr bool kHipBuild = false;
 int env_tri(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+}
+
+// ---- S6 (DS4_CROSS_SWAP): the pure target / role / pairing computation (no engine state; DS4_XS_SELFTEST=1 runs it on a built-in example) ----
+// Integer targets, one per layer (non-eligible layers 0): each eligible layer's share of the TOTAL resident count in proportion to its factor, kept
+// within clamp_lo..clamp_hi x the mean (as whole experts: ceil(lo)..floor(hi)); a layer clamped at a bound is fixed there and the rest are scaled
+// over what remains (repeated); the sum of the targets is EXACTLY the total (largest remainder), so a layer above its target always has a layer below.
+std::vector<int> xs_targets(const std::vector<int>& cnt, const std::vector<float>& fac, const std::vector<char>& elig, double clamp_lo, double clamp_hi) {
+    const size_t NL = cnt.size();
+    std::vector<int> ti(NL, 0);
+    long tot = 0;
+    int n = 0;
+    for (size_t il = 0; il < NL; ++il)
+        if (elig[il]) { tot += cnt[il]; ++n; }
+    if (n == 0) return ti;
+    const double mean = (double) tot / n, lo = clamp_lo * mean, hi = clamp_hi * mean;
+    const int lo_i = (int) std::ceil(lo - 1e-9), hi_i = std::max(lo_i, (int) std::floor(hi + 1e-9));
+    std::vector<double> t(NL, mean);
+    std::vector<char> fixed(NL, 0);
+    for (int round = 0; round < 16; ++round) {
+        double fsum = 0.0, ffree = 0.0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il]) continue;
+            if (fixed[il]) fsum += t[il]; else ffree += fac[il];
+        }
+        bool changed = false;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il] || fixed[il]) continue;
+            const double v = ((double) tot - fsum) * fac[il] / std::max(1e-9, ffree);
+            if (v < lo) { t[il] = lo; fixed[il] = 1; changed = true; }
+            else if (v > hi) { t[il] = hi; fixed[il] = 1; changed = true; }
+            else t[il] = v;
+        }
+        if (!changed) break;
+    }
+    long sum = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        ti[il] = std::min(hi_i, std::max(lo_i, (int) std::floor(t[il] + 1e-9)));
+        sum += ti[il];
+    }
+    // the remainder, one expert at a time: to the layers whose real target is furthest above their whole one (or from those furthest below)
+    for (long guard = 0; sum != tot && guard < 4L * (long) NL + std::labs(tot - sum); ++guard) {
+        const bool add = sum < tot;
+        int best = -1;
+        double bv = 0.0;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il] || (add ? ti[il] >= hi_i : ti[il] <= lo_i)) continue;
+            const double r = t[il] - (double) ti[il];   // (>0: the layer's real target is above its whole one)
+            const double v = add ? r : -r;
+            if (best < 0 || v > bv) { best = (int) il; bv = v; }
+        }
+        if (best < 0) break;
+        ti[(size_t) best] += add ? 1 : -1;
+        sum += add ? 1 : -1;
+    }
+    return ti;
+}
+// each layer's role against its target: +1 donor, -1 receiver, 0 on target.  A layer is outside its tolerance when its count differs from its target by
+// more than tol (tol_frac of the mean, at least ONE slot - not two: with a mean of 7 resident experts a layer, factors of +-25% are +-2 slots, which
+// a floor of 2 hid completely).  When one side is empty but the other is not (a layer far over and every other within tolerance, or the reverse) the
+// within-tolerance layers on the missing side that are off target at all are taken as that side, so a layer outside its tolerance always finds a
+// partner and the state is never settled while a donor-receiver pair exists.  Returns {donors, receivers}.
+std::pair<int, int> xs_roles(const std::vector<int>& cnt, const std::vector<int>& target, const std::vector<char>& elig, double tol, std::vector<signed char>& role) {
+    const size_t NL = cnt.size();
+    role.assign(NL, 0);
+    int nd = 0, nr = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        const double dev = (double) (cnt[il] - target[il]);
+        nd += dev > tol ? 1 : 0;
+        nr += dev < -tol ? 1 : 0;
+    }
+    const bool relax_r = nd > 0 && nr == 0, relax_d = nr > 0 && nd == 0;
+    nd = nr = 0;
+    for (size_t il = 0; il < NL; ++il) {
+        if (!elig[il]) continue;
+        const double dev = (double) (cnt[il] - target[il]);
+        if (dev > (relax_d ? 0.0 : tol)) { role[il] = 1; ++nd; }
+        else if (dev < -(relax_r ? 0.0 : tol)) { role[il] = -1; ++nr; }
+    }
+    return {nd, nr};
+}
+// the whole plan as {from layer, to layer, slots}: the most over-target donor gives to the receiver with the highest factor (its miss share), each
+// move as many slots as both can take; the counts after the plan are returned in `after`
+std::vector<std::array<int, 3>> xs_plan_moves(const std::vector<int>& cnt, const std::vector<int>& target, const std::vector<float>& fac, const std::vector<char>& elig,
+                                              double tol, std::vector<int>& after) {
+    std::vector<signed char> role;
+    xs_roles(cnt, target, elig, tol, role);
+    after = cnt;
+    std::vector<std::array<int, 3>> mv;
+    const size_t NL = cnt.size();
+    for (;;) {
+        int d = -1, r = -1;
+        for (size_t il = 0; il < NL; ++il) {
+            if (!elig[il]) continue;
+            if (role[il] > 0 && after[il] > target[il] && (d < 0 || after[il] - target[il] > after[(size_t) d] - target[(size_t) d])) d = (int) il;
+            if (role[il] < 0 && after[il] < target[il] && (r < 0 || fac[il] > fac[(size_t) r])) r = (int) il;
+        }
+        if (d < 0 || r < 0) break;
+        const int k = std::min(after[(size_t) d] - target[(size_t) d], target[(size_t) r] - after[(size_t) r]);
+        mv.push_back({d, r, k});
+        after[(size_t) d] -= k;
+        after[(size_t) r] += k;
+    }
+    return mv;
+}
+// DS4_XS_SELFTEST=1: Maya-XS's logged situation (28 layers of one slot size; resident counts mostly 6-8, one layer holding 39; miss shares 0.37..0.89)
+// run through the functions above.  Prints the targets, the planned moves and PASS / FAIL.  Returns true on PASS.
+bool xs_selftest() {
+    const int NL = 28;
+    std::vector<int> cnt((size_t) NL, 6);
+    cnt[0] = 39;
+    for (int i : {3, 8, 12, 17, 21, 26}) cnt[(size_t) i] = 7;
+    for (int i : {5, 10, 15, 20}) cnt[(size_t) i] = 8;   // (17 layers of 6, six of 7, four of 8, one of 39: 215 in all, mean 7.68)
+    std::vector<double> share((size_t) NL);
+    for (int i = 0; i < NL; ++i) share[(size_t) i] = 0.37 + 0.52 * (double) ((i * 11) % NL) / (NL - 1);   // (a spread of 0.37..0.89; layer 0 the lowest)
+    double sm = 0.0;
+    for (double s : share) sm += s;
+    sm /= NL;
+    std::vector<float> fac((size_t) NL);
+    for (int i = 0; i < NL; ++i) fac[(size_t) i] = (float) std::min(2.0, std::max(0.5, share[(size_t) i] / sm));
+    const std::vector<char> elig((size_t) NL, 1);
+    long tot = 0;
+    for (int c : cnt) tot += c;
+    const double mean = (double) tot / NL;
+    const std::vector<int> tg = xs_targets(cnt, fac, elig, 0.5, 2.0);
+    const double tol = std::max(1.0, 0.05 * mean);
+    std::vector<int> after;
+    const auto mv = xs_plan_moves(cnt, tg, fac, elig, tol, after);
+    std::vector<signed char> role;
+    const auto nr = xs_roles(cnt, tg, elig, tol, role);
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %d layers, %ld resident experts (mean %.2f), tolerance %.2f; before the plan: %d donors, %d receivers\n", NL, tot, mean, tol, nr.first, nr.second);
+    for (int i = 0; i < NL; ++i)
+        std::fprintf(stderr, "ds4 XS-SELFTEST: layer %2d share %.3f factor %.2f count %2d target %2d after %2d\n", i, share[(size_t) i], (double) fac[(size_t) i], cnt[(size_t) i], tg[(size_t) i], after[(size_t) i]);
+    long moved = 0;
+    int from0 = 0;
+    for (const auto& m : mv) {
+        std::fprintf(stderr, "ds4 XS-SELFTEST: move %2d slots: layer %2d (share %.3f) -> layer %2d (share %.3f)\n", m[2], m[0], share[(size_t) m[0]], m[1], share[(size_t) m[1]]);
+        moved += m[2];
+        if (m[0] == 0) from0 += m[2];
+    }
+    const int lo_i = (int) std::ceil(0.5 * mean - 1e-9), hi_i = (int) std::floor(2.0 * mean + 1e-9);
+    long tsum = 0, asum = 0;
+    bool in_bounds = true;
+    int top = 0;
+    for (int i = 0; i < NL; ++i) {
+        tsum += tg[(size_t) i];
+        asum += after[(size_t) i];
+        in_bounds = in_bounds && tg[(size_t) i] >= lo_i && tg[(size_t) i] <= hi_i && after[(size_t) i] >= lo_i && after[(size_t) i] <= hi_i;
+        if (share[(size_t) i] > share[(size_t) top]) top = i;
+    }
+    const bool conserved = tsum == tot && asum == tot;
+    const bool from_pile = from0 == cnt[0] - tg[0] && after[0] == tg[0];       // (the 39-layer gives everything above its target)
+    const bool to_top = after[(size_t) top] > cnt[(size_t) top];               // (the highest-share layer gains)
+    bool top_ok = true;                                                        // (every layer with a share of 0.80+ ends at or above the mean's floor)
+    for (int i = 0; i < NL; ++i)
+        if (share[(size_t) i] >= 0.80 && after[(size_t) i] < (int) std::floor(mean)) top_ok = false;
+    bool roles_ok = true;                                                      // (only donors give, only receivers take)
+    for (const auto& m : mv) roles_ok = roles_ok && role[(size_t) m[0]] > 0 && role[(size_t) m[1]] < 0;
+    const bool ok = conserved && in_bounds && from_pile && to_top && top_ok && roles_ok && nr.first > 0 && nr.second > 0 && moved > 0;
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %ld slots planned in %zu moves; total conserved %s (targets %ld, after %ld, before %ld); every count within %d..%d: %s; "
+                         "layer 0 gives its %d surplus: %s; highest-share layer %d %d -> %d: %s; shares >= 0.80 end >= floor(mean): %s; only donors give, only receivers take: %s\n",
+                 moved, mv.size(), conserved ? "yes" : "NO", tsum, asum, tot, lo_i, hi_i, in_bounds ? "yes" : "NO", cnt[0] - tg[0], from_pile ? "yes" : "NO", top,
+                 cnt[(size_t) top], after[(size_t) top], to_top ? "yes" : "NO", top_ok ? "yes" : "NO", roles_ok ? "yes" : "NO");
+    std::fprintf(stderr, "ds4 XS-SELFTEST: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 double now_ms() {
@@ -889,6 +1056,10 @@ constexpr double kPlaceBandHi = 2.0;
 constexpr double kPlaceWeightLo = 0.25;        // the stored per-layer weights (mean 1 within a group) stay in this range
 constexpr double kPlaceWeightHi = 4.0;
 constexpr uint64_t kPlaceLogEvery = 1024;      // decode passes between two counter lines
+constexpr double kPlaceDead = 0.08;            // a layer whose miss rate is within this of the group's mean is left alone (the noise between runs)
+constexpr double kPlaceWake = 0.15;            // a settled layout wakes when a layer's miss rate, under it, is further than this from the mean
+constexpr double kPlaceAlpha = 0.5;            // the step: w x r^alpha (damped; its fixed point is r = 1, equal miss rates)
+constexpr uint32_t kPlaceMagic2 = 0x32534d44u; // "DMS2": as "DMS1" with a settled flag after the layer count
 constexpr uint32_t kPlaceMagic = 0x31534d44u;  // the file's first 4 bytes ("DMS1"); then n layers, weights[n] (float), picks[n] (u64), misses[n] (u64)
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
@@ -1100,7 +1271,7 @@ struct Model::Impl {
     // DS4_PLACE_BY_MISS: per trunk layer, this run's routed picks and non-skippable misses (the picks the CPU lane computes:
     // not in VRAM, not skipped), relaxed atomics, counted only when pl_on.  pl_w: the weights this run places by (the
     // file's weights, moved by its misses; mean 1 over the trunk), saved with the counts beside the profile (pl_path)
-    bool pl_on = false, pl_loaded = false;
+    bool pl_settled = false, pl_on = false, pl_loaded = false;
     std::vector<std::atomic<uint64_t>> pl_pick, pl_miss;   // [nl]
     std::atomic<uint64_t> pl_win{0};                       // decode passes (layer 0's calls on the serve lane)
     std::vector<float> pl_w;                               // [nl]
@@ -1347,6 +1518,16 @@ struct Model::Impl {
     bool learn_observe = false;         // DS4_STANDIN_LEARN=observe: samples collected and saved, no correction applied
     int learn_slot = -1;                // the re-checked token's stand-in slot at its first substituted layer (learn_prepare)
     int learn_pass = 0;                // 1: the first pass of a token (captures y_s), 2: the exact re-run (captures y_e), 0: none
+    // S11 / S12 (docs/S11-S12-ds.md): launch fusions that change no result.  Default on; DS4_FUSE_LEARN=0 / DS4_FUSE_ROUTE=0 keep the separate launches.
+    static constexpr const char* kEnvFuseLearn = "DS4_FUSE_LEARN";
+    static constexpr const char* kEnvFuseRoute = "DS4_FUSE_ROUTE";
+    static constexpr long long kFuseReportEvery = 1024;   // windows between two report lines
+    bool fuse_learn_on = false;   // the re-run's y_e copy rides moe_down's combine kernel (needs the learner)
+    bool fuse_route_on = false;   // the publish launch folds into the router's (T == 1), the look-ahead guesses of a layer share one launch
+    std::atomic<long long> fuse_windows{0};        // decode-or-prefill windows seen at the first trunk layer while a fusion is on
+    std::atomic<long long> fuse_pub_saved{0};      // publish_kernel launches not made
+    std::atomic<long long> fuse_ahead_saved{0};    // route_ahead launches not made (jobs - 1 per layer)
+    std::atomic<long long> fuse_learn_saved{0};    // standin_capture launches (y_e) not made
     int* d_cap_rec = nullptr;           // [nl][4] device: each trunk layer's first stand-in of the token (slot, true expert, stand-in; slot -1 none)
     int* d_want = nullptr;              // [nl] device: the slot the re-run captures in each layer (-1 none)
     float* d_pair_c = nullptr;          // [nl][n][n] device: the correction per (layer, e, s); 1 until the pair is ready
@@ -1493,6 +1674,7 @@ struct Model::Impl {
     uint64_t ring_aseq = 0;   // (under ring_aq_mu) the records' seqs
     std::unique_ptr<std::atomic<uint64_t>[]> ring_ev_ready;   // [ring_n]: the seq of the slot's last evict-ahead event recorded
     uint64_t rc_issued = 0, rc_landed = 0, rc_used = 0, rc_late = 0, rc_unused = 0, rc_throttled = 0, rc_noslot = 0, rc_nostore = 0, rc_skipped = 0, rc_beyond = 0;
+    std::atomic<uint64_t> ra_wins{0};   // S13: the windows the read-ahead order's line counts (layer-0 requests)
     uint64_t rc_xfill = 0;   // (DS4_LEND_RING) the fills that went into the arena's slots (>= ring_n0)
     uint64_t rc_evicted_ahead = 0;
     std::mutex ring_mu;   // the ring's bookkeeping (the slots, ring_own, the table entries' decisions) and cache_tick_swaps; never held in a CUDA call
@@ -1634,7 +1816,7 @@ struct Model::Impl {
     static constexpr int kSwap2Every = 1024;       // windows between two log lines
     static constexpr int kSwap2MaxDefault = 2;     // second-pass swaps a tick
     static constexpr float kSwap2MinDefault = 3.0f, kSwap2ColdDefault = 1.0f, kSwap2GapDefault = 1.0f;
-    const bool swap2_on = env_f("DS4_SWAP_SECOND_PASS", 0.0f) != 0.0f;
+    const bool swap2_on = env_f("DS4_SWAP_SECOND_PASS", 1.0f) != 0.0f;   // (default ON; =0 off)
     const int swap2_max = std::max(0, (int) env_f("DS4_SWAP2_MAX", (float) kSwap2MaxDefault));
     const float swap2_min = env_f("DS4_SWAP2_MIN", kSwap2MinDefault), swap2_cold = env_f("DS4_SWAP2_COLD", kSwap2ColdDefault),
                 swap2_gap = env_f("DS4_SWAP2_GAP", kSwap2GapDefault);
@@ -2829,7 +3011,7 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
-            CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+            CK(la::decode_stream_create(&d.st));   // S13 (DS4_LEARN_TIMING=1): the decode stream at the greatest priority; off: as before
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
@@ -3857,6 +4039,7 @@ struct Model::Impl {
         lend_init();   // (DS4_LEND: the arena's fill thread and its streams; the first fill is asked for once the warm-up is done)
         la_init();   // (STRATA_LA_LEARN: the learner, on the trunk's GPU; on unless STRATA_LA_LEARN=0)
         standin_init();
+        fuse_init();   // (S11 / S12: after the learner is known; one start line says which launch fusions are on)
         pf_init();     // (STRATA_PREFILL_STANDIN: after the stand-ins and the chunk buffers)
         mask_init();   // (DS4_MASK: after the placement, which says which experts are on the card; the profile is loaded by now)
         if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
@@ -4677,6 +4860,59 @@ struct Model::Impl {
         }
         if (fr_on) learn_init();   // (DS4_STANDIN_LEARN: the flip re-check gives its samples)
         bal_init();                // (DS4_STANDIN_BALANCE: needs the learner)
+    }
+    // ---- S11 / S12: which launch fusions are on (one start line), the saved-launch counters and their report line
+    // An env value of "0" turns a fusion off; unset or anything else leaves it on.  A fusion that cannot be exactly equivalent here
+    // refuses, with the reason on stderr once.
+    void fuse_init() {
+        const char* el = std::getenv(kEnvFuseLearn);
+        const char* er = std::getenv(kEnvFuseRoute);
+        const bool want_l = el == nullptr || std::atoi(el) != 0;
+        const bool want_r = er == nullptr || std::atoi(er) != 0;
+        const char* why_l = nullptr;
+        const char* why_r = nullptr;
+        if (want_l) {
+            if (!learn_on) why_l = "the learner (DS4_STANDIN_LEARN) is off: no record to fold";
+            else if (!gg::moe_learn_tap_ok()) why_l = "this backend's combine has no tap";
+        }
+        if (want_r) {
+#if defined(STRATA_METAL)
+            why_r = "the Metal path has no request publish or look-ahead launches";
+#endif
+        }
+        fuse_learn_on = want_l && why_l == nullptr;
+        fuse_route_on = want_r && why_r == nullptr;
+        std::fprintf(stderr, "ds4: launch fusions: learn-record %s%s%s%s, route %s%s%s%s\n", fuse_learn_on ? "on" : "off",
+                     !want_l ? " (DS4_FUSE_LEARN=0)" : "", why_l != nullptr ? " (" : "", why_l != nullptr ? why_l : "",
+                     fuse_route_on ? "on" : "off", !want_r ? " (DS4_FUSE_ROUTE=0)" : "", why_r != nullptr ? " (" : "",
+                     why_r != nullptr ? why_r : "");
+        if (why_l != nullptr || why_r != nullptr) std::fprintf(stderr, "ds4: launch fusions: refused: %s\n", why_l != nullptr ? why_l : why_r);
+    }
+    // one first-trunk-layer window with fusion on: every kFuseReportEvery of them a line says what the fusions saved so far
+    void fuse_tick() {
+        const long long w = fuse_windows.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (w % kFuseReportEvery != 0) return;
+        const long long p = fuse_pub_saved.load(std::memory_order_relaxed), a = fuse_ahead_saved.load(std::memory_order_relaxed),
+                        c = fuse_learn_saved.load(std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "ds4: launch fusions: %lld windows: %lld launches saved (route: %lld publish + %lld look-ahead; learn: %lld y_e capture), "
+                     "%.2f a window\n", w, p + a + c, p, a, c, (double) (p + a + c) / (double) w);
+    }
+    void fuse_publish_note(bool folded, bool win_start) {
+        if (folded) fuse_pub_saved.fetch_add(1, std::memory_order_relaxed);
+        if (win_start) fuse_tick();
+    }
+    // this layer's look-ahead guesses: one launch for the collected jobs, else (nothing collected, or a refusal) the separate calls
+    void fuse_ahead_launch(const AheadJobs& jobs, int T, Req* req, cudaStream_t s) {
+        if (jobs.n <= 0) return;
+        if (route_ahead_multi(jobs, T, req, s)) {
+            fuse_ahead_saved.fetch_add(jobs.n - 1, std::memory_order_relaxed);
+            return;
+        }
+        for (int i = 0; i < jobs.n; ++i) {
+            const AheadJob& j = jobs.j[i];
+            route_ahead(j.logits, j.bias, j.n, j.m, T, req, j.off, s, &j.rm);
+        }
     }
     // STRATA_PREFILL_STANDIN's start, after standin_init (whose rule it takes): see pf_on
     void pf_init() {
@@ -6759,6 +6995,69 @@ struct Model::Impl {
                          "VRAM experts per layer %d..%d (uniform %.1f); %d layers at the low end, %d at the high end; %.2f of %.2f GB\n",
                          gi, pl_path.c_str(), wlo, whi, n, mn, mx, ref_sum / (double) n, at_lo, at_hi, used / 1e9, budget_t / 1e9);
         };
+        // DS4_PLACE_BY_VALUE (default ON, =0 off): the VRAM slots by marginal value.  The profile counts every (layer, expert) pick; the next slot goes to
+        // the layer whose next-best uncached expert is hottest (per byte), until the budget is used - the allocation that maximises the profile's picks served from
+        // VRAM.  A layer's count stays within kPlaceBandLo .. kPlaceBandHi of the uniform one.  It reads the profile only, so there is no feedback to oscillate and
+        // nothing to settle.  Returns false (the original split runs) when the group's layers have no counts yet (a first start) or the floors would not fit.
+        const bool place_val_on = env_f("DS4_PLACE_BY_VALUE", 1.0f) != 0.0f;
+        auto split_by_value = [&](int gi, double frac, double budget_t) -> bool {
+            std::vector<size_t> el;
+            for (size_t i = 0; i < L.size(); ++i)
+                if (L[i].grp == gi && !L[i].mtp && !L[i].cpu_only) el.push_back(i);
+            if (el.empty()) return false;
+            const size_t n = el.size();
+            std::vector<std::vector<uint32_t>> sc(n);
+            std::vector<double> cost(n), ref(n);
+            std::vector<int> lo_n(n), hi_n(n), cnt(n), uni(n);
+            uint64_t any = 0;
+            for (size_t k = 0; k < n; ++k) {
+                const Layer& l = L[el[k]];
+                const uint32_t* pp = prof.data() + (size_t) l.il * g.n_exp;
+                sc[k].assign(pp, pp + l.n_exp);
+                std::sort(sc[k].begin(), sc[k].end(), std::greater<uint32_t>());
+                for (uint32_t v : sc[k]) any += v;
+                cost[k] = (double) ucount(l);
+                ref[k] = frac * l.n_exp;
+                lo_n[k] = (int) std::floor(kPlaceBandLo * ref[k]);
+                hi_n[k] = std::min(l.n_exp, (int) std::ceil(kPlaceBandHi * ref[k]));
+                uni[k] = std::min(l.n_exp, (int) std::floor(ref[k]));
+                cnt[k] = lo_n[k];
+            }
+            if (any == 0) return false;
+            double used = 0.0;
+            for (size_t k = 0; k < n; ++k) used += cost[k] * cnt[k];
+            if (used > budget_t) return false;
+            using Cand = std::pair<double, size_t>;   // (value per byte of the layer's next expert, n - layer: the lower layer first on a tie)
+            std::priority_queue<Cand> pq;
+            auto push = [&](size_t k) {
+                if (cnt[k] < hi_n[k]) pq.push({(double) sc[k][(size_t) cnt[k]] / cost[k], n - k});
+            };
+            for (size_t k = 0; k < n; ++k) push(k);
+            while (!pq.empty()) {
+                const size_t k = n - pq.top().second;
+                pq.pop();
+                if (used + cost[k] > budget_t) continue;   // (this layer's slot does not fit; a cheaper layer's may)
+                ++cnt[k];
+                used += cost[k];
+                push(k);
+            }
+            double hit_v = 0.0, hit_u = 0.0, tot = 0.0;
+            int mn = INT_MAX, mx = 0;
+            for (size_t k = 0; k < n; ++k) {
+                L[el[k]].n_vram = cnt[k];
+                mn = std::min(mn, cnt[k]);
+                mx = std::max(mx, cnt[k]);
+                for (size_t e = 0; e < sc[k].size(); ++e) {
+                    tot += sc[k][e];
+                    if ((int) e < cnt[k]) hit_v += sc[k][e];
+                    if ((int) e < uni[k]) hit_u += sc[k][e];
+                }
+            }
+            std::fprintf(stderr, "ds4 place-by-value (DS4_PLACE_BY_VALUE): group %d: VRAM experts per layer %d..%d (uniform %.1f); the profile's picks served from VRAM %.2f%% "
+                                 "(uniform split %.2f%%); %.2f of %.2f GB\n", gi, mn, mx, ref[0], tot > 0 ? 100.0 * hit_v / tot : 0.0, tot > 0 ? 100.0 * hit_u / tot : 0.0,
+                         used / 1e9, budget_t / 1e9);
+            return true;
+        };
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             double budget = 1e300;
             bool charged = false;
@@ -6825,15 +7124,23 @@ struct Model::Impl {
             double used = 0;
             for (Layer& l : L)
                 if (l.grp == (int) gi) used += (double) ucount(l) * l.n_vram;
-            if (pl_on && pl_loaded) {   // DS4_PLACE_BY_MISS: the split by the measured misses (its own band and budget) replaces the floors-left pass
+            if (place_val_on && split_by_value((int) gi, frac, budget_t)) {
+                // DS4_PLACE_BY_VALUE: the split by the profile's marginal value (its own band and budget) replaced the floors-left pass
+            } else if (pl_on && pl_loaded) {   // DS4_PLACE_BY_MISS: the split by the measured misses (its own band and budget) replaces the floors-left pass
                 split_by_miss((int) gi, frac, budget_t);
             } else {
                 // what the floors left: whole experts, layer by layer
-                for (Layer& l : L) {
-                    if (l.grp != (int) gi || l.cpu_only) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
-                        ++l.n_vram;
-                        used += (double) ucount(l);
+                // (one expert per layer per round, in layer order, so the leftovers spread evenly: a layer-by-layer fill piled about 40 on the first
+                // layer against a mean of 7; same total and the same budget test, cpu_only layers (and the drafter's, which got its share above) untouched)
+                for (bool grew = true; grew;) {
+                    grew = false;
+                    for (Layer& l : L) {
+                        if (l.grp != (int) gi || l.cpu_only || l.mtp) continue;
+                        if (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                            ++l.n_vram;
+                            used += (double) ucount(l);
+                            grew = true;
+                        }
                     }
                 }
             }
@@ -7861,6 +8168,9 @@ struct Model::Impl {
             return;
         }
         store = std::move(st);
+        // S13 start line: the read queue's switches (DS4_RA_ORDER on by default, =0 the queue's own FIFO order; DS4_RA_YIELD opt-in)
+        std::fprintf(stderr, "ds4: S13 read-ahead: order %s (DS4_RA_ORDER), yield %s (DS4_RA_YIELD)\n", store->ra_order_on() ? "next layer first" : "queue order",
+                     store->ra_yield_on() ? "on" : "off");
         mask_low_push();   // (DS4_MASK_FIRST: the masked set, now that the store exists; a no-op otherwise)
         if (store_watch_on()) {   // (the marks the watcher uses from here on, once)
             const uint64_t low = store_low_bytes();
@@ -9803,8 +10113,8 @@ struct Model::Impl {
     // heat x factor; a cross-layer swap evicts a victim of ANOTHER layer and copies the candidate into the slot it left (that slot is then
     // named by the receiver's Layer::xptr, slot index n_slots + k - see slot_addr).  DS4_SLOT_SHARE=1 alone: the counters, the factors, the log
     // and the layout file (the next start gives the layers slots in proportion), no slot moves.  DS4_CROSS_SWAP=1: also the moves.
-    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 0.0f) != 0.0f;
-    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 0.0f) != 0.0f;
+    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 1.0f) != 0.0f;   // (default ON; =0 off; it refuses by itself where it cannot run: ring, lend, ...)
+    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 1.0f) != 0.0f;   // (default ON; =0 off)
     const bool xs_any = xs_cross_req || xs_share_req;
     const int xs_picks_real = std::max(1, (int) env_f("DS4_XS_PICKS", 4000.0f));      // a layer's factor is real after this many counted picks
     const float xs_budget_frac = env_f("DS4_XS_BUDGET", 0.10f);                       // the copies' share of a window's time
@@ -9858,6 +10168,15 @@ struct Model::Impl {
     // load time, after a group's per-layer counts are final: the layers of one slot size share the group's slots in proportion to the saved
     // weights (between lo and hi x the mean, never above the layer's experts); the total is kept, so the bytes are the same
     void xs_layout_apply(int gi, const std::function<double(const Layer&)>& uc) {
+        {   // DS4_XS_SELFTEST=1: the pure target / pairing code on a built-in example (once, at the first group's placement); =2 also ends the process
+            static bool st_done = false;
+            const char* st = std::getenv("DS4_XS_SELFTEST");
+            if (!st_done && st != nullptr && std::atoi(st) != 0) {
+                st_done = true;
+                const bool pass = xs_selftest();
+                if (std::atoi(st) >= 2) std::exit(pass ? 0 : 1);
+            }
+        }
         if (!xs_any) return;
         xs_layout_load();
         if (xs_w_used.empty()) return;
@@ -10210,51 +10529,27 @@ struct Model::Impl {
         }
         if (!ready || xs_settled) return;
         xs_fac = fac;
-        // each layer's target count: its share of the resident experts in proportion to its factor, kept between lo..hi x the mean; a layer
-        // clamped at a bound is fixed there and the rest are scaled over what remains (repeated), so the targets add up to the total
+        // each layer's target count (xs_targets, above: integer, normalised to the layers' total, kept between lo..hi x the mean) and its role
         std::vector<int> cnt(NL, 0);
         long tot = 0;
         for (size_t il = 0; il < NL; ++il)
             if (xs_elig[il]) { cnt[il] = xs_resident(L[il]); tot += cnt[il]; }
         const double mean = (double) tot / (double) xs_n_elig;
-        std::vector<double> target(NL, mean);
-        {
-            std::vector<char> fixed(NL, 0);
-            const double lo = (double) xs_clamp_lo * mean, hi = (double) xs_clamp_hi * mean;
-            for (int round = 0; round < 12; ++round) {
-                double fsum = 0.0, ffree = 0.0;
-                for (size_t il = 0; il < NL; ++il) {
-                    if (!xs_elig[il]) continue;
-                    if (fixed[il]) fsum += target[il];
-                    else ffree += fac[il];
-                }
-                bool changed = false;
-                for (size_t il = 0; il < NL; ++il) {
-                    if (!xs_elig[il] || fixed[il]) continue;
-                    const double t = ((double) tot - fsum) * fac[il] / std::max(1e-9, ffree);
-                    if (t < lo) { target[il] = lo; fixed[il] = 1; changed = true; }
-                    else if (t > hi) { target[il] = hi; fixed[il] = 1; changed = true; }
-                    else target[il] = t;
-                }
-                if (!changed) break;
-            }
-        }
-        const double tol = std::max(2.0, (double) xs_tol_frac * mean);
-        int nd = 0, nr = 0;
-        for (size_t il = 0; il < NL; ++il) {
-            if (!xs_elig[il]) continue;
-            const double dev = (double) cnt[il] - target[il];
-            nd += dev > tol ? 1 : 0;
-            nr += dev < -tol ? 1 : 0;
-        }
+        const std::vector<int> target = xs_targets(cnt, fac, xs_elig, (double) xs_clamp_lo, (double) xs_clamp_hi);
+        const double tol = std::max(1.0, (double) xs_tol_frac * mean);   // (one slot at least: the old floor of 2 was a quarter of a 7-expert layer)
+        std::vector<signed char> role;
+        const std::pair<int, int> ndr = xs_roles(cnt, target, xs_elig, tol, role);
+        const int nd = ndr.first, nr = ndr.second;
+        // settled only when no layer is left outside its tolerance with a partner (xs_roles pairs a layer far off target with any layer off target
+        // on the other side), or when a pooled slot has nobody to take it, or after xs_idle_max calm looks (room to move, nothing could be moved)
         if ((nd == 0 && xs_pool.empty()) || nr == 0 || xs_idle >= xs_idle_max) {
             xs_settled = true;
             xs_fac_settled = fac;
             xs_count.store(false, std::memory_order_release);
             xs_layout_save(fac);
-            std::fprintf(stderr, "ds4 cross-swap: settled (%s): %d layers over their target, %d under, %lld slots moved in all; counters sample every %uth window until a layer's miss share moves %.0f%%\n",
-                         nd == 0 || nr == 0 ? "every layer within its tolerance" : "nothing more could be moved", nd, nr, (long long) xs_moved, kXsSampleEvery,
-                         100.0 * xs_wake_frac);
+            std::fprintf(stderr, "ds4 cross-swap: settled (%s): %d layers over their target, %d under, %lld slots moved in all, %lld pairs refused (too hot a victim), %lld without a free table entry; counters sample every %uth window until a layer's miss share moves %.0f%%\n",
+                         nd == 0 || nr == 0 ? "every layer within its tolerance" : "nothing more could be moved", nd, nr, (long long) xs_moved, (long long) xs_refused_pairs,
+                         (long long) xs_noidx, kXsSampleEvery, 100.0 * xs_wake_frac);
             return;
         }
         // the copies' allowance: xs_budget_frac of a window at the measured copy time per expert; the moves that fix the allocation keep at least half of it
@@ -10269,8 +10564,7 @@ struct Model::Impl {
             if (!xs_elig[il]) continue;
             Layer& l = L[il];
             if (l.swap_pending) continue;
-            const double dev = (double) cnt[il] - target[il];
-            const bool recv = dev < -tol, donor = dev > tol;
+            const bool recv = role[il] < 0, donor = role[il] > 0;
             for (int e = 0; e < l.n_exp; ++e) {
                 if (recv && l.slot[(size_t) e] < 0) {
                     if (l.heat[(size_t) e] >= 2.0f) cc.push_back({l.heat[(size_t) e] * fac[il], l.il, e});
@@ -10281,19 +10575,19 @@ struct Model::Impl {
         }
         std::sort(cc.begin(), cc.end(), [](const CV& a, const CV& b) { return a.v > b.v; });
         std::sort(vv.begin(), vv.end(), [](const CV& a, const CV& b) { return a.v < b.v; });
-        const int floor_cnt = std::max(1, (int) std::floor((double) xs_clamp_lo * mean)), ceil_cnt = (int) std::ceil((double) xs_clamp_hi * mean);
+        const int floor_cnt = std::max(1, (int) std::ceil((double) xs_clamp_lo * mean - 1e-9)), ceil_cnt = std::max(floor_cnt, (int) std::floor((double) xs_clamp_hi * mean + 1e-9));   // (whole experts: a layer is never taken below ceil(lo) nor given above floor(hi))
         int added = 0;
         std::vector<char> got(NL, 0);   // (a receiver takes one slot a round: its swap_pending)
         for (const CV& c : cc) {
             if (added >= budget) break;
-            if (got[(size_t) c.layer] || (double) cnt[(size_t) c.layer] >= target[(size_t) c.layer] || cnt[(size_t) c.layer] >= ceil_cnt) continue;
+            if (got[(size_t) c.layer] || cnt[(size_t) c.layer] >= target[(size_t) c.layer] || cnt[(size_t) c.layer] >= ceil_cnt) continue;
             if (!xs_pool.empty()) {   // a pooled slot needs no victim
                 if (xs_queue(c.layer, c.e, -1, -1)) { got[(size_t) c.layer] = 1; ++cnt[(size_t) c.layer]; ++added; }
                 continue;
             }
             for (CV& v : vv) {
                 if (v.layer < 0 || v.layer == c.layer) continue;
-                if ((double) cnt[(size_t) v.layer] <= target[(size_t) v.layer] || cnt[(size_t) v.layer] <= floor_cnt) continue;
+                if (cnt[(size_t) v.layer] <= target[(size_t) v.layer] || cnt[(size_t) v.layer] <= floor_cnt) continue;
                 if (c.v <= v.v * c_margin + c_bonus) { ++xs_refused_pairs; break; }   // (the victims only get hotter down the list)
                 if (xs_queue(c.layer, c.e, v.layer, v.e)) {
                     got[(size_t) c.layer] = 1;
@@ -11759,7 +12053,7 @@ struct Model::Impl {
                     fl[e] |= 8;
                     if (i >= lim) rc_early.fetch_add(1, std::memory_order_relaxed);   // (DS4_STORE_EARLY: a read beyond the mode-2 ranks)
                     if (tail_gate) ++tail_gr;
-                    if (store) store->prefetch(j, e, prot ? wpos : 0);
+                    if (store) store->prefetch(j, e, prot ? wpos : 0, li);   // (S13: li is the look-ahead that asks: DS4_RA_ORDER's freshest-first key)
                     else
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
                     ++st.ahead_pf;
@@ -11806,6 +12100,13 @@ struct Model::Impl {
                 int64_t tl_w0 = 0, tl_m0 = 0;
                 if (tlo) tlt[0] = tlt[1] = tlt[2] = tl::ns();
                 if (store && li > 0 && li < g.nl) store->cancel_stale(li - 1);   // (guesses for layers the token has passed: dropped unread)
+                // S13 (DS4_RA_ORDER): one window = the layer-0 request of a token (or prompt chunk); one line per 1024 windows
+                if (store && li == 0 && !l.mtp && store->ra_order_on() && (ra_wins.fetch_add(1, std::memory_order_relaxed) + 1) % 1024 == 0) {
+                    uint64_t picks = 0, moved = 0;
+                    store->ra_order_counts(picks, moved);
+                    std::fprintf(stderr, "ds4: read-ahead order: %llu guess reads, %llu taken out of queue order (next layer first), %llu windows\n",
+                                 (unsigned long long) picks, (unsigned long long) moved, (unsigned long long) (ra_wins.load(std::memory_order_relaxed)));
+                }
                 if (store_protect && store && !l.mtp && li < g.nl) {   // (DS4_STORE_PROTECT: this layer's position; the token's first trunk layer counts the token)
                     if (li == 0) ++prot_tok;
                     store->set_pos(prot_tok * (uint64_t) g.nl + (uint64_t) li);
@@ -15333,6 +15634,7 @@ struct Model::Impl {
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
             int na[3] = {0, 0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
+            AheadJobs fuse_jobs;     // (DS4_FUSE_ROUTE: this layer's route_ahead calls, at most kAheadJobs)
             const int a_max = la_lay && la_ahead2 && ahead_mode > 0 ? 2 : std::min(2, ahead_mode);   // (DS4_LA_AHEAD2: the learner's 2-ahead row too)
             for (int a = 1; lead && a <= a_max; ++a) {
                 const Layer* nx = ahead_layer(L0, a);
@@ -15342,7 +15644,11 @@ struct Model::Impl {
                 if (!la_lay) gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
                                                                          // weights instead: the same hit rate)
                 const RouteMask nrm = route_mask_of(*nx);   // (DS4_MASK: the guesses follow the layer's mask)
-                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s, &nrm);
+                if (fuse_route_on) {   // (DS4_FUSE_ROUTE: collected, launched together below)
+                    fuse_jobs.j[fuse_jobs.n++] = AheadJob{gl, nx->gate_bias, nx->n_exp, m, (a - 1) * kAhead1, nrm};
+                } else {
+                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s, &nrm);
+                }
                 na[a - 1] = m;
             }
             // the learner's 4-layers-ahead guesses (row 2 of glog_a, corrected by la_stage) for the read-ahead: their reads start three
@@ -15351,9 +15657,13 @@ struct Model::Impl {
                 if (const Layer* n4 = ahead_layer(L0, 4)) {
                     const int m = std::min(kPicks, n4->k_exp);
                     const RouteMask n4m = route_mask_of(*n4);
-                    route_ahead(d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, T, reqs + slot, kAhead1 + kPicks, s, &n4m);
+                    if (fuse_route_on)
+                        fuse_jobs.j[fuse_jobs.n++] = AheadJob{d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, kAhead1 + kPicks, n4m};
+                    else
+                        route_ahead(d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, T, reqs + slot, kAhead1 + kPicks, s, &n4m);
                     na[2] = m;
                 }
+            fuse_ahead_launch(fuse_jobs, T, reqs + slot, s);   // (DS4_FUSE_ROUTE: the collected guesses in one launch, else the separate calls)
             // DS4_PCIE_BALANCE: this use may take the PCIe lane (decode token, the routed MoE path, the lead member); the staging of its parity must be
             // free (the last use's MoE ended) and the copy queue short - else nothing is marked. need is written by the route either way.
             PcieRoute pr;
@@ -15404,7 +15714,9 @@ struct Model::Impl {
                           lrn && !learn_observe ? d_pair_c + (size_t) l.il * g.n_exp * g.n_exp : nullptr, lrn ? d_cap_rec + (size_t) 4 * l.il : nullptr,
                           lrn && bal_on ? d_pair_err + (size_t) l.il * g.n_exp * g.n_exp : nullptr,   // (stand-ins: decode tokens of the trunk only)
                           mlv ? d_mev : nullptr, l.il, l.il == 0,   // (DS4_MASK=learn: the first trunk layer resets the token's list)
-                          mlv ? d_mcost : nullptr, mlv ? l.il : -1);   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
+                          mlv ? d_mcost : nullptr, mlv ? l.il : -1,   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
+                          fuse_route_on);
+            if (fuse_route_on) fuse_publish_note(lead && T == 1, lead && l.il == 0 && !l.mtp);   // (T == 1 with a request: the publish launch folded into the router's)
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
@@ -15449,10 +15761,18 @@ struct Model::Impl {
                 // re-check's sample reads the slice; 6 Nov - a copy kernel per layer on every token was the learner's only per-token cost)
                 const bool bank = learn_pass == 1 && mx && !l.mtp && l.il < g.nl;
                 if (bank) gg::moe_part_override(d_ys + (size_t) l.il * kPicks * g.dim);
+                // DS4_FUSE_LEARN: the re-run's y_e copy rides moe_down's combine kernel (no capture launch of its own)
+                const bool cap2 = learn_pass == 2 && mx && !l.mtp && l.il < g.nl;
+                const bool tap = cap2 && fuse_learn_on;
+                if (tap) gg::moe_learn_tap(d_want + l.il, d_ye + (size_t) l.il * g.dim);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (tap) {
+                    gg::moe_learn_tap(nullptr, nullptr);
+                    fuse_learn_saved.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (bank) gg::moe_part_override(nullptr);
-                if (learn_pass == 2 && mx && !l.mtp && l.il < g.nl) learn_capture(l.il, s);   // (the re-run only: its true expert's output)
+                if (cap2 && !tap) learn_capture(l.il, s);   // (the re-run only: its true expert's output)
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
                 if (pc_allowed) (void) cudaEventRecord(pc_t1, s);   // (DS4_PCIE_BALANCE: this use's end: the next use of the parity waits for it)
             } else {   // each distinct expert read once for the window's tokens
@@ -15744,12 +16064,13 @@ struct Model::Impl {
     }
 
     // DS4_PLACE_BY_MISS: the counters, and the next start's weights from the file the last run saved.  That file holds the
-    // run's weights (w0) and its picks and misses per trunk layer.  A layer whose misses per pick ran above the mean (ratio r)
-    // gets sqrt(w0 x r): a damped step, so the weights settle instead of growing (a layer that misses less after it got
-    // slots comes back down).  Whole-or-nothing: a file that does not read in full is ignored.
+    // run's weights (w0), a settled flag, and its picks and misses per trunk layer.  A layer whose misses per pick (ratio r to the
+    // mean) is further than kPlaceDead from level gets w0 x r^kPlaceAlpha: a damped step whose fixed point is equal miss rates.  When
+    // every layer is level the weights SETTLE (frozen, flagged in the file); a settled layout wakes only when a layer's miss rate under
+    // it is further than kPlaceWake from the mean.  Whole-or-nothing: a file that does not read in full is ignored.
     void pl_setup(int nl) {
         const char* v = std::getenv("DS4_PLACE_BY_MISS");
-        pl_on = v != nullptr && std::atoi(v) != 0 && !o.profile.empty() && nl > 0;
+        pl_on = v != nullptr && std::atoi(v) != 0 && !o.profile.empty() && nl > 0;   // (OFF by default: its weights did not settle - DS4_PLACE_BY_VALUE replaces it)
         if (!pl_on) return;
         pl_pick = std::vector<std::atomic<uint64_t>>((size_t) nl);
         pl_miss = std::vector<std::atomic<uint64_t>>((size_t) nl);
@@ -15760,9 +16081,14 @@ struct Model::Impl {
         pl_path = o.profile + ".by-miss";
         std::vector<float> w0((size_t) nl, 1.0f);
         std::vector<uint64_t> pkc((size_t) nl, 0), msc((size_t) nl, 0);
+        bool file_settled = false;
+        pl_settled = false;
         if (std::FILE* f = std::fopen(pl_path.c_str(), "rb")) {
             uint32_t mg = 0, n = 0;
-            bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && mg == kPlaceMagic && n == (uint32_t) nl;
+            bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && (mg == kPlaceMagic || mg == kPlaceMagic2) && n == (uint32_t) nl;
+            uint32_t was_settled = 0;
+            if (ok && mg == kPlaceMagic2) ok = std::fread(&was_settled, 4, 1, f) == 1;
+            file_settled = ok && was_settled != 0;
             ok = ok && std::fread(w0.data(), 4, (size_t) nl, f) == (size_t) nl;
             ok = ok && std::fread(pkc.data(), 8, (size_t) nl, f) == (size_t) nl;
             ok = ok && std::fread(msc.data(), 8, (size_t) nl, f) == (size_t) nl;
@@ -15788,10 +16114,31 @@ struct Model::Impl {
             }
         if (k == 0 || sum <= 0.0) return;   // (no layer with enough picks, or none missed: the weights stay)
         const double mean = sum / k;
+        double dev = 0.0;   // the largest distance of a layer's miss rate from the mean, under the layout the file's run used
+        for (int l = 0; l < nl; ++l)
+            if (pkc[(size_t) l] >= kPlaceMinPicks)
+                dev = std::max(dev, std::fabs(((double) msc[(size_t) l] / (double) pkc[(size_t) l]) / mean - 1.0));
+        if (file_settled) {
+            if (dev <= kPlaceWake) {   // still level under the settled layout: the weights stay as they are
+                pl_settled = true;
+                std::fprintf(stderr, "ds4 place-by-miss: settled layout kept (every layer's miss rate within %.0f%% of the mean, wake at %.0f%%)\n", 100.0 * dev, 100.0 * kPlaceWake);
+                return;
+            }
+            std::fprintf(stderr, "ds4 place-by-miss: woke (a layer's miss rate is %.0f%% from the mean under the settled layout): learning again\n", 100.0 * dev);
+        }
+        int moved = 0;
         for (int l = 0; l < nl; ++l) {
             if (pkc[(size_t) l] < kPlaceMinPicks) continue;   // (a layer without enough picks keeps its weight)
             const double r = ((double) msc[(size_t) l] / (double) pkc[(size_t) l]) / mean;
-            pl_w[(size_t) l] = (float) std::min(kPlaceWeightHi, std::max(kPlaceWeightLo, std::sqrt((double) w0[(size_t) l] * r)));
+            if (std::fabs(r - 1.0) <= kPlaceDead) continue;   // (level enough: left alone)
+            pl_w[(size_t) l] = (float) std::min(kPlaceWeightHi, std::max(kPlaceWeightLo, (double) w0[(size_t) l] * std::pow(r, kPlaceAlpha)));
+            ++moved;
+        }
+        if (moved == 0) {
+            pl_settled = true;
+            std::fprintf(stderr, "ds4 place-by-miss: settled (every layer's miss rate within %.0f%% of the mean): the weights are frozen until one moves %.0f%%\n", 100.0 * kPlaceDead, 100.0 * kPlaceWake);
+        } else {
+            std::fprintf(stderr, "ds4 place-by-miss: learning: %d layers moved a step (largest miss-rate distance from the mean %.0f%%)\n", moved, 100.0 * dev);
         }
     }
     // a trunk layer's weight for the placement (1 when off, or the layer is the drafter's)
@@ -15833,8 +16180,8 @@ struct Model::Impl {
         const std::string tmp = pl_path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (f == nullptr) return;
-        const uint32_t mg = kPlaceMagic, n = (uint32_t) nl;
-        const bool wrote = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 &&
+        const uint32_t mg = kPlaceMagic2, n = (uint32_t) nl, st = pl_settled ? 1u : 0u;
+        const bool wrote = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 && std::fwrite(&st, 4, 1, f) == 1 &&
                            std::fwrite(pl_w.data(), 4, nl, f) == nl && std::fwrite(pkc.data(), 8, nl, f) == nl &&
                            std::fwrite(msc.data(), 8, nl, f) == nl;
         const bool closed = std::fclose(f) == 0;

@@ -72,3 +72,5 @@ Log lines to look for:
 Risks: second-pass swaps are not hysteresis-protected (no grace), so a victim may be swapped back out; each swap
 costs one copy each way (about 2 x the expert's blob over PCIe); `cache_settle` also runs the second pass after a
 chunked prompt, inside its existing `DS4_SETTLE_MS` budget. `DS4_SWAP2_MAX=0` keeps the counting and queues nothing.
+
+> Update 29 Nov: S6, S7 and S9 are ON by default (`=0` turns each off); see PORTS-S6-S9-RESULTS-29NOV.md. Statements above that say "default OFF" / "opt-in" are superseded.

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -32,6 +33,11 @@ constexpr int kCnt = 18;         // counters per (s,d): [0] picks since change, 
                                  // [3+c] hits since change, [7+c] hits recent, [11+c] hits all, [15] changes, [16] resets,
                                  // [17] recent blocks in a row where the plain router beat the leader
 constexpr int kMinPicks = 200, kFreezePicks = 2000, kRecPicks = 500, kLeaderEvery = 4;
+// S13 learner timing (DS4_LEARN_TIMING=1, see ds4_lalearn.cuh): a frozen leader's period is kLeaderEvery, then 2 x after kCadStep more
+// picks since the freeze and 4 x after 2 x kCadStep (kCadMax = 4 x kLeaderEvery); the recent hit rate test needs kCadMinRecent recent picks
+constexpr unsigned long long kCadStep = 2000;
+constexpr int kCadMax = 4 * kLeaderEvery;
+constexpr unsigned long long kCadMinRecent = 100;
 constexpr float kLr = 1e-3f, kB1 = 0.9f, kB2 = 0.999f, kEps = 1e-8f, kWd = 1e-3f, kZ90 = 1.6448536f;
 constexpr float kPad = -1e30f;   // the logit of a padding expert (never a pick, zero gradient)
 
@@ -149,6 +155,10 @@ struct LaBatch {
     unsigned long long* cnt;     // [Nsd][kCnt]
     unsigned long long* nwin;    // the windows whose batch ran
     unsigned long long* rinfo;   // [Nsd][4]: the last reset's recent picks, plain hits, old leader's hits, old leader's slot
+    int* cad;                    // [Nsd] (cad_on): a frozen leader's training period in windows (0: not yet set, kLeaderEvery); live: 1
+    unsigned long long* cad_base;   // [Nsd] (cad_on): the picks count (cnt[0]) the period counts from: its freeze, or its last drop
+    unsigned long long* ntr;     // [2] (cad_on counts): sets trained in all; frozen leaders held back by the cadence beyond every kLeaderEvery
+    int cad_on;                  // DS4_LEARN_TIMING: the cadence is on
     int dist[kNd];
     int L, H, lo, n, Nd, Nsd, Nset;
     float exact_w;               // STRATA_LA_EXACT_W: the weight of a true pick below the stand-in floor in the loss (1: as the rest)
@@ -201,9 +211,20 @@ __global__ void la_b_prep_k(LaBatch a) {   // grid ceil(Nset / 64), block 64
     const int sd = z / kNSlots, c = z % kNSlots + 1;
     const int s = sd / a.Nd;
     int ok = s + a.dist[sd % a.Nd] < a.L && a.live[sd * kSlots + c];
-    if (a.frozen[sd] && (a.lead[sd] != c || a.tick[sd] % kLeaderEvery != 0)) ok = 0;
+    if (a.frozen[sd] && a.lead[sd] != c) ok = 0;
+    if (a.frozen[sd] && a.lead[sd] == c) {
+        // a frozen leader trains every kLeaderEvery windows; with the cadence (DS4_LEARN_TIMING) every cad[sd] (a multiple of it): fewer, never more
+        const int per = a.cad_on && a.cad[sd] > 0 ? a.cad[sd] : kLeaderEvery;
+        if (ok && a.tick[sd] % per != 0) {
+            if (a.cad_on && a.tick[sd] % kLeaderEvery == 0) atomicAdd(a.ntr + 1, 1ull);   // (the cadence's hold: a window the every-4th rule trains)
+            ok = 0;
+        }
+    }
     a.act[z] = ok;
-    if (ok) a.tstep[z] = a.steps[sd * kSlots + c] + 1;
+    if (ok) {
+        a.tstep[z] = a.steps[sd * kSlots + c] + 1;
+        if (a.cad_on) atomicAdd(a.ntr, 1ull);
+    }
 }
 // the gradient: block per (token, set), thread per padded expert.  Loss per token: the centred MSE over the true top 32 (the centre is the
 // mean over those 32; its gradient is 2/32 (pc - tc)) plus the hinge mean over the other 480 (gradient 1/480 where the logit is above
@@ -348,6 +369,25 @@ __global__ void la_b_decide_k(LaBatch a) {   // grid ceil(Nsd / 64), block 64
             }
         }
     }
+    if (a.cad_on) {   // S13 (DS4_LEARN_TIMING): the training period this (s,d) keeps for the next window (see kCadStep)
+        unsigned long long base = a.cad_base[sd];
+        if (!a.frozen[sd]) {   // live (or just reset): every window
+            base = 0;
+            a.cad[sd] = 1;
+        } else {
+            if (base == 0) base = c[0];   // frozen just now: the period counts the picks from here
+            // the leader's recent hit rate below its long-run rate (Newcombe 90%, at least kCadMinRecent recent picks): every kLeaderEvery again
+            const int Lc = a.lead[sd];
+            if (c[1] >= kCadMinRecent && c[0] > 0) {
+                const float nLong = (float) c[0], nRec = (float) c[1];
+                const float pLong = (float) c[3 + Lc] / nLong, pRec = (float) c[7 + Lc] / nRec;
+                if (la_diff_lo(pLong, nLong, pRec, nRec) > 0.0f) base = c[0];
+            }
+            const unsigned long long since = c[0] > base ? c[0] - base : 0ull;
+            a.cad[sd] = since < kCadStep ? kLeaderEvery : since < 2 * kCadStep ? 2 * kLeaderEvery : kCadMax;
+        }
+        a.cad_base[sd] = base;
+    }
     if (nR >= kRecPicks) {
         c[1] = 0;
         for (int k = 0; k < kSlots; ++k) c[7 + k] = 0;
@@ -414,6 +454,12 @@ struct LaLearn {
     unsigned long long* cnt = nullptr;   // [Nsd][kCnt]
     unsigned long long* nwin = nullptr;
     unsigned long long* rinfo = nullptr; // [Nsd][4]: the last reset's facts (LaBatch::rinfo)
+    int* cad = nullptr;                  // [Nsd]: S13 cadence (LaBatch::cad)
+    unsigned long long* cad_base = nullptr;   // [Nsd]: S13 cadence origin (LaBatch::cad_base)
+    unsigned long long* ntr = nullptr;   // [2]: S13 counters (LaBatch::ntr)
+    bool cad_on = false;                 // DS4_LEARN_TIMING (read at alloc)
+    unsigned long long posts = 0;        // host: the batches launched (the windows)
+    bool say = false;                    // host: a 1024-window line is due (printed with the next report)
     // host: the windows that found the batch pending when their launch came (the batch was not done)
     unsigned long long win_pending = 0, win_waited = 0;
     std::vector<unsigned long long> resets_seen;   // host: per (s,d), the resets already logged
@@ -430,7 +476,7 @@ void free_learner(LaLearn* s) {
     cudaFree(s->x); cudaFree(s->u); cudaFree(s->pred); cudaFree(s->lab); cudaFree(s->rk); cudaFree(s->thr); cudaFree(s->g);
     cudaFree(s->du); cudaFree(s->act); cudaFree(s->tstep); cudaFree(s->steps); cudaFree(s->tick); cudaFree(s->live);
     cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->res); cudaFree(s->tabs); cudaFree(s->cnt);
-    cudaFree(s->nwin); cudaFree(s->rinfo);
+    cudaFree(s->nwin); cudaFree(s->rinfo); cudaFree(s->cad); cudaFree(s->cad_base); cudaFree(s->ntr);
     if (s->side != nullptr) cudaStreamDestroy(s->side);
     if (s->ev_end != nullptr) cudaEventDestroy(s->ev_end);
     if (s->ev_done != nullptr) cudaEventDestroy(s->ev_done);
@@ -439,6 +485,24 @@ void free_learner(LaLearn* s) {
 }
 
 }  // namespace
+
+bool timing_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_LEARN_TIMING");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;   // S13: default ON like main's STRATA_LA_PRIO / STRATA_LA_CADENCE; =0 off
+    }();
+    return on;
+}
+
+cudaError_t decode_stream_create(cudaStream_t* st) {
+    if (!timing_on()) return cudaStreamCreateWithFlags(st, cudaStreamNonBlocking);
+    int least = 0, greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return cudaStreamCreateWithFlags(st, cudaStreamNonBlocking);
+    }
+    return cudaStreamCreateWithPriority(st, cudaStreamNonBlocking, greatest);   // (CUDA: the greatest is the most negative number)
+}
 
 bool alloc(int n_layers, int n_embd, int n_exp, int lo, int exact_floor, float exact_w, std::string& msg) {
     if (g_la != nullptr) { msg = "already on"; return true; }
@@ -452,6 +516,7 @@ bool alloc(int n_layers, int n_embd, int n_exp, int lo, int exact_floor, float e
     s->exact_w = exact_w > 0.0f ? exact_w : 1.0f;
     s->Nsd = kNd * s->L;
     s->Nset = s->Nsd * kNSlots;
+    s->cad_on = timing_on();
     bool ok = true;
     auto dalloc = [&](void** p, size_t bytes) {
         *p = nullptr;
@@ -490,6 +555,9 @@ bool alloc(int n_layers, int n_embd, int n_exp, int lo, int exact_floor, float e
     dalloc((void**) &s->cnt, (size_t) s->Nsd * kCnt * sizeof(unsigned long long));
     dalloc((void**) &s->nwin, sizeof(unsigned long long));
     dalloc((void**) &s->rinfo, (size_t) s->Nsd * kSlots * sizeof(unsigned long long));
+    dalloc((void**) &s->cad, (size_t) s->Nsd * sizeof(int));
+    dalloc((void**) &s->cad_base, (size_t) s->Nsd * sizeof(unsigned long long));
+    dalloc((void**) &s->ntr, 2 * sizeof(unsigned long long));
     if (ok && (cudaStreamCreateWithFlags(&s->side, cudaStreamNonBlocking) != cudaSuccess ||
                cudaEventCreateWithFlags(&s->ev_end, cudaEventDisableTiming) != cudaSuccess ||
                cudaEventCreateWithFlags(&s->ev_done, cudaEventDisableTiming) != cudaSuccess)) {
@@ -516,6 +584,9 @@ bool alloc(int n_layers, int n_embd, int n_exp, int lo, int exact_floor, float e
     cudaMemcpy(s->live, live.data(), live.size() * sizeof(int), cudaMemcpyHostToDevice);
     s->logged.assign((size_t) s->Nsd, 0);
     s->resets_seen.assign((size_t) s->Nsd, 0);
+    if (s->cad_on)   // S13 start line (DS4_LEARN_TIMING=1): the decode stream's priority and the frozen leaders' cadence
+        std::fprintf(stderr, "ds4: S13 learner timing: on (DS4_LEARN_TIMING): decode stream at the greatest priority, frozen leaders train every "
+                             "%d, %d or %d windows\n", kLeaderEvery, 2 * kLeaderEvery, kCadMax);
     g_la = s;
     char buf[160];
     std::snprintf(buf, sizeof buf, "%d layers, %d experts, %zu MiB of VRAM", n_layers, n_exp, s->bytes >> 20);
@@ -607,6 +678,7 @@ void post_launch(cudaStream_t cs, int n, const unsigned char* mask) {
     a.rk = s.rk; a.thr = s.thr; a.g = s.g; a.du = s.du; a.act = s.act; a.tstep = s.tstep;
     a.steps = s.steps; a.live = s.live; a.lead = s.lead; a.frozen = s.frozen; a.reset = s.reset; a.tick = s.tick;
     a.cnt = s.cnt; a.nwin = s.nwin; a.rinfo = s.rinfo;
+    a.cad = s.cad; a.cad_base = s.cad_base; a.ntr = s.ntr; a.cad_on = s.cad_on ? 1 : 0;
     for (int i = 0; i < kNd; ++i) a.dist[i] = kDist[i];
     a.L = s.L; a.H = s.H; a.lo = s.lo; a.n = n; a.Nd = kNd; a.Nsd = s.Nsd; a.Nset = s.Nset;
     a.exact_w = s.exact_w; a.flo = s.flo; a.mask = mask; a.E = s.E;
@@ -620,6 +692,7 @@ void post_launch(cudaStream_t cs, int n, const unsigned char* mask) {
     strata_ds4_launch(la_b_reinit_k, dim3(160, s.Nsd), 256, 0, sd_s, a);
     cudaEventRecord(s.ev_done, sd_s);
     s.pending = true;
+    if (++s.posts % 1024 == 0) s.say = true;   // S13: the 1024-window line (report() prints it)
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -710,6 +783,16 @@ std::string report() {
     char wbuf[200];
     std::snprintf(wbuf, sizeof wbuf, "ds4: look-ahead learner: the main stream found the batch pending in %llu of %llu windows\n",
                   s.win_waited, s.win_pending);
+    if (s.cad_on && s.say) {   // S13: the 1024-window line (due at each 1024th batch; read_state above waited for the batch, so the counters are current)
+        unsigned long long ntr[2] = {0, 0};
+        if (cudaMemcpy(ntr, s.ntr, sizeof ntr, cudaMemcpyDeviceToHost) != cudaSuccess) (void) cudaGetLastError();
+        char tbuf[256];
+        std::snprintf(tbuf, sizeof tbuf,
+                      "ds4: look-ahead learner timing: %llu windows, %llu sets trained, %llu frozen-leader windows held back by the cadence "
+                      "(DS4_LEARN_TIMING)\n", s.posts, ntr[0], ntr[1]);
+        s.say = false;
+        out += tbuf;
+    }
     return out + wbuf;
 }
 
