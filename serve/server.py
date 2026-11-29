@@ -1018,6 +1018,49 @@ def parse_stage_in_flight_sample(line: str) -> dict | None:
     return {"elapsed_us": elapsed_us, "in_flight_us": in_flight_us}
 
 
+# S14 (docs/S14-ds.md): a request may declare how strict its stand-ins are, with an explicit field and nothing else (the server and the engine never
+# read it from the prompt): "strata_standin": {"floor": 0..9, "budget_mult": 0..8}.  The engine's own ceilings (STRATA_REQ_STANDIN_MIN_FLOOR,
+# STRATA_REQ_STANDIN_MAX_MULT) decide how loose it may really get and say so on stderr; these two are the absolute range of the engine's parser.
+STANDIN_FLOOR_MAX = 9
+STANDIN_MULT_MAX = 8.0
+STANDIN_FIELDS = ("floor", "budget_mult")
+
+
+def standin_request(sampling) -> tuple[dict | None, list[str]]:
+    """The request's "strata_standin" object checked: ({"floor": int, "budget_mult": float} with only the fields given and valid, or None when
+    there is nothing to send), and one sentence per field that was dropped or moved into the absolute range.  Absent field: (None, []).
+    A value of the wrong type is dropped (the engine's own setting stays), never guessed; a number outside the range is clamped."""
+    req = (sampling or {}).get("strata_standin")
+    if req is None:
+        return None, []
+    if not isinstance(req, dict):
+        return None, ["strata_standin must be an object like {\"floor\": 3, \"budget_mult\": 2.0}: ignored"]
+    out: dict = {}
+    notes: list[str] = []
+    for key in req:
+        if key not in STANDIN_FIELDS:
+            notes.append(f"strata_standin.{key} is not a known field ({', '.join(STANDIN_FIELDS)}): ignored")
+    floor = req.get("floor")
+    if floor is not None:
+        if isinstance(floor, int) and not isinstance(floor, bool):
+            clamped = max(0, min(STANDIN_FLOOR_MAX, floor))
+            if clamped != floor:
+                notes.append(f"strata_standin.floor {floor} is outside 0..{STANDIN_FLOOR_MAX}: using {clamped}")
+            out["floor"] = clamped
+        else:
+            notes.append(f"strata_standin.floor {floor!r} is not a whole number: ignored")
+    mult = req.get("budget_mult")
+    if mult is not None:
+        if isinstance(mult, (int, float)) and not isinstance(mult, bool) and math.isfinite(float(mult)):
+            clamped_m = max(0.0, min(STANDIN_MULT_MAX, float(mult)))
+            if clamped_m != float(mult):
+                notes.append(f"strata_standin.budget_mult {mult} is outside 0..{STANDIN_MULT_MAX:g}: using {clamped_m:g}")
+            out["budget_mult"] = clamped_m
+        else:
+            notes.append(f"strata_standin.budget_mult {mult!r} is not a finite number: ignored")
+    return (out or None), notes
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1538,6 +1581,18 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
+        # S14: "strata_standin" = {"floor": N, "budget_mult": F}: this request's own stand-in strictness (docs/S14-ds.md).  The engine bounds it by
+        # its ceilings and logs it; absent = no key at all, so the request is exactly today's.
+        standin, standin_notes = standin_request(sampling)
+        for note in standin_notes:
+            print(f"[strata] {note}", flush=True)
+        if standin:
+            if "floor" in standin:
+                keys += f" standin_floor={standin['floor']}"
+            if "budget_mult" in standin:
+                keys += f" standin_mult={standin['budget_mult']!r}"
+            print(f"[strata] this request asks for its own stand-in strictness: {standin}; the engine's ceilings decide how far it goes "
+                  "(its log line says what it ran with), and the learners do not train on it", flush=True)
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -6415,6 +6470,9 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        asked_standin = standin_request(sampling)[0]
+        if asked_standin:
+            done["strata_standin"] = asked_standin      # S14: what the request asked (after the range check); the engine's log says what it ran with
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if rejected:
@@ -6911,6 +6969,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
+            if x.get("strata_standin"):
+                last["strata_standin"] = x["strata_standin"]     # S14: only when the request declared its own stand-in strictness
             yield last
     if not answered_done and not cancel.is_set():
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
@@ -6976,6 +7036,8 @@ def openai_collect(chunks) -> dict:
         out["timings"] = last["timings"]
     if last.get("strata_rejected_tool_calls"):
         out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
+    if last.get("strata_standin"):
+        out["strata_standin"] = last["strata_standin"]
     return out
 
 

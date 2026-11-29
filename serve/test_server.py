@@ -1659,6 +1659,27 @@ class SamplingKeys(unittest.TestCase):
         for absent in ({}, {"strata_checkpoint": True}, {"strata_checkpoint": 0}, {"cache_prompt": False}):
             self.assertNotIn("ckpt=0", self.keys(**absent), absent)
 
+    def test_standin_strictness_keys(self):
+        """S14: "strata_standin" is the only way a request declares its stand-in strictness; absent = no key; bad types are dropped."""
+        k = self.keys(temperature=0, strata_standin={"floor": 2, "budget_mult": 2})
+        self.assertIn("standin_floor=2", k)
+        self.assertIn("standin_mult=2.0", k)
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0}),
+                         StrataEngine.sampling_keys({"temperature": 0, "strata_standin": None}))
+        for absent in ({}, {"strata_standin": {}}, {"strata_standin": "loose"}, {"strata_standin": [3]}):
+            self.assertFalse([x for x in self.keys(**absent) if x.startswith("standin_")], absent)
+        # out of range: clamped into the engine's absolute range; wrong types: dropped
+        k = self.keys(strata_standin={"floor": -4, "budget_mult": 99})
+        self.assertIn("standin_floor=0", k)
+        self.assertIn("standin_mult=8.0", k)
+        self.assertIn("standin_floor=9", self.keys(strata_standin={"floor": 40}))
+        for bad in (True, 1.5, "2", None):
+            self.assertFalse([x for x in self.keys(strata_standin={"floor": bad}) if x.startswith("standin_floor=")], bad)
+        for bad in (True, "2", float("nan"), float("inf"), None):
+            self.assertFalse([x for x in self.keys(strata_standin={"budget_mult": bad}) if x.startswith("standin_mult=")], bad)
+        # nothing but the field decides: other request fields (a stop list that says "strict") add no key
+        self.assertFalse([x for x in self.keys(temperature=0, stop=["strict"]) if x.startswith("standin_")])
+
     def test_penalty_window(self):
         self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
         self.assertIn("penalty_last_n=4096", self.keys(repetition_penalty=1.1, penalty_last_n=4096))

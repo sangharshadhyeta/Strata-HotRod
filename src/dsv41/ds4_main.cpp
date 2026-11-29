@@ -31,6 +31,7 @@
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
 #include "ds4_io_selftest.hpp"
+#include "ds4_standin_req.hpp"   // S14: a request's own stand-in strictness
 #include "ds4_tune_selftest.hpp"
 
 #include <algorithm>
@@ -296,6 +297,10 @@ struct Req {
                             // tools): the state at N is kept as a checkpoint, so another agent behind the same start
                             // goes back to it instead of reading it again
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
+    // S14: standin_floor=N / standin_mult=F: this request's stand-in strictness (the first rank a stand-in may replace; a factor on the budget),
+    // bounded by STRATA_REQ_STANDIN_MIN_FLOOR / _MAX_MULT; absent = the engine's own (today's behaviour).  Never read from the prompt.
+    int standin_floor = strata::ds4::standin_req::kAbsent;
+    float standin_mult = strata::ds4::standin_req::kMultAbsent;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -428,6 +433,15 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "dspark_conf") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "pin") r.pin = std::atoll(v.c_str());
         else if (k == "dspark_cum" || k == "spec_cum") r.cum = std::strtof(v.c_str(), nullptr);
+        else if (k == "standin_floor") {   // (S14: a value that is not a whole number leaves the engine's own setting, and says so)
+            int f = 0;
+            if (strata::ds4::standin_req::parse_int(v, 0, 1000000, f)) r.standin_floor = f;
+            else std::fprintf(stderr, "ds4: request: standin_floor '%s' is not a whole number of 0 or more: ignored (the engine's own setting)\n", v.c_str());
+        } else if (k == "standin_mult") {
+            float m = 0.0f;
+            if (strata::ds4::standin_req::parse_real(v, m) && m >= 0.0f) r.standin_mult = m;
+            else std::fprintf(stderr, "ds4: request: standin_mult '%s' is not a number of 0 or more: ignored (the engine's own setting)\n", v.c_str());
+        }
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
@@ -777,6 +791,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         const double t0 = now_ms();
         m.request_begin();   // (the auto RAM store's learning: the available RAM at this request's start)
+        // S14: this request's own stand-in strictness, put back at the end of this iteration whichever way it ends (a continue, a break, a
+        // return from the request's code); no key = no change at all
+        struct StandinReqGuard {
+            strata::ds4::Model& model;
+            bool on;
+            ~StandinReqGuard() {
+                if (on) model.request_standin_end();
+            }
+        } standin_guard{m, m.request_standin_begin(r.standin_floor, r.standin_mult)};
         std::vector<Pic> pics;
         {
             std::string e;
@@ -1485,6 +1508,10 @@ int main(int argc, char** argv) {
     if (const char* st = std::getenv("DS4_IO_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (FILE-READ: the read path, its counters and the DS4_IO_CPUS planner on a scratch file; =2 ends here)
         const bool pass = strata::ds4::io_selftest();
         if (std::atoi(st) >= 2) return pass ? 0 : 1;
+    }
+    if (const char* sq = std::getenv("DS4_STANDIN_REQ_SELFTEST"); sq != nullptr && std::atoi(sq) != 0) {   // (S14: the request strictness's pure parts; =2 ends here)
+        const bool pass = strata::ds4::standin_req::selftest();
+        if (std::atoi(sq) >= 2) return pass ? 0 : 1;
     }
     if (const char* st = std::getenv("DS4_TUNE_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (Q6: the tuner's and the learner's statistics on built-in examples; =2 ends here)
         const bool pass = strata::ds4::tune_selftest();

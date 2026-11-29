@@ -31,6 +31,7 @@
 #include "ds4_layer_rule.hpp"
 #include "ds4_subfit.hpp"
 #include "ds4_standin_pool.hpp"
+#include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
@@ -1624,6 +1625,14 @@ struct Model::Impl {
     float tune_b = -1.0f;
     int64_t tune_last_pos = -1;
     long long tune_toks = 0;
+    // S14 (ds4_standin_req.hpp): a request that declared its stand-in strictness (standin_floor / standin_mult).  req_loose: the device block
+    // holds the request's floor and budget (request_standin_begin .. _end); while it is set the decode steps do NOT train the budget's tuner,
+    // the pair learner, the substitute fit or the mask learner (a request of another strictness is not a sample of the default's).
+    // req_ses holds the default block to put back; req_off0 / req_tak0 the stand-ins' counters at the request's start (its own delta line).
+    bool req_loose = false;
+    standin_req::Session req_ses;
+    standin_req::Applied req_applied;
+    unsigned long long req_off0[kPicks] = {}, req_tak0[kPicks] = {};
     bool ws_on = false;        // Q7: STRATA_ROUTE_WMAX or STRATA_ROUTE_MAXRANK set (the stand-ins' counters are reported every 1024 decode steps)
     long long ws_steps = 0;
     LowRank lr;                // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped routed experts and their skip counts
@@ -2300,6 +2309,73 @@ struct Model::Impl {
         std::fflush(dump_s);
     }
 
+    // S14: a request's own stand-in strictness (its standin_floor / standin_mult keys; ds4_standin_req.hpp).  Between a successful begin and the
+    // end the device block holds the request's floor and budget (the decode kernels read both from it), and req_loose keeps every learner from
+    // training on the request's tokens.  Only the decode block changes: the prompt chunks' STRATA_PREFILL_STANDIN rule and the read-ahead's
+    // host copies (standin_floor, standin_budget) stay the engine's own.  The engine takes one command at a time, so no two requests share it.
+    bool request_standin_begin(int floor_asked, float mult_asked) {
+        if (floor_asked == standin_req::kAbsent && mult_asked == standin_req::kMultAbsent) return false;   // (no key: nothing is touched)
+        if (req_loose) request_standin_end();   // (a begin without the last one's end: the default comes back first)
+        if (d_standin == nullptr) {
+            std::fprintf(stderr, "ds4: request: stand-in strictness asked (floor %d, budget factor %g) but the stand-ins are off: ignored\n",
+                         floor_asked, (double) mult_asked);
+            return false;
+        }
+        const standin_req::Limits lim = standin_req::limits_from_env(standin_floor);
+        standin_req::Asked ask;
+        ask.floor = floor_asked;
+        ask.mult = mult_asked;
+        std::string note;
+        const standin_req::Applied a = standin_req::resolve(ask, lim, &note);
+        if (!note.empty()) std::fprintf(stderr, "ds4: request: stand-in strictness clamped: %s\n", note.c_str());
+        if (!a.active) {
+            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting (floor %d, budget x1)\n", lim.def_floor);
+            return false;
+        }
+        standin_req::Block cur;
+        cur.floor = standin_floor;
+        cur.budget = tune_b >= 0.0f ? tune_b : standin_budget;   // (the budget the device block holds now: the tuner's last, or the setting's)
+        const standin_req::Block run = req_ses.begin(a, cur);
+        cudaSetDevice(devs[(size_t) L[0].dev].id);
+        Standin snap{};
+        const bool got = cudaMemcpy(&snap, d_standin, sizeof snap, cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (!got || cudaMemcpy(&d_standin->floor, &run.floor, sizeof run.floor, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(&d_standin->budget, &run.budget, sizeof run.budget, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            const standin_req::Block back = req_ses.end();   // (the block may be half written: the default goes back, best effort)
+            if (cudaMemcpy(&d_standin->floor, &back.floor, sizeof back.floor, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(&d_standin->budget, &back.budget, sizeof back.budget, cudaMemcpyHostToDevice) != cudaSuccess)
+                (void) cudaGetLastError();
+            std::fprintf(stderr, "ds4: request: stand-in strictness: the device block could not be written; the request runs at the engine's own setting\n");
+            return false;
+        }
+        for (int r = 0; r < kPicks; ++r) {
+            req_off0[r] = snap.offered[r];
+            req_tak0[r] = snap.taken[r];
+        }
+        tune_b = run.budget;   // (the mirror of the device block, so the tuner's next write is seen as a change)
+        req_applied = a;
+        req_loose = true;
+        std::fprintf(stderr, "ds4: request: %s; the budget's tuner, the pair learner, the substitute fit and the mask learner do not train on this request\n",
+                     standin_req::describe(a, lim).c_str());
+        return true;
+    }
+    void request_standin_end() {
+        if (!req_loose) return;
+        const standin_req::Block back = req_ses.end();
+        req_loose = false;
+        if (d_standin == nullptr) return;
+        cudaSetDevice(devs[(size_t) L[0].dev].id);
+        if (cudaMemcpy(&d_standin->floor, &back.floor, sizeof back.floor, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(&d_standin->budget, &back.budget, sizeof back.budget, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting could not be written back\n");
+            return;
+        }
+        tune_b = back.budget;
+        std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting is back (floor %d, budget %.4f)\n", back.floor, (double) back.budget);
+    }
+
     // a request's end: the HotRod features report and save what they have so far (the counters are cumulative and
     // stay; the destructor reports the same at a clean shutdown, which a server's kill never reaches)
     void request_end(int64_t generated) {
@@ -2314,6 +2390,14 @@ struct Model::Impl {
                 for (int r = 0; r < kPicks; ++r)
                     if (h.offered[r] > 0) line += " " + std::to_string(r) + ": " + std::to_string(h.taken[r]) + " / " + std::to_string(h.offered[r]);
                 std::fprintf(stderr, "%s\n", line.c_str());
+                if (req_loose) {   // S14: this request's own counts (the line above is cumulative)
+                    std::string rl = "ds4: request: stand-ins at this request's strictness (floor " + std::to_string(req_applied.floor) + ", budget x" +
+                                     std::to_string(req_applied.mult) + "; rank: taken / offered, this request only):";
+                    for (int r = 0; r < kPicks; ++r)
+                        if (h.offered[r] > req_off0[r])
+                            rl += " " + std::to_string(r) + ": " + std::to_string(h.taken[r] - req_tak0[r]) + " / " + std::to_string(h.offered[r] - req_off0[r]);
+                    std::fprintf(stderr, "%s\n", rl.c_str());
+                }
             }
             if (fr_on) {
                 std::fprintf(stderr, "ds4: request: stand-ins: %lld decode tokens took them, %lld re-checked exactly, %lld of those changed the top token; stop re-checks %lld (%lld kept, %lld continued)\n",
@@ -2335,7 +2419,7 @@ struct Model::Impl {
             if (bal_on) bal_print();
             if (tune_on) {
                 std::fprintf(stderr, "ds4: request: the budget's search: %s\n", tune.stats().c_str());
-                tune.learn_request();   // (Q7: this request's size class learns now, so the file holds it; a no-op when classes are off)
+                if (!req_loose) tune.learn_request();   // (Q7: this request's size class learns now, so the file holds it; a no-op when classes are off; S14: not a request of its own strictness)
                 if (tune.classes()) std::fprintf(stderr, "ds4: request: %s\n", tune.class_line().c_str());
                 if (!tune.save(tune_path)) std::fprintf(stderr, "ds4: stand-ins: %s not written\n", tune_path.c_str());
             }
@@ -13685,7 +13769,7 @@ struct Model::Impl {
         struct MlEnd {   // (DS4_MASK=learn: the token's end, whichever way the step ends)
             Impl* m;
             ~MlEnd() {
-                if (m->mask_learn_on) m->ml_end();
+                if (m->mask_learn_on && !m->req_loose) m->ml_end();
             }
         } mle{this};
         if (bal_on && ++bal_toks % kBalRound == 0 && !bal_round(err)) return false;   // (DS4_STANDIN_BALANCE: between tokens)
@@ -13693,7 +13777,10 @@ struct Model::Impl {
         const double t_step = now_ms();
         bool rc = false, flipped = false, explore_cut = false;
         float gap = 0.0f, rk = 0.0f;
-        if (tune_on) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
+        const bool tu = tune_on && !req_loose;   // S14: a request of its own strictness does not train the budget's tuner (and runs at its own budget)
+        const bool mlr = mask_learn_on && !req_loose;   // (S14: nor the mask learner)
+        const bool lrn_ok = learn_on && !req_loose;     // (S14: nor the pair learner / the substitute fit)
+        if (tu) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
             if (p0 != tune_last_pos) tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
             const float b = tune.budget_for_next_token();
             fr_k = tune.k();
@@ -13708,6 +13795,7 @@ struct Model::Impl {
         // the tuner's report of this token (its wall time with a re-run, the re-check and its verdict), whichever way the step ends
         struct Report {
             Impl* m;
+            const bool tu;
             const double& t0;
             const bool& rc;
             const float& gap;
@@ -13723,15 +13811,15 @@ struct Model::Impl {
                         std::fprintf(stderr, "ds4: stand-ins: %lld decode steps: picks kept exact by the weight floor %llu, stand-ins refused by the rank gate %llu\n",
                                      m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
                 }
-                if (!m->tune_on) return;
+                if (!tu) return;
                 m->tune_last_pos = m->pos;
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);
             }
-        } report{this, t_step, rc, gap, rk, flipped, explore_cut};
+        } report{this, tu, t_step, rc, gap, rk, flipped, explore_cut};
         // (the record needs no reset: this pass's router writes every trunk layer's entry - its first stand-in, or -1 - 6 Nov review)
         if (sf_on && ++sf_windows % ds4sf::kReportEvery == 0) subfit_report();
-        if (learn_on) learn_pass = 1;   // this pass keeps each layer's per-slot down outputs in its own slice (gg::moe_part_override)
+        if (lrn_ok) learn_pass = 1;   // this pass keeps each layer's per-slot down outputs in its own slice (gg::moe_part_override)
         const bool fwd1 = forward(&token, 1, 1, err);
         learn_pass = 0;
         if (!fwd1) return false;
@@ -13768,11 +13856,11 @@ struct Model::Impl {
         if (gap >= fr_k * risk && !stop_tok) {
             // Q6 (STRATA_FRAGILE_EXPLORE_EVERY, opt-in): every n-th such token with gap / risk in [k, 8k) is re-checked anyway, so the ring
             // sees flips above k too (1757a7d3f); the tuner counts it as an explore cut
-            if (tune_on && tune.explore_due(gap, risk)) {
+            if (tu && tune.explore_due(gap, risk)) {
                 explore_cut = true;
             } else {
-                if (tune_on) tune.note_skipped();   // (the k gate: it took stand-ins, its gap is not a close call)
-                if (mask_learn_on && ++ml_nrc % kMlSampleEvery == 0) ml_sample();
+                if (tu) tune.note_skipped();   // (the k gate: it took stand-ins, its gap is not a close call)
+                if (mlr && ++ml_nrc % kMlSampleEvery == 0) ml_sample();
                 study_quiet();
                 return true;
             }
@@ -13781,12 +13869,12 @@ struct Model::Impl {
         const int before = (int) t2[2];
         int lil = -1, le = -1, ls = -1;   // (DS4_STANDIN_LEARN: this token's sample, when the record has a stand-in)
         std::string lerr;
-        const bool lrn = learn_on && learn_prepare(lil, le, ls, lerr);
+        const bool lrn = lrn_ok && learn_prepare(lil, le, ls, lerr);
         if (!lerr.empty()) {
             err = lerr;
             return false;
         }
-        if (mask_learn_on) {   // DS4_MASK=learn: the first pass's logits, kept before the exact run overwrites them
+        if (mlr) {   // DS4_MASK=learn: the first pass's logits, kept before the exact run overwrites them
             cudaSetDevice(hd.id);
             CK(cudaMemcpyAsync(d_logit0, hd.logits, sizeof(float) * (size_t) g.vocab, cudaMemcpyDeviceToDevice, hd.st));
             CK(cudaStreamSynchronize(hd.st));
@@ -13811,7 +13899,7 @@ struct Model::Impl {
         flipped = (int) t2[2] != before;
         fr_flips += flipped;
         // 9 Nov: a control re-check - the exact pass once more; the two exact top tokens differ only by noise (the k evidence's floor)
-        if (tune_on && tune.control_due()) {
+        if (tu && tune.control_due()) {
             const int exact1 = (int) t2[2];
             pos = p0;
             toks.resize((size_t) p0);
@@ -13831,7 +13919,7 @@ struct Model::Impl {
             ++fr_stop_checks;
             fr_stop_kept += !flipped;
         }
-        if (mask_learn_on) ml_recheck(flipped);
+        if (mlr) ml_recheck(flipped);
         // the re-check study: this token was a close call (and flipped or not)
         ++fr_pc[fr_prev][1];
         fr_pf[fr_prev] += flipped;
@@ -15579,7 +15667,7 @@ struct Model::Impl {
             // (the share follows the evidence: every (kMlControlEvery / 2)-th while the "without" side has fewer than kMlMinSide re-checks -
             // halved every kMlDecayEvery tokens, at 1 in 8 it stayed under kMlMinSide on Qwen's twin, 7 Nov, and p never moved)
             const long long every = ml_ns < kMlMinSide ? kMlControlEvery / 2 : kMlControlEvery;
-            const bool ctl = T == 1 && mask_learn_on && !standin_bypass && ++ml_ctrl_n % every == 0;
+            const bool ctl = T == 1 && mask_learn_on && !req_loose && !standin_bypass && ++ml_ctrl_n % every == 0;
             if (ctl) ++ml_ctrl_req;
             if (*ml_ctrl_h != (ctl ? 1 : 0)) {   // (written only on a change, and after the trunk stream is idle: the previous step's route kernels read it)
                 cudaSetDevice(devs[(size_t) L[0].dev].id);
@@ -16258,8 +16346,8 @@ struct Model::Impl {
                 }
             }
             const RouteMask rmp = route_mask_of(l);   // (DS4_MASK: the trunk layer's mask; none when off)
-            const bool lrn = learn_on && T == 1 && !l.mtp && !standin_bypass;   // (DS4_STANDIN_LEARN: the layer's pair table and record)
-            const bool mlv = mask_learn_on && T == 1 && !l.mtp && !standin_bypass;   // (DS4_MASK=learn: this layer's replaced picks)
+            const bool lrn = learn_on && !req_loose && T == 1 && !l.mtp && !standin_bypass;   // (DS4_STANDIN_LEARN: the layer's pair table and record)
+            const bool mlv = mask_learn_on && !req_loose && T == 1 && !l.mtp && !standin_bypass;   // (DS4_MASK=learn: this layer's replaced picks)
             SubfitRoute sfr;   // Q1 (DS4_SUBFIT): the first pass banks its layer input; the apply reads the fit table and writes the picks' slots
             if (lrn && sf_on) {
                 if (learn_pass == 1) sfr.xbank = d_sf_xs + (size_t) l.il * g.dim;
@@ -16912,6 +17000,8 @@ void Model::save_profile() const { p_->save_profile(); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::request_end(int64_t generated) { p_->request_end(generated); }
 void Model::request_begin() { p_->request_begin(); }
+bool Model::request_standin_begin(int floor_asked, float mult_asked) { return p_->request_standin_begin(floor_asked, mult_asked); }
+void Model::request_standin_end() { p_->request_standin_end(); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)
