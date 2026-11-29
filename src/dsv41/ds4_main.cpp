@@ -850,7 +850,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          r.ids.size(), c, from, (int) continued, (int) took, (long long) m.pos(), cps.c_str());
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
-        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
+        // (not prompt + max_new > context: a max_new near LLONG_MAX overflows that sum, goes negative and passes the check)
+        if (std::max(0LL, r.max_new) > (long long) m.max_context() - (long long) r.ids.size()) {
             std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
                         r.max_new, (long long) m.max_context());
             std::fflush(stdout);
