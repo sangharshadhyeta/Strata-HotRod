@@ -646,6 +646,13 @@ struct CombArgs {
     // -1: nothing) to learn_dst - the flip re-check's y_e, the copy standin_capture made in a launch of its own
     const int* learn_sel;
     float* learn_dst;
+    // Q1 (DS4_SUBFIT, decode token only, null: none): slot [8] the pick's fit slot (-1 none), z [r] the layer's features, B [slots][n_embd][r]
+    // fp16, c [slots].  A pick with a slot takes y = c y_s + B z in place of its raw part (before its routing weight); the others are untouched.
+    const int* sf_slot;
+    const float* sf_z;
+    const unsigned short* sf_B;
+    const float* sf_c;
+    int sf_r;
 };
 // grid (n_embd / 128, T): each token's outputs - the experts in plan order (an expert off the device adds 0), then
 // the CPU lane's part and the shared expert's (x3's combine)
@@ -660,6 +667,16 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     for (int i = 0; i < a.k; ++i) {
         const int e = t * 8 + i;
         p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+    }
+    if (a.sf_slot != nullptr && t == 0) {   // Q1: uniform branch; null (every other caller) leaves p exactly as it was
+        for (int i = 0; i < a.k; ++i) {
+            const int sl = a.sf_slot[i];
+            if (sl < 0 || a.plan_ptr[i] == 0ull) continue;
+            const unsigned short* b = a.sf_B + ((size_t) sl * a.n_embd + r) * a.sf_r;
+            float v = 0.0f;
+            for (int m = 0; m < a.sf_r; ++m) v += __half2float(__ushort_as_half(b[m])) * a.sf_z[m];
+            p[i] = a.sf_c[sl] * p[i] + v;
+        }
     }
     a.out[(size_t) t * a.out_stride + r] =
         combine(a.plan_w + t * 8, p, a.k,
@@ -1433,6 +1450,25 @@ void moe_learn_tap(const int* sel, float* dst) {
     g_learn_sel = sel;
     g_learn_dst = dst;
 }
+static thread_local const int* g_sf_slot = nullptr;   // (moe_subfit)
+static thread_local const float* g_sf_z = nullptr;
+static thread_local const unsigned short* g_sf_B = nullptr;
+static thread_local const float* g_sf_c = nullptr;
+static thread_local int g_sf_r = 0;
+void moe_subfit(const int* slot, const float* z, const unsigned short* B, const float* c, int r) {
+    g_sf_slot = slot;
+    g_sf_z = z;
+    g_sf_B = B;
+    g_sf_c = c;
+    g_sf_r = r;
+}
+bool moe_subfit_ok() {
+#if defined(STRATA_METAL)
+    return false;   // (the Metal route and combine have no fit: the learner refuses)
+#else
+    return true;
+#endif
+}
 bool moe_learn_tap_ok() {
 #if defined(STRATA_METAL)
     return false;   // (the Metal combine has no tap: the separate capture stays)
@@ -1483,6 +1519,11 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.n_embd = a.n_embd;
     c.learn_sel = g_learn_sel;
     c.learn_dst = g_learn_dst;
+    c.sf_slot = g_sf_slot;
+    c.sf_z = g_sf_z;
+    c.sf_B = g_sf_B;
+    c.sf_c = g_sf_c;
+    c.sf_r = g_sf_r;
 #if defined(STRATA_METAL)
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, 1, c.k, c.n_embd))

@@ -84,6 +84,10 @@ void moe_part_override(float* p);
 /// moe_learn_tap_ok(): false where the combine cannot carry it (Metal) - the caller then keeps standin_capture.
 void moe_learn_tap(const int* sel, float* dst);
 bool moe_learn_tap_ok();
+/// Q1 (DS4_SUBFIT): the next moe_down's combine corrects the picks whose slot[i] >= 0: raw part = c[slot] part + B[slot] z (B fp16 [slots][n_embd][r]).
+/// moe_subfit(nullptr, ...) clears it.  moe_subfit_ok(): false where the combine cannot carry it (Metal).
+void moe_subfit(const int* slot, const float* z, const unsigned short* B, const float* c, int r);
+bool moe_subfit_ok();
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s);

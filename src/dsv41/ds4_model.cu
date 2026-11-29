@@ -29,6 +29,7 @@
 #include "ds4_timeline.hpp"
 #include "ds4_standin_tune.hpp"
 #include "ds4_layer_rule.hpp"
+#include "ds4_subfit.hpp"
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -1673,6 +1674,20 @@ struct Model::Impl {
     std::vector<int> learn_count;                          // the pairs held per layer
     uint64_t learn_tick = 0;
     long long learn_samples_req = 0;
+    // Q1 DS4_SUBFIT (opt-in; unset: as now; docs/Q1-ds.md): the per-pair fit of a stand-in's output.  The learner (ds4_subfit.hpp) takes the
+    // flip re-check's samples (x, y_s, y_e) beside the scalar learner's and fits y = c y_s + B (A x) per pair, held out; the route reads each
+    // pair's fit slot from d_sf_lut and the combine applies it.  =observe: learns and reports, applies nothing (also when the scalar learner observes).
+    bool sf_on = false, sf_apply = false, sf_save_ok = true;
+    std::unique_ptr<ds4sf::Learner> sf;
+    int16_t* d_sf_lut = nullptr;       // [nl][n][n] device: the pair's fit slot, -1 none
+    uint16_t* d_sf_A = nullptr;        // [nl][r][D] fp16 features
+    uint16_t* d_sf_B = nullptr;        // [slots][D][r] fp16
+    float* d_sf_c = nullptr;           // [slots]
+    float* d_sf_z = nullptr;           // [r] the layer's features of the token
+    int* d_sf_slot = nullptr;          // [nl][kPicks] the route's fit slot per pick (the combine reads it)
+    float* d_sf_xs = nullptr;          // [nl][D] the first pass's layer input (the route copies it)
+    unsigned long long* d_sf_cnt = nullptr;   // [1] picks corrected
+    long long sf_windows = 0, sf_cnt_seen = 0, sf_writes = 0;
     // DS4_STANDIN_BALANCE=1 (opt-in; needs DS4_STANDIN_LEARN; unset: as now): the stand-in or the swap is decided per (layer, e). A pair's error
     // err(l,e,s) = sqrt((ee - 2 c num + c^2 den) / ee) of the corrected stand-in (the pair's decayed sums), -1 until the pair is ready; the kernel
     // exposes a stand-in by it (d_pair_err [nl][n][n]). Every kBalRound decode tokens (bal_round, between tokens): value = use(e) x best(e), best
@@ -5032,7 +5047,9 @@ struct Model::Impl {
                 d_top2 = nullptr;
             }
         }
+        subfit_selftest_once();    // (DS4_SUBFIT_SELFTEST: pure host)
         if (fr_on) learn_init();   // (DS4_STANDIN_LEARN: the flip re-check gives its samples)
+        subfit_init();             // (DS4_SUBFIT: needs the learner)
         bal_init();                // (DS4_STANDIN_BALANCE: needs the learner)
     }
     // ---- S11 / S12: which launch fusions are on (one start line), the saved-launch counters and their report line
@@ -13075,6 +13092,7 @@ struct Model::Impl {
         d_pair_c = d_pair_err = nullptr;
         learn_on = false;
         bal_on = false;
+        subfit_free();
     }
     // the layer's down outputs of the stand-in pass (1) or the re-run (2): the record's slot (pass 1) or d_want's, copied to d_ys / d_ye
     void learn_capture(int il, cudaStream_t s) {
@@ -13157,6 +13175,8 @@ struct Model::Impl {
             ++learn_count[(size_t) il];
         }
         LearnPair& p = it->second;
+        const double c_today = (!learn_observe && p.n >= kLearnReady) ? (double) p.c : 1.0;   // (the scale the route used for this pair)
+        subfit_sample(il, e, s, ys, ye, c_today);   // (DS4_SUBFIT: the same sample, with the layer input)
         p.num = 0.98 * p.num + sxy;
         p.den = 0.98 * p.den + sxx;
         p.ee = 0.98 * p.ee + syy;
@@ -13172,6 +13192,176 @@ struct Model::Impl {
             }
         }
         return true;
+    }
+    // ---- Q1 DS4_SUBFIT (see the members and docs/Q1-ds.md)
+    std::string subfit_path() const { return o.pack + "/standin-subfit.bin"; }
+    uint64_t subfit_fp() const {   // the model's shape; the file also lives in the pack's own directory
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (int v : {g.vocab, g.dim, g.nl, g.n_exp, g.k_exp, g.ff, g.heads, g.hd}) h = (h ^ (uint64_t) (uint32_t) v) * 0x100000001b3ULL;
+        return h;
+    }
+    void subfit_free() {
+        if (devs.empty() || L.empty()) return;
+        cudaSetDevice(devs[(size_t) L[0].dev].id);
+        cudaFree(d_sf_lut);
+        cudaFree(d_sf_A);
+        cudaFree(d_sf_B);
+        cudaFree(d_sf_c);
+        cudaFree(d_sf_z);
+        cudaFree(d_sf_slot);
+        cudaFree(d_sf_xs);
+        cudaFree(d_sf_cnt);
+        d_sf_lut = nullptr;
+        d_sf_A = d_sf_B = nullptr;
+        d_sf_c = d_sf_z = d_sf_xs = nullptr;
+        d_sf_slot = nullptr;
+        d_sf_cnt = nullptr;
+        sf_on = sf_apply = false;
+    }
+    // the learner's device writes (between tokens): the slots' data first, then the LUT entries that point at them; false: a device error
+    bool subfit_upload(const ds4sf::Changes& ch) {
+        if (!sf_apply || !ch.any()) return true;
+        const int D = g.dim, R = sf->config().rank, n = g.n_exp;
+        Dev& ld = devs[(size_t) L[0].dev];
+        cudaSetDevice(ld.id);
+        std::vector<int16_t> vals(ch.lut.size());
+        bool ok = true;
+        for (const ds4sf::SlotChange& sc : ch.slots) {
+            if (sc.b.empty()) continue;   // (freed: its LUT entries go to -1 below; the data is left)
+            ok = ok && cudaMemcpyAsync(d_sf_B + (size_t) sc.slot * D * R, sc.b.data(), sc.b.size() * 2, cudaMemcpyHostToDevice, ld.st) == cudaSuccess;
+            ok = ok && cudaMemcpyAsync(d_sf_c + sc.slot, &sc.c, sizeof(float), cudaMemcpyHostToDevice, ld.st) == cudaSuccess;
+        }
+        for (size_t i = 0; i < ch.lut.size(); ++i) {
+            const ds4sf::LutChange& lc = ch.lut[i];
+            vals[i] = (int16_t) lc.slot;
+            ok = ok && cudaMemcpyAsync(d_sf_lut + ((size_t) lc.layer * n + lc.e) * n + lc.s, &vals[i], sizeof(int16_t), cudaMemcpyHostToDevice, ld.st) == cudaSuccess;
+        }
+        ok = cudaStreamSynchronize(ld.st) == cudaSuccess && ok;
+        sf_writes += (long long) (ch.slots.size() + ch.lut.size());
+        if (!ok) {
+            (void) cudaGetLastError();
+            sf_apply = false;   // the table state is unknown: the route stops reading it (every pair back to today's scale)
+            std::fprintf(stderr, "ds4: subfit: a device write failed, the fits are no longer applied\n");
+        }
+        return ok;
+    }
+    void subfit_init() {
+        const char* on = std::getenv("DS4_SUBFIT");
+        if (on == nullptr || *on == 0 || std::strcmp(on, "0") == 0) return;
+        const bool obs = std::strcmp(on, "observe") == 0 || learn_observe;
+        if (!learn_on) {
+            std::fprintf(stderr, "ds4: subfit: off (it needs DS4_STANDIN_LEARN=1 or observe, and the flip re-check)\n");
+            return;
+        }
+        if (!gg::moe_subfit_ok()) {
+            std::fprintf(stderr, "ds4: subfit: off (this backend's combine cannot carry the correction)\n");
+            return;
+        }
+        for (int il = 0; il < g.nl; ++il)
+            if (L[(size_t) il].dev != L[0].dev) {
+                std::fprintf(stderr, "ds4: subfit: off (the trunk spans several GPUs; the tables live on one)\n");
+                return;
+            }
+        ds4sf::Config cfg;
+        cfg.n = g.dim;
+        cfg.n_layers = g.nl;
+        cfg.n_exp = g.n_exp;
+        cfg.rank = ds4sf::env_int(std::getenv("DS4_SUBFIT_RANK"), ds4sf::kDefRank, 1, ds4sf::kMaxRank);
+        cfg.max_pairs = ds4sf::env_int(std::getenv("DS4_SUBFIT_PAIRS"), ds4sf::kDefPairs, 1, 8192);
+        cfg.max_slots = ds4sf::env_int(std::getenv("DS4_SUBFIT_SLOTS"), ds4sf::kDefSlots, 1, ds4sf::kMaxSlots);
+        cfg.hold = ds4sf::env_int(std::getenv("DS4_SUBFIT_HOLD"), ds4sf::kDefHold, ds4sf::kMinHold, ds4sf::kMaxHold);
+        cfg.gain_fit = ds4sf::env_gain(std::getenv("DS4_SUBFIT_GAIN"), ds4sf::kGainFit);
+        cfg.gain_revoke = cfg.gain_fit - ds4sf::kGainRevokeGap;
+        cfg.fp = subfit_fp();
+        sf = std::make_unique<ds4sf::Learner>(cfg);
+        const int D = g.dim, nl = g.nl, n = g.n_exp, R = sf->config().rank, S = sf->config().max_slots;
+        const size_t lut_n = (size_t) nl * n * n;
+        cudaSetDevice(devs[(size_t) L[0].dev].id);
+        bool ok = cudaMalloc(&d_sf_xs, sizeof(float) * (size_t) nl * D) == cudaSuccess;
+        if (ok && !obs) {
+            ok = cudaMalloc(&d_sf_lut, lut_n * 2) == cudaSuccess && cudaMalloc(&d_sf_A, (size_t) nl * R * D * 2) == cudaSuccess &&
+                 cudaMalloc(&d_sf_B, (size_t) S * D * R * 2) == cudaSuccess && cudaMalloc(&d_sf_c, sizeof(float) * (size_t) S) == cudaSuccess &&
+                 cudaMalloc(&d_sf_z, sizeof(float) * (size_t) R) == cudaSuccess &&
+                 cudaMalloc(&d_sf_slot, sizeof(int) * kPicks * (size_t) nl) == cudaSuccess &&
+                 cudaMalloc(&d_sf_cnt, sizeof(unsigned long long)) == cudaSuccess && cudaMemset(d_sf_lut, 0xff, lut_n * 2) == cudaSuccess &&
+                 cudaMemset(d_sf_B, 0, (size_t) S * D * R * 2) == cudaSuccess && cudaMemset(d_sf_c, 0, sizeof(float) * (size_t) S) == cudaSuccess &&
+                 cudaMemset(d_sf_z, 0, sizeof(float) * (size_t) R) == cudaSuccess &&
+                 cudaMemset(d_sf_slot, 0xff, sizeof(int) * kPicks * (size_t) nl) == cudaSuccess &&
+                 cudaMemset(d_sf_cnt, 0, sizeof(unsigned long long)) == cudaSuccess;
+            for (int il = 0; ok && il < nl; ++il) {
+                const std::vector<uint16_t> a = sf->features_f16(il);
+                ok = cudaMemcpy(d_sf_A + (size_t) il * R * D, a.data(), a.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+        }
+        if (!ok) {
+            (void) cudaGetLastError();
+            subfit_free();
+            sf.reset();
+            std::fprintf(stderr, "ds4: subfit: off (no device memory)\n");
+            return;
+        }
+        sf_on = true;
+        sf_apply = !obs;
+        std::string err;
+        ds4sf::Changes ch;
+        size_t got = 0;
+        if (!sf->load(subfit_path(), err, ch, &got)) {
+            sf_save_ok = false;   // the file stays as it is: a refused file is never overwritten by a fresh start
+            std::fprintf(stderr, "ds4: subfit: %s refused (%s); starting empty, this run will not overwrite it\n", subfit_path().c_str(), err.c_str());
+        }
+        subfit_upload(ch);
+        const double mb = sf_apply ? (double) ((size_t) S * D * R * 2 + (size_t) nl * R * D * 2 + lut_n * 2) / 1048576.0 : 0.0;
+        std::fprintf(stderr,
+                     "ds4: subfit: on%s (rank %d, pairs %d, slots %d, hold %d, gain bar %.2f; device %.1f MB; %zu pairs loaded from %s; "
+                     "each fitted stand-in pick reads %zu KB of B and costs %d x %d MACs, the layer %d x %d MACs once)\n",
+                     sf_apply ? "" : " OBSERVE only (learns and reports, applies nothing)", R, sf->config().max_pairs, S, sf->config().hold,
+                     sf->config().gain_fit, mb, got, subfit_path().c_str(), (size_t) D * R * 2 / 1024, D, R, R, D);
+    }
+    // one sample of the flip re-check: the first pass's layer input, with y_s and y_e of the scalar learner
+    void subfit_sample(int il, int e, int s, const std::vector<float>& ys, const std::vector<float>& ye, double c_today) {
+        if (!sf_on || !sf) return;
+        const int D = g.dim;
+        Dev& ld = devs[(size_t) L[0].dev];
+        cudaSetDevice(ld.id);
+        std::vector<float> x((size_t) D);
+        if (cudaMemcpyAsync(x.data(), d_sf_xs + (size_t) il * D, sizeof(float) * (size_t) D, cudaMemcpyDeviceToHost, ld.st) != cudaSuccess ||
+            cudaStreamSynchronize(ld.st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        ds4sf::Changes ch;
+        sf->add_sample(il, e, s, x.data(), ys.data(), ye.data(), c_today, ch);
+        subfit_upload(ch);
+    }
+    void subfit_report() {
+        if (!sf_on || !sf) return;
+        unsigned long long cnt = 0;
+        if (d_sf_cnt != nullptr) {
+            cudaSetDevice(devs[(size_t) L[0].dev].id);
+            if (cudaMemcpy(&cnt, d_sf_cnt, sizeof cnt, cudaMemcpyDeviceToHost) != cudaSuccess) (void) cudaGetLastError();
+        }
+        const ds4sf::Summary sm = sf->summary();
+        std::fprintf(stderr,
+                     "ds4: subfit: %lld windows, %lld samples, pairs %zu (held-out window full %zu, fitted %zu, no slot %zu), held-out error "
+                     "before/after: ready pairs %.3f/%.3f, fitted pairs %.3f/%.3f, picks the fit changed %llu (+%lld), table writes %lld%s\n",
+                     sf_windows, sf->samples(), sm.pairs, sm.ready, sm.fitted, sm.unslotted, sm.before_ready, sm.after_ready, sm.before_fit, sm.after_fit,
+                     cnt, (long long) cnt - sf_cnt_seen, sf_writes, sf_apply ? "" : " (observe: nothing applied)");
+        sf_cnt_seen = (long long) cnt;
+    }
+    void subfit_save() const {
+        if (!sf_on || !sf || !sf_save_ok || !sf->dirty()) return;
+        std::string err;
+        if (sf->save(subfit_path(), err)) sf->clear_dirty();
+        else std::fprintf(stderr, "ds4: subfit: not saved (%s)\n", err.c_str());
+    }
+    // DS4_SUBFIT_SELFTEST=1: the fitting math on synthetic pairs, no GPU (once); =2 also ends the process
+    static void subfit_selftest_once() {
+        static bool done = false;
+        const char* st = std::getenv("DS4_SUBFIT_SELFTEST");
+        if (done || st == nullptr || std::atoi(st) == 0) return;
+        done = true;
+        const bool pass = ds4sf::selftest();
+        if (std::atoi(st) >= 2) std::exit(pass ? 0 : 1);
     }
     // ---- DS4_STANDIN_BALANCE (see the members): the device table, the host's round (bal_round, between tokens) and its report
     void bal_init() {
@@ -13387,6 +13577,7 @@ struct Model::Impl {
             }
         } report{this, t_step, rc, gap, rk, flipped};
         // (the record needs no reset: this pass's router writes every trunk layer's entry - its first stand-in, or -1 - 6 Nov review)
+        if (sf_on && ++sf_windows % ds4sf::kReportEvery == 0) subfit_report();
         if (learn_on) learn_pass = 1;   // this pass keeps each layer's per-slot down outputs in its own slice (gg::moe_part_override)
         const bool fwd1 = forward(&token, 1, 1, err);
         learn_pass = 0;
@@ -15905,6 +16096,15 @@ struct Model::Impl {
             const RouteMask rmp = route_mask_of(l);   // (DS4_MASK: the trunk layer's mask; none when off)
             const bool lrn = learn_on && T == 1 && !l.mtp && !standin_bypass;   // (DS4_STANDIN_LEARN: the layer's pair table and record)
             const bool mlv = mask_learn_on && T == 1 && !l.mtp && !standin_bypass;   // (DS4_MASK=learn: this layer's replaced picks)
+            SubfitRoute sfr;   // Q1 (DS4_SUBFIT): the first pass banks its layer input; the apply reads the fit table and writes the picks' slots
+            if (lrn && sf_on) {
+                if (learn_pass == 1) sfr.xbank = d_sf_xs + (size_t) l.il * g.dim;
+                if (sf_apply && !learn_observe) {
+                    sfr.fit = d_sf_lut + (size_t) l.il * g.n_exp * g.n_exp;
+                    sfr.slot = d_sf_slot + (size_t) l.il * kPicks;
+                    sfr.cnt = d_sf_cnt;
+                }
+            }
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           // (the flip re-check's exact re-run, standin_bypass, runs without the mask too: 6 Nov review - it was masked)
@@ -15913,7 +16113,8 @@ struct Model::Impl {
                           lrn && bal_on ? d_pair_err + (size_t) l.il * g.n_exp * g.n_exp : nullptr,   // (stand-ins: decode tokens of the trunk only)
                           mlv ? d_mev : nullptr, l.il, l.il == 0,   // (DS4_MASK=learn: the first trunk layer resets the token's list)
                           mlv ? d_mcost : nullptr, mlv ? l.il : -1,   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
-                          fuse_route_on, lrule != nullptr && lrule->sub_on() && T == 1 && !l.mtp && !standin_bypass ? lrule->budget_mult(l.il) : 1.0f);   // (DS4_LAYER_SUB)
+                          fuse_route_on, lrule != nullptr && lrule->sub_on() && T == 1 && !l.mtp && !standin_bypass ? lrule->budget_mult(l.il) : 1.0f,   // (DS4_LAYER_SUB)
+                          lrn && sf_on ? &sfr : nullptr);
             if (fuse_route_on) fuse_publish_note(lead && T == 1, lead && l.il == 0 && !l.mtp);   // (T == 1 with a request: the publish launch folded into the router's)
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
@@ -15963,8 +16164,15 @@ struct Model::Impl {
                 const bool cap2 = learn_pass == 2 && mx && !l.mtp && l.il < g.nl;
                 const bool tap = cap2 && fuse_learn_on;
                 if (tap) gg::moe_learn_tap(d_want + l.il, d_ye + (size_t) l.il * g.dim);
+                // Q1: a layer with fitted pairs computes the token's features once, and its combine corrects the picks the route marked
+                const bool sfa = sfr.slot != nullptr && mx && sf && sf->fit_count(l.il) > 0;
+                if (sfa) {
+                    subfit_z(d.x, d_sf_A + (size_t) l.il * sf->config().rank * g.dim, sfr.slot, kPicks, g.dim, sf->config().rank, d_sf_z, s);
+                    gg::moe_subfit(sfr.slot, d_sf_z, d_sf_B, d_sf_c, sf->config().rank);
+                }
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (sfa) gg::moe_subfit(nullptr, nullptr, nullptr, nullptr, 0);
                 if (tap) {
                     gg::moe_learn_tap(nullptr, nullptr);
                     fuse_learn_saved.fetch_add(1, std::memory_order_relaxed);
@@ -16389,6 +16597,7 @@ struct Model::Impl {
     void save_profile() const {
         learn_save();   // (DS4_STANDIN_LEARN: the learned pairs, with the profile after each request)
         if (lrule) lrule->save();   // (DS4_LAYER_*: the per-layer state, whole or not at all)
+        subfit_save();  // (DS4_SUBFIT: the fit's statistics, beside them)
         pl_save();      // (DS4_PLACE_BY_MISS: the counts beside the profile; it checks its own flag and --profile-readonly)
         if (o.profile.empty() || o.profile_readonly) return;   // (--profile-readonly: a test keeps the file it read)
         const std::string tmp = o.profile + ".tmp";

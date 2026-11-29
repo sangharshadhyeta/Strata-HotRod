@@ -1807,7 +1807,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             const float* __restrict__ pair_c, int* cap_rec,
                                                             const float* __restrict__ pair_err, MaskEvs* __restrict__ mev,
                                                             int mev_layer, bool mev_reset, unsigned* __restrict__ mcost,
-                                                            int mcost_layer, const PubTail pt, float budget_mult) {
+                                                            int mcost_layer, const PubTail pt, float budget_mult, const SubfitRoute sfr) {
     __shared__ float sc[1024], bs[1024];
     __shared__ float bv[32];
     __shared__ int bi[32];
@@ -1912,7 +1912,9 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         // STRATA_STANDIN_LEARN (pair_c, opt-in): a stand-in's weight is scaled by its pair's correction (1 until the pair is ready);
         // cap_rec (the learner's record of this layer's token): the first stand-in's slot, true expert and stand-in, slot -1 for none
         float csc[kPicks];
+        int sfs[kPicks];   // Q1: each pick's fit slot (-1 none)
         for (int r = 0; r < k; ++r) csc[r] = 1.0f;
+        for (int r = 0; r < kPicks; ++r) sfs[r] = -1;
         float rgap[kPicks] = {};   // DS4_SWAP_SECOND_PASS (S9): each taken stand-in's logit gap (the rank's pick minus the stand-in), for Req::gap
         int first_r = -1, first_e = -1, first_s = -1;
         if (sti != nullptr) {   // the weights stay the picks' own; the ids swap where the rule allows, nearest rank first
@@ -1935,7 +1937,11 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                     if (q < kMaskEvCap) mev->e[q] = MaskEv{mev_layer, orig[r], wk[r] * xr, 0};
                 }
                 pick[r] = cand[c++];
-                if (pair_c != nullptr) csc[r] = pair_c[(size_t) orig[r] * n + pick[r]];
+                if (pair_c != nullptr) {
+                    const int fs = sfr.fit != nullptr ? (int) sfr.fit[(size_t) orig[r] * n + pick[r]] : -1;
+                    if (fs >= 0) sfs[r] = fs;   // Q1: the fit's own scalar is applied in the combine; the weight stays the pick's
+                    else csc[r] = pair_c[(size_t) orig[r] * n + pick[r]];
+                }
                 if (first_r < 0) first_r = r, first_e = orig[r], first_s = pick[r];
                 took = 1;
                 risk += wk[r] * xr;
@@ -1956,6 +1962,14 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 sti->used[t] = 1;
                 sti->risk[t] += risk;
             }
+        }
+        if (sfr.slot != nullptr && t == 0) {   // Q1: the decode token's fit slots for the combine
+            int nc = 0;
+            for (int r = 0; r < kPicks; ++r) {
+                sfr.slot[r] = r < k ? sfs[r] : -1;
+                nc += r < k && sfs[r] >= 0;
+            }
+            if (nc > 0 && sfr.cnt != nullptr) atomicAdd(sfr.cnt, (unsigned long long) nc);
         }
         if (cap_rec != nullptr) {
             cap_rec[0] = first_r, cap_rec[1] = first_e, cap_rec[2] = first_s, cap_rec[3] = 0;
@@ -2002,6 +2016,8 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __syncthreads();
     if (req != nullptr && on_cpu)
         for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    if (sfr.xbank != nullptr && t == 0)   // Q1: the layer input of the learner's sample (the first pass's; no launch of its own)
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) sfr.xbank[i] = x[i];
     // DS4_FUSE_ROUTE (a one-token window: this block is the whole grid): publish_kernel's work after this block's own request writes - every
     // thread fences its writes (the x copy) system-wide, then thread 0 does what publish_kernel did, in its order
     if (pt.on && req != nullptr) {
@@ -2559,7 +2575,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, int na2, Standin* standin, const PcieRoute* pc, const RouteMask* rmask,
                    float* pair_c, int* cap_rec, const float* pair_err, MaskEvs* mev, int mev_layer, bool mev_reset,
-                   unsigned* mcost, int mcost_layer, bool fuse_publish, float budget_mult) {
+                   unsigned* mcost, int mcost_layer, bool fuse_publish, float budget_mult, const SubfitRoute* sfr) {
 #if defined(STRATA_METAL)
     // selection only: the prefetch schedule (req) is published by the CUDA kernel, and is turned on separately here
     // (the Metal selection has no DS4_MASK: rmask is for the CUDA kernels only)
@@ -2583,7 +2599,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
     strata_ds4_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                                            vl != 0 ? bias_vl : nullptr, vl, standin, pc != nullptr ? *pc : no_pcie,
                                            rmask != nullptr ? *rmask : no_mask, pair_c, cap_rec, pair_err, mev, mev_layer, mev_reset,
-                                           mcost, mcost_layer, pt, budget_mult);
+                                           mcost, mcost_layer, pt, budget_mult, sfr != nullptr ? *sfr : SubfitRoute{});
     if (req != nullptr && !pt.on) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, na2);
 }
 /// STRATA_STANDIN_LEARN: dst[e] = part[r][e] for the slot r the device's record names (sel[0]; -1: nothing copied), part the per-slot
@@ -2593,6 +2609,31 @@ __global__ void standin_capture_kernel(const float* __restrict__ part, int dim, 
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < 0 || e >= dim) return;
     dst[e] = part[(size_t) r * dim + e];
+}
+// Q1: z = A x for the layer's decode token, only when a pick has a fit slot.  One block of 256 threads, a warp a feature.
+__global__ void subfit_z_kernel(const float* __restrict__ x, const unsigned short* __restrict__ A, const int* __restrict__ slot, int k, int dim,
+                                int r, float* __restrict__ z) {
+    __shared__ int any;
+    if (threadIdx.x == 0) {
+        any = 0;
+        for (int i = 0; i < k; ++i) any |= slot[i] >= 0;
+    }
+    __syncthreads();
+    if (!any) return;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    for (int m = wp; m < r; m += blockDim.x >> 5) {
+        float acc = 0.0f;
+        for (int j = lane; j < dim; j += 32) acc += __half2float(__ushort_as_half(A[(size_t) m * dim + j])) * x[j];
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) z[m] = acc;
+    }
+}
+void subfit_z(const float* x, const unsigned short* A, const int* slot, int k, int dim, int r, float* z, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    (void) x; (void) A; (void) slot; (void) k; (void) dim; (void) r; (void) z; (void) s;   // (refused at init: moe_subfit_ok)
+#else
+    strata_ds4_launch(subfit_z_kernel, 1, 256, 0, s, x, A, slot, k, dim, r, z);
+#endif
 }
 void standin_capture(const float* part, int dim, const int* sel, float* dst, cudaStream_t s) {
     strata_ds4_launch(standin_capture_kernel, cdiv(dim, kThreads), kThreads, 0, s, part, dim, sel, dst);
