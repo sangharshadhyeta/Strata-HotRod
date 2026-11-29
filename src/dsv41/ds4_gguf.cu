@@ -642,12 +642,20 @@ struct CombArgs {
     float* out;
     size_t out_stride;
     int k, n_embd;
+    // DS4_FUSE_LEARN (decode token only, null: none): the combine also copies token 0's raw part of slot *learn_sel (before its routing weight;
+    // -1: nothing) to learn_dst - the flip re-check's y_e, the copy standin_capture made in a launch of its own
+    const int* learn_sel;
+    float* learn_dst;
 };
 // grid (n_embd / 128, T): each token's outputs - the experts in plan order (an expert off the device adds 0), then
 // the CPU lane's part and the shared expert's (x3's combine)
 __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     const int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
     if (r >= a.n_embd) return;
+    if (a.learn_sel != nullptr && t == 0) {   // (the same read standin_capture_kernel did: part is not written after the down kernels)
+        const int sl = *a.learn_sel;
+        if (sl >= 0) a.learn_dst[r] = a.part[(size_t) sl * a.n_embd + r];
+    }
     float p[8];
     for (int i = 0; i < a.k; ++i) {
         const int e = t * 8 + i;
@@ -1419,6 +1427,19 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
 
 static thread_local float* g_part_override = nullptr;   // (moe_part_override)
 void moe_part_override(float* p) { g_part_override = p; }
+static thread_local const int* g_learn_sel = nullptr;   // (moe_learn_tap)
+static thread_local float* g_learn_dst = nullptr;
+void moe_learn_tap(const int* sel, float* dst) {
+    g_learn_sel = sel;
+    g_learn_dst = dst;
+}
+bool moe_learn_tap_ok() {
+#if defined(STRATA_METAL)
+    return false;   // (the Metal combine has no tap: the separate capture stays)
+#else
+    return true;
+#endif
+}
 
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s) {
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
@@ -1460,6 +1481,8 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.out_stride = (size_t) a.n_embd;
     c.k = a.k;
     c.n_embd = a.n_embd;
+    c.learn_sel = g_learn_sel;
+    c.learn_dst = g_learn_dst;
 #if defined(STRATA_METAL)
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, 1, c.k, c.n_embd))

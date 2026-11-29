@@ -319,6 +319,12 @@ struct MaskEvs {
     unsigned pad;
     MaskEv e[kMaskEvCap];
 };
+/// DS4_FUSE_ROUTE: publish_kernel's arguments carried into route_publish_kernel (on = 0: the separate publish launch is used, or none)
+struct PubTail {
+    int on = 0;
+    unsigned seq = 0;
+    int na0 = 0, na1 = 0, na2 = 0;
+};
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
@@ -328,7 +334,9 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const PcieRoute* pc = nullptr, const RouteMask* rmask = nullptr,
                    float* pair_c = nullptr, int* cap_rec = nullptr,
                    const float* pair_err = nullptr, MaskEvs* mev = nullptr, int mev_layer = 0, bool mev_reset = false,
-                   unsigned* mcost = nullptr, int mcost_layer = -1);
+                   unsigned* mcost = nullptr, int mcost_layer = -1, bool fuse_publish = false);
+/// (DS4_FUSE_ROUTE, fuse_publish: for a one-token window the kernel's one block also publishes T and seq (publish_kernel's work) after its
+/// own request writes, so the separate publish launch is not made; a window of several tokens ignores it and launches publish_kernel.)
 /// (DS4_MASK_RESIDENT: mcost [nl][n] u32 (device), mcost_layer >= 0: each of the token's router picks off the card adds one to
 /// mcost[mcost_layer][e] - the demand the learner's cost counts. Null: nothing counted.)
 /// DS4_STANDIN_BALANCE (opt-in, with pair_c): pair_err [n][n] (the layer's measured relative error per true expert e and stand-in s, -1 until
@@ -347,6 +355,21 @@ void wait_pcie(const int* need, const unsigned* seq_ptr, unsigned seq, unsigned 
 /// (rmask: the target layer's DS4_MASK, applied to the guesses by the same rule as the router's picks; null: none.)
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s,
                  const RouteMask* rmask = nullptr);
+/// DS4_FUSE_ROUTE: the route_ahead calls of one layer in one launch.  A job is one route_ahead call's arguments (T and req are shared); the
+/// jobs must write disjoint req->ahead ranges (the three offsets of a layer do).  false (nothing launched): a job the one-call guard would
+/// refuse, no request, or Metal - the caller then makes the separate calls, which is what it did before.
+constexpr int kAheadJobs = 3;   // the next layer's guesses, the one after's, the learner's four-ahead row
+struct AheadJob {
+    const float* logits = nullptr;
+    const float* bias = nullptr;
+    int n = 0, m = 0, off = 0;
+    RouteMask rm;
+};
+struct AheadJobs {
+    AheadJob j[kAheadJobs];
+    int n = 0;
+};
+bool route_ahead_multi(const AheadJobs& jobs, int T, Req* req, cudaStream_t s);
 /// The RAM store's picks for the device (a decode token's k plan pointers): those the VRAM table left at 0 whose expert zc_tab has (the
 /// slot's device address) are copied into stage slot i (stride apart, `bytes` each) and the plan then points there.
 void zc_stage(unsigned long long* plan, const int* idx, const unsigned long long* zc_tab, int k, uint8_t* stage, size_t stride, size_t bytes,
