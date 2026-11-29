@@ -193,3 +193,83 @@ after the CUDA call plus an event/sync; `xs_queue` refuses a victim that has a m
 both layers; (c) the `lend_of` handling in `xs_finish` and `lend_has` in the candidate filter; (d) a test with `DS4_CHECK_SWAPS`
 plus a periodic table-versus-slot audit under ring+lend. None of it is written: a wrong write here is silent corruption, so the
 refusal stays (its log line names DS4_RING and DS4_LEND separately).
+
+## 30 Nov: ring and lend ownership audit (static reading, no engine change)
+
+Question: can S6 move slots while DS4_RING and DS4_LEND are on? Answer: not safely yet. Nothing in the engine changed, and no
+`DS4_CROSS_SWAP_RING` switch was added. The refusal at `ds4_model.cu:10789-10792` stays the only ring/lend path, so the
+default and the serving configuration are unchanged. Line numbers are at branch `ds-s6r`, commit dd6126ca8. Not compiled or run.
+
+### Invariants ring and lend rely on
+
+1. **Memory is separate.** Ring slots live in `ring_buf` or, with DS4_LEND_RING, in the chunk arena `lend_base`
+   (`ring_dst`, 11323-11325). Lent experts are copied into `lend_base` (`lend_loop`, 12225-12290). No ring or lend code
+   writes a layer's own arena (`vram_base`, slot index below `n_slots`). So an S6 slot's bytes never alias ring or lend
+   memory. Only the tables and the bookkeeping are shared.
+2. **Who names a table entry.** `vram_tab[l][e]` is 0, an arena slot (`l.slot[e] >= 0`), a ring slot (`ring_own[l][e] = k`),
+   or a lent copy (`lend_of[l][e] = i`, an index into `lend_ents`). Writers: same-layer swap completion (11135-11156),
+   `xs_finish` (10924-10925), the ring thread's fill (11599-11600) and free (11620-11621), `ring_ahead_drain` (11764-11772),
+   `lend_publish` (12455-12457), `lend_reclaim` (12411-12417 and its zeroing copies). Ring fills only experts with `slot < 0`, not `swap_pending`,
+   `ring_own == -1` and not `lend_has` (11971-11975). Lend plans only `slot < 0` and `lend_of == -1` (12321-12323).
+3. **Who owns a slot.** A layer's arena index is held by one resident expert, or by the spare (`spare_vram`), or by no one
+   (a cross-moved victim's index, 10861-10862). S6 never touches `spare_vram`, so the spare invariant holds.
+4. **Locks.** `cache_tick_swaps` holds `ring_mu` (when the ring is on) and `lend_mu` (when lend is on) for its whole body, so
+   `xs_tick`, `xs_queue` and `xs_finish` run under both (11080-11085). The ring thread takes `ring_mu` only for the free's
+   re-check (11617-11618), releases it, and only then enqueues the table write on `ring_st` (11620-11622). The comment on
+   `ring_mu` says it is never held in a CUDA call (1859), but `xs_queue` already calls `cudaStreamSynchronize` under it
+   (10874). `ring_barrier` (11637) must not run under `ring_mu`: the ring thread needs that lock to finish a free, so the
+   wait deadlocks. `ring_drain` (12099-12111) and `ring_x_release` call it outside the lock.
+5. **card_n** = resident experts + landed ring slots + published lent copies (declared 1606-1611; moved at 11138, 11661,
+   11716, 11740, 12415, 12459). Its readers are `tail_pred` and `tail_learn` (5819-5827), used only with `tail3_on`
+   (12521-12524, 12671-12672, opt-in `STRATA_LA_TAIL_READ=3`).
+
+### Where S6 breaks them
+
+A. **Stale ring write (blocker).** A free's check passes under `ring_mu` (11617-11618), then the lock is released. Before
+   the free's `cudaMemcpyAsync` (11620-11621) enqueues, the serve thread can run `xs_finish` or `xs_queue` (both under
+   `ring_mu`) on the same expert. Its table write goes to the device stream (10862-10871, 10924-10925), and nothing orders
+   it with `ring_st`. Result, if the stale write lands last:
+   - receiver: the entry is 0 while the expert is resident. `xs_finish` has already nulled `host[in]` (10921-10922), so the
+     CPU lane reads a null host copy.
+   - victim: if the free saw a resident expert (`slot_seen >= 0`, a ring-owned resident), the entry names the victim's old
+     slot, which now holds the receiver's bytes. Another layer's weights are read, silently.
+   
+   The same window is in the engine today for same-layer receivers. The candidate filter at 11197 checks `slot < 0` and
+   `!lend_has` but not `ring_own`, and a stale 0 needs no ring-owned resident, so the 29 Nov wording ("needs a ring-owned
+   resident expert") is too narrow. This is static reading and was not reproduced. S6 raises the rate because it moves many
+   more entries.
+
+   Why the fix in the 29 Nov list is not enough as written: a stream sync on `ring_st` cannot wait for a copy the ring
+   thread has not enqueued yet. The ring thread has to finish the free item, and that needs `ring_mu`, which the serve
+   thread holds. The fix needs a protocol change on two threads: (i) the ring thread publishes an in-flight marker for the
+   entry under `ring_mu` before it releases the lock, and clears it only after its copy is enqueued and `ring_st` is synced;
+   (ii) `xs_queue` and `xs_finish` refuse an expert that has the marker or a queued `ring_q` item, and wait for the marker to
+   clear without holding `ring_mu` (which means restructuring `cache_tick_swaps`). Only a GPU test can show that this is
+   correct.
+
+B. **Receiver candidates ignore lend.** The receiver loop in `xs_tick` (11043) takes any `slot < 0` expert, including a
+   lent one (`lend_of >= 0`). `xs_finish` (10894-10925) does not do the hand-over the same-layer swap does (11136-11139:
+   `card_n -= 1`, `lend_of = -1`). `lend_reclaim` then zeroes the table entry of a now-resident expert (12411-12417), and its
+   host copy is null (10922). The lent copy's `lend_of` is also still set, so `lend_has` keeps saying "lent".
+
+C. **Victim candidates ignore ring and lend.** The donor loop (11045) takes any `slot >= 0` expert, a ring-owned resident
+   included. `xs_queue` (10862-10871) does not clear `ring_own` or `lend_of` for the victim.
+
+D. **card_n does not move.** `xs_queue` and `xs_finish` never change `card_n`. After a cross move the donor's count is one
+   too high and the receiver's one too low. Without the ring or lend this matters only with `STRATA_LA_TAIL_READ=3`.
+
+### What a lift needs (all of it, in this order)
+
+1. The in-flight marker and the wait in A, with the lock order written down (ring_mu, then ring_qmu, then lend_mu).
+2. Candidate filters: receiver `slot < 0`, `ring_own == -1`, `!lend_has`; donor `slot >= 0`, `ring_own == -1`, and a lent
+   entry handled as the same-layer swap does (B, C).
+3. `xs_finish`: the lent hand-over (`card_n -= 1` and `lend_of = -1` for a lent receiver, as at 11136-11139). `xs_queue` and
+   `xs_finish`: `card_n` for the donor (-1) and the receiver (+1) (D).
+4. Test before any default: `DS4_CROSS_SWAP_RING=1` with DS4_RING and DS4_LEND on, `DS4_CHECK_SWAPS=1`. Look for
+   `0 byte mismatches` in the cross-swap line, `copy errors 0`, no `BYTE MISMATCH`, and no null-host crash in the CPU lane. A
+   table audit after each settle should check, for every (layer, expert), that `vram_tab` equals the slot address, the ring
+   address or the lent pointer (or 0), and that `card_n` equals the count of set entries. Counters: `xs_moved`, `xs_errors`,
+   `xs_noidx`, `xs_refused_pairs`.
+
+Risks: the stale-write window is not closed by anything in the engine. It already exists for same-layer receivers (A), which
+makes it worth checking in its own right before S6 under ring/lend is attempted.
