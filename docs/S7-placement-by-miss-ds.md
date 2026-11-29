@@ -73,3 +73,5 @@ Lines to look for (stderr):
 - The file `<profile>.by-miss` appears after 4096 picks per trunk layer, and is rewritten at each profile save.
 
 Nothing was built or run for this note. The numbers above are the format of the lines, not measurements.
+
+> Update 29 Nov: S6, S7 and S9 are ON by default (`=0` turns each off); see PORTS-S6-S9-RESULTS-29NOV.md. Statements above that say "default OFF" / "opt-in" are superseded.

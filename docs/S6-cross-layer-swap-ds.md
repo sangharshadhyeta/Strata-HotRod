@@ -121,3 +121,5 @@ miss share narrows over time, copy errors stay 0. With DS4_CHECK_SWAPS set, `swa
   per layer takes at least a window).
 * Both classification sites count picks (serve lane and the host-routed window path); a pick the device ran from the
   RAM store (zc) counts as a miss (PCIe exact), as in the Qwen engine.
+
+> Update 29 Nov: S6, S7 and S9 are ON by default (`=0` turns each off); see PORTS-S6-S9-RESULTS-29NOV.md. Statements above that say "default OFF" / "opt-in" are superseded.

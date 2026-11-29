@@ -889,6 +889,10 @@ constexpr double kPlaceBandHi = 2.0;
 constexpr double kPlaceWeightLo = 0.25;        // the stored per-layer weights (mean 1 within a group) stay in this range
 constexpr double kPlaceWeightHi = 4.0;
 constexpr uint64_t kPlaceLogEvery = 1024;      // decode passes between two counter lines
+constexpr double kPlaceDead = 0.08;            // a layer whose miss rate is within this of the group's mean is left alone (the noise between runs)
+constexpr double kPlaceWake = 0.15;            // a settled layout wakes when a layer's miss rate, under it, is further than this from the mean
+constexpr double kPlaceAlpha = 0.5;            // the step: w x r^alpha (damped; its fixed point is r = 1, equal miss rates)
+constexpr uint32_t kPlaceMagic2 = 0x32534d44u; // "DMS2": as "DMS1" with a settled flag after the layer count
 constexpr uint32_t kPlaceMagic = 0x31534d44u;  // the file's first 4 bytes ("DMS1"); then n layers, weights[n] (float), picks[n] (u64), misses[n] (u64)
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
@@ -1100,7 +1104,7 @@ struct Model::Impl {
     // DS4_PLACE_BY_MISS: per trunk layer, this run's routed picks and non-skippable misses (the picks the CPU lane computes:
     // not in VRAM, not skipped), relaxed atomics, counted only when pl_on.  pl_w: the weights this run places by (the
     // file's weights, moved by its misses; mean 1 over the trunk), saved with the counts beside the profile (pl_path)
-    bool pl_on = false, pl_loaded = false;
+    bool pl_settled = false, pl_on = false, pl_loaded = false;
     std::vector<std::atomic<uint64_t>> pl_pick, pl_miss;   // [nl]
     std::atomic<uint64_t> pl_win{0};                       // decode passes (layer 0's calls on the serve lane)
     std::vector<float> pl_w;                               // [nl]
@@ -1634,7 +1638,7 @@ struct Model::Impl {
     static constexpr int kSwap2Every = 1024;       // windows between two log lines
     static constexpr int kSwap2MaxDefault = 2;     // second-pass swaps a tick
     static constexpr float kSwap2MinDefault = 3.0f, kSwap2ColdDefault = 1.0f, kSwap2GapDefault = 1.0f;
-    const bool swap2_on = env_f("DS4_SWAP_SECOND_PASS", 0.0f) != 0.0f;
+    const bool swap2_on = env_f("DS4_SWAP_SECOND_PASS", 1.0f) != 0.0f;   // (default ON; =0 off)
     const int swap2_max = std::max(0, (int) env_f("DS4_SWAP2_MAX", (float) kSwap2MaxDefault));
     const float swap2_min = env_f("DS4_SWAP2_MIN", kSwap2MinDefault), swap2_cold = env_f("DS4_SWAP2_COLD", kSwap2ColdDefault),
                 swap2_gap = env_f("DS4_SWAP2_GAP", kSwap2GapDefault);
@@ -9803,8 +9807,8 @@ struct Model::Impl {
     // heat x factor; a cross-layer swap evicts a victim of ANOTHER layer and copies the candidate into the slot it left (that slot is then
     // named by the receiver's Layer::xptr, slot index n_slots + k - see slot_addr).  DS4_SLOT_SHARE=1 alone: the counters, the factors, the log
     // and the layout file (the next start gives the layers slots in proportion), no slot moves.  DS4_CROSS_SWAP=1: also the moves.
-    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 0.0f) != 0.0f;
-    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 0.0f) != 0.0f;
+    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 1.0f) != 0.0f;   // (default ON; =0 off; it refuses by itself where it cannot run: ring, lend, ...)
+    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 1.0f) != 0.0f;   // (default ON; =0 off)
     const bool xs_any = xs_cross_req || xs_share_req;
     const int xs_picks_real = std::max(1, (int) env_f("DS4_XS_PICKS", 4000.0f));      // a layer's factor is real after this many counted picks
     const float xs_budget_frac = env_f("DS4_XS_BUDGET", 0.10f);                       // the copies' share of a window's time
@@ -15744,12 +15748,13 @@ struct Model::Impl {
     }
 
     // DS4_PLACE_BY_MISS: the counters, and the next start's weights from the file the last run saved.  That file holds the
-    // run's weights (w0) and its picks and misses per trunk layer.  A layer whose misses per pick ran above the mean (ratio r)
-    // gets sqrt(w0 x r): a damped step, so the weights settle instead of growing (a layer that misses less after it got
-    // slots comes back down).  Whole-or-nothing: a file that does not read in full is ignored.
+    // run's weights (w0), a settled flag, and its picks and misses per trunk layer.  A layer whose misses per pick (ratio r to the
+    // mean) is further than kPlaceDead from level gets w0 x r^kPlaceAlpha: a damped step whose fixed point is equal miss rates.  When
+    // every layer is level the weights SETTLE (frozen, flagged in the file); a settled layout wakes only when a layer's miss rate under
+    // it is further than kPlaceWake from the mean.  Whole-or-nothing: a file that does not read in full is ignored.
     void pl_setup(int nl) {
         const char* v = std::getenv("DS4_PLACE_BY_MISS");
-        pl_on = v != nullptr && std::atoi(v) != 0 && !o.profile.empty() && nl > 0;
+        pl_on = (v == nullptr || std::atoi(v) != 0) && !o.profile.empty() && nl > 0;   // (default ON; =0 off)
         if (!pl_on) return;
         pl_pick = std::vector<std::atomic<uint64_t>>((size_t) nl);
         pl_miss = std::vector<std::atomic<uint64_t>>((size_t) nl);
@@ -15760,9 +15765,14 @@ struct Model::Impl {
         pl_path = o.profile + ".by-miss";
         std::vector<float> w0((size_t) nl, 1.0f);
         std::vector<uint64_t> pkc((size_t) nl, 0), msc((size_t) nl, 0);
+        bool file_settled = false;
+        pl_settled = false;
         if (std::FILE* f = std::fopen(pl_path.c_str(), "rb")) {
             uint32_t mg = 0, n = 0;
-            bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && mg == kPlaceMagic && n == (uint32_t) nl;
+            bool ok = std::fread(&mg, 4, 1, f) == 1 && std::fread(&n, 4, 1, f) == 1 && (mg == kPlaceMagic || mg == kPlaceMagic2) && n == (uint32_t) nl;
+            uint32_t was_settled = 0;
+            if (ok && mg == kPlaceMagic2) ok = std::fread(&was_settled, 4, 1, f) == 1;
+            file_settled = ok && was_settled != 0;
             ok = ok && std::fread(w0.data(), 4, (size_t) nl, f) == (size_t) nl;
             ok = ok && std::fread(pkc.data(), 8, (size_t) nl, f) == (size_t) nl;
             ok = ok && std::fread(msc.data(), 8, (size_t) nl, f) == (size_t) nl;
@@ -15788,10 +15798,31 @@ struct Model::Impl {
             }
         if (k == 0 || sum <= 0.0) return;   // (no layer with enough picks, or none missed: the weights stay)
         const double mean = sum / k;
+        double dev = 0.0;   // the largest distance of a layer's miss rate from the mean, under the layout the file's run used
+        for (int l = 0; l < nl; ++l)
+            if (pkc[(size_t) l] >= kPlaceMinPicks)
+                dev = std::max(dev, std::fabs(((double) msc[(size_t) l] / (double) pkc[(size_t) l]) / mean - 1.0));
+        if (file_settled) {
+            if (dev <= kPlaceWake) {   // still level under the settled layout: the weights stay as they are
+                pl_settled = true;
+                std::fprintf(stderr, "ds4 place-by-miss: settled layout kept (every layer's miss rate within %.0f%% of the mean, wake at %.0f%%)\n", 100.0 * dev, 100.0 * kPlaceWake);
+                return;
+            }
+            std::fprintf(stderr, "ds4 place-by-miss: woke (a layer's miss rate is %.0f%% from the mean under the settled layout): learning again\n", 100.0 * dev);
+        }
+        int moved = 0;
         for (int l = 0; l < nl; ++l) {
             if (pkc[(size_t) l] < kPlaceMinPicks) continue;   // (a layer without enough picks keeps its weight)
             const double r = ((double) msc[(size_t) l] / (double) pkc[(size_t) l]) / mean;
-            pl_w[(size_t) l] = (float) std::min(kPlaceWeightHi, std::max(kPlaceWeightLo, std::sqrt((double) w0[(size_t) l] * r)));
+            if (std::fabs(r - 1.0) <= kPlaceDead) continue;   // (level enough: left alone)
+            pl_w[(size_t) l] = (float) std::min(kPlaceWeightHi, std::max(kPlaceWeightLo, (double) w0[(size_t) l] * std::pow(r, kPlaceAlpha)));
+            ++moved;
+        }
+        if (moved == 0) {
+            pl_settled = true;
+            std::fprintf(stderr, "ds4 place-by-miss: settled (every layer's miss rate within %.0f%% of the mean): the weights are frozen until one moves %.0f%%\n", 100.0 * kPlaceDead, 100.0 * kPlaceWake);
+        } else {
+            std::fprintf(stderr, "ds4 place-by-miss: learning: %d layers moved a step (largest miss-rate distance from the mean %.0f%%)\n", moved, 100.0 * dev);
         }
     }
     // a trunk layer's weight for the placement (1 when off, or the layer is the drafter's)
@@ -15833,8 +15864,8 @@ struct Model::Impl {
         const std::string tmp = pl_path + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "wb");
         if (f == nullptr) return;
-        const uint32_t mg = kPlaceMagic, n = (uint32_t) nl;
-        const bool wrote = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 &&
+        const uint32_t mg = kPlaceMagic2, n = (uint32_t) nl, st = pl_settled ? 1u : 0u;
+        const bool wrote = std::fwrite(&mg, 4, 1, f) == 1 && std::fwrite(&n, 4, 1, f) == 1 && std::fwrite(&st, 4, 1, f) == 1 &&
                            std::fwrite(pl_w.data(), 4, nl, f) == nl && std::fwrite(pkc.data(), 8, nl, f) == nl &&
                            std::fwrite(msc.data(), 8, nl, f) == nl;
         const bool closed = std::fclose(f) == 0;

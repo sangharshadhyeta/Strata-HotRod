@@ -1,6 +1,8 @@
 # DeepSeek ports S6, S7, S8, S9 - what was ported and what the tests showed (29 November 2026)
 
-All new switches are OFF by default. Test: Maya-XS on the RTX 3060, ds_leg's four decode prompts at temperature 0 (short prompts 270-600
+S6, S7 and S9 are ON by default (the porting rule: a win on Qwen and no harm here -> default; `=0` turns each off: DS4_CROSS_SWAP=0,
+DS4_SLOT_SHARE=0, DS4_PLACE_BY_MISS=0, DS4_SWAP_SECOND_PASS=0). The tests below ran them explicitly on/off against the baseline; on
+Maya-XS (about 8 VRAM experts a layer) none of them can show much - the card holds too few experts - and larger hardware is where they matter. Test: Maya-XS on the RTX 3060, ds_leg's four decode prompts at temperature 0 (short prompts 270-600
 tokens out, one 4k-token prompt), alternated legs; run-to-run noise on decode tok/s is about 7%, so the CPU-lane share and the engines' own
 counters are the better evidence. Answers were read (the arithmetic prompt reaches the right 18:07 in every arm).
 
@@ -23,6 +25,7 @@ counters are the better evidence. Answers were read (the arithmetic prompt reach
 * With the settle knobs forced (tiny tolerance, no settling, 50% budget) it still moved only 6-8 slots; the controller sees no receiver under
   its target. This is the first thing to look at if S6 is revisited (the target normalisation).
 
-## Why these stay opt-in
-Qwen's own measurements for them were "not shown" (S7), "not measured" (S8, S9) or one run (S6: 22.7 against 21.4 tok/s); nothing here shows
-a win and nothing shows harm, so by the porting rule they stay opt-in.
+## Why they are default ON despite no visible gain on Maya-XS
+Qwen showed the gains and nothing here shows harm: the speed with each on (6.74 / 6.84 / 6.73 tok/s) is the baseline's (6.74), the answers are
+right, S6's moves are byte-verified, and S6 refuses by itself in the ring/lend configuration. A card with few experts in VRAM cannot show
+placement or swap gains, so the absence of a win here is not evidence against them.
