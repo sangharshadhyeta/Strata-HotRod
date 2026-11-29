@@ -1497,6 +1497,7 @@ struct Model::Impl {
     uint64_t ring_aseq = 0;   // (under ring_aq_mu) the records' seqs
     std::unique_ptr<std::atomic<uint64_t>[]> ring_ev_ready;   // [ring_n]: the seq of the slot's last evict-ahead event recorded
     uint64_t rc_issued = 0, rc_landed = 0, rc_used = 0, rc_late = 0, rc_unused = 0, rc_throttled = 0, rc_noslot = 0, rc_nostore = 0, rc_skipped = 0, rc_beyond = 0;
+    std::atomic<uint64_t> ra_wins{0};   // S13: the windows the read-ahead order's line counts (layer-0 requests)
     uint64_t rc_xfill = 0;   // (DS4_LEND_RING) the fills that went into the arena's slots (>= ring_n0)
     uint64_t rc_evicted_ahead = 0;
     std::mutex ring_mu;   // the ring's bookkeeping (the slots, ring_own, the table entries' decisions) and cache_tick_swaps; never held in a CUDA call
@@ -2833,7 +2834,7 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
-            CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+            CK(la::decode_stream_create(&d.st));   // S13 (DS4_LEARN_TIMING=1): the decode stream at the greatest priority; off: as before
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
@@ -7865,6 +7866,9 @@ struct Model::Impl {
             return;
         }
         store = std::move(st);
+        // S13 start line: the read queue's switches (DS4_RA_ORDER on by default, =0 the queue's own FIFO order; DS4_RA_YIELD opt-in)
+        std::fprintf(stderr, "ds4: S13 read-ahead: order %s (DS4_RA_ORDER), yield %s (DS4_RA_YIELD)\n", store->ra_order_on() ? "next layer first" : "queue order",
+                     store->ra_yield_on() ? "on" : "off");
         mask_low_push();   // (DS4_MASK_FIRST: the masked set, now that the store exists; a no-op otherwise)
         if (store_watch_on()) {   // (the marks the watcher uses from here on, once)
             const uint64_t low = store_low_bytes();
@@ -11763,7 +11767,7 @@ struct Model::Impl {
                     fl[e] |= 8;
                     if (i >= lim) rc_early.fetch_add(1, std::memory_order_relaxed);   // (DS4_STORE_EARLY: a read beyond the mode-2 ranks)
                     if (tail_gate) ++tail_gr;
-                    if (store) store->prefetch(j, e, prot ? wpos : 0);
+                    if (store) store->prefetch(j, e, prot ? wpos : 0, li);   // (S13: li is the look-ahead that asks: DS4_RA_ORDER's freshest-first key)
                     else
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
                     ++st.ahead_pf;
@@ -11810,6 +11814,13 @@ struct Model::Impl {
                 int64_t tl_w0 = 0, tl_m0 = 0;
                 if (tlo) tlt[0] = tlt[1] = tlt[2] = tl::ns();
                 if (store && li > 0 && li < g.nl) store->cancel_stale(li - 1);   // (guesses for layers the token has passed: dropped unread)
+                // S13 (DS4_RA_ORDER): one window = the layer-0 request of a token (or prompt chunk); one line per 1024 windows
+                if (store && li == 0 && !l.mtp && store->ra_order_on() && (ra_wins.fetch_add(1, std::memory_order_relaxed) + 1) % 1024 == 0) {
+                    uint64_t picks = 0, moved = 0;
+                    store->ra_order_counts(picks, moved);
+                    std::fprintf(stderr, "ds4: read-ahead order: %llu guess reads, %llu taken out of queue order (next layer first), %llu windows\n",
+                                 (unsigned long long) picks, (unsigned long long) moved, (unsigned long long) (ra_wins.load(std::memory_order_relaxed)));
+                }
                 if (store_protect && store && !l.mtp && li < g.nl) {   // (DS4_STORE_PROTECT: this layer's position; the token's first trunk layer counts the token)
                     if (li == 0) ++prot_tok;
                     store->set_pos(prot_tok * (uint64_t) g.nl + (uint64_t) li);

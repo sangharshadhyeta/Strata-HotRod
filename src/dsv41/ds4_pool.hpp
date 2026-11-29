@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <condition_variable>
@@ -156,9 +157,22 @@ public:
         std::atomic<bool>* cancel = nullptr;   // set before the job starts: it is dropped unread (bad is set, left counted down)
         int tl_layer = -1;              // the Monitor's timeline (ds4_timeline.hpp): the read's layer (-1: not stamped)
         bool tl_demand = false;         // a demand read (the CPU lane waits for it), else a guess
+        int32_t from = -1;              // a guess: the layer whose look-ahead queued it (-1: untagged); DS4_RA_ORDER reads by it
         std::chrono::steady_clock::time_point t_push{};   // (set by push: the demand reads' queue wait drives the auto cap)
     };
+    // S13 (Qwen's 655acb19c / d88ed4ff6, STRATA_IO_EDF / STRATA_IO_PF_YIELD). DS4_RA_ORDER (default on; =0: the queue's own order, FIFO):
+    // a worker takes the guess whose layer the token reaches first (the lowest tl_layer); among one layer's guesses the freshest look-ahead
+    // (the largest `from`: a layer's rank-0 guess from the layer before beats its guess from two layers before), then the first queued.
+    // Untagged guesses (the prompt's, preloads) go after the tagged ones, oldest first.  The stale ones are not dropped here: the store's
+    // cancel_stale flags them as before.  DS4_RA_YIELD=1 (opt-in, default off): no guess starts while a demand read is in flight.
+    static bool env_switch(const char* name, bool dflt) {
+        const char* v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return dflt;
+        return std::atoi(v) != 0;
+    }
     explicit IoQueue(int n) {
+        edf_ = env_switch("DS4_RA_ORDER", true);
+        yield_ = env_switch("DS4_RA_YIELD", false);
         // DS4_IO_GUESS_MAX: at most N guess jobs (the low queue) on the drive at once, so a demand read always finds a thread free
         // instead of waiting behind guesses that took every thread - Qwen's 24 Oct lesson (STRATA_IO_PF_THREADS=2: its 8 read-ahead
         // threads' wasted reads queued in front of the decode's own; +8-15%).  An expert is 3 jobs (its parts).
@@ -180,6 +194,14 @@ public:
     int guess_cap() {
         std::lock_guard<std::mutex> lk(mu_);
         return low_max_;
+    }
+    bool edf_on() const { return edf_; }
+    bool yield_on() const { return yield_; }
+    /// S13: the guess reads taken, and those taken out of the queue's own order (both since start)
+    void order_counts(uint64_t& picks, uint64_t& moved) {
+        std::lock_guard<std::mutex> lk(mu_);
+        picks = edf_picks_;
+        moved = edf_moved_;
     }
     ~IoQueue() {
         {
@@ -221,21 +243,33 @@ private:
     void loop() {
         for (;;) {
             Job j;
-            bool low = false;
+            bool low = false, demand = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                // (a guess is taken only while fewer than low_max_ guesses are in flight; a demand read always)
-                auto low_ok = [&] { return !ql_.empty() && (quit_ || low_max_ <= 0 || low_inflight_ < low_max_); };   // (no cap at quit)
+                // (a guess is taken only while fewer than low_max_ guesses are in flight; a demand read always; DS4_RA_YIELD: no guess
+                //  while a demand read is in flight.  At quit the cap and the yield are ignored, as before)
+                auto low_ok = [&] {
+                    return !ql_.empty() &&
+                           (quit_ || ((low_max_ <= 0 || low_inflight_ < low_max_) && (!yield_ || demand_busy_ == 0)));   // (no cap at quit)
+                };
                 cv_.wait(lk, [&] { return quit_ || !q_.empty() || low_ok(); });
                 if (quit_ && q_.empty() && ql_.empty()) return;
                 if (q_.empty() && !low_ok()) continue;   // (quit with guesses left that the cap holds back: around again, the predicate ends it)
-                low = q_.empty();
-                std::deque<Job>& qq = low ? ql_ : q_;
-                j = qq.front();
-                qq.pop_front();
-                if (auto_ && !low) auto_demand(j);   // (a demand read's wait in the queue: the auto cap's signal)
-                low = low && low_max_ > 0;   // (counted only with a cap: without one the path is as before)
+                const bool guess = q_.empty();
+                if (guess) {
+                    const size_t pick = edf_ ? edf_pick() : 0;   // (DS4_RA_ORDER: the nearest layer's freshest guess; else the queue's front)
+                    j = ql_[pick];
+                    if (pick == 0) ql_.pop_front();
+                    else ql_.erase(ql_.begin() + (std::ptrdiff_t) pick);
+                } else {
+                    j = q_.front();
+                    q_.pop_front();
+                    ++demand_busy_;
+                    if (auto_) auto_demand(j);   // (a demand read's wait in the queue: the auto cap's signal)
+                }
+                low = guess && low_max_ > 0;   // (counted only with a cap: without one the path is as before)
                 if (low) ++low_inflight_;
+                demand = !guess;
             }
             if (j.cancel != nullptr && j.cancel->load(std::memory_order_acquire)) {   // (dropped unread)
                 if (low) low_done();
@@ -283,6 +317,7 @@ private:
                                    std::chrono::steady_clock::now() - t0).count(),
                                std::memory_order_relaxed);
             if (low) low_done();
+            if (demand) demand_done();
             if (!ok && j.bad != nullptr) j.bad->store(true, std::memory_order_release);
             if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
             {
@@ -298,6 +333,9 @@ private:
     std::deque<Job> q_, ql_;
     uint64_t done_ = 0;
     bool quit_ = false;
+    bool edf_ = true, yield_ = false;      // S13: DS4_RA_ORDER and DS4_RA_YIELD (read at construction)
+    int demand_busy_ = 0;                  // the demand reads taken and not yet done (under mu_)
+    uint64_t edf_picks_ = 0, edf_moved_ = 0;   // the guess reads taken by DS4_RA_ORDER, and those taken out of the queue's order (under mu_)
     int low_max_ = 0, low_inflight_ = 0;   // DS4_IO_GUESS_MAX (0: no cap) and the guess jobs on the drive now (both under mu_)
     // the auto cap (under mu_): 64 demand reads' queue wait per look; held_ = the cap held a guess back since the last look
     bool auto_ = false, held_ = false;
@@ -334,6 +372,28 @@ private:
             said_ = now;
         }
         if (low_max_ > was) cv_.notify_all();   // (room for the guesses that waited)
+    }
+    // DS4_RA_ORDER (mu_ held, ql_ not empty): the index of the guess to read next - the lowest target layer, then the freshest look-ahead
+    // (largest `from`), then the first queued (strict comparisons keep the earliest of equals).  Tagged guesses before untagged ones.
+    size_t edf_pick() {
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < ql_.size(); ++i) {
+            const Job& q = ql_[i];
+            if (q.from < 0) continue;
+            if (best == SIZE_MAX || q.tl_layer < ql_[best].tl_layer || (q.tl_layer == ql_[best].tl_layer && q.from > ql_[best].from)) best = i;
+        }
+        if (best == SIZE_MAX) return 0;   // only untagged guesses: the front, as before
+        ++edf_picks_;
+        if (best != 0) ++edf_moved_;
+        return best;
+    }
+    // a demand read is done (DS4_RA_YIELD: the guesses waiting for it may start)
+    void demand_done() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            --demand_busy_;
+        }
+        if (yield_) cv_.notify_all();
     }
     // a guess job is done: its place for the next guess, and a thread that waits for one may take it (only with a cap: without one
     // nothing waits on the count)
