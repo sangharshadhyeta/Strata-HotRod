@@ -76,9 +76,10 @@ Added by the prompt-reading port (docs/INTEL-PROMPT-PORT.md), compiled (the `str
 - QSA block scores as oneMKL GEMM tiles from 2048 blocks, Battlemage default (`STRATA_SELECT_GEMM=0/1`, `STRATA_SELECT_GEMM_MIN`)
 - per-cell prompt attention fallback, Battlemage default (`STRATA_ATTN_PERCELL=0/1`)
 - `STRATA_INTEL_GEN=battlemage|alchemist|unknown`, Xe3 taken as Battlemage
+- the fused int8 DPAS expert products, auto on Battlemage (`STRATA_PREFILL_MMQ=0` off); runs in the streamed XMX=2 walk only
+- a GPU wait on the host that runs out fails its window instead of using stale expert rows (always on)
 
 Open work:
 
-- the int8 DPAS expert products (upstream esimd_moe, 2856a8045 .. c765c5f87), upstream PR #6567 (grouped and paired expert
-  prompt paths; IQ2_XXS, IQ2_S or IQ1_M gate/up only) and the rest are listed in docs/INTEL-PROMPT-PORT.md as not ported
+- upstream PR #6567 (needs a sycl-tla checkout; IQ2 gate/up only) and the rest are listed in docs/INTEL-PROMPT-PORT.md as not ported
 - measuring the stand-ins and the learning on Intel; the opt-in switches above

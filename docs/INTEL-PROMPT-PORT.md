@@ -14,8 +14,8 @@ Our SYCL copy equals upstream at fca3c5958 (18 Oct) for the kernel files, so eve
 | a29977bd2, 8fffe81d4 (BMG-only default, MIN threshold) | ported | generator step 16 | `STRATA_SELECT_GEMM_MIN` (2048); upstream defaults percell on every card, here Battlemage only | low |
 | STRATA_INTEL_GEN, Xe3 (#6448), bm_default_on | ported | include/strata/sycl_queue.hpp | `STRATA_INTEL_GEN=battlemage` forces Battlemage paths on a card the name rule misses | low |
 | PR #6566 (4de1074d8) | already present (bmg_gdn_*, gemm, kernels) | | `STRATA_SYCL_GDN_PREFILL_REG_QK=0` | |
-| PR #6567 (f44ed40b8) | not ported | | | large (24 files, 837 prefill.cpp lines), IQ2 gate/up only, IQ3_S gains little |
-| 2856a8045, ebdfaacd1, 9a01b6e3b, c765c5f87 int8 DPAS expert products (esimd_moe), auto on Battlemage | NOT ported, the largest remaining gap (4K +12.5%, 1K +20% upstream) | | | needs esimd_moe.dp.cpp (1056 lines), iq_tables.inc, prefill.cpp hooks |
+| PR #6567 (f44ed40b8) | not ported; blockers below | | | large (24 files, 837 prefill.cpp lines), IQ2 gate/up only, IQ3_S gains little |
+| 2856a8045, ebdfaacd1, 9a01b6e3b, c765c5f87 int8 DPAS expert products (esimd_moe), auto on Battlemage | ported (4K +12.5%, 1K +20% upstream) | sycl/src/prefill/esimd_moe.dp.cpp, iq_tables.inc, include/strata/prefill/esimd_moe.hpp, CMakeLists.txt, generator step 18 | on for Battlemage; `STRATA_PREFILL_MMQ=0` (alias `STRATA_PF_I8=0`) off, `=1` forced, `=auto`; start line "prompt experts on the fused int8 DPAS products" | medium: activations are quantized (upstream: KL 0.0002 nats). Runs only where our STRATA_PF_XMX=2 walk would run (streamed walk, no MMQ or latent layer, no tail) and only for IQ3_S/IQ3_XXS/IQ2_S gate/up with IQ4_NL/Q2_0 down, 640 x 2560 experts; every other layer keeps our path. A box that holds under 90% of the experts in VRAM uses routed-only staging, where it does NOT run (upstream's base had no such restriction; widening it needs the held-group machinery checked there) |
 | 870aedd9e, f7570e23e, 09524eb47 attention batch | skipped: default stays 32, no gain | | | |
 | d8056fbe0, 5eaee81a4 STRATA_KPROF | skipped: measuring tool, touches every launch site | | | |
 | 7a9245b6c batch window kernels | skipped: no speed gain upstream | | | |
@@ -23,10 +23,18 @@ Our SYCL copy equals upstream at fca3c5958 (18 Oct) for the kernel files, so eve
 | 0f3ae296b, 646826312 fixed-order bf16 GEMM, hash dumps | already present (bf16 det in gemm.dp.cpp; STRATA_PF_HASH_FILE) / neutral speed | | | |
 | cd14b976a, aa678f10d, 3801ec40a | not applicable to prompt speed (decode grouped experts, Q5_0 dot, fp32 router for other shapes) | | | |
 | c59866283, e1e9d6ff9, 3b64e076c, 5306fee50, b9de2cdb8 geometry | not needed: our real files already use kCompiledGeometry | | | |
-| f59c0da97, bba1a0e92 queue release / GPU wait | skipped (robustness, not speed); f59c0da97 worth a later look | | | |
+| bba1a0e92 GPU wait that runs out fails its window | ported in full, always on | include/strata/core/window_wait.hpp, sycl/src/core/verify.cpp, verify_kernels.dp.cpp, elementwise.dp.cpp, shared headers session.hpp / verify.hpp and src/core/session.cpp under STRATA_GPU_SYCL, CMake test hooks; also records for our stamped, folded plan+copy and folded rows waits | no switch (upstream has none; test-only `STRATA_SYCL_TEST_HOOKS` build option) | medium: a slow CPU step now fails the window (message names wait, layer, ms) instead of committing stale rows; batch_serve has no error channel, batch_poll reads the record when the window ends |
+| f59c0da97 Prefill::release destroys only own queues | already safe in our layout (copy/kv_copy start nullptr, created by cudaStreamCreate); only clears the pointers after destroy | generator step 17 | | low |
 | 8401c21f9 TLA attention | not ported (needs a sycl-tla checkout, opt-in upstream) | | | |
+
+## PR #6567: what blocks it
+Its window, direct-expert and gate/up paths (bmg_expert_window.cpp, bmg_direct_experts.cpp, bmg_gate_up.cpp) build only with
+`STRATA_HAS_TLA_EXPERT_GU`, which needs an Intel sycl-tla header checkout (`third_party/sycl-tla`, not in this repository), and they
+hook into prefill.cpp at about 837 lines (pair pieces, wave residual, window sessions) interleaved with the walk we generate.
+Only IQ2_XXS / IQ2_S / IQ1_M gate/up are covered. Nothing of it was started; porting needs the sycl-tla checkout and a per-hunk merge
+into the generator.
 
 ## What the B50 user should test first
 Start with a 4K and a 16K prompt and read the stderr start lines (ESIMD attention, GEMM block selection, per-cell attention).
-If anything breaks, turn off in this order: `STRATA_PROMPT_ATTN_ESIMD=0`, `STRATA_SELECT_GEMM=0`, `STRATA_ATTN_PERCELL=0`,
+If anything breaks, turn off in this order: `STRATA_PREFILL_MMQ=0` (int8 experts), `STRATA_PROMPT_ATTN_ESIMD=0`, `STRATA_SELECT_GEMM=0`, `STRATA_ATTN_PERCELL=0`,
 `STRATA_ATTN_LANECELL=0`. A build that cannot compile the ESIMD kernels: `-DSTRATA_SYCL_I8_ESIMD=OFF`.
