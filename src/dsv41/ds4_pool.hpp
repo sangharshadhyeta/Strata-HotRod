@@ -479,8 +479,8 @@ private:
     // FILE-READ counters (see Counts); jumped_ under mu_
     std::atomic<uint64_t> n_direct_{0}, asked_{0}, span_{0}, n_fallback_{0}, n_cached_{0}, n_mem_{0}, n_failed_{0};
     uint64_t jumped_ = 0;
-    // DS4_IO_STATS (default on, =0 off): one line on stderr every kReportEvery unbuffered reads, the counts since the line before
-    static constexpr uint64_t kReportEvery = 1024;
+    // DS4_IO_STATS (default on, =0 off): one line on stderr every kReportEvery (32768) unbuffered reads, the counts since the line before
+    static constexpr uint64_t kReportEvery = 32768;   // (about 75 GB read; the per-prompt line carries the detail, this one is a heartbeat)
     bool stats_on_ = true;
     std::string name_ = "ds4: io";
     std::mutex rep_mu_;
