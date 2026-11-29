@@ -28,6 +28,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "ds4_standin_tune.hpp"
+#include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -1497,6 +1498,7 @@ struct Model::Impl {
     long long tune_toks = 0;
     bool ws_on = false;        // Q7: STRATA_ROUTE_WMAX or STRATA_ROUTE_MAXRANK set (the stand-ins' counters are reported every 1024 decode steps)
     long long ws_steps = 0;
+    LowRank lr;                // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped routed experts and their skip counts
     float fr_k = 4.0f;
     float* d_top2 = nullptr;
     long long fr_used = 0, fr_checks = 0, fr_flips = 0;
@@ -2140,6 +2142,7 @@ struct Model::Impl {
     void request_end(int64_t generated) {
         (void) generated;   // (the RAM store's learning is at the next request's start: request_begin)
         pf_report();   // (STRATA_PREFILL_STANDIN: this request's prompt)
+        if (lr.on()) lr.save_skips();   // (Q4: the skip counts so far, so a restart keeps them)
         if (d_standin != nullptr) {
             cudaSetDevice(devs[(size_t) L[0].dev].id);
             Standin h{};
@@ -2997,6 +3000,13 @@ struct Model::Impl {
             err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
+        }
+        {   // Q4 (STRATA_LOWRANK=1, opt-in; off: nothing runs): the copies and the skip counts beside the pack's other state
+            const char* lrv = std::getenv("STRATA_LOWRANK");
+            if (lrv != nullptr && lrv[0] == '1') {
+                const char* lv = std::getenv("STRATA_LOWRANK_LAYERS");
+                lr.open(o.pack, g.nl, g.n_exp, g.dim, g.ff, g.lim, lv != nullptr ? std::string(lv) : std::string());
+            }
         }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
@@ -12134,6 +12144,7 @@ struct Model::Impl {
                 int tok_of[kWin * kPicks];
                 int nslots = 0;
                 std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i), CPU-lane only
+                std::vector<LowRank::Pick> lr_list;       // (Q4) this layer's picks the weight rule left out, for their copies' output (empty when off)
                 // (T <= 127 only: the header's T is 7 bits beside the guesses flag - a prompt chunk of more tokens wrapped it and broke every
                 //  record after it, 6 Nov)
                 if (trace_f != nullptr && !l.mtp && T <= 127) {   // DS4_TRACE=file: one record a route request: u8 layer, u8 T, T x k int16 expert ids
@@ -12215,6 +12226,10 @@ struct Model::Impl {
                             }
                             if (dsk && i >= dsk_rank && r.w[t][i] < disk_skip_w * wsum && !in_ram(l, e)) {
                                 ++st.skipped;
+                                if (lr.on()) {   // (Q4) counted, and computed from its copy at the combine when one exists
+                                    lr.note_skip(li, e);
+                                    lr_list.push_back(LowRank::Pick{t, e, r.w[t][i]});
+                                }
                                 continue;
                             }
                             if (xc) xs_miss[(size_t) l.il].fetch_add(1, std::memory_order_relaxed);   // (the CPU lane computes it exactly)
@@ -12327,6 +12342,18 @@ struct Model::Impl {
                     }
                     st.cpu_ms += now_ms() - tc;
                     st.cpu_experts += nslots;
+                }
+                if (!lr_list.empty()) {   // (Q4) a skipped pick's output from its copy, when one exists, weighted as the pick would be; it joins the token's CPU part
+                    std::vector<float> yb((size_t) g.dim);
+                    for (const LowRank::Pick& p : lr_list) {
+                        if (!lr.apply(li, p.e, &r.x[p.t][0], yb.data())) continue;
+                        float* o = rp.part[p.t];
+                        if (rp.cpu[p.t] == 0) {   // no CPU part for this token in this layer yet: it starts from zero
+                            for (int e = 0; e < g.dim; ++e) o[e] = 0.0f;
+                            rp.cpu[p.t] = 1;
+                        }
+                        for (int e = 0; e < g.dim; ++e) o[e] += p.w * yb[(size_t) e];
+                    }
                 }
                 if (tlo) {   // the lane's waits on reads drawn first, then its experts (the two interleave as reads land)
                     tlt[6] = tl::ns();
@@ -13197,6 +13224,7 @@ struct Model::Impl {
             const float& risk;
             const bool& flipped;
             ~Report() {
+                m->lr.tick();   // (Q4: the copies' line every 1024 decode steps, the skip counts' halving and save every 4096; off: nothing)
                 if (m->ws_on && ++m->ws_steps % 1024 == 0 && m->d_standin != nullptr) {   // (Q7) one line per 1024 decode steps
                     cudaSetDevice(m->devs[(size_t) m->L[0].dev].id);
                     Standin h{};
