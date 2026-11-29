@@ -162,7 +162,7 @@
     }
   }
 
-  let cacheKey = "", layerUnder = null, layerOver = null, layerWarned = false;
+  let cacheKey = "", layerUnder = null, layerOver = null, layerCaps = null, layerWarned = false;
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { cacheKey = ""; });   // the display face arrived: repaint the cached text
 
   function draw(elapsed) {
@@ -354,13 +354,9 @@
     win(Rw + .4 * sc); ctx.strokeStyle = "#0c0b0a"; ctx.lineWidth = 2.6 * sc; ctx.stroke();              // the gasket
     win(R); ctx.strokeStyle = "#17130f"; ctx.lineWidth = 1; ctx.stroke();                                // the outer edge
 
-    // ---- the take-up reel at the open end: the old paper winds away on the left, its spindle seated in the trim
-    const rx = pad, rw = roll, g1 = ctx.createLinearGradient(rx, 0, rx + rw, 0);
-    g1.addColorStop(0, "#6e6150"); g1.addColorStop(.18, "#d9cfb6"); g1.addColorStop(.45, "#f7f0da"); g1.addColorStop(.75, "#cdbf9f"); g1.addColorStop(1, "#7a6c58");
-    ctx.save(); ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 8; ctx.shadowOffsetX = 2;
-    ctx.fillStyle = g1; rrect(rx, hy - Rw - 2, rw, 2 * Rw + 4, rw * 0.45); ctx.fill(); ctx.restore();
-    ctx.strokeStyle = "rgba(60,44,20,.32)"; ctx.lineWidth = 1;
-    for (let q = 1; q <= 4; q++) { const x = rx + (rw * q) / 5; ctx.beginPath(); ctx.moveTo(x, hy - Rw); ctx.lineTo(x, hy + Rw); ctx.stroke(); }
+    };
+    const rx = pad, rw = roll;                                          // the take-up reel's box
+    const paintCaps = () => {                                           // the spindle's chrome caps, over the reel
     for (const yy of [hy - R + bw / 2, hy + R - bw / 2]) {                                              // the spindle's chrome caps
       const cg = ctx.createRadialGradient(rx + rw / 2 - 2, yy - 2, 1, rx + rw / 2, yy, bw * 0.8);
       cg.addColorStop(0, "#ffffff"); cg.addColorStop(.5, "#a7adb4"); cg.addColorStop(1, "#3e434a");
@@ -380,7 +376,7 @@
         finally { ctx = saved; }
         return c;
       };
-      layerUnder = mk(paintUnder); layerOver = mk(paintOver); cacheKey = key;
+      layerUnder = mk(paintUnder); layerOver = mk(paintOver); layerCaps = mk(paintCaps); cacheKey = key;
     }
     const blit = (c) => { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(c, 0, 0); ctx.restore(); };
     blit(layerUnder);
@@ -400,6 +396,32 @@
     }
     ctx.restore();
     blit(layerOver);
+    // ---- the take-up reel: a cylinder on a vertical spindle; the paper winds onto it, so its layers turn at (paper speed) / (radius)
+    {
+      const rad = rw / 2, cx = rx + rad, top = hy - Rw - 2, hgt = 2 * Rw + 4;
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,.5)"; ctx.shadowBlur = 8; ctx.shadowOffsetX = 2;
+      const g1 = ctx.createLinearGradient(rx, 0, rx + rw, 0);
+      g1.addColorStop(0, "#6e6150"); g1.addColorStop(.18, "#d9cfb6"); g1.addColorStop(.45, "#f7f0da"); g1.addColorStop(.75, "#cdbf9f"); g1.addColorStop(1, "#7a6c58");
+      ctx.fillStyle = g1; rrect(rx, top, rw, hgt, rw * 0.45); ctx.fill();
+      ctx.restore();
+      ctx.save();
+      rrect(rx, top, rw, hgt, rw * 0.45); ctx.clip();
+      const step = Math.PI / 11, turn = ((pn / 1000) * (pps / rad)) % (2 * step * 11);        // the paper's speed over the radius: it runs left, so the front turns left
+      for (let k = 0; k < 22; k++) {
+        const th = ((k * step - turn) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI), s = Math.sin(th), c = Math.cos(th);
+        if (c <= 0.02) continue;                                                            // behind the cylinder
+        const x = cx + rad * 0.94 * s, mark = k % 6 === 0;                                  // a darker, wider layer now and then, so the turning reads
+        ctx.strokeStyle = mark ? `rgba(60,40,16,${(0.22 + 0.3 * c).toFixed(3)})` : `rgba(60,44,20,${(0.1 + 0.26 * c).toFixed(3)})`;
+        ctx.lineWidth = (mark ? 1.7 : 1) * Math.max(0.8, sc * (0.35 + 0.65 * c));
+        ctx.beginPath(); ctx.moveTo(x, top + 2); ctx.lineTo(x, top + hgt - 2); ctx.stroke();
+      }
+      const sh = ctx.createLinearGradient(rx, 0, rx + rw, 0);                               // the cylinder's own light, over the moving layers
+      sh.addColorStop(0, "rgba(20,12,4,.45)"); sh.addColorStop(.28, "rgba(255,255,255,.18)"); sh.addColorStop(.5, "rgba(255,255,255,0)"); sh.addColorStop(1, "rgba(20,12,4,.5)");
+      ctx.fillStyle = sh; ctx.fillRect(rx, top, rw, hgt);
+      ctx.restore();
+    }
+    blit(layerCaps);
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
