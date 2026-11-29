@@ -29,3 +29,17 @@ counters are the better evidence. Answers were read (the arithmetic prompt reach
 Qwen showed the gains and nothing here shows harm: the speed with each on (6.74 / 6.84 / 6.73 tok/s) is the baseline's (6.74), the answers are
 right, S6's moves are byte-verified, and S6 refuses by itself in the ring/lend configuration. A card with few experts in VRAM cannot show
 placement or swap gains, so the absence of a win here is not evidence against them.
+
+## Second round (29 Nov, later): the rejected candidates implemented, and S11-S13, S15
+Test: the same Maya-XS legs; decode tok/s is the mean of the four prompts; the CPU-lane share and the engines' own counters are the better evidence.
+
+| Item | Switch | Result |
+|---|---|---|
+| S6 controller fix | (DS4_CROSS_SWAP, default ON) | the old tolerance had a floor of 2 slots (27% of a 7-expert layer), so no layer ever counted as "under target" and the controller settled at once; integer targets that sum to the resident total and a 1-slot tolerance fix it. Self-test (DS4_XS_SELFTEST=1): PASS, 36 slots planned in 14 moves. Live (ring off): 6 layers over target, 2 under, every pair refused as "too hot a victim", 0 moved, 0 byte mismatches |
+| first-layer pile-up | (load code) | leftovers are spread one expert per layer per round: the layout starts at 6-7 resident per layer instead of 39 on layer 0 |
+| S7 miss-rate weights | DS4_PLACE_BY_MISS (now OFF) | did NOT settle: over six starts the weights ran to the clamp (x0.57..1.44 -> x0.18..2.8), miss share flat at 40-41%; the layers' miss rates barely respond to +-5 slots of 256 |
+| S7 replacement | DS4_PLACE_BY_VALUE (default ON) | the next slot goes to the layer whose next-best uncached expert is hottest by the profile (band 0.5x..2x). Engine line: the profile's picks served from VRAM 21.23% vs 18.83% for the uniform split (+2.4 points); measured decode 6.79 vs 6.94 tok/s, CPU lane -0.3 points: within the noise, no harm |
+| S11 + S12 launch fusions | DS4_FUSE_LEARN, DS4_FUSE_ROUTE (default ON) | about 78 launches saved a window (route: publish + look-ahead; learn: y_e capture); the S11 part and 27a18889b: DeepSeek's route kernel already folds it |
+| S13 read order + learner timing | DS4_RA_ORDER, DS4_LEARN_TIMING (default ON; DS4_RA_YIELD off as on main) | 2763 of 75363 guess reads taken out of queue order; 2125 frozen-leader windows held back by the cadence |
+| everything on vs everything off (serving config, two rounds) | | 6.95 vs 6.76 tok/s (+2.8%, same direction in both rounds, inside the noise); the CPU-lane share unchanged |
+| S15 server fixes | (always on; STRATA_BUDGET_TAIL=0 off) | monitor stored as pieces (ported); budget wrap-up keeps the engine's tail (ported); two commits not applicable; 6 new unit tests pass without a GPU |
