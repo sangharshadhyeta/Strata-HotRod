@@ -524,5 +524,75 @@ sub("""                } else if (wnn) {
                     }
 """)
 
+# 16. upstream d34c9a31e / a29977bd2 / 8fffe81d4 (prompt kernels of PR #3248): the QSA block scores as oneMKL GEMM tiles (default on a
+#     Battlemage card from STRATA_SELECT_GEMM_MIN = 2048 blocks; STRATA_SELECT_GEMM=0 off, =1 every card), and the per-cell prompt
+#     attention as the fallback when the ESIMD kernel refuses the pools (Battlemage only here; STRATA_ATTN_PERCELL=0 off, =1 any card)
+sub('#include "bmg_gdn_residual.hpp"\n',
+    '#include "bmg_gdn_residual.hpp"\n'
+    '#include <oneapi/mkl.hpp>   // the QSA block scores as GEMM tiles\n'
+    'namespace strata::kernels {   // SYCL-only entry points (qsa_select.dp.cpp, qsa_decode_attn.dp.cpp), kept out of the shared headers\n'
+    'void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb, const float* dead, const float* q_idx,\n'
+    '                             const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores, void* stream);\n'
+    'void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,\n'
+    '                             int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);\n'
+    '}\n')
+sub("""                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             m.cs, active))
+""", """                        // SYCL: the scores as oneMKL FP32 GEMM tiles (pooled keys x the batch's indexer queries) and a relu-sum
+                        // (qsa_block_scores_reduce); FP32, another summation order than the warp kernel (not bitwise).  The tile
+                        // lives in the attention scratch, free until this layer's attention.  Default: a Battlemage card, from
+                        // STRATA_SELECT_GEMM_MIN blocks (2048; +19% to +28% prompt at 100K-128K on 2x Arc Pro B65, upstream);
+                        // STRATA_SELECT_GEMM=0 the warp kernel always, =1 the GEMM on every card.
+                        static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
+                        static const int64_t sel_gemm_min = [] { const char* v = std::getenv("STRATA_SELECT_GEMM_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 2048; }();
+                        const bool sel_gemm = sel_gemm_mode > 0 || (sel_gemm_mode < 0 && active >= sel_gemm_min &&
+                                                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage);
+                        const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
+                            strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
+                        bool sel_done = false;
+                        if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 && sel_tile >= 256) {
+                            try {
+                                for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
+                                    const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
+                                    oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
+                                                                          oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
+                                                                          1.0f, st.idx_pooled + b0 * 128, 128,
+                                                                          m.q_idx + t0 * 512, 128, 0.0f, m.attn_scratch, sel_tile);
+                                    strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
+                                                                             m.q_idx + t0 * 512, steps0, nb, m.max_blocks,
+                                                                             m.sel_scores, m.cs);
+                                }
+                                sel_done = true;
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt block selection on oneMKL GEMM tiles (STRATA_SELECT_GEMM)\\n"); }
+                            } catch (const std::exception& ex) {
+                                static bool said = false;
+                                if (!said) std::fprintf(stderr, "prefill: the GEMM block scores failed (%s); the warp kernel instead\\n", ex.what());
+                                said = true;
+                            }
+                        }
+                        if (!sel_done && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             m.cs, active)))
+""")
+sub("""                            const int64_t nb = std::min(m.attn_batch, T - t0);
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,""",
+"""                            const int64_t nb = std::min(m.attn_batch, T - t0);
+                            // SYCL: the scores one work-item per cell (qsa_prompt_attn_percell, 128-cell chunks; FP32, not bitwise
+                            // with the warp kernel), reached when the ESIMD kernel refused the pools.  Default on a Battlemage
+                            // card; STRATA_ATTN_PERCELL=0 the warp kernel, =1 every card.
+                            static const int percell_env = [] { const char* v = std::getenv("STRATA_ATTN_PERCELL"); return v ? std::atoi(v) : -1; }();
+                            if (percell_env > 0 || (percell_env < 0 &&
+                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage)) {
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt attention on the per-cell kernel (STRATA_ATTN_PERCELL)\\n"); }
+                                strata::kernels::qsa_prompt_attn_percell(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                                         m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
+                                                                         s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                continue;
+                            }
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,""")
+
 open(f"{W}/sycl/src/prefill/prefill.cpp", "w").write(s)
 print("prefill.cpp rebuilt:", s.count("\n"), "lines")
