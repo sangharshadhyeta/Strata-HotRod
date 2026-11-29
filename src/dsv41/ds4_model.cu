@@ -1517,6 +1517,16 @@ struct Model::Impl {
     bool learn_observe = false;         // DS4_STANDIN_LEARN=observe: samples collected and saved, no correction applied
     int learn_slot = -1;                // the re-checked token's stand-in slot at its first substituted layer (learn_prepare)
     int learn_pass = 0;                // 1: the first pass of a token (captures y_s), 2: the exact re-run (captures y_e), 0: none
+    // S11 / S12 (docs/S11-S12-ds.md): launch fusions that change no result.  Default on; DS4_FUSE_LEARN=0 / DS4_FUSE_ROUTE=0 keep the separate launches.
+    static constexpr const char* kEnvFuseLearn = "DS4_FUSE_LEARN";
+    static constexpr const char* kEnvFuseRoute = "DS4_FUSE_ROUTE";
+    static constexpr long long kFuseReportEvery = 1024;   // windows between two report lines
+    bool fuse_learn_on = false;   // the re-run's y_e copy rides moe_down's combine kernel (needs the learner)
+    bool fuse_route_on = false;   // the publish launch folds into the router's (T == 1), the look-ahead guesses of a layer share one launch
+    std::atomic<long long> fuse_windows{0};        // decode-or-prefill windows seen at the first trunk layer while a fusion is on
+    std::atomic<long long> fuse_pub_saved{0};      // publish_kernel launches not made
+    std::atomic<long long> fuse_ahead_saved{0};    // route_ahead launches not made (jobs - 1 per layer)
+    std::atomic<long long> fuse_learn_saved{0};    // standin_capture launches (y_e) not made
     int* d_cap_rec = nullptr;           // [nl][4] device: each trunk layer's first stand-in of the token (slot, true expert, stand-in; slot -1 none)
     int* d_want = nullptr;              // [nl] device: the slot the re-run captures in each layer (-1 none)
     float* d_pair_c = nullptr;          // [nl][n][n] device: the correction per (layer, e, s); 1 until the pair is ready
@@ -4027,6 +4037,7 @@ struct Model::Impl {
         lend_init();   // (DS4_LEND: the arena's fill thread and its streams; the first fill is asked for once the warm-up is done)
         la_init();   // (STRATA_LA_LEARN: the learner, on the trunk's GPU; on unless STRATA_LA_LEARN=0)
         standin_init();
+        fuse_init();   // (S11 / S12: after the learner is known; one start line says which launch fusions are on)
         pf_init();     // (STRATA_PREFILL_STANDIN: after the stand-ins and the chunk buffers)
         mask_init();   // (DS4_MASK: after the placement, which says which experts are on the card; the profile is loaded by now)
         if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
@@ -4847,6 +4858,59 @@ struct Model::Impl {
         }
         if (fr_on) learn_init();   // (DS4_STANDIN_LEARN: the flip re-check gives its samples)
         bal_init();                // (DS4_STANDIN_BALANCE: needs the learner)
+    }
+    // ---- S11 / S12: which launch fusions are on (one start line), the saved-launch counters and their report line
+    // An env value of "0" turns a fusion off; unset or anything else leaves it on.  A fusion that cannot be exactly equivalent here
+    // refuses, with the reason on stderr once.
+    void fuse_init() {
+        const char* el = std::getenv(kEnvFuseLearn);
+        const char* er = std::getenv(kEnvFuseRoute);
+        const bool want_l = el == nullptr || std::atoi(el) != 0;
+        const bool want_r = er == nullptr || std::atoi(er) != 0;
+        const char* why_l = nullptr;
+        const char* why_r = nullptr;
+        if (want_l) {
+            if (!learn_on) why_l = "the learner (DS4_STANDIN_LEARN) is off: no record to fold";
+            else if (!gg::moe_learn_tap_ok()) why_l = "this backend's combine has no tap";
+        }
+        if (want_r) {
+#if defined(STRATA_METAL)
+            why_r = "the Metal path has no request publish or look-ahead launches";
+#endif
+        }
+        fuse_learn_on = want_l && why_l == nullptr;
+        fuse_route_on = want_r && why_r == nullptr;
+        std::fprintf(stderr, "ds4: launch fusions: learn-record %s%s%s%s, route %s%s%s%s\n", fuse_learn_on ? "on" : "off",
+                     !want_l ? " (DS4_FUSE_LEARN=0)" : "", why_l != nullptr ? " (" : "", why_l != nullptr ? why_l : "",
+                     fuse_route_on ? "on" : "off", !want_r ? " (DS4_FUSE_ROUTE=0)" : "", why_r != nullptr ? " (" : "",
+                     why_r != nullptr ? why_r : "");
+        if (why_l != nullptr || why_r != nullptr) std::fprintf(stderr, "ds4: launch fusions: refused: %s\n", why_l != nullptr ? why_l : why_r);
+    }
+    // one first-trunk-layer window with fusion on: every kFuseReportEvery of them a line says what the fusions saved so far
+    void fuse_tick() {
+        const long long w = fuse_windows.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (w % kFuseReportEvery != 0) return;
+        const long long p = fuse_pub_saved.load(std::memory_order_relaxed), a = fuse_ahead_saved.load(std::memory_order_relaxed),
+                        c = fuse_learn_saved.load(std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "ds4: launch fusions: %lld windows: %lld launches saved (route: %lld publish + %lld look-ahead; learn: %lld y_e capture), "
+                     "%.2f a window\n", w, p + a + c, p, a, c, (double) (p + a + c) / (double) w);
+    }
+    void fuse_publish_note(bool folded, bool win_start) {
+        if (folded) fuse_pub_saved.fetch_add(1, std::memory_order_relaxed);
+        if (win_start) fuse_tick();
+    }
+    // this layer's look-ahead guesses: one launch for the collected jobs, else (nothing collected, or a refusal) the separate calls
+    void fuse_ahead_launch(const AheadJobs& jobs, int T, Req* req, cudaStream_t s) {
+        if (jobs.n <= 0) return;
+        if (route_ahead_multi(jobs, T, req, s)) {
+            fuse_ahead_saved.fetch_add(jobs.n - 1, std::memory_order_relaxed);
+            return;
+        }
+        for (int i = 0; i < jobs.n; ++i) {
+            const AheadJob& j = jobs.j[i];
+            route_ahead(j.logits, j.bias, j.n, j.m, T, req, j.off, s, &j.rm);
+        }
     }
     // STRATA_PREFILL_STANDIN's start, after standin_init (whose rule it takes): see pf_on
     void pf_init() {
@@ -15493,6 +15557,7 @@ struct Model::Impl {
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
             int na[3] = {0, 0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
+            AheadJobs fuse_jobs;     // (DS4_FUSE_ROUTE: this layer's route_ahead calls, at most kAheadJobs)
             const int a_max = la_lay && la_ahead2 && ahead_mode > 0 ? 2 : std::min(2, ahead_mode);   // (DS4_LA_AHEAD2: the learner's 2-ahead row too)
             for (int a = 1; lead && a <= a_max; ++a) {
                 const Layer* nx = ahead_layer(L0, a);
@@ -15502,7 +15567,11 @@ struct Model::Impl {
                 if (!la_lay) gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
                                                                          // weights instead: the same hit rate)
                 const RouteMask nrm = route_mask_of(*nx);   // (DS4_MASK: the guesses follow the layer's mask)
-                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s, &nrm);
+                if (fuse_route_on) {   // (DS4_FUSE_ROUTE: collected, launched together below)
+                    fuse_jobs.j[fuse_jobs.n++] = AheadJob{gl, nx->gate_bias, nx->n_exp, m, (a - 1) * kAhead1, nrm};
+                } else {
+                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s, &nrm);
+                }
                 na[a - 1] = m;
             }
             // the learner's 4-layers-ahead guesses (row 2 of glog_a, corrected by la_stage) for the read-ahead: their reads start three
@@ -15511,9 +15580,13 @@ struct Model::Impl {
                 if (const Layer* n4 = ahead_layer(L0, 4)) {
                     const int m = std::min(kPicks, n4->k_exp);
                     const RouteMask n4m = route_mask_of(*n4);
-                    route_ahead(d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, T, reqs + slot, kAhead1 + kPicks, s, &n4m);
+                    if (fuse_route_on)
+                        fuse_jobs.j[fuse_jobs.n++] = AheadJob{d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, kAhead1 + kPicks, n4m};
+                    else
+                        route_ahead(d.glog_a + (size_t) 2 * kWin * 1024, n4->gate_bias, n4->n_exp, m, T, reqs + slot, kAhead1 + kPicks, s, &n4m);
                     na[2] = m;
                 }
+            fuse_ahead_launch(fuse_jobs, T, reqs + slot, s);   // (DS4_FUSE_ROUTE: the collected guesses in one launch, else the separate calls)
             // DS4_PCIE_BALANCE: this use may take the PCIe lane (decode token, the routed MoE path, the lead member); the staging of its parity must be
             // free (the last use's MoE ended) and the copy queue short - else nothing is marked. need is written by the route either way.
             PcieRoute pr;
@@ -15564,7 +15637,9 @@ struct Model::Impl {
                           lrn && !learn_observe ? d_pair_c + (size_t) l.il * g.n_exp * g.n_exp : nullptr, lrn ? d_cap_rec + (size_t) 4 * l.il : nullptr,
                           lrn && bal_on ? d_pair_err + (size_t) l.il * g.n_exp * g.n_exp : nullptr,   // (stand-ins: decode tokens of the trunk only)
                           mlv ? d_mev : nullptr, l.il, l.il == 0,   // (DS4_MASK=learn: the first trunk layer resets the token's list)
-                          mlv ? d_mcost : nullptr, mlv ? l.il : -1);   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
+                          mlv ? d_mcost : nullptr, mlv ? l.il : -1,   // (DS4_MASK_RESIDENT: this layer's off-card picks, on the same tokens)
+                          fuse_route_on);
+            if (fuse_route_on) fuse_publish_note(lead && T == 1, lead && l.il == 0 && !l.mtp);   // (T == 1 with a request: the publish launch folded into the router's)
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
@@ -15609,10 +15684,18 @@ struct Model::Impl {
                 // re-check's sample reads the slice; 6 Nov - a copy kernel per layer on every token was the learner's only per-token cost)
                 const bool bank = learn_pass == 1 && mx && !l.mtp && l.il < g.nl;
                 if (bank) gg::moe_part_override(d_ys + (size_t) l.il * kPicks * g.dim);
+                // DS4_FUSE_LEARN: the re-run's y_e copy rides moe_down's combine kernel (no capture launch of its own)
+                const bool cap2 = learn_pass == 2 && mx && !l.mtp && l.il < g.nl;
+                const bool tap = cap2 && fuse_learn_on;
+                if (tap) gg::moe_learn_tap(d_want + l.il, d_ye + (size_t) l.il * g.dim);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (tap) {
+                    gg::moe_learn_tap(nullptr, nullptr);
+                    fuse_learn_saved.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (bank) gg::moe_part_override(nullptr);
-                if (learn_pass == 2 && mx && !l.mtp && l.il < g.nl) learn_capture(l.il, s);   // (the re-run only: its true expert's output)
+                if (cap2 && !tap) learn_capture(l.il, s);   // (the re-run only: its true expert's output)
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
                 if (pc_allowed) (void) cudaEventRecord(pc_t1, s);   // (DS4_PCIE_BALANCE: this use's end: the next use of the parity waits for it)
             } else {   // each distinct expert read once for the window's tokens

@@ -1807,7 +1807,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             const float* __restrict__ pair_c, int* cap_rec,
                                                             const float* __restrict__ pair_err, MaskEvs* __restrict__ mev,
                                                             int mev_layer, bool mev_reset, unsigned* __restrict__ mcost,
-                                                            int mcost_layer) {
+                                                            int mcost_layer, const PubTail pt) {
     __shared__ float sc[1024], bs[1024];
     __shared__ float bv[32];
     __shared__ int bi[32];
@@ -2002,6 +2002,20 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __syncthreads();
     if (req != nullptr && on_cpu)
         for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    // DS4_FUSE_ROUTE (a one-token window: this block is the whole grid): publish_kernel's work after this block's own request writes - every
+    // thread fences its writes (the x copy) system-wide, then thread 0 does what publish_kernel did, in its order
+    if (pt.on && req != nullptr) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            req->na[0] = pt.na0;
+            req->na[1] = pt.na1;
+            req->na[2] = pt.na2;
+            req->T = (int) gridDim.x;
+            __threadfence_system();
+            *(volatile unsigned*) &req->seq = pt.seq;
+        }
+    }
 }
 
 // the row's two largest logits and the first one's id: each thread its own pair, then the block's (ties: the lower id first)
@@ -2047,16 +2061,16 @@ __global__ void __launch_bounds__(1024) logit_top2_kernel(const float* __restric
 }
 
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
-__global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restrict__ logits,
-                                                          const float* __restrict__ bias, int n, int m, Req* req,
-                                                          int off, const RouteMask rm) {
+// (DS4_FUSE_ROUTE: the body is a device function so route_ahead_kernel's one launch and route_ahead_multi_kernel's block-per-(token, job)
+// launch run the same code; t is the token's row)
+__device__ __forceinline__ void route_ahead_body(const float* __restrict__ logits, const float* __restrict__ bias, int n, int m,
+                                                 Req* req, int off, const RouteMask& rm, int t) {
     __shared__ float bs[1024];
     __shared__ float bv[32];
     __shared__ int bi[32];
     __shared__ int pk[kAhead1];   // (m <= kAhead1: the guesses of one layer)
     __shared__ int mcand[kAhead1], n_mc, mwant, mmoved;
     __shared__ float mval[kAhead1];   // (as mcand: up to m <= kAhead1 candidates)
-    const int t = blockIdx.x;
     logits += (size_t) t * 1024;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
@@ -2092,6 +2106,18 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
     }
     if (threadIdx.x == 0)
         for (int r = 0; r < m; ++r) req->ahead[t][off + r] = pk[r];
+}
+__global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restrict__ logits,
+                                                          const float* __restrict__ bias, int n, int m, Req* req,
+                                                          int off, const RouteMask rm) {
+    route_ahead_body(logits, bias, n, m, req, off, rm, blockIdx.x);
+}
+// DS4_FUSE_ROUTE: up to kAheadJobs route_ahead launches of one layer (the next layer's guesses, the one after's, the learner's four-ahead
+// row) in one launch: grid (T, jobs), block (x, y) runs job y on token x.  The jobs write disjoint req->ahead ranges and read their own
+// logits, so the order the separate launches ran in does not matter.
+__global__ void __launch_bounds__(512) route_ahead_multi_kernel(const AheadJobs jobs, Req* req) {
+    const AheadJob& j = jobs.j[blockIdx.y];
+    route_ahead_body(j.logits, j.bias, j.n, j.m, req, j.off, j.rm, blockIdx.x);
 }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, int na2) {
@@ -2533,7 +2559,7 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, int na2, Standin* standin, const PcieRoute* pc, const RouteMask* rmask,
                    float* pair_c, int* cap_rec, const float* pair_err, MaskEvs* mev, int mev_layer, bool mev_reset,
-                   unsigned* mcost, int mcost_layer) {
+                   unsigned* mcost, int mcost_layer, bool fuse_publish) {
 #if defined(STRATA_METAL)
     // selection only: the prefetch schedule (req) is published by the CUDA kernel, and is turned on separately here
     // (the Metal selection has no DS4_MASK: rmask is for the CUDA kernels only)
@@ -2546,11 +2572,19 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
 #endif
     static const PcieRoute no_pcie{};
     static const RouteMask no_mask{};
+    PubTail pt;   // (DS4_FUSE_ROUTE: only a one-token window, whose single block is the whole grid, publishes from inside the kernel)
+    if (fuse_publish && req != nullptr && T == 1) {
+        pt.on = 1;
+        pt.seq = seq;
+        pt.na0 = na0;
+        pt.na1 = na1;
+        pt.na2 = na2;
+    }
     strata_ds4_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                                            vl != 0 ? bias_vl : nullptr, vl, standin, pc != nullptr ? *pc : no_pcie,
                                            rmask != nullptr ? *rmask : no_mask, pair_c, cap_rec, pair_err, mev, mev_layer, mev_reset,
-                                           mcost, mcost_layer);
-    if (req != nullptr) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, na2);
+                                           mcost, mcost_layer, pt);
+    if (req != nullptr && !pt.on) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, na2);
 }
 /// STRATA_STANDIN_LEARN: dst[e] = part[r][e] for the slot r the device's record names (sel[0]; -1: nothing copied), part the per-slot
 /// down outputs of a token's experts (dim floats a slot).
@@ -2634,6 +2668,20 @@ void route_ahead(const float* logits, const float* bias, int n, int m, int T, Re
     static const RouteMask no_mask{};
     if (req != nullptr && m > 0 && m <= kAhead1 && T > 0 && n <= 1024 && off + m <= kAhead)
         strata_ds4_launch(route_ahead_kernel, T, 512, 0, s, logits, bias, n, m, req, off, rmask != nullptr ? *rmask : no_mask);
+}
+bool route_ahead_multi(const AheadJobs& jobs, int T, Req* req, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    (void) jobs; (void) T; (void) req; (void) s;
+    return false;   // (no prefetch schedule on the Mac path: route_ahead launches nothing either)
+#else
+    if (req == nullptr || T <= 0 || jobs.n <= 0 || jobs.n > kAheadJobs) return false;
+    for (int i = 0; i < jobs.n; ++i) {   // (route_ahead's own guard, per job: a job it would skip makes the caller keep the separate calls)
+        const AheadJob& j = jobs.j[i];
+        if (!(j.m > 0 && j.m <= kAhead1 && j.n <= 1024 && j.off + j.m <= kAhead)) return false;
+    }
+    strata_ds4_launch(route_ahead_multi_kernel, dim3((unsigned) T, (unsigned) jobs.n), 512, 0, s, jobs, req);
+    return true;
+#endif
 }
 bool router_nonfinite_take(cudaStream_t s) {
 #if defined(STRATA_METAL)
