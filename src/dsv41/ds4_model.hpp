@@ -33,6 +33,8 @@ struct Options {
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
     int cpu_threads = 0;              // 0: the physical cores
+    // --batch: 2 = two conversation slots, each with its own K/V and state (max_context each); 0: off
+    int batch = 0;
     std::string profile;              // expert hit counts (read to place the hottest experts in VRAM, written back)
     // --profile-readonly: read the profile to place the experts, never write it back.  Without this the run's routing
     // counts go into the file, so the next run places experts differently and greedy output / KL move between runs.
@@ -169,6 +171,11 @@ public:
     int vocab() const;
     int dim() const;
     const std::vector<int32_t>& tokens() const;   // what the state has consumed, in order
+
+    /// --batch: the slots (0: off), making one of them the slot every state call works on, and a slot's tokens.
+    int batch_slots() const;
+    void select_slot(int slot);
+    const std::vector<int32_t>& slot_tokens(int slot) const;
 
     void reset();
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);

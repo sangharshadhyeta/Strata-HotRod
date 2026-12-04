@@ -1,6 +1,6 @@
 # `--batch` on the DeepSeek engine: scope and plan (4 Dec 2026)
 
-Status: **plan only, nothing built.**
+Status: stage 1 and stage 2 built (not run): `BATCH-ds-stage2.md`; the Qwen comparison: `BATCH-ds-qwen-map.md`.
 
 ## Where things stand
 * The server already speaks the batch protocol (`BGEN`, `BADM`, `BDONE`, `BSTOP`, `BYIELD`; `serve/server.py`, shared with Qwen).

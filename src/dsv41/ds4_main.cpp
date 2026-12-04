@@ -25,6 +25,7 @@
 #include <libproc.h>   // proc_pid_rusage: the bytes this process had the storage read (io_read_bytes)
 #endif
 #include "ds4_launch.h"   // ds4_dbg
+#include "ds4_batch.hpp"
 #include "ds4_model.hpp"
 #include "ds4_penalty.hpp"   // the request's repetition / frequency / presence penalties (pure; DS4_PEN_SELFTEST)
 #include "ds4_experts_rule.hpp"
@@ -108,6 +109,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties, pictures or learners)] [--batch-context N (tokens a slot)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -122,6 +124,26 @@ struct Lines {
     std::deque<std::string> q;
     bool eof = false;
     std::atomic<bool> stop{false};
+    // --batch (batch_mode): a request line can wait in the queue while a batch window runs, so a STOP that arrives then
+    // belongs to that request and is kept for it (stop_queued) instead of being cleared when the request starts
+    bool batch_mode = false;
+    std::atomic<bool> stop_queued{false};
+    bool request_waits() const {   // (with mu held)
+        for (const std::string& s : q)
+            if (s.rfind("GEN", 0) == 0 || s.rfind("BGEN", 0) == 0) return true;
+        return false;
+    }
+    bool try_next(std::string& l) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        l = q.front();
+        q.pop_front();
+        return true;
+    }
+    bool ended() {
+        std::lock_guard<std::mutex> lk(mu);
+        return eof && q.empty();
+    }
     void start() {
         std::thread([this] {
             std::string l;
@@ -129,7 +151,8 @@ struct Lines {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 std::lock_guard<std::mutex> lk(mu);
                 if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
-                    stop.store(true);
+                    if (batch_mode && request_waits()) stop_queued.store(true);
+                    else stop.store(true);
                     continue;
                 }
                 if (l == "QUIT") stop.store(true);
@@ -480,11 +503,14 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 
 int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
     std::vector<int> eos = parse_ids(eos_list);
+    const bool batched = m.batch_slots() > 0;
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+    if (batched) std::printf("INFO batch_slots=%d slot_cache=1 batch_groups=1\n", m.batch_slots());
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
     Lines in;
+    in.batch_mode = batched;
     in.start();
     std::string line;
     unsigned long long counter = 0;
@@ -527,7 +553,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // shorter one is read again in about the time its slot would take).  Text only: a conversation that holds pictures
     // is not set aside, and a prompt with pictures takes none back.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    const bool slot_keep =
+    if (batched && std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0)
+        std::fprintf(stderr, "ds4 serve: --batch: STRATA_DS4_SLOT_KEEP is off (kept conversations are not supported with two slots; each slot keeps its own last one)\n");
+    const bool slot_keep = !batched &&
         std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
     const bool reuse = std::getenv("STRATA_DS4_REUSE") == nullptr || std::atoi(std::getenv("STRATA_DS4_REUSE")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
@@ -826,21 +854,134 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::signal(SIGPIPE, SIG_IGN);
 #endif
     }
-    while (in.next(line)) {
+    // --batch (docs/BATCH-ds-stage2.md): a slot that is decoding.  Its conversation's state is the model's slot of the same
+    // number; here: the token picked and not fed yet, and the request's own sampling.
+    struct BSlot {
+        bool active = false, stop = false;
+        int x = 0;
+        long long produced = 0, max_new = 0;
+        float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int top_k = 64;
+        unsigned long long seed = 0, counter = 0;
+        double t0 = 0;
+    };
+    BSlot bs[strata::ds4::batch::kSlots];
+    const auto bdone = [&](int b, const char* fin) {
+        std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
+        bs[b].active = false;
+    };
+    // one token of each decoding slot, in turn: what the solo loop does without drafts and penalties (step, then sample)
+    const auto batch_window = [&] {
+        for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
+            BSlot& sl = bs[b];
+            if (!sl.active) continue;
+            if (sl.stop) {
+                bdone(b, "cancel");
+                continue;
+            }
+            m.select_slot(b);
+            std::string e;
+            if (!m.step(sl.x, true, e)) {
+                if (gpu_fatal_text(e)) die_gpu_fatal(e);
+                std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
+                bdone(b, "cancel");
+                m.reset();
+                continue;
+            }
+            if (m.router_nonfinite()) {   // (read after every step, so the flag is this slot's)
+                bdone(b, "nonfinite");
+                m.reset();
+                continue;
+            }
+            const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++);
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            bool eos_hit = false;
+            for (int t : eos) eos_hit = eos_hit || y == t;
+            if (eos_hit) bdone(b, "stop");
+            else if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) bdone(b, "length");
+            else sl.x = y;
+        }
+        std::fflush(stdout);
+    };
+    for (;;) {
+        if (bs[0].active || bs[1].active) {
+            if (!in.try_next(line)) {
+                if (in.ended()) break;
+                batch_window();
+                continue;
+            }
+        } else if (!in.next(line))
+            break;
         if (line == "QUIT") break;
+        int admit = -1;   // the slot this request continues in (BGEN)
+        long long admit_max_new = 0;
+        if (batched) {
+            if (line.rfind("BSTOP ", 0) == 0) {
+                const int b = strata::ds4::batch::parse_bstop(line);
+                if (b >= 0 && bs[b].active) bs[b].stop = true;
+                continue;
+            }
+            // (a prompt read does not give way yet: the server frees the slot it reserved when it sees none did)
+            if (line.rfind("BYIELD", 0) == 0) continue;
+            if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+                std::printf("ERR batch: pictures are not supported with --batch\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("BGEN ", 0) == 0) {
+                int b = -1;
+                std::string rest;
+                if (!strata::ds4::batch::parse_bgen(line, b, admit_max_new, rest) || bs[b].active) {
+                    std::printf("ERR BGEN: no such free slot (--batch 2) or a bad max_new\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                admit = b;
+                line = "GEN 1" + rest;   // the prompt and the first token as a request of one token, in the slot's state
+            }
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }
-        in.stop.store(false);
+        in.stop.store(batched && in.stop_queued.exchange(false));
         Req r;
         if (!parse_gen(line, r, geni)) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
             continue;
         }
+        unsigned long long counter_after = 0;
+        if (batched) {
+            const char* why = r.pen.active() ? "penalties are not supported with --batch"
+                              : r.spec > 0 ? "drafting (spec=1) is not supported with --batch"
+                              : r.standin_floor != strata::ds4::standin_req::kAbsent || r.standin_mult != strata::ds4::standin_req::kMultAbsent
+                                  ? "standin_floor / standin_mult are not supported with --batch" : nullptr;
+            const int set = admit >= 0 ? admit
+                                       : strata::ds4::batch::pick_slot(r.ids, m.slot_tokens(0), m.slot_tokens(1), bs[0].active, bs[1].active);
+            if (why == nullptr && set < 0) why = "both slots are decoding";
+            if (why != nullptr) {
+                std::printf("ERR batch: %s\n", why);
+                std::fflush(stdout);
+                continue;
+            }
+            m.select_slot(set);
+            // the sampler's draws are this request's own: with a seed they start at 0, whatever ran before or beside it;
+            // without one they are taken from a block of the process counter no other request uses
+            const long long want = admit >= 0 ? admit_max_new : r.max_new;
+            counter_after = counter + (unsigned long long) std::max<long long>(0, std::min<long long>(want, m.max_context())) + 2;
+            if (r.seed != 0) counter = 0;
+        }
+        struct CounterGuard {
+            unsigned long long& c;
+            unsigned long long after;
+            ~CounterGuard() {
+                if (after != 0) c = after;
+            }
+        } counter_guard{counter, counter_after};
         const double t0 = now_ms();
         m.request_begin();   // (the auto RAM store's learning: the available RAM at this request's start)
         // S14: this request's own stand-in strictness, put back at the end of this iteration whichever way it ends (a continue, a break, a
@@ -1029,6 +1170,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fprintf(stderr, "ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, back ? from : (size_t) 0);
+            if (admit >= 0) std::printf("BADM %d 0\n", admit);
             std::fflush(stdout);
             continue;
         }
@@ -1311,7 +1453,34 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                              hits + mis > 0 ? 100.0 * (double) hits / (double) (hits + mis) : 0.0);
             }
         }
+        // (--batch: a router flag this request left behind must not end the next slot's step; its state is dropped)
+        const bool late_nan = batched && !nan_stop && m.router_nonfinite();
+        if (admit >= 0 && !nan_stop) {   // BADM <slot> <1 = decodes on in the batch windows | 0 = done>
+            const bool cont = !late_nan && produced == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
+                              !in.stop.load() && m.pos() < m.max_context();
+            if (cont) {
+                BSlot& sl = bs[admit];
+                sl = BSlot{};
+                sl.active = true;
+                sl.x = tok;   // picked and sent; the slot's first window feeds it
+                sl.produced = 1;
+                sl.max_new = admit_max_new;
+                sl.temperature = r.temperature;
+                sl.top_p = r.top_p;
+                sl.top_k = r.top_k;
+                sl.min_p = r.min_p;
+                sl.seed = r.seed;
+                sl.counter = counter;
+                sl.t0 = now_ms();
+            }
+            std::printf("BADM %d %d\n", admit, cont ? 1 : 0);
+            std::fflush(stdout);
+        }
         m.request_end(produced);
+        if (late_nan) {
+            m.reset();
+            held.clear();
+        }
         if (nan_stop) {   // (its state holds the NaNs: the next request starts from nothing)
             m.reset();
             held.clear();
@@ -1722,7 +1891,8 @@ int main(int argc, char** argv) {
     strata::ds4::Options o;
     std::string ids_s, dump, eos = "1";
     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
-    bool spec = true;
+    bool spec = true, spec_asked = false;
+    long long batch_n = 0, batch_context = 0;
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     bool serve_mode = false, vision_resident = false;
@@ -1740,6 +1910,8 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") o.pack = val("--pack");
+        else if (a == "--batch") batch_n = std::atoll(val("--batch").c_str());
+        else if (a == "--batch-context") batch_context = std::atoll(val("--batch-context").c_str());
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
@@ -1761,6 +1933,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark") {
             const std::string v = val("--dspark");
             spec = v != "off";
+            spec_asked = v == "on";
             o.dspark = v != "none";   // none: not even loaded
             o.dspark_auto = v == "auto";
         } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
@@ -1826,8 +1999,38 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    // --batch 2 (docs/BATCH-ds-stage2.md): two conversation slots, serve mode only; what cannot be kept per slot is refused
+    if (batch_n < 0 || batch_n > strata::ds4::batch::kSlots) {
+        std::fprintf(stderr, "strata-dsv41: --batch %lld is not supported: this engine runs at most 2 slots (--batch 2)\n", batch_n);
+        return 2;
+    }
+    if (batch_context != 0 && (batch_n != strata::ds4::batch::kSlots || batch_context < 0)) {
+        std::fprintf(stderr, "strata-dsv41: --batch-context needs --batch 2 and a positive number of tokens\n");
+        return 2;
+    }
+    if (batch_n == strata::ds4::batch::kSlots) {   // (--batch 1: one request at a time, as without it)
+        std::string why;
+        if (!serve_mode) why = " it needs --serve;";
+        if (spec_asked) why += " --dspark on (the drafter cannot be kept per slot yet);";
+        for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
+            why += " " + n + " is set (not supported per slot);";
+        if (!why.empty()) {
+            std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
+            return 2;
+        }
+        if (o.dspark) std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter is not loaded (not supported per slot)\n");
+        o.dspark = false;
+        o.dspark_auto = false;
+        spec = false;
+        o.batch = strata::ds4::batch::kSlots;
+        if (batch_context > 0) o.max_context = batch_context;
+    }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
+    if (o.batch > 0 && !o.profile.empty()) {
+        o.profile = strata::ds4::batch::own_profile(o.profile);
+        std::fprintf(stderr, "ds4: --batch 2: the expert profile is %s (the one-at-a-time profile is left as it is)\n", o.profile.c_str());
+    }
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;
     strata::ds4::Model m;
