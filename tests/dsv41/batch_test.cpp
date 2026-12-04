@@ -30,6 +30,12 @@ int main() {
     env.erase("DS4_STANDIN_LEARN");
     env["DS4_PICK"] = "adaptive";
     EXPECT(b::refused_env(get).size() == 1);
+    // a fixed mask fraction is a static rule: not refused; the learned one is
+    env["DS4_MASK"] = "0.25";
+    EXPECT(b::refused_env(get).size() == 1);
+    env["DS4_MASK"] = "learn";
+    EXPECT(b::refused_env(get).size() == 2);
+    env.erase("DS4_MASK");
 
     int s = -1;
     long long n = 0;
