@@ -884,8 +884,59 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
         bs[b].active = false;
     };
+    // STRATA_BATCH_COMBINED=1 (stage 3, docs/BATCH-ds-stage3.md): two decoding slots share one window (the MoE of both rows together);
+    // read once. Off (the default): the turn-taking loop below, as before.
+    const bool combined = batched && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
+    // the combined window of the decoding slots rows[0..n): one token each, one call; each slot then takes its own logit row
+    const auto combined_window = [&](const int* rows, int n) {
+        int states[strata::ds4::batch::kSlots], toks[strata::ds4::batch::kSlots];
+        for (int i = 0; i < n; ++i) {
+            states[i] = rows[i];
+            toks[i] = bs[rows[i]].x;
+        }
+        std::string e;
+        const bool ok = m.step_rows(states, toks, n, e);
+        if (!ok || m.router_nonfinite()) {   // (the router flag is the engine's: a combined window ends every row in it)
+            if (!ok) {
+                if (gpu_fatal_text(e)) die_gpu_fatal(e);
+                std::fprintf(stderr, "ds4 batch: combined window: %s\n", e.c_str());
+            }
+            for (int i = 0; i < n; ++i) {
+                m.select_slot(rows[i]);
+                bdone(rows[i], ok ? "nonfinite" : "cancel");
+                m.reset();
+            }
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
+            const int b = rows[i];
+            BSlot& sl = bs[b];
+            m.select_slot(b);   // (its position and length for the end test; the logits are the window's row i)
+            const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, nullptr, nullptr, i);
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            bool eos_hit = false;
+            for (int t : eos) eos_hit = eos_hit || y == t;
+            if (eos_hit) bdone(b, "stop");
+            else if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) bdone(b, "length");
+            else sl.x = y;
+        }
+    };
     // one token of each decoding slot, in turn: what the solo loop does without drafts and penalties (step, then sample)
     const auto batch_window = [&] {
+        if (combined) {
+            int rows[strata::ds4::batch::kSlots], n = 0;
+            for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
+                if (!bs[b].active) continue;
+                if (bs[b].stop) bdone(b, "cancel");
+                else rows[n++] = b;
+            }
+            if (n == strata::ds4::batch::kSlots) {
+                combined_window(rows, n);
+                std::fflush(stdout);
+                return;
+            }
+        }
         for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
             BSlot& sl = bs[b];
             if (!sl.active) continue;
@@ -2037,10 +2088,17 @@ int main(int argc, char** argv) {
         if (!serve_mode) why = " it needs --serve;";
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
+        // STRATA_BATCH_COMBINED=1 (stage 3): the combined window does not run the stand-ins' flip re-check yet, so it is refused with them on
+        const char* comb = std::getenv("STRATA_BATCH_COMBINED");
+        const char* comb_si = std::getenv("STRATA_STANDIN");
+        if (comb != nullptr && std::atoi(comb) != 0 && comb_si != nullptr && std::atoi(comb_si) != 0)
+            why += " STRATA_BATCH_COMBINED=1 with STRATA_STANDIN (the combined window does not run the stand-ins' flip re-check yet);";
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;
         }
+        if (comb != nullptr && std::atoi(comb) != 0)
+            std::fprintf(stderr, "ds4: --batch 2: the combined window is on (STRATA_BATCH_COMBINED=1): two slots' rows share one MoE pass\n");
         // --dspark on is not refused: the Qwen engine's batch windows draw no drafts unless --batch-mtp is given
         // (src/program/generate.cpp ~5877-5912, the batch-mtp opt-in), so the slots decode without a drafter, said here
         if (o.dspark || spec_asked)

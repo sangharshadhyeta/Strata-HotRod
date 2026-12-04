@@ -84,6 +84,8 @@ Design, the per-row inputs and the refusals: `BATCH-ds-stage3.md`. Steps (each c
 |---|---|---|
 | 1 (`layer` split) | `layer` = `layer_attn` + `layer_ffn` (pure split) | any non-batch greedy run: identical to the previous build |
 | 2 (infrastructure) | `plan_window(..., sync)`, `Dev::bh_res/bh_att/bpre` (batch only), `sample(..., row)` | the `--batch 2` stage-2 run: identical answers |
+| 3 (`Model::step_rows`) | the combined window, not called | (none by itself) |
+| 4 (wired) | `batch_window`: with `STRATA_BATCH_COMBINED=1` and two decoding slots, one `step_rows` call, each slot samples its row; refused at start with `STRATA_STANDIN` on | with the flag, two requests together: each answer equal to its solo answer on the same MoE path (the synchronous path: compare with the flag on and one slot). Without the flag: identical to the stage-2 run |
 
 ## Traps
 
