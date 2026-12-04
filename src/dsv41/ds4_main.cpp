@@ -109,7 +109,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties, pictures or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -542,6 +542,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
     }
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
+    // --batch: the pictures a state holds belong to that state. `held` is the running state's list; the others wait in held_of
+    // (a slot's pictures are its own conversation's, so a request in another slot must not compare or clear them).
+    std::vector<Pic> held_of[strata::ds4::batch::kSets];
+    int held_owner = strata::ds4::batch::kMain;   // (the state `held` belongs to)
     SpanCache spans;
     const int img_tok = m.image_token();
     // CONVERSATION SLOTS: a request that does not continue the conversation in the model first sets that one aside
@@ -938,21 +942,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             // (a prompt read does not give way yet: the server frees the slot it reserved when it sees none did)
             if (line.rfind("BYIELD", 0) == 0) continue;
-            if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
-                std::printf("ERR batch: pictures are not supported with --batch\n");
-                std::fflush(stdout);
-                continue;
-            }
-            if (line.rfind("BGEN ", 0) == 0) {
+            // (pictures: BGENI is admitted like BGEN, as GENI of one token; the pictures a state holds go with the state, see `held_of`)
+            if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+                const bool bimg = line.rfind("BGENI ", 0) == 0;
                 int b = -1;
                 std::string rest;
-                if (!strata::ds4::batch::parse_bgen(line, b, admit_max_new, rest) || bs[b].active) {
+                const std::string as_bgen = bimg ? "BGEN " + line.substr(6) : line;   // (parse_bgen reads the BGEN form)
+                if (!strata::ds4::batch::parse_bgen(as_bgen, b, admit_max_new, rest) || bs[b].active) {
                     std::printf("ERR BGEN: no such free slot (--batch 2) or a bad max_new\n");
                     std::fflush(stdout);
                     continue;
                 }
                 admit = b;
-                line = "GEN 1" + rest;   // the prompt and the first token as a request of one token, in the slot's state
+                line = (bimg ? "GENI 1" : "GEN 1") + rest;   // the prompt and the first token as a request of one token, in the slot's state
             }
         }
         const bool geni = line.rfind("GENI ", 0) == 0;
@@ -984,6 +986,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (r.spec > 0)
                 std::fprintf(stderr, "ds4 serve: --batch: spec=1 on this request: no drafter runs in batch, so it decodes one token a step\n");
             m.select_slot(set);
+            if (set != held_owner) {   // (the pictures follow their state: the running state's list goes back, this one's comes in)
+                held_of[held_owner] = std::move(held);
+                held = std::move(held_of[set]);
+                held_owner = set;
+            }
             // the sampler's draws are this request's own: with a seed they start at 0, whatever ran before or beside it;
             // without one they are taken from a block of the process counter no other request uses
             const long long want = admit >= 0 ? admit_max_new : r.max_new;
