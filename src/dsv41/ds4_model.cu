@@ -14145,6 +14145,94 @@ struct Model::Impl {
         learn_samples_req = 0;
     }
 
+    // ---- stage 3 (--batch, STRATA_BATCH_COMBINED=1; docs/BATCH-ds-stage3.md): ONE window with one token from each of n slots
+    // (states[i] takes tokens[i]). The attention of each slot's row runs on its own state (select_slot, then layer_attn with T = 1); the
+    // MoE of all n rows runs together (layer_ffn with T = n, the synchronous path). Row i of the logits is states[i]'s: sample it with
+    // sample(..., row = i). Each slot's conv gains one token and its position moves on as a decode step does. Refused (err) with the
+    // stand-ins on: their flip re-check and per-row flags are per token (not in this pass yet).
+    bool step_rows(const int* states, const int* tokens, int n, std::string& err) {
+        if (o.batch != strata::ds4::batch::kSlots || n < 1 || n > strata::ds4::batch::kSlots) {
+            err = "combined window: needs --batch and 1 to 2 rows";
+            return false;
+        }
+        if (d_standin != nullptr || fr_on) {
+            err = "combined window: the decode stand-ins are on (refused in this pass)";
+            return false;
+        }
+        if (devs.size() != 1 || L.empty()) {
+            err = "combined window: one GPU only";
+            return false;
+        }
+        const int D = g.dim, H = g.hc;
+        Dev& d = devs[(size_t) L[0].dev];
+        const size_t rowb = (size_t) H * D * sizeof(float);
+        std::vector<int64_t> p0(n);
+        std::vector<WinPlan> wps((size_t) n);
+        // the prologue, per slot: its token into its conversation, its embedding row, its window plan (the state's own carried counts)
+        for (int i = 0; i < n; ++i) {
+            select_slot(states[i]);
+            if (tokens[i] < 0 || tokens[i] >= g.vocab) {
+                err = "token " + std::to_string(tokens[i]) + " out of range";
+                return false;
+            }
+            if (conv.pos + 1 > cells()) {
+                err = "the context is full";
+                return false;
+            }
+            p0[(size_t) i] = conv.pos;
+            conv.slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
+            conv.toks.push_back(tokens[i]);
+            conv.ctoks.push_back(ctok(conv.pos, tokens[i]));
+            std::memcpy(h_emb + (size_t) i * D, emb_row(p0[(size_t) i], tokens[i]), (size_t) D * 2);
+            plan_window(p0[(size_t) i], 1, wps[(size_t) i], /*sync=*/true);
+        }
+        cudaSetDevice(d.id);
+        CK(emb_upload(d.emb_rows, h_emb, (size_t) n * D * 2, d.st));
+        embed(d.emb_rows, n, d.h, D, H, d.st);
+        init_pre(d.pre, n, d.st);
+        CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+        CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        WinPlan wpf;   // the shared MoE: the synchronous path, no routing sequence, no pictures
+        wpf.par = false;
+        wpf.async = false;
+        wpf.vl = 0;
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& l = L[(size_t) il];
+            for (int i = 0; i < n; ++i) {
+                select_slot(states[i]);   // (drains the device: the previous row's copies and Engram reads are done)
+                if (l.eg >= 0) {          // this slot's Engram rows for its token, asked before its attention (one batch per layer)
+                    EgBatch& b = *eg_win[(size_t) l.eg];
+                    if (b.live) eg_finish(b);
+                    eg_issue(p0[(size_t) i], 1, l.eg, nullptr, b);
+                }
+                CK(cudaMemcpyAsync(d.h, d.bh_res + (size_t) i * H * D, rowb, cudaMemcpyDeviceToDevice, d.st));
+                CK(cudaMemcpyAsync(d.pre, d.bpre + (size_t) i * 8, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+                if (!layer_attn(l, 0, p0[(size_t) i], 1, wps[(size_t) i], err)) return false;
+                CK(cudaMemcpyAsync(d.bh_att + (size_t) i * H * D, d.h, rowb, cudaMemcpyDeviceToDevice, d.st));
+            }
+            // the MoE of the n rows at once: their attention outputs are the window's rows
+            CK(cudaMemcpyAsync(d.h, d.bh_att, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+            if (!layer_ffn(l, 0, p0[0], n, wpf, err)) return false;
+            CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+            CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        }
+        // the epilogue, per slot: its position moves on (select_slot resets the logit rows, so the head runs after it)
+        CK(cudaMemcpyAsync(d.h, d.bh_res, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+        CK(cudaMemcpyAsync(d.pre, d.bpre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        for (int i = 0; i < n; ++i) {
+            select_slot(states[i]);
+            conv.pos = p0[(size_t) i] + 1;
+        }
+        cache_tick(n);
+        st.tokens += n;
+        n_logits = n;   // the head over the n rows: row i is states[i]'s (sample at that row)
+        if (!head_rows_dev(head_dev, n, err)) return false;
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        CK(cudaStreamSynchronize(hd.st));
+        return true;
+    }
+
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
     bool step(int token, bool want_logits, std::string& err) {
         if (!fr_on || !want_logits || d_standin == nullptr) return forward(&token, 1, want_logits ? 1 : 0, err);
@@ -17342,6 +17430,9 @@ Model::Model() : p_(new Impl) {}
 Model::~Model() = default;
 bool Model::load(const Options& o, std::string& err) { return p_->load(o, err); }
 bool Model::step(int token, bool logits, std::string& err) { return p_->step(token, logits, err); }
+bool Model::step_rows(const int* states, const int* tokens, int n, std::string& err) {
+    return p_->step_rows(states, tokens, n, err);
+}
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err) {
     Impl& p = *p_;
     p.pm.last = -1;

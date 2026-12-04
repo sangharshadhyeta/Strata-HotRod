@@ -126,6 +126,9 @@ public:
 
     /// Feeds `token` at position pos(); with logits, the next token's logits are left on the head's device.
     bool step(int token, bool logits, std::string& err);
+    /// --batch stage 3 (STRATA_BATCH_COMBINED=1): one window of n rows, row i = one token of state states[i] (n <= 2): the attention of each
+    /// row on its state, the MoE of all rows together. Logits: row i is states[i]'s (sample(..., row = i)). Refused with the stand-ins on.
+    bool step_rows(const int* states, const int* tokens, int n, std::string& err);
     /// Feeds n tokens (windows of up to 16, or a long run in chunks of prefill_chunk); the last `logits_rows` of them get
     /// logits (logits_rows > 16: only a run of one chunk or window).
     bool feed(const int* tokens, int n, int logits_rows, std::string& err);
