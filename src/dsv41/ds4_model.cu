@@ -1387,19 +1387,25 @@ struct Model::Impl {
     // the state
     int64_t pos = 0;
     std::vector<int32_t> toks, ctoks;
-    struct Check {                    // the state at a position: every window ring, the compressors' partial groups
-        int64_t pos = -1;
-        std::vector<std::vector<uint8_t>> win;
-        std::vector<std::vector<float>> comp;
-    };
-    static constexpr int kChecks = 4;
-    Check ck[kChecks];                // the end of the last prompt, the position before it, the anchor (the position
+    // The per-conversation state (docs/BATCH-ds-stage1.md): one Slot, conv.  Stage 1 of --batch: nothing else changes.
+    struct Slot {
+        struct Check {                // the state at a position: every window ring, the compressors' partial groups
+            int64_t pos = -1;
+            std::vector<std::vector<uint8_t>> win;
+            std::vector<std::vector<float>> comp;
+        };
+        static constexpr int kChecks = 4;
+        Check ck[kChecks];            // the end of the last prompt, the position before it, the anchor (the position
                                       // before the end of the first prompt of the run of prompts that each continued
                                       // the last in place: a chat template that drops earlier turns' reasoning at a new
                                       // user message re-renders the history from about there) and the prefix (where the
                                       // server said the prompt's shared start - system prompt and tools - ends: another
                                       // agent behind the same start goes back to it)
-    bool slot_held = false;           // slot_save took this state and nothing has changed it since
+        bool slot_held = false;       // slot_save took this state and nothing has changed it since
+    };
+    using Check = Slot::Check;
+    static constexpr int kChecks = Slot::kChecks;
+    Slot conv;
     // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the restore points of the request being decoded (host RAM; empty and unused when off)
     bool rb_armed = false;            // rollback_arm accepted: the serve loop takes points and rewinds on a brake
     rb::Ring<Check> rb_ring;
@@ -8870,8 +8876,8 @@ struct Model::Impl {
         pos = 0;
         toks.clear();
         ctoks.clear();
-        slot_held = false;
-        for (Check& c0 : ck) c0.pos = -1;
+        conv.slot_held = false;
+        for (Check& c0 : conv.ck) c0.pos = -1;
         for (Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
@@ -8890,7 +8896,7 @@ struct Model::Impl {
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
     // state is indexed by position, and what lies past a restored position is written again)
     void checkpoint(int slot) {
-        Check& c = ck[slot & (kChecks - 1)];
+        Check& c = conv.ck[slot & (kChecks - 1)];
         c.pos = pos;
         (void) check_capture(c);
     }
@@ -8924,22 +8930,22 @@ struct Model::Impl {
     int best_check(int64_t limit) const {
         int b = -1;
         for (int i = 0; i < kChecks; ++i)
-            if (ck[i].pos >= 0 && ck[i].pos <= limit && ck[i].pos <= pos && (b < 0 || ck[i].pos > ck[b].pos)) b = i;
+            if (conv.ck[i].pos >= 0 && conv.ck[i].pos <= limit && conv.ck[i].pos <= pos && (b < 0 || conv.ck[i].pos > conv.ck[b].pos)) b = i;
         return b;
     }
     int64_t restorable(int64_t limit) const {
         const int b = best_check(limit);
-        return b < 0 ? -1 : ck[b].pos;
+        return b < 0 ? -1 : conv.ck[b].pos;
     }
 
     // checkpoint 1 (the position before the last prompt's end) becomes the anchor too
     void pin() {
-        if (ck[1].pos > 0) ck[2] = ck[1];
+        if (conv.ck[1].pos > 0) conv.ck[2] = conv.ck[1];
     }
     // the checkpoints the state can go back to (what a slot of it keeps), latest first
     std::vector<int64_t> check_positions() const {
         std::vector<int64_t> v;
-        for (const Check& c : ck)
+        for (const Check& c : conv.ck)
             if (c.pos > 0 && c.pos <= pos && c.win.size() == L.size() &&
                 std::find(v.begin(), v.end(), c.pos) == v.end())
                 v.push_back(c.pos);
@@ -8950,7 +8956,7 @@ struct Model::Impl {
     std::vector<int> slot_checks() const {
         std::vector<int> v;
         for (int i = 0; i < kChecks; ++i)
-            if (ck[i].pos > 0 && ck[i].pos <= pos && ck[i].win.size() == L.size()) v.push_back(i);
+            if (conv.ck[i].pos > 0 && conv.ck[i].pos <= pos && conv.ck[i].win.size() == L.size()) v.push_back(i);
         return v;
     }
     size_t check_bytes() const {
@@ -8984,13 +8990,13 @@ struct Model::Impl {
     bool restore(int64_t limit) {
         const int b = best_check(limit);
         if (b < 0) return false;
-        const Check& c = ck[b];
+        const Check& c = conv.ck[b];
         (void) check_apply(c);
         pos = c.pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
-        slot_held = false;
-        for (Check& o2 : ck)   // a later checkpoint saw tokens the state no longer has
+        conv.slot_held = false;
+        for (Check& o2 : conv.ck)   // a later checkpoint saw tokens the state no longer has
             if (o2.pos > pos) o2.pos = -1;
         return true;
     }
@@ -9069,8 +9075,8 @@ struct Model::Impl {
         pos = ppos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
-        slot_held = false;
-        for (Check& o2 : ck)   // a later checkpoint saw tokens the state no longer has
+        conv.slot_held = false;
+        for (Check& o2 : conv.ck)   // a later checkpoint saw tokens the state no longer has
             if (o2.pos > pos) o2.pos = -1;
         rb_ring.rewound_to(ptag);   // (pt is not used after this)
         tune.rollback_reset();
@@ -9104,7 +9110,7 @@ struct Model::Impl {
     }
 
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err) {
-        if (slot_held) {
+        if (conv.slot_held) {
             err = "it is already set aside";
             return 0;
         }
@@ -9186,7 +9192,7 @@ struct Model::Impl {
             const uint64_t nc = cs.size();
             put(&nc, 8);
             for (int k : cs) {
-                const Check& c = ck[k];
+                const Check& c = conv.ck[k];
                 const uint64_t role = (uint64_t) k, cp = (uint64_t) c.pos;
                 put(&role, 8);
                 put(&cp, 8);
@@ -9204,7 +9210,7 @@ struct Model::Impl {
             return 0;
         }
         put(&kSlotMagic, 8);
-        slot_held = true;
+        conv.slot_held = true;
         return (uint64_t) off;
     }
 
@@ -9421,9 +9427,9 @@ struct Model::Impl {
         ctoks.resize((size_t) pos);
         for (size_t i = 0; i < (size_t) pos; ++i)
             ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
-        for (int k = 0; k < kChecks; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
+        for (int k = 0; k < kChecks; ++k) conv.ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
                                                                // this one replaced)
-        slot_held = false;
+        conv.slot_held = false;
         ok = true;
         return true;
     }
@@ -13432,7 +13438,7 @@ struct Model::Impl {
         pos = p0 + keep;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
-        slot_held = false;
+        conv.slot_held = false;
     }
 
     // ---- DS4_STANDIN_LEARN (see the members): the device blocks on the trunk's GPU; needs the flip re-check and the GGUF experts (their
@@ -15734,7 +15740,7 @@ struct Model::Impl {
         if (!seed_drafter(pos - nr, nr, 0, err)) return false;
         if (snap_slot >= 0) {   // checkpoint `snap_slot` from what the layers kept (the drafter's blocks: as they are -
             // the next feed seeds them again from its own rows, past this position)
-            Check& ckp = ck[snap_slot & 1];
+            Check& ckp = conv.ck[snap_slot & 1];
             ckp.pos = run.snap_pos;
             ckp.win.resize(L.size());
             ckp.comp.resize(L.size() * 2);
@@ -15913,7 +15919,7 @@ struct Model::Impl {
                 return false;
             }
         const int64_t p0 = pos;
-        slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
+        conv.slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
         for (int t = 0; t < T; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
