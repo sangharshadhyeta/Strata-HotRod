@@ -48,7 +48,27 @@ Qwen references are `/home/Projects/Strata-edge0-merge` at `3fa0dce5f`.
 | 7 | `--dspark on` with `--batch 2` | Qwen's batch windows draw no drafts unless `--batch-mtp` (`generate.cpp` ~5877-5912, 9802-9830) | accepted: no drafter is loaded (`o.dspark` forced off, as before) and said at start; the slots decode without drafts. A per-slot drafter (`--batch-mtp`-like) is NOT done | a `--batch 2 --dspark on` start: the note appears, the answers equal the same run without `--dspark on` (greedy) |
 | 2b | learners still refused under `--batch`: `DS4_STANDIN_LEARN`, `DS4_STANDIN_BALANCE`, `DS4_SUBFIT`, `DS4_SWAP_SECOND_PASS`, `DS4_MASK=learn`, `DS4_MASK_RESIDENT` | not yet checked against Qwen (its learners under batch are unverified in this pass); DeepSeek's learners train on tokens of any slot | refused (`ds4_batch.hpp refused_env`) | stage 5, one learner per commit |
 
-Unit test `tests/dsv41/batch_test.cpp` now asserts that `STRATA_STANDIN` is accepted and `DS4_STANDIN_LEARN` refused (it asserted the old refusal).
+Unit test `tests/dsv41/batch_test.cpp` now asserts the new policy (it asserted the old refusals): `STRATA_STANDIN`, fixed
+`DS4_MASK`, `STRATA_PREFILL_STANDIN`, `DS4_CHUNK_LEARN` accepted; `DS4_MASK=learn`, `DS4_STANDIN_LEARN`, `DS4_PICK=adaptive` refused.
+
+### Still refused or not started (with the reason written down)
+
+| Feature | Decision | Reason (file:line) |
+|---|---|---|
+| penalties (`penalty_*` keys) | refused | Qwen disables them in batch: `src/core/verify.cpp:7297` sets `penalty_last_n = 0` in `sample_rows`; `docs/BATCHING.md:575` says the same |
+| rollback (`DS4_ROLLBACK`, `STRATA_ROLLBACK`) | refused | Qwen's rollback lives in the serial loop only (`generate.cpp:17339-17347`; batch_step 13009-13240 has none). Here `tune.take_brake` (`ds4_model.cu` `rollback_brake`, ~9159) is engine-wide: a flip in a slot's step would be taken by the next control-line request and rewind it to another conversation's position. Needs per-slot brake state |
+| KV refresh (`DS4_KV_REFRESH`) | refused | no Qwen counterpart (0 hits); the idle refresh rewrites a state's K/V and needs per-state idle scheduling |
+| ring / lend (`DS4_RING`, `DS4_LEND`) | refused | stage 4: they assume one request's prompt read and decode alternate; ring slots must be quiesced first |
+| stand-in learn / balance / subfit (`DS4_STANDIN_LEARN`, `DS4_STANDIN_BALANCE`, `DS4_SUBFIT`) | refused | Qwen runs them only in the serial decode loop: `generate.cpp:17627`, `17674`, `17721` (none in batch_step 13009-13240) |
+| `DS4_SWAP_SECOND_PASS`, `DS4_MASK_RESIDENT`, `DS4_MASK=learn` | refused | no Qwen counterpart for the first (0 hits); the other two are learner-only (`ds4_model.cu` `mask_init`) |
+| look-ahead learner (`STRATA_LA_LEARN`) | refused | Qwen keeps it per window (`src/kernels/cuda/native_router.cu:1891`, state loaded `generate.cpp:13529-13552`). Here its training pairs come from the previous step, which can be another slot's; a per-slot pending-guess state is needed and is not verified without a GPU |
+| `DS4_PICK=adaptive` | refused | the path model learns from timings; not checked against Qwen |
+| `STRATA_LOWRANK`, `STRATA_DS4_DISK_SKIP_W`, `DS4_LAYER_*` | refused | Qwen's route tail skip is off with `--batch` (`generate.cpp:10597-10600`); the same skip rule is not per slot |
+| kept conversations (`STRATA_DS4_SLOT_KEEP`, default on in the server) | off with a note | Qwen refuses session files under batch (`generate.cpp:13909`) |
+| `BYIELD` | ignored (the server frees its reservation) | stage 4 |
+| per-slot drafter (`--batch-mtp`) | not done | stage 5; Qwen's is opt-in (`generate.cpp` ~5877-5912). Without it the slots decode without drafts (step 7) |
+| combined pass over all slots (stage 3) | **not done** | `forward()` (`ds4_model.cu` ~16009) is one conversation: `conv.pos`, `conv.toks`, `plan_window`, the Engram windows and the per-layer `Layer::win` ring. A combined pass needs the per-layer loop and attention split per row, then the MoE over the joint rows. That is a kernel and forward restructuring that cannot be verified without the GPU |
+| prompts beside decoding, lent arena with more than one slot (stage 4) | **not done** | the feed chain (`feed_windows`, ~15454) keeps state in flight; reselecting a state between a read's chunks is not verified without a GPU |
 
 ## Traps
 

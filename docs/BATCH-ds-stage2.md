@@ -44,10 +44,15 @@ taps, `Layer`/`Src` buffers, `serve()` locals).
 
 ## Refused
 
-* At start (exit 2): `--batch` above 2; `--batch-context` without `--batch 2`; without `--serve`; `--dspark on`;
-  more than one GPU; any of the switches in `refused_env` (`ds4_batch.hpp`) set to non-zero; `DS4_PICK=adaptive`.
-* Per request (`ERR`): pictures, active penalties, `spec=1`, `standin_floor` / `standin_mult`.
-* Off with a note: drafter, look-ahead learner, kept conversations. Off silently: chunk learner. `BYIELD` is ignored.
+**Superseded by the feature pass (`BATCH-ds-handover.md`, "Feature pass" and "Still refused or not started").** The list
+below is the stage-2 state, kept for history; the current policy is in `ds4_batch.hpp` (`refused_env`) and the handover.
+
+* At start (exit 2): `--batch` above 2; `--batch-context` without `--batch 2`; without `--serve`; more than one GPU;
+  any of the switches in `refused_env` (`ds4_batch.hpp`) set to non-zero; `DS4_PICK=adaptive`.
+* Per request (`ERR`): active penalties only.
+* Accepted since the feature pass: pictures (`GENI`, `BGENI`), `spec=1`, `standin_floor` / `standin_mult`, `--dspark on`
+  (no drafter runs), the decode stand-ins, fixed `DS4_MASK`, `STRATA_PREFILL_STANDIN`, the prompt chunk learner.
+* Off with a note: look-ahead learner (refused at start), kept conversations. `BYIELD` is ignored.
 
 ## Limits of this stage
 
