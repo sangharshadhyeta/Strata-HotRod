@@ -1,6 +1,6 @@
 // --batch on the DeepSeek engine, stage 2 (docs/BATCH-ds-stage2.md): two slots, one conversation's state each, decoded in
 // turn.  This header holds the parts that need no GPU (tests/dsv41/batch_test.cpp): the switches that cannot run with
-// two slots, the BGEN / BSTOP lines, and which slot's state a request on the control lines (GEN) takes.
+// two slots, the BGEN / BSTOP lines, and the batch slots' own expert profile.
 #pragma once
 
 #include <cstdlib>
@@ -13,6 +13,8 @@
 namespace strata::ds4::batch {
 
 constexpr int kSlots = 2;
+constexpr int kSets = kSlots + 1;   // the states: the batch slots and the main one
+constexpr int kMain = kSlots;       // the main one's number
 
 inline bool set_nonzero(const char* v) { return v != nullptr && *v != 0 && std::strcmp(v, "0") != 0; }
 
@@ -56,22 +58,6 @@ inline int parse_bstop(const std::string& line) {
     char* e = nullptr;
     const long b = std::strtol(p, &e, 10);
     return e != p && b >= 0 && b < kSlots ? (int) b : -1;
-}
-
-// the slot a GEN takes: of the slots not decoding, the one whose tokens share the longest start with the prompt (the first
-// of equals); -1: both are decoding
-template <class Tok>
-int pick_slot(const std::vector<int>& prompt, const std::vector<Tok>& toks0, const std::vector<Tok>& toks1, bool busy0,
-              bool busy1) {
-    const auto common = [&](const std::vector<Tok>& t) {
-        size_t n = 0;
-        while (n < t.size() && n < prompt.size() && (int) t[n] == prompt[n]) ++n;
-        return n;
-    };
-    if (busy0 && busy1) return -1;
-    if (busy0) return 1;
-    if (busy1) return 0;
-    return common(toks1) > common(toks0) ? 1 : 0;
 }
 
 // The expert profile --batch places by and saves to: "<profile>.batch2", so a batch start never changes what a

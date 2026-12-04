@@ -38,13 +38,6 @@ int main() {
     EXPECT(b::parse_bstop("BSTOP 2") == -1);
     EXPECT(b::parse_bstop("BSTOP x") == -1);
 
-    const std::vector<int> t0 = {1, 2}, t1 = {1, 2, 3};
-    EXPECT(b::pick_slot({1, 2, 3, 4}, t0, t1, false, false) == 1);
-    EXPECT(b::pick_slot({9}, t0, t1, false, false) == 0);
-    EXPECT(b::pick_slot({1, 2, 3, 4}, t0, t1, false, true) == 0);
-    EXPECT(b::pick_slot({1, 2, 3, 4}, t0, t1, true, false) == 1);
-    EXPECT(b::pick_slot({1}, t0, t1, true, true) == -1);
-
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "ds4-batch-test";
     fs::remove_all(dir);

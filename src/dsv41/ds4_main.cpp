@@ -109,7 +109,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties, pictures or learners)] [--batch-context N (tokens a slot)]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties, pictures or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -505,7 +505,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::vector<int> eos = parse_ids(eos_list);
     const bool batched = m.batch_slots() > 0;
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
-    if (batched) std::printf("INFO batch_slots=%d slot_cache=1 batch_groups=1\n", m.batch_slots());
+    if (batched) {   // batch_cells: only where a batch slot is smaller than the main state (the server then runs longer requests
+        // solo).  slot_cache=0: a slot's state is not copied back to the main one, so the server leaves a request in its slot
+        m.select_slot(0);
+        const long long cells = (long long) m.max_context();
+        m.select_slot(strata::ds4::batch::kMain);
+        std::printf("INFO batch_slots=%d slot_cache=0 batch_groups=1%s\n", m.batch_slots(),
+                    cells < (long long) m.max_context() ? (" batch_cells=" + std::to_string(cells)).c_str() : "");
+    }
     std::printf("READY %lld stop\n", (long long) m.max_context());
     std::fflush(stdout);
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
@@ -960,9 +967,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                               : r.spec > 0 ? "drafting (spec=1) is not supported with --batch"
                               : r.standin_floor != strata::ds4::standin_req::kAbsent || r.standin_mult != strata::ds4::standin_req::kMultAbsent
                                   ? "standin_floor / standin_mult are not supported with --batch" : nullptr;
-            const int set = admit >= 0 ? admit
-                                       : strata::ds4::batch::pick_slot(r.ids, m.slot_tokens(0), m.slot_tokens(1), bs[0].active, bs[1].active);
-            if (why == nullptr && set < 0) why = "both slots are decoding";
+            const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
             if (why != nullptr) {
                 std::printf("ERR batch: %s\n", why);
                 std::fflush(stdout);
@@ -2023,7 +2028,7 @@ int main(int argc, char** argv) {
         o.dspark_auto = false;
         spec = false;
         o.batch = strata::ds4::batch::kSlots;
-        if (batch_context > 0) o.max_context = batch_context;
+        o.batch_context = std::min<long long>(batch_context, o.max_context);   // (clamped, as the Qwen engine does; 0: max_context)
     }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();

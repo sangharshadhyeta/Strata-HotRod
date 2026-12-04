@@ -1043,9 +1043,9 @@ struct Layer {
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
-    // --batch: the same three of the slot that is not selected (Impl::select_slot swaps them); null without --batch
-    uint8_t* win_other = nullptr;
-    float *c_kv_other = nullptr, *c_score_other = nullptr;
+    // --batch: the same three of the states not selected, by state number (Impl::select_slot swaps them); null without --batch
+    uint8_t* win_other[strata::ds4::batch::kSets] = {};
+    float *c_kv_other[strata::ds4::batch::kSets] = {}, *c_score_other[strata::ds4::batch::kSets] = {};
     // a run of chunks' mid-run checkpoint (feed_mark): the ring and the partial group as they were before a row
     uint8_t* snap_win = nullptr;
     float *snap_kv = nullptr, *snap_sc = nullptr;
@@ -1104,7 +1104,7 @@ struct Src {
     int64_t cap = 0;
     // per device (nullptr where no layer reads it): rows of kKvFp4 (the compressed KV), kKvFp4p (the index keys)
     std::vector<uint8_t*> ckv, ik;
-    std::vector<uint8_t*> ckv_other, ik_other;   // --batch: the unselected slot's rows (empty without --batch)
+    std::vector<uint8_t*> ckv_other[strata::ds4::batch::kSets], ik_other[strata::ds4::batch::kSets];   // --batch: the unselected states' rows
     uint8_t *h_ckv = nullptr, *h_ik = nullptr;   // pinned: a window's new rows, on their way to the other devices
     cudaEvent_t ev_ckv = nullptr, ev_ik = nullptr;
     // threads: whether devices outside the source's group read it, and the host-mapped hand-off of a window's new rows
@@ -1412,39 +1412,50 @@ struct Model::Impl {
     using Check = Slot::Check;
     static constexpr int kChecks = Slot::kChecks;
     Slot conv;
-    // --batch (docs/BATCH-ds-stage2.md): conv, the layers' win / c_kv / c_score and the sources' ckv / ik are slot
-    // `slot_now`'s; the `_other` members hold the second slot's.  Every kernel reaches the state through those pointers,
-    // so selecting a slot is a swap of them with the decode streams idle.
-    Slot conv_other;
-    int slot_now = 0;
-    int other_topk_n[kWin] = {}, other_cand_n[kWin] = {};
+    // --batch (docs/BATCH-ds-stage2.md): conv, the layers' win / c_kv / c_score and the sources' ckv / ik are state
+    // `state_now`'s: the batch slots 0 and 1 (state_cells tokens each) or the main one, kMain (max_context), which the
+    // requests on the control lines use.  The `_other` members hold the states not selected, by number (the selected one's
+    // entry is null).  Every kernel reaches the state through those pointers, so selecting is a swap of them with the
+    // decode streams idle.
+    Slot conv_other[strata::ds4::batch::kSets];
+    int state_now = strata::ds4::batch::kMain;
+    int other_topk_n[strata::ds4::batch::kSets][kWin] = {}, other_cand_n[strata::ds4::batch::kSets][kWin] = {};
+    int64_t state_cells(int s) const {
+        return o.batch > 0 && s != strata::ds4::batch::kMain && o.batch_context > 0 ? std::min(o.batch_context, o.max_context)
+                                                                                   : o.max_context;
+    }
+    int64_t cells() const { return state_cells(state_now); }
+    void swap_state(int i) {   // the live state with the `_other` entry i
+        std::swap(conv, conv_other[i]);
+        for (Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                Layer& l = member(l0, m);
+                std::swap(l.win, l.win_other[i]);
+                std::swap(l.c_kv, l.c_kv_other[i]);
+                std::swap(l.c_score, l.c_score_other[i]);
+            }
+        for (Src& sr : srcs) {
+            sr.ckv.swap(sr.ckv_other[i]);
+            sr.ik.swap(sr.ik_other[i]);
+        }
+        std::swap_ranges(cur_topk_n, cur_topk_n + kWin, other_topk_n[i]);
+        std::swap_ranges(cur_cand_n, cur_cand_n + kWin, other_cand_n[i]);
+    }
     void select_slot(int s) {
-        if (o.batch != strata::ds4::batch::kSlots || s == slot_now || s < 0 || s >= o.batch) return;
+        if (o.batch != strata::ds4::batch::kSlots || s == state_now || s < 0 || s >= strata::ds4::batch::kSets) return;
         std::lock_guard<std::mutex> warm_lk(warm_mu);
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
-        std::swap(conv, conv_other);
-        for (Layer& l0 : L)
-            for (int m = 0; m < l0.nm; ++m) {
-                Layer& l = member(l0, m);
-                std::swap(l.win, l.win_other);
-                std::swap(l.c_kv, l.c_kv_other);
-                std::swap(l.c_score, l.c_score_other);
-            }
-        for (Src& sr : srcs) {
-            sr.ckv.swap(sr.ckv_other);
-            sr.ik.swap(sr.ik_other);
-        }
-        std::swap_ranges(cur_topk_n, cur_topk_n + kWin, other_topk_n);
-        std::swap_ranges(cur_cand_n, cur_cand_n + kWin, other_cand_n);
-        n_logits = 0;   // (the head's logits are the other slot's)
+        swap_state(state_now);   // (put back under its number: that entry was null)
+        swap_state(s);
+        n_logits = 0;   // (the head's logits are another state's)
         logits_all = false;
-        slot_now = s;
+        state_now = s;
     }
     static const char* batch_mem_hint() {
-        return " (--batch 2: the second slot's state does not fit; use a smaller --batch-context, or run without --batch)";
+        return " (--batch 2: the batch slots' state does not fit; use a smaller --batch-context, or run without --batch)";
     }
     // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the switch and the point's size are the engine's; the points are conv.rb_ring
     bool rb_armed = false;            // rollback_arm accepted: the serve loop takes points and rewinds on a brake
@@ -3881,8 +3892,10 @@ struct Model::Impl {
             s.ckv.assign(devs.size(), nullptr);
             s.ik.assign(devs.size(), nullptr);
             if (o.batch > 0) {
-                s.ckv_other.assign(devs.size(), nullptr);
-                s.ik_other.assign(devs.size(), nullptr);
+                for (int b = 0; b < o.batch; ++b) {
+                    s.ckv_other[b].assign(devs.size(), nullptr);
+                    s.ik_other[b].assign(devs.size(), nullptr);
+                }
             }
         }
         for (const Layer& l0 : L)
@@ -3977,16 +3990,17 @@ struct Model::Impl {
                     if (o.batch > 0) err += batch_mem_hint();
                     return false;
                 }
-                if (o.batch > 0) {   // the second slot's rows, where the first's are
+                for (int b = 0; b < o.batch; ++b) {   // the batch slots' rows (their own length), where the main one's are
+                    const size_t cap = (size_t) ((state_cells(b) + s.ratio - 1) / s.ratio + 1);
                     bool ok2 = true;
                     if (s.ckv[di] != nullptr) {
                         if (kv_host == 1) {
-                            ok2 = hmap(s.ckv_other[di], (size_t) s.cap * ckv_rb(), err);
-                            if (ok2) kv_host_bytes += (size_t) s.cap * ckv_rb();
+                            ok2 = hmap(s.ckv_other[b][di], cap * ckv_rb(), err);
+                            if (ok2) kv_host_bytes += cap * ckv_rb();
                         } else
-                            ok2 = dalloc(d, s.ckv_other[di], (size_t) s.cap * ckv_rb(), err, &d.caches);
+                            ok2 = dalloc(d, s.ckv_other[b][di], cap * ckv_rb(), err, &d.caches);
                     }
-                    if (ok2 && s.ik[di] != nullptr) ok2 = dalloc(d, s.ik_other[di], (size_t) s.cap * ik_rb(), err, &d.caches);
+                    if (ok2 && s.ik[di] != nullptr) ok2 = dalloc(d, s.ik_other[b][di], cap * ik_rb(), err, &d.caches);
                     if (!ok2) {
                         err += batch_mem_hint();
                         return false;
@@ -4506,12 +4520,14 @@ struct Model::Impl {
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         if (chunk > 0) (void) pick_flow_min();   // (the startup line)
         reset();
-        if (o.batch > 0) {   // (the second slot's rings and partial groups start at zero too)
-            select_slot(1);
-            reset();
-            select_slot(0);
-            std::fprintf(stderr, "ds4: --batch 2: two slots of %lld tokens each, decoded in turn (no shared pass: no speed gain)\n",
-                         (long long) o.max_context);
+        if (o.batch > 0) {   // (the batch slots' rings and partial groups start at zero too)
+            for (int b = 0; b < o.batch; ++b) {
+                select_slot(b);
+                reset();
+            }
+            select_slot(strata::ds4::batch::kMain);
+            std::fprintf(stderr, "ds4: --batch 2: two batch slots of %lld tokens beside the main one of %lld, decoded in turn (no shared pass: no speed gain)\n",
+                         (long long) state_cells(0), (long long) o.max_context);
         }
         start_warm();
         return true;
@@ -5495,7 +5511,7 @@ struct Model::Impl {
         const bool ram = kv != nullptr ? std::atoi(kv) != 0 : o.max_context > 131072;
         const size_t total = devs.empty() ? 0 : devs[0].total >> 20;
         return name + "/" + std::to_string(total) + "MiB/ctx" + std::to_string((long long) o.max_context) + "/kv-" + (ram ? "ram" : "card") +
-               "/dspark-" + (o.dspark ? "on" : "off") + (o.batch > 0 ? "/batch2" : "");
+               "/dspark-" + (o.dspark ? "on" : "off") + (o.batch > 0 ? "/batch2" + (o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) : std::string());
     }
     std::map<std::string, int64_t> vram_reserve_read() const {
         std::map<std::string, int64_t> m;
@@ -7200,11 +7216,12 @@ struct Model::Impl {
                 if (l.ratio > 1 && (!dalloc(d, l.c_kv, (size_t) l.ratio * g.hd, err) ||
                                     !dalloc(d, l.c_score, (size_t) l.ratio * g.hd, err)))
                     return false;
-                if (o.batch > 0 && l.ratio > 1 && (!dalloc(d, l.c_kv_other, (size_t) l.ratio * g.hd, err) ||
-                                                   !dalloc(d, l.c_score_other, (size_t) l.ratio * g.hd, err))) {
-                    err += batch_mem_hint();
-                    return false;
-                }
+                for (int b = 0; b < o.batch && l.ratio > 1; ++b)
+                    if (!dalloc(d, l.c_kv_other[b], (size_t) l.ratio * g.hd, err) ||
+                        !dalloc(d, l.c_score_other[b], (size_t) l.ratio * g.hd, err)) {
+                        err += batch_mem_hint();
+                        return false;
+                    }
             }
             if (l.ix_src) {
                 const std::string I = A + "indexer.";
@@ -7230,10 +7247,11 @@ struct Model::Impl {
                 }
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
-            if (o.batch > 0 && !dalloc(d, l.win_other, (size_t) g.win * win_rb(), err, &d.caches)) {
-                err += batch_mem_hint();
-                return false;
-            }
+            for (int b = 0; b < o.batch; ++b)
+                if (!dalloc(d, l.win_other[b], (size_t) g.win * win_rb(), err, &d.caches)) {
+                    err += batch_mem_hint();
+                    return false;
+                }
             if (g.n_mtp > 0 && !l.mtp) {
                 if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
                 if (l.kv_src && l.ratio > 1 && (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd, err) ||
@@ -9357,7 +9375,7 @@ struct Model::Impl {
                 return false;
             }
         }
-        if (n != (uint64_t) n_pos || n_pos <= 0 || n_pos > o.max_context || !room((size_t) n * 4)) {
+        if (n != (uint64_t) n_pos || n_pos <= 0 || n_pos > cells() || !room((size_t) n * 4)) {
             err = "the conversation's position is not this prompt's";
             return false;
         }
@@ -15566,7 +15584,7 @@ struct Model::Impl {
         tail_tok = 0;
         tail_cold = tail_vram = tail_lent = 0;
         tail_rate.clear();
-        if (conv.pos + n > o.max_context) {
+        if (conv.pos + n > cells()) {
             err = "the context is full";
             return false;
         }
@@ -15994,7 +16012,7 @@ struct Model::Impl {
             err = "a window of " + std::to_string(T) + " tokens";
             return false;
         }
-        if (conv.pos + T > o.max_context) {
+        if (conv.pos + T > cells()) {
             err = "the context is full";
             return false;
         }
@@ -17364,9 +17382,8 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
 }
 int Model::batch_slots() const { return p_->o.batch; }
 void Model::select_slot(int slot) { p_->select_slot(slot); }
-const std::vector<int32_t>& Model::slot_tokens(int slot) const { return slot == p_->slot_now ? p_->conv.toks : p_->conv_other.toks; }
 int64_t Model::pos() const { return p_->conv.pos; }
-int64_t Model::max_context() const { return p_->o.max_context; }
+int64_t Model::max_context() const { return p_->cells(); }
 int Model::vocab() const { return p_->g.vocab; }
 const std::vector<int32_t>& Model::tokens() const { return p_->conv.toks; }
 void Model::reset() { p_->reset(); }
