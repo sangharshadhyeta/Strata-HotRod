@@ -964,7 +964,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         unsigned long long counter_after = 0;
         if (batched) {
             const char* why = r.pen.active() ? "penalties are not supported with --batch"
-                              : r.spec > 0 ? "drafting (spec=1) is not supported with --batch"
                               : r.standin_floor != strata::ds4::standin_req::kAbsent || r.standin_mult != strata::ds4::standin_req::kMultAbsent
                                   ? "standin_floor / standin_mult are not supported with --batch" : nullptr;
             const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
@@ -973,6 +972,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 continue;
             }
+            // spec=1 is accepted: --batch starts without the drafter (o.dspark is forced off, ds4_main.cpp start), so draft_block() is 0
+            // and the slot decodes one token a window, as the Qwen engine's batch windows do without --batch-mtp (said here, once a request)
+            if (r.spec > 0)
+                std::fprintf(stderr, "ds4 serve: --batch: spec=1 on this request: no drafter runs in batch, so it decodes one token a step\n");
             m.select_slot(set);
             // the sampler's draws are this request's own: with a seed they start at 0, whatever ran before or beside it;
             // without one they are taken from a block of the process counter no other request uses

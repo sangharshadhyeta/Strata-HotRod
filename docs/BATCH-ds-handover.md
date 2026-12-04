@@ -30,6 +30,17 @@ Checked: the engine compiles; `tests/dsv41/batch_test.cpp` passes; `serve.test_s
    made safe, leave it refused and say why. None of this research is done beyond the rows already in the map.
 4. Stages 3 (combined pass), 4 (reads beside decoding, BYIELD, admission copy), 5, as in `BATCH-ds-plan.md`.
 
+## Feature pass (batch per slot, one commit each)
+
+Each row: the commit, what changed, and the live test that would catch a fault in it (not run: no GPU in this pass).
+Qwen references are `/home/Projects/Strata-edge0-merge` at `3fa0dce5f`.
+
+| Step | Feature | Qwen (reference) | DeepSeek now | Live test that would catch a fault |
+|---|---|---|---|---|
+| 1 | `spec=1` accepted under `--batch` | drafts only with `--batch-mtp` (gen 5870-5912); batch windows decode one token (gen 13009) | was refused; now accepted: `--batch` forces `o.dspark` off (`ds4_main.cpp` start), so `draft_block()` is 0 and the slot decodes plain, with a stderr note | `BGEN 0 64 spec=1 ...` next to a second request: the answer must equal the same request without `spec=1` (greedy) |
+| - | penalties | **disabled** in batch: `verify.cpp:7297` sets `penalty_last_n = 0` for every slot's sampling; `generate.cpp:18110` says penalties are not applied in batch windows | refused | kept refused, per the rule "where Qwen refuses or disables it, keep that" |
+| - | `standin_floor` / `standin_mult` | Qwen has no such request keys (no match in `generate.cpp` or `serve/server.py`) | refused | see the stand-in row below |
+
 ## Traps
 
 * Qwen **copies** main -> slot at admission and back; DeepSeek does not. A request moved from solo to a slot reads
