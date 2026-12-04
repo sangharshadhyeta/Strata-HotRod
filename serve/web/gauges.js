@@ -100,7 +100,7 @@
     if (S === g.S && dpr === g.dpr) return;
     g.S = S; g.dpr = dpr;
     g.el.width = Math.round(S * dpr); g.el.height = Math.round(S * dpr);
-    g.layer = null;
+    g.layer = null; g.face = null;
   }
 
   const ang = (s, v) => SWEEP0 + SWEEP * Math.max(0, Math.min(1, (v - s.min) / (s.max - s.min)));
@@ -244,8 +244,14 @@
     ctx.restore();
   }
 
+  // what the face shows, to the eye: the needle's tip and the hold marker in half device pixels, and everything written on it
+  function face(g) {
+    const step = (v) => (v == null ? "-" : Math.round(ang(g.spec, v) * g.S * g.dpr * 0.72));
+    return [g.S, g.dpr, step(g.cur), step(g.spec.hold), g.text, g.caption, g.spec.min, g.spec.max, g.spec.unit, document.documentElement.dataset.theme].join("|");
+  }
   function frame(t) {
     raf = 0;
+    if (t - last < 32) { raf = requestAnimationFrame(frame); return; }        // ~30 fps is enough for a needle
     const dt = Math.min(0.1, (t - last) / 1000 || 0.016);
     last = t;
     let moving = false;
@@ -256,9 +262,10 @@
       else {
         const k = 1 - Math.exp(-dt / 0.22);
         g.cur += (tgt - g.cur) * k;
-        if (Math.abs(tgt - g.cur) > (g.spec.max - g.spec.min) * 0.0015) moving = true; else g.cur = tgt;
+        if (Math.abs(tgt - g.cur) > (g.spec.max - g.spec.min) * 0.004) moving = true; else g.cur = tgt;
       }
-      draw(g);
+      const now = face(g);
+      if (now !== g.face || !g.layer) { draw(g); g.face = now; }
     }
     if (moving && !document.hidden) raf = requestAnimationFrame(frame);
   }

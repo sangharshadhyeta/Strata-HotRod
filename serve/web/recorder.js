@@ -170,6 +170,7 @@
     const roll = Math.round(26 * sc), plotL = pad + roll;          // the paper (bands, ruling, traces) runs right up to the take-up reel
     const yTop = hy - 0.60 * R, yBot = hy + 0.60 * R, ph = yBot - yTop;
     const pps = (xc - plotL) / WINDOW_S;
+    S.pps = pps * dpr;                                                      // the paper's speed in device pixels a second (the loop's pace)
     const now = Date.now(), n = Math.max(S.decode.length, S.prefill.length, S.rb.length);
     const yv = (v, max) => yBot - (Math.max(0, Math.min(max, v)) / max) * ph;
     const bw = 10 * sc, Rw = R - bw, Rm = R - bw / 2, L = pad + roll * 0.6;   // the trim's width; the window; the trim's centre line
@@ -420,21 +421,30 @@
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
-  let raf = 0, last = 0;
+  let raf = 0, timer = 0, last = 0;
   const visible = () => !document.hidden && root.offsetParent !== null && root.getBoundingClientRect().width > 0;
+  // how long the picture stays the same: ~24 fps while a pen travels to a new value, else until the paper has moved one device pixel
+  function wait() {
+    const far = (k, max) => Math.abs(S.v[k] - S.pen[k]) > (max || 1) * 0.004;
+    if (far("decode", S.dMax) || far("prefill", S.pMax)) return 41;
+    return Math.min(125, Math.max(41, 1000 / (S.pps || 24)));
+  }
   function frame(ts) {
     raf = 0;
     if (!visible()) return;
-    raf = requestAnimationFrame(frame);
-    if (ts - last < 41) return;                                            // ~24 fps: the paper moves a few pixels a second
-    const dt = Math.min(0.08, (ts - (last || ts - 41)) / 1000);
+    const dt = Math.min(0.2, (ts - (last || ts - 41)) / 1000);
     last = ts;
     const f = 1 - Math.exp(-dt / 0.32);
     S.pen.decode += (S.v.decode - S.pen.decode) * f;
     S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));
+    timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(frame); }, Math.max(0, wait() - 8));
   }
-  function ensureLoop() { if (!raf && visible()) raf = requestAnimationFrame(frame); }
+  function ensureLoop() {
+    if (!visible()) return;
+    if (timer) { clearTimeout(timer); timer = 0; }                           // new data: draw at the next display frame
+    if (!raf) raf = requestAnimationFrame(frame);
+  }
   document.addEventListener("visibilitychange", ensureLoop);
   window.addEventListener("resize", () => { if (still) draw(0); });
   new MutationObserver(ensureLoop).observe($("view-monitor") || document.body, {attributes: true, attributeFilter: ["hidden"]});
