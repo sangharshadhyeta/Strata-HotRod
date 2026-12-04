@@ -1336,6 +1336,8 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # --batch-context: the tokens a batch slot holds (0: as many as the main state); a longer request runs solo
+        self.slot_cells = int(self.info.get("batch_cells") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1374,6 +1376,7 @@ class StrataEngine:
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
+            self.long_waiters = 0                       # --batch-context: too long for a slot, waiting for idle slots
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -1945,11 +1948,11 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, need: int = 0):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST)
+        entry = [plen, time.monotonic(), new, need]     # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST, prompt + max_new)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2037,7 +2040,20 @@ class StrataEngine:
                 not (self.info or {}).get("slot_cache") or os.environ.get("STRATA_PARALLEL_SOLO") == "0"):
             return False
         with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0 and self.long_waiters == 0
+
+    slot_cells = 0
+    long_waiters = 0
+
+    def _waiter_fits_slot(self) -> bool:
+        """Some request waits for the control lines that could be taken into a batch slot (its prompt + max_new within
+        --batch-context; unknown counts as fitting)."""
+        with self.slot_cv:
+            if self.waiting <= 0:
+                return False
+            if self.slot_cells <= 0 or not self.wait_lens:
+                return True
+            return any(len(e) < 4 or e[3] <= 0 or e[3] <= self.slot_cells for e in self.wait_lens)
 
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
@@ -2070,7 +2086,10 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt), new=True)
+        # --batch-context: a request whose prompt + max_new would outgrow a batch slot never goes to one (not when another request
+        # arrives while it runs solo, not by giving way): it runs on the solo path, which needs the slots idle
+        slot_ok = not (self.slot_cells > 0 and left > 1 and len(prompt) + left > self.slot_cells)
+        ok = yield from self._take_control(cancel, len(prompt), new=True, need=len(prompt) + int(max_new))
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2089,6 +2108,26 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    must_wait = not slot_ok and left > 1 and any(self.slot_busy)
+                    if not slot_ok and left > 1 and not must_wait:
+                        alone = True
+                if must_wait:
+                    # the control lines are given back while it waits (a slot's admission needs them), then it looks again
+                    if holding:
+                        self.ctl.release()
+                        holding = False
+                    with self.slot_cv:
+                        self.long_waiters += 1
+                        try:
+                            while any(self.slot_busy) and not cancel.is_set() and self.alive():
+                                self.slot_cv.wait(timeout=1.0)
+                        finally:
+                            self.long_waiters -= 1
+                    if cancel.is_set():
+                        return
+                    if not self.alive():
+                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                    continue
                 if alone and left > 1:
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2105,12 +2144,12 @@ class StrataEngine:
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
-                        with self.slot_cv:
-                            return self.waiting > 0
+                        # moved into a slot only for a waiter that can take one too (--batch-context)
+                        return slot_ok and self._waiter_fits_slot()
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (slot_ok and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -3497,6 +3536,7 @@ def engine_args(cfg: dict) -> list[str]:
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
+    args += batch_context_args(cfg, args)
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
 
@@ -3523,6 +3563,18 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
     return ["--batch", str(n)]
+
+
+def batch_context_args(cfg: dict, args: list[str]) -> list[str]:
+    """"parallel_context": C - the tokens each batch slot holds (--batch-context C; the engine's default is --max-context, and
+    it clamps a larger one).  DeepSeek only (arch deepseek41): the Qwen engine of this tree has no such flag."""
+    c = cfg.get("parallel_context")
+    if c is None or c is False or "--batch-context" in args or "--batch" not in args or (cfg.get("arch") or "") != "deepseek41":
+        return []
+    if isinstance(c, bool) or not isinstance(c, int) or c < 1:
+        print(f'[strata] "parallel_context" must be a whole number of tokens (1 or more), not {c!r}: ignored', flush=True)
+        return []
+    return ["--batch-context", str(c)]
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")

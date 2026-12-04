@@ -16,7 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, Service, StrataEngine, engine_args, parallel_args, serve
+from serve.server import (ByteTokenizer, Service, StrataEngine, batch_context_args, engine_args, parallel_args,
+                          serve)
 from strata_cli import bench
 from strata_cli.client import Endpoint
 
@@ -235,6 +236,30 @@ class ParallelArgs(unittest.TestCase):
 
         args = engine_args({"args": ["--pack", "p"], "parallel": 2})
         self.assertEqual(args[-2:], ["--batch", "2"])
+
+
+class BatchContext(unittest.TestCase):
+    def test_parallel_context_sizes_the_deepseek_batch_slots(self):
+        ds = {"arch": "deepseek41", "parallel_context": 2048}
+        self.assertEqual(batch_context_args(ds, ["--batch", "2"]), ["--batch-context", "2048"])
+        self.assertEqual(batch_context_args(ds, []), [])                                         # no slots: nothing to size
+        self.assertEqual(batch_context_args(ds, ["--batch", "2", "--batch-context", "9"]), [])   # an explicit flag wins
+        self.assertEqual(batch_context_args({"parallel_context": 2048}, ["--batch", "4"]), [])   # not the Qwen engine here
+        for bad in (0, -1, "big", True):
+            self.assertEqual(batch_context_args({"arch": "deepseek41", "parallel_context": bad}, ["--batch", "2"]), [])
+
+    def test_a_waiter_too_long_for_a_slot_moves_nobody(self):
+        e = StrataEngine.__new__(StrataEngine)
+        e.slot_cv, e.slot_cells = threading.Condition(), 100
+        e.waiting, e.wait_lens = 1, [[90, 0.0, True, 200]]
+        self.assertFalse(e._waiter_fits_slot())
+        e.wait_lens = [[10, 0.0, True, 60]]
+        self.assertTrue(e._waiter_fits_slot())
+        e.slot_cells = 0
+        e.wait_lens = [[90, 0.0, True, 200]]
+        self.assertTrue(e._waiter_fits_slot())
+        e.waiting = 0
+        self.assertFalse(e._waiter_fits_slot())
 
 
 class PickSlot(unittest.TestCase):
