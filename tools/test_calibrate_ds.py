@@ -1,0 +1,251 @@
+"""Tests for tools/calibrate_ds.py (DeepSeek's DS4_READERS calibration) that need no GPU, no engine and no network.
+
+    python3 -I tools/test_calibrate_ds.py
+
+The server-up case binds a listening socket on 127.0.0.1 (loopback only) and closes it again.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools" / "dsv41"))
+sys.path.insert(0, str(ROOT))
+import calibrate_ds as DS  # noqa: E402
+
+DECODE_LINE = ("maya ds4 serve: prompt 2048 tokens = 0 reused + 2048 read in 1234 ms (1660.00 tok/s), 64 generated in "
+               "5000 ms (12.80 tok/s); CPU lane 3.1% of the experts")
+STREAM_LINE = ("ds4 prompt stream, CUDA0: 2048 tokens in 9876 ms; 1234 experts streamed: 1000 from the files (12.3 GB, "
+               "3.41 GB/s: 10.0 GB from the disk unbuffered, 2.3 GB through the page cache), 234 from RAM (1.0 GB); "
+               "3 likely ones queued early, 1 of them unpicked; the compute waited 55 ms for reads")
+
+
+def leg(read, decode=12.0, probe="p1", reused=0):
+    return {"read": read, "decode": decode, "probe": probe, "reused": reused}
+
+
+class ParseTests(unittest.TestCase):
+    def test_decode_line_fields(self):
+        d = DS.parse_decode_line(DECODE_LINE)
+        self.assertEqual(d, {"reused": 0, "read": 2048, "prompt_ms": 1234.0, "generated": 64, "gen_ms": 5000.0,
+                             "decode_tok_s": 12.8})
+
+    def test_decode_line_ignores_other_lines(self):
+        self.assertIsNone(DS.parse_decode_line("DONE 64 2048 1234.0 5000.0 stop 0 0 0 0 0"))
+        self.assertIsNone(DS.parse_decode_line("ds4 prompt stream, CUDA0: 1 tokens in 2 ms;"))
+        self.assertIsNone(DS.parse_decode_line("maya ds4 serve: prompt broken"))
+
+    def test_stream_line_fields(self):
+        s = DS.parse_stream_line(STREAM_LINE)
+        self.assertEqual(s, {"tokens": 2048, "ms": 9876.0, "gb": 12.3, "gbs": 3.41})
+
+    def test_stream_line_ignores_other_lines(self):
+        self.assertIsNone(DS.parse_stream_line(DECODE_LINE))
+        self.assertIsNone(DS.parse_stream_line("ds4 prompt stream, CUDA0: broken"))
+
+    def test_read_rate_sums_devices(self):
+        rate = DS.read_rate([{"ms": 9876.0, "gb": 12.3}, {"ms": 1000.0, "gb": 3.0}])
+        self.assertAlmostEqual(rate, 15.3 / 10.876, places=6)
+        self.assertIsNone(DS.read_rate([]))
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_default_follows_hardware_threads_within_8_32(self):
+        self.assertEqual(DS.default_readers(12), 12)
+        self.assertEqual(DS.default_readers(4), 8)
+        self.assertEqual(DS.default_readers(64), 32)
+
+    def test_neighbours_are_the_grid_values_around_the_default(self):
+        self.assertEqual(DS.neighbours(12), [8, 16])
+        self.assertEqual(DS.neighbours(8), [16])
+        self.assertEqual(DS.neighbours(16), [8, 32])
+        self.assertEqual(DS.neighbours(32), [16])
+        self.assertEqual(DS.neighbours(4), [8])
+
+    def test_gain_above_noise_adopts(self):
+        a = [leg(10.0), leg(10.1)]
+        b = [leg(11.0), leg(11.05)]
+        res = DS.arbitrate(a, b)
+        self.assertTrue(res["adopt"], res)
+        self.assertGreater(res["gain"], res["noise"])
+
+    def test_gain_inside_the_noise_keeps_the_default(self):
+        # the default's two legs differ by 9%: a 1% gain is inside that noise
+        res = DS.arbitrate([leg(10.0), leg(10.9)], [leg(10.5), leg(10.6)])
+        self.assertFalse(res["adopt"])
+        self.assertIn("not above the noise", res["reason"])
+
+    def test_gain_below_the_floor_keeps_the_default(self):
+        # a quiet arm (0.2% noise) but only a 2% gain: below MIN_GAIN
+        res = DS.arbitrate([leg(10.0), leg(10.02)], [leg(10.2), leg(10.21)])
+        self.assertFalse(res["adopt"])
+        self.assertIn("floor", res["reason"])
+
+    def test_one_slow_candidate_leg_keeps_the_default(self):
+        # the mean is 12% up, but one candidate leg is below the default's mean
+        res = DS.arbitrate([leg(10.0), leg(10.1)], [leg(11.9), leg(9.9)])
+        self.assertFalse(res["adopt"])
+
+    def test_answers_that_differ_keep_the_default(self):
+        a = [leg(10.0, probe="p1"), leg(10.1, probe="p1")]
+        b = [leg(11.0, probe="p2"), leg(11.05, probe="p1")]
+        res = DS.arbitrate(a, b)
+        self.assertFalse(res["adopt"])
+        self.assertIn("answers differ", res["reason"])
+
+    def test_a_prompt_read_from_a_cache_keeps_the_default(self):
+        res = DS.arbitrate([leg(10.0), leg(10.1)], [leg(11.0), leg(11.0, reused=5)])
+        self.assertFalse(res["adopt"])
+        self.assertIn("cache", res["reason"])
+
+    def test_no_prompt_stream_keeps_the_default(self):
+        res = DS.arbitrate([leg(None), leg(10.1)], [leg(11.0), leg(11.05)])
+        self.assertFalse(res["adopt"])
+        self.assertIn("prompt-stream", res["reason"])
+
+    def test_decode_slower_than_the_noise_keeps_the_default(self):
+        res = DS.arbitrate([leg(10.0, decode=12.0), leg(10.1, decode=12.1)],
+                           [leg(11.0, decode=10.8), leg(11.05, decode=10.9)])
+        self.assertFalse(res["adopt"])
+        self.assertIn("decode", res["reason"])
+
+
+class RefusalTests(unittest.TestCase):
+    def test_refused_while_a_server_listens_on_the_port(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            with tempfile.TemporaryDirectory() as d:
+                why = DS.refusal({"port": port, "exe": "/nonexistent/build/strata-dsv41"}, proc_root=d)
+            self.assertIsNotNone(why)
+            self.assertIn(str(port), why)
+            self.assertIn("server is running", why)
+        finally:
+            srv.close()
+
+    def test_free_port_and_no_engine_allows_the_run(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(DS.refusal({"port": port, "exe": "/nonexistent/build/strata-dsv41"}, proc_root=d))
+
+    def test_a_running_engine_of_this_executable_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "101").mkdir()
+            (root / "101" / "cmdline").write_bytes(b"/x/build-dsv41/strata-dsv41\0--serve\0--pack\0p\0")
+            (root / "102").mkdir()
+            (root / "102" / "cmdline").write_bytes(b"/x/build-dsv41/strata-dsv41\0--pack\0p\0")
+            (root / "103").mkdir()
+            (root / "103" / "cmdline").write_bytes(b"/bin/python3\0--serve\0")
+            (root / "abc").mkdir()
+            self.assertEqual(DS.engine_procs("/y/strata-dsv41", proc_root=str(root)), [101])
+            why = DS.refusal({"exe": "/y/strata-dsv41"}, proc_root=str(root))
+            self.assertIn("already running", why)
+
+
+class SettledChunkTests(unittest.TestCase):
+    def test_settled_row_is_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d)
+            self.assertFalse(DS.chunk_settled(pack))
+            (pack / "prefill-chunk.txt").write_text("RTX_5070 2048 0 1200\n", encoding="utf-8")
+            self.assertFalse(DS.chunk_settled(pack))
+            (pack / "prefill-chunk.txt").write_text("RTX_5070 2048 1 1200\n", encoding="utf-8")
+            self.assertTrue(DS.chunk_settled(pack))
+
+
+class LearnedStateTests(unittest.TestCase):
+    def test_restore_puts_changed_missing_and_new_files_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            pack, store, quar = base / "pack", base / "store", base / "quar"
+            pack.mkdir()
+            (pack / "mask-learn.bin").write_bytes(b"AAA")
+            (pack / "ram-reserve.json").write_text('{"x": 1}', encoding="utf-8")
+            snap = DS.snapshot_learned(pack, store)
+            self.assertEqual(set(snap), {"mask-learn.bin", "ram-reserve.json"})
+            # what a leg does: change one file, delete one, create one
+            (pack / "mask-learn.bin").write_bytes(b"BBBB")
+            (pack / "ram-reserve.json").unlink()
+            (pack / "expert-profile.bin").write_bytes(b"new")
+            done = DS.restore_learned(pack, store, snap, quar)
+            self.assertEqual((pack / "mask-learn.bin").read_bytes(), b"AAA")
+            self.assertEqual(json.loads((pack / "ram-reserve.json").read_text(encoding="utf-8")), {"x": 1})
+            self.assertFalse((pack / "expert-profile.bin").exists())
+            self.assertEqual((quar / "expert-profile.bin").read_bytes(), b"new")   # moved aside, not deleted
+            self.assertEqual(len(done), 3)
+            self.assertEqual(DS.restore_learned(pack, store, snap, quar), [])      # already back: nothing to do
+
+
+class ConfigTests(unittest.TestCase):
+    def test_write_sets_only_the_env_key_and_keeps_a_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "strata-ds41v.json"
+            original = {"exe": "/x/strata-dsv41", "args": ["--pack", "/p"], "env": {"DS4_RING": "32"}}
+            path.write_text(json.dumps(original), encoding="utf-8")
+            backup = DS.write_readers(path, 16, {"default": 12, "gain": 0.1, "noise": 0.01})
+            new = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(new["env"], {"DS4_RING": "32", "DS4_READERS": "16"})
+            self.assertEqual(new["args"], original["args"])
+            self.assertEqual(new["tuned"]["ds4_readers"]["value"], 16)
+            self.assertEqual(json.loads(backup.read_text(encoding="utf-8")), original)
+
+
+class EntryTests(unittest.TestCase):
+    def test_run_refuses_a_server_on_the_port_before_anything_starts(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "strata-ds41v.json"
+                path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "port": port,
+                                            "args": ["--pack", d]}), encoding="utf-8")
+                lines = []
+                res = DS.run(path, say=lines.append)
+                self.assertIn("refused", res)
+                self.assertEqual(res["settings"], {})
+                self.assertIn(str(port), lines[0])
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["args"], ["--pack", d])
+        finally:
+            srv.close()
+
+    def test_run_refuses_a_config_that_is_not_deepseek(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "strata-q2.json"
+            path.write_text(json.dumps({"exe": "/x/strata-qwen", "args": ["--model", "q"]}), encoding="utf-8")
+            res = DS.run(path, say=lambda _m: None)
+            self.assertIn("not a DeepSeek", res["refused"])
+
+    def test_calibrate_py_default_path_refuses_a_deepseek_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "strata-ds41v.json"
+            path.write_text(json.dumps({"exe": "/x/strata-dsv41", "arch": "deepseek41", "args": ["--pack", d]}),
+                            encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "calibrate.py"), str(path)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--engine dsv41", r.stderr)
+
+    def test_calibrate_py_engine_flag_rejects_other_engines(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "calibrate.py"), "--engine", "qwen", "x.json"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("dsv41", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
