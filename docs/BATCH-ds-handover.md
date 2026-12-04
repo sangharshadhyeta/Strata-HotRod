@@ -16,7 +16,7 @@ Checked: the engine compiles; `tests/dsv41/batch_test.cpp` passes; `serve.test_s
 `BATCH-ds-stage2.md` and `BATCH-ds-qwen-map.md` still describe two states, `--batch-context` sizing the whole engine,
 `pick_slot`, and the server not ported. Their line numbers have moved.
 
-## Not started, in order
+## Not started, in order (before the feature pass; items 2-3 are done by it, see "Feature pass")
 
 1. Write `/root/.claude/jobs/743230e4/tmp/batch2_test.sh`: from the "Test" section of `BATCH-ds-stage2.md`, but end each
    run when its `BDONE` lines arrive (bounded timeout, then send `QUIT`) instead of `sleep 600`; fail on empty output
@@ -31,6 +31,12 @@ Checked: the engine compiles; `tests/dsv41/batch_test.cpp` passes; `serve.test_s
 4. Stages 3 (combined pass), 4 (reads beside decoding, BYIELD, admission copy), 5, as in `BATCH-ds-plan.md`.
 
 ## Feature pass (batch per slot, one commit each)
+
+Commits in order (after `c6328cde6`): `14f1ccf2b` spec=1; `90cf003ce` decode stand-ins and per-slot stand-in keys;
+`5952a5fb3` fixed DS4_MASK; `4cf8db825` STRATA_PREFILL_STANDIN; `042e39aaa` pictures; `b7338f620` prompt chunk learner;
+`a8e9eea9c` --dspark on accepted; `cde571c9b` docs. Every step compiled (`build_tree.sh`) and passed the GPU-free tests
+(`batch_test`, `serve.test_server` 362, `test_parallel`, `test_parallel_yield`, `test_admit_order` 48). None has been run live.
+The steps below are the plan that was used; the table after them is the result.
 
 Each row: the commit, what changed, and the live test that would catch a fault in it (not run: no GPU in this pass).
 Qwen references are `/home/Projects/Strata-edge0-merge` at `3fa0dce5f`.
