@@ -1854,7 +1854,14 @@ static std::string vram_reserve_key(const Options& o) {
            std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(o.batch) +
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
-           (o.mtp.empty() ? " nodraft" : " draft");
+           (o.mtp.empty() ? " nodraft" : " draft") +
+           // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
+           [] {
+               const char* fv = std::getenv("STRATA_FS_SLOTS");
+               const char* rv = std::getenv("STRATA_RING");
+               const int n = fv != nullptr ? std::atoi(fv) : rv != nullptr && std::atoi(rv) != 0 ? 8 : 0;
+               return n > 0 ? " fs" + std::to_string(std::min(64, n)) : std::string();
+           }();
 }
 /// The key of the RAM entries (ram-reserve.json): the VRAM key, the vision path (--vision: its embeddings and image buffers
 /// are RAM the gap and margin measure), and the memory floor the tier is sized above.  --vision is o.vision.
@@ -6782,7 +6789,12 @@ int main(int argc, char** argv) {
         // sizing below cannot see what is allocated after the cache, so a start that ended low raised it there
         if (!o.vram_reserve_given) {
             const auto learned = vram_reserve_read(vram_reserve_path(o));
-            const auto it = learned.find(vram_reserve_key(o));
+            auto it = learned.find(vram_reserve_key(o));
+            if (it == learned.end()) {   // a swap-space / ring start with nothing of its own yet: the setup's reserve without it (its slots are set aside on top)
+                const std::string k = vram_reserve_key(o);
+                const size_t fsp = k.rfind(" fs");
+                if (fsp != std::string::npos) it = learned.find(k.substr(0, fsp));
+            }
             if (it != learned.end()) {
                 o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
                 std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
@@ -6800,7 +6812,21 @@ int main(int argc, char** argv) {
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // STRATA_RING / STRATA_FS_SLOTS (opt-in): the swap space takes <slots> experts of every layer after the cache is sized; the flag
+        // sets its own room aside here (as foresight_swap_from_env sizes it: STRATA_FS_SLOTS, else 8 with the ring, at most 64).  Unset: 0.
+        int64_t fs_bytes = 0;
+        {
+            const char* fv = std::getenv("STRATA_FS_SLOTS");
+            const char* rv = std::getenv("STRATA_RING");
+            const int fs_n = std::min(64, fv != nullptr ? std::atoi(fv) : rv != nullptr && std::atoi(rv) != 0 ? 8 : 0);
+            if (fs_n > 0) {
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                for (int64_t l = 0; l < (int64_t) strata::core::kCompiledGeometry.n_layers; ++l) fs_bytes += (int64_t) fs_n * (int64_t) lay.blob_bytes(l);
+                std::fprintf(stderr, "strata generate: expert cache auto: %lld MiB set aside for the swap space (%d slots a layer; STRATA_RING / "
+                                     "STRATA_FS_SLOTS)\n", (long long) (fs_bytes >> 20), fs_n);
+            }
+        }
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + fs_bytes;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
