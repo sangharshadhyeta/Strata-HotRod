@@ -1384,11 +1384,10 @@ struct Model::Impl {
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
-    // the state
-    int64_t pos = 0;
-    std::vector<int32_t> toks, ctoks;
     // The per-conversation state (docs/BATCH-ds-stage1.md): one Slot, conv.  Stage 1 of --batch: nothing else changes.
     struct Slot {
+        int64_t pos = 0;                    // the state: tokens fed
+        std::vector<int32_t> toks, ctoks;   // what the state has consumed, in order; its Engram ids
         struct Check {                // the state at a position: every window ring, the compressors' partial groups
             int64_t pos = -1;
             std::vector<std::vector<uint8_t>> win;
@@ -8873,9 +8872,9 @@ struct Model::Impl {
     }
 
     void reset() {
-        pos = 0;
-        toks.clear();
-        ctoks.clear();
+        conv.pos = 0;
+        conv.toks.clear();
+        conv.ctoks.clear();
         conv.slot_held = false;
         for (Check& c0 : conv.ck) c0.pos = -1;
         for (Layer& l0 : L)
@@ -8897,7 +8896,7 @@ struct Model::Impl {
     // state is indexed by position, and what lies past a restored position is written again)
     void checkpoint(int slot) {
         Check& c = conv.ck[slot & (kChecks - 1)];
-        c.pos = pos;
+        c.pos = conv.pos;
         (void) check_capture(c);
     }
     // the layers' window rings and compressors' partial groups at the current position into `c` (its pos is the caller's); false when a copy failed
@@ -8930,7 +8929,7 @@ struct Model::Impl {
     int best_check(int64_t limit) const {
         int b = -1;
         for (int i = 0; i < kChecks; ++i)
-            if (conv.ck[i].pos >= 0 && conv.ck[i].pos <= limit && conv.ck[i].pos <= pos && (b < 0 || conv.ck[i].pos > conv.ck[b].pos)) b = i;
+            if (conv.ck[i].pos >= 0 && conv.ck[i].pos <= limit && conv.ck[i].pos <= conv.pos && (b < 0 || conv.ck[i].pos > conv.ck[b].pos)) b = i;
         return b;
     }
     int64_t restorable(int64_t limit) const {
@@ -8946,7 +8945,7 @@ struct Model::Impl {
     std::vector<int64_t> check_positions() const {
         std::vector<int64_t> v;
         for (const Check& c : conv.ck)
-            if (c.pos > 0 && c.pos <= pos && c.win.size() == L.size() &&
+            if (c.pos > 0 && c.pos <= conv.pos && c.win.size() == L.size() &&
                 std::find(v.begin(), v.end(), c.pos) == v.end())
                 v.push_back(c.pos);
         std::sort(v.rbegin(), v.rend());
@@ -8956,7 +8955,7 @@ struct Model::Impl {
     std::vector<int> slot_checks() const {
         std::vector<int> v;
         for (int i = 0; i < kChecks; ++i)
-            if (conv.ck[i].pos > 0 && conv.ck[i].pos <= pos && conv.ck[i].win.size() == L.size()) v.push_back(i);
+            if (conv.ck[i].pos > 0 && conv.ck[i].pos <= conv.pos && conv.ck[i].win.size() == L.size()) v.push_back(i);
         return v;
     }
     size_t check_bytes() const {
@@ -8992,12 +8991,12 @@ struct Model::Impl {
         if (b < 0) return false;
         const Check& c = conv.ck[b];
         (void) check_apply(c);
-        pos = c.pos;
-        toks.resize((size_t) pos);
-        ctoks.resize((size_t) pos);
+        conv.pos = c.pos;
+        conv.toks.resize((size_t) conv.pos);
+        conv.ctoks.resize((size_t) conv.pos);
         conv.slot_held = false;
         for (Check& o2 : conv.ck)   // a later checkpoint saw tokens the state no longer has
-            if (o2.pos > pos) o2.pos = -1;
+            if (o2.pos > conv.pos) o2.pos = -1;
         return true;
     }
 
@@ -9031,14 +9030,14 @@ struct Model::Impl {
     // the state cannot be copied exactly: the request then runs on without a point.
     bool rollback_point(int64_t tag, std::string& err) {
         if (!rb_armed) return false;
-        if ((int64_t) toks.size() != pos || (int64_t) ctoks.size() != pos) {
+        if ((int64_t) conv.toks.size() != conv.pos || (int64_t) conv.ctoks.size() != conv.pos) {
             err = "the state's tokens do not match its position";
             return false;
         }
         rb::Point<Check> pt;
         pt.tag = tag;
-        pt.pos = pos;
-        pt.payload.pos = pos;
+        pt.pos = conv.pos;
+        pt.payload.pos = conv.pos;
         if (!check_capture(pt.payload)) {
             err = std::string("the state could not be copied: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -9063,7 +9062,7 @@ struct Model::Impl {
         const rb::Point<Check>* pt = rb_ring.pick(first_flip_pos, min_tag);
         if (pt == nullptr) return 0;
         const int64_t ptag = pt->tag, ppos = pt->pos;
-        if ((int64_t) toks.size() < ppos || (int64_t) ctoks.size() < ppos || ppos > pos) {
+        if ((int64_t) conv.toks.size() < ppos || (int64_t) conv.ctoks.size() < ppos || ppos > conv.pos) {
             err = "the restore point is past the state";
             return 0;
         }
@@ -9071,20 +9070,20 @@ struct Model::Impl {
             err = std::string("the restore point could not be put back: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
-        from_pos = pos;
-        pos = ppos;
-        toks.resize((size_t) pos);
-        ctoks.resize((size_t) pos);
+        from_pos = conv.pos;
+        conv.pos = ppos;
+        conv.toks.resize((size_t) conv.pos);
+        conv.ctoks.resize((size_t) conv.pos);
         conv.slot_held = false;
         for (Check& o2 : conv.ck)   // a later checkpoint saw tokens the state no longer has
-            if (o2.pos > pos) o2.pos = -1;
+            if (o2.pos > conv.pos) o2.pos = -1;
         rb_ring.rewound_to(ptag);   // (pt is not used after this)
         tune.rollback_reset();
-        tune_last_pos = pos;
+        tune_last_pos = conv.pos;
         fr_prev = 0;           // (the re-check study: the token before the point's is not the one just before the next)
         fr_prev_flip = 0;
         tag = ptag;
-        to_pos = pos;
+        to_pos = conv.pos;
         return 1;
     }
 
@@ -9098,11 +9097,11 @@ struct Model::Impl {
     // is not a slot (the Engram history's rows are the tokens' again, no -1 among them).
     static constexpr uint64_t kSlotMagic = 0x31544f4c53345344ull;   // "DS4SLOT1" (little endian)
 
-    int64_t src_rows(const Src& s) const { return pos / std::max(1, s.ratio); }
+    int64_t src_rows(const Src& s) const { return conv.pos / std::max(1, s.ratio); }
 
     // the slot's bytes: the header, the tokens, every layer's ring and partial group, every source's rows, the end
     size_t slot_bytes() const {
-        size_t n = 8 + 8 + slot_identity().size() + 8 + (size_t) pos * 4;
+        size_t n = 8 + 8 + slot_identity().size() + 8 + (size_t) conv.pos * 4;
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s) * (ckv_rb() + ik_rb());
         n += 8 + slot_checks().size() * check_bytes();   // (the checkpoints: what the slot can be taken back at)
@@ -9114,11 +9113,11 @@ struct Model::Impl {
             err = "it is already set aside";
             return 0;
         }
-        if (pos <= 0) {
+        if (conv.pos <= 0) {
             err = "there is no conversation";
             return 0;
         }
-        if ((int64_t) toks.size() != pos) {
+        if ((int64_t) conv.toks.size() != conv.pos) {
             err = "the state's tokens do not match its position";
             return 0;
         }
@@ -9134,12 +9133,12 @@ struct Model::Impl {
             std::memcpy(p + off, s, b);
             off += b;
         };
-        const uint64_t il = id.size(), n = (uint64_t) pos;
+        const uint64_t il = id.size(), n = (uint64_t) conv.pos;
         put(&kSlotMagic, 8);
         put(&il, 8);
         put(id.data(), (size_t) il);
         put(&n, 8);
-        put(toks.data(), (size_t) n * 4);
+        put(conv.toks.data(), (size_t) n * 4);
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
@@ -9422,11 +9421,11 @@ struct Model::Impl {
             err = "the slot does not end where it should";
             return false;
         }
-        pos = n_pos;
-        toks.swap(toks_in);
-        ctoks.resize((size_t) pos);
-        for (size_t i = 0; i < (size_t) pos; ++i)
-            ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
+        conv.pos = n_pos;
+        conv.toks.swap(toks_in);
+        conv.ctoks.resize((size_t) conv.pos);
+        for (size_t i = 0; i < (size_t) conv.pos; ++i)
+            conv.ctoks[i] = conv.toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) conv.toks[i]] : 0;
         for (int k = 0; k < kChecks; ++k) conv.ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
                                                                // this one replaced)
         conv.slot_held = false;
@@ -9604,7 +9603,7 @@ struct Model::Impl {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : embed_pinned + (size_t) tk * g.dim;
     }
-    bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
+    bool in_image(int64_t p) const { return img_tok >= 0 && conv.toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
         if (tk == img_tok && image_row(p) != nullptr) return -1;
@@ -9647,15 +9646,15 @@ struct Model::Impl {
                 const int64_t p = p0 + t;
                 uint8_t* rows = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
                 uint8_t* scales = rows + (size_t) cols * hd;
-                if (ctoks[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
+                if (conv.ctoks[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
                     std::memset(rows, 0, per);
                     continue;
                 }
                 int64_t prod[8];
                 bool blocked = false;
                 for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
-                    blocked = blocked || p < s || ctoks[(size_t) (p - s)] < 0;
-                    const int64_t tk = blocked ? pk.eg_pad : ctoks[(size_t) (p - s)];
+                    blocked = blocked || p < s || conv.ctoks[(size_t) (p - s)] < 0;
+                    const int64_t tk = blocked ? pk.eg_pad : conv.ctoks[(size_t) (p - s)];
                     prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
                 }
                 int64_t rolling = prod[0];
@@ -13133,7 +13132,7 @@ struct Model::Impl {
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
-        const int64_t p0 = pos;
+        const int64_t p0 = conv.pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
         int tk[kWin];
         tk[0] = y;
@@ -13325,7 +13324,7 @@ struct Model::Impl {
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
         const int T = n + 1, V = g.vocab;
-        const int64_t p0 = pos;
+        const int64_t p0 = conv.pos;
         int tk[kWin];
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
@@ -13435,9 +13434,9 @@ struct Model::Impl {
                                  g.hd, l.c_norm, g.eps, d.latent, d.st);
                 }
             }
-        pos = p0 + keep;
-        toks.resize((size_t) pos);
-        ctoks.resize((size_t) pos);
+        conv.pos = p0 + keep;
+        conv.toks.resize((size_t) conv.pos);
+        conv.ctoks.resize((size_t) conv.pos);
         conv.slot_held = false;
     }
 
@@ -14042,7 +14041,7 @@ struct Model::Impl {
             }
         } mle{this};
         if (bal_on && ++bal_toks % kBalRound == 0 && !bal_round(err)) return false;   // (DS4_STANDIN_BALANCE: between tokens)
-        const int64_t p0 = pos;
+        const int64_t p0 = conv.pos;
         const double t_step = now_ms();
         bool rc = false, flipped = false, explore_cut = false;
         float gap = 0.0f, rk = 0.0f;
@@ -14087,7 +14086,7 @@ struct Model::Impl {
                                      m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
                 }
                 if (!tu) return;
-                m->tune_last_pos = m->pos;
+                m->tune_last_pos = m->conv.pos;
                 if (m->rb_armed) m->tune.token_pos((long long) p0);
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);
@@ -14155,9 +14154,9 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d_logit0, hd.logits, sizeof(float) * (size_t) g.vocab, cudaMemcpyDeviceToDevice, hd.st));
             CK(cudaStreamSynchronize(hd.st));
         }
-        pos = p0;   // the same position again, exactly (forward appends the token again)
-        toks.resize((size_t) p0);
-        ctoks.resize((size_t) p0);
+        conv.pos = p0;   // the same position again, exactly (forward appends the token again)
+        conv.toks.resize((size_t) p0);
+        conv.ctoks.resize((size_t) p0);
         standin_bypass = true;
         learn_pass = lrn ? 2 : 0;
         const bool ok = forward(&token, 1, 1, err);
@@ -14177,9 +14176,9 @@ struct Model::Impl {
         // 9 Nov: a control re-check - the exact pass once more; the two exact top tokens differ only by noise (the k evidence's floor)
         if (tu && tune.control_due()) {
             const int exact1 = (int) t2[2];
-            pos = p0;
-            toks.resize((size_t) p0);
-            ctoks.resize((size_t) p0);
+            conv.pos = p0;
+            conv.toks.resize((size_t) p0);
+            conv.ctoks.resize((size_t) p0);
             standin_bypass = true;
             const bool ok2 = forward(&token, 1, 1, err);
             standin_bypass = false;
@@ -14820,7 +14819,7 @@ struct Model::Impl {
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
                     for (int t = 0; t < T; ++t)
-                        std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
+                        std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, conv.toks[(size_t) (p0 + t)]),
                                     (size_t) D * 2);
                     CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
                     CK(cudaEventRecord(c.emb_ev[slot], s));
@@ -14990,7 +14989,7 @@ struct Model::Impl {
                     if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
                         for (int t = 0; t < T; ++t)
-                            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
+                            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, conv.toks[(size_t) (p0 + t)]),
                                         (size_t) D * 2);
                         CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
                         CK(cudaEventRecord(c.emb_ev[slot], s));
@@ -15481,7 +15480,7 @@ struct Model::Impl {
         tail_tok = 0;
         tail_cold = tail_vram = tail_lent = 0;
         tail_rate.clear();
-        if (pos + n > o.max_context) {
+        if (conv.pos + n > o.max_context) {
             err = "the context is full";
             return false;
         }
@@ -15511,7 +15510,7 @@ struct Model::Impl {
         if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "forward_chunks n %d nc %d per %d\n", n, nc, per);
         Run run;
         for (int x = 0; x < n; x += per) {
-            run.p0.push_back(pos + x);
+            run.p0.push_back(conv.pos + x);
             run.T.push_back(std::min(per, n - x));
             run.seq.push_back(++win_seq);
         }
@@ -15523,12 +15522,12 @@ struct Model::Impl {
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
         for (int t = 0; t < n; ++t) {
-            toks.push_back(tk[t]);
-            ctoks.push_back(ctok(pos + t, tk[t]));
+            conv.toks.push_back(tk[t]);
+            conv.ctoks.push_back(ctok(conv.pos + t, tk[t]));
         }
         plan_streams();
         if (snap_slot >= 0) {   // feed_mark: the state before the run's last row, kept by its layers on the way
-            run.snap_pos = pos + n - 1;
+            run.snap_pos = conv.pos + n - 1;
             for (int il = 0; il < g.nl; ++il) {
                 Layer& l = L[(size_t) il];
                 Dev& d = devs[(size_t) l.dev];
@@ -15540,7 +15539,7 @@ struct Model::Impl {
         }
         const int T_last = run.T.back();
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
-        pf_end = pos + n - n_logits;   // (STRATA_PREFILL_STANDIN: the rows whose logits are returned route exactly)
+        pf_end = conv.pos + n - n_logits;   // (STRATA_PREFILL_STANDIN: the rows whose logits are returned route exactly)
         const int64_t pf_gone0 = pf_saved;
         if (tail_on && snap_slot >= 0) {   // (STRATA_PROMPT_TAIL: the prompt's end - feed_mark's run: its last chunk's picks are counted)
             tail_n.assign((size_t) g.nl * g.n_exp, 0.0f);
@@ -15725,7 +15724,7 @@ struct Model::Impl {
             if (!tp) pm_learn(n, picked + (double) (pf_saved - pf_gone0));   // (the router's picks, stand-ins or not)
         }
         if (logits_all) n_logits = (T_last - 1) % kWin + 1;   // (sample() takes the last row of d.logits)
-        pos += n;
+        conv.pos += n;
         st.tokens += n;
         cache_tick(n);
         if (lm_end_.on) {   // (the layer cache's RAM back before the store and the swaps want it)
@@ -15737,7 +15736,7 @@ struct Model::Impl {
         cache_settle();
         for (const auto& x : cold) tail_vram += L[(size_t) x.first].slot[(size_t) x.second] >= 0;
         const int nr = std::min(T_last, tap_cap);
-        if (!seed_drafter(pos - nr, nr, 0, err)) return false;
+        if (!seed_drafter(conv.pos - nr, nr, 0, err)) return false;
         if (snap_slot >= 0) {   // checkpoint `snap_slot` from what the layers kept (the drafter's blocks: as they are -
             // the next feed seeds them again from its own rows, past this position)
             Check& ckp = conv.ck[snap_slot & 1];
@@ -15909,7 +15908,7 @@ struct Model::Impl {
             err = "a window of " + std::to_string(T) + " tokens";
             return false;
         }
-        if (pos + T > o.max_context) {
+        if (conv.pos + T > o.max_context) {
             err = "the context is full";
             return false;
         }
@@ -15918,11 +15917,11 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
-        const int64_t p0 = pos;
+        const int64_t p0 = conv.pos;
         conv.slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
         for (int t = 0; t < T; ++t) {
-            toks.push_back(tk[t]);
-            ctoks.push_back(ctok(pos + t, tk[t]));
+            conv.toks.push_back(tk[t]);
+            conv.ctoks.push_back(ctok(conv.pos + t, tk[t]));
         }
         // the Engram rows asked for now (the first Engram layer's first), collected right before their layer: what is
         // left of their reads by then is the window's Engram time
@@ -15986,7 +15985,7 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         prof_collect();
-        pos += T;
+        conv.pos += T;
         st.tokens += T;
         cache_tick(T);
         if (la_win && ++la_toks % 4096 == 0) la_save();
@@ -16242,7 +16241,7 @@ struct Model::Impl {
                 if (std::fabs(v) > mx) mx = std::fabs(v);
             }
             std::fprintf(stderr, "DBG h: il=%d dev=%d h=%p p0=%lld T=%d p0tok=%d zeros=%zu ninf=%d max=%.4g first=%.5g %.5g nan_range=%zu..%zu\n",
-                         l.il, (int) l.dev, (void*) d.h, (long long) p0, T, toks.empty() ? -1 : toks[(size_t) p0],
+                         l.il, (int) l.dev, (void*) d.h, (long long) p0, T, conv.toks.empty() ? -1 : conv.toks[(size_t) p0],
                          hv.size() - (size_t) nzv - (size_t) nf, nf, mx, hv[0], hv.size() > 1 ? hv[1] : 0.0f, firstnan, lastnan);
         }
         prof_mark(d, 0);
@@ -17277,10 +17276,10 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
                    int& accepted, int& next, std::string& err) {
     return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
-int64_t Model::pos() const { return p_->pos; }
+int64_t Model::pos() const { return p_->conv.pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }
-const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
+const std::vector<int32_t>& Model::tokens() const { return p_->conv.toks; }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 bool Model::restore(int64_t limit) { return p_->restore(limit); }
