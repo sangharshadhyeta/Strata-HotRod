@@ -3494,6 +3494,7 @@ struct Model::Impl {
         if (prompt_par && o.prefill_chunk < 0 && chunk > 0 && std::getenv("DS4_CHUNK") == nullptr) {   // (the learned chunk: chunk_learn_pass)
             int lv = 0, ls = 0;
             double lf = -1;
+            chunk_learn_migrate();
             if (chunk_learned_read(lv, ls, lf)) {
                 chunk = std::min(rule_chunk, std::min(kMaxChunk, std::max(1024, lv)));
                 chunk_settled = ls;
@@ -5487,14 +5488,32 @@ struct Model::Impl {
     //    that overshoots (p > 1.2 eps) turns back between the tested sizes; at most five steps.  Settled, it is kept unless a read shows p outside -0.02 .. 1.8 eps.
     //  - the arena itself is sized at load, so the VRAM follows at the next start, from the file.  --prefill-chunk and DS4_CHUNK are not learned over.
     std::string chunk_learn_path() const { return o.pack + "/prefill-chunk.txt"; }
+    // (the settings the read time depends on are in the key: the VRAM reserve's terms and the experts per word - a change of any of them searches anew)
     std::string chunk_learn_key() const {
         if (devs.empty()) return "";
-        cudaDeviceProp pr{};
-        std::string name = "unknown";
-        if (cudaGetDeviceProperties(&pr, devs[0].id) == cudaSuccess) name = pr.name;
-        for (char& c : name)
-            if (c == ' ') c = '_';
-        return name + "/" + std::to_string(devs[0].total >> 20) + "MiB";
+        return vram_reserve_key() + "/experts-" + std::to_string(o.experts);
+    }
+    // a line from before the settings were in the key ("<gpu>/<MiB>") is taken over once, for the settings of this start, and removed
+    void chunk_learn_migrate() {
+        const std::string key = chunk_learn_key();
+        if (key.empty()) return;
+        auto m = chunk_learn_read();
+        const std::string old = key.substr(0, key.find("/ctx"));
+        const auto it = m.find(old);
+        if (it == m.end()) return;
+        if (m.find(key) == m.end()) m[key] = it->second;
+        m.erase(old);
+        const std::string path = chunk_learn_path(), tmp = path + ".tmp";
+        bool ok = false;
+        {
+            std::ofstream f(tmp, std::ios::trunc);
+            for (const auto& kv : m) f << kv.first << " " << kv.second[0] << " " << kv.second[1] << " " << kv.second[2] << "\n";
+            f.close();
+            ok = static_cast<bool>(f);
+        }
+        std::error_code ec;
+        if (ok) std::filesystem::rename(tmp, path, ec);
+        if (!ok || ec) std::filesystem::remove(tmp, ec);
     }
     // the file's lines: key, chunk, settled, f_ref.  Whole or nothing: a file cut short (no newline at its end, a line without its four
     // fields) is read as empty

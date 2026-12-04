@@ -69,7 +69,7 @@
     const {live, h, eng} = e.detail;
     const prevD = S.decode, nowT = performance.now();
     S.decode = num(h && h.tok_s);
-    S.prefill = num(h && h.prefill_tok_s_mean);
+    S.prefill = num(h && (h.prefill_tok_s_now != null ? h.prefill_tok_s_now : h.prefill_tok_s_mean));   // the speed now, not the request's mean
     S.rb = num(h && h.rb);                                                   // DS4_ROLLBACK: 0 nothing, 1 redoing, 2 the rewind
     const k = arrived(prevD, S.decode, Math.round((nowT - S.pollT) / 1000));
     if (S.headT == null || k < 0) S.headT = nowT;                          // the clock of the newest sample
@@ -149,23 +149,9 @@
     ctx.closePath();
   };
 
-  // a monotone cubic (Fritsch-Carlson) through the points, added to the current path: smooth, and never over- or undershooting a sample
-  function smooth(pts) {
-    const n = pts.length;
-    if (n < 2) return;
-    const dx = [], m = [], tg = new Array(n);
-    for (let i = 0; i < n - 1; i++) { dx[i] = Math.max(1e-6, pts[i + 1][0] - pts[i][0]); m[i] = (pts[i + 1][1] - pts[i][1]) / dx[i]; }
-    tg[0] = m[0]; tg[n - 1] = m[n - 2];
-    for (let i = 1; i < n - 1; i++) tg[i] = m[i - 1] * m[i] <= 0 ? 0 : (m[i - 1] + m[i]) / 2;
-    for (let i = 0; i < n - 1; i++) {
-      if (m[i] === 0) { tg[i] = 0; tg[i + 1] = 0; continue; }
-      const a = tg[i] / m[i], b = tg[i + 1] / m[i], s = a * a + b * b;
-      if (s > 9) { const k = 3 / Math.sqrt(s); tg[i] = k * a * m[i]; tg[i + 1] = k * b * m[i]; }
-    }
-    for (let i = 0; i < n - 1; i++) {
-      const h = dx[i];
-      ctx.bezierCurveTo(pts[i][0] + h / 3, pts[i][1] + (tg[i] * h) / 3, pts[i + 1][0] - h / 3, pts[i + 1][1] - (tg[i + 1] * h) / 3, pts[i + 1][0], pts[i + 1][1]);
-    }
+  // straight lines from sample to sample, added to the current path: what is drawn is what was measured, with no curve fitted through it
+  function trace(pts) {
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
   }
 
   let cacheKey = "", layerUnder = null, layerOver = null, layerCaps = null, layerWarned = false;
@@ -184,6 +170,7 @@
     const roll = Math.round(26 * sc), plotL = pad + roll;          // the paper (bands, ruling, traces) runs right up to the take-up reel
     const yTop = hy - 0.60 * R, yBot = hy + 0.60 * R, ph = yBot - yTop;
     const pps = (xc - plotL) / WINDOW_S;
+    S.pps = pps * dpr;                                                      // the paper's speed in device pixels a second (the loop's pace)
     const now = Date.now(), n = Math.max(S.decode.length, S.prefill.length, S.rb.length);
     const yv = (v, max) => yBot - (Math.max(0, Math.min(max, v)) / max) * ph;
     const bw = 10 * sc, Rw = R - bw, Rm = R - bw / 2, L = pad + roll * 0.6;   // the trim's width; the window; the trim's centre line
@@ -251,10 +238,10 @@
       const g = ctx.createLinearGradient(0, yTop, 0, yBot);
       g.addColorStop(0, colour + "38"); g.addColorStop(1, colour + "00");
       ctx.beginPath(); ctx.moveTo(pts[0][0], yBot); ctx.lineTo(pts[0][0], pts[0][1]);
-      smooth(pts);
+      trace(pts);
       ctx.lineTo(xc, yBot); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
       ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
-      smooth(pts);
+      trace(pts);
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
     }
     ctx.restore();
@@ -434,21 +421,30 @@
   }
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
-  let raf = 0, last = 0;
+  let raf = 0, timer = 0, last = 0;
   const visible = () => !document.hidden && root.offsetParent !== null && root.getBoundingClientRect().width > 0;
+  // how long the picture stays the same: ~24 fps while a pen travels to a new value, else until the paper has moved one device pixel
+  function wait() {
+    const far = (k, max) => Math.abs(S.v[k] - S.pen[k]) > (max || 1) * 0.004;
+    if (far("decode", S.dMax) || far("prefill", S.pMax)) return 41;
+    return Math.min(125, Math.max(41, 1000 / (S.pps || 24)));
+  }
   function frame(ts) {
     raf = 0;
     if (!visible()) return;
-    raf = requestAnimationFrame(frame);
-    if (ts - last < 41) return;                                            // ~24 fps: the paper moves a few pixels a second
-    const dt = Math.min(0.08, (ts - (last || ts - 41)) / 1000);
+    const dt = Math.min(0.2, (ts - (last || ts - 41)) / 1000);
     last = ts;
     const f = 1 - Math.exp(-dt / 0.32);
     S.pen.decode += (S.v.decode - S.pen.decode) * f;
     S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));
+    timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(frame); }, Math.max(0, wait() - 8));
   }
-  function ensureLoop() { if (!raf && visible()) raf = requestAnimationFrame(frame); }
+  function ensureLoop() {
+    if (!visible()) return;
+    if (timer) { clearTimeout(timer); timer = 0; }                           // new data: draw at the next display frame
+    if (!raf) raf = requestAnimationFrame(frame);
+  }
   document.addEventListener("visibilitychange", ensureLoop);
   window.addEventListener("resize", () => { if (still) draw(0); });
   new MutationObserver(ensureLoop).observe($("view-monitor") || document.body, {attributes: true, attributeFilter: ["hidden"]});

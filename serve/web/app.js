@@ -1190,7 +1190,7 @@ function msgEl(m, i) {
     el.appendChild(b);
     const meta = document.createElement("div");
     meta.className = "st-msg__meta";
-    meta.textContent = `${tr("chat.you", "You")} · ${timeStr(m.time)}`;
+    meta.textContent = `${tr("chat.you", "You")} · ${timeStr(m.time)}${m.meta ? ` · ${m.meta}` : ""}`;
     el.appendChild(meta);
   } else {
     el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
@@ -1644,7 +1644,7 @@ async function generateReply() {
   }, 400);
   const body = requestBody();
 
-  let firstAt = null, thinkStart = null, usage = null, frame = 0;
+  let firstAt = null, thinkStart = null, usage = null, timings = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
@@ -1672,6 +1672,7 @@ async function generateReply() {
         try { j = JSON.parse(data); } catch (e) { continue; }
         if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
         if (j.usage) usage = j.usage;
+        if (j.timings) timings = j.timings;                  // the engine's own speeds: the prompt read and the decode
         if (j.strata_mcp) {
           onTool(m, j.strata_mcp);
           // an interjection waited for a running tool: it has its result now, so the answer can stop
@@ -1709,7 +1710,10 @@ async function generateReply() {
   const ended = cut ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
-    m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
+    // the speed the engine measured for decoding, else this page's own average from the first token
+    const wr = timings && timings.predicted_per_second;
+    const speeds = wr ? ` · ${tr("chat.decodeRate", "decode {r} tok/s", {r: fmt(wr, 1)})}` : secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "";
+    m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + speeds + (m.stopped ? ` · ${ended}` : "") +
              (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
@@ -1718,6 +1722,13 @@ async function generateReply() {
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
+  // under YOUR message: the prompt the engine read for it and how fast (the conversation cache's share is not read again)
+  if (timings && um0 && um0.role === "user" && (timings.prompt_n || timings.cache_n)) {
+    const read = timings.prompt_n || 0, held = timings.cache_n || 0;
+    um0.meta = (read ? tr("chat.promptRead", "prompt {n} tokens read", {n: fmt(read)}) + (timings.prompt_per_second ? ` ${tr("chat.atRate", "at {r} tok/s", {r: fmt(timings.prompt_per_second, 1)})}` : "")
+                     : tr("chat.promptNotReread", "prompt not re-read")) + (held ? ` · ${tr("chat.reusedTokens", "{n} tokens reused", {n: fmt(held)})}` : "");
+    if (ue0) ue0.textContent = `${tr("chat.you", "You")} · ${timeStr(um0.time)} · ${um0.meta}`;
+  }
   busy = null;
   setBusy(false);
   paintLive();

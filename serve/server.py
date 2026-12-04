@@ -1126,6 +1126,34 @@ class StrataEngine:
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
+
+    _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
+    _pp_anchor = None    # the report the last sample ended at
+    _pp_value = None     # the last sample's tok/s
+
+    def _pp_reset(self):
+        self._pp_latest = self._pp_anchor = self._pp_value = None
+
+    def _pp_rate(self, done, ms, total=0):
+        """One progress report.  One that does not go further is not new work (the layer-major tail re-sends earlier chunk positions);
+        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval."""
+        if self._pp_latest is not None and (done <= self._pp_latest[0] or ms <= self._pp_latest[1]):
+            return
+        if total and done >= total - 16 and self._pp_latest is not None:
+            return
+        self._pp_latest = (done, ms)
+
+    def pp_sample(self):
+        """Called once a second: the tokens read since the previous sample over the engine time between those two reports (None: not known yet)."""
+        latest, anchor = self._pp_latest, self._pp_anchor
+        if latest is None:
+            return None
+        if anchor is None:
+            self._pp_anchor = latest
+        elif latest[0] > anchor[0] and latest[1] > anchor[1]:
+            self._pp_value, self._pp_anchor = 1000.0 * (latest[0] - anchor[0]) / (latest[1] - anchor[1]), latest
+        return self._pp_value
+
     @property
     def last(self):
         if self.batch:
@@ -1750,6 +1778,7 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                    self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
@@ -2027,6 +2056,7 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
@@ -2453,6 +2483,7 @@ class StrataEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
         self.prefill_tok_s_mean = None
         self.rb = None
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
@@ -2538,6 +2569,7 @@ class StrataEngine:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                        self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
@@ -2826,6 +2858,7 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self._pp_reset()
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -5252,7 +5285,7 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(),
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(), "prefill_tok_s_now": self._prefill_tok_s_now(),
                                                     "rb": self._rb_state()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
@@ -5306,6 +5339,13 @@ class Service:
             many = [dict(st) for st, _ in self.live_reqs.values()] or [dict(self.status)]
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
+
+    def _prefill_tok_s_now(self):
+        """The read speed between the last two progress reports that advanced (a pause shows as a pause, not as a slow climb back)."""
+        with self.status_lock:
+            reading = self.status.get("busy") and self.status.get("first_token") is None
+        sample = getattr(self.engine, "pp_sample", None)
+        return (sample() or 0.0) if reading and sample else 0.0
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
