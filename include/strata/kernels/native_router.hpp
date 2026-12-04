@@ -324,6 +324,9 @@ void route_repl_drain(float* usage2, size_t n);
 void route_rows_alloc(int64_t n_layers);
 int32_t* route_rows_layer(int64_t layer);   ///< nullptr when not allocated
 bool route_rows_active();
+void route_rows_set_counting();   ///< STRATA_COUNT_KEPT: the record feeds the swap round
+bool route_rows_counting();
+bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][10] of the last window (STRATA_PICK_TRACE)
 void route_rows_apply(int kept, float* usage, int64_t n_layers, int64_t n_expert);
 /// STRATA_ROUTE_RAM_FLOOR=1 (opt-in, read once): a non-resident rank 1 pick (rank 0 too with STRATA_ROUTE_RAM_FLOOR_RANK0=1) may
 /// take a stand-in within STRATA_ROUTE_RAM_FLOOR_MARGIN logits (`cheap`, below, marks the RAM tier).  Measured 20 Oct (210 MMLU-Pro

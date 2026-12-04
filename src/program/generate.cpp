@@ -486,6 +486,61 @@ using Clock = std::chrono::steady_clock;
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with STRATA_PIPELINE_DEBUG=1; without it the
 // defaults apply.
+// STRATA_PICK_TRACE=<file> (measurement, off by default; issue #9): after each committed decode window, the router's own
+// top-10 of its kept rows - what it asked for, before any stand-in - each entry flagged by where that expert was.
+// File: "PTR1", int32 layers, int32 experts; then records.  Window: int32 1, int64 position, int32 kept,
+// uint16[kept][layers][10] (expert | 0x4000 in VRAM | 0x8000 in the RAM tier; 0x3FFF: none).  Every 64th window, before
+// it: int32 2, int64 position, uint8[layers * experts] (1: in VRAM).
+static void pick_trace_window(int64_t position, int kept, const std::vector<int32_t>& host_res,
+                              const strata::core::FileExpertSource* ram, int64_t n_layers, int64_t n_expert) {
+    static FILE* f = [] {
+        const char* path = std::getenv("STRATA_PICK_TRACE");
+        return path != nullptr && *path != '\0' ? std::fopen(path, "wb") : (FILE*) nullptr;
+    }();
+    if (f == nullptr || kept < 1 || (int64_t) host_res.size() < n_layers * n_expert) return;
+    static std::vector<int32_t> rows;
+    static std::vector<uint16_t> out;
+    static std::vector<uint8_t> map;
+    static int64_t windows = 0;
+    rows.resize((size_t) n_layers * 80);
+    if (!strata::kernels::route_rows_read(rows.data(), n_layers)) return;
+    if (windows == 0) {
+        const int32_t hdr[2] = {(int32_t) n_layers, (int32_t) n_expert};
+        std::fwrite("PTR1", 1, 4, f);
+        std::fwrite(hdr, 4, 2, f);
+    }
+    if (windows % 64 == 0) {
+        const int32_t type = 2;
+        map.assign((size_t) (n_layers * n_expert), 0);
+        for (size_t i = 0; i < map.size(); ++i) map[i] = host_res[i] >= 0 ? 1 : 0;
+        std::fwrite(&type, 4, 1, f);
+        std::fwrite(&position, 8, 1, f);
+        std::fwrite(map.data(), 1, map.size(), f);
+        std::fflush(f);
+    }
+    ++windows;
+    kept = std::min(kept, 8);
+    out.resize((size_t) kept * (size_t) n_layers * 10);
+    size_t at = 0;
+    for (int t = 0; t < kept; ++t)
+        for (int64_t l = 0; l < n_layers; ++l)
+            for (int r = 0; r < 10; ++r, ++at) {
+                const int32_t e = rows[(size_t) l * 80 + (size_t) t * 10 + (size_t) r];
+                uint16_t v = 0x3FFF;
+                if (e >= 0 && e < n_expert) {
+                    v = (uint16_t) e;
+                    if (host_res[(size_t) (l * n_expert + e)] >= 0) v |= 0x4000;
+                    if (ram != nullptr && ram->in_ram_tier(l, e)) v |= 0x8000;
+                }
+                out[at] = v;
+            }
+    const int32_t type = 1, k32 = kept;
+    std::fwrite(&type, 4, 1, f);
+    std::fwrite(&position, 8, 1, f);
+    std::fwrite(&k32, 4, 1, f);
+    std::fwrite(out.data(), 2, out.size(), f);
+}
+
 static const char* pipe_dbg_env(const char* name) {
     static const bool on = [] { const char* v = std::getenv("STRATA_PIPELINE_DEBUG"); return v != nullptr && v[0] != 0 && v[0] != '0'; }();
     return on ? std::getenv(name) : nullptr;
@@ -17912,8 +17967,10 @@ int main(int argc, char** argv) {
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 // SPEC 13.40 (STRATA_COUNT_KEPT=1): the rows whose input token was kept are rows 0..a; count only those picks
-                if (strata::kernels::route_rows_active() && !drive.d.usage.empty())
+                if (strata::kernels::route_rows_counting() && !drive.d.usage.empty())
                     strata::kernels::route_rows_apply(a + 1, drive.d.usage.data(), g.n_layers, g.n_expert);
+                if (strata::kernels::route_rows_active())   // STRATA_PICK_TRACE (nothing without the variable)
+                    pick_trace_window(p, a + 1, host_res, srcp == &src ? &src : nullptr, g.n_layers, g.n_expert);
                 x = outv[(size_t) a];
                 p += a + 1;
                 if (rb_on && produced_n >= rb_next) {   // STRATA_ROLLBACK: a restore point at this boundary (the state is committed here)

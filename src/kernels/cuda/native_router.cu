@@ -1859,6 +1859,17 @@ void route_want_drain(float* usage, size_t n) {
 // token was kept.  The kernel writes it every window (rows beyond the window keep older values: the host reads only the kept rows).
 static int32_t* g_rows = nullptr;
 static int64_t g_rows_layers = 0;
+static bool g_rows_count = false;   // the record also feeds the swap round (STRATA_COUNT_KEPT); else it is only read (STRATA_PICK_TRACE)
+void route_rows_set_counting() { g_rows_count = true; }
+bool route_rows_counting() { return g_rows != nullptr && g_rows_count; }
+// The record of the last window ([layer][8 rows][10]), copied on a stream of its own: the window that wrote it has finished.
+bool route_rows_read(int32_t* out, int64_t n_layers) {
+    static cudaStream_t st = nullptr;
+    if (g_rows == nullptr || out == nullptr || n_layers > g_rows_layers) return false;
+    if (st == nullptr && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { st = nullptr; return false; }
+    return cudaMemcpyAsync(out, g_rows, (size_t) n_layers * 80 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;
+}
 void route_rows_alloc(int64_t n_layers) {
     if (g_rows != nullptr || n_layers <= 0) return;
     if (cudaMalloc((void**) &g_rows, (size_t) n_layers * 8 * 10 * sizeof(int32_t)) != cudaSuccess) { g_rows = nullptr; return; }

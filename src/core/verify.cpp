@@ -2000,7 +2000,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         strata::kernels::route_repl_alloc((size_t) (g.n_layers * g.n_expert));
     // SPEC 13.40 (T5): STRATA_COUNT_KEPT=1 counts only the kept rows of a verify window (the host applies them after the acceptance)
     if (route_resident_cfg().margin > 0.0f && route_resident_cfg().count && std::getenv("STRATA_COUNT_KEPT") != nullptr &&
-        std::atoi(std::getenv("STRATA_COUNT_KEPT")) != 0)
+        std::atoi(std::getenv("STRATA_COUNT_KEPT")) != 0) {
+        strata::kernels::route_rows_alloc(g.n_layers);
+        strata::kernels::route_rows_set_counting();
+    }
+    // STRATA_PICK_TRACE=<file> (measurement): the same per-row record, only read by the host
+    if (route_resident_cfg().margin > 0.0f && std::getenv("STRATA_PICK_TRACE") != nullptr)
         strata::kernels::route_rows_alloc(g.n_layers);
     if (route_resident_cfg().margin > 0.0f && std::getenv("STRATA_TRACE_ADAPT") != nullptr)
         strata::kernels::route_detail_alloc();
@@ -3726,7 +3731,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 pa.row_shift = n <= 8 && row_shift_ != nullptr ? row_shift_ + tb : nullptr;
                 pa.res = own_res_on ? hits_.d_res + l * g.n_expert : nullptr;
                 pa.rstats = rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr;
-                pa.want = n <= 8 && !strata::kernels::route_rows_active() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr;
+                pa.want = n <= 8 && !strata::kernels::route_rows_counting() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr;
                 pa.rows = n <= 8 ? strata::kernels::route_rows_layer(l) : nullptr;
                 pa.repl = n <= 8 ? strata::kernels::route_repl_layer(l, g.n_expert) : nullptr;
                 pa.rring = n <= 8 ? strata::kernels::route_ring_layer(l, g.n_expert) : nullptr;
@@ -3762,7 +3767,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs,
-                                      n <= 8 && !strata::kernels::route_rows_active() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr,
+                                      n <= 8 && !strata::kernels::route_rows_counting() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr,
                                       n <= 8 ? strata::kernels::route_rows_layer(l) : nullptr,
                                       n <= 8 ? strata::kernels::route_repl_layer(l, g.n_expert) : nullptr,
                                       n <= 8 ? strata::kernels::route_ring_layer(l, g.n_expert) : nullptr,
