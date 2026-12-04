@@ -76,6 +76,15 @@ Unit test `tests/dsv41/batch_test.cpp` now asserts the new policy (it asserted t
 | combined pass over all slots (stage 3) | **not done** | `forward()` (`ds4_model.cu` ~16009) is one conversation: `conv.pos`, `conv.toks`, `plan_window`, the Engram windows and the per-layer `Layer::win` ring. A combined pass needs the per-layer loop and attention split per row, then the MoE over the joint rows. That is a kernel and forward restructuring that cannot be verified without the GPU |
 | prompts beside decoding, lent arena with more than one slot (stage 4) | **not done** | the feed chain (`feed_windows`, ~15454) keeps state in flight; reselecting a state between a read's chunks is not verified without a GPU |
 
+## Stage 3 (combined pass, `STRATA_BATCH_COMBINED=1`, default off)
+
+Design, the per-row inputs and the refusals: `BATCH-ds-stage3.md`. Steps (each compiles, default path unchanged):
+
+| Commit | What | Live test that would catch a fault |
+|---|---|---|
+| 1 (`layer` split) | `layer` = `layer_attn` + `layer_ffn` (pure split) | any non-batch greedy run: identical to the previous build |
+| 2 (infrastructure) | `plan_window(..., sync)`, `Dev::bh_res/bh_att/bpre` (batch only), `sample(..., row)` | the `--batch 2` stage-2 run: identical answers |
+
 ## Traps
 
 * Qwen **copies** main -> slot at admission and back; DeepSeek does not. A request moved from solo to a slot reads

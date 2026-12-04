@@ -136,8 +136,9 @@ public:
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).  `pen` with active() set: the
     /// repeat / frequency / presence penalties over `window` (pen->last_n int32s, oldest first, -1 in the unused front;
     /// penalty::window_row builds it) before the filters, on the greedy pick too.  Null or inactive: the plain pick, as before.
+    /// row >= 0: that logit row (a combined window's slot, stage 3); -1: the last row of the last feed.
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-               const penalty::Params* pen = nullptr, const int32_t* window = nullptr);
+               const penalty::Params* pen = nullptr, const int32_t* window = nullptr, int row = -1);
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
 

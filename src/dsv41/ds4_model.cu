@@ -853,6 +853,9 @@ struct Dev {
     float* rw_a = nullptr;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     std::vector<void*> allocs;
+    // --batch with STRATA_BATCH_COMBINED (stage 3): one row per slot carried between the layers of a combined window: the residual stream
+    // (bh_res), the attention output of the layer (bh_att) and the MoE's pre-mix (bpre). Allocated only with --batch.
+    float *bh_res = nullptr, *bh_att = nullptr, *bpre = nullptr;
     // a window's scratch, rows of up to kWin tokens (the routed experts' rows: kWin * kPicks)
     float *h = nullptr, *h2 = nullptr, *x = nullptr, *qr = nullptr, *q = nullptr, *kvr = nullptr, *ckr = nullptr,
           *cgr = nullptr, *latent = nullptr, *ikr = nullptr, *iq = nullptr, *iw = nullptr, *scores = nullptr,
@@ -3946,6 +3949,7 @@ struct Model::Impl {
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err);
         if (ok && ds4_dbg("DS4_DBG_DEVH"))
             std::fprintf(stderr, "DBG devh: id=%d h=%p h2=%p\n", d.id, (void*) d.h, (void*) d.h2);
+            if (ok && o.batch > 0) ok = dalloc(d, d.bh_res, W * H * D, err) && dalloc(d, d.bh_att, W * H * D, err) && dalloc(d, d.bpre, W * 8, err);
             if (!ok) return false;
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
@@ -15879,9 +15883,10 @@ struct Model::Impl {
     }
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    // sync: the window takes the synchronous MoE path and no routing sequence (the batch pass's per-slot plans and its shared MoE; stage 3)
+    void plan_window(int64_t p0, int T, WinPlan& wp, bool sync = false) {
         wp.par = par;
-        wp.async = par || (!sync_decode && T <= async_max_t);
+        wp.async = !sync && (par || (!sync_decode && T <= async_max_t));
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty(); ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
@@ -16307,7 +16312,12 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
+    // One layer of a window: its attention half (layer_attn), then its MoE half (layer_ffn).  Split so a batch pass (stage 3) can run the
+    // attention of each slot's row by itself and the MoE of all the rows at once; the GPU work and its order are unchanged.
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        return layer_attn(L0, mi, p0, T, wp, err) && layer_ffn(L0, mi, p0, T, wp, err);
+    }
+    bool layer_attn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -16635,6 +16645,20 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
+        return true;
+    }
+
+    // The MoE half of a layer (after its attention; `layer` above is attention then this). It reads the residual stream d.h of T rows, the
+    // window plan wp and the device's scratch; it needs nothing else from the attention half, so a batch pass (stage 3) may run it over
+    // the rows of several conversations at once. The GPU work and its order are those `layer` had.
+    bool layer_ffn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        Layer& l = member(L0, mi);
+        Dev& d = devs[(size_t) l.dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = d.st;
+        const int nm = L0.nm;
+        const int D = g.dim, H = g.hc, FF = l.ffn;
+        const ArGroup& ag = groups[(size_t) L0.grp].ar;
         // the MoE
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
@@ -17071,7 +17095,7 @@ struct Model::Impl {
     }
 
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-               const penalty::Params* pen = nullptr, const int32_t* window = nullptr) {
+               const penalty::Params* pen = nullptr, const int32_t* window = nullptr, int row = -1) {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         strata::dsv41k::SamplerParams sp;
@@ -17100,7 +17124,8 @@ struct Model::Impl {
             sp.penalty_present = pen->present;
             hist = d_pen_hist;
         }
-        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, hist, hist_n,
+        // (row: a combined window's logit row of this slot; -1: the last row of the last feed, as before)
+        strata::dsv41k::sample_tokens(d.logits + (size_t) (row >= 0 ? row : std::max(0, n_logits - 1)) * g.vocab, 1, g.vocab, hist, hist_n,
                                        sp, d.tok, d.st);
         int t = -1;
 #if defined(STRATA_METAL)
@@ -17361,8 +17386,8 @@ void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_prompt_exact(bool on) { p_->pf_exact = on; }
 bool Model::cancelled() const { return p_->halted; }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, const penalty::Params* pen,
-                  const int32_t* window) {
-    return p_->sample(t, tp, tk, mp, seed, counter, pen, window);
+                  const int32_t* window, int row) {
+    return p_->sample(t, tp, tk, mp, seed, counter, pen, window, row);
 }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
 int Model::image_token() const { return p_->img_tok; }
