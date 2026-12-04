@@ -503,3 +503,11 @@ body::after {
 
 /* a card alone in its row takes the whole row (gauges.js measures it) */
 .metrics > .metric-card.is-solo { flex-grow: 1; max-width: none; }
+
+/* a long model name wraps inside its plate (at its hyphens), never past it */
+.plate, .plate__id { min-width: 0; }
+.plate__id { white-space: normal; overflow-wrap: anywhere; text-align: center; text-wrap: balance; max-width: 100%; }
+@media (max-width: 560px) {
+  .plate { padding-inline: 8px; }
+  .plate__id { font-size: clamp(18px, 5.8vw, 28px); letter-spacing: .05em; line-height: 1.08; }
+}
