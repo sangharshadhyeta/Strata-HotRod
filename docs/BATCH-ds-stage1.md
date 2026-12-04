@@ -13,6 +13,11 @@ held elsewhere or tied to a shared learner; reason given).
 
 ## Moved into `Slot` (conv)
 
+Status: done in three commits on `ds-batch`, not compiled (no build was allowed in this pass):
+A `28a88ef77` checkpoints and `slot_held`; B `21d8b9441` `pos`, `toks`, `ctoks`; C `f58eac417` `rb_ring`.
+Every use was searched (`ds4_model.cu` only: no other translation unit or test names these members; the `Impl` is private).
+The line numbers in the tables below are those of the inventory commit (327a1d36b / 49cf73de3); they are now a few lines lower.
+
 | Member | Where | Group | Commit |
 |---|---|---|---|
 | `Check` struct (window rings + compressors' partial groups at a position) | 1390-1394 | checkpoints | A (as `Slot::Check`, alias `Check`) |
