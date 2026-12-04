@@ -26,7 +26,7 @@ inline bool set_nonzero(const char* v) { return v != nullptr && *v != 0 && std::
 template <class Get>
 std::vector<std::string> refused_env(Get get) {
     static const char* const k[] = {
-        "STRATA_PREFILL_STANDIN", "DS4_MASK_RESIDENT", "DS4_STANDIN_LEARN",
+        "DS4_MASK_RESIDENT", "DS4_STANDIN_LEARN",
         "DS4_STANDIN_BALANCE", "DS4_SUBFIT", "DS4_SWAP_SECOND_PASS", "STRATA_LOWRANK", "STRATA_DS4_DISK_SKIP_W",
         "DS4_LAYER_LIVE", "DS4_LAYER_SHARE", "DS4_LAYER_LEARN", "DS4_LAYER_SUB", "DS4_ROLLBACK", "STRATA_ROLLBACK", "DS4_KV_REFRESH",
         "DS4_RING", "DS4_LEND", "STRATA_LA_LEARN", "DS4_CHUNK_LEARN"};

@@ -36,6 +36,10 @@ int main() {
     env["DS4_MASK"] = "learn";
     EXPECT(b::refused_env(get).size() == 2);
     env.erase("DS4_MASK");
+    // the prompt stand-ins use the engine's own setting (not the slot's), and prompts are read one at a time: not refused
+    env["STRATA_PREFILL_STANDIN"] = "1";
+    EXPECT(b::refused_env(get).size() == 1);
+    env.erase("STRATA_PREFILL_STANDIN");
 
     int s = -1;
     long long n = 0;
