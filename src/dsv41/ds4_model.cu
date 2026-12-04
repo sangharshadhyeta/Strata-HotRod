@@ -1401,14 +1401,15 @@ struct Model::Impl {
                                       // server said the prompt's shared start - system prompt and tools - ends: another
                                       // agent behind the same start goes back to it)
         bool slot_held = false;       // slot_save took this state and nothing has changed it since
+        // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the restore points of the request being decoded (host RAM; empty and unused when off)
+        rb::Ring<Check> rb_ring;
     };
     using Check = Slot::Check;
     static constexpr int kChecks = Slot::kChecks;
     Slot conv;
-    // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the restore points of the request being decoded (host RAM; empty and unused when off)
+    // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the switch and the point's size are the engine's; the points are conv.rb_ring
     bool rb_armed = false;            // rollback_arm accepted: the serve loop takes points and rewinds on a brake
-    rb::Ring<Check> rb_ring;
-    size_t rb_bytes = 0;              // one point's bytes (check_bytes at the arm)
+    size_t rb_bytes = 0;             // one point's bytes (check_bytes at the arm)
     bool tune_req_open = false;       // (rollback only) the tuner's request is open: begun at the first decode step after request_begin, not at every position jump
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
     // DS4_PLACE_BY_MISS: per trunk layer, this run's routed picks and non-skippable misses (the picks the CPU lane computes:
@@ -9022,10 +9023,10 @@ struct Model::Impl {
     size_t rollback_point_bytes() const { return rb_bytes; }
     // a request's decode start: the points of the request before are dropped
     void rollback_begin() {
-        if (rb_armed) rb_ring.clear();
+        if (rb_armed) conv.rb_ring.clear();
     }
     // a restore point is due: the request has none, or `tag` tokens were emitted and the next one's step has come
-    bool rollback_due(int64_t tag) const { return rb_armed && rb_ring.due(tag); }
+    bool rollback_due(int64_t tag) const { return rb_armed && conv.rb_ring.due(tag); }
     // takes a restore point at the current position: `tag` = the tokens the caller emitted before the token it resumes with.  False (err) when
     // the state cannot be copied exactly: the request then runs on without a point.
     bool rollback_point(int64_t tag, std::string& err) {
@@ -9042,7 +9043,7 @@ struct Model::Impl {
             err = std::string("the state could not be copied: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        rb_ring.add(std::move(pt));
+        conv.rb_ring.add(std::move(pt));
         return true;
     }
     // the evidence of a brake that happened since the last call (the tuner's), false when none
@@ -9059,7 +9060,7 @@ struct Model::Impl {
     // -1 the copy back failed (err): the state is not usable and the caller ends the request and drops the conversation.
     int rollback_rewind(int64_t first_flip_pos, int64_t min_tag, int64_t& tag, int64_t& from_pos, int64_t& to_pos, std::string& err) {
         if (!rb_armed) return 0;
-        const rb::Point<Check>* pt = rb_ring.pick(first_flip_pos, min_tag);
+        const rb::Point<Check>* pt = conv.rb_ring.pick(first_flip_pos, min_tag);
         if (pt == nullptr) return 0;
         const int64_t ptag = pt->tag, ppos = pt->pos;
         if ((int64_t) conv.toks.size() < ppos || (int64_t) conv.ctoks.size() < ppos || ppos > conv.pos) {
@@ -9077,7 +9078,7 @@ struct Model::Impl {
         conv.slot_held = false;
         for (Check& o2 : conv.ck)   // a later checkpoint saw tokens the state no longer has
             if (o2.pos > conv.pos) o2.pos = -1;
-        rb_ring.rewound_to(ptag);   // (pt is not used after this)
+        conv.rb_ring.rewound_to(ptag);   // (pt is not used after this)
         tune.rollback_reset();
         tune_last_pos = conv.pos;
         fr_prev = 0;           // (the re-check study: the token before the point's is not the one just before the next)
