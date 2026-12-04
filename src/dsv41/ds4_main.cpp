@@ -871,6 +871,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         int top_k = 64;
         unsigned long long seed = 0, counter = 0;
         double t0 = 0;
+        // the request's own stand-in strictness (standin_floor / standin_mult), put on the engine's stand-in block for this slot's step only
+        int standin_floor = strata::ds4::standin_req::kAbsent;
+        float standin_mult = strata::ds4::standin_req::kMultAbsent;
     };
     BSlot bs[strata::ds4::batch::kSlots];
     const auto bdone = [&](int b, const char* fin) {
@@ -888,7 +891,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             m.select_slot(b);
             std::string e;
-            if (!m.step(sl.x, true, e)) {
+            // this slot's own stand-in strictness, only for its step (the block is the engine's; the step reads it), then the engine's back
+            const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
+            const bool stepped = m.step(sl.x, true, e);
+            if (so) m.request_standin_end(true);
+            if (!stepped) {
                 if (gpu_fatal_text(e)) die_gpu_fatal(e);
                 std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
                 bdone(b, "cancel");
@@ -963,9 +970,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         unsigned long long counter_after = 0;
         if (batched) {
-            const char* why = r.pen.active() ? "penalties are not supported with --batch"
-                              : r.standin_floor != strata::ds4::standin_req::kAbsent || r.standin_mult != strata::ds4::standin_req::kMultAbsent
-                                  ? "standin_floor / standin_mult are not supported with --batch" : nullptr;
+            // (penalties: the Qwen engine disables them in batch windows, src/core/verify.cpp:7297, so they stay refused.
+            //  standin_floor / standin_mult: per slot, set for the slot's own steps - see batch_window and BSlot.)
+            const char* why = r.pen.active() ? "penalties are not supported with --batch" : nullptr;
             const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
             if (why != nullptr) {
                 std::printf("ERR batch: %s\n", why);
@@ -1478,6 +1485,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 sl.top_k = r.top_k;
                 sl.min_p = r.min_p;
                 sl.seed = r.seed;
+                sl.standin_floor = r.standin_floor;
+                sl.standin_mult = r.standin_mult;
                 sl.counter = counter;
                 sl.t0 = now_ms();
             }
@@ -2032,6 +2041,17 @@ int main(int argc, char** argv) {
         spec = false;
         o.batch = strata::ds4::batch::kSlots;
         o.batch_context = std::min<long long>(batch_context, o.max_context);   // (clamped, as the Qwen engine does; 0: max_context)
+        // DS4_MASK defaults to learn whenever STRATA_STANDIN is on (ds4_model.cu mask_init); the mask learner is not per slot yet
+        // (stage 5), so --batch sets it off. An operator's DS4_MASK is never changed here (a non-zero one was refused above).
+        const char* si = std::getenv("STRATA_STANDIN");
+        if (std::getenv("DS4_MASK") == nullptr && si != nullptr && std::atoi(si) != 0) {
+#if defined(_WIN32)
+            _putenv_s("DS4_MASK", "0");
+#else
+            setenv("DS4_MASK", "0", 1);
+#endif
+            std::fprintf(stderr, "ds4: --batch 2: DS4_MASK is off (the mask learner is not per slot yet; the stand-ins themselves are on)\n");
+        }
     }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();

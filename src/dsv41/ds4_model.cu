@@ -2378,12 +2378,15 @@ struct Model::Impl {
     // end the device block holds the request's floor and budget (the decode kernels read both from it), and req_loose keeps every learner from
     // training on the request's tokens.  Only the decode block changes: the prompt chunks' STRATA_PREFILL_STANDIN rule and the read-ahead's
     // host copies (standin_floor, standin_budget) stay the engine's own.  The engine takes one command at a time, so no two requests share it.
-    bool request_standin_begin(int floor_asked, float mult_asked) {
+    // quiet (--batch: a slot's strictness is set before each of its steps, so no line per token): the notes and the log lines are left out,
+    // the errors are not, and the request's own counts line is not printed (request_end prints the cumulative one).
+    bool request_standin_begin(int floor_asked, float mult_asked, bool quiet = false) {
         if (floor_asked == standin_req::kAbsent && mult_asked == standin_req::kMultAbsent) return false;   // (no key: nothing is touched)
-        if (req_loose) request_standin_end();   // (a begin without the last one's end: the default comes back first)
+        if (req_loose) request_standin_end(quiet);   // (a begin without the last one's end: the default comes back first)
         if (d_standin == nullptr) {
-            std::fprintf(stderr, "ds4: request: stand-in strictness asked (floor %d, budget factor %g) but the stand-ins are off: ignored\n",
-                         floor_asked, (double) mult_asked);
+            if (!quiet)
+                std::fprintf(stderr, "ds4: request: stand-in strictness asked (floor %d, budget factor %g) but the stand-ins are off: ignored\n",
+                             floor_asked, (double) mult_asked);
             return false;
         }
         const standin_req::Limits lim = standin_req::limits_from_env(standin_floor);
@@ -2392,9 +2395,9 @@ struct Model::Impl {
         ask.mult = mult_asked;
         std::string note;
         const standin_req::Applied a = standin_req::resolve(ask, lim, &note);
-        if (!note.empty()) std::fprintf(stderr, "ds4: request: stand-in strictness clamped: %s\n", note.c_str());
+        if (!note.empty() && !quiet) std::fprintf(stderr, "ds4: request: stand-in strictness clamped: %s\n", note.c_str());
         if (!a.active) {
-            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting (floor %d, budget x1)\n", lim.def_floor);
+            if (!quiet) std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting (floor %d, budget x1)\n", lim.def_floor);
             return false;
         }
         standin_req::Block cur;
@@ -2421,11 +2424,12 @@ struct Model::Impl {
         tune_b = run.budget;   // (the mirror of the device block, so the tuner's next write is seen as a change)
         req_applied = a;
         req_loose = true;
-        std::fprintf(stderr, "ds4: request: %s; the budget's tuner, the pair learner, the substitute fit and the mask learner do not train on this request\n",
-                     standin_req::describe(a, lim).c_str());
+        if (!quiet)
+            std::fprintf(stderr, "ds4: request: %s; the budget's tuner, the pair learner, the substitute fit and the mask learner do not train on this request\n",
+                         standin_req::describe(a, lim).c_str());
         return true;
     }
-    void request_standin_end() {
+    void request_standin_end(bool quiet = false) {
         if (!req_loose) return;
         const standin_req::Block back = req_ses.end();
         req_loose = false;
@@ -2438,7 +2442,8 @@ struct Model::Impl {
             return;
         }
         tune_b = back.budget;
-        std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting is back (floor %d, budget %.4f)\n", back.floor, (double) back.budget);
+        if (!quiet)
+            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting is back (floor %d, budget %.4f)\n", back.floor, (double) back.budget);
     }
 
     // a request's end: the HotRod features report and save what they have so far (the counters are cumulative and
@@ -17410,8 +17415,8 @@ void Model::save_profile() const { p_->save_profile(); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::request_end(int64_t generated) { p_->request_end(generated); }
 void Model::request_begin() { p_->request_begin(); }
-bool Model::request_standin_begin(int floor_asked, float mult_asked) { return p_->request_standin_begin(floor_asked, mult_asked); }
-void Model::request_standin_end() { p_->request_standin_end(); }
+bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
+void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)

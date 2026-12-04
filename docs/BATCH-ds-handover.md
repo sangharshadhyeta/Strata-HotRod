@@ -39,7 +39,11 @@ Qwen references are `/home/Projects/Strata-edge0-merge` at `3fa0dce5f`.
 |---|---|---|---|---|
 | 1 | `spec=1` accepted under `--batch` | drafts only with `--batch-mtp` (gen 5870-5912); batch windows decode one token (gen 13009) | was refused; now accepted: `--batch` forces `o.dspark` off (`ds4_main.cpp` start), so `draft_block()` is 0 and the slot decodes plain, with a stderr note | `BGEN 0 64 spec=1 ...` next to a second request: the answer must equal the same request without `spec=1` (greedy) |
 | - | penalties | **disabled** in batch: `verify.cpp:7297` sets `penalty_last_n = 0` for every slot's sampling; `generate.cpp:18110` says penalties are not applied in batch windows | refused | kept refused, per the rule "where Qwen refuses or disables it, keep that" |
-| - | `standin_floor` / `standin_mult` | Qwen has no such request keys (no match in `generate.cpp` or `serve/server.py`) | refused | see the stand-in row below |
+| - | `standin_floor` / `standin_mult` | Qwen has no such request keys (no match in `generate.cpp` or `serve/server.py`) | refused | see step 2 |
+| 2 | decode stand-ins (`STRATA_STANDIN=1`) and the per-request stand-in keys | `STRATA_STANDIN` read with no batch gate (`verify.cpp:465-467`); the route rule runs per row | `STRATA_STANDIN` no longer refused; `DS4_MASK` (default learn when stand-ins are on) is set to 0 at the batch start, with a note; per-request keys: the slot's keys are set on the engine's block for that slot's step only (`batch_window`, `BSlot::standin_*`), quiet (`request_standin_begin(..., quiet)`, `ds4_model.cu`) | a `--batch` run with `STRATA_STANDIN=1`: one request with `standin_floor=2` and one without, greedy: each must equal its solo answer with the same keys; `ds4: request: stand-in` lines once per admission, not per token |
+| 2b | learners still refused under `--batch`: `DS4_STANDIN_LEARN`, `DS4_STANDIN_BALANCE`, `DS4_SUBFIT`, `DS4_SWAP_SECOND_PASS`, `DS4_MASK=learn` / fixed `DS4_MASK`, `DS4_MASK_RESIDENT` | not yet checked against Qwen (its learners under batch are unverified in this pass); DeepSeek's learners train on tokens of any slot | refused (`ds4_batch.hpp refused_env`) | stage 5, one learner per commit |
+
+Unit test `tests/dsv41/batch_test.cpp` now asserts that `STRATA_STANDIN` is accepted and `DS4_STANDIN_LEARN` refused (it asserted the old refusal).
 
 ## Traps
 

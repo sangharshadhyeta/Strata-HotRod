@@ -21,9 +21,15 @@ int main() {
     env["STRATA_DS4_SLOT_KEEP"] = "1";   // (the server's default: turned off with a note, not a refusal)
     env["DS4_PICK"] = "flow";
     EXPECT(b::refused_env(get).empty());
+    // the decode stand-ins run in batch (Qwen reads STRATA_STANDIN with no batch gate): not refused; their learner is
     env["STRATA_STANDIN"] = "1";
+    EXPECT(b::refused_env(get).empty());
+    env["DS4_STANDIN_LEARN"] = "1";
     env["DS4_PICK"] = "adaptive";
     EXPECT(b::refused_env(get).size() == 2);
+    env.erase("DS4_STANDIN_LEARN");
+    env["DS4_PICK"] = "adaptive";
+    EXPECT(b::refused_env(get).size() == 1);
 
     int s = -1;
     long long n = 0;

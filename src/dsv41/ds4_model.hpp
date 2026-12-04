@@ -243,9 +243,10 @@ public:
     /// S14: this request's stand-in strictness (the request's standin_floor / standin_mult keys; -1 / -1.0f = absent).  Bounded by the
     /// operator's ceilings (ds4_standin_req.hpp), logged on stderr, not trained into the learners.  Returns true when the request runs
     /// with a non-default setting (then request_standin_end() must follow, whichever way the request ends).  Absent keys: no change, false.
-    bool request_standin_begin(int floor_asked, float mult_asked);
+    /// quiet (--batch slots: set before each of a slot's steps): no notes or log lines; the errors are still printed.
+    bool request_standin_begin(int floor_asked, float mult_asked, bool quiet = false);
     /// S14: puts the engine's own stand-in setting back (a no-op when request_standin_begin changed nothing).
-    void request_standin_end();
+    void request_standin_end(bool quiet = false);
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
