@@ -3560,7 +3560,7 @@ struct Model::Impl {
         if (prompt_par && o.prefill_chunk < 0 && chunk > 0 && std::getenv("DS4_CHUNK") == nullptr) {   // (the learned chunk: chunk_learn_pass)
             int lv = 0, ls = 0;
             double lf = -1;
-            chunk_learn_migrate();
+            if (o.batch == 0) chunk_learn_migrate();   // (--batch: its own key only; a migration would remove a one-at-a-time line)
             if (chunk_learned_read(lv, ls, lf)) {
                 chunk = std::min(rule_chunk, std::min(kMaxChunk, std::max(1024, lv)));
                 chunk_settled = ls;
@@ -5671,7 +5671,8 @@ struct Model::Impl {
     }
     void chunk_learn_pass(int n, double ms, double wait_ms) {
         static const bool off = std::getenv("DS4_CHUNK_LEARN") != nullptr && std::atoi(std::getenv("DS4_CHUNK_LEARN")) == 0;
-        if (off || o.batch > 0 || cl_done || chunk <= 0 || o.prefill_chunk >= 0 || std::getenv("DS4_CHUNK") != nullptr || devs.empty() || ms <= 0) return;
+        // (--batch: the same learner on its own key (vram_reserve_key carries /batch2); the reads are one at a time, so a read's wait is its own)
+        if (off || cl_done || chunk <= 0 || o.prefill_chunk >= 0 || std::getenv("DS4_CHUNK") != nullptr || devs.empty() || ms <= 0) return;
         const int ce = chunk_eff > 0 ? std::min(chunk_eff, chunk) : chunk;
         if (n < 2 * ce) return;   // (a pass of at least two chunks)
         cl_ms += ms;

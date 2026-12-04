@@ -40,6 +40,10 @@ int main() {
     env["STRATA_PREFILL_STANDIN"] = "1";
     EXPECT(b::refused_env(get).size() == 1);
     env.erase("STRATA_PREFILL_STANDIN");
+    // the prompt chunk learner: its own key under --batch (the reads are one at a time): not refused
+    env["DS4_CHUNK_LEARN"] = "1";
+    EXPECT(b::refused_env(get).size() == 1);
+    env.erase("DS4_CHUNK_LEARN");
 
     int s = -1;
     long long n = 0;
