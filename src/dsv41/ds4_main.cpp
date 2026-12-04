@@ -2035,14 +2035,16 @@ int main(int argc, char** argv) {
     if (batch_n == strata::ds4::batch::kSlots) {   // (--batch 1: one request at a time, as without it)
         std::string why;
         if (!serve_mode) why = " it needs --serve;";
-        if (spec_asked) why += " --dspark on (the drafter cannot be kept per slot yet);";
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;
         }
-        if (o.dspark) std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter is not loaded (not supported per slot)\n");
+        // --dspark on is not refused: the Qwen engine's batch windows draw no drafts unless --batch-mtp is given
+        // (src/program/generate.cpp ~5877-5912, the batch-mtp opt-in), so the slots decode without a drafter, said here
+        if (o.dspark || spec_asked)
+            std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter is not loaded: the slots decode without drafts (no per-slot drafter yet)\n");
         o.dspark = false;
         o.dspark_auto = false;
         spec = false;
