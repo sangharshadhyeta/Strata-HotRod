@@ -228,6 +228,54 @@ CLIENT_TIMEOUT_S = 600.0   # the config's "client_timeout_s" sets it (7 Nov: 60 
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
+# ---- STRATA_ROLLBACK as the Monitor sees it.  The engine holds the newest tokens back (they may be rewound), so the server hears of them first
+# from `RB T <produced> <held>` lines and of a rewind from `RB R <dropped> <produced_after> <rewinds>`.
+RB_MARK_S = 2.0          # how long a rewind shows as the rewind itself (the telemetry samples once a second)
+RB_RATE_WINDOW_S = 6.0   # the engine's production speed is read over this long
+
+
+def rb_apply(rb, line, now):
+    """The state after one `RB ...` line (rb is None before the first one).  Unreadable lines change nothing."""
+    f = line.split()
+    if len(f) < 2 or f[0] != "RB":
+        return rb
+    if rb is None:
+        rb = {"produced": 0, "held": 0, "steps": 0, "rewinds": 0, "discarded": 0, "target": 0, "rewound_at": None,
+              "samples": collections.deque(maxlen=128)}
+    try:
+        if f[1] == "T" and len(f) >= 4:
+            rb["produced"], rb["held"] = int(f[2]), int(f[3])
+            rb["steps"] += 1                                   # every token the engine decodes, redone ones included
+            rb["samples"].append((now, rb["steps"]))
+        elif f[1] == "R" and len(f) >= 5:
+            dropped, after, n = int(f[2]), int(f[3]), int(f[4])
+            rb["target"] = max(rb["target"], after + dropped)  # the request is caught up again when it is back here
+            rb["produced"], rb["rewinds"], rb["discarded"] = after, n, rb["discarded"] + dropped
+            rb["rewound_at"] = now
+    except ValueError:
+        pass
+    return rb
+
+
+def rb_rate(rb, now):
+    """The engine's own decode speed (tokens it decoded per second, redone ones included), or None without two readings in the window."""
+    if not rb:
+        return None
+    recent = [(t, n) for t, n in rb["samples"] if now - t <= RB_RATE_WINDOW_S]
+    if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.5:
+        return 0.0 if recent else None
+    return max(0.0, (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0]))
+
+
+def rb_state(rb, now):
+    """0 nothing special, 1 redoing the tokens a rewind discarded, 2 the rewind itself (for RB_MARK_S)."""
+    if not rb:
+        return 0
+    if rb["rewound_at"] is not None and now - rb["rewound_at"] < RB_MARK_S:
+        return 2
+    return 1 if rb["produced"] < rb["target"] else 0
+
+
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 # #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
@@ -797,6 +845,34 @@ class StrataEngine:
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
+
+    _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
+    _pp_anchor = None    # the report the last sample ended at
+    _pp_value = None     # the last sample's tok/s
+
+    def _pp_reset(self):
+        self._pp_latest = self._pp_anchor = self._pp_value = None
+
+    def _pp_rate(self, done, ms, total=0):
+        """One progress report.  One that does not go further is not new work (the layer-major tail re-sends earlier chunk positions);
+        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval."""
+        if self._pp_latest is not None and (done <= self._pp_latest[0] or ms <= self._pp_latest[1]):
+            return
+        if total and done >= total - 16 and self._pp_latest is not None:
+            return
+        self._pp_latest = (done, ms)
+
+    def pp_sample(self):
+        """Called once a second: the tokens read since the previous sample over the engine time between those two reports (None: not known yet)."""
+        latest, anchor = self._pp_latest, self._pp_anchor
+        if latest is None:
+            return None
+        if anchor is None:
+            self._pp_anchor = latest
+        elif latest[0] > anchor[0] and latest[1] > anchor[1]:
+            self._pp_value, self._pp_anchor = 1000.0 * (latest[0] - anchor[0]) / (latest[1] - anchor[1]), latest
+        return self._pp_value
+
     @property
     def last(self):
         if self.batch:
@@ -828,6 +904,7 @@ class StrataEngine:
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        self.rb = None                   # STRATA_ROLLBACK progress (RB lines) of the running request, else None
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
@@ -1332,6 +1409,7 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                    self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
@@ -1664,6 +1742,8 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
+        self.rb = None
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
         out: list[int] = []
@@ -2088,6 +2168,8 @@ class StrataEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
+        self.rb = None
         self.prefill_tok_s_mean = None
         # the tokens the engine emitted after the consumer stopped reading (drained after STOP): a pass that is continued
         # (the thinking budget's wrap-up) takes them, so its next prompt is exactly what the engine holds and is reused
@@ -2151,6 +2233,7 @@ class StrataEngine:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                        self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
@@ -2158,6 +2241,11 @@ class StrataEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
+                    yield None
+                elif line.startswith("RB "):              # STRATA_ROLLBACK: a produced (maybe held) token, or a rewind: the Monitor's view
+                    self.rb = rb_apply(self.rb, line, time.monotonic())
+                    if cancel.is_set():
+                        return
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
@@ -2442,6 +2530,8 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self._pp_reset()
+                self.rb = None
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -4215,7 +4305,7 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(), "prefill_tok_s_now": self._prefill_tok_s_now(), "rb": self._rb_state()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -4224,9 +4314,24 @@ class Service:
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
 
+    def _rb_active(self):
+        """STRATA_ROLLBACK: the running request has produced tokens the hold-back has not sent yet (so it is decoding, not reading)."""
+        rb = getattr(self.engine, "rb", None)
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+        return bool(busy and rb and rb["produced"] > 0)
+
+    def _rb_state(self):
+        """The telemetry's `rb` series: 0, 1 redoing, 2 the rewind itself."""
+        return rb_state(getattr(self.engine, "rb", None), time.monotonic()) if self._rb_active() else 0
+
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
         the sum of theirs."""
+        if self._rb_active():                                  # rollback on: the engine's own production speed (the held output arrives in bursts)
+            r = rb_rate(getattr(self.engine, "rb", None), time.monotonic())
+            if r is not None:
+                return r
         with self.status_lock:
             many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
         if many:
@@ -4254,10 +4359,21 @@ class Service:
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
 
+    def _prefill_tok_s_now(self):
+        """The read speed between the last two progress reports that advanced (a pause shows as a pause, not as a slow climb back)."""
+        with self.status_lock:
+            reading = self.status.get("busy") and self.status.get("first_token") is None
+        if reading and self._rb_active():
+            reading = False                                  # rollback: the first tokens exist, they are only held back
+        sample = getattr(self.engine, "pp_sample", None)
+        return (sample() or 0.0) if reading and sample else 0.0
+
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+        if reading and self._rb_active():
+            reading = False                                  # rollback: the first tokens exist, they are only held back
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def _supersede(self, ids):
@@ -4375,7 +4491,8 @@ class Service:
             totals = dict(self.totals)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
-        if s.get("busy") and s.get("first_token") is None:
+        rb_now = self._rb_active()
+        if s.get("busy") and s.get("first_token") is None and not rb_now:
             state = "reading"
         elif s.get("busy"):
             state = "generating"
@@ -4392,6 +4509,10 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+        if rb_now:                                       # rollback: what the engine has decoded, the rewinds so far, the state
+            rb = self.engine.rb
+            live["generated"] = rb["produced"]
+            live["rollback"] = {"state": self._rb_state(), "rewinds": rb["rewinds"], "discarded": rb["discarded"], "held": rb["held"]}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)

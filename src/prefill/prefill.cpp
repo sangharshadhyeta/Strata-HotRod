@@ -5828,9 +5828,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t ci = 0; ci < nch; ++ci) {
                 lm_first = ci == 0;
                 if (!run_chunk(ci * C, PH_LAYER, l)) return false;
+                // the serve's progress moves with the passes (the chunks report only at the tail): the share of the chunk-layer
+                // steps done, as tokens - after every chunk, so the Monitor's line moves without long steps
+                if (g_on_layer_pass) g_on_layer_pass(pos0 + n * (l * nch + ci + 1) / (g.n_layers * nch), l);
             }
-            // the serve's progress moves with the passes (the chunks report only at the tail): the run has reached this far
-            if (g_on_layer_pass) g_on_layer_pass(pos0 + n * (l + 1) / g.n_layers, l);
             if (cudaEventRecord(lmh.ev, cs) != cudaSuccess) {
                 err = std::string("prefill: the layer-major layer event: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

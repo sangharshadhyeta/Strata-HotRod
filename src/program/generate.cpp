@@ -15688,6 +15688,8 @@ int main(int argc, char** argv) {
                     }
                     if (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && (r - q) >= cl_pure::kSampleChunks * (int64_t) chunk_learn.probe)
                         sp.force_chunk(chunk_learn.probe, false, false);   // the learner's second point
+                    else if (!planned && chunk_learn.settled && chunk_learn.chosen >= 256 && chunk_learn.chosen < sp.chunk())
+                        sp.force_chunk(chunk_learn.chosen, false, false);   // settled: used from this read on (the arena follows at the next start)
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
                     strata::prefill::Prefill::set_on_layer_pass(nullptr);
                     return ok;
@@ -17875,6 +17877,8 @@ int main(int argc, char** argv) {
                     else std::printf("T %d\n", (int) outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
+                    if (rb_on)   // the Monitor's view: this token exists but may be held back (produced, held)
+                        std::printf("RB T %lld %lld\n", (long long) produced_n, (long long) (produced_n - rb_released));
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
@@ -17943,6 +17947,7 @@ int main(int argc, char** argv) {
                         }
                         ++rb_rewinds;
                         rb_regen += from - to;
+                        std::printf("RB R %lld %lld %lld\n", (long long) (from - to), (long long) to, (long long) rb_rewinds);
                         std::fprintf(stderr, "strata serve: rollback: rewound %lld tokens to position %lld (flips at %lld..%lld), budget %.3f -> %.3f\n",
                                      (long long) (from - to), (long long) to, (long long) rb_first, (long long) rb_last, (double) rb_old, (double) rb_new);
                         continue;
@@ -17960,6 +17965,7 @@ int main(int argc, char** argv) {
                     }
                     ++rb_rewinds;
                     rb_regen += from;
+                    std::printf("RB R %lld 0 %lld\n", (long long) from, (long long) rb_rewinds);
                     std::fprintf(stderr, "strata serve: rollback: the request ended after %lld tokens with ranks < lo open: redone from its first "
                                          "decode position with ranks < lo at the learned budget\n", (long long) from);
                     continue;
