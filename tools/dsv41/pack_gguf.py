@@ -456,7 +456,8 @@ def main() -> int:
     ap.add_argument("--override-roles", default="down")
     ap.add_argument("--override-layers", default="")
     ap.add_argument("--tq-layers", help="only these layers (comma list) of the --tq-experts folders")
-    ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json)")
+    ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json, or the only "
+                                      "dspark*.json there, e.g. dspark-xs.json)")
     ap.add_argument("--dspark-noise-token", type=int, help="the drafter's noise token id (dspark_noise_token_id), for a quant "
                                                           "whose GGUF does not state it (the IST-DAS sets): DeepSeek-V4.1-Flash's is 128799")
     ap.add_argument("--dspark-markov-rank", type=int, help="the markov head's rank (dspark_markov_rank); default: the drafter's "
@@ -872,10 +873,24 @@ def main() -> int:
                     tensors.append(("layers.%d.ffn.experts.%d.%s.weight" % (il, e, role), tname, fi, off + e * per, per, [rows, cols]))
             tq_layers.append(il)
         print("trellis experts from %s: layers %s" % (", ".join(a.tq_experts), tq_layers))
-    drafter = pathlib.Path(a.drafter).expanduser().resolve() if a.drafter else model.parent / "dspark" / "dspark.json"
+    # the default is dspark/dspark.json, or the one .json the drafter folder holds under another name (Maya-XS's is dspark/dspark-xs.json:
+    # its 22 Nov pack found no drafter there, packed no mtp.* tensors and still wrote dspark_block_size 5 from the source's metadata)
+    dsdir = model.parent / "dspark"
+    if a.drafter:
+        drafter = pathlib.Path(a.drafter).expanduser().resolve()
+    else:
+        drafter = dsdir / "dspark.json"
+        if not drafter.is_file():
+            drafter = next(iter(sorted(dsdir.glob("dspark*.json"))), drafter)
     if a.drafter and not drafter.is_file():
         raise SystemExit("%s: no drafter there" % drafter)
     drafter_in = (drafter.is_file() and drafter.with_suffix(".bin").is_file()) and not dspark_gguf
+    if not drafter_in and not dspark_gguf and kv.get("dspark.block_size"):
+        # the source's metadata declares a drafter the pack does not hold: the pack says none (the engine then does not wait for one)
+        print("WARNING: the source declares a DSpark drafter (dspark.block_size %s) but no drafter was packed (looked for %s and %s): "
+              "the pack's dspark_block_size is 0, so the engine will not draft. Give the drafter with --drafter <its .json> or --dspark-gguf."
+              % (kv["dspark.block_size"], dsdir / "dspark.json", drafter))
+        kv["dspark.block_size"] = 0
     if drafter_in:
         files.append(rel(drafter.with_suffix(".bin")))
         groups = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])

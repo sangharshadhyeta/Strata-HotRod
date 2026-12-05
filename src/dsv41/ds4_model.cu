@@ -788,6 +788,7 @@ struct Geo {
     // the DSpark drafter (the checkpoint's mtp.* blocks): a block of [seed, noise x (block - 1)] through n_mtp blocks
     int n_mtp = 0, d_block = 0, d_noise = 0, d_rank = 0, d_n_exp = 0, d_k = 0;
     std::vector<int> d_targets;
+    std::string dspark_why;   // why the drafter does not load (the start line's words); empty when it loads
 
     void from(const Pack& p) {
         vocab = (int) p.num("vocab_size", 0), dim = (int) p.num("hidden_size", 0);
@@ -817,6 +818,15 @@ struct Geo {
         n_mtp = d_block > 0 && (int) ratios.size() > nl &&
                         (p.get("mtp.0.attn.wq_a.trellis") != nullptr || p.get("mtp.0.attn.wq_a.weight") != nullptr)
                     ? (int) ratios.size() - nl : 0;
+        if (n_mtp == 0) {   // said here, not silently: a pack that declares a drafter it does not hold drafts nothing
+            if (d_block == 0)
+                dspark_why = "the pack declares no DSpark drafter (dspark_block_size 0)";
+            else if ((int) ratios.size() <= nl)
+                dspark_why = "the pack's compress_ratios have no drafter layers past the trunk's " + std::to_string(nl);
+            else
+                dspark_why = "the pack declares a DSpark drafter (dspark_block_size " + std::to_string(d_block) +
+                             ") but holds none of its mtp.* tensors: it was not packed (tools/dsv41/pack_gguf.py --drafter <the drafter's .json>)";
+        }
     }
 };
 
@@ -3622,6 +3632,7 @@ struct Model::Impl {
         if (o.dspark && g.n_mtp > 0) {
             if (o.dspark_auto) {
                 o.dspark = false;
+                g.dspark_why = "not supported on a Mac yet (the auto setting does not load it)";
                 std::fprintf(stderr, "ds4: the DSpark drafter is not supported on a Mac yet, so it is not loaded\n");
             } else {   // --dspark on / off: loaded as asked
                 std::fprintf(stderr, "ds4: WARNING: the DSpark drafter is not supported on a Mac yet; --dspark on will probably stop at the Markov bias step (kernel launch with no Metal dispatch)\n");
@@ -3635,6 +3646,7 @@ struct Model::Impl {
             for (const Dev& d : devs) room_b += std::max(0.0, (double) d.free0 - (double) ((size_t) o.reserve_mib << 20));
             if (exp_b > 1.5 * room_b) {
                 o.dspark = false;
+                g.dspark_why = "the auto rule (--dspark auto loads it only where the routed experts fit the GPUs): not loaded";
                 std::fprintf(stderr, "ds4: DSpark not loaded: the routed experts (%.0f GB) are far more than the GPU holds (%.0f GB), where its verify "
                                      "rounds read 3.3x a token's bytes and gain nothing (--dspark on loads it anyway)\n", exp_b / 1e9, room_b / 1e9);
             }
@@ -17614,6 +17626,7 @@ void Model::set_images(std::vector<Image> images) {
     p_->imgs = std::move(images);
 }
 int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
+std::string Model::dspark_why() const { return p_->g.dspark_why; }
 bool Model::gpus_are_gfx12() const { return p_->rdna4(); }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter) {

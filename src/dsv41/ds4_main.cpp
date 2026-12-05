@@ -211,6 +211,20 @@ std::string per_position(const strata::ds4::Stats& s0, const strata::ds4::Stats&
     return pp;
 }
 
+// Why a request whose drafter is loaded and whose spec is on drafted nothing (the solo loop's line and a batch slot's share these words).
+// pen: its penalties are on (the drafted verify takes no penalty window, so the request decodes plain); rounds: the drafting rounds it ran.
+std::string no_draft_reason(bool pen, long long rounds, long long produced, float conf_floor) {
+    char b[256];
+    if (pen) return "its penalties are on (the drafted verify does not penalise, so it decodes one token a step)";
+    if (rounds == 0) {
+        std::snprintf(b, sizeof b, "no drafting round ran (it ended after %lld tokens)", produced);
+        return b;
+    }
+    std::snprintf(b, sizeof b, "%lld drafting rounds offered no draft (no draft passed the confidence floor, dspark_conf %.2f)", rounds,
+                  (double) conf_floor);
+    return b;
+}
+
 static std::FILE* g_round_log = nullptr;
 static std::string g_round_tag;
 static int g_spec_depth = 64;   // --dspark-depth: at most this many drafts a round
@@ -915,6 +929,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         bool spec = false, cool = false;
         float conf = -1.0f, cum = -1.0f;
         long long d_off = 0, d_acc = 0;
+        long long spec_rounds = 0;   // the drafting rounds this request ran (no_draft_reason's words when none drafted)
         // the admission's own figures (its prompt read), for the request's summary line printed at its BDONE
         size_t ad_prompt = 0, ad_reused = 0;
         double ad_read_ms = 0;
@@ -958,6 +973,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         if (bs[b].d_off > 0)   // (the solo loop's line for a request's drafts, per slot)
             std::fprintf(stderr, "ds4 batch: slot %d: drafts %lld of %lld kept\n", b, bs[b].d_acc, bs[b].d_off);
+        else if (bs[b].spec && m.draft_block() > 0)   // the drafter is loaded and the request asked for drafts: say why none came
+            std::fprintf(stderr, "ds4 batch: slot %d did not draft (the drafter is loaded): %s\n", b,
+                         no_draft_reason(bs[b].pen.active(), bs[b].spec_rounds, bs[b].produced, bs[b].conf >= 0 ? bs[b].conf : conf_min).c_str());
         if (bs[b].produced > 0) len_ewma = len_ewma > 0 ? 0.7 * len_ewma + 0.3 * (double) bs[b].produced : (double) bs[b].produced;
         bs[b].active = false;
     };
@@ -1045,6 +1063,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // on the state's rows, and it yields one or more tokens; they go out in order and the last one is the slot's next token (not fed yet)
     const auto spec_turn = [&](int b) {
         BSlot& sl = bs[b];
+        ++sl.spec_rounds;
         std::string e;
         const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
         std::vector<int> got;
@@ -1658,6 +1677,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         long long d_off = 0, d_acc = 0;
+        long long spec_rounds = 0;   // the drafting rounds this request ran
         bool cool = false;
         bool nan_stop = false;
         // The request's penalties (ds4_penalty.hpp, the Qwen engine's semantics): the history starts at the request's last prompt
@@ -1794,6 +1814,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 // (a request with penalties takes the plain step: the drafted-token verify takes no penalty window, so it cannot
                 // penalise the tokens it accepts; the request's other keys are unchanged)
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool && !pen_on;
+                if (try_spec) ++spec_rounds;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, pen_p, &pen_seq)) {
@@ -1889,6 +1910,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, true);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
+        else if ((r.spec < 0 ? spec : r.spec != 0) && m.draft_block() > 0)   // the drafter is loaded and the request asked for drafts
+            std::fprintf(stderr, "maya ds4 serve: this request did not draft (the drafter is loaded): %s\n",
+                         no_draft_reason(pen_on, spec_rounds, produced, r.conf >= 0 ? r.conf : conf_min).c_str());
         {   // DS4_PROF in serve mode (6 Nov: the one-shot run printed it, serving did not): this request's decode tokens, by stage
             static double pm_prev[6] = {0, 0, 0, 0, 0, 0};
             static double pt_prev = 0;
@@ -2551,6 +2575,19 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
+    if (!o.vision_only) {   // the start line: whether the drafter drafts; a request's own keys (spec=0, penalties) can still turn drafts off
+        const int blk = m.draft_block();
+        if (blk > 0 && spec)
+            std::fprintf(stderr, "ds4: DSpark: will draft: the drafter is loaded (%d-token blocks, --dspark %s, dspark_conf %.2f); "
+                                 "a request that does not draft says why\n", blk, o.dspark_auto ? "auto" : "on", (double) o.dspark_conf);
+        else if (blk > 0)
+            std::fprintf(stderr, "ds4: DSpark: will NOT draft: the drafter is loaded but its drafts are off (--dspark off)\n");
+        else {
+            std::string why = m.dspark_why();
+            if (why.empty()) why = o.dspark ? "the drafter is not loaded" : "--dspark none: the drafter is not loaded";
+            std::fprintf(stderr, "ds4: DSpark: will NOT draft: %s\n", why.c_str());
+        }
+    }
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
     if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
     const int window_given = window;
