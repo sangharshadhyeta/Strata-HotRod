@@ -36,11 +36,10 @@ int main() {
     env["DS4_CHUNK_LEARN"] = "1";
     env["STRATA_DS4_SLOT_KEEP"] = "1";
     EXPECT(b::refused_env(get).empty());
-    // rollback is still refused (its brake is engine-wide)
+    // rollback runs per slot (the brake is taken and rewound in each slot's own step): not refused
     env["DS4_ROLLBACK"] = "1";
-    EXPECT(b::refused_env(get).size() == 1);
     env["STRATA_ROLLBACK"] = "1";
-    EXPECT(b::refused_env(get).size() == 2);
+    EXPECT(b::refused_env(get).empty());
     env["DS4_ROLLBACK"] = "0";
     env["STRATA_ROLLBACK"] = "0";
     EXPECT(b::refused_env(get).empty());

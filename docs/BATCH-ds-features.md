@@ -114,3 +114,23 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
   not in a prompt's time.
 * Batch: refusal removed. The path model is one engine-wide learner fed by every prompt (shared on purpose). Its choices can differ
   between runs (its reason for being refused before: it reads timings), which is the feature's own behaviour, not a batch change.
+
+## 9. Rollback: `DS4_ROLLBACK=1` (or `STRATA_ROLLBACK=1`), opt-in, `docs/ROLLBACK-ds.md`
+
+* Without `--batch`: `rollback_arm` at serve start (`ds4_main.cpp` ~538-552; needs the stand-ins' re-check and tuner). A request
+  takes restore points every `kStepTokens` (32) at `rollback_due` / `rollback_point` (~1330-1345), holds its output `kHoldTokens`
+  (128) behind (`HoldBack`), and on a brake (`rollback_brake`, the tuner's flip record, ~1365) rewinds to the restore point before the
+  first flip (`rollback_rewind`) and re-emits from it. Logs: `ds4 serve: rollback: ON (opt-in): a restore point every 32 tokens ...` (start);
+  `ds4 serve: rollback: rewound N tokens to position P ...` (a brake); `RB R N tag n` on the wire; `ds4 serve: rollback: N rewinds, M
+  tokens regenerated, hold-back 128` (request end).
+* Acts: yes when armed, with the stand-ins on. The brake is the tuner's, set by the flip re-check of a decode step.
+* Bug found: the brake is engine-wide (`tune.take_brake`, `ds4_model.cu` `rollback_brake`). With two slots a flip in one slot's step would
+  be taken by the next control-line request and rewind that request to another conversation's position. Fixed in this commit: each slot's
+  step takes its brake right after the step (`brake` in `batch_window`), and rewinds that slot (`slot_rewind`) or, when it cannot rewind
+  (pictures), discards it. The restore points are per state (`conv.rb_ring`), so a slot's points are its own.
+* Batch: each slot keeps its request's restore points, rewinds, regenerated count and hold-back (`BSlot::rb`, `hold`, `rbaux`), moved from
+  the admission request at BADM; the admission token goes out with the request's hold-back and the slot's hold starts with it as sent
+  (`HoldBack::sent_before`). Logs: `ds4 batch: slot N: rollback: rewound N tokens to position P` and the same `RB R` line.
+  Limit: while rollback is on, the combined window is not used (a brake is taken per slot step, not per row).
+  Tuner: the request boundary of the tuner is per state, but `tune_req_open` (the rollback-armed boundary) is one flag for both slots
+  (shared on purpose: one tuner for the engine's brake).

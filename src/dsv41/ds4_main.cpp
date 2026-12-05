@@ -891,11 +891,86 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the request's penalties and its history (the same window the solo path keeps: the prompt's last token on, then each emitted token)
         strata::ds4::penalty::Params pen;
         std::vector<int32_t> pen_seq, pen_win;
+        // DS4_ROLLBACK for this slot (the solo loop's rules, per slot): the restore points of the request (the state's own ring holds
+        // them), the hold-back of its output, its rewinds and the tokens they regenerated
+        bool rb = false;
+        strata::ds4::rb::HoldBack hold;
+        struct RbPt {
+            int64_t tag;
+            int tok;
+            unsigned long long counter;
+            size_t pen_len;
+        };
+        std::vector<RbPt> rbaux;
+        int rewinds = 0;
+        long long regen = 0;
     };
     BSlot bs[strata::ds4::batch::kSlots];
     const auto bdone = [&](int b, const char* fin) {
+        if (bs[b].rb && std::strcmp(fin, "nonfinite") != 0) {   // (the request's end: every held token goes out, as the solo loop's end does)
+            int t = 0;
+            while (bs[b].hold.next_flush(t)) std::printf("BT %d %d\n", b, t);
+        }
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
         bs[b].active = false;
+    };
+    // one token of slot b's output: sent at once, or held back under the rollback rule (solo: `emit`)
+    const auto slot_emit = [&](int b, int t) {
+        BSlot& sl = bs[b];
+        if (!sl.rb) {
+            std::printf("BT %d %d\n", b, t);
+            return;
+        }
+        sl.hold.push(t);
+        int out = 0;
+        while (sl.hold.next_ready(out)) std::printf("BT %d %d\n", b, out);
+    };
+    // a restore point of slot b at its current position: the token it resumes with is x (not fed yet), tag = the tokens before it
+    const auto slot_point = [&](int b) {
+        BSlot& sl = bs[b];
+        std::string rerr;
+        if (!m.rollback_point(sl.produced - 1, rerr)) {
+            std::fprintf(stderr, "ds4 batch: slot %d: rollback: a restore point at %lld failed (%s); the request runs on without it\n", b, (long long) (sl.produced - 1), rerr.c_str());
+            return;
+        }
+        sl.rbaux.push_back({sl.produced - 1, sl.x, sl.counter, sl.pen_seq.size()});
+        if (sl.rbaux.size() > strata::ds4::rb::kRingSize + 1) sl.rbaux.erase(sl.rbaux.begin() + 1);   // (the first is the request's start)
+    };
+    // a brake this step set on slot b: the slot is rewound to its restore point before the first flip, and its point's token goes out
+    // again (solo: rollback_rewind + the loop's top). False when there is no rewind to make (the step's token then stands).
+    const auto slot_rewind = [&](int b, int64_t bf) -> bool {
+        BSlot& sl = bs[b];
+        if (sl.rewinds >= strata::ds4::rb::kMaxRewinds) {
+            std::fprintf(stderr, "ds4 batch: slot %d: rollback: %d rewinds, no more; the brake's budget applies from here\n", b, sl.rewinds);
+            return false;
+        }
+        int64_t rtag = 0, rfrom = 0, rto = 0;
+        std::string rerr;
+        const int rr = m.rollback_rewind(bf >= 0 ? bf : (int64_t) m.pos(), sl.hold.released(), rtag, rfrom, rto, rerr);
+        if (rr == 0) return false;
+        const auto it = std::find_if(sl.rbaux.begin(), sl.rbaux.end(), [&](const BSlot::RbPt& a) { return a.tag == rtag; });
+        if (rr < 0 || it == sl.rbaux.end() || !sl.hold.truncate(rtag)) {   // (the state is not usable, or the point's bookkeeping was lost: the slot ends)
+            std::printf("ERR rollback: the restore point of slot %d could not be put back, so the conversation is dropped\n", b);
+            sl.rb = false;   // (an ERR ends the request: its held output is dropped, as the solo loop drops it)
+            bdone(b, "cancel");
+            sl.hold.clear();
+            m.reset();
+            return true;
+        }
+        const long long dropped = sl.produced - rtag;
+        sl.x = it->tok;
+        sl.counter = it->counter;
+        sl.pen_seq.resize(it->pen_len);
+        sl.rbaux.erase(std::remove_if(sl.rbaux.begin(), sl.rbaux.end(), [&](const BSlot::RbPt& a) { return a.tag > rtag; }), sl.rbaux.end());
+        sl.produced = rtag;
+        ++sl.rewinds;
+        sl.regen += dropped;
+        std::fprintf(stderr, "ds4 batch: slot %d: rollback: rewound %lld tokens to position %lld (positions %lld -> %lld)\n", b,
+                     (long long) dropped, (long long) rto, (long long) rfrom, (long long) rto);
+        std::printf("RB R %lld %lld %d\n", (long long) dropped, (long long) rtag, sl.rewinds);
+        ++sl.produced;   // (the point's token goes out again: held, at index rtag)
+        sl.hold.push(sl.x);
+        return true;
     };
     // the next token of a slot's row: its own sampler draws, and with penalties the window of its history, the same the solo path
     // uses; the picked token joins the history. row: the combined window's logit row of the slot (-1: the slot's own step)
@@ -910,7 +985,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     // STRATA_BATCH_COMBINED=1 (stage 3, docs/BATCH-ds-stage3.md): two decoding slots share one window (the MoE of both rows together);
     // read once. Off (the default): the turn-taking loop below, as before.
-    const bool combined = batched && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
+    // (not with DS4_ROLLBACK: a brake is taken and rewound per slot step, which a shared window does not do yet)
+    const bool combined = batched && !rb_on && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
     // STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
     // read of its admission slot there. Read once. Off (the default): a read holds the slots up whole, as before.
     const bool share_decode = batched && std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr && std::atoi(std::getenv("STRATA_BATCH_DECODE_SHARE")) != 0;
@@ -977,6 +1053,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 continue;
             }
             m.select_slot(b);
+            // (DS4_ROLLBACK: a restore point at this slot's position when one is due: its token x is not fed yet, as in the solo loop)
+            if (sl.rb && m.rollback_due(sl.produced - 1)) slot_point(b);
             std::string e;
             // this slot's own stand-in strictness, only for its step (the block is the engine's; the step reads it), then the engine's back
             const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
@@ -994,8 +1072,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 m.reset();
                 continue;
             }
+            // (DS4_ROLLBACK: a brake this step set is taken here - it is this slot's; a slot that cannot rewind (pictures) takes it and ignores it)
+            int64_t bf = -1, bl = -1;
+            float bo = 0.0f, bn = 0.0f;
+            const bool brake = rb_on && m.rollback_brake(bf, bl, bo, bn);
+            if (brake && sl.rb && slot_rewind(b, bf)) continue;   // (the point's token goes out again; the next turn steps it)
             const int y = pick_for(sl, -1);
-            std::printf("BT %d %d\n", b, y);
+            slot_emit(b, y);
             ++sl.produced;
             bool eos_hit = false;
             for (int t : eos) eos_hit = eos_hit || y == t;
@@ -1607,6 +1690,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 sl.pen = r.pen;   // (penalties: the history the solo path had at this token, its last token included)
                 sl.pen_seq = pen_on ? pen_seq : std::vector<int32_t>();
                 if (pen_on) std::fprintf(stderr, "ds4 batch: slot %d keeps the request's penalties (window %d, history %zu tokens)\n", admit, r.pen.last_n, sl.pen_seq.size());
+                // DS4_ROLLBACK: the request's restore points, rewinds and hold-back go with the slot. Its admission token went out with the
+                // request's own hold-back (the flush above), so the slot's hold starts with that token as sent.
+                sl.rb = rb_req;
+                if (rb_req) {
+                    for (const RbAux& a : rb_aux) sl.rbaux.push_back({a.tag, a.tok, a.counter, a.pen_len});
+                    sl.rewinds = rb_rewinds;
+                    sl.regen = rb_regen;
+                    sl.hold.push(tok);
+                    sl.hold.sent_before(1);
+                }
                 sl.counter = counter;
                 sl.t0 = now_ms();
             }
