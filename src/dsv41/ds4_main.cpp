@@ -1494,7 +1494,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // --batch-quantum-ms N cuts a piece to what the prompt path reads in N ms while a slot decodes (Qwen's rule, off by default).
         bool windows_between = share_decode;
         size_t quantum_unit = 0;   // the piece while a slot decodes, when the quantum cuts it (0: not cut)
-        if (share_decode && (bs[0].active || bs[1].active)) {
+        // (Qwen's guard: only once a decoding slot has been timed on its own.  Without it the slots' remaining work counts as zero,
+        // so they always went first and a short prompt waited for them: 4 s to a first text became 20 s)
+        if (share_decode && (bs[0].active || bs[1].active) && dec_alone[(bs[0].active ? 1 : 0) + (bs[1].active ? 1 : 0)].have) {
             const int n_act = (bs[0].active ? 1 : 0) + (bs[1].active ? 1 : 0);
             const double dec_alone_row = dec_alone[n_act].have ? dec_alone[n_act].v : 0.0;   // ms per decoding row of a window, alone
             const double dec_beside_row = dec_beside[n_act].have ? dec_beside[n_act].v : 0.0;
@@ -1585,7 +1587,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 ok = fin ? m.feed_mark(r.ids.data() + done, (int) n, 1, 1, err)
                          : m.feed(r.ids.data() + done, (int) n, 0, err);
             const double t_feed = now_ms() - t_piece;
-            if (ok && !slots_piece && t_feed > 0) pf_alone.add((double) n / t_feed);
+            // (long pieces only, as Qwen: a short prompt's time is mostly loading experts, not a read speed - it gave "read ~1020 s alone")
+            if (ok && !slots_piece && n >= 2048 && t_feed >= 200) pf_alone.add((double) n / t_feed);
             done += n;
             if (ok && pin_at != 0 && done == pin_at) m.checkpoint(3);
             if (ok && (done >= next_pp || done == total)) {
