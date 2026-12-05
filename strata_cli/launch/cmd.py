@@ -101,6 +101,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
                         "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on")
+    g.add_argument("--no-calibrate", action="store_true",
+                   help="do not tune the engine for this PC during the install. DeepSeek's tuning (the learners, the prompt reader count, "
+                        "the drive-CPU switch) takes a long while: an estimate of 1 to 2 hours on a 12-thread PC, not measured here. "
+                        "The model then starts with the defaults; START-HERE --calibrate (setup --calibrate) tunes it later")
     g.add_argument("--drafting", type=_choice("a drafting setting", S.DRAFTING_MODES), metavar="auto|mtp|dflash2|off",
                    help="which drafter guesses words ahead to make answers faster: auto (recommended: Strata picks from what it measured on cards like yours; "
                         "that is the MTP today), mtp, dflash2 (Qwen3.8-Flash-Next only; downloads a 1.2 GB drafter once) or off. If DFlash2 cannot run "
@@ -241,6 +245,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.mtp = a.mtp
     if a.drafting:
         s.drafting = a.drafting
+    if getattr(a, "no_calibrate", False):              # 5 Dec: the install does not tune this PC (setup --no-calibrate)
+        s.calibrate = False
     if getattr(a, "full_quality", False):
         if getattr(a, "speed", None) == "faster":
             notices.append(S.Notice("warn", "--full-quality and --speed faster were both given; full quality is used.", ""))
