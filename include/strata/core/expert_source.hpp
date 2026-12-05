@@ -197,6 +197,12 @@ public:
     /// Plan v0.3 P5: whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an
     /// asynchronous host-to-device copy can DMA it directly (no staging copy on the CPU).
     virtual bool pinned(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// STRATA_RING_DIRECT: the pointer copy_blob would copy this blob from, when that place is page-locked now (a DMA may read it
+    /// straight from RAM, no staging copy); null otherwise.  Bracketed by pinned_read_begin/end: a page-locked segment is not given
+    /// back (unlocked, madvise'd) while a read is between them.
+    virtual const uint8_t* pinned_blob(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
+    virtual void pinned_read_begin() {}
+    virtual void pinned_read_end() {}
 
     /// True when every expert is held in VRAM or RAM, so no read from the files is ever needed and the file tier's read-ahead (the guesses
     /// queued for the I/O threads, the look-ahead's warm dispatch) has nothing to do.  Only the file-backed source can say yes (set when its RAM
@@ -1091,6 +1097,9 @@ public:
     /// VRAM. Never touches the resident complement or staging buffers. Disabled by default.
     uint64_t release(int64_t layer, int64_t expert) override;
     bool pinned(int64_t layer, int64_t expert) const override;
+    const uint8_t* pinned_blob(int64_t layer, int64_t expert) override;
+    void pinned_read_begin() override;
+    void pinned_read_end() override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool transient(int64_t layer, int64_t expert) const override;
@@ -1468,6 +1477,7 @@ private:
     /// madvise's a place in it); `parked`: the places give_back_ram parked in it (registered again when none is left).
     struct PinSeg { uint64_t lo = 0, hi = 0; const uint8_t* dev = nullptr; bool reg = false; int parked = 0; };
     std::vector<PinSeg> pin_segs_;            ///< ascending by lo; only segments registered at pin time are listed
+    std::atomic<int> pin_reads_{0};           ///< STRATA_RING_DIRECT: DMA reads of a registered segment in flight (pin_seg_unregister waits for 0)
     bool pin_segs_on_ = false;
     void pin_segs_build(uint64_t bytes, uint64_t reserve);
     bool pin_seg_register(PinSeg& s);         ///< cudaHostRegister + device alias of [lo, hi); false: left pageable

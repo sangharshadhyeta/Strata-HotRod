@@ -80,6 +80,8 @@ struct ForesightSwap {
     bool ring = false;
     bool ring_wait = true;                   ///< STRATA_RING=1: fetch_now is tried at the plan (never waits: a copy not landed is a CPU miss); STRATA_RING=2: not tried
     int ring_threads = 4;
+    bool ring_direct = false;                ///< STRATA_RING_DIRECT=1: a blob page-locked in RAM is the copy's source (no staging copy)
+    std::atomic<uint64_t> ring_direct_reads{0};   ///< copies made straight from a page-locked RAM blob
     // STRATA_RING_COST=1 (with the ring; unset = nothing here is used): the ring weighs its guesses and its evictions by each layer's
     // live CPU cost per MB (c_l = us of CPU compute per CPU-miss expert / blob MB, EMA alpha 0.05 over decode windows).  Layers
     // with fewer than 32 samples use the median of the measured layers (1.0 if none).  The guesses of a plan are copied in order of

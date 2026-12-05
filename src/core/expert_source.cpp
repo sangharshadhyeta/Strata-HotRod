@@ -5527,10 +5527,32 @@ bool FileExpertSource::pin_seg_register(PinSeg& s) {
 
 void FileExpertSource::pin_seg_unregister(PinSeg& s) {
     if (!s.reg) return;
+    // STRATA_RING_DIRECT: a filler's DMA reads this segment until its event fires (pinned_read_begin/end bracket it): the unlock and
+    // the madvise after it wait for those reads (no lock is held by a filler, so this cannot deadlock)
+    while (pin_reads_.load(std::memory_order_acquire) > 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
     (void) cudaHostUnregister((void*) (complement_host_ + s.lo));
     (void) cudaGetLastError();
     s.reg = false;
 }
+
+// STRATA_RING_DIRECT: the pointer copy_blob would copy from (resident_blob, else the override), when that place lies in a page-locked
+// segment now.  The same bytes as copy_blob's memcpy, read by the DMA instead.  Null for anything else (the caller stages it).
+const uint8_t* FileExpertSource::pinned_blob(int64_t layer, int64_t expert) {
+    if (!pin_segs_on_ || !complement_ready_ || complement_host_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ ||
+        expert >= n_expert_ || exchange_storage_.active() || !soft_in_.empty())
+        return nullptr;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    const uint8_t* held = resident_blob(index);
+    if (held == nullptr && !override_.empty()) held = override_[index];
+    if (held == nullptr) return nullptr;
+    const uintptr_t base = (uintptr_t) complement_host_, at = (uintptr_t) held;
+    if (at < base) return nullptr;
+    const PinSeg* sg = seg_of((uint64_t) (at - base), layer_blob_bytes_[(size_t) layer]);
+    return sg != nullptr && sg->reg ? held : nullptr;
+}
+
+void FileExpertSource::pinned_read_begin() { pin_reads_.fetch_add(1, std::memory_order_acq_rel); }
+void FileExpertSource::pinned_read_end() { pin_reads_.fetch_sub(1, std::memory_order_acq_rel); }
 
 void FileExpertSource::pin_segs_build(uint64_t bytes, uint64_t reserve) {
     constexpr uint64_t kSeg = 1ull << 30, kPage = 4096;
@@ -8594,15 +8616,32 @@ void ForesightSwap::ring_fill_loop(int t) {
         const int64_t l = idx / slots;
         const int32_t e = sl.expert;   // fixed while the slot is loading and not issued (request_locked skips such slots)
         bool good = ok && !failed.load(std::memory_order_relaxed) && sl.from != nullptr && e >= 0;
-        if (good) {
+        // STRATA_RING_DIRECT=1: a blob already in a page-locked RAM segment is the DMA's source (no staging copy). The read is bracketed
+        // until bev[next] fires below, so a give-back cannot unlock the segment under it. Off (default): the staging copy as before.
+        const uint8_t* src = nullptr;
+        bool direct = false;
+        if (good && ring_direct) {
+            sl.from->pinned_read_begin();
+            src = sl.from->pinned_blob(l, e);
+            direct = src != nullptr;
+            if (!direct) sl.from->pinned_read_end();
+        }
+        if (good && !direct) {
             cudaEventSynchronize(bev[next]);   // this buffer's previous copy has finished
             good = sl.from->copy_blob(l, e, buf[next]);
             if (!good) ring_read_fail.fetch_add(1, std::memory_order_relaxed);
+            src = buf[next];
         }
         if (good)
-            good = cudaMemcpyAsync((void*) sl.dptr, buf[next], sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+            good = cudaMemcpyAsync((void*) sl.dptr, src, sl.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess &&
                    cudaEventRecord(bev[next], s) == cudaSuccess && cudaEventRecord((cudaEvent_t) sl.ev, s) == cudaSuccess &&
                    cudaMemsetAsync(ready_dev + (size_t) (l * n_expert + e), 1, 1, s) == cudaSuccess;
+        if (direct) {   // the DMA may still read the segment: it finishes before the bracket closes (and before the buffer index moves on)
+            cudaEventSynchronize(bev[next]);
+            sl.from->pinned_read_end();
+            if (good) ring_direct_reads.fetch_add(1, std::memory_order_relaxed);
+            else cudaGetLastError();
+        }
         if (!good) {   // not read or not queued: the slot goes back to empty (never marked issued, so never used)
             cudaGetLastError();
             std::lock_guard<std::mutex> smu_lk(smu_);
@@ -9006,6 +9045,10 @@ std::string ForesightSwap::report() const {
                       (unsigned long long) ring_reads.load(), (unsigned long long) ring_read_fail.load(),
                       (unsigned long long) ring_too_late, (unsigned long long) ring_guarded, (unsigned long long) ring_all_fresh);
         r += buf;
+        if (ring_direct) {
+            std::snprintf(buf, sizeof buf, "; direct from pinned RAM %llu", (unsigned long long) ring_direct_reads.load());
+            r += buf;
+        }
         std::snprintf(buf, sizeof buf, "; ring: taken %llu (landed), skipped %llu (not landed at plan, CPU), %llu no slot "
                                        "(cumulative since start; the plan never waits)",
                       (unsigned long long) ring_taken, (unsigned long long) ring_skipped, (unsigned long long) now_none);
@@ -9051,6 +9094,8 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     f->verify = env_int("STRATA_FS_VERIFY", 0, 0) != 0;
     const char* rc = std::getenv("STRATA_RING_COST");   // STRATA_RING_COST=1: the ring's copies and evictions by each layer's live CPU cost
     f->ring_cost = ring && rc != nullptr && std::atoi(rc) != 0;
+    const char* rd = std::getenv("STRATA_RING_DIRECT");   // STRATA_RING_DIRECT=1: copies from a page-locked RAM blob are DMA'd from it (default off)
+    f->ring_direct = ring && rd != nullptr && std::atoi(rd) != 0;
     if (const char* ce = std::getenv("STRATA_RING_COST_EXTRA")) f->ring_cost_extra = std::max(0.0, std::atof(ce));
     std::string err;
     if (!f->init(std::min(slots, 64), layers, experts, card_of_layer, devices, err)) {
@@ -9066,8 +9111,9 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
                                  : " - LOOK-AHEAD RING (hybrid): predicted experts read from the file tier, a late one left to the CPU")
                  : "");
     if (ring)
-        std::fprintf(stderr, "strata serve: look-ahead ring: %d filler threads%s\n", f->ring_threads,
-                     f->ring_cost ? ", cost-weighted (live CPU us/MB per layer)" : "");
+        std::fprintf(stderr, "strata serve: look-ahead ring: %d filler threads%s%s\n", f->ring_threads,
+                     f->ring_cost ? ", cost-weighted (live CPU us/MB per layer)" : "",
+                     f->ring_direct ? ", direct from page-locked RAM (STRATA_RING_DIRECT=1)" : "");
     return f;
 }
 
