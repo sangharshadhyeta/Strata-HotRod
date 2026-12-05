@@ -1,7 +1,7 @@
 # Strata-HotRod on DeepSeek-V4.1-Flash
 
 Everything Strata-HotRod built for Qwen3.8-Flash-Next, ported to upstream Strata's DeepSeek engine (`strata-dsv41`, `src/dsv41`, from
-Project Maya's maya-ds4). Branch `upstream-dsv41`, release `v0.2.7.1-hotrod.1`. **Run and measured on the model** (31 Oct 2026).
+Project Maya's maya-ds4). Branch `ds-v41`, release `v0.2.7.1-hotrod.1`. **Run and measured on the model** (31 Oct 2026).
 
 The model: Starw1's DeepSeek-V4.1-Flash-1017 uncensored, the GSQ-RCO IQ2_XXS backbone (138.6 GB; its experts IQ1_M / IQ2_XXS /
 IQ2_XS per layer, 1.94 bits a weight) with DeepSeek's own MXFP8 Engram (202.8 GB), the DSpark drafter (8.0 GB, Q8_0, a separate file:

@@ -32,7 +32,7 @@ Nothing leaves your PC.</p>
 
 <div align="justify">
 
-This is the **DeepSeek branch** (`upstream-dsv41`) of Strata-HotRod: upstream [Strata](https://github.com/Niko1221/Strata)
+This is the **DeepSeek branch** (`ds-v41`) of Strata-HotRod: upstream [Strata](https://github.com/Niko1221/Strata)
 0.2.7.1's DeepSeek engine (`strata-dsv41`) with the Strata-HotRod features ported. The Qwen3.8-Flash-Next page is on
 [`main`](https://github.com/sangharshadhyeta/Strata-HotRod). What was ported, with every measurement:
 [docs/HOTROD-DSV41-PORT.md](docs/HOTROD-DSV41-PORT.md). Upstream's own README for this branch is kept in the history
@@ -99,7 +99,7 @@ help: [docs/HOTROD-DSV41-PORT.md](docs/HOTROD-DSV41-PORT.md).
 <tr><td align="left"><b>Disk</b></td><td align="left">NVMe on a PCIe 3.0 link (about 2.8 GB/s); the model files live on it</td></tr>
 <tr><td align="left"><b>Full model</b></td><td align="left">Starw1's DeepSeek-V4.1-Flash-1017 uncensored: the GSQ-RCO IQ2_XXS backbone (138.6 GB) with DeepSeek's MXFP8 Engram (202.8 GB), which is the 341 GB; plus the DSpark drafter (8.0 GB, a separate file) and a 5.8 MB metadata shard from Unsloth. 384 routed experts a layer.</td></tr>
 <tr><td align="left"><b>Coder</b></td><td align="left">Abiray's uncensored build of ISTA-DASLab's Coder release (<code>Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF</code>): 192 of the 384 experts a layer kept (the ones code and tools use), the IQ2_XXS backbone in 5 shards (72.1 GB), with the full model's MXFP8 Engram (202.8 GB, shared with it), the drafter and the metadata shard, and its own picture reader (972 MB): about 285 GB on disk. Its authors report it is byte-identical in the routed experts to ISTA's release and refuses nothing; we have not measured its quality against the full model.</td></tr>
-<tr><td align="left"><b>Engine</b></td><td align="left">Strata 0.2.7.1 (upstream) plus this fork's DeepSeek work (branch <code>upstream-dsv41</code>; no release has been cut for the 13-14 Nov work)</td></tr>
+<tr><td align="left"><b>Engine</b></td><td align="left">Strata 0.2.7.1 (upstream) plus this fork's DeepSeek work (branch <code>ds-v41</code>; no release has been cut for the 13-14 Nov work)</td></tr>
 </table>
 </details>
 
@@ -172,7 +172,7 @@ Setup also downloads the learned look-ahead's trained state for Starw1-2.00bpw-M
 
 ```bash
 # the DeepSeek branch beside the Qwen checkout (run from inside Strata-HotRod, where the Qwen install left you)
-git fetch origin upstream-dsv41 && git worktree add ../Strata-HotRod-ds upstream-dsv41
+git fetch origin ds-v41 && git worktree add ../Strata-HotRod-ds ds-v41
 cd ../Strata-HotRod-ds
 PY=../Strata-HotRod/.venv/bin/python   # the Qwen install's venv runs this branch's server and tools too
 

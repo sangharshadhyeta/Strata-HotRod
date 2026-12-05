@@ -43,7 +43,7 @@ PROFILES = {
     "deepseek": {
         "title": "DeepSeek engine (Strata-ds, DeepSeek-V4.1)",
         "repo_dir": "Strata-ds",
-        "branch": "upstream-dsv41",
+        "branch": "ds-v41",
         "doc": "docs/FEATURES-deepseek.md",
         "config": "strata-ds41.json",
         "cpp_roots": ["src/dsv41"],
