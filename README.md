@@ -1,4 +1,4 @@
-<p align="center">Why we don't take on other hardware: we have only an NVIDIA card to test on, and only weekends, which go into new
+<p align="center">We don't take on other hardware: we have only an NVIDIA card to test on, and only weekends, which go into new
 ideas for running big models on small machines. You are free to fork this and make your own changes for your hardware;
 pull requests are welcome.</p>
 
