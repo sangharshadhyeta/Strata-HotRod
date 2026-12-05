@@ -6888,12 +6888,40 @@ def hardware_key(cfg: dict) -> str:
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
 
 
+def calibrate_deepseek_config(cfg_path: Path, cfg: dict) -> bool:
+    """DeepSeek's tuning on this PC (tools/calibrate_ds.py, docs/CALIBRATION-ds.md): the prompt-read reader count, DS4_READERS,
+    measured with a few engine starts and written into the run config only when a value wins.  The learners train in the same
+    run.  The result is kept per PC and model in the settings file like the Qwen tuning; a refusal changes nothing."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate_ds as DS
+    say()
+    say("  Tuning DeepSeek for this PC: the learners train on this PC, the prompt reader count and the drive-CPU switch are")
+    say("  measured with a few engine starts (each one loads the model, minutes each). The PC is busy meanwhile.")
+    res = DS.run(cfg_path, say=say, key=hardware_key(cfg))
+    if res.get("refused"):
+        say("  Tuning:           not done: the default settings stay (the reason is above)")
+        return False
+    st = load_settings()
+    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": {}, "env": res.get("env") or {},
+                                                           "tok_s": res["report"].get("tok_s"),
+                                                           "date": time.strftime("%Y-%m-%d")}
+    save_settings(st)
+    if res.get("env"):
+        ok("tuned for this PC: " + ", ".join(f"{k}={v}" for k, v in res["env"].items()))
+    else:
+        ok("tuned for this PC: the default reader count is kept")
+    return True
+
+
 def calibrate_config(cfg_path: Path) -> bool:
     """Measure the engine's hardware-dependent settings on this PC (tools/calibrate.py), write them into the run
     config and remember them per PC and model in the settings file, so an update or a reinstall keeps them."""
     sys.path.insert(0, str(ROOT / "tools"))
-    import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    import calibrate_ds as DS
+    if DS.is_deepseek(cfg):                            # DeepSeek has its own tuning: never the Qwen sweep (its flags do not exist there)
+        return calibrate_deepseek_config(cfg_path, cfg)
+    import calibrate as CAL
     say()
     say("  Tuning Strata for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
     say("  draft depth, the CPU threads, the expert cache; on two or more cards also the prompt chunks). It takes")
@@ -8627,16 +8655,39 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
+    # DeepSeek's tuning kept for this PC and model (keyed by hardware_key, like the Qwen record): applied again, nothing re-measured.
+    # A changed card, context or images setting is another key, so it is measured again (docs/CALIBRATION-ds.md).
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate_ds as DS
+    ds_saved = saved_calibration(cfg)
+    ds_action = DS.plan(ds_saved, hip=hip, no_calibrate=a.no_calibrate)
+    if ds_action == "reuse":
+        cfg["env"] = {**(cfg.get("env") or {}), **DS.saved_env(ds_saved)}
+        recs = DS.saved_records(ds_saved, hardware_key(cfg))
+        if recs:                                           # the records mark the values as the calibration's, not hand settings
+            cfg.setdefault("tuned", {}).update(recs)
+        ok("the DeepSeek tuning for this PC is used" + (f" ({ds_saved['date']})" if ds_saved.get("date") else ""))
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
+    # DeepSeek is tuned by default too (docs/CALIBRATION-ds.md), the same rule as Qwen's (21 Nov): the reader count is measured on this
+    # PC and the learners train here. It asks first (--yes answers yes); --no-calibrate and HIP skip it. --no-start does not: the launcher
+    # installs with --no-start and then starts the model, and the tuning stops its own engine before this install returns.
+    tuned = None
+    if ds_action == "measure" and (a.yes or ask(
+            "Tune DeepSeek for this PC now? It measures the drive's reader count and the drive-CPU switch with a few engine starts (each one loads the model) "
+            "and trains the learners on this PC; the PC is busy meanwhile (--no-calibrate skips it, START-HERE --calibrate does it later)",
+            ["y", "n"], "y", a.yes) == "y"):
+        tuned = calibrate_deepseek_config(cfg_path, cfg)
     say()
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     say("  Loading takes a few minutes: the CPU's share of the experts is read from the files first.")
+    if tuned is False:                                 # a failed or refused tuning is said here too; the defaults stay
+        say(f"  Tuning:           not done (the reason is above): {'START-HERE.bat' if WIN else './setup.sh'} --calibrate tries again")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -9031,6 +9082,9 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
+    ap.add_argument("--no-calibrate", action="store_true",
+                    help="do not tune the engine's settings for this PC after the install (the default tunes; DeepSeek's tuning "
+                         "measures the drive's reader count and trains the learners, docs/CALIBRATION-ds.md)")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
                     help="the draft layer's tokens: cjk = with Chinese, Japanese and Korean (default), en = English "
                          "and code only (~110 MiB less VRAM, English answers 1-2%% faster), cyrillic = English, code "

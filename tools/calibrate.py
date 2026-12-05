@@ -224,6 +224,11 @@ class Session:
 def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=None) -> dict:
     """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
     `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests)."""
+    # 5 Dec: a DeepSeek config has its own calibration (tools/calibrate_ds.py, docs/CALIBRATION-ds.md). The flags measured here
+    # (--pcie-frac, --spec-min-p, --adapt-*, --pool-workers, --prefill-pipe) are not DeepSeek engine flags: never sweep them.
+    import calibrate_ds
+    if calibrate_ds.is_deepseek(cfg):
+        raise ValueError("a DeepSeek config is calibrated by tools/calibrate_ds.py (calibrate.py --engine dsv41), not by this sweep")
     if start_engine is None:
         from serve.server import StrataEngine, child_env
 
@@ -527,7 +532,7 @@ def apply_env(env: dict | None, calibrated: dict | None) -> dict:
 
 
 if __name__ == "__main__":
-    # DeepSeek-V4.1 has its own opt-in measurement (tools/calibrate_ds.py: DS4_READERS); it never runs by default
+    # DeepSeek-V4.1 has its own measurement (tools/calibrate_ds.py: the learners' training, DS4_READERS, DS4_IO_CPUS); setup runs it by default after an install
     if len(sys.argv) >= 3 and sys.argv[1] == "--engine":
         if sys.argv[2] != "dsv41":
             sys.exit(f"--engine {sys.argv[2]}: the only engine with its own calibration here is dsv41 (DeepSeek)")
@@ -537,7 +542,7 @@ if __name__ == "__main__":
         sys.exit("usage: calibrate.py <strata-*.json>  |  calibrate.py --engine dsv41 <strata-ds*.json> [--readers 8,16]")
     cfg_in = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
     if cfg_in.get("arch") == "deepseek41":
-        sys.exit("this is a DeepSeek config: its calibration is opt-in and separate: "
+        sys.exit("this is a DeepSeek config: its calibration is its own (setup runs it after an install; by hand): "
                  "python3 tools/calibrate.py --engine dsv41 <config.json>")
     res = run(cfg_in)
     print(json.dumps(res, indent=1))

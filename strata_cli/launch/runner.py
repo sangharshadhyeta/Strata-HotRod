@@ -912,9 +912,11 @@ class Runner:
             args += ["--gpus", ",".join(str(g) for g in s.gpus)] if len(s.gpus) > 1 else ["--gpu", str(s.gpus[0])]
         else:
             args += self.installed_card_args()
+        if not s.calibrate:                            # 5 Dec: strata launch --no-calibrate: the install does not tune this PC
+            args.append("--no-calibrate")
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
-            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
+            keep = {"--yes", "--no-start", "--no-calibrate", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
                     "--set-default-data-dir", "--feed", "--dsv41-package"}   # (the last two: the DeepSeek engine package, 0.2.7.1)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
             out, i = [], 0
@@ -1111,6 +1113,10 @@ class Runner:
                 return adopted
         self.emit("model", f"Preparing {title} from your model files…" if s.model_path else
                   f"Getting {title} ready (a download may be large; it continues where it stopped if interrupted)…", 0)
+        if self.multi_file() and s.calibrate:          # 5 Dec: say how long the DeepSeek tuning can take, and how to skip it, before it starts
+            self.emit("model", "Tuning DeepSeek for this PC runs after the download (the learners, the reader count and the drive-CPU "
+                      "switch: several engine starts, each loading the model; an estimate of 1 to 2 hours on a 12-thread PC, not "
+                      "measured here). Skip it with --no-calibrate; START-HERE --calibrate tunes it later.", 0)
         argv = [self.python, str(cat.src / "setup.py"), *self.setup_args()]
         env = self._env()
         env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")

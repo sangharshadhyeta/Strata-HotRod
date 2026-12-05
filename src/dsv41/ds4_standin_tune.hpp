@@ -144,6 +144,14 @@ public:
     // off: the point comparison of before (candidate >= 1.02 x base) and, for the mask, the model's two-wins rule.
     void set_paired(bool on) { paired_on_ = on; }
     bool paired_mode() const { return paired_on_; }
+    // 5 Dec: the calibration burst (shorter budget tests) and the settled rule (see kSettleQuiet).  settled() is a count of the tuner's own
+    // tests, so it is saved with the state and a later start begins settled when the last tests kept the base.
+    void set_burst(bool on) { burst_ = on; }
+    bool burst() const { return burst_; }
+    long long auto_min() const { return burst_ ? (long long) kAutoMinBurst : (long long) kAutoMin; }
+    void set_settle_quiet(int n) { if (n >= 1 && n <= 1000) settle_quiet_ = n; }
+    bool settled() const { return quiet_ >= (long long) settle_quiet_; }
+    long long quiet_tests() const { return quiet_; }
     // The minimum effect of a move (a fraction: 0.03 = 3%); values outside (0, 1) are ignored.
     void set_min_effect(double me) {
         if (me > 0.0 && me < 1.0) min_effect_ = me;
@@ -259,7 +267,7 @@ public:
                 // the second run of a pair (runs 2j, 2j+1: one run per arm) ended with this token: one more sample, then the look
                 if (run_left_ == 0 && (runs_ - 1) % 2 == 1) pair_done();
             } else {
-                const long long need = mask_testing_ ? (long long) kMaskMin : (long long) kAutoMin;   // (a mask test: 4x, see kMaskMin)
+                const long long need = mask_testing_ ? (long long) kMaskMin : (long long) auto_min();   // (a mask test: 4x, see kMaskMin)
                 if (n_[0] >= need && n_[1] >= need) test_done_point();
             }
         }
@@ -307,6 +315,9 @@ public:
         ok = ok && std::fprintf(f, "clean %.9g\n", b_clean_) > 0;
         ok = ok && std::fprintf(f, "tests %lld\n", tests_) > 0;
         ok = ok && std::fprintf(f, "lastwin %d\n", last_win_) > 0;
+        // 5 Dec: the settled rule's count, and the derived line the calibration reads ("settled 1" once the tuner has settled)
+        ok = ok && std::fprintf(f, "quiet %lld\n", quiet_) > 0;
+        ok = ok && std::fprintf(f, "settled %d\n", settled() ? 1 : 0) > 0;
         ok = ok && std::fprintf(f, "alltok %lld\n", all_tok_) > 0;
         ok = ok && std::fprintf(f, "allfl %lld\n", all_fl_) > 0;
         // Q6: the margin m and its step (m is kept whether or not the margin test is on: the file never loses what was learned)
@@ -339,6 +350,7 @@ public:
         std::ifstream f(path);
         if (!f) return false;
         double budget = -1.0, k = -1.0, step = -1.0, clean = -1.0, tests = -1.0, lastwin = 2.0, alltok = 0.0, allfl = 0.0;
+        double quiet = -1.0;   // (5 Dec; a file of before has none: the tuner starts unsettled)
         double margin = -1.0, mstep = -1.0, ctrlseen = 0.0, ctrlflips = 0.0;   // (Q6; a file of before has none of them)
         std::string ctrl;   // the control ring (0/1 characters, oldest first): applied only once the whole file has been read
         bool has_ctrl = false;
@@ -371,6 +383,7 @@ public:
             else if (std::strcmp(key, "lastwin") == 0) lastwin = v;
             else if (std::strcmp(key, "alltok") == 0) alltok = v;
             else if (std::strcmp(key, "allfl") == 0) allfl = v;
+            else if (std::strcmp(key, "quiet") == 0) quiet = v;
             else if (std::strcmp(key, "margin") == 0) margin = v;
             else if (std::strcmp(key, "mstep") == 0) mstep = v;
             else if (std::strcmp(key, "ctrlseen") == 0) ctrlseen = v;
@@ -388,6 +401,7 @@ public:
         if (step > 0.0) step_ = std::min(2.0f, std::max(1.1f, (float) step));
         if (clean >= 0.0) b_clean_ = clean;
         if (tests >= 0.0) tests_ = (long long) tests;
+        if (quiet >= 0.0) quiet_ = (long long) quiet;
         if (lastwin == -1.0 || lastwin == 0.0 || lastwin == 1.0) last_win_ = (int) lastwin;
         all_tok_ = alltok > 0.0 ? (long long) alltok : 0;   // (a missing line is 0)
         all_fl_ = allfl > 0.0 ? (long long) allfl : 0;
@@ -430,6 +444,10 @@ private:
     // kAutoTokMin or kCleanTok, so the quality gate and the clean ceiling would never act; 400 lets both act as they do there.)
     // kMaskMin: a mask test's tokens per arm, 4x the budget test's - shorter tests walked the mask's depth back and forth on noise (Qwen, 6 Nov)
     enum { kAutoRun = 8, kAutoMin = 400, kAutoTokMin = 200, kCleanTok = 400, kMaskMin = 1600 };
+    // 5 Dec, the calibration burst (STRATA_STANDIN_BURST=1, tools/calibrate_ds.py): a budget test ends at kAutoMinBurst tokens an arm
+    // (kAutoTokMin still applies: the quality gate acts at the burst's length; the clean ceiling needs kCleanTok, so the burst does not
+    // raise it). The tuner is settled after kSettleQuiet budget tests in a row that kept the base (STRATA_STANDIN_SETTLE overrides it).
+    enum { kAutoMinBurst = 200, kSettleQuiet = 4 };
     enum { kBrakeMin = 15, kBrakeWindows = 64, kBrakeTokMin = 100, kBrakeFlips = 3, kKWindow = 50 };
     enum { kRecentTok = 64, kFlipPosCap = 256 };   // DS4_ROLLBACK: the fast brake's window (state positions) and the flip positions kept
     enum { kClasses = 32 };   // Q7: request size classes (STRATA_FRAGILE_CLASS)
@@ -449,6 +467,10 @@ private:
     int stage_ = 0;                    ///< 0: the round tests first_; 1: the other direction against the same base
     double b_clean_ = 0.0;             ///< the learned ceiling: the largest candidate of a clean test (0: none yet)
     long long tests_ = 0, wins_ = 0, brakes_ = 0;   ///< tests finished, candidates that won, brakes (process total)
+    long long quiet_ = 0;              ///< budget tests in a row that kept the base (the settled rule; saved as "quiet")
+    bool burst_ = false;               ///< the calibration burst: shorter budget tests (auto_min)
+    int settle_quiet_ = kSettleQuiet;  ///< how many quiet tests settle the tuner
+    bool settle_said_ = false;         ///< the settled line was printed once in this process
 
     // ---- the running test ----
     bool testing_ = false;             ///< a test is running
@@ -958,6 +980,12 @@ private:
                      tok_[1], tok_[0], (double) step, (double) b_, 100.0 * pc, 100.0 * pb, cc, cb);
         testing_ = false;
         ++tests_;
+        quiet_ = won ? 0 : quiet_ + 1;        // the settled rule: budget tests in a row that kept the base
+        if (settled() && !settle_said_) {
+            settle_said_ = true;
+            std::fprintf(stderr, "ds4: stand-ins: tuner settled after %lld budget tests in a row kept the base (b %.3f, %s)\n",
+                         quiet_, (double) b_, burst_ ? "calibration burst" : "normal tests");
+        }
         next_kind_ = rot_next(kKindBudget);   // with the mask learner on, the next test is a mask test
     }
 
