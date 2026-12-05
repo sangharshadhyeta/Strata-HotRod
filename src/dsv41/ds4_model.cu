@@ -15590,7 +15590,18 @@ struct Model::Impl {
         }();
         pm.last = -1;
         if (!adaptive) return n >= pick_flow_min();
-        if (!pm.on || n >= kPickMax) return true;
+        // (adaptive's lines are printed without --verbose: the start once, then one per prompt the path is picked for, so a run shows it acted)
+        static bool started = false;
+        if (!started) {
+            started = true;
+            std::fprintf(stderr, "ds4: DS4_PICK=adaptive: the prompt path is picked from predicted times (%s)\n",
+                         pm.on ? "speeds measured at load" : "speeds not measured: the flow for every prompt");
+        }
+        if (!pm.on || n >= kPickMax) {
+            std::fprintf(stderr, "ds4: adaptive pick: a prompt of %d tokens through the flow (%s)\n", n,
+                         pm.on ? "past the prediction's range" : "no speed measures");
+            return true;
+        }
         double f_res = 0, f_cold = 0, w = 0;
         const int nw = n / kWin, rem = n % kWin;
         for (int il = 0; il < g.nl; ++il) {
@@ -15633,12 +15644,11 @@ struct Model::Impl {
         pm.last_cls = cls;
         pm.last_nw = n_win;
         pm.last_pred = flow ? t_flow : t_win;
-        if (o.verbose)
-            std::fprintf(stderr,
-                         "ds4: a prompt of %d tokens through %s: predicted %.2f s, %s %.2f s (%.0f%% of its CPU-lane "
-                         "experts' %.1f GB in RAM)\n",
-                         n, flow ? "the flow" : "windows", flow ? pf : pw, flow ? "windows" : "the flow", flow ? pw : pf,
-                         100.0 * res_share, (f_res + f_cold) / 1e9);
+        std::fprintf(stderr,
+                     "ds4: adaptive pick: a prompt of %d tokens through %s: predicted %.2f s, %s %.2f s (%.0f%% of its CPU-lane "
+                     "experts' %.1f GB in RAM)\n",
+                     n, flow ? "the flow" : "windows", flow ? pf : pw, flow ? "windows" : "the flow", flow ? pw : pf,
+                     100.0 * res_share, (f_res + f_cold) / 1e9);
         return flow;
     }
     // a prompt's size class for pm.k: 2-31, 32-127, 128-511, 512 tokens and more

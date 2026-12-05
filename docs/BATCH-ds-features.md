@@ -117,6 +117,11 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
 * Without `--batch`: `pick_path` (~15474) chooses the flow or windows for each prompt from a measured model (`pm`: copy, dma, disk,
   cpu rates; `path_done` learns the rates from each prompt's time, ~15554). Log: `ds4: prompt path: the chunked pass from N tokens`
   at start; with `--verbose`, `ds4: a prompt of N tokens through the flow|windows: predicted ...`.
+* Item 6 (this commit): without `--verbose` the adaptive pick prints one start line, `ds4: DS4_PICK=adaptive: the prompt path is picked
+  from predicted times (speeds measured at load | speeds not measured: the flow for every prompt)`, once per process, and one line per
+  prompt the path is picked for, `ds4: adaptive pick: a prompt of N tokens through the flow|windows: predicted ... s, ...`. A prompt
+  read in several feed calls (the chunked pieces) gives one line per call, not one per request. A prompt past the prediction's range
+  (2048 tokens) or with no speed measures prints `ds4: adaptive pick: a prompt of N tokens through the flow (...)`. Not run live.
 * Acts: yes when set. Its timings are per prompt call (`feed`), and decode windows run between calls (stage 4), so a slot's steps are
   not in a prompt's time.
 * Batch: refusal removed. The path model is one engine-wide learner fed by every prompt (shared on purpose). Its choices can differ
