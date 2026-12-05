@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -289,6 +290,146 @@ class TestRouting(unittest.TestCase):
                     mock.patch.object(S, "say"), mock.patch.object(S, "warn"):
                 self.assertFalse(S.calibrate_config(p))
             q.assert_called_once()
+
+
+class FakeTok:
+    def encode(self, text, parse_special=False):
+        return [ord(c) % 50 + 1 for c in text]
+
+
+class FakeProc:
+    """The engine's process as CAL.close sees it: QUIT on stdin runs `on_quit` (the engine's save)."""
+
+    def __init__(self, on_quit):
+        self.on_quit = on_quit
+        self.stdin = self
+
+    def write(self, s):
+        if s.startswith("QUIT"):
+            self.on_quit()
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+class FakeEngine:
+    """Answers (three tokens a prompt). With settle_at, the engine writes a settled prompt-chunk row after that many rounds
+    (three prompts a round). QUIT saves a new look-ahead file, as the engine does."""
+
+    def __init__(self, pack, settle_at=None, fail_at=None):
+        self.pack, self.settle_at, self.fail_at = pack, settle_at, fail_at
+        self.prompts = 0
+        self.proc = FakeProc(lambda: (pack / "hotrod-predictor.bin").write_bytes(b"NEW-LEARNED"))
+
+    def generate(self, ids, max_new, sampling, cancel):
+        self.prompts += 1
+        if self.fail_at is not None and self.prompts > self.fail_at:
+            raise RuntimeError("the engine ended")
+        if self.settle_at is not None and self.prompts == 3 * self.settle_at:
+            (self.pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+        yield 1
+        yield 2
+        yield 3
+
+
+class TestTraining(unittest.TestCase):
+    """5 Dec: the learners train on this PC. The learned files are copied and KEPT first; the training stops when the prompt chunk
+    has settled (after TRAIN_MIN_ROUNDS), or at a cap; QUIT saves the learners' files."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.pack = self.root / "pack"
+        self.pack.mkdir()
+        self.work = self.root / "work"
+        (self.pack / "hotrod-predictor.bin").write_bytes(b"OLD-LEARNED")
+        (self.pack / "standin-tune.txt").write_text("budget 1.0\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def train(self, eng, **kw):
+        lines = []
+        out = DS.train_learners({"exe": "x"}, self.pack, self.work, FakeTok(), say=lines.append,
+                               start_engine=lambda cfg, env, log: eng, stamp="t1", **kw)
+        return out, lines
+
+    def test_stops_when_the_chunk_settles_after_the_minimum_rounds(self):
+        out, _ = self.train(FakeEngine(self.pack, settle_at=1))
+        self.assertEqual(out["stop"], "the prompt chunk settled")
+        self.assertEqual(out["rounds"], DS.TRAIN_MIN_ROUNDS)
+        self.assertTrue(out["settled"])
+        self.assertIn("hotrod-predictor.bin", out["changed"])
+        self.assertEqual((self.pack / "hotrod-predictor.bin").read_bytes(), b"NEW-LEARNED")
+
+    def test_the_old_learned_files_are_kept_in_a_backup(self):
+        self.train(FakeEngine(self.pack, settle_at=1))
+        backup = self.pack / (DS.BACKUP_PREFIX + "t1")
+        self.assertEqual((backup / "hotrod-predictor.bin").read_bytes(), b"OLD-LEARNED")
+        self.assertEqual((backup / "standin-tune.txt").read_text(encoding="utf-8"), "budget 1.0\n")
+
+    def test_the_round_cap_stops_a_chunk_that_never_settles(self):
+        with mock.patch.object(DS, "TRAIN_MAX_ROUNDS", 3):
+            out, _ = self.train(FakeEngine(self.pack))
+        self.assertEqual(out["rounds"], 3)
+        self.assertIn("round cap", out["stop"])
+        self.assertFalse(out["settled"])
+
+    def test_the_time_cap_stops_the_training(self):
+        ticks = iter([0.0, 0.0, 10_000.0, 10_000.0])
+        out, _ = self.train(FakeEngine(self.pack), clock=lambda: next(ticks))
+        self.assertIn("time cap", out["stop"])
+        self.assertLessEqual(out["rounds"], 1)
+
+    def test_a_failed_start_changes_nothing(self):
+        def boom(cfg, env, log):
+            raise RuntimeError("no GPU here")
+        lines = []
+        out = DS.train_learners({"exe": "x"}, self.pack, self.work, FakeTok(), say=lines.append,
+                               start_engine=boom, stamp="t2")
+        self.assertEqual(out["stop"], "the engine did not start")
+        self.assertEqual((self.pack / "hotrod-predictor.bin").read_bytes(), b"OLD-LEARNED")
+        self.assertTrue(any("did not start" in x for x in lines))
+        self.assertTrue((self.pack / (DS.BACKUP_PREFIX + "t2") / "hotrod-predictor.bin").is_file())
+
+    def test_an_engine_that_ends_mid_run_is_said_and_its_files_still_save(self):
+        out, _ = self.train(FakeEngine(self.pack, fail_at=2))
+        self.assertIn("stopped early", out["stop"])
+        self.assertEqual((self.pack / "hotrod-predictor.bin").read_bytes(), b"NEW-LEARNED")
+
+    def test_the_training_engine_learns_into_its_own_slots_with_the_learners_on(self):
+        seen = {}
+
+        def start(cfg, env, log):
+            seen.update(env)
+            seen["log"] = str(log)
+            return FakeEngine(self.pack, settle_at=1)
+        lines = []
+        DS.train_learners({"exe": "x"}, self.pack, self.work, FakeTok(), say=lines.append, start_engine=start, stamp="t3")
+        self.assertEqual(seen["STRATA_LA_LEARN"], "1")
+        self.assertEqual(seen["STRATA_KEEP_LEFTOVERS"], "1")
+        self.assertTrue(seen["STRATA_DS4_SLOT_DIR"].startswith(str(self.work)))   # never the user's sessions
+        self.assertTrue(any(x.startswith("DeepSeek learners trained:") for x in lines))
+
+    def test_no_training_and_no_readers_leave_the_pack_alone(self):
+        (self.pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+        path = self.root / "strata-ds41v.json"
+        path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "arch": "deepseek41",
+                                    "args": ["--pack", str(self.pack)]}), encoding="utf-8")
+        res = DS.run(path, say=lambda _m: None, train=False, readers=False)
+        self.assertEqual(res["settings"], {})
+        self.assertEqual(res["env"], {})
+        self.assertEqual((self.pack / "hotrod-predictor.bin").read_bytes(), b"OLD-LEARNED")
+        self.assertFalse(any(p.name.startswith(DS.BACKUP_PREFIX) for p in self.pack.iterdir()))
 
 
 class TestReuse(unittest.TestCase):

@@ -417,7 +417,92 @@ def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok
             "rates": [round(r, 3) if r is not None else None for r in rates]}
 
 
-def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: str | None = None) -> dict:
+# ------------------------------------------------------------------------------------------------ the learners' training (5 Dec)
+TRAIN_MIN_ROUNDS = 2                            # a training run answers at least this many rounds, even when the chunk settles sooner
+TRAIN_MAX_ROUNDS = 40                           # ... and stops after this many rounds
+TRAIN_MAX_SECONDS = 25 * 60                     # ... or after this long (the same cap as the Qwen burst)
+TRAIN_MAX_NEW = 256                             # answer tokens per training prompt: long enough for the learners' windows
+TRAIN_LONG = 4096                               # the training's long prompt, in tokens
+BACKUP_PREFIX = "learned-before-calibration-"   # the copy of the pack's learned files taken before a training run (kept)
+
+
+def train_prompts(tok, n: int, body_ids: list[int]) -> list[list[int]]:
+    """One round of training prompts: a long one cut from the docs' text and the short questions. Each has this round's own
+    header, so no answer is read from a cache."""
+    def framed(header: str, content: list[int]) -> list[int]:
+        return tok.encode(FRAME_OPEN + header, parse_special=True) + content + tok.encode(TAIL, parse_special=True)
+
+    cut = (body_ids * (TRAIN_LONG // len(body_ids) + 1))[:TRAIN_LONG]
+    return [framed(f"[learning round {n}] ", cut)] + [framed(f"[learning round {n}.s{k}] {q}", [])
+                                                      for k, q in enumerate(SHORT_TEXTS)]
+
+
+def train_learners(cfg: dict, pack: Path, work: Path, tok, *, say=print, start_engine=None, clock=time.monotonic,
+                   stamp: str | None = None) -> dict:
+    """The learners train on this PC. One engine start with the learners on (STRATA_LA_LEARN=1) answers real prompts until the
+    prompt chunk is settled (and at least TRAIN_MIN_ROUNDS rounds ran), or a cap is reached; then QUIT, which saves the learned
+    files (the look-ahead learner's file and the stand-in tuner's). First the pack's small files are copied into
+    <pack>/learned-before-calibration-<stamp>/, and that copy is KEPT: training changes the learned files on purpose, and nothing
+    is deleted. The learned files are not put back afterwards. `start_engine(cfg, env, log)` is for the tests."""
+    import calibrate as CAL                              # close(): QUIT, then wait for the exit
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    backup = pack / (BACKUP_PREFIX + stamp)
+    snap = snapshot_learned(pack, backup)
+    say(f"DeepSeek learners: training on this PC. The pack's {len(snap)} small files are copied to {backup.name} first and kept.")
+    tdir = work / "train"
+    tdir.mkdir(parents=True, exist_ok=True)
+    log = tdir / "engine.log"
+    env = {"STRATA_KEEP_LEFTOVERS": "1", "STRATA_DS4_SLOT_DIR": str(tdir / "slots"), "STRATA_LA_LEARN": "1"}
+    if start_engine is None:
+        import serve.server as SRV                       # child_env, engine_args, StrataEngine: the server's own start
+
+        def start_engine(cfg, env, log):
+            SRV.apply_ready_timeout(cfg)
+            SRV.StrataEngine.silence_s = SRV.engine_silence_s(cfg)
+            e = SRV.child_env(cfg)
+            e.update(env)
+            return SRV.StrataEngine(cfg["exe"], SRV.engine_args(cfg), cwd=cfg.get("cwd"), log=str(log), env=e)
+    t0 = clock()
+    try:
+        eng = start_engine(cfg, env, log)
+    except Exception as e:                               # noqa: BLE001 - a failed start: the learners keep what they had
+        why = str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__
+        say(f"  the training engine did not start: {why}; the learners keep what they had")
+        return {"rounds": 0, "stop": "the engine did not start", "changed": [], "backup": backup.name, "seconds": 0,
+                "settled": chunk_settled(pack)}
+    body = (ROOT / "docs" / BODY_DOC).read_text(encoding="utf-8", errors="replace")
+    body_ids = tok.encode(body, parse_special=False) or [0]
+    rounds, stop, cancel = 0, f"the round cap ({TRAIN_MAX_ROUNDS})", threading.Event()
+    try:
+        while rounds < TRAIN_MAX_ROUNDS:
+            if clock() - t0 >= TRAIN_MAX_SECONDS:
+                stop = f"the time cap ({TRAIN_MAX_SECONDS // 60} min)"
+                break
+            rounds += 1
+            for ids in train_prompts(tok, rounds, body_ids):
+                for _ in eng.generate(ids, TRAIN_MAX_NEW, {"temperature": 0}, cancel):
+                    pass
+            settled = chunk_settled(pack)
+            if rounds % 4 == 0 or (settled and rounds >= TRAIN_MIN_ROUNDS):
+                say(f"  learning round {rounds}: the prompt chunk is {'settled' if settled else 'not settled yet'}")
+            if settled and rounds >= TRAIN_MIN_ROUNDS:
+                stop = "the prompt chunk settled"
+                break
+    except Exception as e:                               # noqa: BLE001 - the engine ended early: its learned files still save
+        why = str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__
+        stop = f"the training stopped early: {why}"
+    finally:
+        CAL.close(eng)                                   # QUIT: the engine saves what it learned, then exits
+    changed = [n for n in snap if (pack / n).is_file() and _sha(pack / n) != snap[n]]
+    changed += [p.name for p in _small_files(pack) if p.name not in snap]
+    out = {"rounds": rounds, "stop": stop, "seconds": round(clock() - t0), "changed": changed, "backup": backup.name,
+           "settled": chunk_settled(pack)}
+    say(f"DeepSeek learners trained: {rounds} rounds, stop: {stop}; saved: {', '.join(changed) or 'nothing changed'}")
+    return out
+
+
+def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: str | None = None,
+        train: bool = True, readers: bool = True) -> dict:
     """Measure on this PC and write DS4_READERS into the config only when a candidate wins. `key` is the PC-and-model key
     (setup's hardware_key) the result is recorded under; setup keeps the per-PC result under the same key.
     Returns {"settings": {}, "env": {...}, "report": {...}}, or {"refused": "why", "settings": {}} before any engine starts."""
@@ -436,11 +521,20 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
         say(msg)
         return {"refused": msg, "settings": {}}
     pack = Path(args[args.index("--pack") + 1])
+    work = cfg_path.parent / (".ds-cal-" + time.strftime("%Y%m%d-%H%M%S"))
+    tok, trained = None, None
+    if train:                                            # the learners train first: their real answers also settle the prompt chunk
+        tok = load_tokenizer(cfg, pack)
+        trained = train_learners(cfg, pack, work, tok, say=say)
     if not chunk_settled(pack):
         msg = ("not calibrated: this PC's prompt chunk is not settled yet (prefill-chunk.txt in the pack has no settled row). "
-               "The engine settles it on real prompts first; this calibration does not touch it.")
+               "The engine settles it on real prompts: the training does that when it runs; this calibration does not touch it.")
         say(msg)
-        return {"refused": msg, "settings": {}}
+        shutil.rmtree(work, ignore_errors=True)
+        return {"refused": msg, "settings": {}, "trained": trained}
+    if not readers:
+        shutil.rmtree(work, ignore_errors=True)          # our own logs; the learned files are kept where they are
+        return {"settings": {}, "env": {}, "report": {"trained": trained}}
     env_value = str((cfg.get("env") or {}).get("DS4_READERS") or "").strip()
     base = int(env_value) if env_value.isdigit() else default_readers()
     cands = [c for c in (candidates or neighbours(base)) if c != base]
@@ -451,8 +545,8 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
 
     import calibrate as CAL                              # close(): QUIT, then wait for the exit
     import serve.server as SRV                           # child_env, engine_args, StrataEngine: the server's own start
-    tok = load_tokenizer(cfg, pack)
-    work = cfg_path.parent / (".ds-cal-" + time.strftime("%Y%m%d-%H%M%S"))
+    if tok is None:
+        tok = load_tokenizer(cfg, pack)
     store = work / "learned"
     snap = snapshot_learned(pack, store)
     say(f"DeepSeek read calibration: DS4_READERS {base} (this config's or the engine's default), candidates "
@@ -490,7 +584,7 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
     wins = [c for c, v in verdicts.items() if v["adopt"]]
     settings, backup = {}, None
     report = {"default": base, "candidates": cands, "verdicts": verdicts,
-              "legs": {str(k): v for k, v in legs_by.items()}}
+              "legs": {str(k): v for k, v in legs_by.items()}, "trained": trained}
     if wins:
         best = max(wins, key=lambda c: verdicts[c]["gain"])
         backup = write_readers(cfg_path, best, {"default": base, "gain": verdicts[best]["gain"],
@@ -509,10 +603,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="calibrate.py --engine dsv41")
     ap.add_argument("config", help="the DeepSeek run config (strata-ds41v.json)")
     ap.add_argument("--readers", help="candidate reader counts, comma separated (default: the grid values next to the default)")
+    ap.add_argument("--no-train", action="store_true", help="do not train the learners on this PC (the reader count only)")
+    ap.add_argument("--no-readers", action="store_true", help="do not measure the reader count (the learners' training only)")
     a = ap.parse_args(argv)
     cands = [int(x) for x in a.readers.split(",")] if a.readers else None
     try:
-        res = run(Path(a.config), candidates=cands)
+        res = run(Path(a.config), candidates=cands, train=not a.no_train, readers=not a.no_readers)
     except RestoreError as e:
         print(f"not finished: {e}", flush=True)
         return 2
