@@ -1021,58 +1021,121 @@ async function loadConfig() {
   $("cfg-card").hidden = false;
 }
 
-// ------------------------------------------------------------------ Engine switches (the About page's push-button banks)
-// The switches are keys of the run config, each with its options (and "default" = the key taken out).  A press saves it at
-// once (POST /config); Reload (POST /reload) starts the engine again with the saved run config.  The banks are radio groups:
-// one lit key, arrow keys move and choose, Home and End jump.
+// ------------------------------------------------------------------ Engine switches (the About page)
+// The kinds the server sends (serve/runconfig.py).  "toggle": a pure on/off, one push key: lit (red, pressed in) when the setting is
+// on, its face says ON or OFF, a press flips it.  Every other kind is a rotary selector (controls.js): a choice, the batch, or a
+// number (Default, Off where the server allows 0, Custom, and a number field).  A change saves at once (POST /config); a value
+// equal to the engine's default is saved as null, which takes the key out of the config.  Reload (POST /reload) is separate.
+// Laid out as the Model settings card: a name and its help line, then its control, two settings to a row on a wide page.
 let engSwitches = [];
 const ENG_PLATE = {kv_grow: "Elastic K/V", parallel: "Requests at once", drafting: "Drafter (Qwen)",
                     dspark: "Drafter (DeepSeek)", pictures: "Pictures", client_dead_s: "Give up on a silent client",
                     client_timeout_s: "Client timeout"};
 function sameValue(a, b) { return (a ?? null) === (b ?? null); }
+const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+// a toggle is on when its effective value (the saved one, or the default) is its first option
+function toggleOn(s) { return sameValue(s.value ?? s.default, s.options[0][0]); }
+// a setting is a push key when it is a pure on/off, or when it has only two choices (the default and one more): the rule the page
+// follows for every setting.  Three or more choices are a rotary selector.  The key is lit when the other choice is in use.
+function isPushKey(s) { return s.kind === "toggle" || rotaryPositions(s).length === 2; }
+function keyOn(s) { return s.kind === "toggle" ? toggleOn(s) : s.value != null; }
+function pushKeyWord(s) {                              // the key's face: the other choice (a count's label, or "Custom" for a free number)
+  if (s.kind === "number") return "Custom";
+  return s.options[0][1];
+}
+function numField(si, s) {
+  return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="number" step="any" ` +
+    `value="${esc(s.value ?? s.default)}" aria-label="${esc(s.key)} in seconds"><span class="muted small">s</span>` +
+    `<button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`;
+}
+// the push key: lit (in use) it returns the default; white it takes the other choice (a free number: the field takes the value)
+function pressKey(si) {
+  const s = engSwitches[si];
+  if (!s) return;
+  if (s.kind === "toggle") return flipToggle(si);
+  if (keyOn(s)) return chooseSwitch(si, null, "the default");
+  if (s.kind === "number") { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
+  const [v, label] = s.options[0];
+  chooseSwitch(si, v, label);
+}
+// the detents of a rotary selector: [value, label]; value null is the default
+function rotaryPositions(s) {
+  if (s.kind === "number") {
+    const p = [[null, "Default"]];
+    if (s.off) p.push([0, "Off"]);
+    p.push(["custom", "Custom"]);
+    return p;
+  }
+  const first = s.kind === "count" ? [null, String(s.default)] : [null, capital(s.default_text)];
+  return [first, ...s.options.map(([v, label]) => [v, s.kind === "count" ? String(v) : label])];
+}
+// the detent the saved value is at
+function rotaryLit(s, positions) {
+  if (s.kind === "number") {
+    if (s.value == null) return 0;
+    if (s.off && s.value === 0) return positions.findIndex(([v]) => v === 0);
+    return positions.length - 1;                       // a free value: Custom
+  }
+  if (s.value == null) return 0;
+  const i = positions.findIndex(([v]) => v !== null && sameValue(v, s.value));
+  return i > 0 ? i : 0;
+}
+function engMsg(text) { $("eng-msg").textContent = text; }
+// one switch: two cells of the grid, as a Model settings row: its name, help and key; then its control
+function engItem(s, si) {
+  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  const label = `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(ENG_PLATE[s.key] || s.key)}</span>. ` +
+    `${esc(s.help)}${tag}<code>${esc(s.key)}</code></label>`;
+  let ctrl;
+  if (isPushKey(s)) {                                   // a pure on/off, or a setting with only two choices: one push key
+    const on = keyOn(s);
+    const word = s.kind === "toggle" ? (on ? "ON" : "OFF") : pushKeyWord(s);
+    ctrl = `<button type="button" class="eng-key eng-key--one" role="switch" aria-checked="${on}" aria-labelledby="eng-name-${si}" ` +
+      `data-s="${si}"><span class="eng-key__face"><span class="eng-key__word">${esc(word)}</span></span></button>` +
+      (s.kind === "number" ? numField(si, s) : "");
+  } else {
+    ctrl = `<div class="eng-rot" data-s="${si}"></div>` + (s.kind === "number" ? numField(si, s) : "");
+  }
+  return label + `<div class="eng-ctrl" data-key="${esc(s.key)}">${ctrl}</div>`;
+}
 function renderSwitches(file, list) {
   engSwitches = list;
   $("eng-file").textContent = file;
   $("eng-card").hidden = !list.length;
-  const was = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".eng-key") : null;
-  $("eng-list").innerHTML = list.map((s, si) => {
-    // the buttons come from the server (its options, built from the code's limits and words); a free number is
-    // Default, Off where the server allows 0, and Custom, which is a field showing the value
-    const number = s.kind === "number";
-    let opts;
-    if (number) {
-      opts = [[null, "Default"]];
-      if (s.off) opts.push([0, "Off"]);
-      opts.push(["custom", "Custom"]);
-    } else {
-      opts = [[null, "Default"], ...s.options];
-    }
-    let lit;
-    if (number) lit = s.value == null ? 0 : (s.off && s.value === 0) ? opts.findIndex(([v]) => v === 0) : opts.length - 1;
-    else lit = opts.findIndex(([v]) => sameValue(v, s.value));
-    const tab = lit < 0 ? 0 : lit;                    // a value the page does not list (set by hand): the first key takes the focus
-    const keys = opts.map(([v, text], i) => {
-      const on = i === lit;
-      return `<button type="button" class="eng-key" role="radio" aria-checked="${on}" tabindex="${i === tab ? 0 : -1}" data-s="${si}" data-i="${i}">` +
-        `<span class="eng-key__face">${esc(text)}</span></button>`;
-    }).join("");
-    const field = number
-      ? `<div class="eng-num"><input class="st-input eng-num__in" id="eng-num-${si}" type="number" step="any" ` +
-        `value="${esc(s.value ?? s.default_value)}" aria-label="${esc(s.key)} in seconds">` +
-        `<span class="muted small">s</span> <button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`
-      : "";
-    const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
-    return `<section class="eng-row" data-key="${esc(s.key)}">` +
-      `<div class="eng-plate" id="eng-name-${si}">${esc(ENG_PLATE[s.key] || s.key)}<code>${esc(s.key)}</code></div>` +
-      `<div class="eng-bank" role="radiogroup" aria-labelledby="eng-name-${si}">${keys}</div>${field}` +
-      `<p class="eng-help">${esc(s.help)}${tag}</p></section>`;
-  }).join("");
-  if (was) {                                          // the key that had the focus keeps it (the bank was drawn again)
-    const again = $("eng-list").querySelector(`.eng-key[data-s="${was.dataset.s}"][data-i="${was.dataset.i}"]`);
+  // the control that had the focus keeps it: its own selector, found again after the list is drawn
+  const active = document.activeElement;
+  let refocus = null;
+  if (active && $("eng-list").contains(active)) {
+    if (active.classList.contains("eng-key--one")) refocus = `.eng-key--one[data-s="${active.dataset.s}"]`;
+    else if (active.classList.contains("eng-num__in")) refocus = `#${active.id}`;
+    else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
+  }
+  $("eng-list").innerHTML = list.map((s, si) => engItem(s, si)).join("");
+  list.forEach((s, si) => { if (!isPushKey(s)) mountRotary(si, s); });
+  if (refocus) {
+    const again = $("eng-list").querySelector(refocus);
     if (again) again.focus({preventScroll: true});
   }
 }
-function engMsg(text) { $("eng-msg").textContent = text; }
+// a rotary selector: a hidden select holds the detents; controls.js draws the knob over it and drives it (arrows, click, wheel)
+function mountRotary(si, s) {
+  const holder = $("eng-list").querySelector(`.eng-rot[data-s="${si}"]`);
+  if (!holder) return;
+  const positions = rotaryPositions(s);
+  const sel = document.createElement("select");
+  sel.setAttribute("aria-label", s.key);
+  positions.forEach(([, text], i) => sel.add(new Option(text, String(i))));
+  sel.selectedIndex = rotaryLit(s, positions);
+  holder.appendChild(sel);
+  if (window.StrataControls) window.StrataControls.selector(sel, ENG_PLATE[s.key] || s.key);
+  sel.addEventListener("change", () => pick(si, positions[sel.selectedIndex]));
+}
+function pick(si, pos) {
+  const s = engSwitches[si];
+  if (!s || !pos) return;
+  if (pos[0] === "custom") { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }   // Custom: type the number, no save yet
+  chooseSwitch(si, pos[0], pos[1]);
+}
 async function chooseSwitch(si, value, label) {
   const s = engSwitches[si];
   if (!s) return;
@@ -1089,6 +1152,15 @@ async function chooseSwitch(si, value, label) {
     toast("error", "Not saved", String(e.message || e), 6000);
   }
 }
+// the push key: flips the setting; the default is saved as null
+function flipToggle(si) {
+  const s = engSwitches[si];
+  if (!s) return;
+  const on = toggleOn(s);
+  const [onVal, onLabel] = s.options[0], [offVal, offLabel] = s.options[1];
+  const want = on ? offVal : onVal;
+  chooseSwitch(si, sameValue(want, s.default) ? null : want, on ? offLabel : onLabel);
+}
 // a free number: the server checks it with the same rule as the config (a bad value is refused and nothing changes)
 function setNumber(si) {
   const s = engSwitches[si];
@@ -1101,18 +1173,8 @@ function setNumber(si) {
 $("eng-list").addEventListener("click", (ev) => {
   const set = ev.target.closest(".eng-num__set");
   if (set) { setNumber(Number(set.dataset.s)); return; }
-  const k = ev.target.closest(".eng-key");
-  if (!k) return;
-  const si = Number(k.dataset.s), s = engSwitches[si];
-  if (!s) return;
-  if (s.kind === "number") {
-    const opt = [[null, "Default"], ...(s.off ? [[0, "Off"]] : []), ["custom", "Custom"]][Number(k.dataset.i)];
-    if (opt[0] === "custom") { $(`eng-num-${si}`).focus(); return; }
-    chooseSwitch(si, opt[0], opt[1]);
-    return;
-  }
-  const opt = [[null, "Default"], ...s.options][Number(k.dataset.i)];
-  chooseSwitch(si, opt[0], opt[1]);
+  const k = ev.target.closest(".eng-key--one");
+  if (k) pressKey(Number(k.dataset.s));
 });
 $("eng-list").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-num__in")) {
@@ -1120,23 +1182,23 @@ $("eng-list").addEventListener("keydown", (ev) => {
     setNumber(Number(ev.target.id.replace("eng-num-", "")));
   }
 });
-$("eng-list").addEventListener("keydown", (ev) => {
-  const k = ev.target.closest(".eng-key");
-  if (!k) return;
-  const keys = [...k.parentElement.querySelectorAll(".eng-key")];
-  let i = keys.indexOf(k);
-  const step = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[ev.key];
-  if (ev.key === "Home") i = 0;
-  else if (ev.key === "End") i = keys.length - 1;
-  else if (step) i = (i + step + keys.length) % keys.length;
-  else return;
-  ev.preventDefault();
-  keys[i].focus();
-  keys[i].click();                                   // a radio group: the arrow key chooses too
-});
+// the Reload key is a momentary push key: it is lit (red, pressed in) while the engine restarts, and back to white after.  It looks
+// dimmed (aria-disabled) while a request runs or waits, when the server would refuse with 409 anyway.
+let reloading = false;
+function syncReloadKey(live) {
+  const btn = $("eng-reload");
+  if (!btn) return;
+  const blocked = !reloading && (pageBusy() || turnBlocksUnload(live || (lastMetrics && lastMetrics.live) || {}));
+  btn.setAttribute("aria-disabled", blocked ? "true" : "false");
+  btn.title = blocked ? "A request is running or waiting: reload when it is done" : "Restart the engine with the saved settings";
+}
+document.addEventListener("strata:metrics", (e) => syncReloadKey(e.detail && e.detail.live));
 $("eng-reload").addEventListener("click", async () => {
   const btn = $("eng-reload");
-  btn.disabled = true;
+  if (reloading) return;
+  if (btn.getAttribute("aria-disabled") === "true") { engMsg("A request is running or waiting: reload when it is done."); return; }
+  reloading = true;
+  btn.setAttribute("aria-pressed", "true");
   engMsg("Restarting the engine with the saved settings (a minute or two) ...");
   try {
     const r = await fetch("reload", {method: "POST", headers: headers(true), body: "{}"});
@@ -1148,9 +1210,12 @@ $("eng-reload").addEventListener("click", async () => {
     engMsg("");
     toast("error", "Not reloaded", String(e.message || e), 8000);
   } finally {
-    btn.disabled = false;
+    reloading = false;
+    btn.setAttribute("aria-pressed", "false");
+    syncReloadKey();
   }
 });
+
 function configValue(k, el) {
   const s = el.value.trim();
   if (s === "") return null;

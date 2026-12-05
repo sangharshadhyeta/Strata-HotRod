@@ -41,12 +41,16 @@ class Allowlist(unittest.TestCase):
         self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "drafting", "dspark", "kv_grow", "parallel", "pictures"])
         for key, spec in runconfig.SWITCHES.items():
             self.assertIn(spec["restart"], ("reload", "full"), key)
-            self.assertIn(spec["kind"], ("words", "count", "number"), key)
+            self.assertIn(spec["kind"], ("toggle", "words", "count", "number"), key)
             self.assertIn("default", spec, key)
             self.assertTrue(spec["help"].endswith("."), key)
         self.assertEqual(runconfig.SWITCHES["pictures"]["restart"], "full")       # read when the server starts (svc.vision)
         self.assertEqual(runconfig.SWITCHES["dspark"]["flag"], "--dspark")
         self.assertEqual(runconfig.SWITCHES["pictures"]["flag"], "--vision")
+        # a pure on/off is a toggle (one push key on the page); a choice of three or more is a rotary
+        self.assertEqual({k for k, s in runconfig.SWITCHES.items() if s["kind"] == "toggle"}, {"kv_grow", "pictures"})
+        self.assertEqual(runconfig.SWITCHES["dspark"]["kind"], "words")           # auto, on, off
+        self.assertEqual(runconfig.options_of("kv_grow"), [(True, "On"), (False, "Off")])   # the on word comes first
 
 
 class Values(unittest.TestCase):
@@ -119,6 +123,24 @@ class Values(unittest.TestCase):
         self.assertIsNone(switches["dspark"]["value"])             # "auto" is the engine's default
         self.assertEqual(switches["pictures"]["value"], "on")      # "on" is an option, so it is lit
         self.assertIn("Default: auto.", switches["dspark"]["help"])
+
+    def test_the_page_gets_each_default_and_its_words(self):
+        # the page flips a toggle and saves the default as null: it needs the raw default and the on word first
+        ds = {s["key"]: s for s in runconfig.view(dict(DS), "x.json")["switches"]}
+        self.assertIs(ds["kv_grow"]["default"], True)
+        self.assertEqual(ds["kv_grow"]["options"][0][0], True)
+        self.assertEqual(ds["pictures"]["default"], "on")
+        self.assertEqual(ds["pictures"]["default_text"], "on")
+        self.assertEqual(ds["parallel"]["default"], 1)
+        self.assertEqual(ds["dspark"]["default_text"], "auto")
+        self.assertEqual(ds["client_timeout_s"]["default"], 60.0)
+        off = {s["key"]: s for s in runconfig.view(dict(DS, kv_grow=False, args=DS["args"] + ["--vision", "off"]), "x.json")["switches"]}
+        self.assertIs(off["kv_grow"]["value"], False)              # saved: the page shows OFF
+        self.assertEqual(off["pictures"]["value"], "off")
+        # the engine's own default is saved as null by the page; the server takes the key out
+        new, changed = runconfig.apply(dict(DS, kv_grow=False), {"kv_grow": None})
+        self.assertEqual(changed, ["kv_grow"])
+        self.assertNotIn("kv_grow", new)
 
     def test_the_picture_switch_is_the_vision_word_in_args(self):
         new, changed = runconfig.apply(dict(DS), {"pictures": "off"})

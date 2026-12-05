@@ -270,9 +270,12 @@
         <div class="req-head"><span class="card-title">Engine switches</span><span class="muted small" id="eng-file"></span></div>
         <p class="muted small">Each key is saved in the run config as soon as it is pressed. Reload restarts the engine
           with the saved settings (not while a request runs or waits). Default is the engine's own choice.</p>
-        <div class="eng-bank-list" id="eng-list"></div>
-        <div class="cfg-actions"><button class="st-btn st-btn--secondary" id="eng-reload" type="button">Reload</button>
-          <span class="muted small" id="eng-msg" role="status"></span></div>
+        <div class="cfg-form eng-form" id="eng-list"></div>
+        <div class="eng-reload-row">
+          <button class="eng-key eng-key--one eng-key--reload" id="eng-reload" type="button" aria-pressed="false" aria-disabled="false"
+            aria-label="Reload the engine with the saved settings"><span class="eng-key__face"><span class="eng-key__word">Reload</span></span></button>
+          <span class="muted small" id="eng-msg" role="status"></span>
+        </div>
       </div>
     </div>
   </section>

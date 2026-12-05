@@ -65,20 +65,21 @@ WORDS = {
 }
 
 # The engine switches of the About page: buttons, not fields.  Each key takes one of its options, or None ("default"): the key is
-# taken out of the config and the engine's own default applies.  "kind": "words" (fixed words, WORDS), "count" (the batch: 2 up to
-# the most the engine runs), "number" (a free number: min, min_open, off = 0 allowed).  "arch": the switch exists for that engine
+# taken out of the config and the engine's own default applies.  "kind": "toggle" (a pure on/off: WORDS holds the on word first),
+# "words" (fixed words, WORDS: a choice of three or more with the default), "count" (the batch: 2 up to the most the engine runs),
+# "number" (a free number: min, min_open, off = 0 allowed).  "arch": the switch exists for that engine
 # only (serve/server.py reads it there).  "flag": the switch is the engine option `flag` in "args" (the word after it), not a
 # top-level key.  "restart": "reload" = the Reload button applies it; "full" = it is read when Strata starts.
 SWITCHES = {
-    "kv_grow": {"kind": "words", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
-                "help": "Elastic K/V: the cache grows as a conversation grows."},
+    "kv_grow": {"kind": "toggle", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
+                "help": "The conversation cache grows as a conversation grows."},
     "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
                  "help": "How many requests the engine decodes together (--batch)."},
     "drafting": {"kind": "words", "arch": "qwen4exp", "restart": "reload", "default": drafting.DEFAULT_MODE,
                  "help": "Which drafter guesses ahead (--draft)."},
     "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
                "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
-    "pictures": {"kind": "words", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
+    "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
                  "help": "Reads pictures with the engine's own tower; off refuses them."},
     "client_dead_s": {"kind": "number", "restart": "reload", "default": CLIENT_DEAD_S, "min": 0.0, "min_open": False, "off": True,
                       "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
@@ -95,7 +96,7 @@ def options_of(key: str, cfg: dict | None = None) -> list:
     """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
     runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
     s = SWITCHES[key]
-    if s["kind"] == "words":
+    if s["kind"] in ("toggle", "words"):
         return WORDS[key]
     if s["kind"] != "count":
         return []
@@ -163,8 +164,9 @@ def view(cfg: dict, path: str | Path) -> dict:
         v = value_of(cfg, k)
         if v == s["default"] and v not in [o for o, _ in opts]:
             v = None                                   # the engine's own default, written out (setup writes "auto" or "on")
-        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"],
-                "help": f"{s['help']} Default: {default_text(k)}.", "options": [[o, label] for o, label in opts]}
+        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
+                "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
+                "options": [[o, label] for o, label in opts]}
         if s["kind"] == "number":
             item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"]})
         switches.append(item)

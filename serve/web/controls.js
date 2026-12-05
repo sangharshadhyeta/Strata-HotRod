@@ -129,7 +129,7 @@
   // ------------------------------------------------------------------ the rotary selector switch (a select's options as detents)
   function selector(sel, name) {
     const n = sel.options.length;
-    if (n < 2 || n > 6) return null;
+    if (n < 2 || n > 10) return null;
     const span = n <= 3 ? 100 : 150, angles = [...Array(n)].map((_, i) => -span / 2 + (span * i) / (n - 1));
     const s = document.createElement("div");
     s.className = "sel";
@@ -234,4 +234,7 @@
   const form = $("cfg-form");
   if (form) new MutationObserver(dressConfig).observe(form, {childList: true});
   dressConfig();
+
+  // the same two controls for the About page's engine switches (app.js renders them; they drive a hidden select / input)
+  window.StrataControls = {knob, selector};
 })();
