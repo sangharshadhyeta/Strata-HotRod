@@ -123,7 +123,7 @@ def default_text(key: str) -> str:
             return "chosen by the engine"
         if isinstance(d, bool):
             return "on" if d else "off"
-        return f"{d:g}" if isinstance(d, float) else str(d)
+        return (str(int(d)) if d.is_integer() else f"{d:g}") if isinstance(d, float) else str(d)
     if s["kind"] == "number":
         return f"{d:g} s"
     if isinstance(d, bool):
