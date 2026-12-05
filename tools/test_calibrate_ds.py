@@ -432,6 +432,27 @@ class TestTraining(unittest.TestCase):
         self.assertFalse(any(p.name.startswith(DS.BACKUP_PREFIX) for p in self.pack.iterdir()))
 
 
+class TestKeepOrClean(unittest.TestCase):
+    """5 Dec: a file a leg moved aside is learned state and is kept; only the run's own copies and logs are removed."""
+
+    def test_a_moved_aside_file_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d) / ".ds-cal-x"
+            (work / "leg1" / "quarantine").mkdir(parents=True)
+            (work / "leg1" / "quarantine" / "new-learned.bin").write_bytes(b"made by the engine")
+            (work / "leg1" / "engine.log").write_text("log", encoding="utf-8")
+            DS.keep_or_clean(work, lambda _m: None)
+            self.assertEqual((work / "leg1" / "quarantine" / "new-learned.bin").read_bytes(), b"made by the engine")
+
+    def test_without_a_moved_file_the_work_folder_is_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d) / ".ds-cal-y"
+            (work / "leg1" / "slots").mkdir(parents=True)
+            (work / "leg1" / "engine.log").write_text("log", encoding="utf-8")
+            DS.keep_or_clean(work, lambda _m: None)
+            self.assertFalse(work.exists())
+
+
 class TestHandSet(unittest.TestCase):
     """5 Dec: a DS4_READERS the person set in the config's env is kept and not measured; the calibration's own value is not hand-set."""
 

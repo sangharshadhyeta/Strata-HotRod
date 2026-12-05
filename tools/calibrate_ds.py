@@ -309,6 +309,16 @@ def restore_learned(pack: Path, store: Path, snap: dict[str, str], quarantine: P
 
 
 # ------------------------------------------------------------------------------------------------ the config
+def keep_or_clean(work: Path, say=print) -> None:
+    """Remove the run's own copies and logs. A file a leg made, and moved aside into a quarantine folder (restore_learned), is
+    learned state: it is kept in its folder, and the work folder with it. Only then is the work folder removed."""
+    moved = [p for p in work.rglob("*") if p.is_file() and p.parent.name in ("quarantine", "quarantine-final")]
+    if moved:
+        say(f"  {len(moved)} file(s) the engine made during the legs are kept, moved aside (not deleted), in {work}")
+        return
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def write_readers(cfg_path: Path, value: int, record: dict) -> Path:
     """DS4_READERS in the config's env (the rest of the config unchanged), a backup beside it, the record under "tuned"."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -616,7 +626,7 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
         say(f"Written: DS4_READERS {best} in {cfg_path.name} (backup {backup.name}).")
     else:
         say(f"Kept the default: the engine's own DS4_READERS {base} stays; the config is not changed.")
-    shutil.rmtree(work, ignore_errors=True)            # our own copies and logs; the pack is back to its snapshot
+    keep_or_clean(work, say)                           # our own copies and logs; the pack is back to its snapshot
     # the reader count is an engine variable (env), not a flag: setup writes it into the config's env (via write_readers above)
     return {"settings": {}, "env": settings, "report": report}
 
