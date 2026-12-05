@@ -138,7 +138,7 @@ first real run is the owner's.
 
 ## Tests
 
-- `python3 -I tools/test_calibrate_ds.py` (52 tests, CPU only): the parsers (reader and placement lines), the choice
+- `python3 -I tools/test_calibrate_ds.py` (53 tests, CPU only): the parsers (reader and placement lines), the choice
   on synthetic numbers, the refusals, the training loop with a fake engine (settle, round cap, time cap, a failed start,
   an engine that ends mid-run, the backup kept), the hand-set rule, the reuse plan, the keep-or-clean rule, the
   routing of DeepSeek configs away from the sweep, and the drive-CPU arm's early stop.
