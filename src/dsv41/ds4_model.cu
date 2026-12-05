@@ -14155,6 +14155,79 @@ struct Model::Impl {
         learn_samples_req = 0;
     }
 
+    // ---- stage 3 with the stand-ins: step()'s flip re-check, per row of a combined window. Row i took stand-ins when the decode block says
+    // so for its row (used[i]); its top-two gap is judged against its risk (fr_k x risk), as step() judges a token. A close call is run
+    // again alone and exactly (its state rewound to its position, standin_bypass), and the exact logits replace row i. The rows' logits are
+    // the head's rows 0..n-1: row 0 is kept aside (the scratch row kWin-1) while another row is run again. Each row's tuner report is the one
+    // step() writes for its token. The pair learner and the mask learner train on T == 1 windows only, so they do not train here.
+    bool recheck_rows(const int* states, const int* tokens, const int64_t* p0, int n, double t_pass, std::string& err) {
+        Dev& sd = devs[(size_t) L[0].dev];
+        Dev& hd = devs[(size_t) head_dev];
+        const size_t V = (size_t) g.vocab;
+        int used[kWin] = {};
+        float risk[kWin] = {};
+        cudaSetDevice(sd.id);
+        CK(cudaMemcpyAsync(used, &d_standin->used[0], sizeof used, cudaMemcpyDeviceToHost, sd.st));
+        CK(cudaMemcpyAsync(risk, &d_standin->risk[0], sizeof risk, cudaMemcpyDeviceToHost, sd.st));
+        CK(cudaStreamSynchronize(sd.st));
+        const bool tu = tune_on && !req_loose;
+        const double ms_row = (now_ms() - t_pass) / (double) std::max(1, n);
+        // step()'s tuner report of one token: its wall time, its re-check and the verdict (the request boundaries per state as step keeps them)
+        auto report = [&](int i, bool rc, float gap, float rk, bool flipped) {
+            if (!tu) return;
+            tune_last_pos_s[states[i]] = p0[i] + 1;
+            tune.end_token(ms_row / 1000.0, rc, gap, rk, flipped, false);
+            if (++tune_toks % 4096 == 0) tune.save(tune_path);
+        };
+        cudaSetDevice(hd.id);
+        for (int i = 0; i < n; ++i) {
+            if (tu && p0[i] != tune_last_pos_s[states[i]]) {   // a request starts when a decode step does not follow the state's last one
+                tune.begin_request((long long) p0[i]);
+            }
+            if (!used[i]) {   // (no stand-in in this row: a token that cannot flip)
+                report(i, false, 0.0f, 0.0f, false);
+                continue;
+            }
+            ++fr_used;
+            float t2[3];
+            logit_top2(hd.logits + (size_t) i * V, g.vocab, d_top2, hd.st);
+            CK(cudaMemcpyAsync(t2, d_top2, sizeof t2, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            const float gap = t2[0] - t2[1], rk = risk[i];
+            const int before = (int) t2[2];
+            const bool stop_tok = stop_ids.count(before) > 0;
+            if (gap >= fr_k * rk && !stop_tok) {   // (the k gate: it took stand-ins, its gap is not a close call)
+                if (tu) tune.note_skipped();
+                report(i, false, gap, rk, false);
+                continue;
+            }
+            // a close call: row i is run again alone, exactly, at its position (the logits of row 0 are kept aside while it is)
+            if (i != 0) CK(cudaMemcpyAsync(hd.logits + (size_t) (kWin - 1) * V, hd.logits, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+            select_slot(states[i]);
+            conv.pos = p0[i];
+            conv.toks.resize((size_t) p0[i]);
+            conv.ctoks.resize((size_t) p0[i]);
+            standin_bypass = true;
+            const bool ok = forward(&tokens[i], 1, 1, err);
+            standin_bypass = false;
+            if (!ok) return false;
+            --st.tokens;
+            ++fr_checks;
+            cudaSetDevice(hd.id);
+            if (i != 0) {   // the exact row goes to row i; row 0 is the window's again
+                CK(cudaMemcpyAsync(hd.logits + (size_t) i * V, hd.logits, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+                CK(cudaMemcpyAsync(hd.logits, hd.logits + (size_t) (kWin - 1) * V, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+            }
+            logit_top2(hd.logits + (size_t) i * V, g.vocab, d_top2, hd.st);
+            CK(cudaMemcpyAsync(t2, d_top2, sizeof t2, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            const bool flipped = (int) t2[2] != before;
+            fr_flips += flipped;
+            report(i, true, gap, rk, flipped);
+        }
+        return true;
+    }
+
     // ---- stage 3 (--batch, STRATA_BATCH_COMBINED=1; docs/BATCH-ds-stage3.md): ONE window with one token from each of n slots
     // (states[i] takes tokens[i]). The attention of each slot's row runs on its own state (select_slot, then layer_attn with T = 1); the
     // MoE of all n rows runs together (layer_ffn with T = n, the synchronous path). Row i of the logits is states[i]'s: sample it with
@@ -14163,10 +14236,6 @@ struct Model::Impl {
     bool step_rows(const int* states, const int* tokens, int n, std::string& err) {
         if (o.batch != strata::ds4::batch::kSlots || n < 1 || n > strata::ds4::batch::kSlots) {
             err = "combined window: needs --batch and 1 to 2 rows";
-            return false;
-        }
-        if (d_standin != nullptr || fr_on) {   // (the re-check per row is not called yet: refused until it is)
-            err = "combined window: the decode stand-ins are on (refused until the per-row re-check is in)";
             return false;
         }
         if (devs.size() != 1 || L.empty()) {
@@ -14197,6 +14266,18 @@ struct Model::Impl {
             plan_window(p0[(size_t) i], 1, wps[(size_t) i], /*sync=*/true);
         }
         cudaSetDevice(d.id);
+        if (d_standin != nullptr) {   // the stand-ins: the rows' flags start at 0 (row t's flags are the route's of row t, as forward's); the budget
+            CK(cudaMemsetAsync(&d_standin->used[0], 0, sizeof(int) * kWin + sizeof(float) * kWin, d.st));
+            if (tune_on && !req_loose) {   // the tuner's budget for this window (step() asks it per token; a window is one budget)
+                const float b = tune.budget_for_next_token();
+                fr_k = tune.k();
+                if (b != tune_b) {
+                    tune_b = b;
+                    CK(cudaMemcpyAsync(&d_standin->budget, &tune_b, sizeof tune_b, cudaMemcpyHostToDevice, d.st));
+                }
+            }
+        }
+        const double t_pass = now_ms();
         CK(emb_upload(d.emb_rows, h_emb, (size_t) n * D * 2, d.st));
         embed(d.emb_rows, n, d.h, D, H, d.st);
         init_pre(d.pre, n, d.st);
@@ -14243,6 +14324,8 @@ struct Model::Impl {
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
         CK(cudaStreamSynchronize(hd.st));
+        // the stand-ins' flip re-check, row by row (a close call is run again alone, exactly): the rows' logits are final after it
+        if (d_standin != nullptr && !recheck_rows(states, tokens, p0.data(), n, t_pass, err)) return false;
         return true;
     }
 

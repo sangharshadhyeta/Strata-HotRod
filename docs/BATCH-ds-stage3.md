@@ -121,6 +121,17 @@ state's own entry (the live pointer when the state is live, its `_other` entry o
 What the prologue and epilogue still do with `select_slot`: the plan (`plan_window` writes the state's carried counts) and the position.
 These are per-slot host steps before and after the layer pass, not part of it. The pass itself selects nothing.
 
+## Stand-ins in the combined window (per-row re-check)
+
+`recheck_rows` (`ds4_model.cu`) runs after the window's head. The per-row flags `used[t]` and `risk[t]` are reset before the pass
+(`cudaMemsetAsync` over the kWin flags, as `forward` does) and written by the shared FFN's route for row t. For each row that took
+stand-ins: the top-two gap of its logits against `fr_k x risk` (the rule of `step()`); a close call (or a stop id on top) is run again
+alone and exactly, at its own position, with `standin_bypass`. Row 0 is kept aside in the scratch row `kWin - 1` while another row is
+run again, so the window's logits are not overwritten. The tuner gets one budget for the window (set before the pass) and each row's
+report (`end_token`), the same as `step()` writes per token. Not trained in a combined window (they need T == 1): the stand-in pair
+learner, the mask learner and the look-ahead learner (the last one's `la_win` is T == 1). A slot with its own `standin_floor` /
+`standin_mult` is stepped alone (its strictness is set for its own step only).
+
 ## Live tests (to run on the card, `--batch 2`, `--no-expert-cache`, greedy, same prompts)
 
 * With `STRATA_BATCH_COMBINED` unset: byte-identical output to the stage-2 build for the same two requests (both slots, interleaved).

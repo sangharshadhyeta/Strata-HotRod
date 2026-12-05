@@ -958,7 +958,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (bs[b].stop) bdone(b, "cancel");
                 else rows[n++] = b;
             }
-            if (n == strata::ds4::batch::kSlots) {
+            // (a slot with its own stand-in strictness is stepped alone: the strictness is set for its step only, which a shared window
+            //  does not do; the other slot then decodes its own step too)
+            const auto own_standin = [&](int b) {
+                return bs[b].standin_floor != strata::ds4::standin_req::kAbsent || bs[b].standin_mult != strata::ds4::standin_req::kMultAbsent;
+            };
+            if (n == strata::ds4::batch::kSlots && !own_standin(rows[0]) && !own_standin(rows[1])) {
                 combined_window(rows, n);
                 std::fflush(stdout);
                 return;
@@ -2156,11 +2161,7 @@ int main(int argc, char** argv) {
         if (!serve_mode) why = " it needs --serve;";
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
-        // STRATA_BATCH_COMBINED=1 (stage 3): the combined window does not run the stand-ins' flip re-check yet, so it is refused with them on
         const char* comb = std::getenv("STRATA_BATCH_COMBINED");
-        const char* comb_si = std::getenv("STRATA_STANDIN");
-        if (comb != nullptr && std::atoi(comb) != 0 && comb_si != nullptr && std::atoi(comb_si) != 0)
-            why += " STRATA_BATCH_COMBINED=1 with STRATA_STANDIN (the combined window does not run the stand-ins' flip re-check yet);";
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;
