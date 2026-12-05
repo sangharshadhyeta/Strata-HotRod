@@ -291,5 +291,36 @@ class TestRouting(unittest.TestCase):
             q.assert_called_once()
 
 
+class TestReuse(unittest.TestCase):
+    """5 Dec: a saved per-PC result is reused under the same key, a new key is measured again, and the flags skip a measurement."""
+
+    def test_plan_reuses_a_saved_result_whatever_the_flags(self):
+        saved = {"env": {"DS4_READERS": "16"}}
+        for kw in ({}, {"hip": True}, {"no_start": True}, {"no_calibrate": True}):
+            self.assertEqual(DS.plan(saved, **kw), "reuse", kw)
+
+    def test_plan_measures_only_without_a_saved_result_and_without_a_skip_flag(self):
+        self.assertEqual(DS.plan(None), "measure")
+        self.assertEqual(DS.plan(None, hip=True), "skip")
+        self.assertEqual(DS.plan(None, no_start=True), "skip")
+        self.assertEqual(DS.plan(None, no_calibrate=True), "skip")
+
+    def test_saved_env_gives_the_reader_count_only(self):
+        self.assertEqual(DS.saved_env({"env": {"DS4_READERS": "16"}}), {"DS4_READERS": "16"})
+        self.assertEqual(DS.saved_env({"env": {}}), {})       # the default was kept: nothing is written
+        self.assertEqual(DS.saved_env(None), {})
+        self.assertEqual(DS.saved_env({"env": {"DS4_READERS": "16", "OTHER": "1"}}), {"DS4_READERS": "16"})
+
+    def test_a_changed_key_finds_no_saved_result(self):
+        from unittest import mock
+        import setup as S
+        store = {"calibration": {"GPU-A|...|ctx 131072|text": {"env": {"DS4_READERS": "16"}, "date": "2026-12-01"}}}
+        with mock.patch.object(S, "load_settings", return_value=store):
+            with mock.patch.object(S, "hardware_key", return_value="GPU-A|...|ctx 131072|text"):
+                self.assertIsNotNone(S.saved_calibration({}))
+            with mock.patch.object(S, "hardware_key", return_value="GPU-A|...|ctx 65536|text"):
+                self.assertIsNone(S.saved_calibration({}))         # a new context is a new key: searched again
+
+
 if __name__ == "__main__":
     unittest.main()

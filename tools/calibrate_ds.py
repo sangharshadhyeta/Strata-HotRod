@@ -229,6 +229,23 @@ def is_deepseek(cfg: dict) -> bool:
     return cfg.get("arch") == "deepseek41" or "--pack" in [str(a) for a in cfg.get("args") or []]
 
 
+def plan(saved: dict | None, *, hip: bool = False, no_start: bool = False, no_calibrate: bool = False) -> str:
+    """What an install does about the DeepSeek tuning for this PC and model (`saved`: the result kept under this PC's key, or
+    None). "reuse": the saved result is applied and nothing is measured. A new key has no saved result, so it is measured again
+    ("measure"), unless the install was asked not to tune ("skip"). The same key never runs the search again."""
+    if saved is not None:
+        return "reuse"
+    if hip or no_start or no_calibrate:
+        return "skip"
+    return "measure"
+
+
+def saved_env(saved: dict | None) -> dict:
+    """The engine variables a saved per-PC result gives a config: the reader count it found (none when the default was kept)."""
+    value = ((saved or {}).get("env") or {}).get("DS4_READERS")
+    return {"DS4_READERS": str(value)} if value else {}
+
+
 # ------------------------------------------------------------------------------------------------ learned state
 def _sha(path: Path) -> str:
     h = hashlib.sha256()
@@ -400,9 +417,10 @@ def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok
             "rates": [round(r, 3) if r is not None else None for r in rates]}
 
 
-def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None) -> dict:
-    """Measure on this PC and write DS4_READERS into the config only when a candidate wins.
-    Returns {"settings": {...}, "report": {...}}, or {"refused": "why", "settings": {}} before any engine starts."""
+def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: str | None = None) -> dict:
+    """Measure on this PC and write DS4_READERS into the config only when a candidate wins. `key` is the PC-and-model key
+    (setup's hardware_key) the result is recorded under; setup keeps the per-PC result under the same key.
+    Returns {"settings": {}, "env": {...}, "report": {...}}, or {"refused": "why", "settings": {}} before any engine starts."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     if not is_deepseek(cfg):
         msg = "not calibrated: this config is not a DeepSeek one (tools/calibrate.py runs the other engines)"
@@ -476,7 +494,7 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None) -> di
     if wins:
         best = max(wins, key=lambda c: verdicts[c]["gain"])
         backup = write_readers(cfg_path, best, {"default": base, "gain": verdicts[best]["gain"],
-                                                "noise": verdicts[best]["noise"]})
+                                                "noise": verdicts[best]["noise"], "key": key})
         settings = {"DS4_READERS": str(best)}
         report["written"] = str(backup)
         say(f"Written: DS4_READERS {best} in {cfg_path.name} (backup {backup.name}).")

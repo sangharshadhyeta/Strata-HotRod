@@ -8655,6 +8655,15 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
+    # DeepSeek's tuning kept for this PC and model (keyed by hardware_key, like the Qwen record): applied again, nothing re-measured.
+    # A changed card, context or images setting is another key, so it is measured again (docs/CALIBRATION-ds.md).
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate_ds as DS
+    ds_saved = saved_calibration(cfg)
+    ds_action = DS.plan(ds_saved, hip=hip, no_start=a.no_start, no_calibrate=a.no_calibrate)
+    if ds_action == "reuse":
+        cfg["env"] = {**(cfg.get("env") or {}), **DS.saved_env(ds_saved)}
+        ok("the DeepSeek tuning for this PC is used" + (f" ({ds_saved['date']})" if ds_saved.get("date") else ""))
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
@@ -8662,7 +8671,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     # DeepSeek is tuned by default too (docs/CALIBRATION-ds.md), the same rule as Qwen's (21 Nov): the reader count is measured on this
     # PC and the learners train here. It asks first (--yes answers yes); --no-calibrate, --no-start and HIP skip it.
     tuned = None
-    if not (hip or a.no_start or a.no_calibrate) and (a.yes or ask(
+    if ds_action == "measure" and (a.yes or ask(
             "Tune DeepSeek for this PC now? It measures the drive's reader count with a few engine starts (each one loads the model) "
             "and trains the learners on this PC; the PC is busy meanwhile (--no-calibrate skips it, START-HERE --calibrate does it later)",
             ["y", "n"], "y", a.yes) == "y"):
