@@ -524,5 +524,149 @@ sub("""                } else if (wnn) {
                     }
 """)
 
+# 16. upstream d34c9a31e / a29977bd2 / 8fffe81d4 (prompt kernels of PR #3248): the QSA block scores as oneMKL GEMM tiles (default on a
+#     Battlemage card from STRATA_SELECT_GEMM_MIN = 2048 blocks; STRATA_SELECT_GEMM=0 off, =1 every card), and the per-cell prompt
+#     attention as the fallback when the ESIMD kernel refuses the pools (Battlemage only here; STRATA_ATTN_PERCELL=0 off, =1 any card)
+sub('#include "bmg_gdn_residual.hpp"\n',
+    '#include "bmg_gdn_residual.hpp"\n'
+    '#include <oneapi/mkl.hpp>   // the QSA block scores as GEMM tiles\n'
+    'namespace strata::kernels {   // SYCL-only entry points (qsa_select.dp.cpp, qsa_decode_attn.dp.cpp), kept out of the shared headers\n'
+    'void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb, const float* dead, const float* q_idx,\n'
+    '                             const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores, void* stream);\n'
+    'void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,\n'
+    '                             int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);\n'
+    '}\n')
+sub("""                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             m.cs, active))
+""", """                        // SYCL: the scores as oneMKL FP32 GEMM tiles (pooled keys x the batch's indexer queries) and a relu-sum
+                        // (qsa_block_scores_reduce); FP32, another summation order than the warp kernel (not bitwise).  The tile
+                        // lives in the attention scratch, free until this layer's attention.  Default: a Battlemage card, from
+                        // STRATA_SELECT_GEMM_MIN blocks (2048; +19% to +28% prompt at 100K-128K on 2x Arc Pro B65, upstream);
+                        // STRATA_SELECT_GEMM=0 the warp kernel always, =1 the GEMM on every card.
+                        static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
+                        static const int64_t sel_gemm_min = [] { const char* v = std::getenv("STRATA_SELECT_GEMM_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 2048; }();
+                        const bool sel_gemm = sel_gemm_mode > 0 || (sel_gemm_mode < 0 && active >= sel_gemm_min &&
+                                                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage);
+                        const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
+                            strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
+                        bool sel_done = false;
+                        if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 && sel_tile >= 256) {
+                            try {
+                                for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
+                                    const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
+                                    oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
+                                                                          oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
+                                                                          1.0f, st.idx_pooled + b0 * 128, 128,
+                                                                          m.q_idx + t0 * 512, 128, 0.0f, m.attn_scratch, sel_tile);
+                                    strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
+                                                                             m.q_idx + t0 * 512, steps0, nb, m.max_blocks,
+                                                                             m.sel_scores, m.cs);
+                                }
+                                sel_done = true;
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt block selection on oneMKL GEMM tiles (STRATA_SELECT_GEMM)\\n"); }
+                            } catch (const std::exception& ex) {
+                                static bool said = false;
+                                if (!said) std::fprintf(stderr, "prefill: the GEMM block scores failed (%s); the warp kernel instead\\n", ex.what());
+                                said = true;
+                            }
+                        }
+                        if (!sel_done && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             m.cs, active)))
+""")
+sub("""                            const int64_t nb = std::min(m.attn_batch, T - t0);
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,""",
+"""                            const int64_t nb = std::min(m.attn_batch, T - t0);
+                            // SYCL: the scores one work-item per cell (qsa_prompt_attn_percell, 128-cell chunks; FP32, not bitwise
+                            // with the warp kernel), reached when the ESIMD kernel refused the pools.  Default on a Battlemage
+                            // card; STRATA_ATTN_PERCELL=0 the warp kernel, =1 every card.
+                            static const int percell_env = [] { const char* v = std::getenv("STRATA_ATTN_PERCELL"); return v ? std::atoi(v) : -1; }();
+                            if (percell_env > 0 || (percell_env < 0 &&
+                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage)) {
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt attention on the per-cell kernel (STRATA_ATTN_PERCELL)\\n"); }
+                                strata::kernels::qsa_prompt_attn_percell(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                                         m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
+                                                                         s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                continue;
+                            }
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,""")
+
+# 17. upstream f59c0da97 (#5405): release() destroys only queues the prompt path created.  Our file starts `copy` and `kv_copy` at
+#     nullptr (cudaStream_t 0 = the default queue) and makes them with cudaStreamCreate*, so a borrowed default queue is never
+#     destroyed (cudaStreamDestroy(nullptr) does nothing); this only clears both pointers after the destroy, as upstream does.
+sub("""    if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+""", """    if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    impl_->copy = nullptr;
+    if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+    impl_->kv_copy = nullptr;
+""")
+
+# 18. upstream 2856a8045 / ebdfaacd1 / 9a01b6e3b / c765c5f87: the fused int8 DPAS expert products (sycl/src/prefill/esimd_moe.dp.cpp),
+#     auto on a Battlemage GPU, STRATA_PREFILL_MMQ=0 (alias STRATA_PF_I8=0) off.  They ride the held group of the STRATA_PF_XMX=2 walk
+#     (step 7), so they run where that walk runs (the streamed walk, no MMQ and no latent layer) and only for the formats they cover
+#     (IQ3_S / IQ3_XXS / IQ2_S gate/up with IQ4_NL / Q2_0 down, the 640 x 2560 expert, no tail); every other layer keeps our path.
+I8_UP = "c765c5f87:sycl/src/prefill/prefill.cpp"   # upstream's prefill.cpp at the commit that made the int8 path automatic
+U = subprocess.run(["git", "-C", W, "show", I8_UP], capture_output=True, text=True, check=True).stdout
+sub('#include "strata/prefill/xmx_moe.hpp"\n', '#include "strata/prefill/xmx_moe.hpp"\n#include "strata/prefill/esimd_moe.hpp"\n')
+sub("#include <algorithm>\n", "#include <algorithm>\n#include <set>\n#include <map>\n#include <stdexcept>\n#include <sys/stat.h>\n#include <tuple>\n")
+a = U.index("// 151-b70: the fused int8 DPAS expert products (prefill/esimd_moe.dp.cpp, Battlemage).")
+b = U.index("constexpr int DQ = 2;")
+blk = U[a:b]
+sub("inline int stage_slots() { return strata::prefill::xmx::mode() == 2 ? STAGE + strata::prefill::xmx::kMaxGroup : STAGE; }\n", blk)
+a = U.index("// ------------------------------------------------------------------------------------------------ 151-b70: int8 or FP16 experts")
+b = U.index("Prefill::Prefill() : impl_(new Impl) {}")
+cal = U[a:b]
+sub("Prefill::Prefill() : impl_(new Impl) {}", cal + "Prefill::Prefill() : impl_(new Impl) {}")
+sub("    cudaGetDevice(&m.device);\n",
+    "    cudaGetDevice(&m.device);\n"
+    "    if (static bool said_i8 = false; !said_i8 && i8_mode(m.cs) != 0) {\n"
+    "        said_i8 = true;\n"
+    "        std::fprintf(stderr, \"strata: int8 prompt experts are on (%s); STRATA_PREFILL_MMQ=0 turns them off\\n\",\n"
+    "                     i8_env() == nullptr ? \"Battlemage default, auto\" : \"STRATA_PREFILL_MMQ set\");\n"
+    "    }\n")
+sub("                        const bool xmx2 = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();\n",
+    """                        const bool xmx2_only = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();
+                        // the fused int8 DPAS products (IQ3_S gate/up, IQ4_NL down, the 640 x 2560 expert), the same held group of
+                        // staged experts as above; only where the XMX=2 walk would run (streamed walk, no MMQ / latent layer, no tail)
+                        const int i8m = i8_mode(m.cs);
+                        const bool i8on = !xmx2_only && i8m != 0 && stream_all && !use_mmq && !latent && lay.native &&
+                                          !lay.fmt[(size_t) l].tail_off &&
+                                          (lay.fmt[(size_t) l].gu_type == 21 || lay.fmt[(size_t) l].gu_type == 18 || lay.fmt[(size_t) l].gu_type == 22) &&
+                                          (lay.fmt[(size_t) l].d_type == 20 || lay.fmt[(size_t) l].d_type == 42) &&
+                                          lay.fmt[(size_t) l].n_ff == 640 && lay.fmt[(size_t) l].n_embd == 2560 &&
+                                          strata::prefill::i8::available(m.cs);
+                        const bool xmx2 = xmx2_only || i8on;
+                        if (i8_env() != nullptr && i8m != 0 && lay.native) {
+                            static std::set<std::tuple<int, int, int, int, int>> said_fmt;
+                            const auto& ff = lay.fmt[(size_t) l];
+                            if (said_fmt.insert({ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, (int) i8on}).second)
+                                std::fprintf(stderr, "strata: layer %lld experts gate/up type %d, down type %d, n_ff %d, n_embd %d -> int8 path %s\\n",
+                                             (long long) l, ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, i8on ? "yes" : "no");
+                        }
+""")
+# the group launch: upstream's int8 branch of xflush, with our FP16 fallback kept in the same place
+a = U.index("                            if (i8on) {\n                                // STRATA_PREFILL_MMQ=1: always;")
+b = U.index("                                xg_n = 0;\n                                xg_ns = 0;\n                                return;\n                            }\n", a) + len("                                xg_n = 0;\n                                xg_ns = 0;\n                                return;\n                            }\n")
+i8blk = U[a:b].replace("dpct::sync_barrier(m.used[rel], m.cs);", "cudaEventRecord(m.used[rel], m.cs);")   # our compat layer's event record
+sub("""                            if (static bool said = false; !said) {
+                                said = true;
+                                std::fprintf(stderr, "strata: prompt experts on the fused grouped XMX (STRATA_PF_XMX=2)\\n");
+                            }
+                            const auto& f = lay.fmt[(size_t) l];
+                            int64_t nr = 0;
+                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+""", """                            const auto& f = lay.fmt[(size_t) l];
+                            int64_t nr = 0;
+                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+""" + i8blk + """                            if (static bool said = false; !said) {
+                                said = true;
+                                std::fprintf(stderr, "strata: prompt experts on the fused grouped XMX (STRATA_PF_XMX=2)\\n");
+                            }
+""")
+
 open(f"{W}/sycl/src/prefill/prefill.cpp", "w").write(s)
 print("prefill.cpp rebuilt:", s.count("\n"), "lines")

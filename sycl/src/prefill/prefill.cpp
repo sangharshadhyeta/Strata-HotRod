@@ -5,6 +5,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/copy_queue.hpp"
 #include "strata/prefill/xmx_moe.hpp"
+#include "strata/prefill/esimd_moe.hpp"
 #include "strata/core/gguf_expert_source.hpp"
 #include "strata/kernels/iq_dequant_expert.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -57,10 +58,22 @@
 #include "strata/prefill/kernels.hpp"
 #include "bmg_gdn_tiles.hpp"
 #include "bmg_gdn_residual.hpp"
+#include <oneapi/mkl.hpp>   // the QSA block scores as GEMM tiles
+namespace strata::kernels {   // SYCL-only entry points (qsa_select.dp.cpp, qsa_decode_attn.dp.cpp), kept out of the shared headers
+void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb, const float* dead, const float* q_idx,
+                             const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores, void* stream);
+void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                             int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+}
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <set>
+#include <map>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <tuple>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -362,7 +375,31 @@ inline int ring_slots(size_t T) {
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
 // A770 port: STRATA_PF_XMX=2 holds up to a group of staged experts until its launch, so routed-only staging needs
 // that many more slots for the lookahead to keep copying (the slots are only reused once the group's event is in)
-inline int stage_slots() { return strata::prefill::xmx::mode() == 2 ? STAGE + strata::prefill::xmx::kMaxGroup : STAGE; }
+// 151-b70: the fused int8 DPAS expert products (prefill/esimd_moe.dp.cpp, Battlemage).  Unset STRATA_PREFILL_MMQ (alias STRATA_PF_I8) is
+// auto on a Battlemage GPU (bmg-g21 / bmg-g31 by architecture id) whose kernels are in the binary, the FP16 chain on every other GPU
+// (Alchemist included); =0 forces the FP16 chain, =1 the int8 chain everywhere it applies (IQ3_S / IQ3_XXS / IQ2_S gate/up with IQ4_NL /
+// Q2_0 down, the 640 x 2560 expert), =auto the per-group choice from the crossover measured on this GPU.  The activations are quantized,
+// so the bits differ from the FP16 path (docs/INTEL_INT8_EXPERTS.md: KL 0.0002 nats, top-1 99.7%).
+static_assert(strata::kernels::kXmxGroupMax <= strata::prefill::i8::kMaxGroup, "the int8 path holds the grouped XMX path's experts: its Layout must be at least as big");
+inline const char* i8_env() {
+    const char* e = std::getenv("STRATA_PREFILL_MMQ");
+    if (e == nullptr || e[0] == 0) e = std::getenv("STRATA_PF_I8");
+    return (e != nullptr && e[0] != 0) ? e : nullptr;
+}
+std::atomic<bool> g_i8_failed{false};    // an int8 launch threw: the FP16 chain for the rest of the process
+// The chain this queue's prompt experts take: 0 FP16, 1 int8, 2 auto.
+inline int i8_mode(void* cs) {
+    if (g_i8_failed.load(std::memory_order_relaxed)) return 0;
+    const char* e = i8_env();
+    if (e != nullptr) return strata::prefill::i8::choose_mode(e, false, false);
+    return strata::prefill::i8::choose_mode(nullptr, strata::prefill::i8::battlemage(cs), strata::prefill::i8::available(cs));
+}
+// ring sizing happens before any queue is at hand: room for the int8 groups whenever the choice could be on
+inline int stage_slots() {
+    const char* e = i8_env();
+    const bool i8 = e != nullptr ? strata::prefill::i8::choose_mode(e, false, false) != 0 : strata::prefill::i8::any_battlemage();
+    return (strata::prefill::xmx::mode() == 2 || i8) ? STAGE + strata::prefill::xmx::kMaxGroup : STAGE;
+}
 inline int stage_slots(size_t T) { return std::max(std::max(ring_slots(T), STAGE_GRP), stage_slots()); }   // (and XMX=2's group)
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 // A770 port: STRATA_PF_XMX=1 dequantizes a whole group of experts, then one grouped XMX launch per product
@@ -1264,6 +1301,190 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }
 }  // namespace
 
+// ------------------------------------------------------------------------------------------------ 151-b70: int8 or FP16 experts
+// STRATA_PREFILL_MMQ=auto picks per group of experts from the measured cost on THIS GPU: at the first layer of a given expert
+// format the int8 chain (quantize, gate/up, SwiGLU + quantize, down) and the FP16 chain (dequantize, two GEMMs, SwiGLU) are timed on
+// synthetic experts (random blobs of the layer's format and shape) at 16, 32, 64, 128 and 256 rows per expert, and the crossover
+// (the mean rows per expert where the FP16 chain becomes the faster one, interpolated on the cost ratio) is kept, with a flag for
+// how clear the measurement was.  It is cached in a small text file (STRATA_CACHE_DIR, else ~/.cache/strata/i8-crossover.txt) keyed by
+// device name, driver, formats and shape, and read back instead of measured when the key matches.
+namespace {
+struct I8Cross { double rows = 0; bool confident = false; bool measured = false; };
+
+std::string i8_cache_file() {
+    const char* d = std::getenv("STRATA_CACHE_DIR");
+    std::string dir;
+    if (d && d[0]) dir = d;
+    else if (const char* h = std::getenv("HOME")) dir = std::string(h) + "/.cache/strata";
+    else if (const char* a = std::getenv("LOCALAPPDATA")) dir = std::string(a) + "/strata";
+    else return "";
+    return dir + "/i8-crossover.txt";
+}
+bool i8_cache_read(const std::string& key, I8Cross& out) {
+    const std::string path = i8_cache_file();
+    if (path.empty()) return false;
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char line[700];
+    bool ok = false;
+    while (std::fgets(line, sizeof line, f)) {
+        char k[600]; double rows; int conf;
+        if (std::sscanf(line, "%599[^\t]\t%lf\t%d", k, &rows, &conf) == 3 && key == k) { out.rows = rows; out.confident = conf != 0; ok = true; }
+    }
+    std::fclose(f);
+    return ok;
+}
+void i8_cache_write(const std::string& key, const I8Cross& c) {
+    const std::string path = i8_cache_file();
+    if (path.empty()) return;
+    const std::string dir = path.substr(0, path.rfind('/'));
+    std::vector<std::string> keep;   // the other keys' lines
+    if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+        char line[700];
+        while (std::fgets(line, sizeof line, f)) {
+            std::string s(line);
+            if (s.compare(0, key.size() + 1, key + "\t") != 0) keep.push_back(s);
+        }
+        std::fclose(f);
+    }
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) {
+        ::mkdir(dir.c_str(), 0755);
+        f = std::fopen(path.c_str(), "w");
+        if (!f) return;
+    }
+    for (auto& s : keep) std::fputs(s.c_str(), f);
+    std::fprintf(f, "%s\t%.1f\t%d\n", key.c_str(), c.rows, c.confident ? 1 : 0);
+    std::fclose(f);
+}
+
+template <class M>
+I8Cross i8_calibrate(M& m, const strata::kernels::cpu::NativeFmt& f) {
+    namespace i8 = strata::prefill::i8;
+    sycl::queue& q = *m.cs;
+    const std::string dev = q.get_device().template get_info<sycl::info::device::name>() + "|" +
+                            q.get_device().template get_info<sycl::info::device::driver_version>();
+    char keyb[600];
+    std::snprintf(keyb, sizeof keyb, "%s|%d|%d|%lldx%lld", dev.c_str(), f.gu_type, f.d_type, (long long) f.n_ff, (long long) f.n_embd);
+    const std::string key = keyb;
+    I8Cross res;
+    if (i8_cache_read(key, res)) {
+        std::fprintf(stderr, "strata: int8 experts: crossover %.0f rows per expert (%s) from the cache for %s\n", res.rows,
+                     res.confident ? "clear" : "not clear", key.c_str());
+        return res;
+    }
+    constexpr int E = 8;
+    const int rows_list[5] = {16, 32, 64, 128, 256};
+    const int N = (int) f.n_embd, NF = (int) f.n_ff;
+    double t8[5] = {}, t16[5] = {};
+    const double facs[E] = {0.15, 0.35, 0.6, 0.85, 1.1, 1.4, 1.8, 2.45};
+    double fac[E];
+    std::vector<uint8_t*> blobs(E, nullptr);
+    uint16_t *X = nullptr, *Hh = nullptr;
+    float *GU = nullptr, *Dm = nullptr;
+    bool ok = true;
+    try {
+        // rows per expert are uneven like a real group (a few big experts and many small ones): factors of the mean, mean 1
+        for (int i = 0; i < E; ++i) { fac[i] = facs[i] / 1.0875; }
+        size_t rmax = 0;
+        for (int i = 0; i < E; ++i) rmax += (size_t) std::max(1.0, 256.0 * fac[i] + 0.5) + 8;   // rows of the largest sample (plus padding)
+        for (int i = 0; i < E; ++i) blobs[i] = sycl::malloc_device<uint8_t>(f.bytes + 256, q);
+        X = sycl::malloc_device<uint16_t>(rmax * N, q);
+        Hh = sycl::malloc_device<uint16_t>(rmax * NF, q);
+        GU = sycl::malloc_device<float>(rmax * 2 * NF, q);
+        Dm = sycl::malloc_device<float>(rmax * N, q);
+        for (int i = 0; i < E; ++i) ok = ok && blobs[i];
+        ok = ok && X && Hh && GU && Dm;
+        if (!ok) throw std::runtime_error("no VRAM for the measurement");
+        // synthetic experts: random bytes with a sane fp16 scale at every block start (the cost does not depend on the values)
+        std::vector<uint8_t> hb(f.bytes + 256);
+        uint32_t s = 12345;
+        auto rnd = [&] { s = s * 1664525u + 1013904223u; return s >> 8; };
+        for (size_t i = 0; i < hb.size(); ++i) hb[i] = (uint8_t) rnd();
+        const int gb = f.gu_type == 21 ? 110 : f.gu_type == 18 ? 98 : 82;
+        for (size_t o = 0; o + 2 <= f.up_off * 2 && o < hb.size(); o += gb) { hb[o] = 0x00; hb[o + 1] = 0x2C; }
+        for (size_t o = f.down_off; o + 2 <= f.bytes; o += 18) { hb[o] = 0x00; hb[o + 1] = 0x2C; }
+        for (int i = 0; i < E; ++i) q.memcpy(blobs[i], hb.data(), f.bytes);
+        std::vector<uint16_t> hx(rmax * N);
+        for (auto& x : hx) x = (uint16_t) (0x3400 + (rnd() & 0x3ff));   // ~0.25..0.5, no zeros
+        q.memcpy(X, hx.data(), hx.size() * 2);
+        q.wait();
+        auto timeit = [&](auto&& fn) {
+            fn(); q.wait();
+            const auto w0 = std::chrono::steady_clock::now();
+            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count() < 0.02) { fn(); q.wait(); }
+            double best = 1e30;
+            for (int r = 0; r < 4; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                fn(); q.wait();
+                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+            return best;
+        };
+        for (int ri = 0; ri < 5; ++ri) {
+            const int R = rows_list[ri];
+            int32_t cnt[i8::kMaxGroup];
+            for (int i = 0; i < E; ++i) cnt[i] = std::max(1, (int) (R * fac[i] + 0.5));
+            i8::Layout lo;
+            i8::make_layout(lo, cnt, E);
+            i8::Workspace ws;
+            if (!i8::workspace(lo, N, NF, ws, &q)) throw std::runtime_error("workspace");
+            std::vector<const uint8_t*> pb(E);
+            for (int i = 0; i < E; ++i) pb[i] = blobs[i];
+            bool refused = false;
+            t8[ri] = timeit([&] {
+                i8::quantize_rows(X, lo, N, ws.xq, ws.dx, &q);
+                if (!i8::gate_up(f.gu_type, pb.data(), f.up_off, NF, lo, N, ws.xq, ws.dx, GU, &q)) refused = true;
+                i8::swiglu_quantize(GU, lo, NF, ws.hq, ws.dh, &q);
+                if (!i8::down(f.d_type, pb.data(), f.down_off, N, lo, NF, ws.hq, ws.dh, Dm, &q)) refused = true;
+            }) / E;
+            if (refused) throw std::runtime_error("the int8 kernels refused this format");
+            t16[ri] = timeit([&] {
+                int64_t o = 0;
+                for (int i = 0; i < E; ++i) {
+                    const int qd = i % DQ;
+                    strata::kernels::iq_dequant_expert_f16(f.gu_type, f.d_type, blobs[i], blobs[i] + f.up_off, blobs[i] + f.down_off, NF, N,
+                                                           m.dq_gu[qd], m.dq_d[qd], &q);
+                    m.gemm.f16(X + o * N, m.dq_gu[qd], GU + o * 2 * NF, cnt[i], 2 * NF, N);
+                    strata::prefill::swiglu_interleaved(GU + o * 2 * NF, Hh + o * NF, cnt[i], &q);
+                    m.gemm.f16(Hh + o * NF, m.dq_d[qd], Dm + o * N, cnt[i], N, NF);
+                    o += cnt[i];
+                }
+            }) / E;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata: int8 experts: the crossover measurement failed (%s): the int8 path is used below 64 rows per expert\n", e.what());
+        ok = false;
+    }
+    for (auto* b : blobs) if (b) sycl::free(b, q);
+    if (X) sycl::free(X, q);
+    if (Hh) sycl::free(Hh, q);
+    if (GU) sycl::free(GU, q);
+    if (Dm) sycl::free(Dm, q);
+    if (!ok) { res.rows = 64; res.confident = false; return res; }
+    // crossover: the first R where the FP16 chain is the faster one, interpolated in log(ratio) between the two bracketing sizes
+    double ratio[5];
+    for (int i = 0; i < 5; ++i) ratio[i] = t16[i] / t8[i];   // > 1: int8 faster
+    int first = -1;
+    for (int i = 0; i < 5; ++i) if (ratio[i] < 1.0) { first = i; break; }
+    if (first < 0) res.rows = 512;                    // int8 wins everywhere measured
+    else if (first == 0) res.rows = 0;                // FP16 wins even at 16 rows
+    else {
+        const double a = std::log(ratio[first - 1]), b = std::log(ratio[first]);
+        const double t = a / (a - b);
+        res.rows = std::exp(std::log((double) rows_list[first - 1]) + t * (std::log((double) rows_list[first]) - std::log((double) rows_list[first - 1])));
+    }
+    // clear: the ratio falls with the rows (within 5%) and the samples bracketing the crossover are at least 5% away from 1
+    bool mono = true;
+    for (int i = 1; i < 5; ++i) if (ratio[i] > ratio[i - 1] * 1.05) mono = false;
+    res.confident = mono && (first < 0 ? ratio[4] > 1.05 : first == 0 ? ratio[0] < 0.95 : (ratio[first - 1] > 1.05 && ratio[first] < 0.95));
+    res.measured = true;
+    std::fprintf(stderr, "strata: int8 experts, measured here (%s): us per expert at 16/32/64/128/256 rows, int8 %.1f/%.1f/%.1f/%.1f/%.1f, FP16 %.1f/%.1f/%.1f/%.1f/%.1f -> crossover %.0f rows per expert (%s)\n",
+                 key.c_str(), t8[0], t8[1], t8[2], t8[3], t8[4], t16[0], t16[1], t16[2], t16[3], t16[4], res.rows, res.confident ? "clear" : "not clear");
+    i8_cache_write(key, res);
+    return res;
+}
+}  // namespace
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
@@ -1292,7 +1513,9 @@ void Prefill::release() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    impl_->copy = nullptr;
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
+    impl_->kv_copy = nullptr;
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
@@ -1495,6 +1718,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     cudaGetDevice(&m.device);
+    if (static bool said_i8 = false; !said_i8 && i8_mode(m.cs) != 0) {
+        said_i8 = true;
+        std::fprintf(stderr, "strata: int8 prompt experts are on (%s); STRATA_PREFILL_MMQ=0 turns them off\n",
+                     i8_env() == nullptr ? "Battlemage default, auto" : "STRATA_PREFILL_MMQ set");
+    }
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
@@ -3963,9 +4191,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
-                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                        // SYCL: the scores as oneMKL FP32 GEMM tiles (pooled keys x the batch's indexer queries) and a relu-sum
+                        // (qsa_block_scores_reduce); FP32, another summation order than the warp kernel (not bitwise).  The tile
+                        // lives in the attention scratch, free until this layer's attention.  Default: a Battlemage card, from
+                        // STRATA_SELECT_GEMM_MIN blocks (2048; +19% to +28% prompt at 100K-128K on 2x Arc Pro B65, upstream);
+                        // STRATA_SELECT_GEMM=0 the warp kernel always, =1 the GEMM on every card.
+                        static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
+                        static const int64_t sel_gemm_min = [] { const char* v = std::getenv("STRATA_SELECT_GEMM_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 2048; }();
+                        const bool sel_gemm = sel_gemm_mode > 0 || (sel_gemm_mode < 0 && active >= sel_gemm_min &&
+                                                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage);
+                        const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
+                            strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
+                        bool sel_done = false;
+                        if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 && sel_tile >= 256) {
+                            try {
+                                for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
+                                    const int64_t nbk = std::min<int64_t>(sel_tile, active - b0);
+                                    oneapi::mkl::blas::column_major::gemm(*m.cs, oneapi::mkl::transpose::trans,
+                                                                          oneapi::mkl::transpose::nontrans, nbk, nb * 4, 128,
+                                                                          1.0f, st.idx_pooled + b0 * 128, 128,
+                                                                          m.q_idx + t0 * 512, 128, 0.0f, m.attn_scratch, sel_tile);
+                                    strata::kernels::qsa_block_scores_reduce(m.attn_scratch, sel_tile, b0, nbk, st.idx_dead,
+                                                                             m.q_idx + t0 * 512, steps0, nb, m.max_blocks,
+                                                                             m.sel_scores, m.cs);
+                                }
+                                sel_done = true;
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt block selection on oneMKL GEMM tiles (STRATA_SELECT_GEMM)\n"); }
+                            } catch (const std::exception& ex) {
+                                static bool said = false;
+                                if (!said) std::fprintf(stderr, "prefill: the GEMM block scores failed (%s); the warp kernel instead\n", ex.what());
+                                said = true;
+                            }
+                        }
+                        if (!sel_done && (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active))
+                                                                             m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
@@ -4076,6 +4337,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                             m.attn, T, m.cs))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
+                            // SYCL: the scores one work-item per cell (qsa_prompt_attn_percell, 128-cell chunks; FP32, not bitwise
+                            // with the warp kernel), reached when the ESIMD kernel refused the pools.  Default on a Battlemage
+                            // card; STRATA_ATTN_PERCELL=0 the warp kernel, =1 every card.
+                            static const int percell_env = [] { const char* v = std::getenv("STRATA_ATTN_PERCELL"); return v ? std::atoi(v) : -1; }();
+                            if (percell_env > 0 || (percell_env < 0 &&
+                                    strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage)) {
+                                static bool told = false;
+                                if (!told) { told = true; std::fprintf(stderr, "strata: prompt attention on the per-cell kernel (STRATA_ATTN_PERCELL)\n"); }
+                                strata::kernels::qsa_prompt_attn_percell(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                                         m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
+                                                                         s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                continue;
+                            }
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
@@ -5221,7 +5495,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int gt = lay.fmt[(size_t) l].gu_type, dt = lay.fmt[(size_t) l].d_type;
                             return (gt == 18 || gt == 21 || gt == 22 || gt == 23) && (dt == 20 || dt == 42);
                         };
-                        const bool xmx2 = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();
+                        const bool xmx2_only = strata::prefill::xmx::mode() == 2 && stream_all && !use_mmq && !latent && xmx2_fmt();
+                        // the fused int8 DPAS products (IQ3_S gate/up, IQ4_NL down, the 640 x 2560 expert), the same held group of
+                        // staged experts as above; only where the XMX=2 walk would run (streamed walk, no MMQ / latent layer, no tail)
+                        const int i8m = i8_mode(m.cs);
+                        const bool i8on = !xmx2_only && i8m != 0 && stream_all && !use_mmq && !latent && lay.native &&
+                                          !lay.fmt[(size_t) l].tail_off &&
+                                          (lay.fmt[(size_t) l].gu_type == 21 || lay.fmt[(size_t) l].gu_type == 18 || lay.fmt[(size_t) l].gu_type == 22) &&
+                                          (lay.fmt[(size_t) l].d_type == 20 || lay.fmt[(size_t) l].d_type == 42) &&
+                                          lay.fmt[(size_t) l].n_ff == 640 && lay.fmt[(size_t) l].n_embd == 2560 &&
+                                          strata::prefill::i8::available(m.cs);
+                        const bool xmx2 = xmx2_only || i8on;
+                        if (i8_env() != nullptr && i8m != 0 && lay.native) {
+                            static std::set<std::tuple<int, int, int, int, int>> said_fmt;
+                            const auto& ff = lay.fmt[(size_t) l];
+                            if (said_fmt.insert({ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, (int) i8on}).second)
+                                std::fprintf(stderr, "strata: layer %lld experts gate/up type %d, down type %d, n_ff %d, n_embd %d -> int8 path %s\n",
+                                             (long long) l, ff.gu_type, ff.d_type, (int) ff.n_ff, (int) ff.n_embd, i8on ? "yes" : "no");
+                        }
                         if (strata::prefill::xmx::mode() == 2 && !xmx2) {
                             static bool said = false;
                             if (!said) {
@@ -5241,13 +5532,86 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         int64_t xg_r0 = 0;
                         auto xflush = [&]() {
                             if (xg_n == 0) return;
+                            const auto& f = lay.fmt[(size_t) l];
+                            int64_t nr = 0;
+                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
+                            if (i8on) {
+                                // STRATA_PREFILL_MMQ=1: always; =auto: while the group's mean rows per expert are under the crossover
+                                // measured on this GPU (i8_calibrate); a group above it takes the FP16 chain below
+                                bool done8 = false;
+                                try {
+                                bool use_i8 = true;
+                                if (i8m == 2) {
+                                    static std::map<std::tuple<const void*, int, int>, I8Cross> xover;   // per queue (a layer split has a card per queue)
+                                    auto it = xover.find({(const void*) m.cs, f.gu_type, f.d_type});
+                                    if (it == xover.end()) it = xover.emplace(std::make_tuple((const void*) m.cs, f.gu_type, f.d_type), i8_calibrate(m, f)).first;
+                                    use_i8 = (double) nr / xg_n < it->second.rows;
+                                    static long groups_i8 = 0, groups_fp = 0;
+                                    (use_i8 ? groups_i8 : groups_fp) += 1;
+                                    if (static bool said_n = false; !said_n && groups_i8 + groups_fp >= 500) {
+                                        said_n = true;
+                                        std::fprintf(stderr, "strata: int8 experts (auto): %ld groups took the int8 chain, %ld the FP16 chain\n", groups_i8, groups_fp);
+                                    }
+                                }
+                                if (use_i8) {
+                                    if (static bool said = false; !said) {
+                                        said = true;
+                                        std::fprintf(stderr, "strata: prompt experts on the fused int8 DPAS products (STRATA_PREFILL_MMQ=%s)\n",
+                                                     i8m == 2 ? "auto" : "1");
+                                    }
+                                    namespace i8 = strata::prefill::i8;
+                                    i8::Layout lo8;
+                                    i8::make_layout(lo8, xg_c, xg_n);
+                                    i8::Workspace ws8;
+                                    pt.mark(kPfGemmGU, cs);
+                                    if (i8::workspace(lo8, (int) N, f.n_ff, ws8, m.cs)) {
+                                        i8::quantize_rows(m.Xs + xg_r0 * N, lo8, (int) N, ws8.xq, ws8.dx, m.cs);
+                                        if (i8::gate_up(f.gu_type, xg_g, f.up_off, f.n_ff, lo8, (int) N, ws8.xq, ws8.dx, m.GU + xg_r0 * 1280, m.cs)) {
+                                            i8::swiglu_quantize(m.GU + xg_r0 * 1280, lo8, f.n_ff, ws8.hq, ws8.dh, m.cs);
+                                            pt.mark(kPfGemmD, cs);
+                                            done8 = i8::down(f.d_type, xg_g, f.down_off, (int) N, lo8, f.n_ff, ws8.hq, ws8.dh, m.Dm + xg_r0 * N, m.cs);
+                                        }
+                                    }
+                                    if (!done8) {
+                                        if (static bool said_f = false; !said_f) {
+                                            said_f = true;
+                                            std::fprintf(stderr, "strata: the int8 expert products could not run (layer %lld, no workspace or a format they do not handle): the FP16 chain is used\n", (long long) l);
+                                        }
+                                    }
+                                }
+                                } catch (const std::exception& ex) {   // the kernels are not in this binary for this device, or a launch failed: the FP16 chain, for good
+                                    done8 = false;
+                                    if (!g_i8_failed.exchange(true))
+                                        std::fprintf(stderr, "strata: the int8 expert kernels failed to launch (%s): the FP16 expert chain is used from here\n", ex.what());
+                                }
+                                if (!done8) {   // the FP16 chain: dequantize, two oneMKL GEMMs, SwiGLU, per expert
+                                    int64_t o = xg_r0;
+                                    for (int i = 0; i < xg_n; ++i) {
+                                        const int qd = i % DQ;
+                                        pt.mark(kPfDequant, cs);
+                                        strata::kernels::iq_dequant_expert_f16(f.gu_type, f.d_type, xg_g[i], xg_u[i], xg_d[i], f.n_ff, f.n_embd,
+                                                                               m.dq_gu[qd], m.dq_d[qd], m.cs);
+                                        pt.mark(kPfGemmGU, cs);
+                                        m.gemm.f16(m.Xs + o * N, m.dq_gu[qd], m.GU + o * 1280, xg_c[i], 1280, N);
+                                        swiglu_interleaved(m.GU + o * 1280, m.Hh + o * 640, xg_c[i], m.cs);
+                                        pt.mark(kPfGemmD, cs);
+                                        m.gemm.f16(m.Hh + o * 640, m.dq_d[qd], m.Dm + o * N, xg_c[i], N, 640);
+                                        o += xg_c[i];
+                                    }
+                                }
+                                if (xg_ns > 0) {
+                                    const int rel = xg_slots[xg_ns - 1];
+                                    cudaEventRecord(m.used[rel], m.cs);
+                                    for (int i = 0; i < xg_ns; ++i) m.used_of[xg_slots[i]] = rel;
+                                }
+                                xg_n = 0;
+                                xg_ns = 0;
+                                return;
+                            }
                             if (static bool said = false; !said) {
                                 said = true;
                                 std::fprintf(stderr, "strata: prompt experts on the fused grouped XMX (STRATA_PF_XMX=2)\n");
                             }
-                            const auto& f = lay.fmt[(size_t) l];
-                            int64_t nr = 0;
-                            for (int i = 0; i < xg_n; ++i) nr += xg_c[i];
                             // measured (xmx_group_parity, 16 experts): the fused launch wins below ~200 rows per
                             // expert, dequantize + oneMKL above (gate/up 0.67-0.76x at 320); STRATA_PF_XMX_ROWS moves it
                             static const int xg_max = [] {

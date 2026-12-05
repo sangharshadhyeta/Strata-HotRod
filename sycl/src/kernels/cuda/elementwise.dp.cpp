@@ -6,6 +6,7 @@
 #include "strata/sycl_doorbell.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/core/window_wait.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -383,10 +384,15 @@ __dpct_inline__ void doorbell_ring_kernel(uint32_t *seq) {
 #endif
 }
 
+struct DoorbellLoad { uint32_t operator()(const volatile uint32_t* p) const { return strata::sys_load(p); } };
+struct DoorbellStore { void operator()(volatile uint32_t* p, uint32_t v) const { strata::sys_store(p, v); } };
+struct DoorbellPause { void operator()() const { strata_spin_pause(); } };
 __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
-                                          const volatile uint32_t *seq, uint32_t spin_max) {
+                                          const volatile uint32_t *seq, uint32_t spin_max, volatile uint32_t *rec) {
     const uint32_t want = strata::sys_load(seq);
-    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) != want; ++spin) strata_spin_pause();
+    // a wait that runs out writes the session's record (strata/core/window_wait.hpp): the host then fails the token
+    strata::core::bounded_wait(flag, spin_max, rec, strata::core::kWaitDoorbell, want, DoorbellLoad{}, DoorbellStore{},
+                               DoorbellPause{}, [want](uint32_t v) { return v == want; });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions
@@ -396,6 +402,9 @@ __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
+    doorbell_wait(d_flag, d_seq, stream, nullptr);
+}
+void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream, uint32_t* rec) {
     if (d_flag == nullptr || d_seq == nullptr) return;
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
@@ -406,7 +415,7 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
             ->parallel_for<dpct_kernel_name<class doorbell_wait_kernel_387b80>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    doorbell_wait_kernel(d_flag, d_seq, spin_max);
+                    doorbell_wait_kernel(d_flag, d_seq, spin_max, rec);
                 });
     }
     check_launch("doorbell_wait");
@@ -547,6 +556,13 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     if (rows <= 0) return;
     // SYCL port: not folded into one kernel - the backend's wait (its per-device spin bound), then the rows copy
     wait_flag_ge(flag, value, stream);
+    copy_rows_from_mapped(dst, src, rows, width, hit_rows, count, stream);
+}
+void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream, uint32_t* rec,
+                                 uint32_t site) {
+    if (rows <= 0) return;
+    wait_flag_ge(flag, value, stream, rec, site);   // the same wait with the window's wait record
     copy_rows_from_mapped(dst, src, rows, width, hit_rows, count, stream);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {

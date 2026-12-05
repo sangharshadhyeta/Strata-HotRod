@@ -69,10 +69,17 @@ Added after that run, also not yet run on an Intel card:
 - One change per pull request, with the card, the model file, prompt and decode tokens/s before and after, and whether
   the answers to a few checkable questions were right.
 
+Added by the prompt-reading port (docs/INTEL-PROMPT-PORT.md), compiled (the `strata` target links), not run on an Intel GPU:
+
+- prompt attention on the int8 DPAS (ESIMD), Battlemage, default on (`STRATA_PROMPT_ATTN_ESIMD=0` off; build option `STRATA_SYCL_I8_ESIMD`)
+- lane-cell score phase for prompt batches, Battlemage default (`STRATA_ATTN_LANECELL=0/1`)
+- QSA block scores as oneMKL GEMM tiles from 2048 blocks, Battlemage default (`STRATA_SELECT_GEMM=0/1`, `STRATA_SELECT_GEMM_MIN`)
+- per-cell prompt attention fallback, Battlemage default (`STRATA_ATTN_PERCELL=0/1`)
+- `STRATA_INTEL_GEN=battlemage|alchemist|unknown`, Xe3 taken as Battlemage
+- the fused int8 DPAS expert products, auto on Battlemage (`STRATA_PREFILL_MMQ=0` off); runs in the streamed XMX=2 walk only
+- a GPU wait on the host that runs out fails its window instead of using stale expert rows (always on)
+
 Open work:
 
-- upstream PR #6567 (grouped and paired expert prompt paths): its window and grouped paths take IQ2_XXS, IQ2_S or
-  IQ1_M gate/up weights only, so IQ3_S files gain little; not ported
-- the rest of upstream's Intel prompt work since 16 Oct (this port starts there); stock Strata 0.2.20 read a 120K
-  prompt faster than this branch on the B50
+- upstream PR #6567 (needs a sycl-tla checkout; IQ2 gate/up only) and the rest are listed in docs/INTEL-PROMPT-PORT.md as not ported
 - measuring the stand-ins and the learning on Intel; the opt-in switches above

@@ -18,6 +18,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+#include "strata/core/window_wait.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 
@@ -2790,9 +2791,15 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 }
 
 namespace {
+// The device side of strata/core/window_wait.hpp: uncached system loads and stores of mapped host memory.
+struct WaitLoad { uint32_t operator()(const volatile uint32_t* p) const { return strata::sys_load(p); } };
+struct WaitStore { void operator()(volatile uint32_t* p, uint32_t v) const { strata::sys_store(p, v); } };
+struct WaitPause { void operator()() const { strata_spin_pause(); } };
 __dpct_inline__ void wait_flag_ge_kernel(const volatile uint32_t *flag,
-                                         uint32_t value, uint32_t spin_max) {
-    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+                                         uint32_t value, uint32_t spin_max, volatile uint32_t *rec, uint32_t site) {
+    // a wait that runs out writes this verifier's record (window_wait.hpp): the host then discards the window
+    strata::core::bounded_wait(flag, spin_max, rec, site, value, WaitLoad{}, WaitStore{}, WaitPause{},
+                               [value](uint32_t v) { return v >= value; });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions
@@ -2905,9 +2912,10 @@ handoff_publish_kernel(float *dst, const float *__restrict__ a, int64_t na,
 __dpct_inline__ void
 wait_flag_ge_stamped_kernel(const volatile uint32_t *flag, uint32_t value,
                             volatile unsigned long long *t_in,
-                            volatile unsigned long long *t_out, uint32_t spin_max) {
+                            volatile unsigned long long *t_out, uint32_t spin_max, volatile uint32_t *rec, uint32_t site) {
     if (t_in != nullptr) *t_in = strata_now_ns();
-    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+    strata::core::bounded_wait(flag, spin_max, rec, site, value, WaitLoad{}, WaitStore{}, WaitPause{},
+                               [value](uint32_t v) { return v >= value; });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions
@@ -3216,9 +3224,11 @@ auto &s_id = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[128]>(
 }
 __dpct_inline__ void wait_flag_ge_or_kernel(const volatile uint32_t *flag,
                                             uint32_t value,
-                                            const volatile uint32_t *skip, uint32_t spin_max) {
+                                            const volatile uint32_t *skip, uint32_t spin_max,
+                                            volatile uint32_t *rec, uint32_t site) {
     if (strata::sys_load(skip) == value) return;
-    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+    strata::core::bounded_wait(flag, spin_max, rec, site, value, WaitLoad{}, WaitStore{}, WaitPause{},
+                               [value](uint32_t v) { return v >= value; });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions
@@ -3300,6 +3310,9 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
+    wait_flag_ge_or(flag, value, skip, stream, nullptr, 0);
+}
+void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3310,7 +3323,7 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
                 dpct_kernel_name<class wait_flag_ge_or_kernel_79c4e3>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    wait_flag_ge_or_kernel(flag, value, skip, spin_max);
+                    wait_flag_ge_or_kernel(flag, value, skip, spin_max, rec, site);
                 });
     }
     check("wait_flag_ge_or");
@@ -3362,10 +3375,12 @@ namespace {
 __dpct_inline__ void wait_copy_i32_kernel(const volatile uint32_t *flag,
                                           uint32_t value,
                                           int32_t *__restrict__ dst,
-                                          const volatile int32_t *src, int n, uint32_t spin_max) {
+                                          const volatile int32_t *src, int n, uint32_t spin_max,
+                                          volatile uint32_t *rec, uint32_t site) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (item_ct1.get_local_id(2) == 0) {
-        for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) < value; ++spin) strata_spin_pause();
+        strata::core::bounded_wait(flag, spin_max, rec, site, value, WaitLoad{}, WaitStore{}, WaitPause{},
+                                   [value](uint32_t v) { return v >= value; });
         /*
         DPCT1078: Consider replacing memory_order::acq_rel with
         memory_order::seq_cst for correctness if strong memory order
@@ -3382,6 +3397,10 @@ __dpct_inline__ void wait_copy_i32_kernel(const volatile uint32_t *flag,
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
+    wait_copy_i32_from_mapped(flag, value, dst, src, n, stream, nullptr, 0);
+}
+void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
+                               void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3392,13 +3411,16 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
                 sycl::nd_range<3>(sycl::range(1, 1, 128),
                                   sycl::range(1, 1, 128)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    wait_copy_i32_kernel(flag, value, dst, src, (int)n, spin_max);
+                    wait_copy_i32_kernel(flag, value, dst, src, (int)n, spin_max, rec, site);
                 });
     }
     check("wait_copy_i32_from_mapped");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
+    wait_flag_ge(flag, value, stream, nullptr, 0);
+}
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3408,7 +3430,7 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
             ->parallel_for<dpct_kernel_name<class wait_flag_ge_kernel_380018>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    wait_flag_ge_kernel(flag, value, spin_max);
+                    wait_flag_ge_kernel(flag, value, spin_max, rec, site);
                 });
     }
     check("wait_flag_ge");
@@ -3416,6 +3438,10 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream) {
+    wait_flag_ge_stamped(flag, value, t_in, t_out, stream, nullptr, 0);
+}
+void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
+                          void* stream, uint32_t* rec, uint32_t site) {
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3426,7 +3452,7 @@ void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long lo
                 dpct_kernel_name<class wait_flag_ge_stamped_kernel_f562f5>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    wait_flag_ge_stamped_kernel(flag, value, t_in, t_out, spin_max);
+                    wait_flag_ge_stamped_kernel(flag, value, t_in, t_out, spin_max, rec, site);
                 });
     }
     check("wait_flag_ge_stamped");
