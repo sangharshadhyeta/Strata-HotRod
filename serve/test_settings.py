@@ -252,6 +252,17 @@ class Reload(test_parallel.FakeEngineCase):
         self.assertEqual(self.post()[0], 200)
         self.assertEqual(self.engine.spawn[1][self.engine.spawn[1].index("--batch") + 1], "3")
 
+    def test_a_change_saved_during_the_reload_still_asks_for_one(self):
+        import serve.server as server
+        real_restart = self.engine.restart
+
+        def restart_while_the_file_changes():
+            self.write({"exe": "fake-strata", "args": ["--max-context", "4096"], "parallel": 4})
+            real_restart()
+        with mock.patch.object(self.engine, "restart", restart_while_the_file_changes):
+            self.assertEqual(self.post()[0], 200)
+        self.assertNotEqual(self.svc.reload_applied, server.reload_state_of(self.cfg))
+
     def test_busy_is_refused_with_409_and_nothing_changes(self):
         before = self.engine.spawn
         self.assertTrue(self.svc.fifo.acquire(timeout=5))            # a request holds the engine
@@ -293,6 +304,22 @@ class Reload(test_parallel.FakeEngineCase):
     def get(self, path):
         with urllib.request.urlopen(self.base + path, timeout=30) as r:
             return json.loads(r.read().decode())
+
+
+class ReloadNeeded(unittest.TestCase):
+    def test_a_typed_default_number_is_the_default(self):
+        cfg = {"args": ["--pack", "/p"], "client_timeout_s": 90.0}
+        new, changed = runconfig.apply(cfg, {"client_timeout_s": 60})
+        self.assertEqual(changed, ["client_timeout_s"])
+        self.assertNotIn("client_timeout_s", new)
+
+    def test_reload_is_asked_for_only_after_a_change_it_applies(self):
+        cfg = {"args": ["--pack", "/p"]}
+        started = runconfig.reload_state(cfg)
+        self.assertEqual(runconfig.reload_state(dict(cfg, aliases=["x"])), started)        # needs a full restart, not Reload
+        self.assertNotEqual(runconfig.reload_state(dict(cfg, parallel=2)), started)
+        changed, _ = runconfig.apply(dict(cfg, parallel=2), {"parallel": None})
+        self.assertEqual(runconfig.reload_state(changed), started)                          # set back: nothing to apply
 
 
 class SpawnFromFile(unittest.TestCase):

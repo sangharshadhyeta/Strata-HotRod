@@ -285,9 +285,23 @@ body { background: var(--st-bg); }
 .eng-key:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 3px; }
 .eng-key:disabled, .eng-key[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 /* the Reload key: a momentary push key under its own nameplate; its message sits beside it */
-.eng-reload-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--st-s-3); max-width: 100%; }
+.eng-reload-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--st-s-3); max-width: 100%; }
+.cfg-form > .eng-reload-row { grid-column: span 2; align-self: center; }
+@media (max-width: 720px) { .cfg-form > .eng-reload-row { grid-column: 1 / -1; } }
 .eng-key--reload { min-width: 120px; }
 .eng-key--reload .eng-key__face { min-height: 40px; }
+/* needed: blinking red; working: red and pressed (aria-pressed); done: green; idle and done are disabled */
+.eng-key--reload[data-state="needed"] .eng-key__face { animation: eng-blink 1s steps(1, end) infinite; }
+@keyframes eng-blink {
+  0% { background: linear-gradient(180deg, #e5383b 0%, #b3141a 100%); color: #fff; }
+  50% { background: linear-gradient(180deg, #ffffff 0%, #e9e4d6 100%); color: #b3141a; }
+}
+.eng-key--reload[data-state="done"] .eng-key__face { background: linear-gradient(180deg, #3fae5a 0%, #1f7a36 100%); color: #fff; }
+.eng-key.eng-key--reload[data-state="done"] { opacity: 1; cursor: default; }
+.eng-key.eng-key--reload[data-state="working"] { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .eng-key--reload[data-state="needed"] .eng-key__face { animation: none; background: linear-gradient(180deg, #e5383b 0%, #b3141a 100%); color: #fff; }
+}
 .eng-reload-row #eng-msg { min-width: 0; overflow-wrap: anywhere; }
 .eng-num { display: flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; }
 .eng-num__in { width: 84px; max-width: 100%; height: 36px; min-width: 0; font: 400 16px var(--st-font-mono); }

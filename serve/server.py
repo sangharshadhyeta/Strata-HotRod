@@ -3613,6 +3613,14 @@ def engine_args(cfg: dict) -> list[str]:
     return learned_profile_args(cfg, args)
 
 
+def reload_state_of(path) -> dict | None:
+    """runconfig.reload_state of the file (None: it cannot be read, and then no reload is asked for)."""
+    try:
+        return runconfig.reload_state(runconfig.load(path))
+    except (OSError, ValueError):
+        return None
+
+
 def engine_spawn_from_config(path, *, tok, offline: bool = False, overrides: dict | None = None) -> dict:
     """The engine's start (POST /reload): the run config file read again and built the way main() builds it at start, the
     same steps in the same order, with the command-line overrides the server was started with (`overrides`).  Returns
@@ -5451,6 +5459,7 @@ class Service:
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
                     return "busy"
+            applied = reload_state_of(self.config_path)    # what this reload reads: a change saved during it still counts
             new = build()
             old = (self.engine.spawn, self.engine.silence_s)
             self.engine.spawn = new["spawn"]
@@ -5463,6 +5472,7 @@ class Service:
                     raise ReloadFailed(str(e) or type(e).__name__) from e
             self.requested_slots = new["requested"]
             CLIENT_DEAD_S, CLIENT_TIMEOUT_S = new["dead_s"], new["timeout_s"]
+            self.reload_applied = applied
             print("[strata] the engine reloaded with the saved run config"
                   + (" (it is unloaded: the next request starts it)" if getattr(self.engine, "unloaded", False) else ""), flush=True)
             return "reloaded"
@@ -8655,7 +8665,11 @@ def make_handler(svc: Service):
             except (OSError, ValueError) as e:
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be read: {e}"}})
                 return
-            self._json(200, runconfig.view(cfg, svc.config_path))
+            self._json(200, {**runconfig.view(cfg, svc.config_path), "reload_needed": self._reload_needed(cfg)})
+
+        def _reload_needed(self, cfg) -> bool:
+            applied = getattr(svc, "reload_applied", None)
+            return applied is not None and runconfig.reload_state(cfg) != applied
 
         def _config_post(self):
             """#564: change a few documented keys of the run config - JSON from Strata's own page only, as
@@ -8682,7 +8696,8 @@ def make_handler(svc: Service):
             if changed:
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
                       f"(the earlier file: {bak.name}); used from the next start", flush=True)
-            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed})
+            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed,
+                             "reload_needed": self._reload_needed(new)})
 
         def _reload(self):
             """POST /reload (the About page's Reload button): the engine starts again with the saved run config.  409 while a
@@ -10435,6 +10450,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
+        svc.reload_applied = reload_state_of(a.config)
         # POST /reload builds the engine's start again from the file: the command-line options given at the start count again
         svc.reload_overrides = {"offline": a.offline, "parallel": a.parallel, "batch_groups": a.batch_groups,
                                 "batch_telemetry": a.batch_telemetry, "multi": a.replicas is not None or a.split_serve is not None,

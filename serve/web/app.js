@@ -1001,6 +1001,7 @@ async function loadConfig() {
   const c = await r.json();
   cfgKeys = c.keys || [];
   renderSwitches(c.file || "", c.switches || []);
+  setReloadNeeded(c.reload_needed);
   $("cfg-file").textContent = c.file || "";
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
@@ -1039,9 +1040,10 @@ function toggleOn(s) { return sameValue(s.value ?? s.default, s.options[0][0]); 
 // follows for every setting.  Three or more choices are a rotary selector.  The key is lit when the other choice is in use.
 function isPushKey(s) { return s.kind === "toggle" || rotaryPositions(s).length === 2; }
 function keyOn(s) { return s.kind === "toggle" ? toggleOn(s) : s.value != null; }
-function pushKeyWord(s) {                              // the key's face: the other choice (a count's label, or "Custom" for a free number)
-  if (s.kind === "number") return "Custom";
-  return s.options[0][1];
+function pushKeyWord(s) {                              // the key's face says the state it is in
+  if (s.kind === "number") return keyOn(s) ? "Custom" : "Default";
+  if (keyOn(s)) return s.options[0][1];
+  return s.kind === "count" ? s.options[0][1].replace(String(s.options[0][0]), String(s.default)) : "Default";
 }
 function numField(si, s) {
   return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="number" step="any" ` +
@@ -1110,7 +1112,9 @@ function renderSwitches(file, list) {
     else if (active.classList.contains("eng-num__in")) refocus = `#${active.id}`;
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
+  const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
   $("eng-list").innerHTML = list.map((s, si) => engItem(s, si)).join("");
+  $("eng-list").appendChild(reloadRow);                            // the next free place: right of the last setting
   list.forEach((s, si) => { if (!isPushKey(s)) mountRotary(si, s); });
   if (refocus) {
     const again = $("eng-list").querySelector(refocus);
@@ -1185,26 +1189,39 @@ $("eng-list").addEventListener("keydown", (ev) => {
 // the Reload key is a momentary push key: it is lit (red, pressed in) while the engine restarts, and back to white after.  It looks
 // dimmed (aria-disabled) while a request runs or waits, when the server would refuse with 409 anyway.
 let reloading = false;
+let reloadNeeded = false, reloadDone = false;     // from GET /config; "done" until the next change that needs a reload
+function setReloadNeeded(needed) {
+  reloadNeeded = !!needed;
+  if (reloadNeeded) reloadDone = false;
+  syncReloadKey();
+}
 function syncReloadKey(live) {
   const btn = $("eng-reload");
   if (!btn) return;
   const blocked = !reloading && (pageBusy() || turnBlocksUnload(live || (lastMetrics && lastMetrics.live) || {}));
-  btn.setAttribute("aria-disabled", blocked ? "true" : "false");
-  btn.title = blocked ? "A request is running or waiting: reload when it is done" : "Restart the engine with the saved settings";
+  const state = reloading ? "working" : reloadNeeded ? "needed" : reloadDone ? "done" : "idle";
+  btn.dataset.state = state;
+  btn.setAttribute("aria-disabled", state === "idle" || state === "done" || (state === "needed" && blocked) ? "true" : "false");
+  btn.title = state === "working" ? "Restarting the engine" : state === "done" ? "The engine runs with the saved settings"
+    : state === "idle" ? "Nothing to reload"
+    : blocked ? "A request is running or waiting: reload when it is done" : "Restart the engine with the saved settings";
 }
 document.addEventListener("strata:metrics", (e) => syncReloadKey(e.detail && e.detail.live));
 $("eng-reload").addEventListener("click", async () => {
   const btn = $("eng-reload");
   if (reloading) return;
-  if (btn.getAttribute("aria-disabled") === "true") { engMsg("A request is running or waiting: reload when it is done."); return; }
+  if (btn.getAttribute("aria-disabled") === "true") { engMsg(btn.title + "."); return; }
   reloading = true;
   btn.setAttribute("aria-pressed", "true");
+  syncReloadKey();
   engMsg("Restarting the engine with the saved settings (a minute or two) ...");
   try {
     const r = await fetch("reload", {method: "POST", headers: headers(true), body: "{}"});
     const b = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     engMsg("The engine restarted with the saved settings.");
+    reloadNeeded = false;
+    reloadDone = true;
     loadConfig();
   } catch (e) {
     engMsg("");

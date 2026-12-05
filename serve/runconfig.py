@@ -149,6 +149,18 @@ def value_of(cfg: dict, key: str):
     return cfg.get(key)
 
 
+def reload_state(cfg: dict) -> dict:
+    """The values POST /reload applies, as this config has them (a default written out counts as not set).  The page's
+    Reload key is active when the saved file's differ from those the engine was started with."""
+    keys = set(RELOAD_KEYS) | {k for k, s in SWITCHES.items() if s["restart"] == "reload" and applies(k, cfg)}
+    out = {}
+    for k in sorted(keys):
+        if k in SPEC:
+            v = value_of(cfg, k)
+            out[k] = None if k in SWITCHES and v == SWITCHES[k]["default"] else v
+    return out
+
+
 def view(cfg: dict, path: str | Path) -> dict:
     """GET /config: the editable keys with their values (None: not set, the default applies)."""
     out = []
@@ -243,6 +255,9 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    for k, v in checked.items():                       # a number typed that is the default: the key is taken out
+        if k in SWITCHES and SWITCHES[k]["kind"] == "number" and v is not None and v == SWITCHES[k]["default"]:
+            checked[k] = None
     new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
