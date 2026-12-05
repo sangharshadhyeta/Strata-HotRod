@@ -1464,8 +1464,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // token and one after it: the next turn re-renders this one, and shares its start up to one of them
         const size_t total = r.ids.size();
         size_t done = from, next_pp = from + 64;
+        // the time the slots' windows took while this read waited (--batch): left out of the PP lines' milliseconds, which are the
+        // read's own - with it in, the prompt speed fell during a slot's turn and recovered after it (spikes on the Monitor)
+        double paused_ms = 0;
         m.set_progress([&](int64_t d) {   // (a run of chunks: each one through every layer)
-            const double ms = now_ms() - t0;
+            const double ms = now_ms() - t0 - paused_ms;
             std::printf("PP %zu %zu %.1f %.1f %zu\n", done + (size_t) d, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (done + (size_t) d - from) / ms : 0.0, from);
             std::fflush(stdout);
@@ -1518,6 +1521,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const double td = now_ms();
                 while ((bs[0].active || bs[1].active) && now_ms() - td < cap_ms) timed_window(false);
                 m.select_slot(req_state);   // (the windows selected the slots' states: the read's own again)
+                paused_ms += now_ms() - td;
                 const bool still = bs[0].active || bs[1].active;
                 std::fprintf(stderr, "ds4 batch: the slots ran %.1f s before the read%s\n", (now_ms() - td) / 1000.0,
                              still ? " (the cap: the read goes now, the slots wait)" : " (they are done)");
@@ -1585,7 +1589,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             done += n;
             if (ok && pin_at != 0 && done == pin_at) m.checkpoint(3);
             if (ok && (done >= next_pp || done == total)) {
-                const double ms = now_ms() - t0;
+                const double ms = now_ms() - t0 - paused_ms;
                 std::printf("PP %zu %zu %.1f %.1f %zu\n", done, r.ids.size(), ms,
                             ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from);
                 std::fflush(stdout);
@@ -1603,6 +1607,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 if (windows_between && (bs[0].active || bs[1].active)) {
                     const double tw = timed_window(true);
+                    paused_ms += tw;
                     if (slots_piece && t_feed + tw > 0) pf_beside.add((double) n / (t_feed + tw));   // (the read's speed with the windows between its pieces)
                     m.select_slot(req_state);   // (the window selected the slots' states: the read's own again)
                 }
