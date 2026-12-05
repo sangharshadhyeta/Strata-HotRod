@@ -628,6 +628,8 @@ Intel Arc testing of this fork is community work, since the author has no Intel 
 [TawusGames](https://github.com/TawusGames) reported the SYCL link error and benchmarked and debugged it on an Arc B580
 ([#13](https://github.com/sangharshadhyeta/Strata-HotRod/issues/13); details in
 [docs/INTEL_ARC.md](docs/INTEL_ARC.md#hotrod-results-from-the-community)).
+[mpisat](https://github.com/mpisat) benchmarked this fork on an RTX 3060 and carried the Arc Pro B50 testing through
+the SYCL fixes and the prompt-reading port ([#7](https://github.com/sangharshadhyeta/Strata-HotRod/issues/7)).
 
 </div>
 
