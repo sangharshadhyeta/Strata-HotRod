@@ -1041,13 +1041,14 @@ function toggleOn(s) { return sameValue(s.value ?? s.default, s.options[0][0]); 
 function isPushKey(s) { return s.kind === "toggle" || rotaryPositions(s).length === 2; }
 function keyOn(s) { return s.kind === "toggle" ? toggleOn(s) : s.value != null; }
 function pushKeyWord(s) {                              // the key's face says the state it is in
-  if (s.kind === "number") return keyOn(s) ? "Custom" : "Default";
+  if (isFree(s)) return keyOn(s) ? "Custom" : "Default";
   if (keyOn(s)) return s.options[0][1];
   return s.kind === "count" ? s.options[0][1].replace(String(s.options[0][0]), String(s.default)) : "Default";
 }
+function isFree(s) { return s.kind === "number" || s.kind === "text"; }
 function numField(si, s) {
-  return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="number" step="any" ` +
-    `value="${esc(s.value ?? s.default)}" aria-label="${esc(s.key)} in seconds"><span class="muted small">s</span>` +
+  return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
+    `value="${esc(String(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">${s.title ? "" : '<span class="muted small">s</span>'}` +
     `<button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`;
 }
 // the push key: lit (in use) it returns the default; white it takes the other choice (a free number: the field takes the value)
@@ -1056,13 +1057,13 @@ function pressKey(si) {
   if (!s) return;
   if (s.kind === "toggle") return flipToggle(si);
   if (keyOn(s)) return chooseSwitch(si, null, "the default");
-  if (s.kind === "number") { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
+  if (isFree(s)) { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
   const [v, label] = s.options[0];
   chooseSwitch(si, v, label);
 }
 // the detents of a rotary selector: [value, label]; value null is the default
 function rotaryPositions(s) {
-  if (s.kind === "number") {
+  if (isFree(s)) {
     const p = [[null, "Default"]];
     if (s.off) p.push([0, "Off"]);
     p.push(["custom", "Custom"]);
@@ -1073,7 +1074,7 @@ function rotaryPositions(s) {
 }
 // the detent the saved value is at
 function rotaryLit(s, positions) {
-  if (s.kind === "number") {
+  if (isFree(s)) {
     if (s.value == null) return 0;
     if (s.off && s.value === 0) return positions.findIndex(([v]) => v === 0);
     return positions.length - 1;                       // a free value: Custom
@@ -1086,7 +1087,7 @@ function engMsg(text) { $("eng-msg").textContent = text; }
 // one switch: two cells of the grid, as a Model settings row: its name, help and key; then its control
 function engItem(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
-  const label = `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(ENG_PLATE[s.key] || s.key)}</span>. ` +
+  const label = `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(s.title || ENG_PLATE[s.key] || s.key)}</span>. ` +
     `${esc(s.help)}${tag}<code>${esc(s.key)}</code></label>`;
   let ctrl;
   if (isPushKey(s)) {                                   // a pure on/off, or a setting with only two choices: one push key
@@ -1094,9 +1095,9 @@ function engItem(s, si) {
     const word = s.kind === "toggle" ? (on ? "ON" : "OFF") : pushKeyWord(s);
     ctrl = `<button type="button" class="eng-key eng-key--one" role="switch" aria-checked="${on}" aria-labelledby="eng-name-${si}" ` +
       `data-s="${si}"><span class="eng-key__face"><span class="eng-key__word">${esc(word)}</span></span></button>` +
-      (s.kind === "number" ? numField(si, s) : "");
+      (isFree(s) ? numField(si, s) : "");
   } else {
-    ctrl = `<div class="eng-rot" data-s="${si}"></div>` + (s.kind === "number" ? numField(si, s) : "");
+    ctrl = `<div class="eng-rot" data-s="${si}"></div>` + (isFree(s) ? numField(si, s) : "");
   }
   return label + `<div class="eng-ctrl" data-key="${esc(s.key)}">${ctrl}</div>`;
 }
@@ -1131,7 +1132,7 @@ function mountRotary(si, s) {
   positions.forEach(([, text], i) => sel.add(new Option(text, String(i))));
   sel.selectedIndex = rotaryLit(s, positions);
   holder.appendChild(sel);
-  if (window.StrataControls) window.StrataControls.selector(sel, ENG_PLATE[s.key] || s.key);
+  if (window.StrataControls) window.StrataControls.selector(sel, s.title || ENG_PLATE[s.key] || s.key);
   sel.addEventListener("change", () => pick(si, positions[sel.selectedIndex]));
 }
 function pick(si, pos) {
@@ -1148,7 +1149,7 @@ async function chooseSwitch(si, value, label) {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    const shown = value == null ? "the default" : s.kind === "number" ? `${value} s` : label;
+    const shown = value == null ? "the default" : isFree(s) ? `${value}${s.title ? "" : " s"}` : label;
     engMsg(s.restart === "full" ? `${s.key} is now ${shown}; it takes effect when Strata starts again.`
                                 : `${s.key} is now ${shown}. Press Reload to use it.`);
     loadConfig();
@@ -1171,7 +1172,12 @@ function setNumber(si) {
   const el = $(`eng-num-${si}`);
   if (!s || !el) return;
   const text = el.value.trim();
-  if (text === "" || !Number.isFinite(Number(text))) { toast("error", "Not saved", "type a number of seconds", 6000); return; }
+  if (s.kind === "text") {
+    if (text === "") { toast("error", "Not saved", "type a value", 6000); return; }
+    chooseSwitch(si, text, text);
+    return;
+  }
+  if (text === "" || !Number.isFinite(Number(text))) { toast("error", "Not saved", "type a number", 6000); return; }
   chooseSwitch(si, Number(text), "custom");
 }
 $("eng-list").addEventListener("click", (ev) => {

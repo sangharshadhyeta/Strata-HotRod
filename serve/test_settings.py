@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from serve import ds_pictures, runconfig, test_parallel
+from serve import engine_switches, ds_pictures, runconfig, test_parallel
 from serve.server import engine_args, engine_spawn_from_config
 
 REAL_POPEN = subprocess.Popen
@@ -38,17 +38,17 @@ class Allowlist(unittest.TestCase):
             self.assertEqual(cfg, before, key)
 
     def test_the_switches_are_the_only_new_keys_and_each_has_a_restart_rule(self):
-        self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "drafting", "dspark", "kv_grow", "parallel", "pictures"])
+        self.assertEqual([k for k in SWITCH_KEYS if "write" not in runconfig.SWITCHES[k]], ["client_dead_s", "client_timeout_s", "drafting", "dspark", "kv_grow", "parallel", "pictures"])
         for key, spec in runconfig.SWITCHES.items():
             self.assertIn(spec["restart"], ("reload", "full"), key)
-            self.assertIn(spec["kind"], ("toggle", "words", "count", "number"), key)
+            self.assertIn(spec["kind"], ("toggle", "words", "count", "number", "text"), key)
             self.assertIn("default", spec, key)
             self.assertTrue(spec["help"].endswith("."), key)
         self.assertEqual(runconfig.SWITCHES["pictures"]["restart"], "full")       # read when the server starts (svc.vision)
         self.assertEqual(runconfig.SWITCHES["dspark"]["flag"], "--dspark")
         self.assertEqual(runconfig.SWITCHES["pictures"]["flag"], "--vision")
         # a pure on/off is a toggle (one push key on the page); a choice of three or more is a rotary
-        self.assertEqual({k for k, s in runconfig.SWITCHES.items() if s["kind"] == "toggle"}, {"kv_grow", "pictures"})
+        self.assertEqual({k for k, s in runconfig.SWITCHES.items() if s["kind"] == "toggle" and "write" not in s}, {"kv_grow", "pictures"})
         self.assertEqual(runconfig.SWITCHES["dspark"]["kind"], "words")           # auto, on, off
         self.assertEqual(runconfig.options_of("kv_grow"), [(True, "On"), (False, "Off")])   # the on word comes first
 
@@ -179,7 +179,8 @@ class Defaults(unittest.TestCase):
     def test_default_leaves_the_config_and_the_command_line_as_they_were(self):
         base = copy.deepcopy(DS)                                      # nothing set: no switch key, no --vision
         before_args = engine_args(copy.deepcopy(base))
-        new, changed = runconfig.apply(base, DEFAULTS)                # every switch on default
+        quiet = {k: v for k, v in DEFAULTS.items() if k not in base.get("args", [])}   # --max-context is already set
+        new, changed = runconfig.apply(base, quiet)                   # every switch on default
         self.assertEqual(changed, [])
         self.assertEqual(new, base)
         self.assertEqual(engine_args(new), before_args)
@@ -304,6 +305,32 @@ class Reload(test_parallel.FakeEngineCase):
     def get(self, path):
         with urllib.request.urlopen(self.base + path, timeout=30) as r:
             return json.loads(r.read().decode())
+
+
+class EngineSettings(unittest.TestCase):
+    CFG = {"args": ["--pack", "/p"], "arch": "deepseek41", "env": {"OTHER": "x"}}
+
+    def test_every_row_is_offered_and_saving_default_changes_nothing(self):
+        view = {s["key"]: s for s in runconfig.view(dict(self.CFG), "x.json")["switches"]}
+        for row in engine_switches.ROWS:
+            self.assertIn(row[0], view)
+            new, changed = runconfig.apply(dict(self.CFG), {row[0]: None})
+            self.assertEqual((new, changed), (self.CFG, []), row[0])
+
+    def test_a_value_is_written_and_taken_out(self):
+        for key, value, want in (("DS4_FLOW", False, "0"), ("DS4_RING", 32, "32"), ("DS4_AHEAD", "2", "2")):
+            new, changed = runconfig.apply(dict(self.CFG), {key: value})
+            self.assertEqual((changed, new["env"][key], new["env"]["OTHER"]), ([key], want, "x"))
+            self.assertEqual(runconfig.apply(new, {key: None})[0]["env"], self.CFG["env"])
+        new, _ = runconfig.apply(dict(self.CFG), {"--no-expert-cache": False})
+        self.assertIn("--no-expert-cache", new["args"])
+        for key, bad in (("DS4_RING", 0), ("DS4_FLOW", "no"), ("STRATA_NOT_LISTED", "1")):
+            with self.assertRaises(ValueError):
+                runconfig.apply(dict(self.CFG), {key: bad})
+
+    def test_not_offered_to_another_engine(self):
+        keys = [s["key"] for s in runconfig.view({"args": [], "arch": "qwen4exp"}, "x.json")["switches"]]
+        self.assertNotIn("DS4_FLOW", keys)
 
 
 class ReloadNeeded(unittest.TestCase):
