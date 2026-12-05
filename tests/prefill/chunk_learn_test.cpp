@@ -1,5 +1,6 @@
 // The learned prompt chunk's pure part (generate.cpp ChunkLearn): the probe, the settle rule and the whole-or-nothing file read.
 // No GPU and no model: include/strata/prefill/chunk_learn.hpp only.
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <sstream>
@@ -57,6 +58,23 @@ int main() {
     CHECK(!read_file(bad, m));
     std::istringstream empty("");
     CHECK(read_file(empty, m) && m.empty());
+
+    // the sample: ordinary reads of two chunks add up at one chunk size until six chunks' worth, then the figure is their us a token
+    CHECK(is_pass(2 * 2816, 40.0, 2816));           // a read of two chunks counts
+    CHECK(!is_pass(2 * 2816 - 1, 40.0, 2816));      // less than two chunks does not
+    CHECK(!is_pass(4 * 2816, 0.0, 2816));           // no time, no figure
+    CHECK(!is_pass(8192, 10.0, 128));               // below the grid
+    Accum acc;
+    CHECK(!acc.add(2 * 2816, 20.0, 2816));          // 2 chunks
+    CHECK(!acc.add(2 * 2816, 20.0, 2816));          // 4 chunks
+    CHECK(acc.add(2 * 2816, 20.0, 2816));           // 6 chunks (16896 tokens): ready
+    CHECK(acc.tokens == 6 * 2816 && std::fabs(acc.us_a_token() - 60.0 * 1000.0 / (6.0 * 2816.0)) < 1e-9);
+    acc.reset();
+    CHECK(!acc.add(3 * 2816, 30.0, 2816));          // 3 chunks at 2816
+    CHECK(!acc.add(3 * 2048, 30.0, 2048));          // a read at another chunk size starts the sum again: 6144 tokens at 2048
+    CHECK(acc.tokens == 3 * 2048 && acc.c == 2048);
+    CHECK(acc.add(3 * 2048, 30.0, 2048));           // 12288 = 6 x 2048: ready
+    CHECK(std::fabs(acc.us_a_token() - 60.0 * 1000.0 / (6.0 * 2048.0)) < 1e-9);
 
     if (failed != 0) {
         std::printf("FAIL chunk_learn_test: %d check(s)\n", failed);

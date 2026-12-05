@@ -1727,6 +1727,7 @@ struct ChunkLearn {
     bool on = false, settled = false;
     std::string path, key;
     int chosen = 0, c_a = 0, c_b = 0, probe = 0;
+    strata::prefill::chunk_learn::Accum acc;   // the reads of one chunk size summed until six chunks' worth (chunk_learn_sample)
     double us_a = 0, us_b = 0, eps = 0.05;
 };
 namespace cl_pure = strata::prefill::chunk_learn;   // the pure part (include/strata/prefill/chunk_learn.hpp)
@@ -1814,8 +1815,12 @@ static void chunk_learn_apply(Options& o) {
 }
 // after a batched read of `tokens` tokens in `ms` ms, cut in chunks of about c_used tokens
 static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_used) {
-    if (!L.on || L.settled || tokens < cl_pure::kSampleChunks * (int64_t) c_used || ms <= 0 || c_used < cl_pure::kGrid) return;
-    const double us = ms * 1000.0 / (double) tokens;
+    if (!L.on || L.settled || !cl_pure::is_pass(tokens, ms, c_used)) return;
+    // the prompt reads of this chunk size add up (ordinary prompts feed the learner; no single long read is needed): six chunks' worth
+    if (!L.acc.add(tokens, ms, c_used)) return;
+    const double us = L.acc.us_a_token();
+    tokens = L.acc.tokens;
+    L.acc.reset();
     if (L.c_a == 0 || c_used == L.c_a) {
         L.us_a = L.c_a == 0 ? us : 0.5 * (L.us_a + us);
         L.c_a = c_used;
@@ -15712,7 +15717,7 @@ int main(int argc, char** argv) {
                         }
                         strata::prefill::Prefill::set_lm_map_store(lm_map_path(o), lm_key);
                     }
-                    if (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && (r - q) >= cl_pure::kSampleChunks * (int64_t) chunk_learn.probe)
+                    if (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && (r - q) >= cl_pure::kPassChunks * (int64_t) chunk_learn.probe)
                         sp.force_chunk(chunk_learn.probe, false, false);   // the learner's second point
                     else if (!planned && chunk_learn.settled && chunk_learn.chosen >= 256 && chunk_learn.chosen < sp.chunk())
                         sp.force_chunk(chunk_learn.chosen, false, false);   // settled: used from this read on (the arena follows at the next start)
@@ -16508,7 +16513,7 @@ int main(int argc, char** argv) {
                 if (sp_ok && !win && chunk_learn.on && !chunk_learn.settled && read_to > at && il_parts == il_parts_before &&
                     (sp.stage_count() == 1 || strata::prefill::Prefill::pipe_setting() <= 0.0)) {   // hotrod: a batched read is a sample for the chunk learner
                     const int64_t rt = read_to - at;
-                    const int64_t C = (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && rt >= cl_pure::kSampleChunks * (int64_t) chunk_learn.probe) ? chunk_learn.probe : sp.chunk();
+                    const int64_t C = (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && rt >= cl_pure::kPassChunks * (int64_t) chunk_learn.probe) ? chunk_learn.probe : sp.chunk();
                     const int64_t nch = (rt + C - 1) / C;
                     chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
                 }

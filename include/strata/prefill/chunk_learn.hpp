@@ -84,4 +84,34 @@ inline bool read_file(std::istream& in, std::map<std::string, std::string>& line
     return true;
 }
 
+// Reads that count toward a sample (Accum below): a prompt read of at least this many chunks.  Ordinary prompts feed the learner
+// this way, so a single long read (kSampleChunks chunks) is no longer needed to measure one (DeepSeek's learner sums its reads
+// the same way: reads of two chunks or more, six chunks' worth in all).
+constexpr int kPassChunks = 2;
+
+inline bool is_pass(int64_t tokens, double ms, int c_used) {
+    return tokens >= (int64_t) kPassChunks * c_used && ms > 0.0 && c_used >= kGrid;
+}
+
+// The sample: reads at the same chunk size add up (tokens and milliseconds) until kSampleChunks chunks' worth is reached.
+// A read at another chunk size starts the sum again (its time per token is a different figure).  Pure bookkeeping, no GPU.
+struct Accum {
+    double ms = 0.0;
+    int64_t tokens = 0;
+    int c = 0;
+    // Adds one read; true when the sum has reached six chunks' worth at c_used (the figure is then us_a_token()).
+    bool add(int64_t n, double milli, int c_used) {
+        if (c_used != c) {
+            ms = 0.0;
+            tokens = 0;
+            c = c_used;
+        }
+        ms += milli;
+        tokens += n;
+        return tokens >= (int64_t) kSampleChunks * c_used;
+    }
+    double us_a_token() const { return tokens > 0 ? ms * 1000.0 / (double) tokens : 0.0; }
+    void reset() { *this = Accum{}; }
+};
+
 }  // namespace strata::prefill::chunk_learn
