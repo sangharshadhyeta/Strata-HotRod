@@ -111,15 +111,16 @@ first real run is the owner's.
 
 ## Not built, and why
 
-- **A burst mode for the stand-in tuner (row 3).** The DS counterpart of the Qwen online tuner. It needs the tuner to
-  report "settled" and a burst schedule (engine C++), and its effect can only be checked live. Next step.
 - **Prefill pipe, the adaptive tier, the PCIe share, the draft floor, the pool workers, the aux CPUs (rows 7, 9, 10).**
   The DS engine has none of these switches. Adding them would be new engine features.
 - **Qwen's switch `STRATA_SH_STREAM` (row 8).** It is an HIP switch; DS has no such switch. Its rule is used for
   `DS4_IO_CPUS` instead.
-- **The Desktop calibration (`strata_control/calibration.py`) is not ported.** It calls `tools/calibrate.py` `run()` for
-  any profile. For a DeepSeek profile that call now raises the refusal (row 2), where it used to run the wrong sweep.
-  The Desktop path should call `calibrate_ds` for DeepSeek profiles: open, not done here.
+- **Built after the first port (5 Dec):** the stand-in tuner's burst and settled rule (`STRATA_STANDIN_BURST=1`,
+  `STRATA_STANDIN_SETTLE`; `src/dsv41/ds4_standin_tune.hpp`, commit b567047bc). The engine build passes; its host test
+  `tests/dsv41/standin_tune_test.cpp` is not built in this configuration and has not been run. The desktop app's
+  measure for a DeepSeek profile (`strata_control/calibration.py`, commit 92b6c6252): it measures without writing, and
+  review and apply write the env values. The launcher's `--no-calibrate` (commit e79cd7ff9): the install skips the
+  tuning, and a DeepSeek install says how long the tuning can take before it starts.
 - **The Qwen install's own tuning is not changed.** In this tree it is offered only to an interactive install, not with
   `--yes` or `--no-start` (`setup.py:10338-10339`), so the launcher (which uses `--no-start`) does not tune Qwen. Noted
   for the owner; this port leaves Qwen as it is.
@@ -135,6 +136,13 @@ first real run is the owner's.
 5. Check a leg log for the `ds4: DS4_IO_CPUS=free:` line, and that a leg ran with it only in the free arm.
 6. Force a moved-aside file (an engine that writes a new learned file in a leg) and check it is kept under the work
    folder `.ds-cal-<time>` and not deleted.
+7. Training: expect `ds4: stand-ins: tuner settled after N budget tests in a row kept the base` in the training engine
+   log, then `learning round N: ... the stand-in tuner is settled` on the console. If it never settles, the training
+   runs to its cap (25 minutes or 40 rounds) and says so.
+8. Desktop app: measure a DeepSeek profile. The config must be unchanged after measure; review shows `after_env` with the
+   measured values and `after_args` equal to the config's args; apply writes them.
+9. Launcher: `strata launch --family deepseek41 --model ... --no-calibrate` skips the tuning; without it, the install prints
+   the tuning notice before setup starts.
 
 ## Tests
 
