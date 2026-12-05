@@ -8671,7 +8671,7 @@ def make_handler(svc: Service):
             except (OSError, ValueError) as e:
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be read: {e}"}})
                 return
-            self._json(200, {**runconfig.view(cfg, svc.config_path), "reload_needed": self._reload_needed(cfg)})
+            self._json(200, {**runconfig.view(cfg, svc.config_path, int(getattr(svc.engine, "batch_max", 0) or 0)), "reload_needed": self._reload_needed(cfg)})
 
         def _reload_needed(self, cfg) -> bool:
             applied = getattr(svc, "reload_applied", None)
@@ -8702,7 +8702,7 @@ def make_handler(svc: Service):
             if changed:
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
                       f"(the earlier file: {bak.name}); used from the next start", flush=True)
-            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed,
+            self._json(200, {**runconfig.view(new, svc.config_path, int(getattr(svc.engine, "batch_max", 0) or 0)), "changed": changed,
                              "reload_needed": self._reload_needed(new)})
 
         def _reload(self):

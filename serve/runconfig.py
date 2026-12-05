@@ -50,7 +50,6 @@ SPEC = {k: kind for k, kind, _ in EDITABLE}
 # Limits and defaults the switches are built from.  Nothing else is typed into the page: the buttons, their words and the
 # default shown in each help line come from these names and from the code they cite.
 PARALLEL_MAX = 8        # serve/server.py: the batch window of an engine (kVerifyMaxT rows); a larger --batch is capped there
-DEEPSEEK_SLOTS = 2      # src/dsv41/ds4_batch.hpp:15 kSlots: the DeepSeek engine refuses --batch above it (ds4_main.cpp:2536)
 PARALLEL_DEFAULT = 1    # serve/server.py parallel_args: absent or 1 = one request at a time
 CLIENT_TIMEOUT_S = 60.0   # serve/server.py: the default of "client_timeout_s" (seconds)
 CLIENT_DEAD_S = 60.0      # serve/server.py: the default of "client_dead_s" (seconds; 0 = off)
@@ -100,7 +99,7 @@ SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
 
 def options_of(key: str, cfg: dict | None = None) -> list:
     """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
-    runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
+    runs (PARALLEL_MAX; DeepSeek has no buttons: any number), and the saved count when the file holds one beyond that."""
     s = SWITCHES[key]
     if "write" in s:
         if s["kind"] == "toggle":
@@ -112,7 +111,9 @@ def options_of(key: str, cfg: dict | None = None) -> list:
         return WORDS[key]
     if s["kind"] != "count":
         return []
-    cap = DEEPSEEK_SLOTS if (cfg or {}).get("arch") == "deepseek41" else PARALLEL_MAX
+    if (cfg or {}).get("arch") == "deepseek41":
+        return []                                      # any number: a number field (the engine refuses what does not fit)
+    cap = PARALLEL_MAX
     out = [(n, f"{n} at once") for n in range(2, cap + 1)]
     saved = (cfg or {}).get("parallel")
     if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 2 and saved > cap:
@@ -239,7 +240,7 @@ def reload_state(cfg: dict) -> dict:
     return out
 
 
-def view(cfg: dict, path: str | Path) -> dict:
+def view(cfg: dict, path: str | Path, batch_max: int = 0) -> dict:
     """GET /config: the editable keys with their values (None: not set, the default applies)."""
     out = []
     for key, kind, help_ in EDITABLE:
@@ -264,6 +265,11 @@ def view(cfg: dict, path: str | Path) -> dict:
             item["default_value"] = s["default"]
         if s["kind"] == "number":
             item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"]})
+        if k == "parallel" and (cfg or {}).get("arch") == "deepseek41":
+            fits = f" The memory free at the last start fits {batch_max}." if batch_max > 1 else ""
+            item.update({"kind": "number", "title": "Requests at once", "default": 1, "default_value": 1, "default_text": "1",
+                         "help": f"How many requests the engine decodes together (--batch).{fits} Default: 1.",
+                         "min": 1, "min_open": False, "off": False})
         switches.append(item)
     return {"file": Path(path).name, "keys": out, "switches": switches,
             "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
@@ -305,6 +311,9 @@ def check(key: str, v, cfg: dict):
             raise ValueError(f"{key}: expected a whole number, not {v!r}")
         if s["kind"] == "number":                      # the same rule the server applies to the file's own value
             return float(_number(key, v, lo=s["min"], lo_open=s["min_open"]))
+        if s["kind"] == "count" and (cfg or {}).get("arch") == "deepseek41":
+            n = _number(key, v, whole=True, lo=1)
+            return None if n == 1 else n
         return _option(key, v, options_of(key, cfg))
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind

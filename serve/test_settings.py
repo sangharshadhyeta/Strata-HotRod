@@ -57,7 +57,7 @@ class Values(unittest.TestCase):
     def test_bad_values_change_nothing(self):
         cfg = {**DS, "parallel": 2}
         before = copy.deepcopy(cfg)
-        bad = ({"kv_grow": True, "parallel": 3}, {"parallel": 4}, {"parallel": 1}, {"kv_grow": 1}, {"kv_grow": "on"},
+        bad = ({"kv_grow": True, "parallel": 0}, {"parallel": 2.5}, {"parallel": -1}, {"kv_grow": 1}, {"kv_grow": "on"},
                {"parallel": "2"}, {"parallel": True}, {"drafting": "auto"}, {"drafting": "MTP"}, {"drafting": "mtp"},
                {"dspark": "none"}, {"dspark": "auto"}, {"pictures": "yes"}, {"pictures": True},
                {"client_dead_s": False}, {"client_dead_s": -1}, {"client_dead_s": "60"}, {"client_timeout_s": 0},
@@ -83,7 +83,7 @@ class Values(unittest.TestCase):
     def test_the_batch_offers_what_each_engine_runs(self):
         # DeepSeek: 2 at most (src/dsv41/ds4_batch.hpp kSlots); the others: serve/server.py PARALLEL_MAX
         ds = {s["key"]: s for s in runconfig.view(dict(DS), "x.json")["switches"]}
-        self.assertEqual(ds["parallel"]["options"], [[2, "2 at once"]])
+        self.assertEqual((ds["parallel"]["kind"], ds["parallel"]["options"]), ("number", []))
         qwen = {s["key"]: s for s in runconfig.view({"arch": "qwen4exp", "args": []}, "x.json")["switches"]}
         self.assertEqual([v for v, _ in qwen["parallel"]["options"]], list(range(2, runconfig.PARALLEL_MAX + 1)))
         saved = {s["key"]: s for s in runconfig.view({"arch": "qwen4exp", "args": [], "parallel": 4}, "x.json")["switches"]}
@@ -170,8 +170,8 @@ class Values(unittest.TestCase):
         switches = {s["key"]: s for s in view["switches"]}
         self.assertEqual(switches["pictures"]["restart"], "full")
         self.assertEqual(switches["parallel"]["restart"], "reload")
-        self.assertEqual(switches["parallel"]["options"], [[2, "2 at once"]])     # DeepSeek runs 2 at most
-        self.assertEqual(switches["parallel"]["kind"], "count")
+        self.assertEqual(switches["parallel"]["kind"], "number")                  # DeepSeek: any number that fits
+        self.assertEqual(switches["parallel"]["kind"], "number")
         self.assertEqual(switches["client_dead_s"]["kind"], "number")
 
 
@@ -334,6 +334,17 @@ class EngineSettings(unittest.TestCase):
 
 
 class ReloadNeeded(unittest.TestCase):
+    def test_deepseek_takes_any_number_of_requests(self):
+        cfg = {"args": ["--pack", "/p"], "arch": "deepseek41"}
+        new, _ = runconfig.apply(dict(cfg), {"parallel": 12})
+        self.assertEqual(new["parallel"], 12)
+        self.assertNotIn("parallel", runconfig.apply(new, {"parallel": 1})[0])
+        for bad in (0, 2.5, "3"):
+            with self.assertRaises(ValueError):
+                runconfig.apply(dict(cfg), {"parallel": bad})
+        item = {s["key"]: s for s in runconfig.view(cfg, "x.json", 44)["switches"]}["parallel"]
+        self.assertIn("fits 44.", item["help"])
+
     def test_a_typed_default_number_is_the_default(self):
         cfg = {"args": ["--pack", "/p"], "client_timeout_s": 90.0}
         new, changed = runconfig.apply(cfg, {"client_timeout_s": 60})
