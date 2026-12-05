@@ -3,7 +3,7 @@
 Status: design, then the implementation in small commits behind `STRATA_BATCH_COMBINED=1` (default off: the stage-2 turn-taking
 path is unchanged). Nothing here has been run on the GPU; the live tests are listed at the end.
 
-## What Qwen does (reference: `/home/Projects/Strata-edge0-merge`, `3fa0dce5f`)
+## What Qwen does (reference: `main`, `3fa0dce5f`)
 
 * `src/program/generate.cpp` `batch_step` (~13009-13240): "one batch window over the active slots only (row t is the t-th active
   slot)". One row per decoding slot goes through every layer together; the router and the expert groups take the rows of all slots.
@@ -87,7 +87,7 @@ the pair is slower than two solo runs. Also, the garbage slot ran to the length 
 
 ## Qwen's structure, and the rule for this pass
 
-Qwen (`src/core/verify.cpp`, `Verifier::run_slot_rows` ~7138, read in `/home/Projects/Strata-edge0-chunk`): the rows of a window are
+Qwen (`src/core/verify.cpp`, `Verifier::run_slot_rows` ~7138, read in `main`): the rows of a window are
 contiguous per slot (`rows[t]` is the slot of row t; `stage_batch` writes the commit map per slot), one recorded graph per row layout
 (`exec_bm_[bkey(rows, S, 0)]`), one pass over the layers for all rows (the experts are the shared part; the pool serves the CPU lane once
 per layer for all rows), each row reads and writes its own slot's caches through the slot table, the per-row sampling (`sample_rows`,

@@ -18,14 +18,14 @@ Checked: the engine compiles; `tests/dsv41/batch_test.cpp` passes; `serve.test_s
 
 ## Not started, in order (before the feature pass; items 2-3 are done by it, see "Feature pass")
 
-1. Write `/root/.claude/jobs/743230e4/tmp/batch2_test.sh`: from the "Test" section of `BATCH-ds-stage2.md`, but end each
+1. Write `batch2_test.sh`: from the "Test" section of `BATCH-ds-stage2.md`, but end each
    run when its `BDONE` lines arrive (bounded timeout, then send `QUIT`) instead of `sleep 600`; fail on empty output
    or an engine exit. With a long `B`, three states need more memory than that section assumed.
 2. Update the two stale docs.
 3. User requirement (overrides stage 2's refusals): batch mode must not refuse any feature Qwen keeps working under
    `--batch`. For each of stand-ins, mask, learners, ring/lend, rollback, KV refresh, low-rank, disk skip, pictures,
    penalties, spec, stand-in keys, drafter, look-ahead and chunk learners, kept conversations, `BYIELD`: find what Qwen
-   does (`/home/Projects/Strata-edge0-merge/src/program/generate.cpp`), cite file:line in the map, then do the same per
+   does (`src/program/generate.cpp`), cite file:line in the map, then do the same per
    slot, one commit per feature or group. Where Qwen refuses or disables it, keep that and cite it. Where it cannot be
    made safe, leave it refused and say why. None of this research is done beyond the rows already in the map.
 4. Stages 3 (combined pass), 4 (reads beside decoding, BYIELD, admission copy), 5, as in `BATCH-ds-plan.md`.
@@ -39,7 +39,7 @@ Commits in order (after `c6328cde6`): `14f1ccf2b` spec=1; `90cf003ce` decode sta
 The steps below are the plan that was used; the table after them is the result.
 
 Each row: the commit, what changed, and the live test that would catch a fault in it (not run: no GPU in this pass).
-Qwen references are `/home/Projects/Strata-edge0-merge` at `3fa0dce5f`.
+Qwen references are `main` at `3fa0dce5f`.
 
 | Step | Feature | Qwen (reference) | DeepSeek now | Live test that would catch a fault |
 |---|---|---|---|---|
@@ -144,4 +144,4 @@ No code in this step. Each item is either refused with its reason (table "Still 
 * The Qwen engine in this tree has no `--batch-context`; keep the server's arch check.
 * Exact comparison needs `--no-expert-cache` (CPU and GPU experts may differ in bits).
 * Closing the engine's stdin ends it while slots are still decoding.
-* Build: `bash /root/.claude/jobs/743230e4/tmp/build_tree.sh /home/Projects/Strata-ds-batch ds_batch2`.
+* Build: `bash build_tree.sh <this tree> ds_batch2`.

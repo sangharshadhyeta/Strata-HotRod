@@ -1,6 +1,6 @@
 # `--batch`: what the Qwen engine does, and what DeepSeek has of it
 
-Reference: `/home/Projects/Strata-edge0-merge` at `3fa0dce5f` (read only). `gen` = `src/program/generate.cpp`,
+Reference: `main` at `3fa0dce5f` (read only). `gen` = `src/program/generate.cpp`,
 `srv` = `serve/server.py` **of that tree** (the `ds-batch` server is older: it lacks `parallel_context` and co-prefill).
 Docs read: `docs/BATCHING.md`. Stages are those of `docs/BATCH-ds-plan.md`. "done" = on `ds-batch` after stage 2.
 

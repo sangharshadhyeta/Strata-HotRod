@@ -64,7 +64,7 @@ which slot ran before changes where an expert is computed); compare with `--no-e
 
 ```sh
 cd /root/.claude/jobs/743230e4/tmp
-BIN=/home/Projects/Strata-ds-batch/build-dsv41/strata-dsv41
+BIN=<this tree>/build-dsv41/strata-dsv41
 A=$(seq -s, 1000 1400); B=$(seq -s, 5000 5600)
 run() {  # run <name> <request lines>
   (printf '%b' "$2"; sleep 600; echo QUIT) | systemd-run --scope --quiet -p MemoryMax=24G -p MemorySwapMax=0 \
