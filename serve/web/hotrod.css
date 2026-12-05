@@ -266,16 +266,9 @@ body { background: var(--st-bg); }
    face with dark lettering, the engaged key's face lit red and pressed in; an engraved nameplate over each group.  Colours of the
    faces and the lettering are fixed (the keys look the same in both themes); the plates, rails and text use the page's tokens. */
 .eng-card { gap: var(--st-s-3); }
-.eng-bank-list { display: flex; flex-direction: column; gap: var(--st-s-4); }
-.eng-row { display: flex; flex-direction: column; align-items: flex-start; gap: var(--st-s-2); min-width: 0; }
-.eng-plate { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; max-width: 100%; padding: 4px 12px 3px; border-radius: 3px;
-  background: linear-gradient(180deg, var(--st-surface-2) 0%, var(--st-surface) 100%); border: 1px solid var(--st-line);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .22), 0 1px 0 rgba(255, 255, 255, .45);
-  font: 400 16px/1.2 var(--st-font-display); letter-spacing: .14em; text-transform: uppercase; color: var(--st-ink);
-  text-shadow: 0 1px 0 rgba(255, 255, 255, .6), 0 -1px 0 rgba(0, 0, 0, .3); }        /* engraved, not printed */
-.eng-plate code { font: 400 11px var(--st-font-mono); letter-spacing: 0; text-transform: none; color: var(--st-ink-muted); text-shadow: none; }
-.eng-bank { display: flex; flex-wrap: wrap; gap: 8px 10px; padding: 8px; max-width: 100%; border-radius: 6px;
-  background: var(--st-surface-2); border: 1px solid var(--st-line); box-shadow: inset 0 2px 5px rgba(0, 0, 0, .12); }
+.eng-name { font-weight: var(--st-fw-bold); color: var(--st-ink); }
+.eng-label { font-size: var(--st-fs-sm); overflow-wrap: anywhere; }
+.cfg-form > .eng-ctrl { display: flex; flex-direction: column; align-items: center; justify-self: center; gap: var(--st-s-2); min-width: 0; max-width: 184px; }
 .eng-key { all: unset; box-sizing: border-box; position: relative; flex: 0 1 auto; min-width: 66px; max-width: 100%; cursor: pointer; border-radius: 5px;
   padding: 4px; background: var(--chrome); border: 1px solid #2a2d31;
   box-shadow: 0 2px 4px rgba(0, 0, 0, .5), inset 0 1px 0 #fff, inset 0 -2px 3px rgba(0, 0, 0, .3); }
@@ -285,20 +278,30 @@ body { background: var(--st-bg); }
   box-shadow: inset 0 -2px 0 rgba(0, 0, 0, .16), 0 1px 1px rgba(0, 0, 0, .35); transition: background .12s ease, box-shadow .12s ease, transform .12s ease; }
 .eng-key:hover .eng-key__face { background: linear-gradient(180deg, #ffffff 0%, #e9e4d6 100%); }
 .eng-key:active .eng-key__face { transform: translateY(1px); }
-.eng-key[aria-checked="true"] .eng-key__face { background: linear-gradient(180deg, var(--candy-hi) 0%, var(--candy) 100%); color: #ffffff;
+.eng-key[aria-checked="true"] .eng-key__face, .eng-key[aria-pressed="true"] .eng-key__face {
+  background: linear-gradient(180deg, var(--candy-hi) 0%, var(--candy) 100%); color: #ffffff;
   text-shadow: 0 -1px 0 rgba(0, 0, 0, .35); transform: translateY(2px);
   box-shadow: inset 0 3px 6px rgba(0, 0, 0, .45), inset 0 -1px 0 rgba(255, 255, 255, .2), 0 0 0 1px rgba(0, 0, 0, .3); }
 .eng-key:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 3px; }
-.eng-key:disabled { opacity: .5; cursor: not-allowed; }
-.eng-help { margin: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); max-width: 100%; overflow-wrap: anywhere; }
-.eng-num { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; }
-.eng-num__in { width: 120px; max-width: 100%; height: 36px; min-width: 0; font: 400 16px var(--st-font-mono); }
+.eng-key:disabled, .eng-key[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+/* the Reload key: a momentary push key under its own nameplate; its message sits beside it */
+.eng-reload-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--st-s-3); max-width: 100%; }
+.eng-key--reload { min-width: 120px; }
+.eng-key--reload .eng-key__face { min-height: 40px; }
+.eng-reload-row #eng-msg { min-width: 0; overflow-wrap: anywhere; }
+.eng-num { display: flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; }
+.eng-num__in { width: 84px; max-width: 100%; height: 36px; min-width: 0; font: 400 16px var(--st-font-mono); }
+/* a pure on/off: one push key, lit and pressed in when on; its face says ON or OFF, so the state does not rest on the colour */
+.eng-key--one { min-width: 96px; }
+.eng-key--one .eng-key__face { min-height: 40px; }
+.eng-key__word { font: 400 18px/1 var(--st-font-display); letter-spacing: .14em; }
+.eng-rot { display: flex; align-items: center; max-width: 100%; }
+.eng-rot .sel { flex: none; }
 .eng-tag { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 3px; background: var(--st-warn-tint); color: var(--st-warn-text);
   font: 400 12px/1.5 var(--st-font-display); letter-spacing: .08em; text-transform: uppercase; vertical-align: 1px; }
 .cfg-full { font-style: normal; margin-left: 6px; padding: 0 5px; border-radius: 3px; background: var(--st-warn-tint); color: var(--st-warn-text);
   font: 400 12px/1.5 var(--st-font-display); letter-spacing: .08em; text-transform: uppercase; }
 @media (prefers-reduced-motion: reduce) { .eng-key__face { transition: none; } }
-@media (max-width: 360px) { .eng-bank { gap: 6px; padding: 6px; } .eng-key { min-width: 0; flex: 0 0 calc(50% - 4px); } }
 
 /* numbers that are counted, not dialled: a counter window */
 input.counter, #s-max, #s-seed {
