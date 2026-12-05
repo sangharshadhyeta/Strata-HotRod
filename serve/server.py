@@ -849,13 +849,21 @@ class StrataEngine:
     _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
     _pp_anchor = None    # the report the last sample ended at
     _pp_value = None     # the last sample's tok/s
+    _pp_total = 0        # the prompt length of the read being measured
 
     def _pp_reset(self):
         self._pp_latest = self._pp_anchor = self._pp_value = None
+        self._pp_total = 0
 
     def _pp_rate(self, done, ms, total=0):
         """One progress report.  One that does not go further is not new work (the layer-major tail re-sends earlier chunk positions);
-        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval."""
+        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval.
+        A report whose clock is BEHIND the furthest one, or of another prompt's length, is a new read: the old one's
+        reports must not be its anchor (they gave a stale speed for seconds, then a spike across the gap)."""
+        if self._pp_latest is not None and (ms < self._pp_latest[1] or (total and self._pp_total and total != self._pp_total)):
+            self._pp_reset()
+        if total:
+            self._pp_total = total
         if self._pp_latest is not None and (done <= self._pp_latest[0] or ms <= self._pp_latest[1]):
             return
         if total and done >= total - 16 and self._pp_latest is not None:
