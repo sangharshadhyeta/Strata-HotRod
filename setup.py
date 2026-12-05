@@ -8659,12 +8659,22 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
+    # DeepSeek is tuned by default too (docs/CALIBRATION-ds.md), the same rule as Qwen's (21 Nov): the reader count is measured on this
+    # PC and the learners train here. It asks first (--yes answers yes); --no-calibrate, --no-start and HIP skip it.
+    tuned = None
+    if not (hip or a.no_start or a.no_calibrate) and (a.yes or ask(
+            "Tune DeepSeek for this PC now? It measures the drive's reader count with a few engine starts (each one loads the model) "
+            "and trains the learners on this PC; the PC is busy meanwhile (--no-calibrate skips it, START-HERE --calibrate does it later)",
+            ["y", "n"], "y", a.yes) == "y"):
+        tuned = calibrate_deepseek_config(cfg_path, cfg)
     say()
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     say("  Loading takes a few minutes: the CPU's share of the experts is read from the files first.")
+    if tuned is False:                                 # a failed or refused tuning is said here too; the defaults stay
+        say(f"  Tuning:           not done (the reason is above): {'START-HERE.bat' if WIN else './setup.sh'} --calibrate tries again")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -9059,6 +9069,9 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
+    ap.add_argument("--no-calibrate", action="store_true",
+                    help="do not tune the engine's settings for this PC after the install (the default tunes; DeepSeek's tuning "
+                         "measures the drive's reader count and trains the learners, docs/CALIBRATION-ds.md)")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
                     help="the draft layer's tokens: cjk = with Chinese, Japanese and Korean (default), en = English "
                          "and code only (~110 MiB less VRAM, English answers 1-2%% faster), cyrillic = English, code "
