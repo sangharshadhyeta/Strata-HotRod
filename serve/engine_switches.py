@@ -1,0 +1,130 @@
+"""serve/engine_switches.py - the Qwen engine's own settings on the About page: the ones a running config sets and the
+features that are on by default.  Data only; serve/runconfig.py checks and saves them.
+
+Each row: (name, title, kind, default, help, extra).  name: an environment switch (the config's "env") or an engine flag
+(the config's "args").  kind: "toggle", "words" (a choice), "number" or "text".  default: what the engine does when it is
+not set (None: it chooses by the machine or the model).  extra: how it is written.
+  env toggle   on / off: the words stored for each state
+  flag toggle  on_flag / off_flag: the flag added for each state (None: nothing)
+  number       min, whole
+Where the engine reads each one: docs/FEATURES-qwen.md.
+"""
+from __future__ import annotations
+
+
+def env_on_off(on="1", off="0"):
+    return {"on": on, "off": off}
+
+
+def flags(on_flag=None, off_flag=None):
+    return {"on_flag": on_flag, "off_flag": off_flag}
+
+
+def num(lo=0.0, whole=False):
+    return {"min": lo, "whole": whole}
+
+
+def words(*values):
+    return {"values": values}
+
+
+ROWS = [
+    # speed
+    ("--prefill", "Prompt chunk", "words", "off", "How the prompt is read in chunks; auto picks the size.",
+     words("auto", "auto:16384", "auto:32768")),
+    ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
+     "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
+    ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
+     "Which of the router's ranks may be stood in for, as low-high.", {"ranks": True}),
+    ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
+     "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
+    ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
+     "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
+    ("STRATA_SWAP2_MAX", "Second swaps", "number", 2.0, "Extra expert swaps per layer and step; 0 turns them off.", num(0, True)),
+    ("STRATA_SWAP2_GAP", "Second-swap gap", "number", 1.0, "How much better an expert must be to take a second swap.", num()),
+    ("STRATA_PCIE_BALANCE", "PCIe balancing", "toggle", True, "Share the PCIe link between prompt and expert copies.",
+     env_on_off()),
+    ("--pcie-frac", "PCIe share for copies", "number", None, "Fraction of the PCIe link expert copies may use.", num()),
+    ("STRATA_LOOKAHEAD", "Look-ahead", "toggle", True, "Fetch the experts of coming layers before they are needed.",
+     env_on_off()),
+    ("STRATA_LOOKAHEAD_PROMOTE", "Look-ahead promotion", "toggle", True,
+     "Move experts the look-ahead keeps finding onto the card.", env_on_off()),
+    ("STRATA_READ_AHEAD", "Read-ahead", "toggle", True, "Read from the drive before the data is asked for.", env_on_off()),
+    # memory
+    ("--max-context", "Context size", "number", 4096.0, "The longest conversation, in tokens.", num(512, True)),
+    ("--kv", "Conversation memory format", "words", "fp16", "How the conversation is kept; smaller formats use less card memory.",
+     words("int8", "q4_0", "k8v4")),
+    ("--kv-grow", "Elastic conversation memory", "toggle", True,
+     "Card memory for the conversation grows as it grows; the rest holds experts.", flags("--kv-grow", "--no-kv-grow")),
+    ("STRATA_KV_GROW_INIT", "Starting conversation memory", "number", 16384.0, "Tokens of room mapped at the start.",
+     num(1, True)),
+    ("--expert-cache", "Experts kept on the card", "number", None, "How many experts stay in card memory.", num(0, True)),
+    ("--mmap-experts", "Read experts from the file", "toggle", False, "Read experts in place from the model file.",
+     flags("--mmap-experts")),
+    ("--adapt-every", "Card cache update interval", "number", 1.0, "Decode steps between updates of what is on the card.",
+     num(0, True)),
+    ("--adapt-swaps", "Card cache swaps per update", "number", 64.0, "Most experts exchanged in one update; 0 stops swapping.",
+     num(0, True)),
+    ("--adapt-min-gain", "Card cache swap threshold", "number", 1.5, "Higher means fewer, surer swaps.", num()),
+    ("STRATA_PIN_SEGS", "Lock RAM for copies", "toggle", True, "Lock the experts' RAM so the card can copy it directly.",
+     env_on_off()),
+    ("STRATA_RAM_TIER_GIB", "RAM for experts (GiB)", "number", None, "How much RAM may hold experts.", num()),
+    ("--memory-limit-mib", "Memory limit (MiB)", "number", None, "Cap on the memory the engine uses; 0 is no limit.",
+     num(0, True)),
+    ("--ple-io", "Word table access", "words", "direct", "How the large word table is read.", words("mmap", "ram")),
+    ("--ple-row-cache", "Word table rows kept", "number", 1048576.0, "Rows of the word table kept in memory; 0 keeps none.",
+     num(0, True)),
+    # drafting
+    ("--spec", "Drafted words per step", "number", 0.0, "How many words the drafter guesses ahead; 0 turns drafting off.",
+     num(0, True)),
+    ("--spec-min-p", "Drafter confidence", "number", 0.0, "Guesses below this probability are not offered.", num()),
+    ("--suffix-draft", "Repeat drafting", "number", 3.0, "Guess from text already seen; the match length, 0 turns it off.",
+     num(0, True)),
+    ("--mtp-hnorm", "Drafter input", "words", "pooled", "What the drafter is fed.", words("stream")),
+    ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
+    # learning
+    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
+     words("0")),
+    ("STRATA_STANDIN_LEARN", "Stand-in learning", "words", "0", "Learn which stand-ins are safe.", words("1", "observe")),
+    ("STRATA_STANDIN_BALANCE", "Stand-in balancing", "toggle", False, "Balance how often each expert stands in.",
+     env_on_off()),
+    ("STRATA_LA_LEARN", "Look-ahead learning", "toggle", True, "Learn which experts come next.", env_on_off()),
+    ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
+     "How much the look-ahead values exactly right guesses.", num()),
+    ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",
+     env_on_off()),
+    ("STRATA_PROFILE_RECORD", "Usage profile counts", "words", "served", "What the usage profile counts.", words("wanted")),
+    ("STRATA_PROFILE_HALFLIFE", "Usage profile fading (tokens)", "number", 0.0,
+     "After this many tokens old use counts half; 0 never fades.", num()),
+    ("STRATA_PROFILE_SEED", "Usage profile start weight", "number", 0.0, "How much the saved profile counts at the start.",
+     num()),
+    ("--expert-profile-save-every", "Profile save (minutes)", "number", 10.0, "How often the usage profile is saved.", num()),
+    # quality
+    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", False,
+     "Compute an uncertain word again exactly; slower.", env_on_off()),
+    ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off()),
+    ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 128.0,
+     "Every this many steps one is measured without help.", num(1, True)),
+    ("STRATA_SUBFIT_APPLY", "Stand-in correction", "words", "off", "Correct a stand-in's output toward the missing expert.",
+     words("dynamic", "all", "flip")),
+    ("--rope-scaling", "Position scaling", "words", "none", "Only for contexts longer than the model was trained on.",
+     words("linear", "yarn")),
+    # serving
+    ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
+     num(0, True)),
+    ("--prompt-cache-every", "Checkpoint spacing (tokens)", "number", 16384.0, "New prompt tokens between extra checkpoints.",
+     num(1, True)),
+]
+
+
+def switches() -> dict:
+    """The rows as runconfig.SWITCHES entries, in the page's order."""
+    out = {}
+    for name, title, kind, default, help_, extra in ROWS:
+        s = {"kind": kind, "default": default, "help": help_, "title": title, "restart": "reload", "not_arch": "deepseek41",
+             "write": ("flag" if "on_flag" in extra else "arg") if name.startswith("--") else "env"}
+        s.update(extra)
+        if kind == "number":
+            s.update({"min_open": False, "off": False})
+        out[name] = s
+    return out
