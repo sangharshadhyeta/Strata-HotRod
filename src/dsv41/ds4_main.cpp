@@ -112,6 +112,7 @@ void usage() {
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-interleave-gate PCT (50) --batch-defer-pct PCT (200) --batch-quantum-ms N (0)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
+                 "           [--kv-grow | --no-kv-grow (report only for now: the card's K/V and the expert slots a smaller start returns; STRATA_KV_GROW_INIT=N, default 4096; docs/KV-GROW-ds.md)]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
@@ -2413,6 +2414,8 @@ int main(int argc, char** argv) {
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
+        else if (a == "--kv-grow") o.kv_grow = true;          // (report only: docs/KV-GROW-ds.md)
+        else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--reserve-mib") {
             o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
             o.reserve_set = true;
@@ -2528,6 +2531,12 @@ int main(int argc, char** argv) {
         // (DS4_MASK defaults to learn with STRATA_STANDIN, as without --batch: the mask learner is one engine-wide learner, shared by the
         //  slots' tokens, with its tests' request boundaries kept per slot state - docs/BATCH-ds-features.md.)
     }
+    // --kv-grow's env, the Qwen engine's names (generate.cpp:5898-5913): STRATA_KV_GROW non-empty overrides the flag ('0' off);
+    // the sizes are read when set and above zero.  Report only until growing is built (docs/KV-GROW-ds.md).
+    if (const char* ev = std::getenv("STRATA_KV_GROW"); ev != nullptr && ev[0] != '\0') o.kv_grow = ev[0] != '0';
+    if (const char* v = std::getenv("STRATA_KV_GROW_INIT"); v != nullptr && std::atoll(v) > 0) o.kv_grow_init = std::atoll(v);
+    if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) o.kv_grow_step = std::atoll(v);
+    if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) o.kv_grow_floor = std::atoll(v);
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
     if (o.batch > 0 && !o.profile.empty()) {

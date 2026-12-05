@@ -35,6 +35,7 @@
 #include "ds4_standin_pool.hpp"
 #include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
+#include "ds4_kvgrow.hpp"     // --kv-grow (report only): the K/V's sizing arithmetic, docs/KV-GROW-ds.md
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -4031,6 +4032,7 @@ struct Model::Impl {
         if (kv_host_bytes > 0)
             std::fprintf(stderr, "ds4: K/V streaming: the compressed K/V rows in RAM (%.2f GB, read over PCIe; the index keys stay on the card)\n",
                          kv_host_bytes / 1e9);
+        kv_grow_report();   // (--kv-grow: report only, docs/KV-GROW-ds.md; no effect on the K/V or the experts)
         for (Src& sr : srcs) {
             if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
                 return false;
@@ -6130,6 +6132,36 @@ struct Model::Impl {
     size_t win_rb() const { return kv_row_bytes(kKvFp8, g.hd); }
     size_t ckv_rb() const { return kv_row_bytes(kKvFp4, g.hd); }
     size_t ik_rb() const { return kv_row_bytes(kKvFp4p, g.ix_hd); }
+    // --kv-grow, REPORT ONLY (docs/KV-GROW-ds.md): what the main state's K/V costs on the card at --max-context, and what a start
+    // at --kv-grow init cells (STRATA_KV_GROW_INIT) would return in expert slots of one blob.  The K/V is not grown: the line
+    // says so.  Printed once at load, only with the flag; nothing else reads it.
+    void kv_grow_report() const {
+        if (!o.kv_grow) return;
+        if (kv_host == 1) {
+            std::fprintf(stderr, "ds4: kv-grow (report only): the K/V is in RAM (STRATA_KV_HOST): nothing on the card to return\n");
+            return;
+        }
+        std::vector<strata::ds4::kvgrow::Source> ss;
+        for (const Src& s : srcs) {
+            strata::ds4::kvgrow::Source k;
+            k.ratio = s.ratio;
+            k.ckv_row = ckv_rb();
+            bool has_ik = false;
+            for (const uint8_t* p : s.ik) has_ik = has_ik || p != nullptr;
+            k.ik_row = has_ik ? ik_rb() : 0;
+            ss.push_back(k);
+        }
+        uint64_t slot = 0;   // one expert's blob: the unit a grown K/V would give back
+        for (const Layer& l : L)
+            if (l.n_exp > 0 && l.blob > 0) { slot = (uint64_t) l.blob; break; }
+        const strata::ds4::kvgrow::Plan p = strata::ds4::kvgrow::plan(o.max_context, o.kv_grow_init, ss, slot);
+        std::fprintf(stderr, "ds4: kv-grow (report only): the card's K/V at %lld cells is %.1f MB in %zu sources; a start at %lld cells "
+                             "(step %lld, floor %lld, not used yet) would hold %.1f MB and return %.1f MB = %lld expert slots of %.1f MB. "
+                             "Growing is not built: the K/V stays whole on the card\n",
+                     (long long) p.max_context, (double) p.whole / 1e6, ss.size(), (long long) p.start,
+                     (long long) o.kv_grow_step, (long long) o.kv_grow_floor, (double) p.at_start / 1e6, (double) p.back / 1e6,
+                     (long long) p.slots_back, (double) p.slot_bytes / 1e6);
+    }
 
     // The chunked prompt's first GEMM of each kind pays the BLAS library's start (its handle's heuristics, the code objects of its
     // kernels loaded on first use): ~1 s of hipModuleLoad plus ~2.5 s of library time on the R9700 (rocprofv3), 1-2 s on CUDA, once a
