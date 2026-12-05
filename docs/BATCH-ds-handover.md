@@ -104,8 +104,8 @@ boundary per state); `40d2f45a8` skip rules, look-ahead learner; `caf43d676` kep
 (a_pre per row); `a13cce184` combined window binds each row's state (no selection per layer); `ba620e75f` combined window with stand-ins
 (per-row re-check); `37cecda16` rollback per slot; `b90616c3f` DSpark drafter per slot.
 
-Refused now: `STRATA_BATCH_COMBINED=1` with a loaded drafter (`--dspark`, default on): the combined rows are not tapped and seeded
-(`BATCH-ds-features.md` section 10). Use `--dspark none` for the combined window until that is built. Nothing else is refused.
+`STRATA_BATCH_COMBINED=1` with a loaded drafter (`--dspark`, default on) is no longer refused: the combined rows are tapped and seeded
+per row (`BATCH-ds-features.md` section 10; not run live). Nothing is refused by the start now (`refused_env` is empty).
 
 Tests, GPU-free: `batch_test` ok; `serve.test_server` + parallel + admit_order (run in this pass). Not run: the engine (no GPU).
 

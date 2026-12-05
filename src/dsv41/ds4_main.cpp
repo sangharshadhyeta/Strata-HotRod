@@ -2425,9 +2425,7 @@ int main(int argc, char** argv) {
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
         const char* comb = std::getenv("STRATA_BATCH_COMBINED");
-        // the combined window feeds its rows without the drafter's taps and seed (seed_drafter, tap): with a loaded drafter it is refused
-        if (comb != nullptr && std::atoi(comb) != 0 && (spec_asked || o.dspark))
-            why += " STRATA_BATCH_COMBINED=1 with --dspark (the combined window does not seed the drafter per row yet);";
+        // (the combined window takes the drafter's taps and seeds each row's drafter state (Model::step_rows): no refusal with --dspark)
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;

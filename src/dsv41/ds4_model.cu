@@ -14289,6 +14289,12 @@ struct Model::Impl {
         wpf.vl = 0;
         for (int il = 0; il < g.nl; ++il) {
             Layer& l = L[(size_t) il];
+            // the drafter's taps, as forward's tap(): the input of layer il of every row, rows 0..n-1 (row i = states[i]), into h_taps;
+            // seed_drafter below reads row i's taps for its own state (docs/BATCH-ds-features.md, section 10)
+            if (g.n_mtp > 0 && std::find(g.d_targets.begin(), g.d_targets.end(), il) != g.d_targets.end()) {
+                CK(cudaMemcpyAsync(d.h, d.bh_res, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+                if (!tap(d, il, n, err)) return false;
+            }
             for (int i = 0; i < n; ++i) {
                 // (no state is selected in this loop: row i's attention binds its own state, states[i], through layer_attn)
                 if (l.eg >= 0) {          // this slot's Engram rows for its token, asked before its attention (one batch per layer)
@@ -14324,6 +14330,13 @@ struct Model::Impl {
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
         CK(cudaStreamSynchronize(hd.st));
+        // the drafter's seed, per row: its taps (h_taps row i) at its own position, in its own state (the drafter's rings are per state,
+        // swapped by select_slot). The head's sync above ends the taps' copies, so the host rows are complete here.
+        if (g.n_mtp > 0)
+            for (int i = 0; i < n; ++i) {
+                select_slot(states[i]);
+                if (!seed_drafter(p0[(size_t) i], 1, i, err)) return false;
+            }
         // the stand-ins' flip re-check, row by row (a close call is run again alone, exactly): the rows' logits are final after it
         if (d_standin != nullptr && !recheck_rows(states, tokens, p0.data(), n, t_pass, err)) return false;
         return true;

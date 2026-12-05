@@ -158,8 +158,12 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
   Fixed: a plain step clears `cool` (`src/dsv41/ds4_main.cpp`, `batch_window`). The stale "spec=1: no drafter runs in batch" message
   is removed. Not run live: whether a round offers drafts at all on a slot's state (the drafter's context after a batch prompt read) is
   unverified; the first live check is the `drafts` line at a slot's end.
-* Refused: `STRATA_BATCH_COMBINED=1` with the drafter loaded (`--dspark` on, the default). The combined window feeds its rows without
-  the drafter's taps and seed (`tap` / `seed_drafter`), so a row run there would leave its state's drafter unseeded. Building the taps
-  per row is the next step. Use `--dspark none` (or `--dspark off`) for the combined window meanwhile.
+* Combined window with the drafter (`STRATA_BATCH_COMBINED=1`, `--dspark` on): no longer refused. `Model::step_rows` takes the drafter's
+  taps per row (`tap` of the input of each drafter target layer, rows 0..n-1 = states[0..n-1], into `h_taps`) and seeds each row's
+  drafter state after the head's sync (`select_slot(states[i])`, then `seed_drafter(p0[i], 1, i)`), so a row stepped in a shared window
+  leaves its state's drafter as a solo step would (`forward` seeds every step). Not run live. Limit: a slot whose request drafts (`spec`,
+  the default) is never put in a combined window (`batch_window` takes the turn-taking path for it, and its round is its own), so the
+  combined window runs only when neither slot drafts; the seed keeps the drafter current when a slot leaves it. A shared window that
+  drafts for both rows is not built. The log line `ds4: --batch 2: the combined window is on` is unchanged.
 * Memory: the drafter's caches are allocated per state (`_other` entries of its layers, all `L`); with two slots the drafter's memory
   doubles. The start reports the VRAM it needs (`batch_mem_hint` on a failed allocation).
