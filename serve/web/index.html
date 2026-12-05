@@ -260,11 +260,19 @@
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
-        <p class="muted small">Kept in the model's run config for every client. An empty field is the default. They
-          take effect the next time the model starts (close Strata's window and start it again).</p>
+        <p class="muted small">Kept in the model's run config for every client. An empty field is the default. Reload
+          (below) starts the engine again with them; a row marked "needs a full restart" takes effect when Strata starts again.</p>
         <form class="cfg-form" id="cfg-form"></form>
         <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Save</button>
           <span class="muted small" id="cfg-msg" role="status"></span></div>
+      </div>
+      <div class="st-card eng-card" id="eng-card" hidden>
+        <div class="req-head"><span class="card-title">Engine switches</span><span class="muted small" id="eng-file"></span></div>
+        <p class="muted small">Each key is saved in the run config as soon as it is pressed. Reload restarts the engine
+          with the saved settings (not while a request runs or waits). Default is the engine's own choice.</p>
+        <div class="eng-bank-list" id="eng-list"></div>
+        <div class="cfg-actions"><button class="st-btn st-btn--secondary" id="eng-reload" type="button">Reload</button>
+          <span class="muted small" id="eng-msg" role="status"></span></div>
       </div>
     </div>
   </section>

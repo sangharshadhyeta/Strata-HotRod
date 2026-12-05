@@ -547,6 +547,10 @@ class EngineStuck(RuntimeError):
     reporting its GPU and RAM as given back."""
 
 
+class ReloadFailed(RuntimeError):
+    """POST /reload: the engine did not start with the saved run config (the earlier settings were put back)."""
+
+
 class GpuBusy(RuntimeError):
     """The model is unloaded and the GPU has less free VRAM than min_free_vram_mib: something else (a game, another
     model server) is using it, so the engine is not started into the little that is left.  `retry_after`: seconds
@@ -3609,6 +3613,60 @@ def engine_args(cfg: dict) -> list[str]:
     return learned_profile_args(cfg, args)
 
 
+def engine_spawn_from_config(path, *, tok, offline: bool = False, overrides: dict | None = None) -> dict:
+    """The engine's start (POST /reload): the run config file read again and built the way main() builds it at start, the
+    same steps in the same order, with the command-line overrides the server was started with (`overrides`).  Returns
+    {"spawn", "silence_s", "requested", "dead_s", "timeout_s"}; ValueError for a file that cannot start the engine (the
+    caller changes nothing then).  Replicas and split serving are started with the server, so they are refused here."""
+    overrides = overrides or {}
+    from serve import replicas as rp
+    from serve import split as split_mod
+    if overrides.get("multi"):
+        raise ValueError("replicas or split serving were started from the command line: restart Strata to change them")
+    try:
+        cfg = parse_config_text(Path(path).read_text(encoding="utf-8-sig"), path)
+    except OSError as e:
+        raise ValueError(f"the run config cannot be read: {e}") from e
+    except SystemExit as e:                              # parse_config_text says what is wrong with the JSON
+        raise ValueError(str(e).replace("[strata] ", "")) from None
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{Path(path).name} is not a JSON object")
+    split_joined_args(cfg)
+    cfg = apply_saved_tuning(cfg)
+    if overrides.get("parallel") is not None:            # --parallel N, as at the start
+        cfg["parallel"] = overrides["parallel"]
+    if overrides.get("gpu") is not None:                 # --gpu, as at the start
+        cfg["gpu"] = overrides["gpu"]
+    if overrides.get("batch_groups"):                    # --batch-groups, as at the start
+        cfg["args"] = [*cfg.get("args", []), "--batch-groups", overrides["batch_groups"]]
+    lift_reasoning_effort_arg(cfg)
+    cfg = with_component_engine(cfg)
+    try:
+        if rp.gpu_groups(cfg) or split_mod.split_spec(cfg):
+            raise ValueError("replicas or split serving are set in this run config: restart Strata to change them")
+    except (rp.ReplicaConfigError, split_mod.SplitConfigError) as e:
+        raise ValueError(str(e)) from e
+    exe = _component_exe(cfg["exe"], cfg) if engine_component.is_reference(cfg["exe"]) else \
+        cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+    env = child_env(cfg, offline=offline)
+    configure_batch_telemetry_env(env, cfg, overrides.get("batch_telemetry"))
+    silence, dead_s, timeout_s = engine_silence_s(cfg), client_dead_s(cfg), client_timeout_s(cfg)
+    apply_ready_timeout(cfg)
+    effort_end = effort_end_args(cfg, exe, tok)
+    args = engine_args(cfg) + (effort_end or [])
+    requested = cfg.get("parallel")
+    if requested is None:                                # as main(): the --batch the args carry
+        for flag in ("--batch", "--slots"):
+            if flag in cfg.get("args", []) and cfg["args"].index(flag) + 1 < len(cfg["args"]):
+                try:
+                    requested = int(cfg["args"][cfg["args"].index(flag) + 1])
+                except ValueError:
+                    pass
+    per_engine = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
+    return {"spawn": (exe, args, cfg.get("cwd"), cfg.get("log"), env, False, None), "silence_s": silence,
+            "requested": per_engine, "dead_s": dead_s, "timeout_s": timeout_s}
+
+
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 
 
@@ -5376,6 +5434,38 @@ class Service:
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
+        finally:
+            self.fifo.release()
+
+    def reload_engine(self, build) -> str:
+        """POST /reload: the engine starts again with the saved run config.  build() -> engine_spawn_from_config's dict (a ValueError
+        from it changes nothing).  "busy" while a request runs or waits; "unsupported" for an engine that cannot restart.  A start
+        that fails puts the earlier command back (the next request starts that one) and raises ReloadFailed; the server stays up.
+        An unloaded model stays unloaded: the new settings are kept for the next start."""
+        global CLIENT_DEAD_S, CLIENT_TIMEOUT_S
+        if not hasattr(self.engine, "restart"):
+            return "unsupported"
+        if not self.fifo.acquire(blocking=False):
+            return "busy"
+        try:
+            with self.status_lock:
+                if self.status.get("busy") or self.status.get("queued"):
+                    return "busy"
+            new = build()
+            old = (self.engine.spawn, self.engine.silence_s)
+            self.engine.spawn = new["spawn"]
+            self.engine.silence_s = new["silence_s"]
+            if not getattr(self.engine, "unloaded", False):
+                try:
+                    self.engine.restart()
+                except Exception as e:  # noqa: BLE001 - whatever the engine said: the earlier settings come back
+                    self.engine.spawn, self.engine.silence_s = old
+                    raise ReloadFailed(str(e) or type(e).__name__) from e
+            self.requested_slots = new["requested"]
+            CLIENT_DEAD_S, CLIENT_TIMEOUT_S = new["dead_s"], new["timeout_s"]
+            print("[strata] the engine reloaded with the saved run config"
+                  + (" (it is unloaded: the next request starts it)" if getattr(self.engine, "unloaded", False) else ""), flush=True)
+            return "reloaded"
         finally:
             self.fifo.release()
 
@@ -8254,10 +8344,13 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
-            if path in ("/unload", "/load") and not self._control_body():
+            if path in ("/unload", "/load", "/reload") and not self._control_body():
                 return
             # JSON from Strata's own page only, as /settings: else a plain form POST from any site unloads the model
-            if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
+            if path in ("/unload", "/load", "/reload") and not self._own_page("the model can be loaded, unloaded or reloaded"):
+                return
+            if path == "/reload":                            # the Reload button: the engine starts with the saved run config
+                self._reload()
                 return
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
@@ -8590,6 +8683,38 @@ def make_handler(svc: Service):
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
                       f"(the earlier file: {bak.name}); used from the next start", flush=True)
             self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed})
+
+        def _reload(self):
+            """POST /reload (the About page's Reload button): the engine starts again with the saved run config.  409 while a
+            request runs or waits; a file that cannot start the engine is 400 (nothing changed); an engine that does not start
+            with it is 500 and the earlier settings are put back, so the server stays up and the settings can be set back."""
+            if not svc.config_path:
+                self._json(404, {"error": {"message": "this server was started without a run config"}})
+                return
+            try:
+                r = svc.reload_engine(lambda: engine_spawn_from_config(svc.config_path, tok=svc.tok,
+                                                                       offline=svc.reload_overrides["offline"],
+                                                                       overrides=svc.reload_overrides))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except EngineStuck as e:
+                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            except ReloadFailed as e:
+                self._json(500, {"error": {"type": "server_error", "message":
+                                           f"the engine did not start with the saved settings ({e}); the earlier settings "
+                                           "are back, and the model starts with them on the next request"}})
+                return
+            if r == "busy":
+                self._json(409, {"error": {"type": "server_busy", "message": "a request is running or waiting: reload when "
+                                                                             "it is done"}})
+                return
+            if r == "unsupported":
+                self._json(404, {"error": {"message": "this engine cannot be restarted from the page"}})
+                return
+            self._json(200, {"status": r})
+
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
             or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
@@ -10310,6 +10435,10 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
+        # POST /reload builds the engine's start again from the file: the command-line options given at the start count again
+        svc.reload_overrides = {"offline": a.offline, "parallel": a.parallel, "batch_groups": a.batch_groups,
+                                "batch_telemetry": a.batch_telemetry, "multi": a.replicas is not None or a.split_serve is not None,
+                                "gpu": (int(a.gpu) if a.gpu.strip().isdigit() else a.gpu) if a.gpu is not None else None}
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
