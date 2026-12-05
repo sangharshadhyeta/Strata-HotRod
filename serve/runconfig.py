@@ -14,9 +14,6 @@ import json
 import os
 from pathlib import Path
 
-from strata_control import user_args
-from strata_control import atomic as _atomic_mod
-from strata_control import drafting
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
@@ -61,7 +58,6 @@ WORDS = {
     "kv_grow": [(True, "On"), (False, "Off")],
     "dspark": [("on", "On"), ("off", "Off")],
     "pictures": [("on", "On"), ("off", "Off")],
-    "drafting": [(m, drafting.LABELS[m]) for m in drafting.DRAFTERS],
 }
 
 # The engine switches of the About page: buttons, not fields.  Each key takes one of its options, or None ("default"): the key is
@@ -75,8 +71,6 @@ SWITCHES = {
                 "help": "The conversation cache grows as a conversation grows."},
     "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
                  "help": "How many requests the engine decodes together (--batch)."},
-    "drafting": {"kind": "words", "arch": "qwen4exp", "restart": "reload", "default": drafting.DEFAULT_MODE,
-                 "help": "Which drafter guesses ahead (--draft)."},
     "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
                "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
     "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
@@ -88,7 +82,7 @@ SWITCHES = {
 }
 # the keys above the Reload button applies (the engine's start arguments and environment); every other key of EDITABLE is read
 # when the server starts (it is labelled "full" on the page)
-RELOAD_KEYS = {"mtp", "vram_reserve_mib", "engine_silence_s", "effort_position"}
+RELOAD_KEYS = {"vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
 
 
@@ -145,6 +139,18 @@ def value_of(cfg: dict, key: str):
     if isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
         return _arg(cfg, kind[1])
     return cfg.get(key)
+
+
+def reload_state(cfg: dict) -> dict:
+    """The values POST /reload applies, as this config has them (a default written out counts as not set).  The page's
+    Reload key is active when the saved file's differ from those the engine was started with."""
+    keys = set(RELOAD_KEYS) | {k for k, s in SWITCHES.items() if s["restart"] == "reload" and applies(k, cfg)}
+    out = {}
+    for k in sorted(keys):
+        if k in SPEC:
+            v = value_of(cfg, k)
+            out[k] = None if k in SWITCHES and v == SWITCHES[k]["default"] else v
+    return out
 
 
 def view(cfg: dict, path: str | Path) -> dict:
@@ -241,6 +247,9 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    for k, v in checked.items():                       # a number typed that is the default: the key is taken out
+        if k in SWITCHES and SWITCHES[k]["kind"] == "number" and v is not None and v == SWITCHES[k]["default"]:
+            checked[k] = None
     new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():

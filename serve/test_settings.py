@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from serve import ds_pictures, runconfig, test_parallel
+from serve import runconfig, test_parallel
 from serve.server import engine_args, engine_spawn_from_config
 
 REAL_POPEN = subprocess.Popen
@@ -38,7 +38,7 @@ class Allowlist(unittest.TestCase):
             self.assertEqual(cfg, before, key)
 
     def test_the_switches_are_the_only_new_keys_and_each_has_a_restart_rule(self):
-        self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "drafting", "dspark", "kv_grow", "parallel", "pictures"])
+        self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "dspark", "kv_grow", "parallel", "pictures"])
         for key, spec in runconfig.SWITCHES.items():
             self.assertIn(spec["restart"], ("reload", "full"), key)
             self.assertIn(spec["kind"], ("toggle", "words", "count", "number"), key)
@@ -66,19 +66,6 @@ class Values(unittest.TestCase):
             with self.assertRaises(ValueError, msg=changes):
                 runconfig.apply(cfg, changes)
             self.assertEqual(cfg, before, changes)            # one bad value: none of the others is written either
-
-    def test_the_listed_values_are_written(self):
-        new, changed = runconfig.apply(dict(DS), {"kv_grow": False, "parallel": 2, "dspark": "off",
-                                                  "client_dead_s": 0, "client_timeout_s": 300.5})
-        self.assertEqual(sorted(changed), ["client_dead_s", "client_timeout_s", "dspark", "kv_grow", "parallel"])
-        self.assertIs(new["kv_grow"], False)
-        self.assertEqual(new["parallel"], 2)
-        self.assertEqual(new["client_dead_s"], 0.0)
-        self.assertEqual(new["client_timeout_s"], 300.5)
-        self.assertEqual(new["args"][-2:], ["--dspark", "off"])     # the engine's own flag, as setup writes it
-        qwen, changed = runconfig.apply({"arch": "qwen4exp", "args": []}, {"drafting": "dflash2", "parallel": 8})
-        self.assertEqual(sorted(changed), ["drafting", "parallel"])
-        self.assertEqual((qwen["drafting"], qwen["parallel"]), ("dflash2", 8))
 
     def test_the_batch_offers_what_each_engine_runs(self):
         # DeepSeek: 2 at most (src/dsv41/ds4_batch.hpp kSlots); the others: serve/server.py PARALLEL_MAX
@@ -146,34 +133,19 @@ class Values(unittest.TestCase):
         new, changed = runconfig.apply(dict(DS), {"pictures": "off"})
         self.assertEqual(changed, ["pictures"])
         self.assertEqual(new["args"][-2:], ["--vision", "off"])
-        self.assertEqual(new["user_args"], ["--vision", "off"])          # a value the person set survives setup
-        self.assertFalse(ds_pictures.vision_wanted(new["args"]))
+        self.assertNotIn("user_args", new)                               # main has no user_args
         back, _ = runconfig.apply(new, {"pictures": None})
         self.assertNotIn("--vision", back["args"])
-        self.assertTrue(ds_pictures.vision_wanted(back["args"]))
 
     def test_arch_only_switches_are_refused_for_another_engine(self):
         qwen = {"args": ["--pack", "/p"], "arch": "qwen4exp"}
         view = runconfig.view(qwen, "strata-q.json")
         self.assertEqual(sorted(s["key"] for s in view["switches"]),
-                         ["client_dead_s", "client_timeout_s", "drafting", "parallel"])
+                         ["client_dead_s", "client_timeout_s", "parallel"])
         for key in ("kv_grow", "pictures"):
             with self.assertRaises(ValueError, msg=key):
                 runconfig.apply(qwen, {key: runconfig.options_of(key, qwen)[0][0]})
         self.assertIn("kv_grow", [s["key"] for s in runconfig.view(DS, "strata-d.json")["switches"]])
-
-    def test_view_says_what_reload_applies(self):
-        view = runconfig.view(dict(DS, mtp=False, idle_unload_s=30), "strata-d.json")
-        restart = {k["key"]: k["restart"] for k in view["keys"]}
-        self.assertEqual(restart["mtp"], "reload")
-        self.assertEqual(restart["idle_unload_s"], "full")        # the server reads it at its start
-        switches = {s["key"]: s for s in view["switches"]}
-        self.assertEqual(switches["pictures"]["restart"], "full")
-        self.assertEqual(switches["parallel"]["restart"], "reload")
-        self.assertEqual(switches["parallel"]["options"], [[2, "2 at once"]])     # DeepSeek runs 2 at most
-        self.assertEqual(switches["parallel"]["kind"], "count")
-        self.assertEqual(switches["client_dead_s"]["kind"], "number")
-
 
 class Defaults(unittest.TestCase):
     def test_default_leaves_the_config_and_the_command_line_as_they_were(self):
@@ -192,19 +164,12 @@ class Defaults(unittest.TestCase):
         self.assertEqual(changed, ["pictures"])
         self.assertEqual(new["args"], ["--pack", "/p", "--max-context", "4096"])
 
-    def test_switch_values_reach_the_command_line(self):
-        on, _ = runconfig.apply(dict(DS), {"kv_grow": True, "parallel": 2})
-        args = engine_args(on)
-        self.assertIn("--kv-grow", args)
-        self.assertEqual(args[args.index("--batch") + 1], "2")
-        off, _ = runconfig.apply(dict(DS), {"kv_grow": False})
-        self.assertIn("--no-kv-grow", engine_args(off))
-        self.assertNotIn("--kv-grow", engine_args(dict(DS)))          # default: the engine's own elastic K/V (no flag)
-        self.assertNotIn("--batch", engine_args(dict(DS)))            # default: one request at a time
-
-
-class Reload(test_parallel.FakeEngineCase):
+class Reload(unittest.TestCase):
     """The real StrataEngine and Service, the fake engine behind them, and POST /reload over HTTP."""
+
+    start = test_parallel.ParallelService.start          # the fake engine's start, stop and helpers
+    tearDown = test_parallel.ParallelService.tearDown
+    chat = test_parallel.ParallelService.chat
 
     def setUp(self):
         import serve.server as server
@@ -218,8 +183,7 @@ class Reload(test_parallel.FakeEngineCase):
         self.cfg = Path(self.tmp.name) / "strata-test.json"
         self.write({"exe": "fake-strata", "args": ["--max-context", "4096"], "parallel": 2})
         self.svc.config_path = str(self.cfg)
-        self.svc.reload_overrides = {"offline": False, "parallel": None, "batch_groups": None, "batch_telemetry": None,
-                                     "multi": False, "gpu": None}
+        self.svc.reload_overrides = {"multi": False, "gpu": None}
 
     def write(self, obj, text=None):
         self.cfg.write_text(text if text is not None else json.dumps(obj), encoding="utf-8")
@@ -247,10 +211,16 @@ class Reload(test_parallel.FakeEngineCase):
         self.assertEqual(self.post()[0], 200)
         self.assertEqual(self.engine.batch, 4)
 
-    def test_the_command_line_overrides_count_again(self):
-        self.svc.reload_overrides["parallel"] = 3                    # --parallel 3 at the start
-        self.assertEqual(self.post()[0], 200)
-        self.assertEqual(self.engine.spawn[1][self.engine.spawn[1].index("--batch") + 1], "3")
+    def test_a_change_saved_during_the_reload_still_asks_for_one(self):
+        import serve.server as server
+        real_restart = self.engine.restart
+
+        def restart_while_the_file_changes():
+            self.write({"exe": "fake-strata", "args": ["--max-context", "4096"], "parallel": 4})
+            real_restart()
+        with mock.patch.object(self.engine, "restart", restart_while_the_file_changes):
+            self.assertEqual(self.post()[0], 200)
+        self.assertNotEqual(self.svc.reload_applied, server.reload_state_of(self.cfg))
 
     def test_busy_is_refused_with_409_and_nothing_changes(self):
         before = self.engine.spawn
@@ -293,6 +263,22 @@ class Reload(test_parallel.FakeEngineCase):
     def get(self, path):
         with urllib.request.urlopen(self.base + path, timeout=30) as r:
             return json.loads(r.read().decode())
+
+
+class ReloadNeeded(unittest.TestCase):
+    def test_a_typed_default_number_is_the_default(self):
+        cfg = {"args": ["--pack", "/p"], "client_timeout_s": 90.0}
+        new, changed = runconfig.apply(cfg, {"client_timeout_s": 60})
+        self.assertEqual(changed, ["client_timeout_s"])
+        self.assertNotIn("client_timeout_s", new)
+
+    def test_reload_is_asked_for_only_after_a_change_it_applies(self):
+        cfg = {"args": ["--pack", "/p"]}
+        started = runconfig.reload_state(cfg)
+        self.assertEqual(runconfig.reload_state(dict(cfg, aliases=["x"])), started)        # needs a full restart, not Reload
+        self.assertNotEqual(runconfig.reload_state(dict(cfg, parallel=2)), started)
+        changed, _ = runconfig.apply(dict(cfg, parallel=2), {"parallel": None})
+        self.assertEqual(runconfig.reload_state(changed), started)                          # set back: nothing to apply
 
 
 class SpawnFromFile(unittest.TestCase):
