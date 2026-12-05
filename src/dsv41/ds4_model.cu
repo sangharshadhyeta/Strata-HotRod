@@ -1429,6 +1429,15 @@ struct Model::Impl {
                                                                                    : o.max_context;
     }
     int64_t cells() const { return state_cells(state_now); }
+    // The buffers of state s, whether or not it is the live one: the live state's are the plain members, any other state's are its
+    // `_other` entry (swap_state keeps exactly that layout). A window's row binds its own state through these, never through the live
+    // members alone (docs/BATCH-ds-stage3.md, the binding list). Without --batch s is always state_now (kMain): the same pointers as before.
+    Slot& conv_of(int s) { return s == state_now ? conv : conv_other[s]; }
+    uint8_t* win_of(const Layer& l, int s) const { return s == state_now ? l.win : l.win_other[s]; }
+    float* c_kv_of(const Layer& l, int s) const { return s == state_now ? l.c_kv : l.c_kv_other[s]; }
+    float* c_score_of(const Layer& l, int s) const { return s == state_now ? l.c_score : l.c_score_other[s]; }
+    uint8_t* ckv_of(const Src& sr, size_t dev, int s) const { return s == state_now ? sr.ckv[dev] : sr.ckv_other[s][dev]; }
+    uint8_t* ik_of(const Src& sr, size_t dev, int s) const { return s == state_now ? sr.ik[dev] : sr.ik_other[s][dev]; }
     void swap_state(int i) {   // the live state with the `_other` entry i
         std::swap(conv, conv_other[i]);
         for (Layer& l0 : L)
@@ -9740,7 +9749,8 @@ struct Model::Impl {
     // [hd] codes then the scales; nullptr: h_eg).  eg_issue serves the rows already fetched from the row cache (and a
     // row the window needs twice from one read) and hands the rest to the reader's threads; eg_finish waits for them,
     // copies the repeats and keeps the new rows in the cache.  The rows are the file's bytes either way.
-    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b) {
+    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, const std::vector<int32_t>* ct = nullptr) {
+        const std::vector<int32_t>& ctv = ct != nullptr ? *ct : conv.ctoks;   // the row's own Engram ids (a window's row: its state's ctoks)
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (hd + hd / 32);
         b.clear();
@@ -9760,15 +9770,15 @@ struct Model::Impl {
                 const int64_t p = p0 + t;
                 uint8_t* rows = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
                 uint8_t* scales = rows + (size_t) cols * hd;
-                if (conv.ctoks[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
+                if (ctv[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
                     std::memset(rows, 0, per);
                     continue;
                 }
                 int64_t prod[8];
                 bool blocked = false;
                 for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
-                    blocked = blocked || p < s || conv.ctoks[(size_t) (p - s)] < 0;
-                    const int64_t tk = blocked ? pk.eg_pad : conv.ctoks[(size_t) (p - s)];
+                    blocked = blocked || p < s || ctv[(size_t) (p - s)] < 0;
+                    const int64_t tk = blocked ? pk.eg_pad : ctv[(size_t) (p - s)];
                     prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
                 }
                 int64_t rolling = prod[0];
@@ -14155,8 +14165,8 @@ struct Model::Impl {
             err = "combined window: needs --batch and 1 to 2 rows";
             return false;
         }
-        if (d_standin != nullptr || fr_on) {
-            err = "combined window: the decode stand-ins are on (refused in this pass)";
+        if (d_standin != nullptr || fr_on) {   // (the re-check per row is not called yet: refused until it is)
+            err = "combined window: the decode stand-ins are on (refused until the per-row re-check is in)";
             return false;
         }
         if (devs.size() != 1 || L.empty()) {
@@ -14199,15 +14209,16 @@ struct Model::Impl {
         for (int il = 0; il < g.nl; ++il) {
             Layer& l = L[(size_t) il];
             for (int i = 0; i < n; ++i) {
-                select_slot(states[i]);   // (drains the device: the previous row's copies and Engram reads are done)
+                // (no state is selected in this loop: row i's attention binds its own state, states[i], through layer_attn)
                 if (l.eg >= 0) {          // this slot's Engram rows for its token, asked before its attention (one batch per layer)
                     EgBatch& b = *eg_win[(size_t) l.eg];
                     if (b.live) eg_finish(b);
-                    eg_issue(p0[(size_t) i], 1, l.eg, nullptr, b);
+                    CK(cudaStreamSynchronize(d.st));   // one host buffer for this Engram layer: the previous row's device copies of it are done first
+                    eg_issue(p0[(size_t) i], 1, l.eg, nullptr, b, &conv_of(states[i]).ctoks);
                 }
                 CK(cudaMemcpyAsync(d.h, d.bh_res + (size_t) i * H * D, rowb, cudaMemcpyDeviceToDevice, d.st));
                 CK(cudaMemcpyAsync(d.pre, d.bpre + (size_t) i * 8, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
-                if (!layer_attn(l, 0, p0[(size_t) i], 1, wps[(size_t) i], err)) return false;
+                if (!layer_attn(l, 0, p0[(size_t) i], 1, wps[(size_t) i], err, states[i])) return false;
                 CK(cudaMemcpyAsync(d.bh_att + (size_t) i * H * D, d.h, rowb, cudaMemcpyDeviceToDevice, d.st));
                 // the attention's pre-mix of this row: the FFN's pre-norm reads a_pre per row (layer_ffn), so each row keeps its own
                 CK(cudaMemcpyAsync(d.bapre + (size_t) i * 8, d.a_pre, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
@@ -14219,12 +14230,11 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
             CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
         }
-        // the epilogue, per slot: its position moves on (select_slot resets the logit rows, so the head runs after it)
+        // the epilogue, per row: its position moves on in its own state; then the head over the rows
         CK(cudaMemcpyAsync(d.h, d.bh_res, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
         CK(cudaMemcpyAsync(d.pre, d.bpre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
         for (int i = 0; i < n; ++i) {
-            select_slot(states[i]);
-            conv.pos = p0[(size_t) i] + 1;
+            conv_of(states[i]).pos = p0[(size_t) i] + 1;   // (the state's own position: no selection)
         }
         cache_tick(n);
         st.tokens += n;
@@ -16408,7 +16418,8 @@ struct Model::Impl {
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         return layer_attn(L0, mi, p0, T, wp, err) && layer_ffn(L0, mi, p0, T, wp, err);
     }
-    bool layer_attn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool layer_attn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err, int bs = -1) {
+        const int st_ = bs < 0 ? state_now : bs;   // the state whose buffers this attention reads and writes (its row's state in a window)
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -16496,7 +16507,7 @@ struct Model::Impl {
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
         }
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
+        dump_sub(d, "ring_in", l.il, p0, T, win_of(l, st_), (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
@@ -16541,7 +16552,7 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(l.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
+        ring_to_ext(win_of(l, st_), d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -16552,7 +16563,7 @@ struct Model::Impl {
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
         finish(d.kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, l.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
+        if (!l.mtp) ext_to_ring(d.ext, win_of(l, st_), p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -16587,12 +16598,12 @@ struct Model::Impl {
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
-                        CK(cudaMemcpyAsync(l.c_snap, l.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(l.c_snap + (size_t) R * HD, l.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_snap, c_kv_of(l, st_), ns, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_snap + (size_t) R * HD, c_score_of(l, st_), ns, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(l.c_rows, d.ckr, nr, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(l.c_rows + (size_t) kWin * HD, d.cgr, nr, cudaMemcpyDeviceToDevice, s));
                     }
-                    compress_win(d.ckr, d.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
+                    compress_win(d.ckr, d.cgr, c_kv_of(l, st_), c_score_of(l, st_), R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
                     dump_sub(d, "ckr", l.il, p0, T, d.ckr, (size_t) T * HD * 4);
                     dump_sub(d, "cgr", l.il, p0, T, d.cgr, (size_t) T * HD * 4);
                 }
@@ -16616,7 +16627,7 @@ struct Model::Impl {
                     fi.pos_step = R;
                     fi.freqs = freqs;
                     fi.quant = 3;
-                    fi.pdst = ks.ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                    fi.pdst = ik_of(ks, (size_t) l.dev, st_) + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
                     finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                     if (!wp.par && !replicate(ks.ik, ks.h_ik, ks.ev_ik, fi.pdst, (size_t) g_first * ik_rb(),
@@ -16647,7 +16658,7 @@ struct Model::Impl {
                             cl.k[t] = wp.cand[l.il][t];
                             nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
                         }
-                        index_score(d.iq, d.iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, d.cand,
+                        index_score(d.iq, d.iw, ik_of(ks, (size_t) l.dev, st_), g.ix_heads, g.ix_hd, T, nmax, d.cand,
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         Rows tr;
                         for (int t = 0; t < T; ++t) {
@@ -16656,7 +16667,7 @@ struct Model::Impl {
                         }
                         topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s);
                     } else {
-                        index_score(d.iq, d.iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                        index_score(d.iq, d.iw, ik_of(ks, (size_t) l.dev, st_), g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
                                     lim, d.scores, ss, s);
                         if (l.cand_src) {
                             Rows cr;
@@ -16678,7 +16689,7 @@ struct Model::Impl {
                 fc.pos_step = R;
                 fc.freqs = freqs;
                 fc.quant = 2;
-                fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
+                fc.pdst = ckv_of(sr, (size_t) l.dev, st_) + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(d.latent, ng, HD, HD, fc, s);
                 if (!wp.par && !replicate(sr.ckv, sr.h_ckv, sr.ev_ckv, fc.pdst, (size_t) g_first * ckv_rb(),
@@ -16690,8 +16701,8 @@ struct Model::Impl {
                     x.dst[0] = sr.x_stage;
                     x.bytes[0] = (size_t) ng * ckv_rb();
                     x.n = 1;
-                    if (l.owns_k && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr) {
-                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                    if (l.owns_k && ik_of(srcs[(size_t) l.ik_src], (size_t) l.dev, st_) != nullptr) {
+                        x.src[1] = ik_of(srcs[(size_t) l.ik_src], (size_t) l.dev, st_) + (size_t) g_first * ik_rb();
                         x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
                         x.bytes[1] = (size_t) ng * ik_rb();
                         x.n = 2;
@@ -16702,7 +16713,7 @@ struct Model::Impl {
             if (ng > 0) dump_sub(d, "latent", l.il, p0, ng, d.latent, (size_t) ng * HD * 4);
             dump_sub(d, "topk", l.il, p0, T, d.topk, (size_t) T * topk_stride() * 4);
             for (int t = 0; t < T; ++t) ar.nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][t] : 0;
-            ckv = sr.ckv[(size_t) l.dev];
+            ckv = ckv_of(sr, (size_t) l.dev, st_);
         }
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;

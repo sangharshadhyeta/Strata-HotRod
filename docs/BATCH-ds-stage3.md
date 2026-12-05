@@ -85,6 +85,42 @@ takes (host-side picks, no async mailbox overlap, which the solo decode has) and
 calls, each of which synchronises every device stream: about 2 syncs per layer per window. The shared work does not pay for them, so
 the pair is slower than two solo runs. Also, the garbage slot ran to the length limit (above). Not yet measured on the card.
 
+## Qwen's structure, and the rule for this pass
+
+Qwen (`src/core/verify.cpp`, `Verifier::run_slot_rows` ~7138, read in `/home/Projects/Strata-edge0-chunk`): the rows of a window are
+contiguous per slot (`rows[t]` is the slot of row t; `stage_batch` writes the commit map per slot), one recorded graph per row layout
+(`exec_bm_[bkey(rows, S, 0)]`), one pass over the layers for all rows (the experts are the shared part; the pool serves the CPU lane once
+per layer for all rows), each row reads and writes its own slot's caches through the slot table, the per-row sampling (`sample_rows`,
+each slot's `slot_sp_`), and a per-slot commit (`h_commitb_`: the kept prefix of each slot's rows). No global "current" slot exists in
+that pass.
+
+DeepSeek follows the same rule: **no code path inside a multi-slot window may use a single current conversation.** The live state
+(`state_now`, the plain members) is the state the prologue and the epilogue of a window select, for their host bookkeeping only; the
+layer pass reads and writes each row's buffers through its own state's accessors. Where a buffer is per state, the accessor is the
+state's own entry (the live pointer when the state is live, its `_other` entry otherwise: `swap_state` keeps exactly that layout).
+
+### Per-buffer binding (the list the layer pass uses)
+
+| Buffer | Owner | Bound by (accessor) | Used in | Written in the pass |
+|---|---|---|---|---|
+| `conv` (pos, toks, ctoks, slot_held) | state | `conv_of(s)` | prologue (toks, ctoks, emb row), epilogue (pos), Engram ids (`eg_issue` takes the row's `ctoks`) | per row |
+| `Layer::win` (ring, 128 rows) | state, per layer | `win_of(l, s)` | `ring_to_ext`, `ext_to_ring`, `ring_in` dump | per row, at its position |
+| `Layer::c_kv`, `c_score` (compressor groups) | state, per layer | `c_kv_of(l, s)`, `c_score_of(l, s)` | `compress_win` | per row |
+| `Src::ckv[dev]` (compressed K/V rows) | state, per source | `ckv_of(sr, dev, s)` | `Finish` writes of new group rows, `sparse_attn` (`ckv`) | per row |
+| `Src::ik[dev]` (index keys) | state, per source | `ik_of(ks, dev, s)` | `Finish` writes, `index_score` | per row |
+| `cur_topk_n`, `cur_cand_n` (the carried counts) | state | the plan (`plan_window` on the state, in the prologue) | `wp.topk`, `wp.cand` of the row's attention | per row, in the prologue |
+| `eg_win[l.eg]` (Engram batch of one layer) | row x layer, host reads | issued right before the row's attention, consumed in it | `eg_finish`, Engram gate | per row; the host buffer `h_eg` is shared, so the row's device copies must finish before the next row's issue (a stream sync at Engram layers only) |
+| `h_ckv`, `h_ik`, `ev_*`, `x_stage` (host and event staging) | shared scratch | per window | `replicate` (single GPU: nothing to copy), remote hand-off (off with one GPU) | shared; not per state |
+| `d.h`, `d.pre`, `d.x`, `d.ext`, `d.q`, `d.topk`, `d.cand`, scratch of `layer_attn` | row scratch | copied in from the row's carry (`bh_res[i]`, `bpre[i]`) into row 0 | the row's attention | per row, then copied out to `bh_att[i]`, `bapre[i]` |
+| `bh_res`, `bh_att`, `bpre`, `bapre` | the window's per-row carry | row i | between the rows' attention and the shared FFN | per row |
+| `d.a_pre` (attention pre-mix; the FFN's pre-norm reads it per row) | row | `bapre[i]` saved after the row's attention, restored for the FFN | `layer_ffn` (`hc_pre_norm`) | per row |
+| `d.logits` row i | the window's head output | row i = slot i | `sample(..., row = i)` | the head, once for all rows |
+| stand-in flags `used[t]`, `risk[t]` | window row t | row t of the shared FFN | the re-check (`recheck_rows`) | the route kernel, per row |
+| experts, router, CPU lane, shared expert, combine, `hc_post` of the FFN | shared on purpose | the FFN's rows | `layer_ffn` (one pass for n rows) | once per layer |
+
+What the prologue and epilogue still do with `select_slot`: the plan (`plan_window` writes the state's carried counts) and the position.
+These are per-slot host steps before and after the layer pass, not part of it. The pass itself selects nothing.
+
 ## Live tests (to run on the card, `--batch 2`, `--no-expert-cache`, greedy, same prompts)
 
 * With `STRATA_BATCH_COMBINED` unset: byte-identical output to the stage-2 build for the same two requests (both slots, interleaved).
