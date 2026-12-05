@@ -1064,9 +1064,10 @@ struct Layer {
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
-    // --batch: the same three of the states not selected, by state number (Impl::select_slot swaps them); null without --batch
-    uint8_t* win_other[strata::ds4::batch::kSets] = {};
-    float *c_kv_other[strata::ds4::batch::kSets] = {}, *c_score_other[strata::ds4::batch::kSets] = {};
+    // --batch: the same three of the states not selected, by state number (Impl::select_slot swaps them); one entry per state
+    // (sized at load: N + 1 with --batch, 1 without; null where the state's are not allocated)
+    std::vector<uint8_t*> win_other;
+    std::vector<float*> c_kv_other, c_score_other;
     // a run of chunks' mid-run checkpoint (feed_mark): the ring and the partial group as they were before a row
     uint8_t* snap_win = nullptr;
     float *snap_kv = nullptr, *snap_sc = nullptr;
@@ -1130,7 +1131,7 @@ struct Src {
     int64_t cap = 0;
     // per device (nullptr where no layer reads it): rows of kKvFp4 (the compressed KV), kKvFp4p (the index keys)
     std::vector<uint8_t*> ckv, ik;
-    std::vector<uint8_t*> ckv_other[strata::ds4::batch::kSets], ik_other[strata::ds4::batch::kSets];   // --batch: the unselected states' rows
+    std::vector<std::vector<uint8_t*>> ckv_other, ik_other;   // --batch: the unselected states' rows, by state (sized at load)
     uint8_t *h_ckv = nullptr, *h_ik = nullptr;   // pinned: a window's new rows, on their way to the other devices
     cudaEvent_t ev_ckv = nullptr, ev_ik = nullptr;
     // threads: whether devices outside the source's group read it, and the host-mapped hand-off of a window's new rows
@@ -1439,21 +1440,23 @@ struct Model::Impl {
     static constexpr int kChecks = Slot::kChecks;
     Slot conv;
     // --batch (docs/BATCH-ds-stage2.md): conv, the layers' win / c_kv / c_score and the sources' ckv / ik are state
-    // `state_now`'s: the batch slots 0 and 1 (state_cells tokens each) or the main one, kMain (max_context), which the
+    // `state_now`'s: the batch slots 0 .. N-1 (state_cells tokens each) or the main one, main_st() = N (max_context), which the
     // requests on the control lines use.  The `_other` members hold the states not selected, by number (the selected one's
     // entry is null).  Every kernel reaches the state through those pointers, so selecting is a swap of them with the
-    // decode streams idle.
-    Slot conv_other[strata::ds4::batch::kSets];
-    int state_now = strata::ds4::batch::kMain;
-    int other_topk_n[strata::ds4::batch::kSets][kWin] = {}, other_cand_n[strata::ds4::batch::kSets][kWin] = {};
+    // decode streams idle.  All of them are sized at load for nstates() states (N = o.batch; one without batch).
+    std::vector<Slot> conv_other;
+    int state_now = 0;   // (load: the main state)
+    std::vector<int> other_topk_n, other_cand_n;   // kWin entries per state
+    int main_st() const { return strata::ds4::batch::main_state(o.batch); }
+    int nstates() const { return strata::ds4::batch::states(o.batch); }
     int64_t state_cells(int s) const {
-        return o.batch > 0 && s != strata::ds4::batch::kMain && o.batch_context > 0 ? std::min(o.batch_context, o.max_context)
-                                                                                   : o.max_context;
+        return o.batch > 0 && s != main_st() && o.batch_context > 0 ? std::min(o.batch_context, o.max_context)
+                                                                    : o.max_context;
     }
     int64_t cells() const { return state_cells(state_now); }
     // The buffers of state s, whether or not it is the live one: the live state's are the plain members, any other state's are its
     // `_other` entry (swap_state keeps exactly that layout). A window's row binds its own state through these, never through the live
-    // members alone (docs/BATCH-ds-stage3.md, the binding list). Without --batch s is always state_now (kMain): the same pointers as before.
+    // members alone (docs/BATCH-ds-stage3.md, the binding list). Without --batch s is always state_now (the main state, 0): the same pointers as before.
     Slot& conv_of(int s) { return s == state_now ? conv : conv_other[s]; }
     uint8_t* win_of(const Layer& l, int s) const { return s == state_now ? l.win : l.win_other[s]; }
     float* c_kv_of(const Layer& l, int s) const { return s == state_now ? l.c_kv : l.c_kv_other[s]; }
@@ -1473,11 +1476,11 @@ struct Model::Impl {
             sr.ckv.swap(sr.ckv_other[i]);
             sr.ik.swap(sr.ik_other[i]);
         }
-        std::swap_ranges(cur_topk_n, cur_topk_n + kWin, other_topk_n[i]);
-        std::swap_ranges(cur_cand_n, cur_cand_n + kWin, other_cand_n[i]);
+        std::swap_ranges(cur_topk_n, cur_topk_n + kWin, other_topk_n.begin() + (size_t) i * kWin);
+        std::swap_ranges(cur_cand_n, cur_cand_n + kWin, other_cand_n.begin() + (size_t) i * kWin);
     }
     void select_slot(int s) {
-        if (o.batch != strata::ds4::batch::kSlots || s == state_now || s < 0 || s >= strata::ds4::batch::kSets) return;
+        if (o.batch <= 0 || s == state_now || s < 0 || s >= nstates()) return;
         std::lock_guard<std::mutex> warm_lk(warm_mu);
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
@@ -1489,8 +1492,90 @@ struct Model::Impl {
         logits_all = false;
         state_now = s;
     }
-    static const char* batch_mem_hint() {
-        return " (--batch 2: the batch slots' state does not fit; use a smaller --batch-context, or run without --batch)";
+    std::string batch_mem_hint() const {
+        return " (--batch " + std::to_string(o.batch) + ": the batch slots' state does not fit; use fewer slots (--batch N, at most " +
+               std::to_string(batch_fit) + " here) or a smaller --batch-context, or run without --batch)";
+    }
+    // The per-state vectors, for nstates() states (N slots and the main one; one without batch). Sized after batch_fit_check, so N
+    // is bounded by the memory, not by a number here. The entries of the states not selected are null until their buffers exist.
+    void size_states() {
+        const size_t ns = (size_t) nstates();
+        conv_other.resize(ns);
+        other_topk_n.assign(ns * kWin, 0);
+        other_cand_n.assign(ns * kWin, 0);
+        tune_last_pos_s.assign(ns, -1);
+        for (Src& s : srcs) {
+            s.ckv_other.assign(ns, std::vector<uint8_t*>());
+            s.ik_other.assign(ns, std::vector<uint8_t*>());
+            for (int b = 0; b < o.batch; ++b) {
+                s.ckv_other[(size_t) b].assign(devs.size(), nullptr);
+                s.ik_other[(size_t) b].assign(devs.size(), nullptr);
+            }
+        }
+        for (Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                Layer& l = member(l0, m);
+                l.win_other.assign(ns, nullptr);
+                l.c_kv_other.assign(ns, nullptr);
+                l.c_score_other.assign(ns, nullptr);
+            }
+    }
+    // --batch: the largest number of slots the memory free at start takes (batch_fit), and what a state takes, from the layout the load
+    // has now: the layers' windows and compressor groups (fixed, on the card), the sources' compressed rows (K/V, per token: on the card,
+    // or in RAM with --kv-host).  The main state takes the same, at max_context.  Refused (false, err) when --batch N does not fit: the
+    // message names the largest N at --batch-context, and the longest --batch-context N slots take.  One GPU only (the load checks it).
+    bool batch_fit_check(std::string& err) {
+        const double MB = 1048576.0;
+        const int kvh = kv_host >= 0 ? kv_host : (std::getenv("STRATA_KV_HOST") != nullptr ? (std::atoi(std::getenv("STRATA_KV_HOST")) != 0 ? 1 : 0)
+                                                                                           : (o.max_context > 131072 ? 1 : 0));
+        double fixed_layers = 0, fixed_src = 0, per_cell = 0;   // bytes; per_cell: per token of a state (the sources' rows / ratio)
+        for (const Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                const Layer& l = member(l0, m);
+                fixed_layers += (double) g.win * (double) win_rb();
+                if (l.kv_src && l.ratio > 1) fixed_layers += 2.0 * l.ratio * g.hd * sizeof(float);
+            }
+        for (const Src& s : srcs) {
+            const double r = (double) std::max(1, s.ratio);
+            if (!s.ckv.empty() && s.ckv[0] != nullptr) { fixed_src += (double) ckv_rb(); per_cell += (double) ckv_rb() / r; }
+            if (!s.ik.empty() && s.ik[0] != nullptr) { fixed_src += (double) ik_rb(); per_cell += (double) ik_rb() / r; }
+        }
+        // the card's share of a state: its layers (always), its sources' rows (unless they are in RAM)
+        const double fixed_v = fixed_layers + (kvh ? 0.0 : fixed_src), cell_v = kvh ? 0.0 : per_cell;
+        const double fixed_r = kvh ? fixed_src : 0.0, cell_r = kvh ? per_cell : 0.0;
+        const int64_t cb = state_cells(0), mx = o.max_context;   // a slot's tokens, the main state's
+        const double slot_v = fixed_v + cell_v * (double) cb, slot_r = fixed_r + cell_r * (double) cb;
+        const double main_v = fixed_v + cell_v * (double) mx, main_r = fixed_r + cell_r * (double) mx;
+        // the card's free memory now, less what the dense weights (and the head) take, which load after this: the scratch is in
+        size_t fr = 0, tot = 0;
+        CK(cudaSetDevice(devs[0].id));
+        CK(cudaMemGetInfo(&fr, &tot));
+        double dense = (double) mat_bytes("head") + (double) g.vocab * 4 + (double) (16u << 20);
+        for (const Layer& l : L) dense += (double) l.dense_bytes - (double) g.win * (double) win_rb() - (double) (2u << 20);   // (the split's
+        // dense_bytes include the layer's window ring, which fixed_layers counts as a state's)
+        const double avail_v = (double) uma_free(devs[0].id, fr) - dense;
+        const double avail_r = (double) ram_avail();
+        const double fit_v = avail_v - main_v, fit_r = avail_r - main_r;   // what the slots may take beside the main state
+        long long M = (long long) 1 << 40;   // (unbounded: no slot takes anything)
+        if (slot_v > 0) M = std::min<long long>(M, fit_v > 0 ? (long long) (fit_v / slot_v) : 0);
+        if (slot_r > 0) M = std::min<long long>(M, fit_r > 0 ? (long long) (fit_r / slot_r) : 0);
+        batch_fit = M;
+        const long long N = o.batch;
+        std::fprintf(stderr, "ds4: --batch %lld: a batch slot takes %.1f MB of VRAM and %.1f MB of RAM (%lld tokens: the layers' rings and "
+                             "compressor groups, %s); the memory free at start fits %lld slots at --batch-context %lld (the largest --batch: %lld)\n",
+                     N, slot_v / MB, slot_r / MB, (long long) cb, kvh ? "the K/V in RAM (--kv-host)" : "the K/V on the card", M, (long long) cb, M);
+        if (N <= M) return true;
+        // the longest --batch-context that N slots take (the VRAM and RAM limits, the main state as it is)
+        double T = (double) mx;
+        if (cell_v > 0) T = std::min(T, (fit_v / (double) N - fixed_v) / cell_v);
+        if (cell_r > 0) T = std::min(T, (fit_r / (double) N - fixed_r) / cell_r);
+        const long long Tl = T < 0 ? -1 : (long long) T;
+        err = "--batch " + std::to_string(N) + ": " + strata::ds4::batch::words(o.batch) + " slots do not fit in the memory free at start (" +
+              std::to_string(M) + " slots fit at --batch-context " + std::to_string((long long) cb) + "; " +
+              (Tl >= 1 ? std::to_string(N) + " slots fit at --batch-context " + std::to_string(Tl) : std::string("not even one slot of 1 token fits")) +
+              "): use " + (M >= 2 ? "--batch " + std::to_string(M) + " or fewer" : std::string("no --batch")) +
+              ", a smaller --batch-context, or the memory that the other programs on the card hold back";
+        return false;
     }
     // DS4_ROLLBACK (opt-in; docs/ROLLBACK-ds.md): the switch and the point's size are the engine's; the points are conv.rb_ring
     bool rb_armed = false;            // rollback_arm accepted: the serve loop takes points and rewinds on a brake
@@ -1713,6 +1798,7 @@ struct Model::Impl {
     // memory they leave goes to the experts.  The index keys, scanned in full for every token, stay on the card.  A long prompt reads
     // more rows per chunk, so short contexts keep them on the card.  kv_host_bytes: what went to RAM.
     int kv_host = -1;
+    long long batch_fit = 0;   // --batch: the most slots the memory free at start takes (batch_fit_check; printed as INFO batch_max)
     size_t kv_host_bytes = 0;
     // --kv-grow step 2 (docs/KV-GROW-ds.md): the main state's K/V sources are VMM ranges mapped only as far as the cells in use.
     // kvg_on: the expert arena gives its top chunks to the K/V and takes them back (off: the K/V grows from new chunks).
@@ -1740,7 +1826,7 @@ struct Model::Impl {
     StandinTune tune;
     std::string tune_path;
     float tune_b = -1.0f;
-    int64_t tune_last_pos_s[strata::ds4::batch::kSets] = {-1, -1, -1};   // per state (--batch: a slot's steps alternate; kMain alone without --batch)
+    std::vector<int64_t> tune_last_pos_s = std::vector<int64_t>(1, -1);   // per state (--batch: a slot's steps alternate; sized at load: nstates())
     long long tune_toks = 0;
     // S14 (ds4_standin_req.hpp): a request that declared its stand-in strictness (standin_floor / standin_mult).  req_loose: the device block
     // holds the request's floor and budget (request_standin_begin .. _end); while it is set the decode steps do NOT train the budget's tuner,
@@ -3465,6 +3551,7 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        state_now = main_st();   // (the per-state vectors are sized by size_states, after the memory check: batch_fit_check)
         const double t0 = now_ms();
         if (!pk.load(o.pack, err)) return false;
         g.from(pk);
@@ -3497,9 +3584,12 @@ struct Model::Impl {
         std::vector<int> ids = o.gpus;
         if (ids.empty())
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
-        if (o.batch != 0 && (o.batch != strata::ds4::batch::kSlots || ids.size() != 1)) {
-            err = o.batch != strata::ds4::batch::kSlots ? "--batch: only 2 slots are supported"
-                                                        : "--batch: one GPU only (several are untested with two slots); name one with --gpus";
+        if (o.batch < 0 || o.batch == 1) {   // (--batch 1 is one request at a time: the engine gets 0)
+            err = "--batch " + std::to_string(o.batch) + ": a batch has 2 or more slots";
+            return false;
+        }
+        if (o.batch > 0 && ids.size() != 1) {
+            err = "--batch: one GPU only (several are untested with " + strata::ds4::batch::words(o.batch) + " slots); name one with --gpus";
             return false;
         }
         devs.resize(ids.size());
@@ -3956,12 +4046,6 @@ struct Model::Impl {
         for (Src& s : srcs) {
             s.ckv.assign(devs.size(), nullptr);
             s.ik.assign(devs.size(), nullptr);
-            if (o.batch > 0) {
-                for (int b = 0; b < o.batch; ++b) {
-                    s.ckv_other[b].assign(devs.size(), nullptr);
-                    s.ik_other[b].assign(devs.size(), nullptr);
-                }
-            }
         }
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
@@ -4032,6 +4116,12 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(d.freqs_comp, freqs_comp.data(), freqs_comp.size() * 4, cudaMemcpyHostToDevice));
+            // --batch: the states' K/V and rings must fit the memory free now (refused here, not in the middle of the allocations); then
+            // the per-state vectors take their states
+            if (di == 0) {
+                if (o.batch > 0 && !batch_fit_check(err)) return false;
+                size_states();
+            }
             for (Src& s : srcs) {
                 if (s.h_ckv == nullptr) {   // (its events belong to the source layer's device: it records them)
                     if (!halloc(s.h_ckv, (size_t) kWin * ckv_rb(), err) || !halloc(s.h_ik, (size_t) kWin * ik_rb(), err))
@@ -4597,9 +4687,9 @@ struct Model::Impl {
                 select_slot(b);
                 reset();
             }
-            select_slot(strata::ds4::batch::kMain);
-            std::fprintf(stderr, "ds4: --batch 2: two batch slots of %lld tokens beside the main one of %lld, decoded in turn (no shared pass: no speed gain)\n",
-                         (long long) state_cells(0), (long long) o.max_context);
+            select_slot(main_st());
+            std::fprintf(stderr, "ds4: --batch %d: %s batch slots of %lld tokens beside the main one of %lld, decoded in turn (no shared pass: no speed gain)\n",
+                         o.batch, strata::ds4::batch::words(o.batch).c_str(), (long long) state_cells(0), (long long) o.max_context);
         }
         start_warm();
         return true;
@@ -5581,7 +5671,7 @@ struct Model::Impl {
         const bool ram = kv != nullptr ? std::atoi(kv) != 0 : o.max_context > 131072;
         const size_t total = devs.empty() ? 0 : devs[0].total >> 20;
         return name + "/" + std::to_string(total) + "MiB/ctx" + std::to_string((long long) o.max_context) + "/kv-" + (ram ? "ram" : "card") +
-               "/dspark-" + (o.dspark ? "on" : "off") + (o.batch > 0 ? "/batch2" + (o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) : std::string());
+               "/dspark-" + (o.dspark ? "on" : "off") + (o.batch > 0 ? "/batch" + std::to_string(o.batch) + (o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) : std::string());
     }
     std::map<std::string, int64_t> vram_reserve_read() const {
         std::map<std::string, int64_t> m;
@@ -14922,8 +15012,10 @@ struct Model::Impl {
     // sample(..., row = i). Each slot's conv gains one token and its position moves on as a decode step does. Refused (err) with the
     // stand-ins on: their flip re-check and per-row flags are per token (not in this pass yet).
     bool step_rows(const int* states, const int* tokens, int n, std::string& err) {
-        if (o.batch != strata::ds4::batch::kSlots || n < 1 || n > strata::ds4::batch::kSlots) {
-            err = "combined window: needs --batch and 1 to 2 rows";
+        // (the rows: at most the slots and at most kCombinedRows, the window's row buffers; a combined window of more rows is not run)
+        static_assert(strata::ds4::batch::kCombinedRows == kWin, "the combined window's rows are the window's rows (kWin)");
+        if (o.batch <= 0 || n < 1 || n > o.batch || n > strata::ds4::batch::kCombinedRows) {
+            err = "combined window: needs --batch and 1 to " + std::to_string(std::min(o.batch, strata::ds4::batch::kCombinedRows)) + " rows";
             return false;
         }
         if (devs.size() != 1 || L.empty()) {
@@ -18329,6 +18421,7 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
     return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 int Model::batch_slots() const { return p_->o.batch; }
+long long Model::batch_fit_slots() const { return p_->batch_fit; }
 void Model::select_slot(int slot) { p_->select_slot(slot); }
 int64_t Model::pos() const { return p_->conv.pos; }
 int64_t Model::max_context() const { return p_->cells(); }

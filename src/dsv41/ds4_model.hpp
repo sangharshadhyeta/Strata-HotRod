@@ -33,7 +33,8 @@ struct Options {
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
     int cpu_threads = 0;              // 0: the physical cores
-    // --batch: 2 = two batch slots beside the main conversation, each with its own K/V and state; 0: off.  batch_context: the
+    // --batch N: N (>= 2) batch slots beside the main conversation, each with its own K/V and state (the memory decides the most, at
+    // load); 0: off.  batch_context: the
     // tokens a batch slot holds (--batch-context; 0: max_context, as the main one)
     int batch = 0;
     int64_t batch_context = 0;
@@ -132,7 +133,8 @@ public:
 
     /// Feeds `token` at position pos(); with logits, the next token's logits are left on the head's device.
     bool step(int token, bool logits, std::string& err);
-    /// --batch stage 3 (STRATA_BATCH_COMBINED=1): one window of n rows, row i = one token of state states[i] (n <= 2): the attention of each
+    /// --batch stage 3 (STRATA_BATCH_COMBINED=1): one window of n rows, row i = one token of state states[i] (1 <= n <= the slots and
+    /// <= strata::ds4::batch::kCombinedRows): the attention of each
     /// row on its state, the MoE of all rows together. Logits: row i is states[i]'s (sample(..., row = i)). Refused with the stand-ins on.
     bool step_rows(const int* states, const int* tokens, int n, std::string& err);
     /// Feeds n tokens (windows of up to 16, or a long run in chunks of prefill_chunk); the last `logits_rows` of them get
@@ -192,6 +194,8 @@ public:
     /// --batch: the batch slots (0: off), and making one of them (or the main state, number batch_slots()) the one every
     /// state call works on; max_context() is then that state's.
     int batch_slots() const;
+    /// --batch: the most slots the memory free at start takes (computed at load; the INFO line says it as batch_max)
+    long long batch_fit_slots() const;
     void select_slot(int slot);
 
     void reset();
