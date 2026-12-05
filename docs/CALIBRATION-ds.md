@@ -1,107 +1,97 @@
-# DeepSeek calibration: the prompt reader count
+# DeepSeek calibration: the map and the port
 
-DeepSeek-V4.1-Flash has one setting that depends on the PC more than on the model: `DS4_READERS`, the number of
-threads that read the experts a prompt streams from the drive. The engine's default is the PC's hardware threads,
-kept within 8 to 32. This calibration measures that setting on your PC and writes a different value into the run
-config only when it is faster by more than the measurement noise.
+This file has two parts. The first is the map: every calibration step in the Qwen engine, where it is in the code,
+and whether DeepSeek has it, can have it, or should not have it. The second part (from "What runs now") says what
+the DeepSeek calibration does. A step marked "to build" in the map is not in the code yet; the section is updated as
+each step lands.
 
-It is opt-in. Nothing runs it by default, and the setup's `--calibrate` does not reach DeepSeek.
+File references are relative to the repository root. The Qwen code named here is the Qwen engine tree on the
+`edge0` branch. Its `tools/calibrate.py` is the burst version. The copy in this DeepSeek tree is an older
+one-setting-at-a-time sweep (row 17).
 
-## Run it
+## The map
 
-```sh
-python3 tools/calibrate.py --engine dsv41 /path/to/strata-ds41v.json
-python3 tools/calibrate.py --engine dsv41 /path/to/strata-ds41v.json --readers 8,16   # choose the candidates
-```
+"DS has it" says what the DeepSeek tree has now.
 
-Stop the DeepSeek server first. The calibration starts its own engine, and it refuses to run while one is up:
+| # | Qwen step | Qwen file:line | DS has it? | Applies to DS? | Reason / plan |
+|---|---|---|---|---|---|
+| 1 | Runs by default at install; asks first; `--no-calibrate` skips it | `setup.py:7333-7340` (default run), `setup.py:6242-6246` (flags) | No. The DS install never tunes: `install_dsv41` (`setup.py:8378`) writes the config at `setup.py:8631` and returns or starts | Yes | Build: a default-on DS step in `install_dsv41`, with the same ask and skip. |
+| 2 | By hand: `--calibrate`, with `--model` / `--family` targets | `setup.py:6345-6368`, `setup.py:4881` (targets) | Partly. `calibrate_config` (`setup.py:6891`) calls `tools/calibrate.py` `run()` (`:224`) for any config, DeepSeek too, which has no DeepSeek guard | Yes | Build: route a DeepSeek config to `calibrate_ds`. This is a bug fix, not only a port. |
+| 3 | The measurement: one engine start in burst mode, real answers until the tuner says it settled | `tools/calibrate.py:261-351`, `:273-275` (`STRATA_ONLINE_TUNE=burst`) | No online tuner. `include/strata/core/online_tuner.hpp` is not in the DS tree | Partly | DS has live learners instead: the stand-in budget tuner (`src/dsv41/ds4_standin_tune.hpp`) and the look-ahead learner. A burst mode for them is engine C++ and needs a live test. Not built (see "Not built"). |
+| 4 | The learners train on this PC, nothing downloaded: `STRATA_LA_LEARN=1` in the run | `tools/calibrate.py:197-198`, `:274-275`; `setup.py:2392` (config env); `setup.py:2454-2466` (no download) | The engine has the look-ahead learner on by default (`src/dsv41/ds4_model.cu:4557-4561`). No calibration step trains it | Yes | Build: a training phase before the measurement, learner on, real answers, learned file kept. |
+| 5 | The tuner's saved state is deleted at the start, so the calibration learns "afresh" | `tools/calibrate.py:266-272` (`state.unlink()`) | n/a | No | Not ported on purpose: it deletes learned state. The DS training phase copies the learned files first and keeps them (step 4). |
+| 6 | QUIT, then wait: the engine writes what it learned | `tools/calibrate.py:369-383` (`close`) | Yes: `close` is used by `tools/calibrate_ds.py:383`; the engine saves the look-ahead file at its end (`src/dsv41/ds4_model.cu:2603-2606`) | Yes | Exists. |
+| 7 | Prompt chunks of a layer split (`--prefill-pipe`) | `tools/calibrate.py:100-136`, `:53-54`; `src/prefill/prefill.cpp:2309` | No. The DS engine ignores `--layer-split` (`src/dsv41/ds4_main.cpp:2479`) and has no `--prefill-pipe` | No | The DS prompt chunk is learned by the engine itself, in `<pack>/prefill-chunk.txt` (`src/dsv41/ds4_model.cu:5593`). Nothing to measure here. |
+| 8 | The shared expert on its own stream (`STRATA_SH_STREAM`, AMD only) | `tools/calibrate.py:46`, `:325-348` | No. `src/dsv41` does not read `STRATA_SH_STREAM` | No | A HIP switch the DS engine does not have. |
+| 9 | The adaptive expert tier: `--adapt-every`, `--adapt-swaps`, `--adapt-decay` | `tools/calibrate.py:47`, `:386-397` | No. `src/dsv41/ds4_main.cpp` has none of the three | No | DS follows its own ring and stand-in budget. The flags do not exist in DS. |
+| 10 | `--pcie-frac`, `--spec-min-p`, `--pool-workers`, `--aux-cpus` | `tools/calibrate.py:386-397`; `serve/server.py:1311-1320` (per-request keys) | No. None of these is in `src/dsv41/ds4_main.cpp` (0 hits). The server accepts the keys, but the DS engine has nothing to set | No | DS has its own `DS4_*` knobs with their own defaults. Not measured here. |
+| 11 | Settings written into the config: args (`apply`) and env (`apply_env`), old choices removed | `tools/calibrate.py:386-407` | Partly. `DS4_READERS` goes into `env`, with a backup and a record (`tools/calibrate_ds.py:277-289`) | Yes | Exists for the reader count. Removing an old value must not remove one the person set by hand (step 5). |
+| 12 | Results keyed on the machine and the model: GPU, VRAM, CPU, RAM, model, context, images | `setup.py:5009-5023` (`hardware_key`), `setup.py:5052` (record), `setup.py:5066-5078` (reuse) | The key exists (`hardware_key`, `setup.py:6873`, shared). The DS run writes no record to the settings file, only `cfg["tuned"]` | Yes | Build: save the reader count under the key in the settings file, and reuse it at install. |
+| 13 | A changed setting starts a new search: no saved record for the new key, so it runs again | `setup.py:7316-7322` (saved values applied), `setup.py:5025-5063` | No | Yes | Build: same key, reuse; new key, search again. |
+| 14 | Hand-set values win | `tools/calibrate.py:386-397` (`DEFAULTS`); `tools/calibrate_ds.py:426-427` (the config's value is the base) | Partly. The config's value is read as the base, but it is still measured against | Yes | Build: a `DS4_READERS` the person set (not the calibration's own record) is not measured. The env var is the flag by hand. |
+| 15 | The web page shows calibration | `serve/` has no calibration text; only `serve/server.py:1311` (a comment) | Same: nothing | n/a | Nothing to port. The console lines and the engine log are what show a step acted (see "What runs now"). |
+| 16 | Refusals before any engine starts: a server on the port, an engine already running, a chunk not settled | none in `tools/calibrate.py`; DS: `tools/calibrate_ds.py:178-225` | Yes (DS only) | Yes | Exists. The training phase is what settles the chunk, so the chunk refusal is checked after it. |
+| 17 | The old sweep: one setting at a time, a restart per value | `tools/calibrate.py:224` (`run`) in this tree; the Qwen docstring (`tools/calibrate.py:11-13`) says it took 80-90 min and its picks lost together | Yes, in this tree (the old version) | No | Not used for DeepSeek. The DS path no longer calls `run()` (step 2). |
+| 18 | A failed engine start in a later step is a losing candidate, not a failed run | `tools/calibrate.py:355-366` (`restart`) | Partly: a failed leg is a losing candidate (`tools/calibrate_ds.py:452-458`) | Yes | Exists for the reader legs. A failed training start is logged and the run goes on without training (step 4). |
+| 19 | The learned files are put back after each measured leg; a file the leg made is moved aside | DS only: `tools/calibrate_ds.py:245-273` | Yes | Yes | Exists. Fix (step 6): the moved-aside files are kept. The run currently deletes them with `rmtree` (`tools/calibrate_ds.py:485`). |
+| 20 | Caps for the burst: 25 min, 120 rounds, a 3000-token long prompt | `tools/calibrate.py:235-237` | No | Yes | Build as the training phase's caps (step 4). |
 
-- a server listens on the config's `port`, or
-- a DeepSeek engine (`strata-dsv41 --serve`) is already running.
+## What runs now
 
-It also refuses when the PC's prompt chunk is not settled yet (a row with `settled = 1` in `prefill-chunk.txt`
-of the pack). The engine settles the chunk on real prompts first. The calibration does not touch it.
+The steps are added one at a time. A step counts as built only when its code and its tests are in this tree. Nothing
+runs live in this work: the first real run is the owner's, on the PC.
 
-Each refusal prints one line, starts no engine and changes nothing.
+### Reader count (opt-in until step 2; default-on after)
 
-## What is measured
+`tools/calibrate_ds.py`. It measures `DS4_READERS`, the threads that read the expert bytes from the drive. The
+candidates are the grid values next to the default (`READER_GRID` 8, 16, 32). Each candidate runs as A B B A, four
+engine starts. A value is kept only when it beats the default by more than the noise and by `MIN_GAIN` (3%), and the
+probe answers are the same in every leg. The value is written as `env.DS4_READERS`, with a backup beside the config
+and a record under `tuned.ds4_readers`.
 
-| Leg | What it does |
-|---|---|
-| A (default) | The config as it is: `DS4_READERS` unset (or the value the config already has). |
-| B (candidate) | The same config with `DS4_READERS` set to the candidate. |
+Console lines: `DeepSeek read calibration: DS4_READERS <base> ...`, `leg N: ...`, `read <x> GB/s, decode <y> tok/s`,
+`DS4_READERS <c> vs the default <base>: wins (...)` or `kept (...)`, `Written: DS4_READERS <c> in <config>`, or
+`Kept the default: ...`.
 
-Candidates are the nearest values of 8, 16 and 32 below and above the default. On a 12-thread PC the default is
-12, so the candidates are 8 and 16. Each candidate runs as **A B B A**: four engine starts, two per arm.
+### Training phase (to build, step 4)
 
-Every leg is a fresh engine start. `DS4_READERS` is read when the engine starts, so there is no other way.
-Each leg runs the same fixed prompts at temperature 0:
+Before the reader legs, one engine start with `STRATA_LA_LEARN=1` runs real answers: one long and two short prompts,
+256 tokens each. It stops when the prompt chunk is settled (`<pack>/prefill-chunk.txt`, the settled flag) and at least
+`TRAIN_MIN_ROUNDS` rounds have run, or at `TRAIN_MAX_SECONDS` or `TRAIN_MAX_ROUNDS`. Then QUIT: the engine saves the
+look-ahead learner (`<pack>/hotrod-predictor.bin`) and the stand-in tuner (`<pack>/standin-tune.txt`). The learned
+files the training may change are copied first into `<pack>/learned-before-calibration-<time>/`, and that copy is
+kept.
 
-- a warm-up prompt (not measured),
-- two long prompts (2048 and 4096 tokens, cut from `docs/DEEPSEEK41.md`),
-- two short questions,
-- a probe prompt with the same text in every leg.
+### Saved per PC and model (to build, steps 3 and 4)
 
-The measured prompts start with a header that is unique to the leg, so no prompt is ever read from a cache of
-another leg. The calibration also gives each leg its own session folder, so nothing carries over.
+The result is saved in the settings file under `hardware_key` (GPU, VRAM, CPU, RAM, model, context, images), as the
+setup does for Qwen. An install or re-install with the same key reuses it and runs no leg. A different key runs the
+search again. The training phase also runs once per key.
 
-Two figures come from the engine's own lines (parsed by their fixed prefix and by the words around the numbers,
-never by a pattern on the answer):
+### Hand-set values (to build, step 5)
 
-- **Read speed**: the GB/s of the `ds4 prompt stream` lines, for the two long prompts.
-- **Decode speed**: the tok/s in `generated in ... ms (T tok/s)` of the `maya ds4 serve:` line.
+A `DS4_READERS` the person set in the config's `env` is kept, and the calibration does not measure it. A value the
+calibration wrote is recognised by its record (`tuned.ds4_readers.value`).
 
-The probe's token ids are compared across all legs, so a reader count that changes an answer is caught.
+### Flags
 
-## How a value wins
+- `setup --no-calibrate`: the install does not tune. The default tunes; the console asks first, and `--yes` answers yes.
+- `tools/calibrate.py --engine dsv41 <config> [--readers 8,16]`: the reader count, by hand.
+- `DS4_READERS` in the config's `env`: a value by hand, which wins over the calibration.
 
-A candidate is kept only when all of these hold:
+## Not built, and why
 
-1. The read speed is higher than the default's by more than the **noise**. The noise is the largest spread of
-   the two repeated arms, `(max - min) / mean`, and it is at least **3%** (`MIN_GAIN`).
-2. Both candidate legs are faster than the mean of the default's legs.
-3. The probe answers are identical in every leg, and no measured prompt was read from a cache.
-4. The decode speed has not fallen below the default by more than its own noise (or 3%).
+- **A burst mode for the stand-in tuner (row 3).** It is the DeepSeek counterpart of the Qwen online tuner. It needs
+  the tuner to report "settled" and a burst schedule, which is engine C++, and its effect can only be checked live.
+  It is the next step after this port.
+- **Prefill pipe, the shared-expert stream, the adaptive tier, the PCIe share, the draft floor, the pool workers
+  (rows 7 to 10).** The DS engine has none of these switches. Adding them would be new engine features.
+- **The feature step (Qwen's `STRATA_SH_STREAM`, row 8).** It is an AMD switch. No DeepSeek feature with a per-PC
+  result is open for measurement; the ring and lend results are decided by the fit rule.
 
-If no candidate wins, the default stays, the config is not written, and the output says so.
+## Tests
 
-If a candidate wins, the best one is written as `env.DS4_READERS` in the config. A backup named
-`<config>.bak-before-ds-cal-<time>` is kept beside it, and the measurement is recorded under
-`tuned.ds4_readers`. No other key of the config changes.
-
-## What is not touched
-
-- The prompt chunk (`prefill-chunk.txt`): it must already be settled. The calibration refuses otherwise.
-- The RAM floor (`ram-reserve.json`) and the VRAM reserve.
-- Every setting that can change an answer: stand-ins, the skip, the mask, the learners.
-
-The pack's small files (the learned state and the small data beside it) are snapshotted before the first leg.
-After every leg, the engine has stopped (it saves what it learned on `QUIT`) and the files are put back: a changed
-file is restored, a missing one is restored, and a file the leg created is moved into the work folder (moved, not
-deleted). The work folder is `.ds-cal-<time>` beside the config. It is removed at the end of a successful run and
-kept if a restore fails.
-
-The engine's environment for these legs adds two settings: `STRATA_KEEP_LEFTOVERS=1` (the engine start does not end
-other engines of this executable), and `STRATA_DS4_SLOT_DIR` set to a fresh folder per leg (none of your saved
-sessions is read or written). The config's other `env` values apply as they are.
-
-## Cost
-
-Eight engine starts on a 12-thread PC (two candidates, four legs each). Each start loads the model (minutes) and
-then runs about five prompts. The whole run takes a long while; the PC is busy meanwhile. Nothing is measured yet
-on the hardware this was written for: the first real run is the lead's.
-
-## Files
-
-- `tools/calibrate_ds.py`: the measurement, the choice, the refusals, the restore, the config write.
-- `tools/calibrate.py`: `--engine dsv41` dispatches to it. A DeepSeek config on the default path is refused with
-  a pointer to it.
-- `tools/test_calibrate_ds.py`: the parsers, the choice on synthetic numbers, the refusals (with a loopback
-  listener), the restore, the config write, the dispatch. Run: `python3 -I tools/test_calibrate_ds.py`.
-
-## Limits
-
-- The noise is estimated from two legs per arm. It is a rough figure, so `MIN_GAIN` is the real floor.
-- If the drive is not the bottleneck on this PC, the candidates will tie and the default stays.
-- If the expert streaming is off (no `ds4 prompt stream` line), there is nothing to measure, and the default stays.
-- The setup's own `--calibrate` still does not calibrate DeepSeek. This calibration is run by hand.
+- `python3 -I tools/test_calibrate_ds.py`: the parsers, the choice on synthetic numbers, the refusals, the restore,
+  the config write, the dispatch. CPU only.
+- `python3 -I tools/test_calibrate.py`: the Qwen calibration. In this tree it has 2 errors that were there before this
+  work.
