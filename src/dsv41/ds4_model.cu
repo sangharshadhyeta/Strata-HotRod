@@ -855,7 +855,8 @@ struct Dev {
     std::vector<void*> allocs;
     // --batch with STRATA_BATCH_COMBINED (stage 3): one row per slot carried between the layers of a combined window: the residual stream
     // (bh_res), the attention output of the layer (bh_att) and the MoE's pre-mix (bpre). Allocated only with --batch.
-    float *bh_res = nullptr, *bh_att = nullptr, *bpre = nullptr;
+    // bapre: each slot's attention pre-mix (a_pre, which the FFN's pre-norm reads row by row): the attention writes one row at a time
+    float *bh_res = nullptr, *bh_att = nullptr, *bpre = nullptr, *bapre = nullptr;
     // a window's scratch, rows of up to kWin tokens (the routed experts' rows: kWin * kPicks)
     float *h = nullptr, *h2 = nullptr, *x = nullptr, *qr = nullptr, *q = nullptr, *kvr = nullptr, *ckr = nullptr,
           *cgr = nullptr, *latent = nullptr, *ikr = nullptr, *iq = nullptr, *iw = nullptr, *scores = nullptr,
@@ -3949,7 +3950,8 @@ struct Model::Impl {
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err);
         if (ok && ds4_dbg("DS4_DBG_DEVH"))
             std::fprintf(stderr, "DBG devh: id=%d h=%p h2=%p\n", d.id, (void*) d.h, (void*) d.h2);
-            if (ok && o.batch > 0) ok = dalloc(d, d.bh_res, W * H * D, err) && dalloc(d, d.bh_att, W * H * D, err) && dalloc(d, d.bpre, W * 8, err);
+            if (ok && o.batch > 0) ok = dalloc(d, d.bh_res, W * H * D, err) && dalloc(d, d.bh_att, W * H * D, err) && dalloc(d, d.bpre, W * 8, err) &&
+                                       dalloc(d, d.bapre, W * 8, err);
             if (!ok) return false;
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
@@ -14207,9 +14209,12 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(d.pre, d.bpre + (size_t) i * 8, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
                 if (!layer_attn(l, 0, p0[(size_t) i], 1, wps[(size_t) i], err)) return false;
                 CK(cudaMemcpyAsync(d.bh_att + (size_t) i * H * D, d.h, rowb, cudaMemcpyDeviceToDevice, d.st));
+                // the attention's pre-mix of this row: the FFN's pre-norm reads a_pre per row (layer_ffn), so each row keeps its own
+                CK(cudaMemcpyAsync(d.bapre + (size_t) i * 8, d.a_pre, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
             }
             // the MoE of the n rows at once: their attention outputs are the window's rows
             CK(cudaMemcpyAsync(d.h, d.bh_att, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+            CK(cudaMemcpyAsync(d.a_pre, d.bapre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
             if (!layer_ffn(l, 0, p0[0], n, wpf, err)) return false;
             CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
             CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));

@@ -69,6 +69,22 @@ path is unchanged). Nothing here has been run on the GPU; the live tests are lis
 4. `batch_window` uses `step_rows` when `STRATA_BATCH_COMBINED=1` and at least two slots decode; the start refuses it with the
    stand-ins on. Sampling per row.
 
+## Bug found in the first live test of `de2cdf8df` (fixed in the next commit)
+
+The FFN's pre-norm reads `d.a_pre` (`layer_ffn`: `hc_pre_norm(d.h, d.a_pre, l.ffn_norm, ...)`), a per-row buffer that the attention
+writes. The combined pass runs the attention once per slot, so after the loop `d.a_pre` held only the last slot's row 0. Slot 0's
+shared FFN therefore used slot 1's attention pre-mix (its answer reads fine but differs from alone), and slot 1's row 1 used a stale
+value (garbage from some token on, and no EOS, so it also ran to the length limit, which adds to the wall time). Fix: each slot's
+`a_pre` row is saved right after its attention (`Dev::bapre`) and all rows are restored before the shared FFN. Every other row-indexed
+buffer the FFN reads is written by the FFN itself for the window's rows (`x`, `mix`, `f_pre`, `f_post`, `f_comb`, `pre` at the end),
+or is per slot inside the attention (`a_post`, `a_comb`, `pre` at its start).
+
+Slowdown (118 s together against ~50 s each alone): the shared FFN does the expert work once per layer for both rows (`st.experts`
+counts `T * k_exp` once per layer), so the expert reads are shared. What costs time is the synchronous MoE path the combined window
+takes (host-side picks, no async mailbox overlap, which the solo decode has) and the per-slot attention between two `select_slot`
+calls, each of which synchronises every device stream: about 2 syncs per layer per window. The shared work does not pay for them, so
+the pair is slower than two solo runs. Also, the garbage slot ran to the length limit (above). Not yet measured on the card.
+
 ## Live tests (to run on the card, `--batch 2`, `--no-expert-cache`, greedy, same prompts)
 
 * With `STRATA_BATCH_COMBINED` unset: byte-identical output to the stage-2 build for the same two requests (both slots, interleaved).
