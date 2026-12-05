@@ -3540,6 +3540,7 @@ def engine_args(cfg: dict) -> list[str]:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
     args += batch_context_args(cfg, args)
+    args += kv_grow_args(cfg, args)
     args += batch_read_args(cfg, args)
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
@@ -3599,6 +3600,19 @@ def batch_context_args(cfg: dict, args: list[str]) -> list[str]:
         print(f'[strata] "parallel_context" must be a whole number of tokens (1 or more), not {c!r}: ignored', flush=True)
         return []
     return ["--batch-context", str(c)]
+
+
+def kv_grow_args(cfg: dict, args: list[str]) -> list[str]:
+    """"kv_grow": true - --kv-grow on the DeepSeek engine.  REPORT ONLY for now (docs/KV-GROW-ds.md): the engine prints what the
+    card's K/V costs and what a smaller start would return; the K/V is not grown.  Opt-in: absent or false passes nothing.
+    DeepSeek only (arch deepseek41): the Qwen engine's own default (on) is not changed by this key."""
+    k = cfg.get("kv_grow")
+    if k is None or k is False or "--kv-grow" in args or "--no-kv-grow" in args or (cfg.get("arch") or "") != "deepseek41":
+        return []
+    if k is not True:
+        print(f'[strata] "kv_grow" must be true or false, not {k!r}: ignored', flush=True)
+        return []
+    return ["--kv-grow"]
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")

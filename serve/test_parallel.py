@@ -16,8 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import (ByteTokenizer, Service, StrataEngine, batch_context_args, batch_read_args, engine_args, parallel_args,
-                          serve)
+from serve.server import (ByteTokenizer, Service, StrataEngine, batch_context_args, batch_read_args, engine_args, kv_grow_args,
+                          parallel_args, serve)
 from strata_cli import bench
 from strata_cli.client import Endpoint
 
@@ -247,6 +247,22 @@ class BatchContext(unittest.TestCase):
         self.assertEqual(batch_context_args({"parallel_context": 2048}, ["--batch", "4"]), [])   # not the Qwen engine here
         for bad in (0, -1, "big", True):
             self.assertEqual(batch_context_args({"arch": "deepseek41", "parallel_context": bad}, ["--batch", "2"]), [])
+
+    def test_kv_grow_reaches_the_deepseek_engine_only_when_asked(self):
+        ds = {"arch": "deepseek41", "kv_grow": True}
+        self.assertEqual(kv_grow_args(ds, []), ["--kv-grow"])
+        self.assertEqual(kv_grow_args({"arch": "deepseek41"}, []), [])                  # opt-in: absent passes nothing
+        self.assertEqual(kv_grow_args({"arch": "deepseek41", "kv_grow": False}, []), [])
+        self.assertEqual(kv_grow_args(ds, ["--kv-grow"]), [])                           # an explicit flag wins, not doubled
+        self.assertEqual(kv_grow_args(ds, ["--no-kv-grow"]), [])                        # and so does its opposite
+        self.assertEqual(kv_grow_args({"kv_grow": True}, []), [])                       # not the Qwen engine: its default is its own
+        for bad in (1, "yes", 0):
+            self.assertEqual(kv_grow_args({"arch": "deepseek41", "kv_grow": bad}, []), [])   # only true or false is read
+
+    def test_kv_grow_is_in_the_engine_args_of_a_deepseek_run(self):
+        cfg = {"args": ["--pack", "p"], "arch": "deepseek41", "kv_grow": True}
+        self.assertIn("--kv-grow", engine_args(cfg))
+        self.assertNotIn("--kv-grow", engine_args({"args": ["--pack", "p"], "arch": "deepseek41"}))
 
     def test_read_policy_flags_reach_the_deepseek_engine(self):
         ds = {"arch": "deepseek41", "parallel_interleave_gate": 0, "parallel_defer_pct": 150, "parallel_quantum_ms": 300}
