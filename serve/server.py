@@ -224,7 +224,8 @@ CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > co
 # turn for 16 minutes - the engine had finished in 45 s, the server sat in a socket write - and every request queued
 # behind it).  A write that cannot finish raises TimeoutError, an OSError: the stream's write handler cancels the
 # request and frees the turn.  A healthy stream writes far more often (tokens, keep-alives every KEEPALIVE_S).
-CLIENT_TIMEOUT_S = 600.0   # the config's "client_timeout_s" sets it (7 Nov: 60 s dropped a remote client's answer on a 1-minute stall)
+CLIENT_TIMEOUT_S = 60.0    # the config's "client_timeout_s" sets it (raise it for a remote client whose link stalls for longer)
+CLIENT_DEAD_S = 60.0       # the config's "client_dead_s": a client whose machine answers nothing this long is gone (DeadPeer)
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
@@ -2905,9 +2906,63 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
+class DeadPeer:
+    """A client that vanished without closing (its IP changed, its link dropped) against one that is only slow.  A slow
+    client's machine still acknowledges (a full receive window leaves nothing unacknowledged); a vanished one leaves data
+    unacknowledged and sends nothing back.  True once both have lasted `dead_s` seconds."""
+
+    def __init__(self, dead_s: float):
+        self.dead_s, self.since = dead_s, None
+
+    def update(self, now: float, unacked: int, quiet_s: float) -> bool:
+        if unacked <= 0:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        # both: a connection idle for long has an old last ACK the moment new data is sent
+        return now - self.since >= self.dead_s and quiet_s >= self.dead_s
+
+
+def tcp_unacked(sock) -> tuple[int, float] | None:
+    """(segments sent and not acknowledged, seconds since the last ACK) from Linux's TCP_INFO; None elsewhere."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "TCP_INFO"):
+        return None
+    try:
+        b = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        if len(b) < 60:
+            return None
+        return struct.unpack_from("I", b, 24)[0], struct.unpack_from("I", b, 56)[0] / 1000.0
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def keep_alive(sock, dead_s: float) -> None:
+    """TCP keep-alive for the quiet stretches (a whole answer being made, a long prompt read): a vanished client then
+    errors the socket after about `dead_s`.  Best effort: a platform without an option keeps its default."""
+    step = max(1, int(dead_s / 6))
+    for level, name, value in ((socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", step * 3),
+                               (socket.IPPROTO_TCP, "TCP_KEEPINTVL", step), (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3)):
+        try:
+            sock.setsockopt(level, getattr(socket, name), value)
+        except (OSError, AttributeError):
+            pass
+
+
+def client_dead_s(cfg: dict) -> float:
+    """The config's "client_dead_s": seconds of silence from a client's machine before its request is cancelled (default
+    CLIENT_DEAD_S, 60; 0: off).  ValueError for anything but a number >= 0."""
+    v = cfg.get("client_dead_s")
+    if v is None:
+        return CLIENT_DEAD_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"client_dead_s" must be a number of seconds >= 0, not {v!r}')
+    return float(v)
+
+
 def client_timeout_s(cfg: dict) -> float:
     """The config's "client_timeout_s": seconds a client may stop reading (or sending) before it is dropped (default CLIENT_TIMEOUT_S,
-    600).  ValueError for anything but a number > 0."""
+    60).  ValueError for anything but a number > 0."""
     v = cfg.get("client_timeout_s")
     if v is None:
         return CLIENT_TIMEOUT_S
@@ -6221,6 +6276,10 @@ def make_handler(svc: Service):
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
             sock = self.connection
+            dead_s = CLIENT_DEAD_S
+            peer = DeadPeer(dead_s) if dead_s > 0 else None
+            if peer is not None:
+                keep_alive(sock, dead_s)
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
@@ -6231,7 +6290,16 @@ def make_handler(svc: Service):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
-                    if gone:
+                    info = tcp_unacked(sock) if peer is not None and not gone else None
+                    if info is not None and peer.update(time.monotonic(), *info):
+                        gone = True
+                        print(f"[strata] a client's machine has answered nothing for {dead_s:.0f} s (its address "
+                              f"changed or its link dropped): the request is cancelled", flush=True)
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)  # wakes a write blocked on it, which holds the turn
+                        except OSError:
+                            pass
+                    if gone and not done.is_set():
                         self._note(outcome="disconnected")
                         cancel.set()
                         return
@@ -7989,6 +8057,7 @@ def main() -> int:
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            globals()["CLIENT_DEAD_S"] = client_dead_s(cfg)
             globals()["CLIENT_TIMEOUT_S"] = client_timeout_s(cfg)   # (read by make_handler when the server starts)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")

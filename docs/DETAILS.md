@@ -665,6 +665,8 @@ server, three server options (all off by default; also as keys in `strata-<model
 | `--before-load "cmd"` | `"before_load": "cmd"` or `["cmd", "arg"]` | a command run before the model is loaded again, e.g. one that unloads another server's model |
 | | `"before_load_timeout_s": 120` | how long that command may run (default 120 s). When it exits non-zero or times out (a peer that is not running makes `curl` exit 7), the free VRAM decides: with `min_free_vram_mib` set and not enough free, the model is **not** loaded and the request gets **503** with `Retry-After`; with room (or no limit set) it loads, with a warning in the log. `"before_load_strict": true` always refuses on a failure; `"before_load_ignore_failure": true` always loads |
 
+**A client that goes away without closing** (its IP address changed, its link dropped): on Linux, when its machine has acknowledged nothing for `"client_dead_s"` seconds (default 60, 0 off), its request is cancelled so the next one runs; TCP keep-alive covers the quiet stretches (a long prompt read, an answer that is not streamed).  A client that only stops reading is dropped after `"client_timeout_s"` (default 60; raise it for a remote client whose link stalls for longer).  On Windows only keep-alive and `"client_timeout_s"` apply.
+
 `POST /unload` unloads it now (`409` while a request is running; `POST /unload?wait=1` waits for the running turn first, up to 300 s, or `?wait=<seconds>`, so a second server can really free the card) and `POST /load` loads it ahead of a request (both
 with `Content-Type: application/json`, e.g. `curl -X POST -H "Content-Type: application/json" localhost:8080/unload`);
 `/health` says `"loaded"`, `/v1/models` lists it as `unloaded` (like llama.cpp's router), `/props` sets
