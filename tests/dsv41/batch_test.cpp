@@ -34,6 +34,15 @@ int main() {
     EXPECT(b::refused_env(get).empty());
     env["DS4_PICK"] = "adaptive";
     EXPECT(b::refused_env(get).size() == 1);   // (the adaptive path model: still refused)
+    // the skip rules, the layer rule and the look-ahead learner: shared, per-token rules (docs/BATCH-ds-features.md)
+    env["STRATA_LOWRANK"] = "1";
+    env["DS4_LAYER_LEARN"] = "1";
+    env["STRATA_LA_LEARN"] = "1";
+    env["STRATA_DS4_DISK_SKIP_W"] = "0.1";
+    EXPECT(b::refused_env(get).size() == 1);
+    env.erase("STRATA_LOWRANK");
+    env.erase("DS4_LAYER_LEARN");
+    env.erase("STRATA_DS4_DISK_SKIP_W");
     env.erase("DS4_STANDIN_LEARN");
     env.erase("DS4_STANDIN_BALANCE");
     env.erase("DS4_SUBFIT");

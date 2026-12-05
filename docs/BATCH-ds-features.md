@@ -42,3 +42,30 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
   stand-in pairs and the mask are facts about the expert weights and the router, not about a conversation); a slot's own request
   steps (`req_loose` with its own `standin_floor`/`standin_mult`) are excluded from training, as in the solo path. The per-request
   lines print at each request's end. The refusal and the forced `DS4_MASK=0` at the batch start are removed.
+
+## 3. Skip rules: `STRATA_DS4_DISK_SKIP_W`, `STRATA_DS4_DISK_SKIP_FROM`, `STRATA_LOWRANK`, layer rule `DS4_LAYER_LIVE/_SHARE/_LEARN/_SUB`
+
+* Without `--batch`: `disk_skip_w` is read once (`ds4_model.cu` ~2104). On decode windows the CPU lane leaves out a routed expert whose
+  route-weight share is below the threshold (`sk_lay` / `sk_flat`, ~12961); the test is per pick of each row, with no state between
+  tokens. `STRATA_LOWRANK=1` (~3427) opens the low-rank copies; the copies are applied at the CPU-lane combine per skipped expert
+  (`lr.apply`, ~13097) and the skip counts are kept (`lr.note_skip`, ~12967). `lrule` (`ds4_layer_rule.hpp`) is the per-layer threshold
+  rule, built when a layer rule is set (~5307-5334), and its `window_begin` runs per window (~12909).
+* Acts: yes. Log lines: `ds4: low-rank copies: on (STRATA_LOWRANK=1)` (start); the skip counts in the `STAT` line
+  (`skipped=` when `DISK_SKIP_W` is on, `ds4_main.cpp` ~1374); the layer rule's report (`lrule`, `DS4_LAYER_*`, start).
+* Batch (this commit): these are per-token rules (the weight test is per row, the copies are facts about the experts, the layer
+  rule's thresholds are shared on purpose and fed from every slot's windows). The refusal is removed. Accounting: the `skipped=`
+  counter in each request's `STAT` line counts the slot's steps too, since they are the same engine counters.
+
+## 4. Look-ahead learner: `STRATA_LA_LEARN` (default on)
+
+* Without `--batch`: `la_init` (~4540) reads the switch (unset: on, a saved `hotrod-predictor.bin` is loaded). Per decode window
+  (`la_win`, T == 1, async path) `la_stage` labels the token's routing and forwards its guesses for layers s+1, s+2, s+4
+  (~6101); the training runs on a side stream after the window (`la::post_launch`, `ds4_lalearn.cu` ~666). The guesses and their
+  scores all belong to one token: the guess for layer s+d is made from that token's layer-s activations and scored against that
+  token's routing, so nothing carries from one token to the next.
+* Acts: yes. Log lines: `ds4: look-ahead learner: ...` (start, off reasons) and, every 1024 windows, `ds4: look-ahead learner: the
+  main stream found the batch pending in N of M windows` (`ds4_lalearn.cu` ~784).
+* Flags: `STRATA_LA_LEARN=1` (on), `STRATA_LA_LEARN=0` (off), `STRATA_LA_EXACT_W` (the loss weight below the stand-in floor, default 4).
+* Batch (this commit): one engine-wide learner, shared on purpose; it trains on the decode steps of both slots (each step is a
+  token). Limit: a combined window (`STRATA_BATCH_COMBINED=1`) is T == n, not T == 1, so the learner does not train on combined
+  windows (`la_win` false there). The refusal and the batch-off branch are removed.

@@ -4554,10 +4554,8 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: look-ahead learner: off\n");
             return;
         }
-        if (o.batch > 0) {   // (its state runs from token to token: two conversations would be mixed)
-            std::fprintf(stderr, "ds4: look-ahead learner: off with --batch (it cannot be kept per slot yet)\n");
-            return;
-        }
+        // (--batch: one engine-wide learner. Its guesses for layer s+d come from the same token's activations and are scored against that
+        //  token's routing, and it trains once per decode window (T == 1): two slots' steps are two tokens, nothing carries across them.)
         for (int il = 0; il < g.nl; ++il)
             if (L[(size_t) il].dev != L[0].dev || L[(size_t) il].gate_w == nullptr || L[(size_t) il].n_exp != g.n_exp) {
                 std::fprintf(stderr, "ds4: look-ahead learner: off (the trunk is not on one GPU, or a layer has no router)\n");
