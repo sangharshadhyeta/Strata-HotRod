@@ -291,6 +291,8 @@ body { background: var(--st-bg); }
 .eng-key:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 3px; }
 .eng-key:disabled { opacity: .5; cursor: not-allowed; }
 .eng-help { margin: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); max-width: 100%; overflow-wrap: anywhere; }
+.eng-num { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.eng-num__in { width: 120px; max-width: 100%; height: 36px; min-width: 0; font: 400 16px var(--st-font-mono); }
 .eng-tag { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 3px; background: var(--st-warn-tint); color: var(--st-warn-text);
   font: 400 12px/1.5 var(--st-font-display); letter-spacing: .08em; text-transform: uppercase; vertical-align: 1px; }
 .cfg-full { font-style: normal; margin-left: 6px; padding: 0 5px; border-radius: 3px; background: var(--st-warn-tint); color: var(--st-warn-text);

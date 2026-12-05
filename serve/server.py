@@ -279,8 +279,8 @@ KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet:
 # the one turn for 16 minutes - the engine had finished in 45 s, the server sat in a socket write - and every request queued
 # behind it).  A write that cannot finish raises TimeoutError, an OSError: the stream's write handler cancels the request and
 # frees the turn.  A healthy stream writes far more often (tokens, keep-alives every KEEPALIVE_S).
-CLIENT_TIMEOUT_S = 60.0    # the config's "client_timeout_s" sets it (raise it for a remote client whose link stalls for longer)
-CLIENT_DEAD_S = 60.0       # the config's "client_dead_s": a client whose machine answers nothing this long is gone (DeadPeer)
+CLIENT_TIMEOUT_S = runconfig.CLIENT_TIMEOUT_S   # the config's "client_timeout_s" sets it (raise it for a remote client whose link stalls for longer)
+CLIENT_DEAD_S = runconfig.CLIENT_DEAD_S         # the config's "client_dead_s": a client whose machine answers nothing this long is gone (DeadPeer)
 # Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -3667,7 +3667,7 @@ def engine_spawn_from_config(path, *, tok, offline: bool = False, overrides: dic
             "requested": per_engine, "dead_s": dead_s, "timeout_s": timeout_s}
 
 
-PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
+PARALLEL_MAX = runconfig.PARALLEL_MAX   # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 
 
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
