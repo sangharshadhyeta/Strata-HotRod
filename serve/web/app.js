@@ -1026,8 +1026,9 @@ async function loadConfig() {
 // once (POST /config); Reload (POST /reload) starts the engine again with the saved run config.  The banks are radio groups:
 // one lit key, arrow keys move and choose, Home and End jump.
 let engSwitches = [];
-const ENG_PLATE = {kv_grow: "Elastic K/V", parallel: "Requests at once", drafting: "Drafter",
-                    pictures: "Pictures", client_dead_s: "Give up on a silent client", client_timeout_s: "Client timeout"};
+const ENG_PLATE = {kv_grow: "Elastic K/V", parallel: "Requests at once", drafting: "Drafter (Qwen)",
+                    dspark: "Drafter (DeepSeek)", pictures: "Pictures", client_dead_s: "Give up on a silent client",
+                    client_timeout_s: "Client timeout"};
 function sameValue(a, b) { return (a ?? null) === (b ?? null); }
 function renderSwitches(file, list) {
   engSwitches = list;
@@ -1035,18 +1036,35 @@ function renderSwitches(file, list) {
   $("eng-card").hidden = !list.length;
   const was = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".eng-key") : null;
   $("eng-list").innerHTML = list.map((s, si) => {
-    const opts = [[null, "Default"], ...s.options];
-    const lit = opts.findIndex(([v]) => sameValue(v, s.value));
+    // the buttons come from the server (its options, built from the code's limits and words); a free number is
+    // Default, Off where the server allows 0, and Custom, which is a field showing the value
+    const number = s.kind === "number";
+    let opts;
+    if (number) {
+      opts = [[null, "Default"]];
+      if (s.off) opts.push([0, "Off"]);
+      opts.push(["custom", "Custom"]);
+    } else {
+      opts = [[null, "Default"], ...s.options];
+    }
+    let lit;
+    if (number) lit = s.value == null ? 0 : (s.off && s.value === 0) ? opts.findIndex(([v]) => v === 0) : opts.length - 1;
+    else lit = opts.findIndex(([v]) => sameValue(v, s.value));
     const tab = lit < 0 ? 0 : lit;                    // a value the page does not list (set by hand): the first key takes the focus
     const keys = opts.map(([v, text], i) => {
       const on = i === lit;
       return `<button type="button" class="eng-key" role="radio" aria-checked="${on}" tabindex="${i === tab ? 0 : -1}" data-s="${si}" data-i="${i}">` +
         `<span class="eng-key__face">${esc(text)}</span></button>`;
     }).join("");
+    const field = number
+      ? `<div class="eng-num"><input class="st-input eng-num__in" id="eng-num-${si}" type="number" step="any" ` +
+        `value="${esc(s.value ?? s.default_value)}" aria-label="${esc(s.key)} in seconds">` +
+        `<span class="muted small">s</span> <button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`
+      : "";
     const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
     return `<section class="eng-row" data-key="${esc(s.key)}">` +
       `<div class="eng-plate" id="eng-name-${si}">${esc(ENG_PLATE[s.key] || s.key)}<code>${esc(s.key)}</code></div>` +
-      `<div class="eng-bank" role="radiogroup" aria-labelledby="eng-name-${si}">${keys}</div>` +
+      `<div class="eng-bank" role="radiogroup" aria-labelledby="eng-name-${si}">${keys}</div>${field}` +
       `<p class="eng-help">${esc(s.help)}${tag}</p></section>`;
   }).join("");
   if (was) {                                          // the key that had the focus keeps it (the bank was drawn again)
@@ -1055,28 +1073,52 @@ function renderSwitches(file, list) {
   }
 }
 function engMsg(text) { $("eng-msg").textContent = text; }
-async function chooseSwitch(si, opt) {
+async function chooseSwitch(si, value, label) {
   const s = engSwitches[si];
   if (!s) return;
-  const value = opt[0];
-  if (sameValue(value, s.value)) return;
-  const label = opt[1];
+  if (sameValue(value, s.value)) { engMsg("Nothing changed."); return; }
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    engMsg(s.restart === "full" ? `${s.key}: ${label} saved; it takes effect when Strata starts again.`
-                                : `${s.key}: ${label} saved. Press Reload to use it.`);
+    const shown = value == null ? "the default" : s.kind === "number" ? `${value} s` : label;
+    engMsg(s.restart === "full" ? `${s.key} is now ${shown}; it takes effect when Strata starts again.`
+                                : `${s.key} is now ${shown}. Press Reload to use it.`);
     loadConfig();
   } catch (e) {
     toast("error", "Not saved", String(e.message || e), 6000);
   }
 }
+// a free number: the server checks it with the same rule as the config (a bad value is refused and nothing changes)
+function setNumber(si) {
+  const s = engSwitches[si];
+  const el = $(`eng-num-${si}`);
+  if (!s || !el) return;
+  const text = el.value.trim();
+  if (text === "" || !Number.isFinite(Number(text))) { toast("error", "Not saved", "type a number of seconds", 6000); return; }
+  chooseSwitch(si, Number(text), "custom");
+}
 $("eng-list").addEventListener("click", (ev) => {
+  const set = ev.target.closest(".eng-num__set");
+  if (set) { setNumber(Number(set.dataset.s)); return; }
   const k = ev.target.closest(".eng-key");
   if (!k) return;
-  const s = engSwitches[Number(k.dataset.s)];
-  if (s) chooseSwitch(Number(k.dataset.s), [[null, "Default"], ...s.options][Number(k.dataset.i)]);
+  const si = Number(k.dataset.s), s = engSwitches[si];
+  if (!s) return;
+  if (s.kind === "number") {
+    const opt = [[null, "Default"], ...(s.off ? [[0, "Off"]] : []), ["custom", "Custom"]][Number(k.dataset.i)];
+    if (opt[0] === "custom") { $(`eng-num-${si}`).focus(); return; }
+    chooseSwitch(si, opt[0], opt[1]);
+    return;
+  }
+  const opt = [[null, "Default"], ...s.options][Number(k.dataset.i)];
+  chooseSwitch(si, opt[0], opt[1]);
+});
+$("eng-list").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-num__in")) {
+    ev.preventDefault();
+    setNumber(Number(ev.target.id.replace("eng-num-", "")));
+  }
 });
 $("eng-list").addEventListener("keydown", (ev) => {
   const k = ev.target.closest(".eng-key");

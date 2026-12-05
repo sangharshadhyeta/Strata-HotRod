@@ -38,35 +38,87 @@ class Allowlist(unittest.TestCase):
             self.assertEqual(cfg, before, key)
 
     def test_the_switches_are_the_only_new_keys_and_each_has_a_restart_rule(self):
-        self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "drafting", "kv_grow", "parallel", "pictures"])
+        self.assertEqual(SWITCH_KEYS, ["client_dead_s", "client_timeout_s", "drafting", "dspark", "kv_grow", "parallel", "pictures"])
         for key, spec in runconfig.SWITCHES.items():
             self.assertIn(spec["restart"], ("reload", "full"), key)
-            self.assertTrue(spec["options"], key)
-            self.assertTrue(spec["help"].endswith(".") or spec["help"].endswith("restart."), key)
+            self.assertIn(spec["kind"], ("words", "count", "number"), key)
+            self.assertIn("default", spec, key)
+            self.assertTrue(spec["help"].endswith("."), key)
         self.assertEqual(runconfig.SWITCHES["pictures"]["restart"], "full")       # read when the server starts (svc.vision)
+        self.assertEqual(runconfig.SWITCHES["dspark"]["flag"], "--dspark")
+        self.assertEqual(runconfig.SWITCHES["pictures"]["flag"], "--vision")
 
 
 class Values(unittest.TestCase):
     def test_bad_values_change_nothing(self):
         cfg = {**DS, "parallel": 2}
         before = copy.deepcopy(cfg)
-        bad = ({"kv_grow": True, "parallel": 3}, {"kv_grow": 1}, {"kv_grow": "on"}, {"parallel": "2"}, {"parallel": True},
-               {"drafting": "auto"}, {"drafting": "MTP"}, {"pictures": "yes"}, {"pictures": True},
-               {"client_dead_s": False}, {"client_dead_s": 60}, {"client_timeout_s": 0}, {"client_timeout_s": "120"},
-               {"kv_grow": True, "exe": "/bin/sh"})
+        bad = ({"kv_grow": True, "parallel": 3}, {"parallel": 4}, {"parallel": 1}, {"kv_grow": 1}, {"kv_grow": "on"},
+               {"parallel": "2"}, {"parallel": True}, {"drafting": "auto"}, {"drafting": "MTP"}, {"drafting": "mtp"},
+               {"dspark": "none"}, {"dspark": "auto"}, {"pictures": "yes"}, {"pictures": True},
+               {"client_dead_s": False}, {"client_dead_s": -1}, {"client_dead_s": "60"}, {"client_timeout_s": 0},
+               {"client_timeout_s": -5}, {"client_timeout_s": "120"}, {"kv_grow": True, "exe": "/bin/sh"})
         for changes in bad:
             with self.assertRaises(ValueError, msg=changes):
                 runconfig.apply(cfg, changes)
             self.assertEqual(cfg, before, changes)            # one bad value: none of the others is written either
 
     def test_the_listed_values_are_written(self):
-        new, changed = runconfig.apply(dict(DS), {"kv_grow": False, "parallel": 4, "drafting": "dflash2",
-                                                  "client_dead_s": 0, "client_timeout_s": 300})
-        self.assertEqual(sorted(changed), ["client_dead_s", "client_timeout_s", "drafting", "kv_grow", "parallel"])
+        new, changed = runconfig.apply(dict(DS), {"kv_grow": False, "parallel": 2, "dspark": "off",
+                                                  "client_dead_s": 0, "client_timeout_s": 300.5})
+        self.assertEqual(sorted(changed), ["client_dead_s", "client_timeout_s", "dspark", "kv_grow", "parallel"])
         self.assertIs(new["kv_grow"], False)
-        self.assertEqual(new["parallel"], 4)
-        self.assertEqual(new["drafting"], "dflash2")
-        self.assertEqual(new["client_dead_s"], 0)
+        self.assertEqual(new["parallel"], 2)
+        self.assertEqual(new["client_dead_s"], 0.0)
+        self.assertEqual(new["client_timeout_s"], 300.5)
+        self.assertEqual(new["args"][-2:], ["--dspark", "off"])     # the engine's own flag, as setup writes it
+        qwen, changed = runconfig.apply({"arch": "qwen4exp", "args": []}, {"drafting": "dflash2", "parallel": 8})
+        self.assertEqual(sorted(changed), ["drafting", "parallel"])
+        self.assertEqual((qwen["drafting"], qwen["parallel"]), ("dflash2", 8))
+
+    def test_the_batch_offers_what_each_engine_runs(self):
+        # DeepSeek: 2 at most (src/dsv41/ds4_batch.hpp kSlots); the others: serve/server.py PARALLEL_MAX
+        ds = {s["key"]: s for s in runconfig.view(dict(DS), "x.json")["switches"]}
+        self.assertEqual(ds["parallel"]["options"], [[2, "2 at once"]])
+        qwen = {s["key"]: s for s in runconfig.view({"arch": "qwen4exp", "args": []}, "x.json")["switches"]}
+        self.assertEqual([v for v, _ in qwen["parallel"]["options"]], list(range(2, runconfig.PARALLEL_MAX + 1)))
+        saved = {s["key"]: s for s in runconfig.view({"arch": "qwen4exp", "args": [], "parallel": 4}, "x.json")["switches"]}
+        self.assertEqual(saved["parallel"]["value"], 4)           # lit: the saved value
+        self.assertIsNone(qwen["parallel"]["value"])               # nothing saved: Default
+
+    def test_a_free_number_takes_the_same_rule_as_the_server(self):
+        from serve.server import client_dead_s, client_timeout_s
+        for key, reader, good, bad in (("client_dead_s", client_dead_s, (0, 0.5, 300), (-1, True, "60")),
+                                       ("client_timeout_s", client_timeout_s, (0.5, 120, 300), (0, -5, "120"))):
+            for v in good:
+                new, _ = runconfig.apply({key: 1}, {key: v})
+                self.assertEqual(reader(new), float(v), (key, v))
+            for v in bad:
+                with self.assertRaises(ValueError, msg=(key, v)):
+                    runconfig.apply({key: 1}, {key: v})
+                with self.assertRaises(ValueError, msg=(key, v)):
+                    reader({key: v})                       # the server refuses the same values in the file
+        view = {s["key"]: s for s in runconfig.view(dict(DS, client_timeout_s=90), "x.json")["switches"]}
+        self.assertEqual(view["client_timeout_s"]["value"], 90)
+        self.assertEqual(view["client_timeout_s"]["default_value"], 60.0)
+        self.assertFalse(view["client_timeout_s"]["off"])
+        self.assertTrue(view["client_dead_s"]["off"])
+        self.assertIn("Default: 60 s.", view["client_timeout_s"]["help"])     # the default is read from the constant
+
+    def test_the_drafter_of_each_engine_is_its_own(self):
+        self.assertNotIn("drafting", [s["key"] for s in runconfig.view(dict(DS), "x.json")["switches"]])
+        self.assertIn("dspark", [s["key"] for s in runconfig.view(dict(DS), "x.json")["switches"]])
+        with self.assertRaises(ValueError):
+            runconfig.apply(dict(DS), {"drafting": "mtp"})
+        with self.assertRaises(ValueError):
+            runconfig.apply({"arch": "qwen4exp", "args": []}, {"dspark": "on"})
+
+    def test_a_setup_word_lights_the_default_key(self):
+        cfg = {**DS, "args": ["--pack", "/p", "--dspark", "auto", "--vision", "on"]}
+        switches = {s["key"]: s for s in runconfig.view(cfg, "x.json")["switches"]}
+        self.assertIsNone(switches["dspark"]["value"])             # "auto" is the engine's default
+        self.assertEqual(switches["pictures"]["value"], "on")      # "on" is an option, so it is lit
+        self.assertIn("Default: auto.", switches["dspark"]["help"])
 
     def test_the_picture_switch_is_the_vision_word_in_args(self):
         new, changed = runconfig.apply(dict(DS), {"pictures": "off"})
@@ -85,7 +137,7 @@ class Values(unittest.TestCase):
                          ["client_dead_s", "client_timeout_s", "drafting", "parallel"])
         for key in ("kv_grow", "pictures"):
             with self.assertRaises(ValueError, msg=key):
-                runconfig.apply(qwen, {key: runconfig.SWITCHES[key]["options"][0][0]})
+                runconfig.apply(qwen, {key: runconfig.options_of(key, qwen)[0][0]})
         self.assertIn("kv_grow", [s["key"] for s in runconfig.view(DS, "strata-d.json")["switches"]])
 
     def test_view_says_what_reload_applies(self):
@@ -96,7 +148,9 @@ class Values(unittest.TestCase):
         switches = {s["key"]: s for s in view["switches"]}
         self.assertEqual(switches["pictures"]["restart"], "full")
         self.assertEqual(switches["parallel"]["restart"], "reload")
-        self.assertEqual(switches["parallel"]["options"], [[2, "2 at once"], [4, "4 at once"]])
+        self.assertEqual(switches["parallel"]["options"], [[2, "2 at once"]])     # DeepSeek runs 2 at most
+        self.assertEqual(switches["parallel"]["kind"], "count")
+        self.assertEqual(switches["client_dead_s"]["kind"], "number")
 
 
 class Defaults(unittest.TestCase):

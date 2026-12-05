@@ -14,6 +14,10 @@ import json
 import os
 from pathlib import Path
 
+from strata_control import user_args
+from strata_control import atomic as _atomic_mod
+from strata_control import drafting
+
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
 EDITABLE = [
@@ -39,28 +43,81 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
+# Limits and defaults the switches are built from.  Nothing else is typed into the page: the buttons, their words and the
+# default shown in each help line come from these names and from the code they cite.
+PARALLEL_MAX = 8        # serve/server.py: the batch window of an engine (kVerifyMaxT rows); a larger --batch is capped there
+DEEPSEEK_SLOTS = 2      # src/dsv41/ds4_batch.hpp:15 kSlots: the DeepSeek engine refuses --batch above it (ds4_main.cpp:2536)
+PARALLEL_DEFAULT = 1    # serve/server.py parallel_args: absent or 1 = one request at a time
+CLIENT_TIMEOUT_S = 60.0   # serve/server.py: the default of "client_timeout_s" (seconds)
+CLIENT_DEAD_S = 60.0      # serve/server.py: the default of "client_dead_s" (seconds; 0 = off)
+KV_GROW_DEFAULT = True    # src/dsv41/ds4_model.hpp:44 (Options::kv_grow = true)
+DSPARK_DEFAULT = "auto"   # src/dsv41/ds4_model.hpp:65 (dspark_auto = true; ds4_main.cpp:2466-2471 reads --dspark)
+PICTURES_DEFAULT = "on"   # src/dsv41/ds4_model.hpp:78 (vision = true; ds4_main.cpp:2482 reads --vision)
+
+# The words each engine reads, with the labels of the page.  The code that reads them: kv_grow ds4_main.cpp:2449-2450;
+# dspark ds4_main.cpp:2466-2471 (on and off are offered; none and auto are not); pictures ds4_main.cpp:2482; drafting
+# serve/server.py engine_args -> strata_control/drafting.py apply (MODES, DRAFTERS).
+WORDS = {
+    "kv_grow": [(True, "On"), (False, "Off")],
+    "dspark": [("on", "On"), ("off", "Off")],
+    "pictures": [("on", "On"), ("off", "Off")],
+    "drafting": [(m, drafting.LABELS[m]) for m in drafting.DRAFTERS],
+}
+
 # The engine switches of the About page: buttons, not fields.  Each key takes one of its options, or None ("default"): the key is
-# taken out of the config and the engine's own default applies.  "arch": the switch exists for that engine only (serve/server.py
-# reads it there).  "flag": the switch is the engine option `flag` in "args" (its value is the word after it), not a top-level key.
-# "restart": "reload" = the Reload button applies it; "full" = it is read when Strata starts, so it needs a full restart.
+# taken out of the config and the engine's own default applies.  "kind": "words" (fixed words, WORDS), "count" (the batch: 2 up to
+# the most the engine runs), "number" (a free number: min, min_open, off = 0 allowed).  "arch": the switch exists for that engine
+# only (serve/server.py reads it there).  "flag": the switch is the engine option `flag` in "args" (the word after it), not a
+# top-level key.  "restart": "reload" = the Reload button applies it; "full" = it is read when Strata starts.
 SWITCHES = {
-    "kv_grow": {"options": [(True, "On"), (False, "Off")], "arch": "deepseek41", "restart": "reload",
-                "help": "Elastic K/V: the cache grows as a conversation grows. Default: on."},
-    "parallel": {"options": [(2, "2 at once"), (4, "4 at once")], "restart": "reload",
-                 "help": "How many requests the engine decodes together (--batch). Default: one at a time."},
-    "drafting": {"options": [("mtp", "MTP"), ("dflash2", "DFlash2"), ("off", "Off")], "restart": "reload",
-                 "help": "Which drafter guesses ahead. Default: auto, which is MTP on every card measured so far."},
-    "pictures": {"flag": "--vision", "options": [("on", "On"), ("off", "Off")], "arch": "deepseek41", "restart": "full",
-                 "help": "Reads pictures with the engine's own tower; off refuses them. Default: on. Needs a full restart."},
-    "client_dead_s": {"options": [(0, "Off"), (300, "5 min")], "restart": "reload",
-                      "help": "Seconds of silence from a client's machine before its request is cancelled. Default: 60 s; off never cancels."},
-    "client_timeout_s": {"options": [(120, "2 min"), (300, "5 min")], "restart": "reload",
-                         "help": "Seconds a client may stop reading or sending before it is dropped. Default: 60 s."},
+    "kv_grow": {"kind": "words", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
+                "help": "Elastic K/V: the cache grows as a conversation grows."},
+    "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
+                 "help": "How many requests the engine decodes together (--batch)."},
+    "drafting": {"kind": "words", "arch": "qwen4exp", "restart": "reload", "default": drafting.DEFAULT_MODE,
+                 "help": "Which drafter guesses ahead (--draft)."},
+    "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
+               "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
+    "pictures": {"kind": "words", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
+                 "help": "Reads pictures with the engine's own tower; off refuses them."},
+    "client_dead_s": {"kind": "number", "restart": "reload", "default": CLIENT_DEAD_S, "min": 0.0, "min_open": False, "off": True,
+                      "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
+    "client_timeout_s": {"kind": "number", "restart": "reload", "default": CLIENT_TIMEOUT_S, "min": 0.0, "min_open": True, "off": False,
+                         "help": "Seconds a client may stop reading or sending before it is dropped."},
 }
 # the keys above the Reload button applies (the engine's start arguments and environment); every other key of EDITABLE is read
 # when the server starts (it is labelled "full" on the page)
 RELOAD_KEYS = {"mtp", "vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
+
+
+def options_of(key: str, cfg: dict | None = None) -> list:
+    """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
+    runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
+    s = SWITCHES[key]
+    if s["kind"] == "words":
+        return WORDS[key]
+    if s["kind"] != "count":
+        return []
+    cap = DEEPSEEK_SLOTS if (cfg or {}).get("arch") == "deepseek41" else PARALLEL_MAX
+    out = [(n, f"{n} at once") for n in range(2, cap + 1)]
+    saved = (cfg or {}).get("parallel")
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 2 and saved > cap:
+        out.append((saved, f"{saved} at once"))
+    return out
+
+
+def default_text(key: str) -> str:
+    """What the default is, in words, from the switch's constant."""
+    s = SWITCHES[key]
+    d = s["default"]
+    if s["kind"] == "count":
+        return "one request at a time" if d == PARALLEL_DEFAULT else str(d)
+    if s["kind"] == "number":
+        return f"{d:g} s"
+    if isinstance(d, bool):
+        return "on" if d else "off"
+    return str(d)
 
 
 def _option(key: str, v, options) -> object:
@@ -98,9 +155,19 @@ def view(cfg: dict, path: str | Path) -> dict:
                     "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
                     "restart": "reload" if key in RELOAD_KEYS else "full",
                     **({"choices": kind[1]} if k == "enum" else {})})
-    switches = [{"key": k, "value": value_of(cfg, k), "help": s["help"], "restart": s["restart"],
-                 "options": [[v, label] for v, label in s["options"]]}
-                for k, s in SWITCHES.items() if applies(k, cfg)]
+    switches = []
+    for k, s in SWITCHES.items():
+        if not applies(k, cfg):
+            continue
+        opts = options_of(k, cfg)
+        v = value_of(cfg, k)
+        if v == s["default"] and v not in [o for o, _ in opts]:
+            v = None                                   # the engine's own default, written out (setup writes "auto" or "on")
+        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"],
+                "help": f"{s['help']} Default: {default_text(k)}.", "options": [[o, label] for o, label in opts]}
+        if s["kind"] == "number":
+            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"]})
+        switches.append(item)
     return {"file": Path(path).name, "keys": out, "switches": switches,
             "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
 
@@ -126,9 +193,12 @@ def check(key: str, v, cfg: dict):
     if v is None:
         return None
     if key in SWITCHES:
+        s = SWITCHES[key]
         if not applies(key, cfg):
-            raise ValueError(f"{key} is for the {SWITCHES[key]['arch']} engine only")
-        return _option(key, v, SWITCHES[key]["options"])
+            raise ValueError(f"{key} is for the {s['arch']} engine only")
+        if s["kind"] == "number":                      # the same rule the server applies to the file's own value
+            return float(_number(key, v, lo=s["min"], lo_open=s["min_open"]))
+        return _option(key, v, options_of(key, cfg))
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind
     if k == "bool":
