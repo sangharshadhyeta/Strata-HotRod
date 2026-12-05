@@ -473,6 +473,7 @@ def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok
     log = leg / "engine.log"
     env = SRV.child_env(cfg)
     env["STRATA_KEEP_LEFTOVERS"] = "1"                   # never end another engine of this executable (the server's start does)
+    env["DS4_FLOW_STATS"] = "1"                          # the engine's "ds4 prompt stream" line is the rate measured: printed without --verbose too
     env["STRATA_DS4_SLOT_DIR"] = str(leg / "slots")      # a fresh folder: none of the user's sessions, nothing carries between legs
     if value is not None:
         env["DS4_READERS"] = str(value)
