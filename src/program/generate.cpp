@@ -16082,6 +16082,7 @@ int main(int argc, char** argv) {
                     in_prompt_read = false;
                     ++il_parts;
                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                    pp_t0 += Clock::now() - td;   // the slots' turn is not reading time: the PP lines count the read's own
                     return true;
                 };
                 // prompts arriving back to back: one decode budget before a read that follows a piecewise read
@@ -16166,6 +16167,7 @@ int main(int argc, char** argv) {
                     in_prompt_read = false;
                     ++il_parts;
                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                    pp_t0 += Clock::now() - td;   // (as above)
                     if (trace) {
                         std::fprintf(stderr, "strata trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
                                      (long long) q, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
@@ -16482,6 +16484,7 @@ int main(int argc, char** argv) {
                     }
                     std::fprintf(stderr, "strata batch: the slots ran %.1f s before the read%s\n", std::chrono::duration<double, std::milli>(Clock::now() - td).count() / 1000.0,
                                  batch_on() ? " (the cap: the read goes now, the slots wait)" : " (they are done)");
+                    pp_t0 += Clock::now() - td;   // (nor is the wait before the read, when the slots go first)
                     if (batch_on()) read_mode_now = strata::program::ReadMode::kReadFirst;
                 }
             }

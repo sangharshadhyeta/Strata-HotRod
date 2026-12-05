@@ -2,6 +2,11 @@
 
 Status: **designed from reading, not built.** Behind the ring flag (`STRATA_RING` / `STRATA_FS_SLOTS`) when built.
 
+**Decision (5 Dec 2026): skipped for now, kept as future work.** The ring is off by default on Qwen (it was 18-44%
+slower in decode in our A/B test and read the long prompt slower), so lending its slots would gain nothing as served.
+It can be done later from this design if the ring is ever turned on; it touches many places in `generate.cpp`, a missed
+one would give wrong prompt output silently, and it can only be checked on the card.
+
 ## Today
 * `ForesightSwap::init` (`src/core/expert_source.cpp`) allocates the swap space with its own `cudaMalloc`: `slots` blobs a layer
   (1,147 MiB at 8 slots on UD-Q4_K_XL, 48 layers). The auto expert cache sets that size aside first.
