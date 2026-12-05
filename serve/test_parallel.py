@@ -248,11 +248,11 @@ class BatchContext(unittest.TestCase):
         for bad in (0, -1, "big", True):
             self.assertEqual(batch_context_args({"arch": "deepseek41", "parallel_context": bad}, ["--batch", "2"]), [])
 
-    def test_kv_grow_reaches_the_deepseek_engine_only_when_asked(self):
+    def test_kv_grow_key_reaches_the_deepseek_engine(self):
         ds = {"arch": "deepseek41", "kv_grow": True}
         self.assertEqual(kv_grow_args(ds, []), ["--kv-grow"])
-        self.assertEqual(kv_grow_args({"arch": "deepseek41"}, []), [])                  # opt-in: absent passes nothing
-        self.assertEqual(kv_grow_args({"arch": "deepseek41", "kv_grow": False}, []), [])
+        self.assertEqual(kv_grow_args({"arch": "deepseek41"}, []), [])                  # absent: the engine's default (on)
+        self.assertEqual(kv_grow_args({"arch": "deepseek41", "kv_grow": False}, []), ["--no-kv-grow"])
         self.assertEqual(kv_grow_args(ds, ["--kv-grow"]), [])                           # an explicit flag wins, not doubled
         self.assertEqual(kv_grow_args(ds, ["--no-kv-grow"]), [])                        # and so does its opposite
         self.assertEqual(kv_grow_args({"kv_grow": True}, []), [])                       # not the Qwen engine: its default is its own

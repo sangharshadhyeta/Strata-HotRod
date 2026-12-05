@@ -39,9 +39,9 @@ struct Options {
     int64_t batch_context = 0;
     // --kv-grow (docs/KV-GROW-ds.md): the main state's K/V is mapped only as far as the cells in use (kv_grow_init at the start,
     // kv_grow_step per grow), and its chunks come from / go back to the expert arena at quiet points. Off unless asked (--kv-grow or
-    // STRATA_KV_GROW=1; --no-kv-grow or STRATA_KV_GROW=0). Qwen has it on by default (generate.cpp:715); DeepSeek keeps it opt-in.
+    // STRATA_KV_GROW=1; --no-kv-grow or STRATA_KV_GROW=0). On by default, as on Qwen (generate.cpp:715).
     // kv_grow_floor: the fewest expert slots a grow may leave on the card.
-    bool kv_grow = false;
+    bool kv_grow = true;
     int64_t kv_grow_init = 4096, kv_grow_step = 8192, kv_grow_floor = 128;
     std::string profile;              // expert hit counts (read to place the hottest experts in VRAM, written back)
     // --profile-readonly: read the profile to place the experts, never write it back.  Without this the run's routing

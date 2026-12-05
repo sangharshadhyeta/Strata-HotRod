@@ -1,5 +1,13 @@
 # --kv-grow for DeepSeek: the map, the verdict, what is built
 
+**Status (5 Dec 2026): built and ON by default** (`--no-kv-grow`, `STRATA_KV_GROW=0` or `"kv_grow": false` turn it off; it
+turns itself off with `--batch`, two cards, or the K/V in RAM). The device expert arrays now live in one VMM range that the
+K/V takes chunks from, so the obstacle described under "Verdict" is solved. One live run with `STRATA_KV_GROW_CHECK=1`: 303
+experts on the card against 287, three self-checks ok, correct answers. Its decode speed gain has not been measured
+properly. A first run with it on by default failed a long prompt ("the expert cache's swaps did not finish in 10 s": the wait
+for a quiet point never collected the finished swaps); fixed, and the same run then grew to 24576 cells, trimmed back and
+answered correctly. The sections below are the analysis written before it was built.
+
 Read from the Qwen engine (the Strata-edge0 tree, read only) and the DeepSeek engine (`src/dsv41`) of this branch. Nothing was
 run: no engine, no GPU, no port 8095. The numbers below are computed from the code's formulas; where a model constant is
 not in the tree the number says so.

@@ -6278,10 +6278,9 @@ struct Model::Impl {
 
     // the quiet point: the cache's swaps are done, the ring and the lend arena are settled, and every stream is idle
     bool kvg_quiesce(std::string& err) {
-        if (ring_on) ring_drain(true);
-        if (lend_on) lend_reclaim();
         const double t0 = now_ms();
         for (;;) {
+            cache_tick_swaps(0, true);   // a landed swap is only counted done by this thread: collect it, or the wait never ends
             {
                 std::lock_guard<std::mutex> lk(sw_mu);
                 if (sw_inflight == 0) break;
@@ -6292,6 +6291,8 @@ struct Model::Impl {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (ring_on) ring_drain(true);
+        if (lend_on) lend_reclaim();
         for (const Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaDeviceSynchronize();
@@ -12046,7 +12047,7 @@ struct Model::Impl {
         else ++xs_idle;
     }
     // ======================= end S6 =======================
-    void cache_tick_swaps(int T) {
+    void cache_tick_swaps(int T, bool finish_only = false) {   // finish_only: take in the landed swaps, queue nothing
         if (!o.expert_cache || cache_ths.empty()) return;
         std::unique_lock<std::mutex> rlk(ring_mu, std::defer_lock);   // (DS4_RING: the ring's table entries are the host thread's too)
         if (ring_on) rlk.lock();
@@ -12145,6 +12146,7 @@ struct Model::Impl {
             ++st.swaps;
             if (sw.p2) ++st.swap2_done;
         }
+        if (finish_only) return;
         if (lend_on) lend_publish();   // (DS4_LEND: the copies the fill made, into the table - between windows, as the swaps)
         decay_tokens += T;
         if (decay_tokens >= kDecayTokens) {   // older use counts less: x0.9 every 256 tokens

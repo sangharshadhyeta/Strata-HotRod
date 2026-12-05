@@ -112,7 +112,7 @@ void usage() {
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-interleave-gate PCT (50) --batch-defer-pct PCT (200) --batch-quantum-ms N (0)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
-                 "           [--kv-grow | --no-kv-grow (report only for now: the card's K/V and the expert slots a smaller start returns; STRATA_KV_GROW_INIT=N, default 4096; docs/KV-GROW-ds.md)]\n"
+                 "           [--kv-grow (default) | --no-kv-grow (elastic K/V: unused conversation memory holds experts; STRATA_KV_GROW=0 off; docs/KV-GROW-ds.md)]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"

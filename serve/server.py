@@ -3611,16 +3611,15 @@ def batch_context_args(cfg: dict, args: list[str]) -> list[str]:
 
 
 def kv_grow_args(cfg: dict, args: list[str]) -> list[str]:
-    """"kv_grow": true - --kv-grow on the DeepSeek engine.  REPORT ONLY for now (docs/KV-GROW-ds.md): the engine prints what the
-    card's K/V costs and what a smaller start would return; the K/V is not grown.  Opt-in: absent or false passes nothing.
-    DeepSeek only (arch deepseek41): the Qwen engine's own default (on) is not changed by this key."""
+    """"kv_grow": false - --no-kv-grow on the DeepSeek engine, whose elastic K/V is on by default (docs/KV-GROW-ds.md); true
+    passes --kv-grow.  An explicit flag in args wins.  DeepSeek only (arch deepseek41): the Qwen engine is not changed here."""
     k = cfg.get("kv_grow")
-    if k is None or k is False or "--kv-grow" in args or "--no-kv-grow" in args or (cfg.get("arch") or "") != "deepseek41":
+    if k is None or "--kv-grow" in args or "--no-kv-grow" in args or (cfg.get("arch") or "") != "deepseek41":
         return []
-    if k is not True:
+    if not isinstance(k, bool):
         print(f'[strata] "kv_grow" must be true or false, not {k!r}: ignored', flush=True)
         return []
-    return ["--kv-grow"]
+    return ["--kv-grow" if k else "--no-kv-grow"]
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
