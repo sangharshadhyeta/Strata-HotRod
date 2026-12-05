@@ -483,7 +483,8 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None) -> di
     else:
         say(f"Kept the default: the engine's own DS4_READERS {base} stays; the config is not changed.")
     shutil.rmtree(work, ignore_errors=True)            # our own copies and logs; the pack is back to its snapshot
-    return {"settings": settings, "report": report}
+    # the reader count is an engine variable (env), not a flag: setup writes it into the config's env (via write_readers above)
+    return {"settings": {}, "env": settings, "report": report}
 
 
 def main(argv: list[str] | None = None) -> int:

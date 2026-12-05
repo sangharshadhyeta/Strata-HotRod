@@ -6888,12 +6888,40 @@ def hardware_key(cfg: dict) -> str:
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
 
 
+def calibrate_deepseek_config(cfg_path: Path, cfg: dict) -> bool:
+    """DeepSeek's tuning on this PC (tools/calibrate_ds.py, docs/CALIBRATION-ds.md): the prompt-read reader count, DS4_READERS,
+    measured with a few engine starts and written into the run config only when a value wins.  The learners train in the same
+    run.  The result is kept per PC and model in the settings file like the Qwen tuning; a refusal changes nothing."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import calibrate_ds as DS
+    say()
+    say("  Tuning DeepSeek for this PC: the prompt reader count is measured with a few engine starts (each one loads the")
+    say("  model, minutes each), and the learners train on this PC. The PC is busy meanwhile.")
+    res = DS.run(cfg_path, say=say, key=hardware_key(cfg))
+    if res.get("refused"):
+        say("  Tuning:           not done: the default settings stay (the reason is above)")
+        return False
+    st = load_settings()
+    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": {}, "env": res.get("env") or {},
+                                                           "tok_s": res["report"].get("tok_s"),
+                                                           "date": time.strftime("%Y-%m-%d")}
+    save_settings(st)
+    if res.get("env"):
+        ok("tuned for this PC: " + ", ".join(f"{k}={v}" for k, v in res["env"].items()))
+    else:
+        ok("tuned for this PC: the default reader count is kept")
+    return True
+
+
 def calibrate_config(cfg_path: Path) -> bool:
     """Measure the engine's hardware-dependent settings on this PC (tools/calibrate.py), write them into the run
     config and remember them per PC and model in the settings file, so an update or a reinstall keeps them."""
     sys.path.insert(0, str(ROOT / "tools"))
-    import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    import calibrate_ds as DS
+    if DS.is_deepseek(cfg):                            # DeepSeek has its own tuning: never the Qwen sweep (its flags do not exist there)
+        return calibrate_deepseek_config(cfg_path, cfg)
+    import calibrate as CAL
     say()
     say("  Tuning Strata for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
     say("  draft depth, the CPU threads, the expert cache; on two or more cards also the prompt chunks). It takes")

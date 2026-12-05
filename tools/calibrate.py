@@ -224,6 +224,11 @@ class Session:
 def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=None) -> dict:
     """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
     `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests)."""
+    # 5 Dec: a DeepSeek config has its own calibration (tools/calibrate_ds.py, docs/CALIBRATION-ds.md). The flags measured here
+    # (--pcie-frac, --spec-min-p, --adapt-*, --pool-workers, --prefill-pipe) are not DeepSeek engine flags: never sweep them.
+    import calibrate_ds
+    if calibrate_ds.is_deepseek(cfg):
+        raise ValueError("a DeepSeek config is calibrated by tools/calibrate_ds.py (calibrate.py --engine dsv41), not by this sweep")
     if start_engine is None:
         from serve.server import StrataEngine, child_env
 

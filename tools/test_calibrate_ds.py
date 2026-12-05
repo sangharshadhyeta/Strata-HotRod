@@ -247,5 +247,49 @@ class EntryTests(unittest.TestCase):
         self.assertIn("dsv41", r.stderr)
 
 
+class TestRouting(unittest.TestCase):
+    """5 Dec: a DeepSeek config never reaches the Qwen sweep (tools/calibrate.py run), and setup sends it to the DS path."""
+
+    def _cfg(self, d, arch=None, args=None):
+        p = Path(d) / "strata-ds41v.json"
+        cfg = {"exe": "/nonexistent/strata-dsv41", "args": args if args is not None else ["--pack", "/nonexistent/pack"]}
+        if arch:
+            cfg["arch"] = arch
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return p
+
+    def test_sweep_refuses_a_deepseek_config(self):
+        import calibrate as CAL
+        with self.assertRaises(ValueError) as ctx:
+            CAL.run({"exe": "x", "arch": "deepseek41", "args": []}, say=lambda _m: None, start_engine=lambda *a, **k: None)
+        self.assertIn("calibrate_ds", str(ctx.exception))
+
+    def test_sweep_refuses_a_deepseek_pack_without_arch(self):
+        import calibrate as CAL
+        with self.assertRaises(ValueError):
+            CAL.run({"exe": "x", "args": ["--pack", "/nonexistent/pack"]}, say=lambda _m: None, start_engine=lambda *a, **k: None)
+
+    def test_setup_routes_deepseek_to_its_own_tuning(self):
+        from unittest import mock
+        import setup as S
+        with tempfile.TemporaryDirectory() as d:
+            p = self._cfg(d, arch="deepseek41")
+            with mock.patch.object(S, "calibrate_deepseek_config", return_value=True) as ds, \
+                    mock.patch("calibrate.run", side_effect=AssertionError("the Qwen sweep must not run")):
+                self.assertTrue(S.calibrate_config(p))
+            ds.assert_called_once()
+
+    def test_setup_keeps_the_qwen_path_for_other_configs(self):
+        from unittest import mock
+        import setup as S
+        with tempfile.TemporaryDirectory() as d:
+            p = self._cfg(d, args=["-m", "x.gguf"])
+            with mock.patch.object(S, "calibrate_deepseek_config", side_effect=AssertionError("not DS")), \
+                    mock.patch("calibrate.run", side_effect=RuntimeError("qwen path reached")) as q, \
+                    mock.patch.object(S, "say"), mock.patch.object(S, "warn"):
+                self.assertFalse(S.calibrate_config(p))
+            q.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
