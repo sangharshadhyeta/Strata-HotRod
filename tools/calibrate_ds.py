@@ -229,13 +229,14 @@ def is_deepseek(cfg: dict) -> bool:
     return cfg.get("arch") == "deepseek41" or "--pack" in [str(a) for a in cfg.get("args") or []]
 
 
-def plan(saved: dict | None, *, hip: bool = False, no_start: bool = False, no_calibrate: bool = False) -> str:
+def plan(saved: dict | None, *, hip: bool = False, no_calibrate: bool = False) -> str:
     """What an install does about the DeepSeek tuning for this PC and model (`saved`: the result kept under this PC's key, or
     None). "reuse": the saved result is applied and nothing is measured. A new key has no saved result, so it is measured again
-    ("measure"), unless the install was asked not to tune ("skip"). The same key never runs the search again."""
+    ("measure"), unless the install was asked not to tune ("skip"). The same key never runs the search again. --no-start does not
+    skip it: the tuning starts and stops its own engine before the install returns (the launcher's installs use --no-start)."""
     if saved is not None:
         return "reuse"
-    if hip or no_start or no_calibrate:
+    if hip or no_calibrate:
         return "skip"
     return "measure"
 

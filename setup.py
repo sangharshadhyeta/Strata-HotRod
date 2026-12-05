@@ -8660,7 +8660,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate_ds as DS
     ds_saved = saved_calibration(cfg)
-    ds_action = DS.plan(ds_saved, hip=hip, no_start=a.no_start, no_calibrate=a.no_calibrate)
+    ds_action = DS.plan(ds_saved, hip=hip, no_calibrate=a.no_calibrate)
     if ds_action == "reuse":
         cfg["env"] = {**(cfg.get("env") or {}), **DS.saved_env(ds_saved)}
         rec = DS.saved_record(ds_saved, hardware_key(cfg))
@@ -8672,7 +8672,8 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     # DeepSeek is tuned by default too (docs/CALIBRATION-ds.md), the same rule as Qwen's (21 Nov): the reader count is measured on this
-    # PC and the learners train here. It asks first (--yes answers yes); --no-calibrate, --no-start and HIP skip it.
+    # PC and the learners train here. It asks first (--yes answers yes); --no-calibrate and HIP skip it. --no-start does not: the launcher
+    # installs with --no-start and then starts the model, and the tuning stops its own engine before this install returns.
     tuned = None
     if ds_action == "measure" and (a.yes or ask(
             "Tune DeepSeek for this PC now? It measures the drive's reader count with a few engine starts (each one loads the model) "

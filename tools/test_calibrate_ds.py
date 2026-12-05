@@ -494,14 +494,15 @@ class TestReuse(unittest.TestCase):
 
     def test_plan_reuses_a_saved_result_whatever_the_flags(self):
         saved = {"env": {"DS4_READERS": "16"}}
-        for kw in ({}, {"hip": True}, {"no_start": True}, {"no_calibrate": True}):
+        for kw in ({}, {"hip": True}, {"no_calibrate": True}):
             self.assertEqual(DS.plan(saved, **kw), "reuse", kw)
 
     def test_plan_measures_only_without_a_saved_result_and_without_a_skip_flag(self):
         self.assertEqual(DS.plan(None), "measure")
         self.assertEqual(DS.plan(None, hip=True), "skip")
-        self.assertEqual(DS.plan(None, no_start=True), "skip")
         self.assertEqual(DS.plan(None, no_calibrate=True), "skip")
+        with self.assertRaises(TypeError):                    # --no-start is not a skip any more (the launcher's installs use it)
+            DS.plan(None, no_start=True)
 
     def test_saved_env_gives_the_reader_count_only(self):
         self.assertEqual(DS.saved_env({"env": {"DS4_READERS": "16"}}), {"DS4_READERS": "16"})
