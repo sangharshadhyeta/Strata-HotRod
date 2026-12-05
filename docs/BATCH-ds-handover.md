@@ -87,6 +87,14 @@ Design, the per-row inputs and the refusals: `BATCH-ds-stage3.md`. Steps (each c
 | 3 (`Model::step_rows`) | the combined window, not called | (none by itself) |
 | 4 (wired) | `batch_window`: with `STRATA_BATCH_COMBINED=1` and two decoding slots, one `step_rows` call, each slot samples its row; refused at start with `STRATA_STANDIN` on | with the flag, two requests together: each answer equal to its solo answer on the same MoE path (the synchronous path: compare with the flag on and one slot). Without the flag: identical to the stage-2 run |
 
+## Stage 4 (prompts beside decoding, BYIELD): `STRATA_BATCH_DECODE_SHARE=1`, default off
+
+Design, what is not done (admission copy, lent arena), live tests: `BATCH-ds-stage4.md`.
+
+| Commit | What | Live test that would catch a fault |
+|---|---|---|
+| 5 (decode beside a read, BYIELD) | prompt loop: one `batch_window()` between pieces, state reselected; BYIELD of the admission slot takes the queued line and ends the read (`YIELDED`, `DONE`, `BADM`), no pictures/held list | two requests: a long prompt into slot 0 while slot 1 decodes; each answer equal to its solo answer; with a `BYIELD 0` mid-read the read yields and then completes equal to its solo answer; flag unset: identical to stage 2 |
+
 ## Traps
 
 * Qwen **copies** main -> slot at admission and back; DeepSeek does not. A request moved from solo to a slot reads

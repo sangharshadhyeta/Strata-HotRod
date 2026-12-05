@@ -140,6 +140,17 @@ struct Lines {
         q.pop_front();
         return true;
     }
+    // --batch stage 4: a "BYIELD <slot>" line waiting in the queue is taken (the read of that slot gives way); the other lines stay
+    bool take_yield(int slot) {
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string want = "BYIELD " + std::to_string(slot);
+        for (auto it = q.begin(); it != q.end(); ++it)
+            if (*it == want) {
+                q.erase(it);
+                return true;
+            }
+        return false;
+    }
     bool ended() {
         std::lock_guard<std::mutex> lk(mu);
         return eof && q.empty();
@@ -887,6 +898,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // STRATA_BATCH_COMBINED=1 (stage 3, docs/BATCH-ds-stage3.md): two decoding slots share one window (the MoE of both rows together);
     // read once. Off (the default): the turn-taking loop below, as before.
     const bool combined = batched && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
+    // STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
+    // read of its admission slot there. Read once. Off (the default): a read holds the slots up whole, as before.
+    const bool share_decode = batched && std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr && std::atoi(std::getenv("STRATA_BATCH_DECODE_SHARE")) != 0;
     // the combined window of the decoding slots rows[0..n): one token each, one call; each slot then takes its own logit row
     const auto combined_window = [&](const int* rows, int n) {
         int states[strata::ds4::batch::kSlots], toks[strata::ds4::batch::kSlots];
@@ -984,6 +998,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             break;
         if (line == "QUIT") break;
         int admit = -1;   // the slot this request continues in (BGEN)
+        int req_state = strata::ds4::batch::kMain;   // the state this request's read and decode use (its slot, or the main one)
         long long admit_max_new = 0;
         if (batched) {
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -1027,6 +1042,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             //  standin_floor / standin_mult: per slot, set for the slot's own steps - see batch_window and BSlot.)
             const char* why = r.pen.active() ? "penalties are not supported with --batch" : nullptr;
             const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
+            req_state = set;
             if (why != nullptr) {
                 std::printf("ERR batch: %s\n", why);
                 std::fflush(stdout);
@@ -1203,7 +1219,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // own end overwrites as before - so the next request still shares the conversation up to it
         if (from > 0 && from < total) m.checkpoint(1);
         m.set_cancel([&in] { return in.stop.load(); });
-        bool stopped = false;
+        bool stopped = false, yielded = false;
         while (ok && done < total) {
             if (in.stop.load()) {
                 stopped = true;
@@ -1229,11 +1245,32 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 next_pp = done + 64;
             }
+            // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4, docs/BATCH-ds-stage4.md): between two pieces of this read the decoding slots
+            // take a window; a BYIELD for this admission's slot ends the read here, the part read stays in the slot (no pictures: the held
+            // list would then describe a state it no longer matches)
+            if (ok && done < total && share_decode) {
+                if (admit >= 0 && pics.empty() && held.empty() && in.take_yield(admit)) {
+                    yielded = true;
+                    break;
+                }
+                if (bs[0].active || bs[1].active) {
+                    batch_window();
+                    m.select_slot(req_state);   // (the window selected the slots' states: the read's own again)
+                }
+            }
         }
         m.set_cancel(nullptr);
         m.set_images({});
         if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
         if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
+        if (yielded && ok) {   // the read gave way (stage 4): the part read is the slot's; the server re-admits the rest, then the read goes on
+            std::fprintf(stderr, "ds4 serve: batch: the read of %zu tokens gave way at %zu (slot %d keeps the part read)\n", total, done, admit);
+            std::printf("YIELDED %d %zu\n", admit, done);
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, from);
+            std::printf("BADM %d 0\n", admit);
+            std::fflush(stdout);
+            continue;
+        }
         if (stopped || (!ok && m.cancelled())) {
             const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
             if (!back) {
