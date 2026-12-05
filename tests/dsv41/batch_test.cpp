@@ -15,52 +15,35 @@ int main() {
         const auto it = env.find(n);
         return it == env.end() ? nullptr : it->second.c_str();
     };
+    // what runs per slot or as a shared learner, with --batch: none of these refuses the start
     EXPECT(b::refused_env(get).empty());
-    env["DS4_RING"] = "0";
-    env["STRATA_LA_LEARN"] = "0";
-    env["STRATA_DS4_SLOT_KEEP"] = "1";   // (the server's default: turned off with a note, not a refusal)
-    env["DS4_PICK"] = "flow";
-    EXPECT(b::refused_env(get).empty());
-    // the decode stand-ins run in batch (Qwen reads STRATA_STANDIN with no batch gate): not refused; their learner is
+    env["DS4_RING"] = "1";
+    env["DS4_LEND"] = "1";
+    env["DS4_KV_REFRESH"] = "1";
     env["STRATA_STANDIN"] = "1";
-    EXPECT(b::refused_env(get).empty());
-    // the stand-in learners, the mask learner and the second-pass swaps run per slot as shared learners (docs/BATCH-ds-features.md)
     env["DS4_STANDIN_LEARN"] = "1";
     env["DS4_STANDIN_BALANCE"] = "1";
     env["DS4_SUBFIT"] = "1";
     env["DS4_SWAP_SECOND_PASS"] = "1";
     env["DS4_MASK"] = "learn";
     env["DS4_MASK_RESIDENT"] = "1";
-    EXPECT(b::refused_env(get).empty());
     env["DS4_PICK"] = "adaptive";
-    EXPECT(b::refused_env(get).size() == 1);   // (the adaptive path model: still refused)
-    // the skip rules, the layer rule and the look-ahead learner: shared, per-token rules (docs/BATCH-ds-features.md)
     env["STRATA_LOWRANK"] = "1";
     env["DS4_LAYER_LEARN"] = "1";
     env["STRATA_LA_LEARN"] = "1";
     env["STRATA_DS4_DISK_SKIP_W"] = "0.1";
-    EXPECT(b::refused_env(get).size() == 1);
-    env.erase("STRATA_LOWRANK");
-    env.erase("DS4_LAYER_LEARN");
-    env.erase("STRATA_DS4_DISK_SKIP_W");
-    env.erase("DS4_STANDIN_LEARN");
-    env.erase("DS4_STANDIN_BALANCE");
-    env.erase("DS4_SUBFIT");
-    env.erase("DS4_SWAP_SECOND_PASS");
-    env.erase("DS4_MASK");
-    env.erase("DS4_MASK_RESIDENT");
-    EXPECT(b::refused_env(get).size() == 1);
-    env["DS4_MASK"] = "0.25";
-    EXPECT(b::refused_env(get).size() == 1);
-    env.erase("DS4_MASK");
-    // the prompt stand-ins use the engine's own setting (not the slot's), and prompts are read one at a time: not refused
     env["STRATA_PREFILL_STANDIN"] = "1";
-    EXPECT(b::refused_env(get).size() == 1);
-    env.erase("STRATA_PREFILL_STANDIN");
-    // the prompt chunk learner: its own key under --batch (the reads are one at a time): not refused
     env["DS4_CHUNK_LEARN"] = "1";
+    env["STRATA_DS4_SLOT_KEEP"] = "1";
+    EXPECT(b::refused_env(get).empty());
+    // rollback is still refused (its brake is engine-wide)
+    env["DS4_ROLLBACK"] = "1";
     EXPECT(b::refused_env(get).size() == 1);
-    env.erase("DS4_CHUNK_LEARN");
+    env["STRATA_ROLLBACK"] = "1";
+    EXPECT(b::refused_env(get).size() == 2);
+    env["DS4_ROLLBACK"] = "0";
+    env["STRATA_ROLLBACK"] = "0";
+    EXPECT(b::refused_env(get).empty());
 
     int s = -1;
     long long n = 0;

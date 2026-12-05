@@ -83,3 +83,34 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
 * Batch (this commit): the gate `!batched` is removed. A kept conversation is a state's own: `slot_save` / `slot_load` act on the
   selected state, and the set-aside / take run in the request path on the state the prompt is read into (the main state or the
   admission's slot, which is idle). Per state, not shared between slots; the folder is shared as before (file names are unique).
+
+## 6. Ring and lend: `DS4_RING=n`, `DS4_LEND` (default on with the ring), `DS4_LEND_RING`
+
+* Without `--batch`: `ring_setup` (`ds4_model.cu` ~11600) starts the expert ring (a copy thread that fills device slots with experts
+  the router picks); `lend_check` (~12440) decides whether the chunk-buffer arena also lends its slots to decode. Every prompt
+  pass brackets the lend: `lend_reclaim()` before a chunked pass, `lend_request()` after it (`Model::feed` / `feed_mark`, ~17436-17470).
+* Acts: yes when the switches are on. Log lines: `ds4: ring: N slots, not M (...)` (start, ~11643), `ds4: ring: off (...)` (reasons),
+  `ds4: DS4_LEND: the chunked pass's buffers in one X GB arena ...` (~6378), `ds4: DS4_LEND_RING: the ring takes the chunk arena too`.
+* Batch: the ring and the arena are engine resources (the same weights whoever asks). Their transitions happen inside `feed`, the
+  boundary of a prompt piece; decode windows run between pieces (stage 4) or between requests, the state the solo path reaches too.
+  Refusal removed. No per-slot state.
+
+## 7. KV refresh: `DS4_KV_REFRESH=1`, `DS4_KV_REFRESH_IDLE_MS`, `DS4_KV_REFRESH_MAX_WAIT_S`
+
+* Without `--batch`: after a request's answer, while the server is idle, the answer's tokens are read again exactly
+  (`ds4_main.cpp` ~1635-1730). Acts: yes. Log lines: `ds4 kv-refresh: N answer tokens read again exactly in S s (...)` and
+  `ds4 kv-refresh: after it the state holds N tokens ...`; a request that arrives first gives `ds4 kv-refresh: a request arrived ...`.
+* Bug found (batch): the refresh ran on whichever state was selected at the request's end, and the wait for idle input ran while
+  slots were decoding. Fixed in this commit: the refresh is the request's own state (`m.select_slot(req_state)`) and runs only when no
+  slot decodes (`slots_decoding`); otherwise it is skipped, and the next turn reads the answer as it does after a stop.
+* Batch: refusal removed. Without `--batch` the condition is always false for `batched`, so the path is unchanged.
+
+## 8. Adaptive pick: `DS4_PICK=adaptive` (`DS4_PICK_MIN=N` for the flow threshold)
+
+* Without `--batch`: `pick_path` (~15474) chooses the flow or windows for each prompt from a measured model (`pm`: copy, dma, disk,
+  cpu rates; `path_done` learns the rates from each prompt's time, ~15554). Log: `ds4: prompt path: the chunked pass from N tokens`
+  at start; with `--verbose`, `ds4: a prompt of N tokens through the flow|windows: predicted ...`.
+* Acts: yes when set. Its timings are per prompt call (`feed`), and decode windows run between calls (stage 4), so a slot's steps are
+  not in a prompt's time.
+* Batch: refusal removed. The path model is one engine-wide learner fed by every prompt (shared on purpose). Its choices can differ
+  between runs (its reason for being refused before: it reads timings), which is the feature's own behaviour, not a batch change.

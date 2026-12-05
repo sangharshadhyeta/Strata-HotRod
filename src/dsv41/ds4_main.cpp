@@ -1636,7 +1636,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* v = std::getenv("DS4_KV_REFRESH");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        if (kv_refresh && held.empty() && !in.stop.load()) {
+        // (--batch: the refresh is the request's own state's, and only while no slot decodes: a slot's own steps are not idle time)
+        const bool slots_decoding = batched && (bs[0].active || bs[1].active);
+        if (kv_refresh && held.empty() && !in.stop.load() && !slots_decoding) {
+            if (batched) m.select_slot(req_state);
             static const long long idle_ms = [] {
                 const char* v = std::getenv("DS4_KV_REFRESH_IDLE_MS");
                 return v != nullptr ? std::max(0LL, std::atoll(v)) : 0LL;   // (0: the moment the answer is done; a request already waiting skips it)

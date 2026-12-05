@@ -20,17 +20,13 @@ inline bool set_nonzero(const char* v) { return v != nullptr && *v != 0 && std::
 
 // The opt-in switches that are on (`get`: getenv) that the batch engine does not run yet: with any of them the engine does not start
 // with --batch.  Empty: none. Each feature moves out of this list once it works per slot or as a shared learner with accounting
-// (docs/BATCH-ds-features.md). STRATA_STANDIN, the stand-in learners, DS4_SUBFIT, DS4_SWAP_SECOND_PASS, DS4_MASK (learn or fixed),
-// DS4_MASK_RESIDENT, penalties and the prompt features are no longer here.
+// (docs/BATCH-ds-features.md). Left in it: rollback (its brake is engine-wide, see the features doc).
 template <class Get>
 std::vector<std::string> refused_env(Get get) {
-    static const char* const k[] = {
-        "DS4_ROLLBACK", "STRATA_ROLLBACK", "DS4_KV_REFRESH", "DS4_RING", "DS4_LEND"};
+    static const char* const k[] = {"DS4_ROLLBACK", "STRATA_ROLLBACK"};
     std::vector<std::string> on;
     for (const char* n : k)
         if (set_nonzero(get(n))) on.push_back(n);
-    const char* pick = get("DS4_PICK");   // (the adaptive path model learns from timings)
-    if (pick != nullptr && std::strcmp(pick, "adaptive") == 0) on.push_back("DS4_PICK=adaptive");
     return on;
 }
 
