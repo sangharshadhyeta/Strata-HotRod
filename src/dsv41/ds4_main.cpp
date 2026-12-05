@@ -575,10 +575,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // shorter one is read again in about the time its slot would take).  Text only: a conversation that holds pictures
     // is not set aside, and a prompt with pictures takes none back.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    if (batched && std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0)
-        std::fprintf(stderr, "ds4 serve: --batch: STRATA_DS4_SLOT_KEEP is off (kept conversations are not supported with two slots; each slot keeps its own last one)\n");
-    const bool slot_keep = !batched &&
-        std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
+    // (--batch: a kept conversation is a state's own (slot_save / slot_load act on the selected state), so the set-aside and the take run
+    //  in the request path on the state the prompt is read into: the main state or the admission's slot. Per state, not shared.)
+    const bool slot_keep = std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
     const bool reuse = std::getenv("STRATA_DS4_REUSE") == nullptr || std::atoi(std::getenv("STRATA_DS4_REUSE")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_DS4_SLOT_MIN", 1024));
@@ -1730,7 +1729,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
-        if (held.empty()) slot_put(" as the engine ended");
+        if (batched) {   // --batch: every idle state's conversation is set aside (a state's own pictures list decides, as in the request path)
+            for (int sidx = 0; sidx < strata::ds4::batch::kSets; ++sidx) {
+                if (sidx < strata::ds4::batch::kSlots && bs[sidx].active) continue;   // (a slot still decoding: its steps end with the engine)
+                m.select_slot(sidx);
+                const std::vector<Pic>& hl = sidx == held_owner ? held : held_of[sidx];
+                if (hl.empty()) slot_put(" as the engine ended");
+            }
+        } else if (held.empty())
+            slot_put(" as the engine ended");
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;

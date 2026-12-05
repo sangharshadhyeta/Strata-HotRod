@@ -69,3 +69,17 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
 * Batch (this commit): one engine-wide learner, shared on purpose; it trains on the decode steps of both slots (each step is a
   token). Limit: a combined window (`STRATA_BATCH_COMBINED=1`) is T == n, not T == 1, so the learner does not train on combined
   windows (`la_win` false there). The refusal and the batch-off branch are removed.
+
+## 5. Kept conversations: `STRATA_DS4_SLOT_KEEP=1` (the server sets it by default), `STRATA_DS4_SLOT_DIR`, `STRATA_DS4_SLOT_CAP/_MIN/_DAYS/_GB`
+
+* Without `--batch`: `slot_keep` (`ds4_main.cpp` ~580) enables `slot_put` (set the model's conversation aside: `Model::slot_save`, which
+  saves the selected state's `conv`, ~9223) and `slot_take` (take back the kept conversation this prompt continues: `slot_load`,
+  ~9345). Both run in the request path (~1150-1200) and at the engine's end (~1731). Files: `<pack>/slots/slot-*.bin` + `.meta`.
+* Acts: yes. Log lines: `ds4 slots: took back a N-token conversation from RAM|the folder (...)` (`note`, ~802); `ds4 slots: <folder>:
+  N conversation(s) kept from earlier runs (...)` (start, ~862); `ds4 slots: setting the conversation aside failed (...)` (failure only).
+* Bug found: at the engine's end only the *selected* state's conversation was set aside. In batch the selected state at exit can be a
+  slot, so the main state's conversation was not saved. Fixed in this commit: every idle state is selected and set aside, with its own
+  pictures list (`held` for the running state, `held_of[s]` for the others). Without `--batch` the loop is the old single call.
+* Batch (this commit): the gate `!batched` is removed. A kept conversation is a state's own: `slot_save` / `slot_load` act on the
+  selected state, and the set-aside / take run in the request path on the state the prompt is read into (the main state or the
+  admission's slot, which is idle). Per state, not shared between slots; the folder is shared as before (file names are unique).
