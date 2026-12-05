@@ -1,7 +1,8 @@
 # `--batch` stage 4 on the DeepSeek engine: prompts beside decoding, BYIELD
 
-Status: built (the solo BYIELD and the chunk pieces are in this build); not run live. Opt-in: `STRATA_BATCH_DECODE_SHARE=1` (default
-off: a read holds the slots up whole, as in stage 2).
+Status: built (the solo BYIELD and the chunk pieces are in this build); not run live. On by default with `--batch 2`:
+`STRATA_BATCH_DECODE_SHARE` unset means on, and `STRATA_BATCH_DECODE_SHARE=0` turns it off (then a read holds the slots up whole, as
+in stage 2). Without `--batch` it is never on. The start-up line `ds4: --batch 2: decode beside a prompt read is on` shows it is on.
 
 ## What it does
 
@@ -54,9 +55,9 @@ slot's speed beside the read against its solo speed). Not measured.
 * **BYIELD on a picture read**: ignored (the line is skipped, as before).
 * **Gate** (see above): not ported.
 
-## Live tests (on the card, `--batch 2`, `STRATA_BATCH_DECODE_SHARE=1`; not on the served port)
+## Live tests (on the card, `--batch 2`, the share on by default; not on the served port)
 
-Start a spare server with `--batch 2` and `STRATA_BATCH_DECODE_SHARE=1`. Use a distinct long prompt per leg, and check that the long read's
+Start a spare server with `--batch 2` (the share is on unless `STRATA_BATCH_DECODE_SHARE=0`). Use a distinct long prompt per leg, and check that the long read's
 `reused` count is 0 in its summary line, so a shared prefix does not shorten the read being measured.
 
 1. Two requests: one long prompt (a few thousand tokens) into slot 0, while slot 1 decodes a short answer. Slot 1's answer must equal

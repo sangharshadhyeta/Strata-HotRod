@@ -87,7 +87,7 @@ Design, the per-row inputs and the refusals: `BATCH-ds-stage3.md`. Steps (each c
 | 3 (`Model::step_rows`) | the combined window, not called | (none by itself) |
 | 4 (wired) | `batch_window`: with `STRATA_BATCH_COMBINED=1` and two decoding slots, one `step_rows` call, each slot samples its row; refused at start with `STRATA_STANDIN` on | with the flag, two requests together: each answer equal to its solo answer on the same MoE path (the synchronous path: compare with the flag on and one slot). Without the flag: identical to the stage-2 run |
 
-## Stage 4 (prompts beside decoding, BYIELD): `STRATA_BATCH_DECODE_SHARE=1`, default off
+## Stage 4 (prompts beside decoding, BYIELD): `STRATA_BATCH_DECODE_SHARE`, on with `--batch 2` (unset; `=0` turns it off)
 
 Design, what is not done (admission copy, lent arena), live tests: `BATCH-ds-stage4.md`.
 

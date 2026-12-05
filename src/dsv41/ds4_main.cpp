@@ -1013,9 +1013,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // read once. Off (the default): the turn-taking loop below, as before.
     // (not with DS4_ROLLBACK: a brake is taken and rewound per slot step, which a shared window does not do yet)
     const bool combined = batched && !rb_on && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
-    // STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
-    // read of its admission slot there. Read once. Off (the default): a read holds the slots up whole, as before.
-    const bool share_decode = batched && std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr && std::atoi(std::getenv("STRATA_BATCH_DECODE_SHARE")) != 0;
+    // STRATA_BATCH_DECODE_SHARE (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
+    // read of its admission slot there. On with --batch 2 by default (unset); STRATA_BATCH_DECODE_SHARE=0 turns it off, and a read then
+    // holds the slots up whole, as in stage 2. Without --batch (batched false) it is never on.
+    const char* share_env = std::getenv("STRATA_BATCH_DECODE_SHARE");
+    const bool share_decode = batched && (share_env == nullptr || std::atoi(share_env) != 0);
+    if (share_decode)
+        std::fprintf(stderr, "ds4: --batch 2: decode beside a prompt read is on (STRATA_BATCH_DECODE_SHARE unset or 1; =0 turns it off)\n");
     // one DSpark round of slot b (the solo loop's round, on the slot's own state): its drafts are drafted by the state's drafter and verified
     // on the state's rows, and it yields one or more tokens; they go out in order and the last one is the slot's next token (not fed yet)
     const auto spec_turn = [&](int b) {
