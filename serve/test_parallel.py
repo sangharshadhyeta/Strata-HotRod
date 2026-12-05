@@ -210,6 +210,13 @@ class ParallelArgs(unittest.TestCase):
         self.assertEqual(parallel_args({"parallel": "4"}, []), [])                   # said and ignored
         self.assertEqual(parallel_args({"parallel": True}, []), [])
         self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])     # the engine warns and caps
+        # DeepSeek: any N goes to the engine, which takes what the memory at start holds (INFO batch_max) and refuses the rest
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(parallel_args({"parallel": 12, "arch": "deepseek41"}, []), ["--batch", "12"])
+            self.assertEqual(parallel_args({"parallel": 3, "arch": "deepseek41"}, []), ["--batch", "3"])
+        self.assertNotIn("at most", buf.getvalue())
     def test_parallel_above_the_window_says_so_unless_batch_mtp(self):
         import contextlib, io, os
         def said(args, env):

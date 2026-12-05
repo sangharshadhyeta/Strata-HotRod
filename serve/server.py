@@ -1352,6 +1352,8 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # batch_max: the most slots the memory free at start takes (DeepSeek's engine, computed at load): the web page offers values up to it
+        self.batch_max = int(self.info.get("batch_max") or 0)
         # --batch-context: the tokens a batch slot holds (0: as many as the main state); a longer request runs solo
         self.slot_cells = int(self.info.get("batch_cells") or 0)
         if asked and self.batch != asked:
@@ -3693,9 +3695,12 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         return []
     if n <= 1:
         return []
-    if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
-        print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
+    # DeepSeek (arch deepseek41): no cap here - the engine takes any N that the memory at start holds, and refuses the rest naming the
+    # largest (INFO batch_max says it). The Qwen engine's window holds PARALLEL_MAX rows.
+    cap = None if (cfg.get("arch") or "") == "deepseek41" else PARALLEL_MAX
+    if cap is not None and n > cap and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
+        print(f'[strata] "parallel": {n} - the engine runs at most {cap} requests together; it will use '
+              f"{cap}", flush=True)
     return ["--batch", str(n)]
 
 
@@ -8598,6 +8603,7 @@ def make_handler(svc: Service):
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
+                     "batch_max": int(getattr(svc.engine, "batch_max", 0) or 0),   # the most slots the memory at start takes (0: not said)
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.vision is not None}, "models_autoload": hasattr(svc.engine, "restart"),
