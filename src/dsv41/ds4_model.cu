@@ -35,7 +35,9 @@
 #include "ds4_standin_pool.hpp"
 #include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
-#include "ds4_kvgrow.hpp"     // --kv-grow (report only): the K/V's sizing arithmetic, docs/KV-GROW-ds.md
+#include "ds4_kvgrow.hpp"     // --kv-grow: the K/V's sizing arithmetic and the expert arena's layout, docs/KV-GROW-ds.md
+#include "strata/core/vmm.hpp"   // --kv-grow step 1: device 0's expert arrays in one VMM range (CUDA; src/core/vmm.cpp)
+#include <memory>
 #include "ds4_vision.cuh"
 #include "strata/dsv41/exl3_cpu.hpp"
 #include "strata/dsv41/exl3.hpp"
@@ -854,6 +856,9 @@ struct Dev {
     float* rw_a = nullptr;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     std::vector<void*> allocs;
+    // --kv-grow step 1: this device's resident expert arrays as one VMM range (the arena), when the flag is on and the card has
+    // VMM.  Released by the destructor through VmmRange (not cudaFree: its chunks are not cudaMalloc blocks).  Null: one cudaMalloc each.
+    std::unique_ptr<strata::core::VmmRange> xvmm;
     // --batch with STRATA_BATCH_COMBINED (stage 3): one row per slot carried between the layers of a combined window: the residual stream
     // (bh_res), the attention output of the layer (bh_att) and the MoE's pre-mix (bpre). Allocated only with --batch.
     // bapre: each slot's attention pre-mix (a_pre, which the FFN's pre-norm reads row by row): the attention writes one row at a time
@@ -2657,6 +2662,7 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
+            d.xvmm.reset();   // (--kv-grow: the expert arena's chunks unmapped and freed while this device is current)
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
@@ -7790,6 +7796,42 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: Windows' commit has room for the GPU's experts (%.1f GB beside %.0f GB for the other "
                                  "programs)\n", room0 / 1e9, commit_margin() / 1e9);
         }
+        // --kv-grow step 1 (docs/KV-GROW-ds.md): device 0's expert arrays in one VMM range (the arena), when the flag is on and the
+        // card has VMM. The sizes are taken here in the loop's own order (a layer's members on device 0, each n_slots = min(n_vram,
+        // n_exp) slots); the loop below gives each array its offset, so every pointer stays an absolute address. Off: one cudaMalloc each.
+        std::vector<uint64_t> arena_sz, arena_off;
+        uint8_t* arena_base = nullptr;
+        size_t arena_k = 0;
+        if (o.kv_grow && !devs.empty()) {
+            for (Layer& l : L) {
+                const int ns = std::min(l.n_vram, l.n_exp);
+                for (int m = 0; m < l.nm && ns > 0; ++m) {
+                    const Layer& x = member(l, m);
+                    if (x.dev == 0) arena_sz.push_back((uint64_t) ns * unit(x));
+                }
+            }
+            if (!arena_sz.empty()) {
+                const uint64_t arena_bytes = strata::ds4::kvgrow::arena_layout(arena_sz, arena_off);
+                cudaSetDevice(devs[0].id);   // (the VMM calls act on the current device: device 0's)
+                if (strata::core::vmm_available()) {
+                    devs[0].xvmm = std::make_unique<strata::core::VmmRange>();
+                    if (devs[0].xvmm->reserve(arena_bytes) &&
+                        devs[0].xvmm->map_range(0, devs[0].xvmm->chunks(), [] { return strata::core::VmmChunk{0}; }))
+                        arena_base = devs[0].xvmm->base();
+                    else
+                        devs[0].xvmm.reset();
+                }
+                if (arena_base != nullptr) {
+                    std::fprintf(stderr,
+                                 "ds4: kv-grow: device 0's %zu expert arrays in one VMM range (%.2f GB, %lld chunks of %.0f MiB); "
+                                 "the K/V does not take them yet (docs/KV-GROW-ds.md)\n",
+                                 arena_sz.size(), arena_bytes / 1e9, (long long) devs[0].xvmm->chunks(),
+                                 (double) strata::core::vmm_granularity() / (1 << 20));
+                } else {
+                    std::fprintf(stderr, "ds4: kv-grow: no VMM range on this card: the expert arrays keep one cudaMalloc per layer\n");
+                }
+            }
+        }
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
             std::vector<int> order((size_t) l.n_exp);
@@ -7813,12 +7855,20 @@ struct Model::Impl {
                 Dev& d = devs[(size_t) x.dev];
                 cudaSetDevice(d.id);
                 void* v = nullptr;
-                if (cudaMalloc(&v, (size_t) l.n_slots * unit(x)) != cudaSuccess) {
-                    err = "cudaMalloc of layer " + std::to_string(l.il) + "'s " + std::to_string(l.n_slots) +
-                          " experts on CUDA" + std::to_string(d.id) + " failed";
-                    return false;
+                if (arena_base != nullptr && x.dev == 0) {   // --kv-grow: this array's place in the arena (same order as the sizes above)
+                    if (arena_k >= arena_sz.size() || arena_sz[arena_k] != (uint64_t) l.n_slots * unit(x)) {
+                        err = "internal: the expert arena's layout does not match layer " + std::to_string(l.il);
+                        return false;
+                    }
+                    v = arena_base + arena_off[arena_k++];   // (not in d.allocs: the arena is freed through d.xvmm)
+                } else {
+                    if (cudaMalloc(&v, (size_t) l.n_slots * unit(x)) != cudaSuccess) {
+                        err = "cudaMalloc of layer " + std::to_string(l.il) + "'s " + std::to_string(l.n_slots) +
+                              " experts on CUDA" + std::to_string(d.id) + " failed";
+                        return false;
+                    }
+                    d.allocs.push_back(v);
                 }
-                d.allocs.push_back(v);
                 d.experts += (size_t) l.n_slots * unit(x);
                 x.vram_base = (uint8_t*) v;
             }

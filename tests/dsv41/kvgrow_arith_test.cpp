@@ -73,6 +73,19 @@ int main() {
     const Plan none = plan(4096, 4096, srcs, 9800 * 1000);
     check(none.back == 0 && none.slots_back == 0, "a start at the whole context gives nothing back");
 
+    // step 1: the expert arena's layout. Each array starts on a 256-byte boundary; the total is the sum of the rounded sizes.
+    {
+        std::vector<uint64_t> offs;
+        const uint64_t tot = arena_layout({100, 256, 257, 1}, offs);
+        check(offs.size() == 4, "arena: one offset per array");
+        check(offs[0] == 0 && offs[1] == 256 && offs[2] == 512 && offs[3] == 1024, "arena: offsets round each size up to 256");
+        check(tot == 1280, "arena: the total is the sum of the rounded sizes");
+        check(arena_layout({}, offs) == 0 && offs.empty(), "arena: no arrays, no bytes");
+        const uint64_t layer = (uint64_t) 9800 * 1024 * 37;   // a multiple of 256: a layer's slots, unrounded
+        std::vector<uint64_t> big({layer, layer});
+        check(arena_layout(big, offs) == 2 * layer && offs[1] == layer, "arena: two layers' slots, back to back");
+    }
+
     if (failures == 0) std::printf("kvgrow_arith_test: all checks hold\n");
     return failures == 0 ? 0 : 1;
 }

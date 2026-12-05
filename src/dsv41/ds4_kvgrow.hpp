@@ -60,6 +60,19 @@ inline int64_t slots_for(uint64_t bytes, uint64_t slot_bytes) {
     return slot_bytes == 0 ? 0 : (int64_t) (bytes / slot_bytes);
 }
 
+/// --kv-grow step 1: the layout of device 0's expert arrays in one VMM range (the arena).  Array i starts at offs[i] and takes
+/// sizes[i] bytes; each array starts on a 256-byte boundary, the alignment cudaMalloc gives every array today.  Returns the
+/// arena's bytes (the sum of the rounded sizes).  Pure: the engine calls it once with the sizes in its own visiting order.
+inline uint64_t arena_layout(const std::vector<uint64_t>& sizes, std::vector<uint64_t>& offs) {
+    offs.clear();
+    uint64_t at = 0;
+    for (const uint64_t s : sizes) {
+        offs.push_back(at);
+        at += (s + 255) & ~(uint64_t) 255;
+    }
+    return at;
+}
+
 /// The report's numbers: the whole K/V at max_context, at the start size, and what a start at the smaller size would return.
 struct Plan {
     int64_t max_context = 0, start = 0;

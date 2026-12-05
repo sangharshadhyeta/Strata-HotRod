@@ -129,6 +129,26 @@ and the K/V is the same, so the slots returned are fewer in proportion).
   `_INIT`, `_STEP`, `_FLOOR`), usage line in `usage()`.
 - The start-line report: `src/dsv41/ds4_model.cu:6138-6164` (`kv_grow_report`, a member of the engine), called at `:4035` in
   `load()` after the K/V is allocated; the include is at `:38`.
+
+## Step 1 (built): device 0's expert arrays in one VMM range
+
+With `--kv-grow` (and not `--no-kv-grow` / `STRATA_KV_GROW=0`), device 0's resident expert arrays are one VMM range (the
+"arena") instead of one `cudaMalloc` per layer. Nothing else changes: the arrays are at base + offset, every pointer is still
+absolute, so `vram_tab`, `card_n`, the ring and the lend arena see the same addresses as before.
+
+- VMM: `src/core/vmm.cpp` is compiled into `strata-dsv41` (CUDA only; `CMakeLists.txt` near `:900`, skipped on Windows HIP where
+  `strata_core` already carries it). The DeepSeek tree's `vmm.cpp` has a HIP branch the Qwen tree lacks; the CUDA part is the same.
+- Layout: `src/dsv41/ds4_kvgrow.hpp` `arena_layout` (each array on a 256-byte boundary, the cudaMalloc alignment).
+  CPU test: `tests/dsv41/kvgrow_arith_test.cpp` (the "arena" checks).
+- Engine: the include `src/dsv41/ds4_model.cu:39`; the field `Dev::xvmm` `:861`; the pre-pass that sizes the arena in the loop's
+  own order and reserves/maps it `:7799-7832` (the message "device 0's N expert arrays in one VMM range", or "no VMM range on this
+  card" when it falls back); the per-array choice `:7858-7866` (arena offset, or the old `cudaMalloc` with `d.allocs`).
+- Free: `Impl::~Impl` resets `Dev::xvmm` (the chunks are unmapped and freed through `VmmRange::release`, not `cudaFree`) at
+  `:2665`, before the per-device `d.allocs` are freed. The arena is never in `d.allocs`, so the load rollback (`:4301`, which only
+  frees the chunk buffers) never sees it.
+- Gate: `--kv-grow`, one or more devices (the arena is device 0's only), VMM on the card. Without VMM, or without the flag, the
+  allocation is the old one.
+- Not in step 1: no chunk is given back to the K/V. Step 2 below.
 - `serve/server.py:3605-3615` (`kv_grow_args`), called at `:3543` in `engine_args`; tests `serve/test_parallel.py:251-265`.
 
 ## Log lines
