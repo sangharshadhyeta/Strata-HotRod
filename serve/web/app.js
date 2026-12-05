@@ -997,9 +997,10 @@ let cfgKeys = [];
 async function loadConfig() {
   let r;
   try { r = await fetch("config", {headers: headers()}); } catch (e) { return; }
-  if (!r.ok) { $("cfg-card").hidden = true; return; }       // no run config, an older server, or no key yet
+  if (!r.ok) { $("cfg-card").hidden = true; $("eng-card").hidden = true; return; }   // no run config, an older server, or no key yet
   const c = await r.json();
   cfgKeys = c.keys || [];
+  renderSwitches(c.file || "", c.switches || []);
   $("cfg-file").textContent = c.file || "";
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
     const id = `cfg-${i}`, v = k.value;
@@ -1014,10 +1015,100 @@ async function loadConfig() {
       input = `<input class="st-input" id="${id}" ${k.kind === "number" ? 'type="number" step="any" min="0"' : 'type="text"'} ` +
         `value="${esc(text)}" placeholder="default" autocomplete="off">`;
     }
-    return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}<code>${esc(k.key)}</code></label>${input}`;
+    const full = k.restart === "full" ? ' <em class="cfg-full">needs a full restart</em>' : "";
+    return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}${full}<code>${esc(k.key)}</code></label>${input}`;
   }).join("");
   $("cfg-card").hidden = false;
 }
+
+// ------------------------------------------------------------------ Engine switches (the About page's push-button banks)
+// The switches are keys of the run config, each with its options (and "default" = the key taken out).  A press saves it at
+// once (POST /config); Reload (POST /reload) starts the engine again with the saved run config.  The banks are radio groups:
+// one lit key, arrow keys move and choose, Home and End jump.
+let engSwitches = [];
+const ENG_PLATE = {kv_grow: "Elastic K/V", parallel: "Requests at once", drafting: "Drafter",
+                    pictures: "Pictures", client_dead_s: "Give up on a silent client", client_timeout_s: "Client timeout"};
+function sameValue(a, b) { return (a ?? null) === (b ?? null); }
+function renderSwitches(file, list) {
+  engSwitches = list;
+  $("eng-file").textContent = file;
+  $("eng-card").hidden = !list.length;
+  const was = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".eng-key") : null;
+  $("eng-list").innerHTML = list.map((s, si) => {
+    const opts = [[null, "Default"], ...s.options];
+    const lit = opts.findIndex(([v]) => sameValue(v, s.value));
+    const tab = lit < 0 ? 0 : lit;                    // a value the page does not list (set by hand): the first key takes the focus
+    const keys = opts.map(([v, text], i) => {
+      const on = i === lit;
+      return `<button type="button" class="eng-key" role="radio" aria-checked="${on}" tabindex="${i === tab ? 0 : -1}" data-s="${si}" data-i="${i}">` +
+        `<span class="eng-key__face">${esc(text)}</span></button>`;
+    }).join("");
+    const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+    return `<section class="eng-row" data-key="${esc(s.key)}">` +
+      `<div class="eng-plate" id="eng-name-${si}">${esc(ENG_PLATE[s.key] || s.key)}<code>${esc(s.key)}</code></div>` +
+      `<div class="eng-bank" role="radiogroup" aria-labelledby="eng-name-${si}">${keys}</div>` +
+      `<p class="eng-help">${esc(s.help)}${tag}</p></section>`;
+  }).join("");
+  if (was) {                                          // the key that had the focus keeps it (the bank was drawn again)
+    const again = $("eng-list").querySelector(`.eng-key[data-s="${was.dataset.s}"][data-i="${was.dataset.i}"]`);
+    if (again) again.focus({preventScroll: true});
+  }
+}
+function engMsg(text) { $("eng-msg").textContent = text; }
+async function chooseSwitch(si, opt) {
+  const s = engSwitches[si];
+  if (!s) return;
+  const value = opt[0];
+  if (sameValue(value, s.value)) return;
+  const label = opt[1];
+  try {
+    const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
+    const b = await r.json();
+    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    engMsg(s.restart === "full" ? `${s.key}: ${label} saved; it takes effect when Strata starts again.`
+                                : `${s.key}: ${label} saved. Press Reload to use it.`);
+    loadConfig();
+  } catch (e) {
+    toast("error", "Not saved", String(e.message || e), 6000);
+  }
+}
+$("eng-list").addEventListener("click", (ev) => {
+  const k = ev.target.closest(".eng-key");
+  if (!k) return;
+  const s = engSwitches[Number(k.dataset.s)];
+  if (s) chooseSwitch(Number(k.dataset.s), [[null, "Default"], ...s.options][Number(k.dataset.i)]);
+});
+$("eng-list").addEventListener("keydown", (ev) => {
+  const k = ev.target.closest(".eng-key");
+  if (!k) return;
+  const keys = [...k.parentElement.querySelectorAll(".eng-key")];
+  let i = keys.indexOf(k);
+  const step = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1}[ev.key];
+  if (ev.key === "Home") i = 0;
+  else if (ev.key === "End") i = keys.length - 1;
+  else if (step) i = (i + step + keys.length) % keys.length;
+  else return;
+  ev.preventDefault();
+  keys[i].focus();
+  keys[i].click();                                   // a radio group: the arrow key chooses too
+});
+$("eng-reload").addEventListener("click", async () => {
+  const btn = $("eng-reload");
+  btn.disabled = true;
+  engMsg("Restarting the engine with the saved settings (a minute or two) ...");
+  try {
+    const r = await fetch("reload", {method: "POST", headers: headers(true), body: "{}"});
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    engMsg("The engine restarted with the saved settings.");
+    loadConfig();
+  } catch (e) {
+    engMsg("");
+    toast("error", "Not reloaded", String(e.message || e), 8000);
+  } finally {
+    btn.disabled = false;
+  }
+});
 function configValue(k, el) {
   const s = el.value.trim();
   if (s === "") return null;
@@ -1038,7 +1129,7 @@ $("cfg-save").addEventListener("click", async () => {
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Start the model again to use it.` : "Nothing changed.";
+      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Press Reload to use it (a row marked needs a full restart: when Strata starts again).` : "Nothing changed.";
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";

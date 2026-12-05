@@ -4,8 +4,9 @@ A short list of documented keys can be read and changed from Strata's own page (
 else in the file - the keys setup writes, the network and security keys (host, api_key, cors_origins,
 trusted_origins, allowed_hosts), the MCP servers and before_load (which run programs), sampling keys not listed
 here - is kept as it is: a change touches only the keys it names (as setup run again keeps the user's keys, #629).
-The earlier file is kept as strata-<model>.json.bak.  The server reads the config when it starts, so a change is
-used from the next start on.
+The earlier file is kept as strata-<model>.json.bak.  The server reads the config when it starts: the rows marked
+"reload" (RELOAD_KEYS, and the engine switches of SWITCHES that say so) are used when POST /reload restarts the engine
+(the About page's Reload button); the others, marked "full", need Strata to start again.
 """
 from __future__ import annotations
 
@@ -38,6 +39,37 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
+# The engine switches of the About page: buttons, not fields.  Each key takes one of its options, or None ("default"): the key is
+# taken out of the config and the engine's own default applies.  "arch": the switch exists for that engine only (serve/server.py
+# reads it there).  "flag": the switch is the engine option `flag` in "args" (its value is the word after it), not a top-level key.
+# "restart": "reload" = the Reload button applies it; "full" = it is read when Strata starts, so it needs a full restart.
+SWITCHES = {
+    "kv_grow": {"options": [(True, "On"), (False, "Off")], "arch": "deepseek41", "restart": "reload",
+                "help": "Elastic K/V: the cache grows as a conversation grows. Default: on."},
+    "parallel": {"options": [(2, "2 at once"), (4, "4 at once")], "restart": "reload",
+                 "help": "How many requests the engine decodes together (--batch). Default: one at a time."},
+    "drafting": {"options": [("mtp", "MTP"), ("dflash2", "DFlash2"), ("off", "Off")], "restart": "reload",
+                 "help": "Which drafter guesses ahead. Default: auto, which is MTP on every card measured so far."},
+    "pictures": {"flag": "--vision", "options": [("on", "On"), ("off", "Off")], "arch": "deepseek41", "restart": "full",
+                 "help": "Reads pictures with the engine's own tower; off refuses them. Default: on. Needs a full restart."},
+    "client_dead_s": {"options": [(0, "Off"), (300, "5 min")], "restart": "reload",
+                      "help": "Seconds of silence from a client's machine before its request is cancelled. Default: 60 s; off never cancels."},
+    "client_timeout_s": {"options": [(120, "2 min"), (300, "5 min")], "restart": "reload",
+                         "help": "Seconds a client may stop reading or sending before it is dropped. Default: 60 s."},
+}
+# the keys above the Reload button applies (the engine's start arguments and environment); every other key of EDITABLE is read
+# when the server starts (it is labelled "full" on the page)
+RELOAD_KEYS = {"mtp", "vram_reserve_mib", "engine_silence_s", "effort_position"}
+SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
+
+
+def _option(key: str, v, options) -> object:
+    """The option `v` names (a bool only matches a bool: 0 is not False), or a ValueError listing them."""
+    for value, _ in options:
+        if v == value and isinstance(v, bool) == isinstance(value, bool):
+            return value
+    raise ValueError(f"{key}: expected default (null) or one of {', '.join(str(x) for x, _ in options)}, not {v!r}")
+
 
 def _arg(cfg: dict, flag: str):
     a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
@@ -52,7 +84,7 @@ def value_of(cfg: dict, key: str):
     if isinstance(kind, tuple) and kind[0] == "sampling":
         s = cfg.get("sampling")
         return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
-    if isinstance(kind, tuple) and kind[0] == "arg":
+    if isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
         return _arg(cfg, kind[1])
     return cfg.get(key)
 
@@ -64,9 +96,19 @@ def view(cfg: dict, path: str | Path) -> dict:
         k = kind[0] if isinstance(kind, tuple) else kind
         out.append({"key": key, "value": value_of(cfg, key), "help": help_,
                     "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
+                    "restart": "reload" if key in RELOAD_KEYS else "full",
                     **({"choices": kind[1]} if k == "enum" else {})})
-    return {"file": Path(path).name, "keys": out,
-            "note": "Saved to the run config; used from the next start of the model."}
+    switches = [{"key": k, "value": value_of(cfg, k), "help": s["help"], "restart": s["restart"],
+                 "options": [[v, label] for v, label in s["options"]]}
+                for k, s in SWITCHES.items() if applies(k, cfg)]
+    return {"file": Path(path).name, "keys": out, "switches": switches,
+            "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
+
+
+def applies(key: str, cfg: dict) -> bool:
+    """A switch that this engine reads (an arch-only switch is not offered for another model)."""
+    arch = SWITCHES[key].get("arch")
+    return arch is None or (cfg or {}).get("arch") == arch
 
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
@@ -83,6 +125,10 @@ def check(key: str, v, cfg: dict):
         raise ValueError(f"{key!r} cannot be changed here (only the keys the Settings view lists)")
     if v is None:
         return None
+    if key in SWITCHES:
+        if not applies(key, cfg):
+            raise ValueError(f"{key} is for the {SWITCHES[key]['arch']} engine only")
+        return _option(key, v, SWITCHES[key]["options"])
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind
     if k == "bool":
@@ -140,7 +186,7 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
                 new["sampling"] = s
             else:
                 new.pop("sampling", None)
-        elif isinstance(kind, tuple) and kind[0] == "arg":
+        elif isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
             a = list(new.get("args") or [])
             flag = kind[1]
             if flag in a[:-1]:
