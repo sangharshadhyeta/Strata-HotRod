@@ -39,6 +39,22 @@ inline int64_t start_cells(int64_t init, int64_t max_context) {
     return std::clamp<int64_t>(init, 1, std::max<int64_t>(max_context, 1));
 }
 
+/// The cells a pass that writes or reads K/V cells [0, end) needs mapped: `end` clamped to the context, covered when it does not
+/// exceed the mapped cells. A pass past them is a bug (a path without kvg_ensure); the engine says so before it launches.
+inline bool covers(int64_t end, int64_t mapped_cells, int64_t max_context) {
+    const int64_t e = std::min<int64_t>(end, std::max<int64_t>(max_context, 1));
+    return e <= mapped_cells;
+}
+
+/// The most cells one source's rows hold in `mapped_bytes` of its K/V range: the whole rows that fit, less the spare row that
+/// source_rows counts, times the ratio. Chunk 0 of a ratio-1 source (2 MiB / 288 B rows) holds 7280 cells: cell 7281 is unmapped.
+inline int64_t cells_mapped(uint64_t mapped_bytes, uint64_t row, int ratio) {
+    if (row == 0) return 0;
+    const int64_t rows = (int64_t) (mapped_bytes / row);
+    const int64_t r = ratio < 1 ? 1 : ratio;
+    return rows <= 1 ? 0 : (rows - 1) * r;
+}
+
 /// The cells the K/V must hold for `need` cells, in whole steps and never above the context: ceil(need / step) * step,
 /// clamped to max_context.  need <= 0 needs no cells.
 inline int64_t target_cells(int64_t need, int64_t step, int64_t max_context) {

@@ -86,6 +86,21 @@ int main() {
         check(arena_layout(big, offs) == 2 * layer && offs[1] == layer, "arena: two layers' slots, back to back");
     }
 
+    // the assertion of a pass (kvg_pass_ok): cells [0, end) must be mapped; the end is clamped to the context
+    check(covers(4096, 4096, 131072), "covers: the start cells are mapped");
+    check(!covers(4097, 4096, 131072), "covers: one cell past the mapped cells is a miss (the 11k-token prompt's case)");
+    check(covers(0, 4096, 131072), "covers: an empty pass needs nothing");
+    check(covers(200000, 131072, 131072), "covers: an end past the context is clamped to it");
+    check(!covers(200000, 4096, 131072), "covers: a clamped end past the mapped cells is still a miss");
+
+    // the cells one chunk of a source's rows holds: 2 MiB / 288 B = 7281 rows, so ratio 1 holds 7280 cells, ratio 4 holds 29120
+    const uint64_t chunk = 2u << 20;
+    check(cells_mapped(chunk, 288, 1) == 7280, "cells_mapped: a ratio-1 K/V row of 288 B: chunk 0 holds 7280 cells");
+    check(cells_mapped(chunk, 288, 4) == 7280 * 4, "cells_mapped: the ratio multiplies the cells");
+    check(cells_mapped(chunk, 80, 4) == (int64_t) (chunk / 80 - 1) * 4, "cells_mapped: index keys (80 B) of a ratio-4 source");
+    check(cells_mapped(0, 288, 1) == 0 && cells_mapped(288, 288, 1) == 0, "cells_mapped: no rows, no cells");
+    check(cells_mapped(chunk, 0, 1) == 0, "cells_mapped: an unknown row size holds nothing");
+
     if (failures == 0) std::printf("kvgrow_arith_test: all checks hold\n");
     return failures == 0 ? 0 : 1;
 }

@@ -295,3 +295,90 @@ An evicted slot's address is read or written by these, in this order of risk:
   recomputes `card_n` by the same counts, but no learner was run after a grow.
 - **Performance**: no measurement (no run was allowed).
 - **Qwen's chunk-learner and KV-refresh items** (queued elsewhere): not part of this change.
+
+## Step 3 (built, CPU-tested, NOT run): the first live crash and the in-place experts
+
+Supersedes the "GGUF in-place experts" row of the gate table above: those experts are now in the arena too.
+
+### The first live crash (`--max-context 131072 --kv-grow`, no `--batch`, an ~11,000-token prompt)
+
+- **Cause: a pass with no ensure.** Without `--batch`, the server's piece is `feed_unit()` = `max(chunk, max_context)`
+  (`ds4_model.cu`, `Model::feed_unit`; `ds4_main.cpp:1510`), so the whole prompt is one piece, and its last piece goes to
+  `Model::feed_mark` (`ds4_main.cpp:1607`). `feed_mark` called `forward_chunks` and `feed_windows` with no `kvg_ensure`
+  (it is now at `ds4_model.cu` `Model::feed_mark`, first lines). Nothing grew the K/V, so no "K/V grown" line was printed.
+- **Why the fault came at ~7,300 cells, not at 4,096.** The start maps one 2 MiB chunk per range. Rows per chunk: 2 MiB / 288 B
+  = 7,281 compressed rows, so a ratio-1 range holds 7,280 cells (`ds4_kvgrow.hpp` `cells_mapped`). The card K/V in the log
+  (120.6 MB at 131,072 cells, 4 sources, index keys on all) is reproduced only with Σ 1/ratio = 2.5, which needs a ratio-1
+  source (two ratio-1 and two ratio-4, or one ratio-1 and three ratio-2). This is an inference from the sizes: the start line
+  now prints each range's ratio and the cells its first chunk holds, so the next run confirms it.
+- The arithmetic of the crash: the chunked pass wrote compressed rows to cell 11,000 with cells 7,281+ unmapped, and the
+  attention and index reads are position-bounded (`index_score` `nlast = (pa + na) / R`, `ds4_model.cu` ~15284), so the
+  write is the fault.
+
+### Every K/V path, and where it ensures the cells (file:line, `ds4_model.cu` unless said)
+
+| Path | Entry (writes or reads) | Ensure or assertion before the touch |
+|---|---|---|
+| decode step | `Model::step` 18239 -> `Impl::step` -> `forward` | `kvg_ensure(pos+1)` in `Model::step`; `forward` asserts `pos+T` |
+| feed (prompt pieces, windows, chunked pass, lend, vision images) | `Model::feed` -> `forward_chunks` / `feed_windows` -> `forward` | `kvg_ensure(pos+n)` in `Model::feed`; `forward_chunks` asserts `pos+n` at entry; `forward` asserts `pos+T` |
+| **final piece with the prompt's end** | `Model::feed_mark` (`ds4_main.cpp:1607`, `:1603-1605` with `last_window`) | **was missing; now `kvg_ensure(pos+n)` first** |
+| chunk windows of a chunked pass | `forward_chunks` -> `run_dev_chunks` / `flow_layer` (writes `fc.pdst`, `sr.ckv`, `sr.ik`, the copies at ~15934-15942 and ~17081-17089) | covered by the entry ensure of the pass (`forward_chunks` asserts `pos+n`) |
+| window plans and prompt prefetch | `plan_window` 16698-ish, `copy_ahead` 7213, `read_ahead` 7178 | expert and window rows only: no K/V row is read or written there (grep: no `ckv`/`ik` in those ranges) |
+| drafter block | `Model::draft` 18226 -> `draft_` -> `layer(MTP)` | `kvg_ensure(pos + 2*kWin)` in `Model::draft`; `draft_` asserts `p0+T` (`ds4_model.cu` `draft_`) |
+| drafter seed | `seed_drafter` (verify, forward, `forward_chunks`) | `seed_drafter` asserts `p0+n`; every caller's position is inside an ensured pass |
+| verify | `Model::verify` 18232 -> `forward(T)` | `kvg_ensure(pos + d.size() + 1)` in `Model::verify`; `forward` asserts |
+| step_rows (batch rows) | `Model::step_rows` | **was missing; now refused with `ds4 kv-grow ASSERT` when the main state is mapped** (the gate needs `--batch 0`, so it cannot run with the flag) |
+| slot save | `slot_save` (reads `pos/ratio` rows per source, ~9896) | **asserts `pos`** (`kvg_pass_ok`), after the existing checks |
+| slot load (kept conversations, parked slots) | `Model::slot_load` 18259 -> `slot_load` (writes `n_pos/ratio` rows) | `kvg_ensure(n_pos)` in `Model::slot_load`; the trim at request end keeps `>= pos` |
+| restore (checkpoint, parked) | `Model::restore` (moves `conv.pos` back; no K/V write) | **now `kvg_ensure(pos)` after the restore** (a restore past the mapped cells grows, it does not fail) |
+| rollback checkpoints and rewind | `checkpoint` 9623, `rollback_point` 9757, `rollback_rewind` 9786, `rollback` 14130, `check_apply` 9694 | no K/V row is copied or written there (the compressed rows are written again by the next pass; grep: no `ckv` in those ranges) |
+| request end (trim) | `Model::request_end` -> `kvg_trim_end` | keeps `target(pos)`, so every later read or write is below the mapped cells |
+| KV refresh (`DS4_KV_REFRESH`, `ds4_main.cpp:2013-2058`) | `restore(total)` then `feed(gen, n_ref)` | the two entries above (restore, feed) |
+| vision | `encode_image` (10281), `eg_issue` (10355) | no K/V row: the picture rows are embeddings that the feed above writes through its positions |
+| lend and ring | `lend_request` 13183, `lend_reclaim` 13282, ring `ring_request` | expert slots and their own buffers, not K/V; the grow quiesces both (`kvg_quiesce`) |
+
+The assertion is `Impl::kvg_pass_ok(end, what, err)`: a pass that would touch cells past the mapped ones returns an error
+and prints `ds4 kv-grow ASSERT: <what> would touch K/V cell N but only M are mapped`, before anything is launched.
+
+### In-place experts (GGUF, MXFP4): what blocked the give-back, and what changed
+
+- **The blocker was the gate, `kvg_setup` (was `ds4_model.cu:6225`).** It refused any layer with `lay.fmt == kFmtMXFP4`
+  ("GGUF in-place experts"). The arena does hold those layers' arrays (`ds4_model.cu:8381`, `in_arena = true`).
+- **Behind the gate, two helpers were written for the blob layout only.** `kvg_evict` copied the slot's blob to host parts
+  (`blob_to_part`) and `kvg_fill` built the blob from parts (`parts_to_blob`); neither is right for the MXFP4 views
+  (`mx_mat`). `kvg_candidates` also skipped every in-place expert (it needs a host part or a file mapping, and an in-place
+  expert has neither), so a trim could never refill those slots.
+- **What is done now, mirroring the cache's own MXFP4 paths.** Evict: no copy (the file has the matrices, as the cache's
+  swap-out at `ds4_model.cu` ~12041-12044 and `:11066`), table entry to 0, the view cleared, `host = mx_mat(l, e, 0)`, the slot
+  removed; the CPU lane then reads the expert from its mapping (`cpu_experts_mx` uses `mx_mat`). Fill: `read_mx_file` into a
+  blob, copy to the slot, `set_vm`, `host` cleared (as the swap-in at ~11173 and ~11205). Candidates include in-place experts.
+  `kvg_move` is byte-for-byte and was already right; `set_vm` already has the MXFP4 branch.
+- **Still refused:** a layer with more than one member (`nm != 1`), with the reason in the start line.
+- **The CHECK covers it:** with `STRATA_KV_GROW_CHECK=1`, `kvg_check_tables` reads every resident in-place slot back and
+  compares its three matrices with the file (`read_mx_file`; the blob padding is not compared).
+- **Cost:** the CHECK's byte compare reads the whole arena (2.45 GB on the measured card) after each grow and trim. Use it on
+  the test run only.
+
+### Log lines to expect (new in this step)
+
+- Start: `ds4: kv-grow: the K/V maps 4096 of 131072 cells in 8 VMM ranges (start 4096, step 8192); first chunk per range:
+  (ratio R, row B B: cells < C) ...; a grow takes the expert arena's top chunks ...`. With the pack used on 5 Dec the
+  ratio-1 ranges should read `cells < 7280`.
+- Grow: `ds4: kv-grow: K/V grown to 16384 cells (N chunks from the arena|from new memory); experts evicted E, moved V, refilled R; arena A of B chunks`.
+- Refusal of a pass: `ds4 kv-grow ASSERT: <path> would touch K/V cell N but only M are mapped; ...` (must not appear in a healthy run).
+- CHECK: `ds4 kv-grow CHECK ok (grow|trim)`, or `CHECK FAILED` with the entries (an in-place slot is named as
+  `a resident slot whose bytes are not the file's matrices`).
+
+### Tests run here (no GPU, no engine)
+
+- `tests/dsv41/kvgrow_arith_test.cpp` (adds `covers`, `cells_mapped`) and `tests/dsv41/kvgrow_move_test.cpp`: host g++ -std=c++17, both pass.
+- The CUDA build (`strata-dsv41`, `build_tree.sh`): see the report.
+
+### Live tests to run (not run here)
+
+1. The 11,000-token prompt at `--max-context 131072 --kv-grow`: the grow line must appear before the first prompt piece
+   (16384 cells), no fatal error, the answer as the run without `--kv-grow` (greedy).
+2. The same with `STRATA_KV_GROW_CHECK=1`: every grow and trim prints `CHECK ok`.
+3. A short request after the long one: a trim line, the arena's refills, the in-place slots back to their start counts.
+4. A parked conversation (slot save then load) across a trim: no ASSERT line.
+5. Speed only after 1-4 pass.

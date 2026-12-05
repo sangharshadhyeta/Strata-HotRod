@@ -6215,23 +6215,30 @@ struct Model::Impl {
             return;
         }
         kvg_cells = strata::ds4::kvgrow::start_cells(o.kv_grow_init, o.max_context);
-        // the arena gives its top chunks only when every arena array can be read and written back: not with the cache off, and not
-        // with GGUF in-place experts (their slots are read from the file by another path, not built here)
+        // the arena gives its top chunks only when every arena array can be read and written back: not with the cache off. GGUF
+        // in-place experts (MXFP4) are read from the file by their mapping (mx_mat), so an evicted one is served like any other
+        // non-resident expert: kvg_evict / kvg_fill take the MXFP4 path. Only a layer with more than one member is refused.
         std::string why;
         if (arena_base == nullptr) why = "no expert of device 0 is on the card, so no arena";
         else if (!o.expert_cache) why = "the expert cache is off";
         else
             for (const Layer& l : L)
-                if (l.n_slots_full > 0 && l.lay.fmt == gg::kFmtMXFP4) {
-                    why = "GGUF in-place experts";
+                if (l.n_slots_full > 0 && l.lay.fmt == gg::kFmtMXFP4 && l.nm != 1) {
+                    why = "GGUF in-place experts with more than one member";
                     break;
                 }
         if (why.empty()) {
             kvg_on = true;
             kvg_arena_chunks = devs[0].xvmm->chunks();
         }
-        std::fprintf(stderr, "ds4: kv-grow: the K/V maps %lld of %lld cells in %zu VMM ranges (start %lld, step %lld); %s\n",
+        // what the first chunk of each K/V range holds: the cell past it is unmapped until a grow maps the next chunk
+        std::string holds;
+        for (const auto& k : kvg_rng)
+            holds += " (ratio " + std::to_string(k->ratio) + ", row " + std::to_string(k->row) + " B: cells < " +
+                     std::to_string(strata::ds4::kvgrow::cells_mapped(kvg_gran(), k->row, k->ratio)) + ")";
+        std::fprintf(stderr, "ds4: kv-grow: the K/V maps %lld of %lld cells in %zu VMM ranges (start %lld, step %lld); first chunk per range:%s; %s\n",
                      (long long) kvg_cells, (long long) o.max_context, kvg_rng.size(), (long long) kvg_cells, (long long) o.kv_grow_step,
+                     holds.c_str(),
                      kvg_on ? "a grow takes the expert arena's top chunks (the experts in them move or leave the card)"
                             : ("a grow takes new chunks: the arena gives none (" + why + ")").c_str());
     }
@@ -6326,6 +6333,22 @@ struct Model::Impl {
     // expert's parts are its file's, and nothing is copied
     bool kvg_evict(Layer& l, int64_t e, int s, std::string& err) {
         const int ei = (int) e;
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            // a GGUF's in-place expert: the file has its three matrices, so nothing is copied out (the cache's swap-out does the
+            // same). The table entry goes to zero, the view is cleared, and the CPU lane reads the expert from its mapping (mx_mat)
+            if (l.nm != 1) {
+                err = "kv-grow: an in-place expert of a layer with more than one member is not evicted (nothing changed)";
+                return false;
+            }
+            if (!kvg_put(l, 0, e, 0ull, err)) return false;
+            if (!l.vm.empty())
+                for (int r = 0; r < 3; ++r) l.vm[(size_t) ei][(size_t) r] = x3::Mat{};
+            l.host[(size_t) ei] = (uint8_t*) mx_mat(l, ei, 0);   // (as the cache's swap-out sets it)
+            l.slot[(size_t) ei] = -1;
+            card_n[(size_t) l.il] -= 1;
+            ++kvg_evicted;
+            return true;
+        }
         std::array<uint8_t*, 4> parts{nullptr, nullptr, nullptr, nullptr};
         if (!file_experts) {
             std::vector<uint8_t> stage((size_t) l.blob);
@@ -6379,6 +6402,32 @@ struct Model::Impl {
     // a non-resident expert takes empty slot s: its host parts (or its file's) go to the card, the host area is freed for reuse
     bool kvg_fill(Layer& l, int64_t e, int s, std::string& err) {
         const int ei = (int) e;
+        if (l.lay.fmt == gg::kFmtMXFP4) {
+            // a GGUF's in-place expert: its matrices are read from the file into a blob (the cache's swap-in does the same) and copied
+            // into the empty slot; the view is set and the CPU lane stops reading the expert from its mapping (host cleared)
+            if (l.nm != 1) {
+                err = "kv-grow: an in-place expert of a layer with more than one member is not refilled (nothing changed)";
+                return false;
+            }
+            std::vector<uint8_t> blob((size_t) l.blob);
+            if (!read_mx_file(l, ei, blob.data())) {
+                err = "kv-grow: reading expert " + std::to_string(e) + " of layer " + std::to_string(l.il) + " from its file failed";
+                return false;
+            }
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            const size_t u = unit(l);
+            if (cudaMemcpy(l.vram_base + (size_t) s * u, blob.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "kv-grow: copying expert " + std::to_string(e) + " into layer " + std::to_string(l.il) + " failed";
+                return false;
+            }
+            if (!kvg_put(l, 0, e, (unsigned long long) (l.vram_base + (size_t) s * u), err)) return false;
+            l.host[(size_t) ei] = nullptr;
+            l.slot[(size_t) ei] = s;
+            set_vm(l, ei, s);
+            card_n[(size_t) l.il] += 1;
+            ++kvg_refilled;
+            return true;
+        }
         std::vector<uint8_t> stage((size_t) l.blob);
         parts_to_blob(l, l.hh[(size_t) ei], stage.data());
         for (int m = 0; m < l.nm; ++m) {
@@ -6427,7 +6476,9 @@ struct Model::Impl {
         cudaSetDevice(devs[(size_t) x0.dev].id);
         if (cudaMemcpy(tab.data(), x0.vram_tab, tab.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess) return c;
         for (int e = 0; e < l.n_exp; ++e)
-            if (l.slot[(size_t) e] < 0 && tab[(size_t) e] == 0 && (file_experts || l.hh[(size_t) e][0] != nullptr)) c.push_back(e);
+            if (l.slot[(size_t) e] < 0 && tab[(size_t) e] == 0 &&
+                (file_experts || l.lay.fmt == gg::kFmtMXFP4 || l.hh[(size_t) e][0] != nullptr))   // (a GGUF's: its file has it)
+                c.push_back(e);
         std::stable_sort(c.begin(), c.end(), [&](int64_t a, int64_t b) { return l.heat[(size_t) a] > l.heat[(size_t) b]; });
         return c;
     }
@@ -6470,6 +6521,22 @@ struct Model::Impl {
                         say("a resident expert without its slot's address", l, e, v);
                     }
                 }
+            }
+        }
+        // a GGUF's in-place expert: a resident slot holds the file's three matrices (its blob's padding is not compared)
+        for (Layer& l : L) {
+            if (l.n_slots_full <= 0 || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || !l.in_arena) continue;
+            const size_t u = unit(l);
+            std::vector<uint8_t> got(u), want(u);
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int s = l.slot[(size_t) e];
+                if (s < 0 || s >= l.n_slots) continue;
+                bool same = cudaMemcpy(got.data(), l.vram_base + (size_t) s * u, u, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                            read_mx_file(l, e, want.data());
+                for (int r = 0; same && r < 3; ++r)
+                    same = std::memcmp(got.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], mx_part_bytes(l, r)) == 0;
+                if (!same) say("a resident slot whose bytes are not the file's matrices", l, e, (uint64_t) s);
             }
         }
         if (bad > 0) {
@@ -6645,6 +6712,18 @@ struct Model::Impl {
         const int64_t want = strata::ds4::kvgrow::target_cells(cells, o.kv_grow_step, o.max_context);
         if (want <= kvg_cells) return true;
         return kvg_resize(want, err);
+    }
+
+    // the assertion before a pass launches: a pass that writes or reads K/V cells [0, end) must find them mapped. A miss is a
+    // loud error here, not an illegal memory access in a kernel (docs/KV-GROW-ds.md). Every K/V-touching entry calls it.
+    bool kvg_pass_ok(int64_t end, const char* what, std::string& err) {
+        if (kvg_rng.empty() || strata::ds4::kvgrow::covers(end, kvg_cells, o.max_context)) return true;
+        err = std::string("ds4 kv-grow ASSERT: ") + what + " would touch K/V cell " +
+              std::to_string(std::min<int64_t>(end, o.max_context)) + " but only " + std::to_string(kvg_cells) +
+              " are mapped; a path without kvg_ensure (nothing was launched)";
+        std::fprintf(stderr, "%s\n", err.c_str());
+        kvg_check_failed = true;
+        return false;
     }
 
     // a request's end: the K/V keeps the position (rounded up to a step, at least the start); the chunks go back to the arena
@@ -9847,6 +9926,7 @@ struct Model::Impl {
             err = "the state's tokens do not match its position";
             return 0;
         }
+        if (!kvg_pass_ok(conv.pos, "slot_save (the rows it copies)", err)) return 0;   // --kv-grow: the rows are read up to pos
         if (!imgs.empty()) {
             err = "it holds pictures";
             return 0;
@@ -13782,6 +13862,7 @@ struct Model::Impl {
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
     bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
         if (g.n_mtp == 0 || n <= 0) return true;
+        if (!kvg_pass_ok(p0 + n, "the drafter's seed rows", err)) return false;   // --kv-grow
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
             return false;
@@ -13862,6 +13943,7 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = conv.pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        if (!kvg_pass_ok(p0 + T, "the drafter's block", err)) return false;   // --kv-grow
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -16397,6 +16479,7 @@ struct Model::Impl {
     // the last min(logits_rows, 16) rows (logits_rows > 16: a run of one chunk, every row's into chunk_logits)
     bool forward_chunks(const int* tk, int n, int logits_rows, std::string& err, int snap_slot = -1) {
         if (n < 1) return true;
+        if (!kvg_pass_ok(conv.pos + n, "the chunked prompt pass", err)) return false;   // --kv-grow: the chunks' positions
         prompt_passes.fetch_add(1, std::memory_order_acq_rel);   // (DS4_RING_INFLIGHT=auto: the window with it is not measured)
         flow_used.store(true);
         std::lock_guard<std::mutex> warm_lk(warm_mu);   // (the warm-up, if it is running, finishes first)
@@ -16830,6 +16913,7 @@ struct Model::Impl {
             ~BusyAll() { if (on) ds4_busy_end(); }
         } busy_all;
 #endif
+        if (!kvg_pass_ok(conv.pos + T, "a forward pass (step, verify, window or chunk)", err)) return false;   // --kv-grow: the positions it writes
         if (T < 1 || T > kWin) {
             err = "a window of " + std::to_string(T) + " tokens";
             return false;
@@ -18158,6 +18242,11 @@ bool Model::step(int token, bool logits, std::string& err) {
     return p_->step(token, logits, err);
 }
 bool Model::step_rows(const int* states, const int* tokens, int n, std::string& err) {
+    if (!p_->kvg_rng.empty()) {   // --kv-grow maps the main state only; the batch rows' positions are not covered (the gate: --batch 0)
+        err = "ds4 kv-grow ASSERT: step_rows (batch rows) would touch K/V of states that --kv-grow does not map (nothing was launched)";
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
     return p_->step_rows(states, tokens, n, err);
 }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err) {
@@ -18182,6 +18271,9 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     Impl& p = *p_;
     p.pm.last = -1;
     p.halted = false;
+    // --kv-grow: the K/V maps the positions this feed writes first. Missing here before: a prompt's last piece (the whole prompt
+    // when no --batch) went through this path, so its chunked pass wrote cells past the mapped chunk (docs/KV-GROW-ds.md)
+    if (!p.kvg_ensure(p.conv.pos + n, err)) return false;
     if (n >= 2) p.prompt_passes.fetch_add(1, std::memory_order_acq_rel);   // (as feed: a prompt's run)
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && p.pick_path(n)) {   // (the last token rides along; its layers
@@ -18242,7 +18334,15 @@ int Model::vocab() const { return p_->g.vocab; }
 const std::vector<int32_t>& Model::tokens() const { return p_->conv.toks; }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
-bool Model::restore(int64_t limit) { return p_->restore(limit); }
+bool Model::restore(int64_t limit) {
+    if (!p_->restore(limit)) return false;
+    std::string err;   // --kv-grow: the restored position's rows are read by the next pass: the K/V maps them now (a quiet point)
+    if (!p_->kvg_ensure(p_->conv.pos, err)) {
+        std::fprintf(stderr, "ds4: %s\n", err.c_str());
+        return false;
+    }
+    return true;
+}
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
