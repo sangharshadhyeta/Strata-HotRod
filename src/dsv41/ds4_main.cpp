@@ -904,6 +904,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<RbPt> rbaux;
         int rewinds = 0;
         long long regen = 0;
+        // the DSpark drafter for this slot (the solo loop's per-request keys): its turns are rounds (drafts from the state's own drafter,
+        // verified on the state's rows), `cool` after a round without drafts (the solo loop's rule), and the drafts' counts
+        bool spec = false, cool = false;
+        float conf = -1.0f, cum = -1.0f;
+        long long d_off = 0, d_acc = 0;
     };
     BSlot bs[strata::ds4::batch::kSlots];
     const auto bdone = [&](int b, const char* fin) {
@@ -912,6 +917,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             while (bs[b].hold.next_flush(t)) std::printf("BT %d %d\n", b, t);
         }
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
+        if (bs[b].d_off > 0)   // (the solo loop's line for a request's drafts, per slot)
+            std::fprintf(stderr, "ds4 batch: slot %d: drafts %lld of %lld kept\n", b, bs[b].d_acc, bs[b].d_off);
         bs[b].active = false;
     };
     // one token of slot b's output: sent at once, or held back under the rollback rule (solo: `emit`)
@@ -990,6 +997,46 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
     // read of its admission slot there. Read once. Off (the default): a read holds the slots up whole, as before.
     const bool share_decode = batched && std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr && std::atoi(std::getenv("STRATA_BATCH_DECODE_SHARE")) != 0;
+    // one DSpark round of slot b (the solo loop's round, on the slot's own state): its drafts are drafted by the state's drafter and verified
+    // on the state's rows, and it yields one or more tokens; they go out in order and the last one is the slot's next token (not fed yet)
+    const auto spec_turn = [&](int b) {
+        BSlot& sl = bs[b];
+        std::string e;
+        const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
+        std::vector<int> got;
+        int off = 0, acc = 0;
+        const int room = (int) std::min<long long>(sl.max_new - sl.produced, (long long) m.max_context() - (long long) m.pos());
+        const bool ok = round(m, sl.x, room, true, sl.conf, sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter, got, off, acc, e, sl.cum);
+        if (so) m.request_standin_end(true);
+        if (!ok) {
+            if (gpu_fatal_text(e)) die_gpu_fatal(e);
+            std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
+            bdone(b, "cancel");
+            m.reset();
+            return;
+        }
+        if (m.router_nonfinite()) {
+            bdone(b, "nonfinite");
+            m.reset();
+            return;
+        }
+        int64_t bf = -1, bl = -1;
+        float bo = 0.0f, bn = 0.0f;
+        const bool brake = rb_on && m.rollback_brake(bf, bl, bo, bn);
+        if (brake && sl.rb && slot_rewind(b, bf)) return;   // (the round's tokens are dropped with the rewind, as the solo loop drops them)
+        sl.d_off += off;
+        sl.d_acc += acc;
+        sl.cool = off == 0;   // (the solo loop's rule: a round without drafts does one plain step next)
+        for (int t : got) {
+            slot_emit(b, t);
+            ++sl.produced;
+            bool eos_hit = false;
+            for (int q : eos) eos_hit = eos_hit || t == q;
+            if (eos_hit) return bdone(b, "stop");
+            if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) return bdone(b, "length");
+        }
+        sl.x = got.back();
+    };
     // the combined window of the decoding slots rows[0..n): one token each, one call; each slot then takes its own logit row
     const auto combined_window = [&](const int* rows, int n) {
         int states[strata::ds4::batch::kSlots], toks[strata::ds4::batch::kSlots];
@@ -1039,7 +1086,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const auto own_standin = [&](int b) {
                 return bs[b].standin_floor != strata::ds4::standin_req::kAbsent || bs[b].standin_mult != strata::ds4::standin_req::kMultAbsent;
             };
-            if (n == strata::ds4::batch::kSlots && !own_standin(rows[0]) && !own_standin(rows[1])) {
+            // (a slot that drafts runs its own rounds: the shared window has no drafts)
+            if (n == strata::ds4::batch::kSlots && !own_standin(rows[0]) && !own_standin(rows[1]) && !bs[rows[0]].spec && !bs[rows[1]].spec) {
                 combined_window(rows, n);
                 std::fflush(stdout);
                 return;
@@ -1055,6 +1103,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             m.select_slot(b);
             // (DS4_ROLLBACK: a restore point at this slot's position when one is due: its token x is not fed yet, as in the solo loop)
             if (sl.rb && m.rollback_due(sl.produced - 1)) slot_point(b);
+            if (sl.spec && !sl.cool && !sl.pen.active()) {   // (the solo loop's try_spec: a round, drafts from the state's own drafter)
+                spec_turn(b);
+                continue;
+            }
             std::string e;
             // this slot's own stand-in strictness, only for its step (the block is the engine's; the step reads it), then the engine's back
             const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
@@ -1692,6 +1744,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (pen_on) std::fprintf(stderr, "ds4 batch: slot %d keeps the request's penalties (window %d, history %zu tokens)\n", admit, r.pen.last_n, sl.pen_seq.size());
                 // DS4_ROLLBACK: the request's restore points, rewinds and hold-back go with the slot. Its admission token went out with the
                 // request's own hold-back (the flush above), so the slot's hold starts with that token as sent.
+                sl.spec = r.spec < 0 ? spec : r.spec != 0;   // (the request's spec key over the engine's, as the solo loop reads it)
+                sl.conf = r.conf >= 0 ? r.conf : conf_min;
+                sl.cum = r.cum;
+                sl.cool = false;
                 sl.rb = rb_req;
                 if (rb_req) {
                     for (const RbAux& a : rb_aux) sl.rbaux.push_back({a.tag, a.tok, a.counter, a.pen_len});
@@ -2255,19 +2311,19 @@ int main(int argc, char** argv) {
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
         const char* comb = std::getenv("STRATA_BATCH_COMBINED");
+        // the combined window feeds its rows without the drafter's taps and seed (seed_drafter, tap): with a loaded drafter it is refused
+        if (comb != nullptr && std::atoi(comb) != 0 && (spec_asked || o.dspark))
+            why += " STRATA_BATCH_COMBINED=1 with --dspark (the combined window does not seed the drafter per row yet);";
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;
         }
         if (comb != nullptr && std::atoi(comb) != 0)
             std::fprintf(stderr, "ds4: --batch 2: the combined window is on (STRATA_BATCH_COMBINED=1): two slots' rows share one MoE pass\n");
-        // --dspark on is not refused: the Qwen engine's batch windows draw no drafts unless --batch-mtp is given
-        // (src/program/generate.cpp ~5877-5912, the batch-mtp opt-in), so the slots decode without a drafter, said here
-        if (o.dspark || spec_asked)
-            std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter is not loaded: the slots decode without drafts (no per-slot drafter yet)\n");
-        o.dspark = false;
-        o.dspark_auto = false;
-        spec = false;
+        // the DSpark drafter loads as without --batch: each slot's rounds draft from the state's own drafter (the drafter's rings and
+        // caches are per state, swapped like the trunk's), and a window with a drafting slot runs that slot's round alone
+        if (spec_asked || o.dspark)
+            std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter loads; each slot drafts its own rounds (its state's drafter and rows)\n");
         o.batch = strata::ds4::batch::kSlots;
         o.batch_context = std::min<long long>(batch_context, o.max_context);   // (clamped, as the Qwen engine does; 0: max_context)
         // (DS4_MASK defaults to learn with STRATA_STANDIN, as without --batch: the mask learner is one engine-wide learner, shared by the

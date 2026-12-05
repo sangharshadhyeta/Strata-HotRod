@@ -134,3 +134,19 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
   Limit: while rollback is on, the combined window is not used (a brake is taken per slot step, not per row).
   Tuner: the request boundary of the tuner is per state, but `tune_req_open` (the rollback-armed boundary) is one flag for both slots
   (shared on purpose: one tuner for the engine's brake).
+
+## 10. DSpark drafter: `--dspark on|auto` (default on), `--dspark-block N`, `--dspark-conf F`, `--dspark-depth N`, request keys `spec`, `dspark_conf`, `dspark_cum`
+
+* Without `--batch`: the drafter's blocks (`mtp.*`) load at start (`ds4_model.cu` ~3604-3626); `round()` (`ds4_main.cpp`) drafts from
+  the state (`m.draft`), verifies the drafts on the state's rows (`m.verify`) and keeps the accepted prefix; with no drafts it is one
+  plain step (`m.step` + `m.sample`). Drafts are off while penalties are on. Logs: `maya ds4 serve: drafts A of O kept` (per request,
+  ~1480); the `dspark` start line; `dspark N` per-position report.
+* Batch (this commit): the drafter loads as without `--batch` (the forcing lines are removed). Each slot's turn with `sl.spec` is a round
+  on its own state (`spec_turn`): its drafter's rings and caches are per state (the drafter's layers are trunk-like layers in `L`, swapped
+  with the state), its drafts are verified on its own rows, and its tokens go out in order (held back under rollback). The round's
+  counter and `cool` rule are the solo loop's. Logs: `ds4 batch: slot N: drafts A of O kept` (at the slot's end).
+* Refused: `STRATA_BATCH_COMBINED=1` with the drafter loaded (`--dspark` on, the default). The combined window feeds its rows without
+  the drafter's taps and seed (`tap` / `seed_drafter`), so a row run there would leave its state's drafter unseeded. Building the taps
+  per row is the next step. Use `--dspark none` (or `--dspark off`) for the combined window meanwhile.
+* Memory: the drafter's caches are allocated per state (`_other` entries of its layers, all `L`); with two slots the drafter's memory
+  doubles. The start reports the VRAM it needs (`batch_mem_hint` on a failed allocation).
