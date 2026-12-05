@@ -6895,8 +6895,8 @@ def calibrate_deepseek_config(cfg_path: Path, cfg: dict) -> bool:
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate_ds as DS
     say()
-    say("  Tuning DeepSeek for this PC: the prompt reader count is measured with a few engine starts (each one loads the")
-    say("  model, minutes each), and the learners train on this PC. The PC is busy meanwhile.")
+    say("  Tuning DeepSeek for this PC: the learners train on this PC, the prompt reader count and the drive-CPU switch are")
+    say("  measured with a few engine starts (each one loads the model, minutes each). The PC is busy meanwhile.")
     res = DS.run(cfg_path, say=say, key=hardware_key(cfg))
     if res.get("refused"):
         say("  Tuning:           not done: the default settings stay (the reason is above)")
@@ -8676,7 +8676,7 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     # installs with --no-start and then starts the model, and the tuning stops its own engine before this install returns.
     tuned = None
     if ds_action == "measure" and (a.yes or ask(
-            "Tune DeepSeek for this PC now? It measures the drive's reader count with a few engine starts (each one loads the model) "
+            "Tune DeepSeek for this PC now? It measures the drive's reader count and the drive-CPU switch with a few engine starts (each one loads the model) "
             "and trains the learners on this PC; the PC is busy meanwhile (--no-calibrate skips it, START-HERE --calibrate does it later)",
             ["y", "n"], "y", a.yes) == "y"):
         tuned = calibrate_deepseek_config(cfg_path, cfg)

@@ -1,6 +1,13 @@
-"""Calibrate DeepSeek-V4.1-Flash's prompt-read reader count on this PC (opt-in: `tools/calibrate.py --engine dsv41 <config>`).
+"""Calibrate DeepSeek-V4.1-Flash on this PC: the learners' training, the prompt-read reader count and the drive-CPU switch.
+Setup runs it by default after an install (--no-calibrate skips it); by hand: `tools/calibrate.py --engine dsv41 <config>`.
+The map of the Qwen calibration and what is ported is docs/CALIBRATION-ds.md.
 
-    python3 tools/calibrate.py --engine dsv41 /home/you/Strata-ds/strata-ds41v.json [--readers 8,16]
+    python3 tools/calibrate.py --engine dsv41 <strata-ds41v.json> [--readers 8,16] [--no-train] [--no-readers] [--no-io-cpus]
+
+Steps, in order: the learners train (one engine start, real answers until the prompt chunk settles; the learned files are copied
+first and kept); the reader count is measured (DS4_READERS, A B B A legs, a fresh engine start each); the drive-CPU switch
+(DS4_IO_CPUS=free) is measured against off at the chosen reader count. A value is written only when it wins. A value the person
+set in the config's env is kept and not measured.
 
 What is measured: DS4_READERS, the number of threads that read the experts a prompt streams from the drive. The engine reads
 it when it starts, so every value is one engine start. The default is the engine's own (the PC's hardware threads, kept
