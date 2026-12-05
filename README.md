@@ -55,7 +55,7 @@ Nothing leaves your PC.</p>
 <tr>
 <td align="center" width="25%"><h2>🧊 78 - 111 GB</h2>of model on a <b>30 GB</b> PC (IQ3_S and UD-Q4_K_XL)</td>
 <td align="center" width="25%"><h2>🔥 50-70 / 15-25</h2>tokens/s on one RTX 3060: IQ3_S (131K context, short answers)</td>
-<td align="center" width="25%"><h2>🐋 341 GB</h2>DeepSeek-V4.1-Flash: see the <a href="https://github.com/sangharshadhyeta/Strata-HotRod/tree/upstream-dsv41"><b>upstream-dsv41</b> branch</a></td>
+<td align="center" width="25%"><h2>🐋 341 GB</h2>DeepSeek-V4.1-Flash: see the <a href="https://github.com/sangharshadhyeta/Strata-HotRod/tree/ds-v41"><b>ds-v41</b> branch</a></td>
 <td align="center" width="25%"><h2>⚡ 0.4 s</h2>to pick up a 45K-token conversation (next turn, from the saved state)</td>
 </tr>
 </table>
@@ -72,7 +72,7 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 </div>
 
 > ### 🐋 Looking for DeepSeek-V4.1-Flash? It is on another branch.
-> **Go to the [`upstream-dsv41` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/upstream-dsv41)**: it has its own engine
+> **Go to the [`ds-v41` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/ds-v41)**: it has its own engine
 > (`strata-dsv41`), its own install steps and its own README, for the full model (IQ2_XXS, 7.5-8 tokens/s over a whole answer on this PC, peaking near 10) and
 > the **Coder** (a half-expert coding version, about 9 tokens/s). Everything on this page, `setup.py` included, is for Qwen3.8-Flash-Next.
 > The two branches are kept apart on purpose.
@@ -318,7 +318,7 @@ its default and what it does: [docs/FEATURES-qwen.md](docs/FEATURES-qwen.md) (ge
 
 <div align="justify">
 
-**For DeepSeek, go to the [`upstream-dsv41` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/upstream-dsv41)**: its
+**For DeepSeek, go to the [`ds-v41` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/ds-v41)**: its
 README there is the one to follow. The same ideas ported to upstream Strata's DeepSeek engine run **DeepSeek-V4.1-Flash**
 (Starw1's uncensored GSQ-RCO IQ2_XXS backbone with DeepSeek's MXFP8 Engram, 341 GB of files) on this same PC at **7.5-8
 tokens/s over a whole answer** (the best answers peak near 10; 13 Nov, six runs of three questions; 6.33 on 6 Nov before later changes), and its **Coder** version (half the experts, about 285 GB) at about 9. That
@@ -466,7 +466,7 @@ and makes the pack, but that route is untested here.
 
 ```bash
 # the DeepSeek branch beside the Qwen checkout (run from inside Strata-HotRod, where the Qwen install left you)
-git fetch origin upstream-dsv41 && git worktree add ../Strata-HotRod-ds upstream-dsv41
+git fetch origin ds-v41 && git worktree add ../Strata-HotRod-ds ds-v41
 cd ../Strata-HotRod-ds
 PY=../Strata-HotRod/.venv/bin/python   # the Qwen install's venv runs this branch's server and tools too
 
