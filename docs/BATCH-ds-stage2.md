@@ -63,7 +63,7 @@ which slot ran before changes where an expert is computed); compare with `--no-e
 ## Test (not yet run; needs the GPU free)
 
 ```sh
-cd /root/.claude/jobs/743230e4/tmp
+cd <scratch>
 BIN=<this tree>/build-dsv41/strata-dsv41
 A=$(seq -s, 1000 1400); B=$(seq -s, 5000 5600)
 run() {  # run <name> <request lines>
