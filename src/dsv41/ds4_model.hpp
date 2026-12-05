@@ -201,8 +201,9 @@ public:
     /// The conversation in the model into `out` (slot_save): its position, its tokens, every window ring (the DSpark
     /// blocks' included), the compressors' partial groups and each KV source's compressed KV and index keys up to it,
     /// the pieces the state a prompt continues is made of.  0 and err: nothing was set aside (it holds pictures, there
-    /// is no conversation, or the conversation is already set aside - unchanged since).
-    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err);
+    /// is no conversation, or the conversation is already set aside - unchanged since).  `again`: take a copy even when the state
+    /// is already set aside (a batch slot's state copied into the model keeps its own conversation: the bytes are the same).
+    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, bool again = false);
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix).
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err);

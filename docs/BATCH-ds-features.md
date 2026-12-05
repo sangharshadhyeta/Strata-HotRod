@@ -83,6 +83,13 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
 * Batch (this commit): the gate `!batched` is removed. A kept conversation is a state's own: `slot_save` / `slot_load` act on the
   selected state, and the set-aside / take run in the request path on the state the prompt is read into (the main state or the
   admission's slot, which is idle). Per state, not shared between slots; the folder is shared as before (file names are unique).
+* Bug found (live run: a question answered in a slot beside another request, then the same messages plus the answer plus a new question
+  sent alone, reused 0 tokens). The solo request's take looked only at the kept store, and a slot's conversation never enters that store,
+  so the main state read the whole history again. Fix (`batch_take`, `src/dsv41/ds4_main.cpp`, before `batch_window`): a solo request
+  first takes the idle slot whose state the prompt continues (the same `slotmeta::pick` the store uses), copies it into the main state
+  (`slot_save` of the slot with `again`, then `slot_load`), and the slot keeps its conversation, as Qwen's `copy_from_slot` does. The
+  log line that shows it: `ds4 batch: slot N's conversation (T tokens) goes on in the model: S tokens shared (whole|part); the slot keeps it`.
+  Not run live.
 
 ## 6. Ring and lend: `DS4_RING=n`, `DS4_LEND` (default on with the ring), `DS4_LEND_RING`
 

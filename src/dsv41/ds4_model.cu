@@ -9231,8 +9231,8 @@ struct Model::Impl {
         return n + 8;
     }
 
-    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err) {
-        if (conv.slot_held) {
+    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, bool again) {
+        if (conv.slot_held && !again) {
             err = "it is already set aside";
             return 0;
         }
@@ -17612,7 +17612,7 @@ bool Model::restore(int64_t limit) { return p_->restore(limit); }
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
-uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err) { return p_->slot_save(out, err); }
+uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, bool again) { return p_->slot_save(out, err, again); }
 bool Model::rollback_arm(std::string& why) { return p_->rollback_arm(why); }
 size_t Model::rollback_point_bytes() const { return p_->rollback_point_bytes(); }
 void Model::rollback_begin() { p_->rollback_begin(); }

@@ -1095,6 +1095,56 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else sl.x = y;
         }
     };
+    // --batch, a solo request (the main state): an idle slot whose state holds the start of this prompt (the conversation it served
+    // last) is a source too, as the Qwen engine's copy_from_slot is: its state is saved (slot_save of the slot, `again`: the bytes
+    // are the slot's own and unchanged) and loaded into the main state, the prompt going on from the part it shares. The slot keeps
+    // its conversation. Before this a follow-up that ran alone read its whole history again: the solo path only looked at the kept
+    // conversations (STRATA_DS4_SLOT_KEEP), never at the slots' states. Text only (a slot with pictures is not a source).
+    const auto batch_take = [&](const std::vector<int>& prompt, size_t floor, bool& whole) -> size_t {
+        whole = false;
+        if (!batched || prompt.size() < 2) return 0;
+        std::vector<int> ids;
+        std::vector<std::vector<int32_t>> toks;
+        std::vector<std::vector<int64_t>> cks;
+        for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
+            if (bs[b].active || !held_of[b].empty()) continue;   // (a busy slot's state moves; a slot with pictures is not text)
+            m.select_slot(b);
+            ids.push_back(b);
+            toks.push_back(m.tokens());
+            cks.push_back(m.check_positions());
+            m.select_slot(strata::ds4::batch::kMain);
+        }
+        std::vector<strata::ds4::slotmeta::Cand> cands;
+        for (size_t i = 0; i < ids.size(); ++i) cands.push_back({&toks[i], &cks[i]});
+        size_t len = 0;
+        const size_t best = strata::ds4::slotmeta::pick(cands, prompt, floor, &len);
+        if (best == SIZE_MAX) return 0;
+        const int b = ids[best];
+        const size_t whole_len = toks[best].size();
+        std::vector<uint8_t> buf;
+        std::string e;
+        m.select_slot(b);
+        const uint64_t bytes = m.slot_save(buf, e, true);
+        m.select_slot(strata::ds4::batch::kMain);
+        if (bytes == 0) {
+            std::fprintf(stderr, "ds4 batch: slot %d's conversation could not be copied into the model (%s): the prompt is read from the start\n", b, e.c_str());
+            return 0;
+        }
+        if (!m.slot_load(buf.data(), buf.size(), (int64_t) whole_len, e)) {
+            std::fprintf(stderr, "ds4 batch: slot %d's conversation did not load into the model (%s): the prompt is read from the start\n", b, e.c_str());
+            m.reset();
+            return 0;
+        }
+        if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
+            std::fprintf(stderr, "ds4 batch: going back to token %zu of slot %d's conversation failed: the prompt is read from the start\n", len, b);
+            m.reset();
+            return 0;
+        }
+        whole = len == whole_len;
+        std::fprintf(stderr, "ds4 batch: slot %d's conversation (%zu tokens) goes on in the model: %zu tokens shared (%s); the slot keeps it\n",
+                     b, whole_len, len, whole ? "whole" : "part");
+        return len;
+    };
     // one token of each decoding slot, in turn: what the solo loop does without drafts and penalties (step, then sample)
     const auto batch_window = [&] {
         if (combined) {
@@ -1317,7 +1367,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
             bool whole = false;
-            const size_t back = pics.empty() ? slot_take(r.ids, rs > 0 ? (size_t) rs : 0, whole) : 0;
+            // --batch, a solo request: an idle slot's conversation (the one it served last) first, then the kept conversations
+            size_t back = batched && admit < 0 ? batch_take(r.ids, rs > 0 ? (size_t) rs : 0, whole) : 0;
+            if (back == 0 && pics.empty()) back = slot_take(r.ids, rs > 0 ? (size_t) rs : 0, whole);
             if (back > 0) {
                 from = back;
                 took = true;
