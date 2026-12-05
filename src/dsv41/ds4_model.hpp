@@ -37,6 +37,12 @@ struct Options {
     // tokens a batch slot holds (--batch-context; 0: max_context, as the main one)
     int batch = 0;
     int64_t batch_context = 0;
+    // --kv-grow (docs/KV-GROW-ds.md): the main state's K/V is mapped only as far as the cells in use (kv_grow_init at the start,
+    // kv_grow_step per grow), and its chunks come from / go back to the expert arena at quiet points. Off unless asked (--kv-grow or
+    // STRATA_KV_GROW=1; --no-kv-grow or STRATA_KV_GROW=0). On by default, as on Qwen (generate.cpp:715).
+    // kv_grow_floor: the fewest expert slots a grow may leave on the card.
+    bool kv_grow = true;
+    int64_t kv_grow_init = 4096, kv_grow_step = 8192, kv_grow_floor = 128;
     std::string profile;              // expert hit counts (read to place the hottest experts in VRAM, written back)
     // --profile-readonly: read the profile to place the experts, never write it back.  Without this the run's routing
     // counts go into the file, so the next run places experts differently and greedy output / KL move between runs.
@@ -153,6 +159,8 @@ public:
     /// DeepSeek's reference does.  verify() keeps a draft d with probability min(1, p(d) / q(d)) over the request's
     /// chain - the speculative-sampling rule, so every token is still distributed as the model's own draw.
     int draft_block() const;
+    /// why the drafter is not loaded although it is asked for or the pack declares one (the start line says it); empty when none is known
+    std::string dspark_why() const;
     /// every GPU the engine uses is a gfx1200 / gfx1201 (RDNA4: R9700, RX 9000) in a HIP build, false anywhere else (decided once)
     bool gpus_are_gfx12() const;
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,

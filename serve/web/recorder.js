@@ -234,12 +234,13 @@
       let pts = arr.map((v, i) => [xAt(i, m), yv(v, max)]).filter((p, i, all) => p[0] > plotL - 3 * pps || i === all.length - 1 || all[i + 1][0] > plotL);
       if (pts.length && pts[0][0] > plotL - 2) pts.unshift([plotL - 2, pts[0][1]]);    // the oldest reading runs flat to the reel: the trace never starts short of it
       const penP = [xc, yv(S.pen[key], max)];                  // the last stretch glides up to the pen as it settles
-      if (pts.length && penP[0] - pts[pts.length - 1][0] < 1) pts[pts.length - 1] = penP; else pts.push(penP);
+      const dead = silent();                                   // no readings: the trace ends at the last one, nothing is drawn as measured
+      if (!dead) { if (pts.length && penP[0] - pts[pts.length - 1][0] < 1) pts[pts.length - 1] = penP; else pts.push(penP); }
       const g = ctx.createLinearGradient(0, yTop, 0, yBot);
       g.addColorStop(0, colour + "38"); g.addColorStop(1, colour + "00");
       ctx.beginPath(); ctx.moveTo(pts[0][0], yBot); ctx.lineTo(pts[0][0], pts[0][1]);
       trace(pts);
-      ctx.lineTo(xc, yBot); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
+      ctx.lineTo(dead ? pts[pts.length - 1][0] : xc, yBot); ctx.closePath(); ctx.fillStyle = g; ctx.fill();
       ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
       trace(pts);
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
@@ -422,6 +423,7 @@
 
   // ------------------------------------------------------------------ the loop: the paper rolls, the pens settle
   let raf = 0, timer = 0, last = 0;
+  function silent() { return S.pollT > 0 && performance.now() - S.pollT > 5000; }   // no readings for five seconds
   const visible = () => !document.hidden && root.offsetParent !== null && root.getBoundingClientRect().width > 0;
   // how long the picture stays the same: ~24 fps while a pen travels to a new value, else until the paper has moved one device pixel
   function wait() {
@@ -435,6 +437,7 @@
     const dt = Math.min(0.2, (ts - (last || ts - 41)) / 1000);
     last = ts;
     const f = 1 - Math.exp(-dt / 0.32);
+    if (silent()) S.v.decode = S.v.prefill = 0;              // the server is gone or restarting: the needles fall
     S.pen.decode += (S.v.decode - S.pen.decode) * f;
     S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));

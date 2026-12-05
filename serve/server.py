@@ -61,7 +61,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -279,7 +279,8 @@ KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet:
 # the one turn for 16 minutes - the engine had finished in 45 s, the server sat in a socket write - and every request queued
 # behind it).  A write that cannot finish raises TimeoutError, an OSError: the stream's write handler cancels the request and
 # frees the turn.  A healthy stream writes far more often (tokens, keep-alives every KEEPALIVE_S).
-CLIENT_TIMEOUT_S = 600.0   # the config's "client_timeout_s" sets it (7 Nov: 60 s dropped a remote client's answer on a 1-minute stall)
+CLIENT_TIMEOUT_S = 60.0    # the config's "client_timeout_s" sets it (raise it for a remote client whose link stalls for longer)
+CLIENT_DEAD_S = 60.0       # the config's "client_dead_s": a client whose machine answers nothing this long is gone (DeadPeer)
 # Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
 # setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -1133,13 +1134,21 @@ class StrataEngine:
     _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
     _pp_anchor = None    # the report the last sample ended at
     _pp_value = None     # the last sample's tok/s
+    _pp_total = 0        # the prompt length of the read being measured
 
     def _pp_reset(self):
         self._pp_latest = self._pp_anchor = self._pp_value = None
+        self._pp_total = 0
 
     def _pp_rate(self, done, ms, total=0):
         """One progress report.  One that does not go further is not new work (the layer-major tail re-sends earlier chunk positions);
-        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval."""
+        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval.
+        A report whose clock is BEHIND the furthest one, or of another prompt's length, is a new read: the old one's
+        reports must not be its anchor (they gave a stale speed for seconds, then a spike across the gap)."""
+        if self._pp_latest is not None and (ms < self._pp_latest[1] or (total and self._pp_total and total != self._pp_total)):
+            self._pp_reset()
+        if total:
+            self._pp_total = total
         if self._pp_latest is not None and (done <= self._pp_latest[0] or ms <= self._pp_latest[1]):
             return
         if total and done >= total - 16 and self._pp_latest is not None:
@@ -3399,9 +3408,63 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
+class DeadPeer:
+    """A client that vanished without closing (its IP changed, its link dropped) against one that is only slow.  A slow
+    client's machine still acknowledges (a full receive window leaves nothing unacknowledged); a vanished one leaves data
+    unacknowledged and sends nothing back.  True once both have lasted `dead_s` seconds."""
+
+    def __init__(self, dead_s: float):
+        self.dead_s, self.since = dead_s, None
+
+    def update(self, now: float, unacked: int, quiet_s: float) -> bool:
+        if unacked <= 0:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        # both: a connection idle for long has an old last ACK the moment new data is sent
+        return now - self.since >= self.dead_s and quiet_s >= self.dead_s
+
+
+def tcp_unacked(sock) -> tuple[int, float] | None:
+    """(segments sent and not acknowledged, seconds since the last ACK) from Linux's TCP_INFO; None elsewhere."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "TCP_INFO"):
+        return None
+    try:
+        b = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        if len(b) < 60:
+            return None
+        return struct.unpack_from("I", b, 24)[0], struct.unpack_from("I", b, 56)[0] / 1000.0
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def keep_alive(sock, dead_s: float) -> None:
+    """TCP keep-alive for the quiet stretches (a whole answer being made, a long prompt read): a vanished client then
+    errors the socket after about `dead_s`.  Best effort: a platform without an option keeps its default."""
+    step = max(1, int(dead_s / 6))
+    for level, name, value in ((socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", step * 3),
+                               (socket.IPPROTO_TCP, "TCP_KEEPINTVL", step), (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3)):
+        try:
+            sock.setsockopt(level, getattr(socket, name), value)
+        except (OSError, AttributeError):
+            pass
+
+
+def client_dead_s(cfg: dict) -> float:
+    """The config's "client_dead_s": seconds of silence from a client's machine before its request is cancelled (default
+    CLIENT_DEAD_S, 60; 0: off).  ValueError for anything but a number >= 0."""
+    v = cfg.get("client_dead_s")
+    if v is None:
+        return CLIENT_DEAD_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"client_dead_s" must be a number of seconds >= 0, not {v!r}')
+    return float(v)
+
+
 def client_timeout_s(cfg: dict) -> float:
     """The config's "client_timeout_s": seconds a client may stop reading (or sending) before it is dropped (default CLIENT_TIMEOUT_S,
-    600).  ValueError for anything but a number > 0."""
+    60).  ValueError for anything but a number > 0."""
     v = cfg.get("client_timeout_s")
     if v is None:
         return CLIENT_TIMEOUT_S
@@ -3540,6 +3603,7 @@ def engine_args(cfg: dict) -> list[str]:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
     args += batch_context_args(cfg, args)
+    args += kv_grow_args(cfg, args)
     args += batch_read_args(cfg, args)
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
@@ -3599,6 +3663,18 @@ def batch_context_args(cfg: dict, args: list[str]) -> list[str]:
         print(f'[strata] "parallel_context" must be a whole number of tokens (1 or more), not {c!r}: ignored', flush=True)
         return []
     return ["--batch-context", str(c)]
+
+
+def kv_grow_args(cfg: dict, args: list[str]) -> list[str]:
+    """"kv_grow": false - --no-kv-grow on the DeepSeek engine, whose elastic K/V is on by default (docs/KV-GROW-ds.md); true
+    passes --kv-grow.  An explicit flag in args wins.  DeepSeek only (arch deepseek41): the Qwen engine is not changed here."""
+    k = cfg.get("kv_grow")
+    if k is None or "--kv-grow" in args or "--no-kv-grow" in args or (cfg.get("arch") or "") != "deepseek41":
+        return []
+    if not isinstance(k, bool):
+        print(f'[strata] "kv_grow" must be true or false, not {k!r}: ignored', flush=True)
+        return []
+    return ["--kv-grow" if k else "--no-kv-grow"]
 
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")
@@ -6060,19 +6136,19 @@ class Service:
                 "seconds": round(time.perf_counter() - t0, 3)}
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only)
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
         finally:
             if ka is not None:
                 ka.release()
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # a warm read (Service.warm) carries its record under "_strata_warm"; the engine never sees that key.  A real request
@@ -6118,7 +6194,7 @@ class Service:
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         parser = self.parser_cls(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
-                                 declared_only=declared_only)
+                                 declared_only=declared_only, deferred=deferred)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7344,7 +7420,7 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -7355,7 +7431,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
+                           deferred=deferred):
         if kind == "ping":
             yield None
             continue
@@ -7660,6 +7737,10 @@ def make_handler(svc: Service):
             with svc.status_lock:
                 svc.active_cancels.add(cancel)
             sock = self.connection
+            dead_s = CLIENT_DEAD_S
+            peer = DeadPeer(dead_s) if dead_s > 0 else None
+            if peer is not None:
+                keep_alive(sock, dead_s)
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
@@ -7670,6 +7751,15 @@ def make_handler(svc: Service):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
+                    info = tcp_unacked(sock) if peer is not None and not gone else None
+                    if info is not None and peer.update(time.monotonic(), *info):
+                        gone = True
+                        print(f"[strata] a client's machine has answered nothing for {dead_s:.0f} s (its address "
+                              f"changed or its link dropped): the request is cancelled", flush=True)
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)  # wakes a write blocked on it, which holds the turn
+                        except OSError:
+                            pass
                     if gone and not done.is_set():
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
@@ -8916,8 +9006,9 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             if warm and svc.warm_refusal(messages):
                 return self._json(200, svc.warm_skip(svc.warm_refusal(messages)))
+            callable_tools, deferred = anthropic_tools(req)    # #4663: the deferred tools are callable, though unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = None
+                tools = callable_tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))        # "any" / {"type": "tool", "name": N}
             max_new = output_limit(req.get("max_tokens") or 0)         # 0/-1: the rest of the context
             if warm:
@@ -8934,7 +9025,8 @@ def make_handler(svc: Service):
                     svc.warm_pin_into(req, messages, tools, kw, ids, force)
                 return self._json(200, svc.warm(ids, thinking, tools, req, cancel, force=force))
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
+            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+                                      deferred=deferred)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -9998,6 +10090,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            globals()["CLIENT_DEAD_S"] = client_dead_s(cfg)
             globals()["CLIENT_TIMEOUT_S"] = client_timeout_s(cfg)   # (read by make_handler when the server starts)
             apply_ready_timeout(cfg)
         except ValueError as e:

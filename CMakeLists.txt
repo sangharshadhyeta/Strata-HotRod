@@ -894,6 +894,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                    src/dsv41/ds4_gguf.cu src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp
                    src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp
                    src/dsv41/ds4_lalearn.cu)
+    # --kv-grow step 1: VMM for device 0's expert arena (vmm_available / VmmRange).  strata_core carries the same file on Windows HIP
+    # (the link line below), so it is not compiled twice there.
+    if(NOT (WIN32 AND STRATA_ENABLE_HIP))
+        target_sources(strata-dsv41 PRIVATE src/core/vmm.cpp)
+    endif()
     # the commit the binary was built from, readable with --version (set -DSTRATA_BUILD_ID=... for a tree without .git)
     if(NOT STRATA_BUILD_ID AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/BUILD_ID)   # (a git archive has no .git: the packer writes the commit here)
       file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/BUILD_ID STRATA_BUILD_ID LIMIT_COUNT 1)
