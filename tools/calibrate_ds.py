@@ -240,6 +240,24 @@ def plan(saved: dict | None, *, hip: bool = False, no_start: bool = False, no_ca
     return "measure"
 
 
+def hand_set(cfg: dict) -> str | None:
+    """The DS4_READERS the person set in the config's env by hand, or None. A value the calibration wrote (its record under
+    "tuned" -> "ds4_readers" has the same value) is the calibration's, not the person's, and is measured again when asked."""
+    value = str((cfg.get("env") or {}).get("DS4_READERS") or "").strip()
+    if not value:
+        return None
+    record = (cfg.get("tuned") or {}).get("ds4_readers") or {}
+    return None if str(record.get("value")) == value else value
+
+
+def saved_record(saved: dict | None, key: str | None) -> dict | None:
+    """The config's "tuned" -> "ds4_readers" record for a saved per-PC result (so a reused value is known as the calibration's)."""
+    value = saved_env(saved).get("DS4_READERS")
+    if not value:
+        return None
+    return {"value": int(value), "key": key, "date": (saved or {}).get("date")}
+
+
 def saved_env(saved: dict | None) -> dict:
     """The engine variables a saved per-PC result gives a config: the reader count it found (none when the default was kept)."""
     value = ((saved or {}).get("env") or {}).get("DS4_READERS")
@@ -532,9 +550,13 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
         say(msg)
         shutil.rmtree(work, ignore_errors=True)
         return {"refused": msg, "settings": {}, "trained": trained}
-    if not readers:
+    by_hand = hand_set(cfg)
+    if by_hand:
+        say(f"DeepSeek reader count: DS4_READERS {by_hand} is set in the config's env by hand, so it is not measured "
+            "(remove it from env to measure again).")
+    if not readers or by_hand:
         shutil.rmtree(work, ignore_errors=True)          # our own logs; the learned files are kept where they are
-        return {"settings": {}, "env": {}, "report": {"trained": trained}}
+        return {"settings": {}, "env": {}, "report": {"trained": trained, "hand_set": by_hand}}
     env_value = str((cfg.get("env") or {}).get("DS4_READERS") or "").strip()
     base = int(env_value) if env_value.isdigit() else default_readers()
     cands = [c for c in (candidates or neighbours(base)) if c != base]

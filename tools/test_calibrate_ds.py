@@ -432,6 +432,42 @@ class TestTraining(unittest.TestCase):
         self.assertFalse(any(p.name.startswith(DS.BACKUP_PREFIX) for p in self.pack.iterdir()))
 
 
+class TestHandSet(unittest.TestCase):
+    """5 Dec: a DS4_READERS the person set in the config's env is kept and not measured; the calibration's own value is not hand-set."""
+
+    def test_hand_set_is_the_env_value_the_calibration_did_not_write(self):
+        self.assertEqual(DS.hand_set({"env": {"DS4_READERS": "8"}}), "8")
+        self.assertIsNone(DS.hand_set({"env": {"DS4_READERS": "16"}, "tuned": {"ds4_readers": {"value": 16}}}))
+        self.assertIsNone(DS.hand_set({"env": {}}))
+        self.assertIsNone(DS.hand_set({}))
+        # the calibration wrote 16, and the person then set 8 by hand: the record says 16, so 8 is the person's
+        self.assertEqual(DS.hand_set({"env": {"DS4_READERS": "8"}, "tuned": {"ds4_readers": {"value": 16}}}), "8")
+
+    def test_saved_record_marks_a_reused_value_as_the_calibrations(self):
+        rec = DS.saved_record({"env": {"DS4_READERS": "16"}, "date": "2026-12-01"}, "key-1")
+        self.assertEqual(rec, {"value": 16, "key": "key-1", "date": "2026-12-01"})
+        self.assertIsNone(DS.saved_record({"env": {}}, "key-1"))
+        self.assertIsNone(DS.saved_record(None, "key-1"))
+        self.assertIsNone(DS.hand_set({"env": {"DS4_READERS": "16"}, "tuned": {"ds4_readers": rec}}))
+
+    def test_run_keeps_a_hand_set_value_without_starting_an_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pack = root / "pack"
+            pack.mkdir()
+            (pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+            path = root / "strata-ds41v.json"
+            path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "arch": "deepseek41",
+                                        "args": ["--pack", str(pack)], "env": {"DS4_READERS": "8"}}), encoding="utf-8")
+            lines = []
+            with mock.patch.object(DS, "run_leg", side_effect=AssertionError("no leg may run")):
+                res = DS.run(path, say=lines.append, train=False)
+            self.assertEqual(res["env"], {})
+            self.assertEqual(res["report"]["hand_set"], "8")
+            self.assertTrue(any("set in the config's env by hand" in x for x in lines))
+            self.assertEqual(json.loads(path.read_text())["env"], {"DS4_READERS": "8"})   # unchanged
+
+
 class TestReuse(unittest.TestCase):
     """5 Dec: a saved per-PC result is reused under the same key, a new key is measured again, and the flags skip a measurement."""
 

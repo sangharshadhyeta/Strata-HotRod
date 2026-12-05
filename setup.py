@@ -8663,6 +8663,9 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, 
     ds_action = DS.plan(ds_saved, hip=hip, no_start=a.no_start, no_calibrate=a.no_calibrate)
     if ds_action == "reuse":
         cfg["env"] = {**(cfg.get("env") or {}), **DS.saved_env(ds_saved)}
+        rec = DS.saved_record(ds_saved, hardware_key(cfg))
+        if rec:                                            # the record marks the value as the calibration's, not a hand setting
+            cfg.setdefault("tuned", {})["ds4_readers"] = rec
         ok("the DeepSeek tuning for this PC is used" + (f" ({ds_saved['date']})" if ds_saved.get("date") else ""))
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
