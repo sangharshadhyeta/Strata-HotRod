@@ -91,7 +91,7 @@ scl enable gcc-toolset-13 -- ./setup.sh --model IQ3_S --context 131072 --build -
 <p>Run it inside a memory limit (94% of RAM; two uncapped runs once froze the test PC):</p>
 <pre><code>systemd-run --scope -p MemoryMax=$(awk '/MemTotal/ {printf "%dK", $2 * 0.94}' /proc/meminfo) -p MemorySwapMax=0 \
   .venv/bin/python serve/server.py --engine strata --config strata-iq3_s.json --port 8095</code></pre>
-<p class="cap">Setup for the DeepSeek branch is in the README on the <code>upstream-dsv41</code> branch.</p>
+<p class="cap">Setup for the DeepSeek branch is in the README on the <code>ds-v41</code> branch.</p>
 <h2>Not tested</h2>
 <p>Other GPUs, AMD, Windows, macOS, other model sizes, several requests at once and two cards.</p>
 <h2>More</h2>
