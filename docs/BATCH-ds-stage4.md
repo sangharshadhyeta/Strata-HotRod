@@ -41,7 +41,7 @@ Checked against the code (not the older note): on one GPU Qwen's piece is one ch
 GPU, 8 on a layer split) only ever applies to a layer split. DeepSeek's piece is one chunk too (4096 on the card), which is the same rule.
 What Qwen does on one GPU beyond that is the read policy and the quantum, both ported here:
 
-* **Read policy, `--batch-interleave-gate PCT`** (default 50; 0 = always interleave; `g_batch_gate_pct`). Qwen's `batch_read_mode`, now
+* **Read policy, `--batch-interleave-gate PCT`** (default 0 = always interleave, unlike Qwen's 50: live, a short prompt beside an answer waited 7-20 s with it and about 4 s without; `g_batch_gate_pct`). Qwen's `batch_read_mode`, now
   in the shared header `include/strata/program/batch_read.hpp` (`ReadMode`, `batch_read_mode`). At the start of a prompt read with a slot
   decoding, the measures decide: interleave (windows between the pieces), the slots first (whole windows, up to `--batch-defer-pct PCT`,
   default 200, of the read's own time), or the read first (no windows between its pieces; the BYIELD check still runs). The measures

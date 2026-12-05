@@ -110,7 +110,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-interleave-gate PCT (50) --batch-defer-pct PCT (200) --batch-quantum-ms N (0)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-interleave-gate PCT (0: off) --batch-defer-pct PCT (200) --batch-quantum-ms N (0)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -228,9 +228,9 @@ std::string no_draft_reason(bool pen, long long rounds, long long produced, floa
 static std::FILE* g_round_log = nullptr;
 static std::string g_round_tag;
 static int g_spec_depth = 64;   // --dspark-depth: at most this many drafts a round
-// --batch read policy (Qwen's flags and defaults): --batch-interleave-gate PCT (50; 0: always interleave), --batch-defer-pct PCT (200),
+// --batch read policy (Qwen's flags and defaults): --batch-interleave-gate PCT (0, the default: always interleave; Qwen's default is 50), --batch-defer-pct PCT (200),
 // --batch-quantum-ms N (0: off). docs/BATCH-ds-stage4.md, section "Qwen's piece size and interleave gate".
-static int g_batch_gate_pct = 50;
+static int g_batch_gate_pct = 0;   // off by default here (Qwen's is 50): with it a short prompt beside an answer waited 7-20 s instead of 4
 static int g_batch_defer_pct = 200;
 static long long g_batch_quantum_ms = 0;
 static std::vector<float> g_round_conf;
