@@ -13,6 +13,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-11-30: RTX 3060 12 GB, Ryzen 5 5600, 64 GB DDR4](../bench/results/2026-11-30-community-rtx-3060-5600-64gb-quality/README.md):
+  Strata-HotRod `6cd16415`, Flash-Next IQ3_S, 131,072 context; decode about 45-49 tok/s short and 31-39 on 8K with stand-ins (17-23 without), and a coding/agent quality comparison (92.5 and 59.9 of 100 for two presets). Reported on issue #14 by tikhomirov; not reproduced by us.
 - [2026-11-26: RTX 3060 12 GB in a Proxmox LXC, Ryzen 9 5900X, 64 GB DDR4-3600, WD SN850X](../bench/results/2026-11-26-community-rtx-3060-qwen3-8-flash-next-abliterated-iq3-s/README.md):
   ratrod.v1.2 (commit 4ea40f1d), Qwen3.8-Flash-Next Swift-1.5 abliterated IQ3_S, 131,072 context; `./bench.sh` medians (1,041.8 / 720.9 prompt tok/s at 4K / 16K; 47.7 short-chat and 50.2 agent-follow-up decode tok/s) and a quality audit against a reference. Reported on issue #7 by VenimK; the per-run tables are in his post.
 - [2026-11-23: RTX 3060 12 GB in a Proxmox VM, 64 GB DDR4-3200, Gen 4 NVMe](../bench/results/2026-11-23-community-rtx-3060-ratrod/README.md):
