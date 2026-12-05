@@ -1690,7 +1690,7 @@ struct Model::Impl {
     StandinTune tune;
     std::string tune_path;
     float tune_b = -1.0f;
-    int64_t tune_last_pos = -1;
+    int64_t tune_last_pos_s[strata::ds4::batch::kSets] = {-1, -1, -1};   // per state (--batch: a slot's steps alternate; kMain alone without --batch)
     long long tune_toks = 0;
     // S14 (ds4_standin_req.hpp): a request that declared its stand-in strictness (standin_floor / standin_mult).  req_loose: the device block
     // holds the request's floor and budget (request_standin_begin .. _end); while it is set the decode steps do NOT train the budget's tuner,
@@ -9193,7 +9193,7 @@ struct Model::Impl {
             if (o2.pos > conv.pos) o2.pos = -1;
         conv.rb_ring.rewound_to(ptag);   // (pt is not used after this)
         tune.rollback_reset();
-        tune_last_pos = conv.pos;
+        tune_last_pos_s[state_now] = conv.pos;
         fr_prev = 0;           // (the re-check study: the token before the point's is not the one just before the next)
         fr_prev_flip = 0;
         tag = ptag;
@@ -14253,7 +14253,7 @@ struct Model::Impl {
         if (tu) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
             // (DS4_ROLLBACK: the request is the server's - request_begin() - so a spec round's position jump or a rewind does not begin a new one,
             //  which would give the tighter budget back; off: a request starts when this step does not follow the last decode step, as before)
-            if (rb_armed ? !tune_req_open : p0 != tune_last_pos) {
+            if (rb_armed ? !tune_req_open : p0 != tune_last_pos_s[state_now]) {
                 tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
                 tune_req_open = true;
             }
@@ -14288,7 +14288,7 @@ struct Model::Impl {
                                      m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
                 }
                 if (!tu) return;
-                m->tune_last_pos = m->conv.pos;
+                m->tune_last_pos_s[m->state_now] = m->conv.pos;
                 if (m->rb_armed) m->tune.token_pos((long long) p0);
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);

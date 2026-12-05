@@ -2166,17 +2166,8 @@ int main(int argc, char** argv) {
         spec = false;
         o.batch = strata::ds4::batch::kSlots;
         o.batch_context = std::min<long long>(batch_context, o.max_context);   // (clamped, as the Qwen engine does; 0: max_context)
-        // DS4_MASK defaults to learn whenever STRATA_STANDIN is on (ds4_model.cu mask_init); the mask learner is not per slot yet
-        // (stage 5), so --batch sets it off. An operator's DS4_MASK is never changed here (a non-zero one was refused above).
-        const char* si = std::getenv("STRATA_STANDIN");
-        if (std::getenv("DS4_MASK") == nullptr && si != nullptr && std::atoi(si) != 0) {
-#if defined(_WIN32)
-            _putenv_s("DS4_MASK", "0");
-#else
-            setenv("DS4_MASK", "0", 1);
-#endif
-            std::fprintf(stderr, "ds4: --batch 2: DS4_MASK is off (the mask learner is not per slot yet; the stand-ins themselves are on)\n");
-        }
+        // (DS4_MASK defaults to learn with STRATA_STANDIN, as without --batch: the mask learner is one engine-wide learner, shared by the
+        //  slots' tokens, with its tests' request boundaries kept per slot state - docs/BATCH-ds-features.md.)
     }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();

@@ -24,17 +24,25 @@ int main() {
     // the decode stand-ins run in batch (Qwen reads STRATA_STANDIN with no batch gate): not refused; their learner is
     env["STRATA_STANDIN"] = "1";
     EXPECT(b::refused_env(get).empty());
+    // the stand-in learners, the mask learner and the second-pass swaps run per slot as shared learners (docs/BATCH-ds-features.md)
     env["DS4_STANDIN_LEARN"] = "1";
+    env["DS4_STANDIN_BALANCE"] = "1";
+    env["DS4_SUBFIT"] = "1";
+    env["DS4_SWAP_SECOND_PASS"] = "1";
+    env["DS4_MASK"] = "learn";
+    env["DS4_MASK_RESIDENT"] = "1";
+    EXPECT(b::refused_env(get).empty());
     env["DS4_PICK"] = "adaptive";
-    EXPECT(b::refused_env(get).size() == 2);
+    EXPECT(b::refused_env(get).size() == 1);   // (the adaptive path model: still refused)
     env.erase("DS4_STANDIN_LEARN");
-    env["DS4_PICK"] = "adaptive";
+    env.erase("DS4_STANDIN_BALANCE");
+    env.erase("DS4_SUBFIT");
+    env.erase("DS4_SWAP_SECOND_PASS");
+    env.erase("DS4_MASK");
+    env.erase("DS4_MASK_RESIDENT");
     EXPECT(b::refused_env(get).size() == 1);
-    // a fixed mask fraction is a static rule: not refused; the learned one is
     env["DS4_MASK"] = "0.25";
     EXPECT(b::refused_env(get).size() == 1);
-    env["DS4_MASK"] = "learn";
-    EXPECT(b::refused_env(get).size() == 2);
     env.erase("DS4_MASK");
     // the prompt stand-ins use the engine's own setting (not the slot's), and prompts are read one at a time: not refused
     env["STRATA_PREFILL_STANDIN"] = "1";
