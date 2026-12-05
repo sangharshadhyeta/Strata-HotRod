@@ -636,7 +636,9 @@ def ab_legs(SRV, CAL, cfg: dict, pack: Path, tok, store: Path, snap: dict, work:
 
 
 def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: str | None = None,
-        train: bool = True, readers: bool = True, features: bool = True) -> dict:
+        train: bool = True, readers: bool = True, features: bool = True, write: bool = True) -> dict:
+    """`write=False`: measure only; the values and their records come back in "env" and "tuned" and the config is not changed
+    (the desktop app's review writes them, 5 Dec)."""
     """Measure on this PC and write DS4_READERS into the config only when a candidate wins. `key` is the PC-and-model key
     (setup's hardware_key) the result is recorded under; setup keeps the per-PC result under the same key.
     Returns {"settings": {}, "env": {...}, "report": {...}}, or {"refused": "why", "settings": {}} before any engine starts."""
@@ -740,15 +742,17 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
     if io_verdict is not None and io_verdict["adopt"]:
         env_values[IO_ENV] = IO_ON
         records[IO_REC] = {"value": IO_ON, "gain": io_verdict["gain"], "noise": io_verdict["noise"], "key": key}
-    if env_values:
+    if env_values and write:
         backup = write_tuned(cfg_path, env_values, records)
         report["written"] = str(backup)
         say("Written: " + ", ".join(f"{k}={v}" for k, v in env_values.items()) + f" in {cfg_path.name} (backup {backup.name}).")
+    elif env_values:                                   # measured, not written: the desktop app's review and apply write it (5 Dec)
+        say("Measured, not written: " + ", ".join(f"{k}={v}" for k, v in env_values.items()) + " (the review applies it).")
     else:
         say(f"Kept the defaults: DS4_READERS {base} and DS4_IO_CPUS off stay; the config is not changed.")
     keep_or_clean(work, say)                           # our own copies and logs; the pack is back to its snapshot
     # the values are engine variables (env): setup writes them into the config's env and the per-PC record (see write_tuned)
-    return {"settings": {}, "env": env_values, "report": report}
+    return {"settings": {}, "env": env_values, "tuned": records, "report": report}
 
 
 def main(argv: list[str] | None = None) -> int:

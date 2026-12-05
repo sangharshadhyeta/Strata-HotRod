@@ -36,6 +36,8 @@ MAX_APPLICATION_BYTES = 8 * 1024
 MAX_AGE_SECONDS = 30 * 24 * 3600
 ALLOWED_SETTINGS = {"--pcie-frac", "--spec-min-p", "--pool-workers",
                     "--adapt-every", "--adapt-swaps", "--adapt-decay"}
+# 5 Dec: the DeepSeek tuning's engine variables (the config's "env"): the reader count and the drive-CPU switch
+ALLOWED_ENV = {"DS4_READERS", "DS4_IO_CPUS"}
 
 
 def _full_folder(name: str):
@@ -189,6 +191,21 @@ def _validate_settings(settings: object) -> dict[str, str]:
     return out
 
 
+def _validate_env(env: object) -> dict[str, str]:
+    """The DeepSeek engine variables of a report: DS4_READERS a whole number of readers (1..64), DS4_IO_CPUS only "free"."""
+    if not isinstance(env, dict) or set(env) - ALLOWED_ENV:
+        raise ProfileError("calibration report has unsupported environment settings", 5)
+    out = {}
+    for name, raw in env.items():
+        value = str(raw)
+        if name == "DS4_READERS" and not (value.isdecimal() and 1 <= int(value) <= 64):
+            raise ProfileError("calibration setting DS4_READERS must be a whole number of readers (1..64)", 5)
+        if name == "DS4_IO_CPUS" and value != "free":
+            raise ProfileError("calibration setting DS4_IO_CPUS must be free", 5)
+        out[name] = value
+    return out
+
+
 def _port_active(cfg: dict) -> bool:
     port = cfg.get("port", 8095)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -300,20 +317,29 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
     runner_cfg = _runtime_cfg(cfg, profile)
     runner_cfg["exe"] = str(_resolved(cfg["exe"], cfg, path))
     runner_cfg["tokenizer"] = str(_resolved(cfg["tokenizer"], cfg, path))
+    # 5 Dec: a DeepSeek profile is tuned by its own calibration (tools/calibrate_ds.py: the learners, the reader count, the drive-CPU
+    # switch), measured without writing the config: the review and the apply write it, as for the flags of the other engines
+    ds = _full_folder("tools.calibrate_ds") if runner is None and _full_folder("tools.calibrate_ds").is_deepseek(cfg) else None
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise cal.CalibrationCancelled("calibration cancelled")
-        result = (execute(runner_cfg, say=say) if progress is None and cancel_event is None else
-                  execute(runner_cfg, say=say, progress=progress, cancel_event=cancel_event))
+        if ds is not None:
+            result = ds.run(path, say=say, key=identity["hardware_key"], write=False)
+        else:
+            result = (execute(runner_cfg, say=say) if progress is None and cancel_event is None else
+                      execute(runner_cfg, say=say, progress=progress, cancel_event=cancel_event))
     except cal.CalibrationCancelled:
         raise ProfileError("calibration cancelled by operator; config unchanged", 130) from None
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
         raise ProfileError(f"calibration measurement failed ({type(exc).__name__}); config unchanged", 6) from None
+    if ds is not None and result.get("refused"):
+        raise ProfileError(f"DeepSeek tuning not done: {result['refused']}", 6)
     if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
         raise ProfileError("calibration returned no measurement report", 6)
     settings = _validate_settings(result.get("settings"))
+    env = _validate_env(result.get("env")) if ds is not None else {}
     try:
         end_path, end_profile, end_revision, end_cfg = _target(ref)
         unchanged = path == end_path and identity == _identity(end_path, end_cfg, end_profile, end_revision)
@@ -323,6 +349,9 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
               "report_id": uuid.uuid4().hex, "created_at": time.time(), "source_config": str(path),
               "identity": identity, "applicable": unchanged, "settings": settings,
               "measurements": result["report"]}
+    if ds is not None:                                 # the DeepSeek values (engine variables) and their records, for review and apply
+        report["env"] = env
+        report["tuned"] = result.get("tuned") or {}
     if job_id is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", job_id):
             raise ProfileError("calibration job ID is invalid", 5)
@@ -378,11 +407,17 @@ def review(ref: str, report_path: Path) -> dict:
             reasons.append("source_engine_model_or_hardware_changed")
     except ProfileError as exc:
         reasons.append(f"identity_unavailable:{exc.exit_code}")
-    after = cal.apply(cfg["args"], report["settings"])
-    return {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
-            "source_config": str(path), "applicable": not reasons, "reasons": reasons,
-            "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
-            "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
+    # a DeepSeek report changes the config's env (its engine variables), never its args: the flag defaults of cal.apply are Qwen's
+    ds = _full_folder("tools.calibrate_ds").is_deepseek(cfg)
+    after = list(cfg["args"]) if ds else cal.apply(cfg["args"], report["settings"])
+    out = {"schema_version": 1, "report_id": report.get("report_id"), "profile": profile["id"] if profile else None,
+           "source_config": str(path), "applicable": not reasons, "reasons": reasons,
+           "settings": report["settings"], "before_args": cfg["args"], "after_args": after,
+           "measurements": report["measurements"], "model_integrity": "metadata_only_unverified"}
+    if ds:
+        out["env"] = report.get("env") or {}
+        out["after_env"] = {**(cfg.get("env") or {}), **out["env"]}
+    return out
 
 
 def _smoke(cfg: dict, source_path: Path) -> int:
@@ -443,7 +478,7 @@ def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | 
     if not isinstance(cal, dict):
         raise ProfileError("setup calibration store is invalid; config unchanged", 5)
     cal[hardware_key] = {"settings": result["settings"], "tok_s": result["measurements"].get("tok_s"),
-                         "date": time.strftime("%Y-%m-%d")}
+                         "date": time.strftime("%Y-%m-%d"), **({"env": result["env"]} if result.get("env") else {})}
     try:
         proposed = (json.dumps(settings, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError):
@@ -552,6 +587,9 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
         raise ProfileError("run config changed before calibration apply", 6)
     candidate = copy.deepcopy(cfg)
     candidate["args"] = preview["after_args"]
+    if "after_env" in preview:                         # a DeepSeek report: its env values and the records that mark them as the calibration's
+        candidate["env"] = dict(preview["after_env"])
+        candidate["tuned"] = {**(candidate.get("tuned") or {}), **(report.get("tuned") or {})}
     smoke_candidate = _runtime_cfg(candidate, profile)
     candidate_bytes = (json.dumps(candidate, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     if len(source) > MAX_REPORT_BYTES or len(candidate_bytes) > MAX_REPORT_BYTES:
