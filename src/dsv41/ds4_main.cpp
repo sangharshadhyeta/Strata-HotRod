@@ -909,14 +909,33 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         bool spec = false, cool = false;
         float conf = -1.0f, cum = -1.0f;
         long long d_off = 0, d_acc = 0;
+        // the admission's own figures (its prompt read), for the request's summary line printed at its BDONE
+        size_t ad_prompt = 0, ad_reused = 0;
+        double ad_read_ms = 0;
     };
     BSlot bs[strata::ds4::batch::kSlots];
+    // the request's summary line (the server reads "prompt ... generated in ... (tok/s)" from it). A rate only when `rate`: a
+    // batch request's decode is its slot's, and one token has no span to take a rate from (the figure was 8514 tok/s in 0 ms)
+    const auto summary_line = [&](size_t plen, size_t reused, double read_ms, long long gen, double gen_ms, bool rate) {
+        const auto& s = m.stats();
+        std::fprintf(stderr,
+                     "maya ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
+                     "in %.0f ms",
+                     plen, reused, plen - reused, read_ms,
+                     read_ms > 0 ? 1000.0 * (double) (plen - reused) / read_ms : 0.0, gen, gen_ms);
+        if (rate) std::fprintf(stderr, " (%.2f tok/s)", gen_ms > 0 ? 1000.0 * (double) gen / gen_ms : 0.0);
+        std::fprintf(stderr, "; CPU lane %.1f%% of the experts\n", s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
+    };
     const auto bdone = [&](int b, const char* fin) {
         if (bs[b].rb && std::strcmp(fin, "nonfinite") != 0) {   // (the request's end: every held token goes out, as the solo loop's end does)
             int t = 0;
             while (bs[b].hold.next_flush(t)) std::printf("BT %d %d\n", b, t);
         }
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
+        if (bs[b].ad_prompt > 0) {   // (the request's real figures: its read as admitted, its decode as this slot ran)
+            summary_line(bs[b].ad_prompt, bs[b].ad_reused, bs[b].ad_read_ms, bs[b].produced, now_ms() - bs[b].t0, bs[b].produced >= 2);
+            bs[b].ad_prompt = 0;
+        }
         if (bs[b].d_off > 0)   // (the solo loop's line for a request's drafts, per slot)
             std::fprintf(stderr, "ds4 batch: slot %d: drafts %lld of %lld kept\n", b, bs[b].d_acc, bs[b].d_off);
         bs[b].active = false;
@@ -1374,12 +1393,44 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (from > 0 && from < total) m.checkpoint(1);
         m.set_cancel([&in] { return in.stop.load(); });
         bool stopped = false, yielded = false;
+        int yielded_slot = -1;
+        // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decode windows and a BYIELD come between two pieces, so a piece is one
+        // prefill chunk (feed_unit is the whole prompt for a context longer than the chunk, which left no piece boundary inside a read)
+        const size_t unit = (size_t) (share_decode ? m.chunk_unit() : m.feed_unit());
+        // the BYIELD this read takes at a piece boundary: an admitted read its own slot's; a solo read (no slot decoding) a free slot
+        // the server reserved for it (the part read is parked there, park_read)
+        const auto take_slot = [&]() -> int {
+            if (admit >= 0) return in.take_yield(admit) ? admit : -1;
+            for (int s = 0; s < strata::ds4::batch::kSlots; ++s)
+                if (!bs[s].active && in.take_yield(s)) return s;
+            return -1;
+        };
+        // a solo read that gives way: the part read (`at` tokens, in the main state) is copied into slot `ys` (Model::slot_save here,
+        // slot_load there - the conversation slots' own pair). Nothing moves on a failure: the read goes on where it was.
+        const auto park_read = [&](int ys, size_t at) -> bool {
+            std::vector<uint8_t> buf;
+            std::string e;
+            if (m.slot_save(buf, e) == 0) {
+                std::fprintf(stderr, "ds4 serve: batch: the read gave way to slot %d, but its part read could not be set aside (%s): it goes on\n",
+                             ys, e.c_str());
+                return false;
+            }
+            m.select_slot(ys);
+            held_of[ys].clear();   // (the slot's pictures were its old conversation's: slot_load replaces that state)
+            const bool moved = m.slot_load(buf.data(), buf.size(), (int64_t) at, e);
+            if (!moved) std::fprintf(stderr, "ds4 serve: batch: slot %d did not take the part read (%s)\n", ys, e.c_str());
+            m.select_slot(strata::ds4::batch::kMain);
+            return moved;
+        };
         while (ok && done < total) {
             if (in.stop.load()) {
                 stopped = true;
                 break;
             }
-            size_t n = std::min<size_t>((size_t) m.feed_unit(), total - done);
+            // (with the piece rule above: a tail of less than half a chunk joins the piece before it, so no piece is a short feed)
+            const size_t rem = total - done;
+            size_t n = std::min<size_t>(unit, rem);
+            if (share_decode && rem - n < unit / 2) n = rem;
             if (pin_at > done && pin_at < done + n) n = pin_at - done;
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
@@ -1403,8 +1454,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // take a window; a BYIELD for this admission's slot ends the read here, the part read stays in the slot (no pictures: the held
             // list would then describe a state it no longer matches)
             if (ok && done < total && share_decode) {
-                if (admit >= 0 && pics.empty() && held.empty() && in.take_yield(admit)) {
+                const int ys = pics.empty() && held.empty() ? take_slot() : -1;   // (a read with pictures does not give way)
+                if (ys >= 0 && (admit >= 0 || park_read(ys, done))) {
                     yielded = true;
+                    yielded_slot = ys;
                     break;
                 }
                 if (bs[0].active || bs[1].active) {
@@ -1417,11 +1470,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         m.set_images({});
         if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
         if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
-        if (yielded && ok) {   // the read gave way (stage 4): the part read is the slot's; the server re-admits the rest, then the read goes on
-            std::fprintf(stderr, "ds4 serve: batch: the read of %zu tokens gave way at %zu (slot %d keeps the part read)\n", total, done, admit);
-            std::printf("YIELDED %d %zu\n", admit, done);
+        if (yielded && ok) {   // the read gave way (stage 4, BYIELD): the part read is the slot's; the server re-admits the rest, then the read goes on
+            std::fprintf(stderr, "ds4 serve: batch: the read of %zu tokens gave way at %zu (slot %d keeps the part read%s)\n", total, done,
+                         yielded_slot, admit < 0 ? ", a solo read" : "");
+            std::printf("YIELDED %d %zu\n", yielded_slot, done);
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, from);
-            std::printf("BADM %d 0\n", admit);
+            if (admit >= 0) std::printf("BADM %d 0\n", admit);   // (a solo read ends at its DONE: the server reads no BADM for it)
             std::fflush(stdout);
             continue;
         }
@@ -1681,13 +1735,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
         }
         const auto& s = m.stats();
-        std::fprintf(stderr,
-                     "maya ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
-                     "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts\n",
-                     r.ids.size(), from, r.ids.size() - from, t1 - t0,
-                     t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
-                     t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
-                     s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
+        if (admit < 0)   // (a solo request's whole run is this one's; an admitted one prints its line at its end, below or at its BDONE)
+            summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, true);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
         {   // DS4_PROF in serve mode (6 Nov: the one-shot run printed it, serving did not): this request's decode tokens, by stage
@@ -1722,10 +1771,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         // (--batch: a router flag this request left behind must not end the next slot's step; its state is dropped)
         const bool late_nan = batched && !nan_stop && m.router_nonfinite();
+        bool slot_cont = false;   // (the request decodes on in its slot: its summary line is printed at the slot's BDONE)
         if (admit >= 0 && !nan_stop) {   // BADM <slot> <1 = decodes on in the batch windows | 0 = done>
             const bool cont = !late_nan && produced == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                               !in.stop.load() && m.pos() < m.max_context();
             if (cont) {
+                slot_cont = true;
                 BSlot& sl = bs[admit];
                 sl = BSlot{};
                 sl.active = true;
@@ -1758,10 +1809,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 sl.counter = counter;
                 sl.t0 = now_ms();
+                sl.ad_prompt = r.ids.size();
+                sl.ad_reused = from;
+                sl.ad_read_ms = t1 - t0;
             }
             std::printf("BADM %d %d\n", admit, cont ? 1 : 0);
             std::fflush(stdout);
         }
+        if (admit >= 0 && !slot_cont)   // (an admitted request that ends here: its own line, with a rate only from two or more tokens)
+            summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, produced >= 2);
         m.request_end(produced);
         if (late_nan) {
             m.reset();

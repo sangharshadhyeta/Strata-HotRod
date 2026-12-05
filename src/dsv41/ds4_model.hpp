@@ -163,6 +163,9 @@ public:
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
     int feed_unit() const;
+    /// The prefill chunk (the piece a read is cut into when the decode windows and the BYIELD check run between pieces, --batch
+    /// with STRATA_BATCH_DECODE_SHARE): the chunk when there is one, else feed_unit().
+    int chunk_unit() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
