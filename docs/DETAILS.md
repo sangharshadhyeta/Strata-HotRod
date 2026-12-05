@@ -344,6 +344,8 @@ By default the model stays loaded until you close Strata. Three server options, 
 | `--before-load "cmd"` | `"before_load": "cmd"` or `["cmd", "arg"]` | A command run before the model is loaded again, for example one that unloads another server's model. |
 | | `"before_load_timeout_s": 120` | How long that command may run. When it fails or times out, the free VRAM decides: with `min_free_vram_mib` set and not enough free, the request gets **503** with `Retry-After`; otherwise the model loads with a warning. `"before_load_strict": true` always refuses on a failure; `"before_load_ignore_failure": true` always loads. |
 
+**A client that goes away without closing** (its IP address changed, its link dropped): on Linux, when its machine has acknowledged nothing for `"client_dead_s"` seconds (default 60, 0 off), its request is cancelled so the next one runs; TCP keep-alive covers the quiet stretches (a long prompt read, an answer that is not streamed).  A client that only stops reading is dropped after `"client_timeout_s"` (default 60; raise it for a remote client whose link stalls for longer).  On Windows only keep-alive and `"client_timeout_s"` apply.
+
 `POST /unload` unloads now (`409` while a request is running; `?wait=1` waits for the running turn, up to 300 s, or
 `?wait=<seconds>`). `POST /load` loads ahead of a request. Both need `Content-Type: application/json`:
 
