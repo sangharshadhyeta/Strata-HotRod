@@ -122,18 +122,23 @@ and the K/V is the same, so the slots returned are fewer in proportion).
 
 - `src/dsv41/ds4_kvgrow.hpp`: the formulas as pure functions (`source_rows`, `card_bytes`, `start_cells`, `target_cells`,
   `grow_bytes`, `slots_for`, `plan`). No GPU.
-- `tests/dsv41/kvgrow_arith_test.cpp`: CPU-only checks of those functions, against the numbers above.
-- Flags and env: see the commit log for the file:line of each.
-- The start-line report (only with the flag): see "Log lines".
-- `serve/server.py`: `kv_grow_args`, mapping `"kv_grow": true` in a DeepSeek run config to `--kv-grow` (report only).
+- `tests/dsv41/kvgrow_arith_test.cpp`: CPU-only checks of those functions, against the numbers above. Not compiled by hand
+  (the build rule names one target); it is a standalone program like the other files in `tests/dsv41`.
+- Options: `src/dsv41/ds4_model.hpp:41-45` (`kv_grow`, `kv_grow_init` 4096, `kv_grow_step` 8192, `kv_grow_floor` 128).
+- Flags and env: `src/dsv41/ds4_main.cpp:2417-2418` (`--kv-grow`, `--no-kv-grow`), `:2536-2539` (`STRATA_KV_GROW`,
+  `_INIT`, `_STEP`, `_FLOOR`), usage line in `usage()`.
+- The start-line report: `src/dsv41/ds4_model.cu:6138-6164` (`kv_grow_report`, a member of the engine), called at `:4035` in
+  `load()` after the K/V is allocated; the include is at `:38`.
+- `serve/server.py:3605-3615` (`kv_grow_args`), called at `:3543` in `engine_args`; tests `serve/test_parallel.py:251-265`.
 
 ## Log lines
 
 With the flag (report only, nothing else changes):
 
-- `ds4: kv-grow (report only): the card's K/V at 262144 cells is 494.2 MB in 40 sources; a start at 4096 cells would hold 7.7 MB and
-  return 486.5 MB = 49 expert slots of 9.8 MB. Growing is not built: the K/V stays whole on the card.` (the wording is the plan;
-  the figures shown are this document's computed sample, the engine prints its own from `ds4_kvgrow::plan` and the real sources)
+- `ds4: kv-grow (report only): the card's K/V at 262144 cells is 494.2 MB in 40 sources; a start at 4096 cells (step 8192, floor
+  128, not used yet) would hold 7.7 MB and return 486.5 MB = 49 expert slots of 9.8 MB. Growing is not built: the K/V stays
+  whole on the card`. The figures here are this document's computed sample (ASSUMED sources, see above); the engine prints
+  its own, from `kvgrow::plan` over its real `srcs`, with the same wording.
 - With host K/V: `ds4: kv-grow (report only): the K/V is in RAM (STRATA_KV_HOST): nothing on the card to return.`
 
 Without the flag: no new line.
