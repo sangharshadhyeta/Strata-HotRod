@@ -3579,7 +3579,7 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
 
 def batch_read_args(cfg: dict, args: list[str]) -> list[str]:
     """The --batch read policy, DeepSeek only (arch deepseek41): "parallel_interleave_gate": PCT (0 to 100; the engine's default
-    0 = always interleave: --batch-interleave-gate), "parallel_defer_pct": PCT (the engine's default 200: --batch-defer-pct),
+    50, 0 = always interleave: --batch-interleave-gate), "parallel_defer_pct": PCT (the engine's default 200: --batch-defer-pct),
     "parallel_quantum_ms": N (the engine's default 0 = off: --batch-quantum-ms).  Each is passed only when it is set in the config
     and not on the command line; a value that is not a whole number in range is said and dropped (the engine keeps its default)."""
     if "--batch" not in args or (cfg.get("arch") or "") != "deepseek41":
