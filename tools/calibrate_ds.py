@@ -100,6 +100,36 @@ def read_rate(stream: list[dict]) -> float | None:
     return sum(s["gb"] for s in stream) / (ms / 1000.0) if stream and ms > 0 else None
 
 
+IO_PREFIX = "ds4: DS4_IO_CPUS=free:"           # the engine's start line for the read threads' placement (see parse_io_line)
+
+
+def parse_io_line(line: str) -> dict | None:
+    """`ds4: DS4_IO_CPUS=free: N of M read threads (...) on CPUs ..., off the lane's K` -> {"moved": N, "threads": M};
+    `ds4: DS4_IO_CPUS=free: no CPU is left beside the lane's (K): ...` -> {"moved": 0, "threads": None}. Parsed by its fixed
+    prefix and the words around the numbers."""
+    if not line.startswith(IO_PREFIX):
+        return None
+    t = line.split()
+    try:
+        if t[2] == "no":
+            return {"moved": 0, "threads": None}
+        return {"moved": int(t[2]), "threads": int(t[4])}
+    except (ValueError, IndexError):
+        return None
+
+
+def io_placement(log: Path) -> dict | None:
+    """The engine's DS4_IO_CPUS placement line from a leg's log; None when it printed none (the switch was not on)."""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = None
+    for line in text.splitlines():
+        found = parse_io_line(line) or found
+    return found
+
+
 # ------------------------------------------------------------------------------------------------ choosing the value
 def default_readers(cpus: int | None = None) -> int:
     """The engine's own DS4_READERS when the variable is not set (ds4_model.cu: hardware threads kept within 8..32)."""
@@ -241,28 +271,34 @@ def plan(saved: dict | None, *, hip: bool = False, no_calibrate: bool = False) -
     return "measure"
 
 
-def hand_set(cfg: dict) -> str | None:
-    """The DS4_READERS the person set in the config's env by hand, or None. A value the calibration wrote (its record under
-    "tuned" -> "ds4_readers" has the same value) is the calibration's, not the person's, and is measured again when asked."""
-    value = str((cfg.get("env") or {}).get("DS4_READERS") or "").strip()
-    if not value:
-        return None
-    record = (cfg.get("tuned") or {}).get("ds4_readers") or {}
-    return None if str(record.get("value")) == value else value
+# the calibrated engine variables: the env name, and the name of its record under the config's "tuned"
+READERS_ENV, READERS_REC = "DS4_READERS", "ds4_readers"
+IO_ENV, IO_REC, IO_ON = "DS4_IO_CPUS", "ds4_io_cpus", "free"
+SAVED_ENV = ((READERS_ENV, READERS_REC), (IO_ENV, IO_REC))
 
 
-def saved_record(saved: dict | None, key: str | None) -> dict | None:
-    """The config's "tuned" -> "ds4_readers" record for a saved per-PC result (so a reused value is known as the calibration's)."""
-    value = saved_env(saved).get("DS4_READERS")
+def hand_set(cfg: dict, env_name: str = READERS_ENV, record: str = READERS_REC) -> str | None:
+    """The value of `env_name` the person set in the config's env by hand, or None. A value the calibration wrote (its record
+    under "tuned" -> `record` has the same value) is the calibration's, not the person's, and is measured again when asked."""
+    value = str((cfg.get("env") or {}).get(env_name) or "").strip()
     if not value:
         return None
-    return {"value": int(value), "key": key, "date": (saved or {}).get("date")}
+    rec = (cfg.get("tuned") or {}).get(record) or {}
+    return None if str(rec.get("value")) == value else value
 
 
 def saved_env(saved: dict | None) -> dict:
-    """The engine variables a saved per-PC result gives a config: the reader count it found (none when the default was kept)."""
-    value = ((saved or {}).get("env") or {}).get("DS4_READERS")
-    return {"DS4_READERS": str(value)} if value else {}
+    """The engine variables a saved per-PC result gives a config: the reader count and the drive-CPU switch it found (a value
+    is absent when the default was kept)."""
+    env = (saved or {}).get("env") or {}
+    return {name: str(env[name]) for name, _rec in SAVED_ENV if env.get(name)}
+
+
+def saved_records(saved: dict | None, key: str | None) -> dict:
+    """The config's "tuned" records for a saved per-PC result, so a reused value is known as the calibration's (not a hand setting)."""
+    date = (saved or {}).get("date")
+    return {rec: {"value": int(v) if v.isdigit() else v, "key": key, "date": date}
+            for name, rec in SAVED_ENV for v in [saved_env(saved).get(name)] if v}
 
 
 # ------------------------------------------------------------------------------------------------ learned state
@@ -320,19 +356,27 @@ def keep_or_clean(work: Path, say=print) -> None:
     shutil.rmtree(work, ignore_errors=True)
 
 
-def write_readers(cfg_path: Path, value: int, record: dict) -> Path:
-    """DS4_READERS in the config's env (the rest of the config unchanged), a backup beside it, the record under "tuned"."""
+def write_tuned(cfg_path: Path, env_values: dict, records: dict) -> Path:
+    """The calibrated engine variables in the config's env (the rest unchanged), each record under "tuned", and a backup beside
+    the config. `env_values`: {ENV: value}; `records`: {tuned name: record}."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     backup = cfg_path.with_name(cfg_path.name + ".bak-before-ds-cal-" + time.strftime("%Y%m%d-%H%M%S"))
     shutil.copy2(cfg_path, backup)
     env = dict(cfg.get("env") or {})
-    env["DS4_READERS"] = str(value)
+    env.update({k: str(v) for k, v in env_values.items()})
     cfg["env"] = env
-    cfg.setdefault("tuned", {})["ds4_readers"] = {**record, "value": value, "date": time.strftime("%Y-%m-%d")}
+    tuned = cfg.setdefault("tuned", {})
+    for name, rec in records.items():
+        tuned[name] = {**rec, "date": time.strftime("%Y-%m-%d")}
     tmp = cfg_path.with_name(cfg_path.name + ".cal-tmp")
     tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     os.replace(tmp, cfg_path)
     return backup
+
+
+def write_readers(cfg_path: Path, value: int, record: dict) -> Path:
+    """DS4_READERS in the config's env (the rest unchanged), a backup beside it, the record under "tuned"."""
+    return write_tuned(cfg_path, {READERS_ENV: value}, {READERS_REC: {**record, "value": value}})
 
 
 # ------------------------------------------------------------------------------------------------ the measurement
@@ -396,9 +440,10 @@ def wait_lines(log: Path, mark: int, timeout: float = 20.0) -> tuple[list[dict],
 
 
 def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok, store: Path, snap: dict,
-            work: Path, say) -> dict:
+            work: Path, say, extra_env: dict | None = None) -> dict:
     """One engine start with DS4_READERS = value (None: the config's own value, or the engine's default), the fixed prompts,
-    the stop, then the learned files put back. A failed put-back raises RestoreError."""
+    the stop, then the learned files put back. `extra_env`: more engine variables for this leg (the feature's arm). A failed
+    put-back raises RestoreError."""
     leg = work / f"leg{leg_no}"
     leg.mkdir(parents=True, exist_ok=True)
     log = leg / "engine.log"
@@ -407,6 +452,7 @@ def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok
     env["STRATA_DS4_SLOT_DIR"] = str(leg / "slots")      # a fresh folder: none of the user's sessions, nothing carries between legs
     if value is not None:
         env["DS4_READERS"] = str(value)
+    env.update(extra_env or {})
     eng = None
     measured = []
     try:
@@ -443,7 +489,7 @@ def run_leg(SRV, CAL, cfg: dict, pack: Path, value: int | None, leg_no: int, tok
     probe = next((m["probe"] for m in measured if m["kind"] == "probe"), None)
     return {"value": value, "read": read, "decode": (gen / (gen_ms / 1000.0)) if gen_ms > 0 else None,
             "probe": probe, "reused": max([m["dec"]["reused"] for m in real] or [0]),
-            "rates": [round(r, 3) if r is not None else None for r in rates]}
+            "rates": [round(r, 3) if r is not None else None for r in rates], "io": io_placement(log)}
 
 
 # ------------------------------------------------------------------------------------------------ the learners' training (5 Dec)
@@ -530,8 +576,39 @@ def train_learners(cfg: dict, pack: Path, work: Path, tok, *, say=print, start_e
     return out
 
 
+def ab_legs(SRV, CAL, cfg: dict, pack: Path, tok, store: Path, snap: dict, work: Path, say, leg_no: int, *,
+            a_value: int | None, b_value: int | None, b_env: dict | None, a_label: str, b_label: str,
+            stop_if_no_move: bool = False) -> tuple[dict, str | None, int]:
+    """The arms of one comparison in the order A B B A: arm A is `a_value` (no extra env), arm B is `b_value` with `b_env`. Returns
+    ({"A": [legs], "B": [legs]}, note or None, the last leg number). A leg that fails is the arm's note (the candidate loses).
+    With stop_if_no_move, an arm B whose engine moved no read thread (DS4_IO_CPUS: no CPU is left) ends the comparison: it can
+    only tie."""
+    arms, note = {"A": [], "B": []}, None
+    for arm, value, extra in (("A", a_value, None), ("B", b_value, b_env), ("B", b_value, b_env), ("A", a_value, None)):
+        leg_no += 1
+        label = b_label if arm == "B" else a_label
+        say(f"  leg {leg_no}: {label} ...")
+        try:
+            res = run_leg(SRV, CAL, cfg, pack, value, leg_no, tok, store, snap, work, say, extra_env=extra)
+        except RestoreError:
+            raise
+        except Exception as e:                           # noqa: BLE001 - a leg that fails is that candidate losing
+            note = f"leg {leg_no} ({label}) failed: {str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__}"
+            say(f"    {note}")
+            break
+        arms[arm].append(res)
+        say(f"    read {res['read'] and round(res['read'], 3)} GB/s, decode "
+            f"{res['decode'] and round(res['decode'], 2)} tok/s, reused {res['reused']}"
+            + (f", read threads moved: {res['io']['moved']}" if res.get("io") else ""))
+        if arm == "B" and stop_if_no_move and res.get("io") is not None and res["io"]["moved"] == 0:
+            note = "DS4_IO_CPUS=free moved no read thread on this PC (no CPU is left beside the lane): nothing to measure"
+            say(f"    {note}")
+            break
+    return arms, note, leg_no
+
+
 def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: str | None = None,
-        train: bool = True, readers: bool = True) -> dict:
+        train: bool = True, readers: bool = True, features: bool = True) -> dict:
     """Measure on this PC and write DS4_READERS into the config only when a candidate wins. `key` is the PC-and-model key
     (setup's hardware_key) the result is recorded under; setup keeps the per-PC result under the same key.
     Returns {"settings": {}, "env": {...}, "report": {...}}, or {"refused": "why", "settings": {}} before any engine starts."""
@@ -561,20 +638,26 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
         say(msg)
         shutil.rmtree(work, ignore_errors=True)
         return {"refused": msg, "settings": {}, "trained": trained}
-    by_hand = hand_set(cfg)
+    by_hand = hand_set(cfg)                              # DS4_READERS the person set in the config's env
+    by_hand_io = hand_set(cfg, IO_ENV, IO_REC)           # DS4_IO_CPUS the person set in the config's env
     if by_hand:
         say(f"DeepSeek reader count: DS4_READERS {by_hand} is set in the config's env by hand, so it is not measured "
             "(remove it from env to measure again).")
-    if not readers or by_hand:
-        shutil.rmtree(work, ignore_errors=True)          # our own logs; the learned files are kept where they are
-        return {"settings": {}, "env": {}, "report": {"trained": trained, "hand_set": by_hand}}
-    env_value = str((cfg.get("env") or {}).get("DS4_READERS") or "").strip()
+    if by_hand_io:
+        say(f"DeepSeek drive-CPU switch: DS4_IO_CPUS {by_hand_io} is set in the config's env by hand, so it is not measured "
+            "(remove it from env to measure again).")
+    do_readers = readers and not by_hand
+    do_io = features and not by_hand_io
+    env_value = str((cfg.get("env") or {}).get(READERS_ENV) or "").strip()
     base = int(env_value) if env_value.isdigit() else default_readers()
-    cands = [c for c in (candidates or neighbours(base)) if c != base]
-    if not cands:
+    cands = [c for c in (candidates or neighbours(base)) if c != base] if do_readers else []
+    if do_readers and not cands:
         msg = f"nothing to compare: no reader count near {base} is in the grid {READER_GRID}"
         say(msg)
         return {"refused": msg, "settings": {}}
+    if not (cands or do_io):
+        shutil.rmtree(work, ignore_errors=True)          # our own logs; the learned files are kept where they are
+        return {"settings": {}, "env": {}, "report": {"trained": trained, "hand_set": by_hand or by_hand_io}}
 
     import calibrate as CAL                              # close(): QUIT, then wait for the exit
     import serve.server as SRV                           # child_env, engine_args, StrataEngine: the server's own start
@@ -583,27 +666,14 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
     store = work / "learned"
     snap = snapshot_learned(pack, store)
     say(f"DeepSeek read calibration: DS4_READERS {base} (this config's or the engine's default), candidates "
-        f"{', '.join(map(str, cands))}; {len(snap)} small files of the pack are put back after every leg.")
+        f"{', '.join(map(str, cands)) or 'none'}; {len(snap)} small files of the pack are put back after every leg.")
     say("  Each leg starts the engine (a load of minutes); the PC is busy meanwhile.")
     verdicts, legs_by, leg_no = {}, {}, 0
+    report = {"default": base, "candidates": cands, "verdicts": verdicts, "legs": {}, "trained": trained}
     for c in cands:
-        arms = {"A": [], "B": []}
-        note = None
-        for arm, value in (("A", None), ("B", c), ("B", c), ("A", None)):
-            leg_no += 1
-            label = f"DS4_READERS {c}" if arm == "B" else f"the default {base}"
-            say(f"  leg {leg_no}: {label} ...")
-            try:
-                res = run_leg(SRV, CAL, cfg, pack, value, leg_no, tok, store, snap, work, say)
-            except RestoreError:
-                raise
-            except Exception as e:                       # noqa: BLE001 - a leg that fails is that candidate losing
-                note = f"leg {leg_no} ({label}) failed: {str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__}"
-                say(f"    {note}")
-                break
-            arms[arm].append(res)
-            say(f"    read {res['read'] and round(res['read'], 3)} GB/s, decode "
-                f"{res['decode'] and round(res['decode'], 2)} tok/s, reused {res['reused']}")
+        arms, note, leg_no = ab_legs(SRV, CAL, cfg, pack, tok, store, snap, work, say, leg_no,
+                                     a_value=None, b_value=c, b_env=None,
+                                     a_label=f"the default {base}", b_label=f"DS4_READERS {c}")
         if note or len(arms["A"]) < 2 or len(arms["B"]) < 2:
             verdicts[c] = {"adopt": False, "reason": note or "the legs did not all run"}
         else:
@@ -611,25 +681,46 @@ def run(cfg_path: Path, *, say=print, candidates: list[int] | None = None, key: 
             legs_by[c] = arms
         say(f"  DS4_READERS {c} vs the default {base}: " +
             ("kept (" + verdicts[c]["reason"] + ")" if not verdicts[c]["adopt"] else "wins (" + verdicts[c]["reason"] + ")"))
+    wins = [c for c, v in verdicts.items() if v["adopt"]]
+    best = max(wins, key=lambda c: verdicts[c]["gain"]) if wins else None
+    # the drive-CPU switch (DS4_IO_CPUS=free, the feature step): off against free, both with the reader count that won (or the
+    # config's own). Opt-in: kept only when it wins by the same rule. The engine's placement line shows whether it moved a thread.
+    io_verdict = None
+    if do_io:
+        say(f"DeepSeek drive-CPU switch: DS4_IO_CPUS=free against off, DS4_READERS "
+            f"{best if best is not None else 'as configured'} in both arms.")
+        arms, note, leg_no = ab_legs(SRV, CAL, cfg, pack, tok, store, snap, work, say, leg_no,
+                                     a_value=best, b_value=best, b_env={IO_ENV: IO_ON},
+                                     a_label="DS4_IO_CPUS off", b_label="DS4_IO_CPUS free", stop_if_no_move=True)
+        if note or len(arms["A"]) < 2 or len(arms["B"]) < 2:
+            io_verdict = {"adopt": False, "reason": note or "the legs did not all run"}
+        else:
+            io_verdict = arbitrate(arms["A"], arms["B"])
+            legs_by["io"] = arms
+        report["io_cpus"] = io_verdict
+        say("  DS4_IO_CPUS free vs off: " +
+            ("kept (" + io_verdict["reason"] + ")" if not io_verdict["adopt"] else "wins (" + io_verdict["reason"] + ")"))
     final = restore_learned(pack, store, snap, work / "quarantine-final")
     if final:
         say(f"  learned files put back at the end: {', '.join(final)}")
-    wins = [c for c, v in verdicts.items() if v["adopt"]]
-    settings, backup = {}, None
-    report = {"default": base, "candidates": cands, "verdicts": verdicts,
-              "legs": {str(k): v for k, v in legs_by.items()}, "trained": trained}
-    if wins:
-        best = max(wins, key=lambda c: verdicts[c]["gain"])
-        backup = write_readers(cfg_path, best, {"default": base, "gain": verdicts[best]["gain"],
-                                                "noise": verdicts[best]["noise"], "key": key})
-        settings = {"DS4_READERS": str(best)}
+    report["legs"] = {str(k): v for k, v in legs_by.items()}
+    env_values, records = {}, {}
+    if best is not None:
+        env_values[READERS_ENV] = str(best)
+        records[READERS_REC] = {"value": best, "default": base, "gain": verdicts[best]["gain"],
+                                "noise": verdicts[best]["noise"], "key": key}
+    if io_verdict is not None and io_verdict["adopt"]:
+        env_values[IO_ENV] = IO_ON
+        records[IO_REC] = {"value": IO_ON, "gain": io_verdict["gain"], "noise": io_verdict["noise"], "key": key}
+    if env_values:
+        backup = write_tuned(cfg_path, env_values, records)
         report["written"] = str(backup)
-        say(f"Written: DS4_READERS {best} in {cfg_path.name} (backup {backup.name}).")
+        say("Written: " + ", ".join(f"{k}={v}" for k, v in env_values.items()) + f" in {cfg_path.name} (backup {backup.name}).")
     else:
-        say(f"Kept the default: the engine's own DS4_READERS {base} stays; the config is not changed.")
+        say(f"Kept the defaults: DS4_READERS {base} and DS4_IO_CPUS off stay; the config is not changed.")
     keep_or_clean(work, say)                           # our own copies and logs; the pack is back to its snapshot
-    # the reader count is an engine variable (env), not a flag: setup writes it into the config's env (via write_readers above)
-    return {"settings": {}, "env": settings, "report": report}
+    # the values are engine variables (env): setup writes them into the config's env and the per-PC record (see write_tuned)
+    return {"settings": {}, "env": env_values, "report": report}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -638,10 +729,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--readers", help="candidate reader counts, comma separated (default: the grid values next to the default)")
     ap.add_argument("--no-train", action="store_true", help="do not train the learners on this PC (the reader count only)")
     ap.add_argument("--no-readers", action="store_true", help="do not measure the reader count (the learners' training only)")
+    ap.add_argument("--no-io-cpus", action="store_true", help="do not measure DS4_IO_CPUS=free (the drive-CPU switch, opt-in)")
     a = ap.parse_args(argv)
     cands = [int(x) for x in a.readers.split(",")] if a.readers else None
     try:
-        res = run(Path(a.config), candidates=cands, train=not a.no_train, readers=not a.no_readers)
+        res = run(Path(a.config), candidates=cands, train=not a.no_train, readers=not a.no_readers,
+                  features=not a.no_io_cpus)
     except RestoreError as e:
         print(f"not finished: {e}", flush=True)
         return 2

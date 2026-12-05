@@ -425,11 +425,91 @@ class TestTraining(unittest.TestCase):
         path = self.root / "strata-ds41v.json"
         path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "arch": "deepseek41",
                                     "args": ["--pack", str(self.pack)]}), encoding="utf-8")
-        res = DS.run(path, say=lambda _m: None, train=False, readers=False)
+        res = DS.run(path, say=lambda _m: None, train=False, readers=False, features=False)
         self.assertEqual(res["settings"], {})
         self.assertEqual(res["env"], {})
         self.assertEqual((self.pack / "hotrod-predictor.bin").read_bytes(), b"OLD-LEARNED")
         self.assertFalse(any(p.name.startswith(DS.BACKUP_PREFIX) for p in self.pack.iterdir()))
+
+
+IO_MOVED = ("ds4: DS4_IO_CPUS=free: 8 of 12 read threads (prompt queue) on CPUs 0,1,2,3,4,5,6,7, off the lane's 4")
+IO_NONE = "ds4: DS4_IO_CPUS=free: no CPU is left beside the lane's (10): the read threads stay where they are"
+
+
+class TestIoFeature(unittest.TestCase):
+    """5 Dec: the drive-CPU switch (DS4_IO_CPUS=free) is measured like the reader count, opt-in, and kept only when it wins."""
+
+    def test_the_engine_placement_lines_are_parsed(self):
+        self.assertEqual(DS.parse_io_line(IO_MOVED), {"moved": 8, "threads": 12})
+        self.assertEqual(DS.parse_io_line(IO_NONE), {"moved": 0, "threads": None})
+        self.assertIsNone(DS.parse_io_line("ds4: something else"))
+        self.assertIsNone(DS.parse_io_line("ds4: DS4_IO_CPUS=free: garbled"))
+
+    def test_the_last_placement_line_of_a_leg_log_is_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("start\n" + IO_NONE + "\nother line\n" + IO_MOVED + "\n", encoding="utf-8")
+            self.assertEqual(DS.io_placement(log), {"moved": 8, "threads": 12})
+            empty = Path(d) / "none.log"
+            empty.write_text("nothing here\n", encoding="utf-8")
+            self.assertIsNone(DS.io_placement(empty))
+
+    def test_an_arm_that_moves_no_thread_ends_the_comparison(self):
+        calls = []
+
+        def fake_leg(SRV, CAL, cfg, pack, value, leg_no, tok, store, snap, work, say, extra_env=None):
+            calls.append(extra_env)
+            moved = 0 if extra_env else 4
+            return {"value": value, "read": 1.0, "decode": 10.0, "probe": "p", "reused": 0, "rates": [],
+                    "io": {"moved": moved, "threads": 12}}
+        lines = []
+        with mock.patch.object(DS, "run_leg", side_effect=fake_leg):
+            arms, note, last = DS.ab_legs(None, None, {}, Path("."), None, None, {}, Path("."), lines.append, 0,
+                                          a_value=None, b_value=None, b_env={"DS4_IO_CPUS": "free"},
+                                          a_label="off", b_label="free", stop_if_no_move=True)
+        self.assertEqual(len(calls), 2)                       # A, then the first B: it moved nothing, so the run stops
+        self.assertIn("moved no read thread", note)
+        self.assertEqual(last, 2)
+        self.assertEqual(calls[1], {"DS4_IO_CPUS": "free"})
+
+    def test_both_values_are_written_with_their_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "strata-ds41v.json"
+            path.write_text(json.dumps({"exe": "x", "args": ["--pack", "p"], "env": {"KEEP": "1"}}), encoding="utf-8")
+            backup = DS.write_tuned(path, {"DS4_READERS": "16", "DS4_IO_CPUS": "free"},
+                                    {"ds4_readers": {"value": 16}, "ds4_io_cpus": {"value": "free"}})
+            new = json.loads(path.read_text())
+            self.assertEqual(new["env"], {"KEEP": "1", "DS4_READERS": "16", "DS4_IO_CPUS": "free"})
+            self.assertEqual(new["tuned"]["ds4_io_cpus"]["value"], "free")
+            self.assertTrue(backup.is_file())
+
+    def test_a_hand_set_switch_is_not_measured(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pack = root / "pack"
+            pack.mkdir()
+            (pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+            path = root / "strata-ds41v.json"
+            path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "arch": "deepseek41", "args": ["--pack", str(pack)],
+                                        "env": {"DS4_READERS": "8", "DS4_IO_CPUS": "free"}}), encoding="utf-8")
+            lines = []
+            with mock.patch.object(DS, "run_leg", side_effect=AssertionError("no leg may run")):
+                res = DS.run(path, say=lines.append, train=False)
+            self.assertEqual(res["report"]["hand_set"], "8")
+            self.assertTrue(any("DS4_IO_CPUS free is set" in x or "DS4_IO_CPUS free" in x for x in lines))
+
+    def test_the_feature_switch_can_be_turned_off_by_hand(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            pack = root / "pack"
+            pack.mkdir()
+            (pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+            path = root / "strata-ds41v.json"
+            path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "arch": "deepseek41", "args": ["--pack", str(pack)],
+                                        "env": {"DS4_READERS": "8"}}), encoding="utf-8")
+            with mock.patch.object(DS, "run_leg", side_effect=AssertionError("no leg may run")):
+                res = DS.run(path, say=lambda _m: None, train=False, features=False, readers=False)
+            self.assertEqual(res["env"], {})
 
 
 class TestKeepOrClean(unittest.TestCase):
@@ -464,12 +544,15 @@ class TestHandSet(unittest.TestCase):
         # the calibration wrote 16, and the person then set 8 by hand: the record says 16, so 8 is the person's
         self.assertEqual(DS.hand_set({"env": {"DS4_READERS": "8"}, "tuned": {"ds4_readers": {"value": 16}}}), "8")
 
-    def test_saved_record_marks_a_reused_value_as_the_calibrations(self):
-        rec = DS.saved_record({"env": {"DS4_READERS": "16"}, "date": "2026-12-01"}, "key-1")
-        self.assertEqual(rec, {"value": 16, "key": "key-1", "date": "2026-12-01"})
-        self.assertIsNone(DS.saved_record({"env": {}}, "key-1"))
-        self.assertIsNone(DS.saved_record(None, "key-1"))
-        self.assertIsNone(DS.hand_set({"env": {"DS4_READERS": "16"}, "tuned": {"ds4_readers": rec}}))
+    def test_saved_records_mark_a_reused_value_as_the_calibrations(self):
+        recs = DS.saved_records({"env": {"DS4_READERS": "16"}, "date": "2026-12-01"}, "key-1")
+        self.assertEqual(recs, {"ds4_readers": {"value": 16, "key": "key-1", "date": "2026-12-01"}})
+        self.assertEqual(DS.saved_records({"env": {}}, "key-1"), {})
+        self.assertEqual(DS.saved_records(None, "key-1"), {})
+        self.assertIsNone(DS.hand_set({"env": {"DS4_READERS": "16"}, "tuned": recs}))
+        both = DS.saved_records({"env": {"DS4_READERS": "16", "DS4_IO_CPUS": "free"}, "date": "d"}, "k")
+        self.assertEqual(both["ds4_io_cpus"]["value"], "free")
+        self.assertIsNone(DS.hand_set({"env": {"DS4_IO_CPUS": "free"}, "tuned": both}, DS.IO_ENV, DS.IO_REC))
 
     def test_run_keeps_a_hand_set_value_without_starting_an_engine(self):
         with tempfile.TemporaryDirectory() as d:
@@ -482,7 +565,7 @@ class TestHandSet(unittest.TestCase):
                                         "args": ["--pack", str(pack)], "env": {"DS4_READERS": "8"}}), encoding="utf-8")
             lines = []
             with mock.patch.object(DS, "run_leg", side_effect=AssertionError("no leg may run")):
-                res = DS.run(path, say=lines.append, train=False)
+                res = DS.run(path, say=lines.append, train=False, features=False)
             self.assertEqual(res["env"], {})
             self.assertEqual(res["report"]["hand_set"], "8")
             self.assertTrue(any("set in the config's env by hand" in x for x in lines))
