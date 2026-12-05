@@ -3540,6 +3540,7 @@ def engine_args(cfg: dict) -> list[str]:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
     args += batch_context_args(cfg, args)
+    args += batch_read_args(cfg, args)
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
 
@@ -3566,6 +3567,26 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
     return ["--batch", str(n)]
+
+
+def batch_read_args(cfg: dict, args: list[str]) -> list[str]:
+    """The --batch read policy, DeepSeek only (arch deepseek41): "parallel_interleave_gate": PCT (0 to 100; the engine's default
+    50, 0 = always interleave: --batch-interleave-gate), "parallel_defer_pct": PCT (the engine's default 200: --batch-defer-pct),
+    "parallel_quantum_ms": N (the engine's default 0 = off: --batch-quantum-ms).  Each is passed only when it is set in the config
+    and not on the command line; a value that is not a whole number in range is said and dropped (the engine keeps its default)."""
+    if "--batch" not in args or (cfg.get("arch") or "") != "deepseek41":
+        return []
+    out: list[str] = []
+    for key, flag, hi in (("parallel_interleave_gate", "--batch-interleave-gate", 100), ("parallel_defer_pct", "--batch-defer-pct", None),
+                          ("parallel_quantum_ms", "--batch-quantum-ms", None)):
+        v = cfg.get(key)
+        if v is None or v is False or flag in args:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0 or (hi is not None and v > hi):
+            print(f'[strata] "{key}" must be a whole number from 0{"" if hi is None else f" to {hi}"}, not {v!r}: ignored', flush=True)
+            continue
+        out += [flag, str(v)]
+    return out
 
 
 def batch_context_args(cfg: dict, args: list[str]) -> list[str]:

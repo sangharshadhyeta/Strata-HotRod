@@ -36,13 +36,27 @@ in stage 2). Without `--batch` it is never on. The start-up line `ds4: --batch 2
 
 ## Qwen's piece size and interleave gate, and whether DeepSeek needs them
 
-Qwen (`src/program/generate.cpp`, about lines 15600-15780) cuts a read into pieces of `STRATA_BATCH_YIELD_CHUNKS` chunks when no slot decodes
-(default 4 on one GPU, 8 on a layer split; 0 = one run), so that a BYIELD is taken at a piece end. A newcomer waits at most one piece.
-DeepSeek needs no bigger piece for this: its piece is one chunk (4096 on the card), so a newcomer waits at most one chunk's feed. A bigger
-piece only adds to the wait. Qwen's `--batch-interleave-gate` (default 50) decides between decode windows beside a read and taking turns, from
-the measured speeds of both. DeepSeek has no gate: with the flag, a window runs between every piece while a slot decodes. The gate is a
-throughput policy, not a yield latency one, so it is not ported here. Whether DeepSeek needs it is a question for the live test 4 below (the
-slot's speed beside the read against its solo speed). Not measured.
+Checked against the code (not the older note): on one GPU Qwen's piece is one chunk in every case. `batch_read_piece`
+(`include/strata/program/batch_read.hpp`) returns the chunk unless the read is a layer split's, so `STRATA_BATCH_YIELD_CHUNKS` (4 on one
+GPU, 8 on a layer split) only ever applies to a layer split. DeepSeek's piece is one chunk too (4096 on the card), which is the same rule.
+What Qwen does on one GPU beyond that is the read policy and the quantum, both ported here:
+
+* **Read policy, `--batch-interleave-gate PCT`** (default 50; 0 = always interleave; `g_batch_gate_pct`). Qwen's `batch_read_mode`, now
+  in the shared header `include/strata/program/batch_read.hpp` (`ReadMode`, `batch_read_mode`). At the start of a prompt read with a slot
+  decoding, the measures decide: interleave (windows between the pieces), the slots first (whole windows, up to `--batch-defer-pct PCT`,
+  default 200, of the read's own time), or the read first (no windows between its pieces; the BYIELD check still runs). The measures
+  (`dec_alone`, `dec_beside` per decoding row; `pf_alone`, `pf_beside` in tokens per ms) are EWMAs in `serve()` (`timed_window`, the read
+  loop). Unknown measures count as not efficient, as in Qwen; every 4th read that is not interleaved interleaves, to refresh the 'beside'
+  figures. Log: `ds4 batch: read policy: <mode> (decode D%, read R% of the alone speed, gate G%; ...)`, and `ds4 batch: the slots ran S s
+  before the read` for the slots first.
+* **Quantum, `--batch-quantum-ms N`** (default 0 = off, as Qwen; `g_batch_quantum_ms`). With a slot decoding, a piece is cut to what the
+  prompt path reads in N ms (whole 256s, at least 256). Log: `ds4 batch: prompt pieces cut to T tokens (the N ms quantum at R tok/s) while a
+  slot decodes`.
+* **Server**: `"parallel_interleave_gate"`, `"parallel_defer_pct"`, `"parallel_quantum_ms"` in the config pass the flags to the DeepSeek engine
+  (`batch_read_args` in `serve/server.py`, tests in `serve/test_parallel.py`).
+
+Not measured: whether the gate helps DeepSeek. Live test 4 below (the slot's speed beside the read against its solo speed) decides it. The
+gate's default is Qwen's 50; a change of default needs that measurement.
 
 ## Not done (stated)
 
@@ -53,7 +67,7 @@ slot's speed beside the read against its solo speed). Not measured.
 * **Lent arena with more than one slot** (`DS4_LEND`, `DS4_RING`): still refused by `refused_env`. A ring or lend slot is a per-read buffer; the
   decode window and the read would both need it. Qwen's rules: `generate.cpp` ~8999-9400, 11221. Not verified here.
 * **BYIELD on a picture read**: ignored (the line is skipped, as before).
-* **Gate** (see above): not ported.
+* **Gate and quantum**: ported (see above), not measured live.
 
 ## Live tests (on the card, `--batch 2`, the share on by default; not on the served port)
 

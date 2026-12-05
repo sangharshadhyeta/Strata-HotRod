@@ -33,6 +33,7 @@
 #include "ds4_packinfo.hpp"
 #include "ds4_rollback.hpp"
 #include "ds4_slotmeta.hpp"
+#include "strata/program/batch_read.hpp"   // --batch's read policy: ReadMode and batch_read_mode (Qwen's, shared header)
 #include "ds4_io_selftest.hpp"
 #include "ds4_standin_req.hpp"   // S14: a request's own stand-in strictness
 #include "ds4_tune_selftest.hpp"
@@ -109,7 +110,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-interleave-gate PCT (50) --batch-defer-pct PCT (200) --batch-quantum-ms N (0)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -213,6 +214,11 @@ std::string per_position(const strata::ds4::Stats& s0, const strata::ds4::Stats&
 static std::FILE* g_round_log = nullptr;
 static std::string g_round_tag;
 static int g_spec_depth = 64;   // --dspark-depth: at most this many drafts a round
+// --batch read policy (Qwen's flags and defaults): --batch-interleave-gate PCT (50; 0: always interleave), --batch-defer-pct PCT (200),
+// --batch-quantum-ms N (0: off). docs/BATCH-ds-stage4.md, section "Qwen's piece size and interleave gate".
+static int g_batch_gate_pct = 50;
+static int g_batch_defer_pct = 200;
+static long long g_batch_quantum_ms = 0;
 static std::vector<float> g_round_conf;
 static int g_round_nd = 0;
 
@@ -926,6 +932,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (rate) std::fprintf(stderr, " (%.2f tok/s)", gen_ms > 0 ? 1000.0 * (double) gen / gen_ms : 0.0);
         std::fprintf(stderr, "; CPU lane %.1f%% of the experts\n", s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
     };
+    // --batch read policy measures (Qwen's, docs/BATCH-ds-stage4.md): a decode window's time per decoding row, alone (no read running)
+    // and beside a read, by the rows decoding (1 or 2); a prompt read's speed in tokens per ms, alone and with windows between its pieces;
+    // and the generated length (the policy's estimate of what a slot still has to decode)
+    struct Avg {
+        double v = 0;
+        bool have = false;
+        void add(double x) {
+            v = have ? 0.7 * v + 0.3 * x : x;
+            have = true;
+        }
+    };
+    Avg dec_alone[strata::ds4::batch::kSlots + 1], dec_beside[strata::ds4::batch::kSlots + 1], pf_alone, pf_beside;
+    double len_ewma = 0;
+    long long gate_skipped = 0;
     const auto bdone = [&](int b, const char* fin) {
         if (bs[b].rb && std::strcmp(fin, "nonfinite") != 0) {   // (the request's end: every held token goes out, as the solo loop's end does)
             int t = 0;
@@ -938,6 +958,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         if (bs[b].d_off > 0)   // (the solo loop's line for a request's drafts, per slot)
             std::fprintf(stderr, "ds4 batch: slot %d: drafts %lld of %lld kept\n", b, bs[b].d_acc, bs[b].d_off);
+        if (bs[b].produced > 0) len_ewma = len_ewma > 0 ? 0.7 * len_ewma + 0.3 * (double) bs[b].produced : (double) bs[b].produced;
         bs[b].active = false;
     };
     // one token of slot b's output: sent at once, or held back under the rollback rule (solo: `emit`)
@@ -1217,11 +1238,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         std::fflush(stdout);
     };
+    // a window, timed: its time per decoding row goes to the read policy's measure (beside: a prompt read runs between its pieces)
+    const auto timed_window = [&](bool beside) -> double {
+        const int rows = (bs[0].active ? 1 : 0) + (bs[1].active ? 1 : 0);
+        const double t = now_ms();
+        batch_window();
+        const double ms = now_ms() - t;
+        if (rows > 0) (beside ? dec_beside : dec_alone)[rows].add(ms / rows);
+        return ms;
+    };
     for (;;) {
         if (bs[0].active || bs[1].active) {
             if (!in.try_next(line)) {
                 if (in.ended()) break;
-                batch_window();
+                timed_window(false);
                 continue;
             }
         } else if (!in.next(line))
@@ -1455,6 +1485,54 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decode windows and a BYIELD come between two pieces, so a piece is one
         // prefill chunk (feed_unit is the whole prompt for a context longer than the chunk, which left no piece boundary inside a read)
         const size_t unit = (size_t) (share_decode ? m.chunk_unit() : m.feed_unit());
+        // THE READ POLICY (Qwen's batch_read_mode, the --batch-interleave-gate): with slots decoding, the windows run between this read's
+        // pieces only when the read and the slots each keep their gate share of their alone speed (interleave); below it the slots go
+        // first (whole windows, up to --batch-defer-pct of the read's own time) or the read goes first (no windows between its pieces).
+        // --batch-quantum-ms N cuts a piece to what the prompt path reads in N ms while a slot decodes (Qwen's rule, off by default).
+        bool windows_between = share_decode;
+        size_t quantum_unit = 0;   // the piece while a slot decodes, when the quantum cuts it (0: not cut)
+        if (share_decode && (bs[0].active || bs[1].active)) {
+            const int n_act = (bs[0].active ? 1 : 0) + (bs[1].active ? 1 : 0);
+            const double dec_alone_row = dec_alone[n_act].have ? dec_alone[n_act].v : 0.0;   // ms per decoding row of a window, alone
+            const double dec_beside_row = dec_beside[n_act].have ? dec_beside[n_act].v : 0.0;
+            const double dec_eff = dec_alone_row > 0 && dec_beside_row > 0 ? dec_alone_row / dec_beside_row : 0.0;   // (unknown: not efficient)
+            const double rate = pf_alone.have && pf_alone.v > 0 ? pf_alone.v : 0.3;   // tokens per ms (300 tokens/s until a read is measured)
+            const double pf_eff = pf_alone.have && pf_beside.have && pf_alone.v > 0 ? pf_beside.v / pf_alone.v : 0.0;
+            const double read_ms = (double) (total - from) / rate;
+            const double est_total = len_ewma > 0 ? len_ewma : 256.0;
+            const double ms_tok = dec_alone_row * n_act;   // a window gives each decoding slot one token
+            std::vector<double> work;
+            for (const BSlot& bsl : bs)
+                if (bsl.active) {
+                    const double cap = (double) std::max<long long>(bsl.max_new - bsl.produced, 1);
+                    work.push_back(std::min(std::max(est_total - (double) bsl.produced, 16.0), cap) * ms_tok);
+                }
+            using RM = strata::program::ReadMode;
+            RM mode = strata::program::batch_read_mode(work, read_ms, dec_eff, pf_eff, g_batch_gate_pct);
+            if (mode != RM::kInterleave && (gate_skipped++ % 4) == 3) mode = RM::kInterleave;   // (the 'beside' measures are refreshed now and then)
+            std::fprintf(stderr, "ds4 batch: read policy: %s (decode %.0f%%, read %.0f%% of the alone speed, gate %d%%; read ~%.0f s alone, %d slots with ~%.0f tokens each left)\n",
+                         mode == RM::kInterleave ? "interleave" : mode == RM::kDecodeFirst ? "the slots first" : "the read first", 100.0 * dec_eff,
+                         100.0 * pf_eff, g_batch_gate_pct, read_ms / 1000.0, n_act, est_total);
+            if (mode == RM::kDecodeFirst) {   // the slots run on, whole windows, until they are done or the read has waited defer_pct of its own time
+                const double cap_ms = (double) g_batch_defer_pct / 100.0 * read_ms;
+                const double td = now_ms();
+                while ((bs[0].active || bs[1].active) && now_ms() - td < cap_ms) timed_window(false);
+                m.select_slot(req_state);   // (the windows selected the slots' states: the read's own again)
+                const bool still = bs[0].active || bs[1].active;
+                std::fprintf(stderr, "ds4 batch: the slots ran %.1f s before the read%s\n", (now_ms() - td) / 1000.0,
+                             still ? " (the cap: the read goes now, the slots wait)" : " (they are done)");
+                if (still) mode = RM::kReadFirst;
+            }
+            windows_between = mode == RM::kInterleave;
+            if (g_batch_quantum_ms > 0) {   // the piece a slot can wait for: what the prompt path reads in the quantum (whole 256s, at least 256)
+                const long long q = std::max<long long>(256, (long long) ((double) g_batch_quantum_ms * rate) / 256 * 256);
+                if ((size_t) q < unit) {
+                    quantum_unit = (size_t) q;
+                    std::fprintf(stderr, "ds4 batch: prompt pieces cut to %lld tokens (the %lld ms quantum at %.0f tok/s) while a slot decodes\n",
+                                 q, g_batch_quantum_ms, rate * 1000.0);
+                }
+            }
+        }
         // the BYIELD this read takes at a piece boundary: an admitted read its own slot's; a solo read (no slot decoding) a free slot
         // the server reserved for it (the part read is parked there, park_read)
         const auto take_slot = [&]() -> int {
@@ -1487,8 +1565,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             // (with the piece rule above: a tail of less than half a chunk joins the piece before it, so no piece is a short feed)
             const size_t rem = total - done;
-            size_t n = std::min<size_t>(unit, rem);
-            if (share_decode && rem - n < unit / 2) n = rem;
+            const size_t unit_now = quantum_unit > 0 && (bs[0].active || bs[1].active) ? quantum_unit : unit;
+            size_t n = std::min<size_t>(unit_now, rem);
+            if (share_decode && rem - n < unit_now / 2) n = rem;
+            const bool slots_piece = bs[0].active || bs[1].active;   // (the piece's read speed alone or beside: the measure below)
+            const double t_piece = now_ms();
             if (pin_at > done && pin_at < done + n) n = pin_at - done;
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
@@ -1499,6 +1580,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else
                 ok = fin ? m.feed_mark(r.ids.data() + done, (int) n, 1, 1, err)
                          : m.feed(r.ids.data() + done, (int) n, 0, err);
+            const double t_feed = now_ms() - t_piece;
+            if (ok && !slots_piece && t_feed > 0) pf_alone.add((double) n / t_feed);
             done += n;
             if (ok && pin_at != 0 && done == pin_at) m.checkpoint(3);
             if (ok && (done >= next_pp || done == total)) {
@@ -1518,8 +1601,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     yielded_slot = ys;
                     break;
                 }
-                if (bs[0].active || bs[1].active) {
-                    batch_window();
+                if (windows_between && (bs[0].active || bs[1].active)) {
+                    const double tw = timed_window(true);
+                    if (slots_piece && t_feed + tw > 0) pf_beside.add((double) n / (t_feed + tw));   // (the read's speed with the windows between its pieces)
                     m.select_slot(req_state);   // (the window selected the slots' states: the read's own again)
                 }
             }
@@ -2323,6 +2407,9 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--batch") batch_n = std::atoll(val("--batch").c_str());
         else if (a == "--batch-context") batch_context = std::atoll(val("--batch-context").c_str());
+        else if (a == "--batch-interleave-gate") g_batch_gate_pct = std::clamp(std::atoi(val("--batch-interleave-gate").c_str()), 0, 100);
+        else if (a == "--batch-defer-pct") g_batch_defer_pct = std::max(0, std::atoi(val("--batch-defer-pct").c_str()));
+        else if (a == "--batch-quantum-ms") g_batch_quantum_ms = std::max(0LL, std::atoll(val("--batch-quantum-ms").c_str()));
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());

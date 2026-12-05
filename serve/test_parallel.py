@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import (ByteTokenizer, Service, StrataEngine, batch_context_args, engine_args, parallel_args,
+from serve.server import (ByteTokenizer, Service, StrataEngine, batch_context_args, batch_read_args, engine_args, parallel_args,
                           serve)
 from strata_cli import bench
 from strata_cli.client import Endpoint
@@ -247,6 +247,19 @@ class BatchContext(unittest.TestCase):
         self.assertEqual(batch_context_args({"parallel_context": 2048}, ["--batch", "4"]), [])   # not the Qwen engine here
         for bad in (0, -1, "big", True):
             self.assertEqual(batch_context_args({"arch": "deepseek41", "parallel_context": bad}, ["--batch", "2"]), [])
+
+    def test_read_policy_flags_reach_the_deepseek_engine(self):
+        ds = {"arch": "deepseek41", "parallel_interleave_gate": 0, "parallel_defer_pct": 150, "parallel_quantum_ms": 300}
+        self.assertEqual(batch_read_args(ds, ["--batch", "2"]),
+                         ["--batch-interleave-gate", "0", "--batch-defer-pct", "150", "--batch-quantum-ms", "300"])
+        self.assertEqual(batch_read_args({"arch": "deepseek41", "parallel_interleave_gate": 50}, ["--batch", "2"]),
+                         ["--batch-interleave-gate", "50"])                                       # only what is set
+        self.assertEqual(batch_read_args(ds, []), [])                                             # no slots: nothing to pass
+        self.assertEqual(batch_read_args(ds, ["--batch", "2", "--batch-defer-pct", "9"]),
+                         ["--batch-interleave-gate", "0", "--batch-quantum-ms", "300"])           # an explicit flag wins
+        self.assertEqual(batch_read_args({"parallel_interleave_gate": 50}, ["--batch", "2"]), [])  # not the DeepSeek engine
+        self.assertEqual(batch_read_args({"arch": "deepseek41", "parallel_interleave_gate": 101}, ["--batch", "2"]), [])
+        self.assertEqual(batch_read_args({"arch": "deepseek41", "parallel_quantum_ms": True}, ["--batch", "2"]), [])
 
     def test_a_waiter_too_long_for_a_slot_moves_nobody(self):
         e = StrataEngine.__new__(StrataEngine)
