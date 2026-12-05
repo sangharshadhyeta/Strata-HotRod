@@ -95,6 +95,21 @@ Design, what is not done (admission copy, lent arena), live tests: `BATCH-ds-sta
 |---|---|---|
 | 5 (decode beside a read, BYIELD) | prompt loop: one `batch_window()` between pieces, state reselected; BYIELD of the admission slot takes the queued line and ends the read (`YIELDED`, `DONE`, `BADM`), no pictures/held list | two requests: a long prompt into slot 0 while slot 1 decodes; each answer equal to its solo answer; with a `BYIELD 0` mid-read the read yields and then completes equal to its solo answer; flag unset: identical to stage 2 |
 
+## Stage 5 (what is left per slot): status
+
+No code in this step. Each item is either refused with its reason (table "Still refused or not started") or not started:
+
+| Item | Status | Why |
+|---|---|---|
+| penalties per slot | refused | Qwen disables them in batch (`verify.cpp:7297`); keep the refusal |
+| rollback per slot | refused | the brake is engine-wide (`tune.take_brake`, `ds4_model.cu` ~9159): a slot's flip would rewind the next control-line request |
+| per-slot drafter (DSpark: rings, taps, `ring_bak`) | **not started** | needs the drafter's per-state rings and taps swapped by `select_slot` and a per-row drafter pass; Qwen's is opt-in (`--batch-mtp`) |
+| stand-in learners (`DS4_STANDIN_LEARN` / `_BALANCE` / `DS4_SUBFIT`) | refused | Qwen runs them only in the serial loop (`generate.cpp:17627`, `17674`, `17721`) |
+| look-ahead learner (`STRATA_LA_LEARN`) | refused | its training pairs come from the previous step, which may be another slot's; per-slot pending state needed |
+| prompt chunk learner | done (commit 6) | own `/batch2` key |
+| kept conversations | off with a note | Qwen refuses session files under batch (`generate.cpp:13909`) |
+| `--batch-context` per-slot sizing and solo moves | unchanged | stage 2 behaviour |
+
 ## Traps
 
 * Qwen **copies** main -> slot at admission and back; DeepSeek does not. A request moved from solo to a slot reads
