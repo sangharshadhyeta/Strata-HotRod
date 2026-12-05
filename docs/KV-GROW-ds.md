@@ -180,3 +180,118 @@ Without the flag: no new line.
 3. Settling as Qwen does: `kvg_ensure` before each prompt, decode step and restore, `kvg_trim` after a short request, the
    `floor`, the `hold` for parked conversations, and the report lines.
 4. Only then a measured run at 131K and 262K against the card K/V and the report's slots.
+
+## Step 2 (built, compiled, NOT run): the K/V on VMM ranges, the expert arena gives chunks
+
+Status: the engine compiles (`strata-dsv41`, CUDA, build script, 0 errors). The CPU tests pass
+(`tests/dsv41/kvgrow_move_test.cpp`, `kvgrow_arith_test.cpp`). Nothing has run on a GPU: no engine start, no request, no
+8095. Every line below is untested on a card. The first live run decides whether this is right.
+
+### What it does (with `--kv-grow` only; without it the code paths are the old ones)
+
+- **K/V.** The main state's `Src::ckv[0]` and `Src::ik[0]` are VMM ranges (`KvgRng`), reserved at `cap x row` bytes, with
+  the start cells' rows mapped (`STRATA_KV_GROW_INIT`, default 4096; the flag set has no such option). The load loop: `ds4_model.cu:4043` (ckv) and `:4048` (ik), the
+  allocator `kvg_src_alloc` at `:6230`. The rest of the K/V is never allocated until a grow maps it.
+- **Quiet points.** `kvg_ensure(cells)` runs before `Model::step` (`ds4_model.cu:18145`), `Model::feed` (`:18155`),
+  `draft` (`:18216`), `verify` (`:18221`) and `slot_load` (`:18247`). It maps the rows of the cells asked for (clamped to the
+  context), rounded up to `--kv-grow-step` (8192). `kvg_trim_end` runs at `Model::request_end` (`:18255`): the K/V keeps the
+  position (at least the start) and gives the rest back. `STRATA_KV_GROW_HOLD=1` keeps it.
+- **Quiesce** (`kvg_quiesce`, `:6261`): `ring_drain(true)` if the ring is on, `lend_reclaim()` if the lend arena is on, wait
+  until `sw_inflight == 0` (10 s limit, then refuse), `cudaDeviceSynchronize` on every device.
+- **Grow** (`kvg_resize`, `:6474`, with the arena on): the layers' kept slots drop to the cut (the arena's top chunks);
+  per layer `plan_cut` (`src/dsv41/ds4_kvgrow_move.hpp`) decides: the hottest removed expert moves into a free kept slot,
+  else into the slot of a colder kept expert (that one leaves), else it leaves; the spare slot is kept empty. Evictions
+  (`kvg_evict`, `:6315`): the slot's blob goes to host parts (the swap-out path's conversion, `blob_to_part`), or for a
+  file-backed pack the expert's parts are its file's. Moves (`kvg_move`, `:6350`): device to device. Then the top chunks
+  are unmapped into a pool and mapped into the K/V ranges. Refused before any change if the kept slots would fall below
+  `--kv-grow-floor` (128).
+- **Trim** (`kvg_resize`): the K/V unmaps the chunks above the need into the pool; the arena maps them back from the pool;
+  the layers' slots return (`kvg_fill`, `:6368`: the hottest non-resident experts whose table entry is zero fill the new
+  empty slots; host parts are freed to `kvg_free_areas`).
+- **Without the arena** (`kvg_on` false: no arena, GGUF in-place experts, or the cache off), the K/V grows from new memory
+  and gives chunks back to the driver. The arena does nothing then.
+- **Cross-swap and slot share** (`DS4_CROSS_SWAP`, `DS4_SLOT_SHARE`) are off while `kvg_on`: their slots are other layers'
+  arena slots (`store_watch`, `xs_cross_req` / `xs_share_req`, `ds4_model.cu:11467-11468`). Both are default-on features,
+  so with `--kv-grow` they are off; the start line does not say so, this note does.
+- **Check** `STRATA_KV_GROW_CHECK=1` (`kvg_check_tables`, `:6425`): after every grow and trim, every device table entry of
+  the arena is read back; an entry that points into an unmapped arena chunk, an arena entry that is not its slot, or a
+  resident expert without its slot's address prints `ds4 kv-grow CHECK FAILED` (the run goes on; `kvg_check_failed` is set).
+  A clean change prints `CHECK ok`.
+
+### Gate
+
+| Condition | K/V on VMM (grow maps) | Arena gives chunks (`kvg_on`) |
+|---|---|---|
+| `--kv-grow` (or `STRATA_KV_GROW=1`) | required | required |
+| one GPU | required (`devs.size() == 1`) | required |
+| `--batch` 0 | required (batch slots keep their own K/V) | required |
+| K/V in RAM (`STRATA_KV_HOST`) | off (nothing on the card to give) | off |
+| VMM on the card | required (`vmm_available()`) | required |
+| expert cache on | not needed | required (the spare slot and the swaps) |
+| GGUF in-place experts (`kFmtMXFP4`) | not needed | off (their slots are read through the file by another path, not changed here) |
+| arena exists | not needed | required (no device-0 expert = no arena) |
+
+Two GPUs: the whole K/V stays as before (the arena is device 0's; a second device's K/V and experts are not changed). The
+start line says which reason applies: `ds4: kv-grow: off, the K/V is whole (...)` or `ds4: kv-grow: the K/V maps ...; a
+grow takes ...` or `... a grow takes new chunks: the arena gives none (...)`.
+
+### Consumers of an expert slot's pointer (checked; file:line in `src/dsv41/ds4_model.cu`, lines as built)
+
+An evicted slot's address is read or written by these, in this order of risk:
+
+1. **Device table `vram_tab`** (the routing and the kernels read it on the card):
+   - written by evict, move and fill: `kvg_put` `:6287`;
+   - route readers: `route_publish(... l.vram_tab ...)` `:17569`; the masked pick `route_mask_of` `:5332`;
+   - cache swaps: `:12048-12049`, `:11803`; ring: `:12478`, `:12498`, `:12645`; lend: `:13304`, `:13334`; placement `:8453`.
+   All changes are made at a quiet point (after `kvg_quiesce`), so no kernel runs against a half-written table.
+2. **Host parts** (`l.hh`, `l.host`) of a non-resident expert: written by `kvg_evict` `:6315-6345` and freed by `kvg_fill`
+   `:6368`; read by the cache's swap-in `parts_to_blob(l, l.hh[sw.in], ...)` `:11060`, `:11163` and by the host lane.
+3. **Views** `l.vm[e]` (MXFP4 / nm==1 kernels): set by `set_vm` `:7952` (callers `:8444`, `:11797`, `:12027`, `kvg_move`
+   `:6362`, `kvg_fill` `:6391`); cleared by `kvg_evict` `:6342`; read by the routed path `layer_ffn` `:17829`, `:17840`.
+4. **`slot_addr`** `:2756` (the one place a slot index becomes an address): the cache's copies `:11065`, `:11068`,
+   `:11122`, `:11200`, `:11211`, `:11226`, `:11237`; ring and lend values `:12587`, `:12613`. All run only in the cache
+   thread between quiet points.
+5. **Direct `vram_base` + slot offset**: flow `flow_layer` `:7595`; step's `run_set` `:15583`, `:15586` (it reads slots
+   `< n_slots` at call time, so a shrunk count is respected); load-time copies `:8381`, `:8509`, `:8919`; group swap
+   copies `:11083`, `:11091`, `:11127`; the kvg copies `:6325`, `:6355`, `:6379`.
+6. **`card_n`** (the buckets of the stand-ins and the cache): `:6090`, `:6139`; changed by `kvg_evict` `:6344`, `kvg_fill`
+   `:6392`, and the ring and lend paths `:12015`, `:12538`, `:12593`, `:12617`, `:13292`, `:13336`.
+7. **Spare and counts**: `spare_vram`, `n_slots`, `n_vram` set by the grow (`:6538`, `:6612`); read by placement's spare
+   rule `:8352`, `:8355`, the host-part sizing `:8423`, `:8436`, the cache's spare `:11270`, `:12075`, `:12123`.
+8. **Virtual slot map** `vs_pin` (the prompt chunks' slot-or-host index): recomputed from `slot` and `n_slots` at `:15607`.
+9. **Cross-swap `xptr`** `:11728-11776`: gated off with the flag (see above).
+10. **Lend arena** and **ring buffer**: separate allocations (`lend_base`, `ring_buf`); they hold copies, not expert slots,
+    so no pointer into the expert arena. Their table entries are set only for non-resident experts (the refill skips any
+    expert whose table entry is non-zero, so a ring or lend copy is never overwritten).
+11. **GGUF debug dump** `:17137` (`DS4_DBG_SLOTS`, GGUF only): off with the flag.
+
+### Log lines
+
+- `ds4: kv-grow: the K/V maps N of M cells in K VMM ranges (start S, step T); <arena note or no-arena reason>` (at load).
+- `ds4: kv-grow: K/V grown|trimmed to C cells (n chunks from the arena|from new memory); experts evicted E, moved V, refilled R; arena A of B chunks`.
+- `ds4 kv-grow CHECK ok (grow|trim)` or `ds4 kv-grow CHECK FAILED (...)` with up to 8 entries named.
+- Errors: `ds4: kv-grow: ...` (the feed or step returns an error; the request is refused).
+
+### Live tests, in order of risk (none run)
+
+1. **Kernels reading past the mapped rows.** The K/V is mapped only up to the cells asked for (rounded up to 8192). A kernel
+   that reads a row beyond that (a full-cap scan, a prefetch) would fault. The first run with `--kv-grow` at a long context
+   must complete without an illegal-address error; `compute-sanitizer` on a short run is the check.
+2. **Evict, move and refill correctness.** A decode with `STRATA_KV_GROW_CHECK=1` at a 262K context: grows, the CHECK lines,
+   and the output equal to a run without the flag for the same prompt (greedy).
+3. **The trim and refill cycle** across requests (two requests, the second after a trim): the arena's refill and the
+   `card_n` must return to the start counts.
+4. **The quiesce** with ring and lend on (the serving configuration): no hang, the 10 s limit not hit.
+5. **The cache's swaps after a grow**: the swap counters keep moving, no `BYTE MISMATCH` (`DS4_CHECK_SWAPS=1`).
+6. **Speed**: only after 1-5 pass; the gain at 32K is about 5 slots (see the table above), so a speed claim needs 131K and 262K.
+
+### Left out, with the reason
+
+- **Qwen's `hold` option for parked conversations** (only the env default is built): a parked conversation's K/V is
+  trimmed at its request's end like any other; `STRATA_KV_GROW_HOLD=1` keeps it whole. Not tested with `slot_save`/`slot_load`
+  across a trim.
+- **Batch slots** (`--batch`): their K/V is not grown (the gate). **Two GPUs**: not grown (the gate).
+- **Stand-in and cache learning after a refill**: the learners read `heat` and `card_n`; the refill keeps `heat` and
+  recomputes `card_n` by the same counts, but no learner was run after a grow.
+- **Performance**: no measurement (no run was allowed).
+- **Qwen's chunk-learner and KV-refresh items** (queued elsewhere): not part of this change.

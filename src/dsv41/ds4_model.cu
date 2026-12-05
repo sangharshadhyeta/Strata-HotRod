@@ -36,6 +36,7 @@
 #include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_kvgrow.hpp"     // --kv-grow: the K/V's sizing arithmetic and the expert arena's layout, docs/KV-GROW-ds.md
+#include "ds4_kvgrow_move.hpp"   // --kv-grow step 2: which expert slots stay, move or leave when the arena gives chunks to the K/V
 #include "strata/core/vmm.hpp"   // --kv-grow step 1: device 0's expert arrays in one VMM range (CUDA; src/core/vmm.cpp)
 #include <memory>
 #include "ds4_vision.cuh"
@@ -1078,6 +1079,11 @@ struct Layer {
     // the expert cache: one VRAM slot and one set of host parts kept free, so an expert can move in while the one it
     // replaces moves out; heat is how much each expert was used lately (the profile's share to start with)
     int n_slots = 0, spare_vram = -1;
+    // --kv-grow step 1/2: this member's array is in device 0's expert arena at arena_off (in_arena); n_slots_full is the layer's
+    // slot count at placement (the arena array's slots); a grow lowers n_slots, a trim raises it back (docs/KV-GROW-ds.md)
+    bool in_arena = false;
+    uint64_t arena_off = 0;
+    int n_slots_full = 0;
     // DS4_CROSS_SWAP (S6): slots that live in ANOTHER layer's arena.  A slot index s >= n_slots names xptr[s - n_slots], a device address
     // inside some layer's vram_base arena (nullptr: that entry is free).  Sized once, never resized (empty: the feature is off).
     std::vector<uint8_t*> xptr;
@@ -1698,6 +1704,24 @@ struct Model::Impl {
     // more rows per chunk, so short contexts keep them on the card.  kv_host_bytes: what went to RAM.
     int kv_host = -1;
     size_t kv_host_bytes = 0;
+    // --kv-grow step 2 (docs/KV-GROW-ds.md): the main state's K/V sources are VMM ranges mapped only as far as the cells in use.
+    // kvg_on: the expert arena gives its top chunks to the K/V and takes them back (off: the K/V grows from new chunks).
+    struct KvgRng {
+        strata::core::VmmRange r;   // one source's rows (Src::ckv[0] or Src::ik[0] of the main state), at the range's base
+        int ratio = 1;
+        uint64_t row = 0;
+        int64_t cap = 0;            // rows at --max-context
+    };
+    std::vector<std::unique_ptr<KvgRng>> kvg_rng;
+    std::vector<strata::core::VmmChunk> kvg_pool;   // physical chunks between the K/V and the arena (exactly the ones in transit)
+    bool kvg_on = false;
+    int64_t kvg_cells = 0;         // the cells the K/V maps now
+    int64_t kvg_arena_chunks = 0;  // the arena chunks mapped (always a prefix)
+    uint64_t kvg_arena_bytes = 0;
+    int64_t kvg_grows = 0, kvg_trims = 0, kvg_evicted = 0, kvg_moved = 0, kvg_refilled = 0;
+    bool kvg_check = false, kvg_check_failed = false;
+    bool kvg_hold = false;         // STRATA_KV_GROW_HOLD=1: keep the K/V at the request's end (default: trim to the position)
+    std::vector<std::array<uint8_t*, 4>> kvg_free_areas;   // host part areas of refilled experts, free for the next eviction
     // STRATA_ROUTE_BUDGET_AUTO (on with the stand-ins and their re-check; 0: off): the budget searches itself by measured speed under the
     // flips (ds4_standin_tune.hpp: Strata-HotRod's interleaved A/B, the learned clean ceiling, the per-request brake, k from the re-checks),
     // kept in <pack>/standin-tune.txt.  tune_b: the budget the device block holds (written before each decode token when it changes);
@@ -2660,6 +2684,10 @@ struct Model::Impl {
             if (ram_pinned) (void) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
+        if (!devs.empty()) cudaSetDevice(devs[0].id);
+        kvg_rng.clear();   // (--kv-grow step 2: the K/V ranges are unmapped and freed while device 0 is current, and the chunks in transit)
+        for (strata::core::VmmChunk h : kvg_pool) strata::core::vmm_chunk_free(h);
+        kvg_pool.clear();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             d.xvmm.reset();   // (--kv-grow: the expert arena's chunks unmapped and freed while this device is current)
@@ -4005,15 +4033,19 @@ struct Model::Impl {
                     const char* v = std::getenv("STRATA_KV_HOST");
                     kv_host = v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : (o.max_context > 131072 ? 1 : 0);
                 }
+                // --kv-grow step 2 (docs/KV-GROW-ds.md): the main state's K/V rows in VMM ranges, mapped for the start cells only.
+                // Off with the K/V in RAM, with batch slots, and with more than one device; then the old whole allocation.
+                const bool kvg_kv = o.kv_grow && devs.size() == 1 && o.batch == 0 && kv_host == 0 && strata::core::vmm_available();
                 if (s.ckv[di] != nullptr) {
                     if (kv_host == 1) {
                         if (!hmap(s.ckv[di], (size_t) s.cap * ckv_rb(), err)) return false;
                         kv_host_bytes += (size_t) s.cap * ckv_rb();
-                    } else if (!dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) {
+                    } else if (kvg_kv ? !kvg_src_alloc(s, s.ckv[di], ckv_rb(), d, err) : !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) {
                         return false;
                     }
                 }
-                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches)) {
+                if (s.ik[di] != nullptr &&
+                    !(kvg_kv ? kvg_src_alloc(s, s.ik[di], ik_rb(), d, err) : dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))) {
                     if (o.batch > 0) err += batch_mem_hint();
                     return false;
                 }
@@ -6141,10 +6173,482 @@ struct Model::Impl {
     // --kv-grow, REPORT ONLY (docs/KV-GROW-ds.md): what the main state's K/V costs on the card at --max-context, and what a start
     // at --kv-grow init cells (STRATA_KV_GROW_INIT) would return in expert slots of one blob.  The K/V is not grown: the line
     // says so.  Printed once at load, only with the flag; nothing else reads it.
+    // ------------------------------------------------------------------ --kv-grow step 2 (docs/KV-GROW-ds.md)
+    // The main state's K/V rows are VMM ranges (one per Src::ckv / Src::ik): the address is fixed and only the chunks the cells in
+    // use need are mapped. The chunks come from the expert arena's top (kvg_on) or from new memory. A change is made only at a quiet
+    // point (kvg_ensure before a feed / step / draft / verify / slot_load; kvg_trim at a request's end): nothing is in flight then,
+    // so the expert slots that lie in the chunks that leave can be read and their experts moved or evicted, and the chunks unmapped
+    // with no kernel reading them. Every change is listed in docs/KV-GROW-ds.md with the consumers of an evicted slot.
+
+    // why the K/V stays whole (for the start line)
+    std::string kvg_kv_why() const {
+        if (o.batch > 0) return "batch slots keep their own K/V";
+        if (devs.size() != 1) return "more than one GPU";
+        if (kv_host == 1) return "the K/V is in RAM (STRATA_KV_HOST)";
+        if (!strata::core::vmm_available()) return "no virtual memory on this card";
+        return "no K/V source on the card";
+    }
+
+    // the gate, once placement has made the arena (arena_base: null when no expert of device 0 is on the card)
+    void kvg_setup(const uint8_t* arena_base) {
+        if (!o.kv_grow) return;
+        {
+            const char* hv = std::getenv("STRATA_KV_GROW_HOLD");
+            kvg_hold = hv != nullptr && std::atoi(hv) != 0;
+            const char* cv = std::getenv("STRATA_KV_GROW_CHECK");
+            kvg_check = cv != nullptr && std::atoi(cv) == 1;
+        }
+        if (kvg_rng.empty()) {
+            std::fprintf(stderr, "ds4: kv-grow: off, the K/V is whole (%s)\n", kvg_kv_why().c_str());
+            return;
+        }
+        kvg_cells = strata::ds4::kvgrow::start_cells(o.kv_grow_init, o.max_context);
+        // the arena gives its top chunks only when every arena array can be read and written back: not with the cache off, and not
+        // with GGUF in-place experts (their slots are read from the file by another path, not built here)
+        std::string why;
+        if (arena_base == nullptr) why = "no expert of device 0 is on the card, so no arena";
+        else if (!o.expert_cache) why = "the expert cache is off";
+        else
+            for (const Layer& l : L)
+                if (l.n_slots_full > 0 && l.lay.fmt == gg::kFmtMXFP4) {
+                    why = "GGUF in-place experts";
+                    break;
+                }
+        if (why.empty()) {
+            kvg_on = true;
+            kvg_arena_chunks = devs[0].xvmm->chunks();
+        }
+        std::fprintf(stderr, "ds4: kv-grow: the K/V maps %lld of %lld cells in %zu VMM ranges (start %lld, step %lld); %s\n",
+                     (long long) kvg_cells, (long long) o.max_context, kvg_rng.size(), (long long) kvg_cells, (long long) o.kv_grow_step,
+                     kvg_on ? "a grow takes the expert arena's top chunks (the experts in them move or leave the card)"
+                            : ("a grow takes new chunks: the arena gives none (" + why + ")").c_str());
+    }
+
+    uint64_t kvg_gran() const { return strata::core::vmm_granularity(); }
+
+    // one main-state source as a VMM range: its address is fixed, its start-cells rows are mapped from new chunks
+    bool kvg_src_alloc(const Src& s, uint8_t*& ptr, uint64_t row, Dev& d, std::string& err) {
+        const uint64_t gran = kvg_gran();
+        auto k = std::make_unique<KvgRng>();
+        k->ratio = s.ratio;
+        k->row = row;
+        k->cap = s.cap;
+        if (gran == 0 || !k->r.reserve((uint64_t) s.cap * row)) {
+            err = "kv-grow: no address range for the K/V rows (" + std::to_string((s.cap * row) >> 20) + " MiB)";
+            return false;
+        }
+        const int64_t start = strata::ds4::kvgrow::start_cells(o.kv_grow_init, o.max_context);
+        const int64_t n = strata::ds4::kvgrow::chunks_for((uint64_t) strata::ds4::kvgrow::source_rows(start, s.ratio) * row, gran);
+        if (!k->r.map_range(0, n, [] { return strata::core::VmmChunk{0}; })) {
+            err = "kv-grow: the K/V rows of the start (" + std::to_string((n * gran) >> 20) + " MiB) do not fit";
+            return false;
+        }
+        d.caches += (size_t) (n * gran);
+        ptr = k->r.base();
+        kvg_rng.push_back(std::move(k));
+        return true;
+    }
+
+    // the physical chunk in transit (0: none, the range takes new memory)
+    strata::core::VmmChunk kvg_take() {
+        if (kvg_pool.empty()) return 0;
+        const strata::core::VmmChunk h = kvg_pool.back();
+        kvg_pool.pop_back();
+        return h;
+    }
+
+    // the quiet point: the cache's swaps are done, the ring and the lend arena are settled, and every stream is idle
+    bool kvg_quiesce(std::string& err) {
+        if (ring_on) ring_drain(true);
+        if (lend_on) lend_reclaim();
+        const double t0 = now_ms();
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(sw_mu);
+                if (sw_inflight == 0) break;
+            }
+            if (now_ms() - t0 > 10000.0) {
+                err = "kv-grow: the expert cache's swaps did not finish in 10 s; nothing changed";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (const Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        return true;
+    }
+
+    // the device table entry of expert e in member m (0: not resident / a ring or lend copy's address is written by its owner)
+    bool kvg_put(const Layer& l, int m, int64_t e, unsigned long long v, std::string& err) {
+        const Layer& x = member(l, m);
+        cudaSetDevice(devs[(size_t) x.dev].id);
+        if (cudaMemcpy(x.vram_tab + e, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "kv-grow: a table entry's copy failed (layer " + std::to_string(l.il) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    // host part areas (NH parts of hl.bytes each): from the free list, else new per node
+    bool kvg_areas(size_t bytes, std::array<uint8_t*, 4>& parts, std::string& err) {
+        if (!kvg_free_areas.empty()) {
+            parts = kvg_free_areas.back();
+            kvg_free_areas.pop_back();
+            return true;
+        }
+        for (int X = 0; X < NH; ++X) {
+            void* mm = node_map(bytes, X, NH);
+            if (mm == nullptr) {
+                err = "kv-grow: host memory for an evicted expert (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ") failed";
+                return false;
+            }
+            host_maps.emplace_back(mm, bytes);
+            parts[(size_t) X] = (uint8_t*) mm;
+        }
+        return true;
+    }
+
+    // an expert leaves its slot for the CPU lane: its slot's blob goes to host parts (the same path as a swap-out); a file-backed
+    // expert's parts are its file's, and nothing is copied
+    bool kvg_evict(Layer& l, int64_t e, int s, std::string& err) {
+        const int ei = (int) e;
+        std::array<uint8_t*, 4> parts{nullptr, nullptr, nullptr, nullptr};
+        if (!file_experts) {
+            std::vector<uint8_t> stage((size_t) l.blob);
+            for (int m = 0; m < l.nm; ++m) {
+                const Layer& x = member(l, m);
+                const size_t u = unit(x);
+                std::vector<uint8_t> half(u);
+                cudaSetDevice(devs[(size_t) x.dev].id);
+                if (cudaMemcpy(half.data(), x.vram_base + (size_t) s * u, u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "kv-grow: copying expert " + std::to_string(e) + " out of layer " + std::to_string(l.il) + " failed";
+                    return false;
+                }
+                if (l.nm == 1) std::memcpy(stage.data(), half.data(), u);
+                else half_to_blob(l, half.data(), m, stage.data());
+            }
+            if (!kvg_areas(l.hl.bytes, parts, err)) return false;
+            for (int X = 0; X < NH; ++X) blob_to_part(l, stage.data(), X, parts[(size_t) X]);
+        } else {
+            parts[0] = file_part(l, ei);
+        }
+        l.hh[(size_t) ei] = parts;
+        l.host[(size_t) ei] = parts[0];
+        for (int m = 0; m < l.nm; ++m)
+            if (!kvg_put(l, m, e, 0ull, err)) return false;
+        if (l.nm == 1 && !l.vm.empty())
+            for (int r = 0; r < 3; ++r) l.vm[(size_t) ei][(size_t) r] = x3::Mat{};
+        l.slot[(size_t) ei] = -1;
+        card_n[(size_t) l.il] -= 1;
+        ++kvg_evicted;
+        return true;
+    }
+
+    // an expert moves from slot `from` to the kept slot `to` of the same layer (device to device, every member's part)
+    bool kvg_move(Layer& l, int64_t e, int from, int to, std::string& err) {
+        for (int m = 0; m < l.nm; ++m) {
+            Layer& x = member(l, m);
+            const size_t u = unit(x);
+            cudaSetDevice(devs[(size_t) x.dev].id);
+            if (cudaMemcpy(x.vram_base + (size_t) to * u, x.vram_base + (size_t) from * u, u, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                err = "kv-grow: moving expert " + std::to_string(e) + " in layer " + std::to_string(l.il) + " failed";
+                return false;
+            }
+            if (!kvg_put(l, m, e, (unsigned long long) (x.vram_base + (size_t) to * u), err)) return false;
+        }
+        l.slot[(size_t) e] = to;
+        if (l.nm == 1) set_vm(l, (int) e, to);
+        ++kvg_moved;
+        return true;
+    }
+
+    // a non-resident expert takes empty slot s: its host parts (or its file's) go to the card, the host area is freed for reuse
+    bool kvg_fill(Layer& l, int64_t e, int s, std::string& err) {
+        const int ei = (int) e;
+        std::vector<uint8_t> stage((size_t) l.blob);
+        parts_to_blob(l, l.hh[(size_t) ei], stage.data());
+        for (int m = 0; m < l.nm; ++m) {
+            Layer& x = member(l, m);
+            const size_t u = unit(x);
+            std::vector<uint8_t> half(u);
+            if (l.nm == 1) std::memcpy(half.data(), stage.data(), u);
+            else blob_to_half(l, stage.data(), m, half.data());
+            cudaSetDevice(devs[(size_t) x.dev].id);
+            if (cudaMemcpy(x.vram_base + (size_t) s * u, half.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "kv-grow: copying expert " + std::to_string(e) + " into layer " + std::to_string(l.il) + " failed";
+                return false;
+            }
+            if (!kvg_put(l, m, e, (unsigned long long) (x.vram_base + (size_t) s * u), err)) return false;
+        }
+        if (!file_experts) {
+            kvg_free_areas.push_back(l.hh[(size_t) ei]);
+            l.hh[(size_t) ei] = {nullptr, nullptr, nullptr, nullptr};
+        }
+        l.host[(size_t) ei] = nullptr;
+        l.slot[(size_t) ei] = s;
+        if (l.nm == 1) set_vm(l, ei, s);
+        card_n[(size_t) l.il] += 1;
+        ++kvg_refilled;
+        return true;
+    }
+
+    // the layer's kept slot count when the arena's cut is `cut` (bytes from the arena's start): the least over its members' arrays
+    int kvg_cap(const Layer& l, uint64_t cut) const {
+        int64_t cap = l.n_slots_full;
+        for (int m = 0; m < l.nm; ++m) {
+            const Layer& x = member(l, m);
+            cap = std::min<int64_t>(cap, x.in_arena ? strata::ds4::kvgrow::slots_below(cut, x.arena_off, unit(x), l.n_slots_full) : 0);
+        }
+        return (int) cap;
+    }
+
+    // the layer's spare rule, as at placement
+    bool kvg_want_spare(const Layer& l, int cap) const { return o.expert_cache && cap >= 2 && cap < l.n_exp; }
+
+    // the experts that may be filled from the host now: not resident, not held by the ring or the lend arena (their table entry set)
+    std::vector<int64_t> kvg_candidates(const Layer& l) {
+        std::vector<int64_t> c;
+        std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
+        const Layer& x0 = member(l, 0);
+        cudaSetDevice(devs[(size_t) x0.dev].id);
+        if (cudaMemcpy(tab.data(), x0.vram_tab, tab.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess) return c;
+        for (int e = 0; e < l.n_exp; ++e)
+            if (l.slot[(size_t) e] < 0 && tab[(size_t) e] == 0 && (file_experts || l.hh[(size_t) e][0] != nullptr)) c.push_back(e);
+        std::stable_sort(c.begin(), c.end(), [&](int64_t a, int64_t b) { return l.heat[(size_t) a] > l.heat[(size_t) b]; });
+        return c;
+    }
+
+    // a check of --kv-grow (STRATA_KV_GROW_CHECK=1): no table entry of the arena may point into an unmapped chunk, and every
+    // resident expert's entry must be its slot. Says so loudly; the run goes on (the log is the test)
+    void kvg_check_tables(const char* when) {
+        if (!kvg_check || !kvg_on) return;
+        const uint64_t gran = kvg_gran();
+        uint8_t* base = devs[0].xvmm->base();
+        int64_t bad = 0;
+        auto say = [&](const char* what, const Layer& l, int64_t e, uint64_t v) {
+            if (bad++ < 8)
+                std::fprintf(stderr, "ds4 kv-grow CHECK (%s): layer %d expert %lld: %s (entry %llx)\n", when, l.il, (long long) e, what,
+                             (unsigned long long) v);
+        };
+        for (Layer& l : L) {
+            if (l.n_slots_full <= 0) continue;
+            for (int m = 0; m < l.nm; ++m) {
+                const Layer& x = member(l, m);
+                if (!x.in_arena) continue;
+                std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
+                cudaSetDevice(devs[(size_t) x.dev].id);
+                if (cudaMemcpy(tab.data(), x.vram_tab, tab.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    ++bad;
+                    continue;
+                }
+                const size_t u = unit(x);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const uint64_t v = tab[(size_t) e];
+                    const int s = l.slot[(size_t) e];
+                    if (v != 0 && v >= (uint64_t) (uintptr_t) base && v < (uint64_t) (uintptr_t) base + kvg_arena_bytes) {
+                        const uint64_t off = v - (uint64_t) (uintptr_t) base;
+                        const int64_t c0 = (int64_t) (off / gran), c1 = (int64_t) ((off + u - 1) / gran);
+                        if (c0 >= kvg_arena_chunks || c1 >= kvg_arena_chunks || !devs[0].xvmm->mapped(c0) || !devs[0].xvmm->mapped(c1))
+                            say("points into an unmapped arena chunk", l, e, v);
+                        else if (m == 0 && (s < 0 || s >= l.n_slots || off != x.arena_off + (uint64_t) s * u))
+                            say("an arena entry that is not its slot", l, e, v);
+                    } else if (m == 0 && s >= 0 && s < l.n_slots && v != (uint64_t) (uintptr_t) (x.vram_base + (size_t) s * u)) {
+                        say("a resident expert without its slot's address", l, e, v);
+                    }
+                }
+            }
+        }
+        if (bad > 0) {
+            kvg_check_failed = true;
+            std::fprintf(stderr, "ds4 kv-grow CHECK FAILED (%s): %lld table entries point into unmapped memory or not at their slots\n",
+                         when, (long long) bad);
+        } else {
+            std::fprintf(stderr, "ds4 kv-grow CHECK ok (%s): no table entry points into unmapped arena memory\n", when);
+        }
+    }
+
+    // the K/V to `target` cells. With kvg_on the arena gives its top chunks (a grow: the experts in them leave, the hotter ones
+    // move into kept slots first) or takes them back (a trim: the K/V gives its rows' chunks, then the experts refill the slots).
+    bool kvg_resize(int64_t target, std::string& err) {
+        const uint64_t gran = kvg_gran();
+        if (gran == 0) {
+            err = "kv-grow: no VMM granularity";
+            return false;
+        }
+        const size_t nr = kvg_rng.size();
+        std::vector<int64_t> need(nr), have(nr);
+        int64_t grow = 0, back = 0;
+        for (size_t i = 0; i < nr; ++i) {
+            const KvgRng& k = *kvg_rng[i];
+            need[i] = strata::ds4::kvgrow::chunks_for((uint64_t) strata::ds4::kvgrow::source_rows(target, k.ratio) * k.row, gran);
+            have[i] = k.r.mapped_count();
+            grow += std::max<int64_t>(0, need[i] - have[i]);
+            back += std::max<int64_t>(0, have[i] - need[i]);
+        }
+        if (grow == 0 && back == 0) {
+            kvg_cells = target;
+            return true;
+        }
+        if (grow > 0 && back > 0) {
+            err = "kv-grow: the K/V sources disagree on the direction of the change (a bug: nothing changed)";
+            return false;
+        }
+        const int64_t A = kvg_arena_chunks;
+        const int64_t A2 = !kvg_on ? A : (grow > 0 ? A - grow : A + back);
+        if (kvg_on && A2 < 1) {
+            err = "kv-grow: the expert arena has no room for " + std::to_string(grow) + " more chunks of K/V";
+            return false;
+        }
+        if (!kvg_quiesce(err)) return false;   // (the plan below reads the slots as they are now)
+
+        if (kvg_on && grow > 0) {
+            // the cut moves down: the layers' slots above it leave (their experts move or go to the CPU lane) while the chunks are mapped
+            const uint64_t cut = (uint64_t) A2 * gran;
+            std::vector<std::pair<Layer*, int>> cuts;
+            int64_t kept = 0;
+            for (Layer& l : L) {
+                if (l.n_slots_full <= 0 || !l.in_arena) continue;
+                const int cap = std::min(kvg_cap(l, cut), l.n_slots);
+                kept += cap;
+                if (cap < l.n_slots) cuts.emplace_back(&l, cap);
+            }
+            if (kept < o.kv_grow_floor) {
+                err = "kv-grow: the experts would drop to " + std::to_string(kept) + " slots, below the floor " + std::to_string(o.kv_grow_floor) + "; nothing changed";
+                return false;
+            }
+            for (auto& cc : cuts) {
+                Layer& l = *cc.first;
+                std::vector<int64_t> occ((size_t) l.n_slots, -1);
+                std::vector<float> heat((size_t) l.n_slots, 0.0f);
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int s = l.slot[(size_t) e];
+                    if (s >= 0 && s < l.n_slots) {
+                        occ[(size_t) s] = e;
+                        heat[(size_t) s] = l.heat[(size_t) e];
+                    }
+                }
+                const strata::ds4::kvgrow::CutPlan p = strata::ds4::kvgrow::plan_cut(l.n_slots, cc.second, occ, heat, kvg_want_spare(l, cc.second));
+                for (const auto& ev : p.evict)
+                    if (!kvg_evict(l, ev.expert, ev.slot, err)) return false;
+                for (const auto& mv : p.moves)
+                    if (!kvg_move(l, mv.expert, mv.from, mv.to, err)) return false;
+                l.n_slots = p.cap;
+                l.spare_vram = p.spare;
+                l.n_vram = p.cap - (p.spare >= 0 ? 1 : 0);
+            }
+            // the top chunks leave the arena for the K/V
+            for (int64_t i = A - 1; i >= A2; --i) {
+                const strata::core::VmmChunk h = devs[0].xvmm->unmap(i);
+                if (h == 0) {
+                    err = "kv-grow: unmapping arena chunk " + std::to_string(i) + " failed (the K/V did not grow)";
+                    return false;
+                }
+                kvg_pool.push_back(h);
+            }
+            kvg_arena_chunks = A2;
+        } else if (kvg_on && back > 0) {
+            // the K/V gives its rows' chunks back to the pool first (a trim), then the arena takes them
+            for (size_t i = 0; i < nr; ++i) {
+                strata::core::VmmRange& r = kvg_rng[i]->r;
+                for (int64_t j = have[i] - 1; j >= need[i]; --j) {
+                    const strata::core::VmmChunk h = r.unmap(j);
+                    if (h != 0) kvg_pool.push_back(h);
+                }
+            }
+            if (!devs[0].xvmm->map_range(A, A2, [this] { return kvg_take(); })) {
+                err = "kv-grow: mapping the chunks back into the expert arena failed (out of memory); the K/V stays smaller";
+                kvg_check_failed = true;
+                return false;
+            }
+            kvg_arena_chunks = A2;
+        }
+
+        if (!kvg_on) {   // no arena: the K/V takes new chunks, or gives them back to the driver
+            for (size_t i = 0; i < nr; ++i) {
+                strata::core::VmmRange& r = kvg_rng[i]->r;
+                if (need[i] > have[i] && !r.map_range(0, need[i], [this] { return kvg_take(); })) {
+                    err = "kv-grow: mapping K/V chunks failed (out of memory); the K/V stays at " + std::to_string(kvg_cells) + " cells";
+                    return false;
+                }
+                for (int64_t j = have[i] - 1; need[i] < have[i] && j >= need[i]; --j) {
+                    const strata::core::VmmChunk h = r.unmap(j);
+                    if (h != 0) strata::core::vmm_chunk_free(h);
+                }
+            }
+        } else if (grow > 0) {
+            for (size_t i = 0; i < nr; ++i) {
+                strata::core::VmmRange& r = kvg_rng[i]->r;
+                if (need[i] > have[i] && !r.map_range(0, need[i], [this] { return kvg_take(); })) {
+                    err = "kv-grow: mapping the K/V chunks failed (out of memory); the K/V stays at " + std::to_string(kvg_cells) + " cells";
+                    kvg_check_failed = true;
+                    return false;
+                }
+            }
+        }
+        if (!kvg_pool.empty()) {   // (every chunk in transit went where it was counted: a non-empty pool is a bug)
+            err = "kv-grow: " + std::to_string(kvg_pool.size()) + " chunks left in transit (a bug)";
+            kvg_check_failed = true;
+            return false;
+        }
+        if (kvg_on && back > 0) {   // the trim's refills: the arena's slots above the old cut, the hottest candidates first
+            const uint64_t cut = (uint64_t) A2 * gran;
+            for (Layer& l : L) {
+                if (l.n_slots_full <= 0 || !l.in_arena) continue;
+                const int cap = kvg_cap(l, cut);
+                if (cap <= l.n_slots) continue;
+                const std::vector<int64_t> cand = kvg_candidates(l);
+                std::vector<int64_t> occ((size_t) cap, -1);
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < cap) occ[(size_t) l.slot[(size_t) e]] = e;
+                std::vector<int64_t> ids;
+                for (int64_t e : cand) ids.push_back(e);
+                const int old_spare = l.spare_vram;
+                const strata::ds4::kvgrow::ExpandPlan p = strata::ds4::kvgrow::plan_expand(cap, occ, old_spare, kvg_want_spare(l, cap), ids);
+                for (const auto& f : p.fills)
+                    if (!kvg_fill(l, f.expert, f.to, err)) return false;
+                l.n_slots = cap;
+                l.spare_vram = p.spare;
+                l.n_vram = cap - (p.spare >= 0 ? 1 : 0);
+            }
+        }
+        kvg_cells = target;
+        if (grow > 0) ++kvg_grows;
+        if (back > 0) ++kvg_trims;
+        std::fprintf(stderr, "ds4: kv-grow: K/V %s to %lld cells (%lld chunks %s); experts evicted %lld, moved %lld, refilled %lld; arena %lld of %lld chunks\n",
+                     grow > 0 ? "grown" : "trimmed", (long long) target, (long long) (grow > 0 ? grow : back),
+                     kvg_on ? "from the arena" : "from new memory", (long long) kvg_evicted, (long long) kvg_moved, (long long) kvg_refilled,
+                     (long long) kvg_arena_chunks, kvg_on ? (long long) devs[0].xvmm->chunks() : 0LL);
+        kvg_check_tables(grow > 0 ? "grow" : "trim");
+        return true;
+    }
+
+    // a feed / step / draft / verify / slot_load writes positions up to `cells`: the K/V must map them first
+    // (cells past the context are clamped: the rows beyond it are never written, and a draft near the end asks for them)
+    bool kvg_ensure(int64_t cells, std::string& err) {
+        if (kvg_rng.empty()) return true;
+        cells = std::min<int64_t>(cells, o.max_context);
+        if (cells <= kvg_cells) return true;
+        const int64_t want = strata::ds4::kvgrow::target_cells(cells, o.kv_grow_step, o.max_context);
+        if (want <= kvg_cells) return true;
+        return kvg_resize(want, err);
+    }
+
+    // a request's end: the K/V keeps the position (rounded up to a step, at least the start); the chunks go back to the arena
+    void kvg_trim_end() {
+        if (kvg_rng.empty() || kvg_hold) return;
+        const int64_t start = strata::ds4::kvgrow::start_cells(o.kv_grow_init, o.max_context);
+        const int64_t keep = std::max<int64_t>(start, strata::ds4::kvgrow::target_cells(conv.pos, o.kv_grow_step, o.max_context));
+        if (keep >= kvg_cells) return;
+        std::string err;
+        if (!kvg_resize(keep, err)) std::fprintf(stderr, "ds4: %s\n", err.c_str());
+    }
+
     void kv_grow_report() const {
         if (!o.kv_grow) return;
         if (kv_host == 1) {
-            std::fprintf(stderr, "ds4: kv-grow (report only): the K/V is in RAM (STRATA_KV_HOST): nothing on the card to return\n");
+            std::fprintf(stderr, "ds4: kv-grow: the K/V is in RAM (STRATA_KV_HOST): nothing on the card to give back\n");
             return;
         }
         std::vector<strata::ds4::kvgrow::Source> ss;
@@ -6161,9 +6665,9 @@ struct Model::Impl {
         for (const Layer& l : L)
             if (l.n_exp > 0 && l.blob > 0) { slot = (uint64_t) l.blob; break; }
         const strata::ds4::kvgrow::Plan p = strata::ds4::kvgrow::plan(o.max_context, o.kv_grow_init, ss, slot);
-        std::fprintf(stderr, "ds4: kv-grow (report only): the card's K/V at %lld cells is %.1f MB in %zu sources; a start at %lld cells "
-                             "(step %lld, floor %lld, not used yet) would hold %.1f MB and return %.1f MB = %lld expert slots of %.1f MB. "
-                             "Growing is not built: the K/V stays whole on the card\n",
+        std::fprintf(stderr, "ds4: kv-grow: the card's K/V at %lld cells is %.1f MB in %zu sources; a start at %lld cells "
+                             "(step %lld, floor %lld) holds %.1f MB and returns %.1f MB = %lld expert slots of %.1f MB "
+                             "(the start line below says what is mapped)\n",
                      (long long) p.max_context, (double) p.whole / 1e6, ss.size(), (long long) p.start,
                      (long long) o.kv_grow_step, (long long) o.kv_grow_floor, (double) p.at_start / 1e6, (double) p.back / 1e6,
                      (long long) p.slots_back, (double) p.slot_bytes / 1e6);
@@ -7812,6 +8316,7 @@ struct Model::Impl {
             }
             if (!arena_sz.empty()) {
                 const uint64_t arena_bytes = strata::ds4::kvgrow::arena_layout(arena_sz, arena_off);
+                kvg_arena_bytes = arena_bytes;
                 cudaSetDevice(devs[0].id);   // (the VMM calls act on the current device: device 0's)
                 if (strata::core::vmm_available()) {
                     devs[0].xvmm = std::make_unique<strata::core::VmmRange>();
@@ -7849,6 +8354,7 @@ struct Model::Impl {
                 l.n_vram = l.n_slots;
                 l.spare_vram = -1;
             }
+            l.n_slots_full = l.n_slots;   // (--kv-grow: the arena array's slots; a grow lowers n_slots below it)
             for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) i]] = i;
             for (int m = 0; m < l.nm && l.n_slots > 0; ++m) {
                 Layer& x = member(l, m);
@@ -7860,6 +8366,8 @@ struct Model::Impl {
                         err = "internal: the expert arena's layout does not match layer " + std::to_string(l.il);
                         return false;
                     }
+                    x.in_arena = true;
+                    x.arena_off = arena_off[arena_k];
                     v = arena_base + arena_off[arena_k++];   // (not in d.allocs: the arena is freed through d.xvmm)
                 } else {
                     if (cudaMalloc(&v, (size_t) l.n_slots * unit(x)) != cudaSuccess) {
@@ -7954,6 +8462,7 @@ struct Model::Impl {
                                  "the rest computed from RAM like the trunk's misses; %.2f GB more for the trunk's experts\n",
                          dsp_f, m0.n_vram, m0.n_exp, (double) m0.n_vram * ucount(m0) / 1e9, saved / 1e9);
         }
+        kvg_setup(arena_base);   // (--kv-grow step 2: the gate, the start line; the K/V was mapped for its start cells before this)
         return true;
     }
 
@@ -10954,8 +11463,9 @@ struct Model::Impl {
     // heat x factor; a cross-layer swap evicts a victim of ANOTHER layer and copies the candidate into the slot it left (that slot is then
     // named by the receiver's Layer::xptr, slot index n_slots + k - see slot_addr).  DS4_SLOT_SHARE=1 alone: the counters, the factors, the log
     // and the layout file (the next start gives the layers slots in proportion), no slot moves.  DS4_CROSS_SWAP=1: also the moves.
-    const bool xs_cross_req = env_f("DS4_CROSS_SWAP", 1.0f) != 0.0f;   // (default ON; =0 off; it refuses by itself where it cannot run: ring, lend, ...)
-    const bool xs_share_req = env_f("DS4_SLOT_SHARE", 1.0f) != 0.0f;   // (default ON; =0 off)
+    // (--kv-grow step 2: off while the arena gives chunks to the K/V: a cross-swap slot is another layer's arena slot, which a grow evicts)
+    const bool xs_cross_req = !kvg_on && env_f("DS4_CROSS_SWAP", 1.0f) != 0.0f;   // (default ON; =0 off; it refuses by itself where it cannot run: ring, lend, ...)
+    const bool xs_share_req = !kvg_on && env_f("DS4_SLOT_SHARE", 1.0f) != 0.0f;   // (default ON; =0 off)
     const bool xs_any = xs_cross_req || xs_share_req;
     const int xs_picks_real = std::max(1, (int) env_f("DS4_XS_PICKS", 4000.0f));      // a layer's factor is real after this many counted picks
     const float xs_budget_frac = env_f("DS4_XS_BUDGET", 0.10f);                       // the copies' share of a window's time
@@ -17631,7 +18141,10 @@ struct Model::Impl {
 Model::Model() : p_(new Impl) {}
 Model::~Model() = default;
 bool Model::load(const Options& o, std::string& err) { return p_->load(o, err); }
-bool Model::step(int token, bool logits, std::string& err) { return p_->step(token, logits, err); }
+bool Model::step(int token, bool logits, std::string& err) {
+    if (!p_->kvg_ensure(p_->conv.pos + 1, err)) return false;   // --kv-grow: the K/V maps this position first (docs/KV-GROW-ds.md)
+    return p_->step(token, logits, err);
+}
 bool Model::step_rows(const int* states, const int* tokens, int n, std::string& err) {
     return p_->step_rows(states, tokens, n, err);
 }
@@ -17639,6 +18152,7 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err) {
     Impl& p = *p_;
     p.pm.last = -1;
     p.halted = false;
+    if (!p.kvg_ensure(p.conv.pos + n, err)) return false;   // --kv-grow: the K/V maps the positions this feed writes (a quiet point)
     if (n >= 2) p.prompt_passes.fetch_add(1, std::memory_order_acq_rel);   // (DS4_RING_INFLIGHT=auto: a multi-token feed is a prompt's, not decode)
     if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "feed n %d chunk %d chunk_min %d\n", n, p.chunk, p.chunk_min);
     if (p.chunk > 0 && n >= p.chunk_min) {   // a long run - or one the flow could take, if it is the faster path here
@@ -17699,10 +18213,12 @@ int Model::draft_block() const { return p_->g.n_mtp > 0 ? p_->g.d_block : 0; }
 bool Model::gpus_are_gfx12() const { return p_->rdna4(); }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter) {
+    if (!p_->kvg_ensure(p_->conv.pos + 2 * kWin, err)) return false;   // --kv-grow: the drafter's positions (a block of at most kWin)
     return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter);
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err) {
+    if (!p_->kvg_ensure(p_->conv.pos + (int64_t) d.size() + 1, err)) return false;   // --kv-grow: the drafts' positions
     return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 int Model::batch_slots() const { return p_->o.batch; }
@@ -17728,12 +18244,16 @@ int Model::rollback_rewind(int64_t first_flip_pos, int64_t min_tag, int64_t& tag
     return p_->rollback_rewind(first_flip_pos, min_tag, tag, from_pos, to_pos, err);
 }
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
+    if (!p_->kvg_ensure(n_pos, err)) return false;   // --kv-grow: the restored rows are written up to n_pos
     return p_->slot_load(data, bytes, n_pos, err);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::save_profile() const { p_->save_profile(); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
-void Model::request_end(int64_t generated) { p_->request_end(generated); }
+void Model::request_end(int64_t generated) {
+    p_->request_end(generated);
+    p_->kvg_trim_end();   // --kv-grow: the K/V gives back the chunks above the position (a quiet point; default, STRATA_KV_GROW_HOLD=1 keeps them)
+}
 void Model::request_begin() { p_->request_begin(); }
 bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
 void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }

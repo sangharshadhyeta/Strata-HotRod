@@ -37,10 +37,10 @@ struct Options {
     // tokens a batch slot holds (--batch-context; 0: max_context, as the main one)
     int batch = 0;
     int64_t batch_context = 0;
-    // --kv-grow (docs/KV-GROW-ds.md): REPORT ONLY for now. The engine prints what the card's K/V costs at --max-context and what
-    // a start at kv_grow_init cells would return in expert slots; the K/V is not grown yet. Off unless asked (--kv-grow or
+    // --kv-grow (docs/KV-GROW-ds.md): the main state's K/V is mapped only as far as the cells in use (kv_grow_init at the start,
+    // kv_grow_step per grow), and its chunks come from / go back to the expert arena at quiet points. Off unless asked (--kv-grow or
     // STRATA_KV_GROW=1; --no-kv-grow or STRATA_KV_GROW=0). Qwen has it on by default (generate.cpp:715); DeepSeek keeps it opt-in.
-    // kv_grow_step / kv_grow_floor are the Qwen engine's names: parsed and printed, used once growing is built.
+    // kv_grow_floor: the fewest expert slots a grow may leave on the card.
     bool kv_grow = false;
     int64_t kv_grow_init = 4096, kv_grow_step = 8192, kv_grow_floor = 128;
     std::string profile;              // expert hit counts (read to place the hottest experts in VRAM, written back)
