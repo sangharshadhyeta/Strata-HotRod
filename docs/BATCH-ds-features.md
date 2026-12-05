@@ -152,6 +152,12 @@ Then the batch change, one commit each. Live runs are not done here (no GPU); th
   on its own state (`spec_turn`): its drafter's rings and caches are per state (the drafter's layers are trunk-like layers in `L`, swapped
   with the state), its drafts are verified on its own rows, and its tokens go out in order (held back under rollback). The round's
   counter and `cool` rule are the solo loop's. Logs: `ds4 batch: slot N: drafts A of O kept` (at the slot's end).
+* Bug found (live run with `--batch 2` and the drafter loaded: no `drafts` line ever): `cool` was set by a round without drafts and never
+  cleared, because the plain-step branch of `batch_window` did not reset it (the solo loop does: `cool = try_spec && off == 0`). A slot
+  whose first round offered no draft never drafted again, and the `drafts` line (printed only when a draft was offered) never came.
+  Fixed: a plain step clears `cool` (`src/dsv41/ds4_main.cpp`, `batch_window`). The stale "spec=1: no drafter runs in batch" message
+  is removed. Not run live: whether a round offers drafts at all on a slot's state (the drafter's context after a batch prompt read) is
+  unverified; the first live check is the `drafts` line at a slot's end.
 * Refused: `STRATA_BATCH_COMBINED=1` with the drafter loaded (`--dspark` on, the default). The combined window feeds its rows without
   the drafter's taps and seed (`tap` / `seed_drafter`), so a row run there would leave its state's drafter unseeded. Building the taps
   per row is the next step. Use `--dspark none` (or `--dspark off`) for the combined window meanwhile.

@@ -1180,6 +1180,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 spec_turn(b);
                 continue;
             }
+            // a round without drafts (cool) does one plain step, and drafting is tried again after it, as the solo loop's cool does
+            // (`cool = try_spec && off == 0`: false after a plain step). Without this reset cool stayed set, and a slot whose first round
+            // offered no draft never drafted again: no "drafts" line at its end.
+            sl.cool = false;
             std::string e;
             // this slot's own stand-in strictness, only for its step (the block is the engine's; the step reads it), then the engine's back
             const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
@@ -1275,10 +1279,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 continue;
             }
-            // spec=1 is accepted: --batch starts without the drafter (o.dspark is forced off, ds4_main.cpp start), so draft_block() is 0
-            // and the slot decodes one token a window, as the Qwen engine's batch windows do without --batch-mtp (said here, once a request)
-            if (r.spec > 0)
-                std::fprintf(stderr, "ds4 serve: --batch: spec=1 on this request: no drafter runs in batch, so it decodes one token a step\n");
+            // spec=1 / the engine's default: the slot drafts with the DSpark drafter when it is loaded (spec_turn, batch_window); the drafter
+            // is not forced off under --batch (the start line says it loads)
             m.select_slot(set);
             if (set != held_owner) {   // (the pictures follow their state: the running state's list goes back, this one's comes in)
                 held_of[held_owner] = std::move(held);
