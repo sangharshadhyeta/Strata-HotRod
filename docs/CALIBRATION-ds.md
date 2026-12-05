@@ -43,7 +43,8 @@ Setup runs this after an install, unless `--no-calibrate` or HIP (the Qwen rule)
 (they use `--no-start`; the tuning stops its own engine before the install returns). A run goes in this order.
 
 1. **Refusals (nothing starts).** A server on the config's port, or a DeepSeek engine already running, refuses. The
-   console line says so; the config does not change.
+   console line says so; the config does not change. A config is a DeepSeek one by its `arch` (setup writes
+   `deepseek41`); with no arch, by its pack's `ds4.txt`. Qwen's configs also carry `--pack`, so `--pack` alone is not it.
 2. **Training of the learners** (`train_learners`, `tools/calibrate_ds.py:522`). The pack's small learned files are
    copied to `<pack>/learned-before-calibration-<time>/` first; the copy is kept. One engine start with
    `STRATA_LA_LEARN=1` answers real prompts (one long prompt of 4096 tokens and two short questions, 256 tokens each)
