@@ -109,7 +109,7 @@ void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
-                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties, pictures or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
+                 "           [--batch 2 (--serve, one GPU: two requests decode in turn; no drafter, penalties or learners)] [--batch-context N (tokens a batch slot holds; the main one keeps --max-context)]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none|auto] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -139,6 +139,17 @@ struct Lines {
         l = q.front();
         q.pop_front();
         return true;
+    }
+    // --batch stage 4: a "BYIELD <slot>" line waiting in the queue is taken (the read of that slot gives way); the other lines stay
+    bool take_yield(int slot) {
+        std::lock_guard<std::mutex> lk(mu);
+        const std::string want = "BYIELD " + std::to_string(slot);
+        for (auto it = q.begin(); it != q.end(); ++it)
+            if (*it == want) {
+                q.erase(it);
+                return true;
+            }
+        return false;
     }
     bool ended() {
         std::lock_guard<std::mutex> lk(mu);
@@ -542,6 +553,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
     }
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
+    // --batch: the pictures a state holds belong to that state. `held` is the running state's list; the others wait in held_of
+    // (a slot's pictures are its own conversation's, so a request in another slot must not compare or clear them).
+    std::vector<Pic> held_of[strata::ds4::batch::kSets];
+    int held_owner = strata::ds4::batch::kMain;   // (the state `held` belongs to)
     SpanCache spans;
     const int img_tok = m.image_token();
     // CONVERSATION SLOTS: a request that does not continue the conversation in the model first sets that one aside
@@ -560,10 +575,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // shorter one is read again in about the time its slot would take).  Text only: a conversation that holds pictures
     // is not set aside, and a prompt with pictures takes none back.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
-    if (batched && std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0)
-        std::fprintf(stderr, "ds4 serve: --batch: STRATA_DS4_SLOT_KEEP is off (kept conversations are not supported with two slots; each slot keeps its own last one)\n");
-    const bool slot_keep = !batched &&
-        std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
+    // (--batch: a kept conversation is a state's own (slot_save / slot_load act on the selected state), so the set-aside and the take run
+    //  in the request path on the state the prompt is read into: the main state or the admission's slot. Per state, not shared.)
+    const bool slot_keep = std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
     const bool reuse = std::getenv("STRATA_DS4_REUSE") == nullptr || std::atoi(std::getenv("STRATA_DS4_REUSE")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_DS4_SLOT_MIN", 1024));
@@ -871,14 +885,233 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         int top_k = 64;
         unsigned long long seed = 0, counter = 0;
         double t0 = 0;
+        // the request's own stand-in strictness (standin_floor / standin_mult), put on the engine's stand-in block for this slot's step only
+        int standin_floor = strata::ds4::standin_req::kAbsent;
+        float standin_mult = strata::ds4::standin_req::kMultAbsent;
+        // the request's penalties and its history (the same window the solo path keeps: the prompt's last token on, then each emitted token)
+        strata::ds4::penalty::Params pen;
+        std::vector<int32_t> pen_seq, pen_win;
+        // DS4_ROLLBACK for this slot (the solo loop's rules, per slot): the restore points of the request (the state's own ring holds
+        // them), the hold-back of its output, its rewinds and the tokens they regenerated
+        bool rb = false;
+        strata::ds4::rb::HoldBack hold;
+        struct RbPt {
+            int64_t tag;
+            int tok;
+            unsigned long long counter;
+            size_t pen_len;
+        };
+        std::vector<RbPt> rbaux;
+        int rewinds = 0;
+        long long regen = 0;
+        // the DSpark drafter for this slot (the solo loop's per-request keys): its turns are rounds (drafts from the state's own drafter,
+        // verified on the state's rows), `cool` after a round without drafts (the solo loop's rule), and the drafts' counts
+        bool spec = false, cool = false;
+        float conf = -1.0f, cum = -1.0f;
+        long long d_off = 0, d_acc = 0;
+        // the admission's own figures (its prompt read), for the request's summary line printed at its BDONE
+        size_t ad_prompt = 0, ad_reused = 0;
+        double ad_read_ms = 0;
     };
     BSlot bs[strata::ds4::batch::kSlots];
+    // the request's summary line (the server reads "prompt ... generated in ... (tok/s)" from it). A rate only when `rate`: a
+    // batch request's decode is its slot's, and one token has no span to take a rate from (the figure was 8514 tok/s in 0 ms)
+    const auto summary_line = [&](size_t plen, size_t reused, double read_ms, long long gen, double gen_ms, bool rate) {
+        const auto& s = m.stats();
+        std::fprintf(stderr,
+                     "maya ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
+                     "in %.0f ms",
+                     plen, reused, plen - reused, read_ms,
+                     read_ms > 0 ? 1000.0 * (double) (plen - reused) / read_ms : 0.0, gen, gen_ms);
+        if (rate) std::fprintf(stderr, " (%.2f tok/s)", gen_ms > 0 ? 1000.0 * (double) gen / gen_ms : 0.0);
+        std::fprintf(stderr, "; CPU lane %.1f%% of the experts\n", s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
+    };
     const auto bdone = [&](int b, const char* fin) {
+        if (bs[b].rb && std::strcmp(fin, "nonfinite") != 0) {   // (the request's end: every held token goes out, as the solo loop's end does)
+            int t = 0;
+            while (bs[b].hold.next_flush(t)) std::printf("BT %d %d\n", b, t);
+        }
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
+        if (bs[b].ad_prompt > 0) {   // (the request's real figures: its read as admitted, its decode as this slot ran)
+            summary_line(bs[b].ad_prompt, bs[b].ad_reused, bs[b].ad_read_ms, bs[b].produced, now_ms() - bs[b].t0, bs[b].produced >= 2);
+            bs[b].ad_prompt = 0;
+        }
+        if (bs[b].d_off > 0)   // (the solo loop's line for a request's drafts, per slot)
+            std::fprintf(stderr, "ds4 batch: slot %d: drafts %lld of %lld kept\n", b, bs[b].d_acc, bs[b].d_off);
         bs[b].active = false;
+    };
+    // one token of slot b's output: sent at once, or held back under the rollback rule (solo: `emit`)
+    const auto slot_emit = [&](int b, int t) {
+        BSlot& sl = bs[b];
+        if (!sl.rb) {
+            std::printf("BT %d %d\n", b, t);
+            return;
+        }
+        sl.hold.push(t);
+        int out = 0;
+        while (sl.hold.next_ready(out)) std::printf("BT %d %d\n", b, out);
+    };
+    // a restore point of slot b at its current position: the token it resumes with is x (not fed yet), tag = the tokens before it
+    const auto slot_point = [&](int b) {
+        BSlot& sl = bs[b];
+        std::string rerr;
+        if (!m.rollback_point(sl.produced - 1, rerr)) {
+            std::fprintf(stderr, "ds4 batch: slot %d: rollback: a restore point at %lld failed (%s); the request runs on without it\n", b, (long long) (sl.produced - 1), rerr.c_str());
+            return;
+        }
+        sl.rbaux.push_back({sl.produced - 1, sl.x, sl.counter, sl.pen_seq.size()});
+        if (sl.rbaux.size() > strata::ds4::rb::kRingSize + 1) sl.rbaux.erase(sl.rbaux.begin() + 1);   // (the first is the request's start)
+    };
+    // a brake this step set on slot b: the slot is rewound to its restore point before the first flip, and its point's token goes out
+    // again (solo: rollback_rewind + the loop's top). False when there is no rewind to make (the step's token then stands).
+    const auto slot_rewind = [&](int b, int64_t bf) -> bool {
+        BSlot& sl = bs[b];
+        if (sl.rewinds >= strata::ds4::rb::kMaxRewinds) {
+            std::fprintf(stderr, "ds4 batch: slot %d: rollback: %d rewinds, no more; the brake's budget applies from here\n", b, sl.rewinds);
+            return false;
+        }
+        int64_t rtag = 0, rfrom = 0, rto = 0;
+        std::string rerr;
+        const int rr = m.rollback_rewind(bf >= 0 ? bf : (int64_t) m.pos(), sl.hold.released(), rtag, rfrom, rto, rerr);
+        if (rr == 0) return false;
+        const auto it = std::find_if(sl.rbaux.begin(), sl.rbaux.end(), [&](const BSlot::RbPt& a) { return a.tag == rtag; });
+        if (rr < 0 || it == sl.rbaux.end() || !sl.hold.truncate(rtag)) {   // (the state is not usable, or the point's bookkeeping was lost: the slot ends)
+            std::printf("ERR rollback: the restore point of slot %d could not be put back, so the conversation is dropped\n", b);
+            sl.rb = false;   // (an ERR ends the request: its held output is dropped, as the solo loop drops it)
+            bdone(b, "cancel");
+            sl.hold.clear();
+            m.reset();
+            return true;
+        }
+        const long long dropped = sl.produced - rtag;
+        sl.x = it->tok;
+        sl.counter = it->counter;
+        sl.pen_seq.resize(it->pen_len);
+        sl.rbaux.erase(std::remove_if(sl.rbaux.begin(), sl.rbaux.end(), [&](const BSlot::RbPt& a) { return a.tag > rtag; }), sl.rbaux.end());
+        sl.produced = rtag;
+        ++sl.rewinds;
+        sl.regen += dropped;
+        std::fprintf(stderr, "ds4 batch: slot %d: rollback: rewound %lld tokens to position %lld (positions %lld -> %lld)\n", b,
+                     (long long) dropped, (long long) rto, (long long) rfrom, (long long) rto);
+        std::printf("RB R %lld %lld %d\n", (long long) dropped, (long long) rtag, sl.rewinds);
+        ++sl.produced;   // (the point's token goes out again: held, at index rtag)
+        sl.hold.push(sl.x);
+        return true;
+    };
+    // the next token of a slot's row: its own sampler draws, and with penalties the window of its history, the same the solo path
+    // uses; the picked token joins the history. row: the combined window's logit row of the slot (-1: the slot's own step)
+    const auto pick_for = [&](BSlot& sl, int row) -> int {
+        if (!sl.pen.active())
+            return m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, nullptr, nullptr, row);
+        sl.pen_win.resize((size_t) sl.pen.last_n);
+        strata::ds4::penalty::window_row(sl.pen_seq, sl.pen.last_n, sl.pen_win.data());
+        const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, &sl.pen, sl.pen_win.data(), row);
+        sl.pen_seq.push_back((int32_t) y);
+        return y;
+    };
+    // STRATA_BATCH_COMBINED=1 (stage 3, docs/BATCH-ds-stage3.md): two decoding slots share one window (the MoE of both rows together);
+    // read once. Off (the default): the turn-taking loop below, as before.
+    // (not with DS4_ROLLBACK: a brake is taken and rewound per slot step, which a shared window does not do yet)
+    const bool combined = batched && !rb_on && std::getenv("STRATA_BATCH_COMBINED") != nullptr && std::atoi(std::getenv("STRATA_BATCH_COMBINED")) != 0;
+    // STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decoding slots take a window between the pieces of a prompt read, and a BYIELD ends the
+    // read of its admission slot there. Read once. Off (the default): a read holds the slots up whole, as before.
+    const bool share_decode = batched && std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr && std::atoi(std::getenv("STRATA_BATCH_DECODE_SHARE")) != 0;
+    // one DSpark round of slot b (the solo loop's round, on the slot's own state): its drafts are drafted by the state's drafter and verified
+    // on the state's rows, and it yields one or more tokens; they go out in order and the last one is the slot's next token (not fed yet)
+    const auto spec_turn = [&](int b) {
+        BSlot& sl = bs[b];
+        std::string e;
+        const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
+        std::vector<int> got;
+        int off = 0, acc = 0;
+        const int room = (int) std::min<long long>(sl.max_new - sl.produced, (long long) m.max_context() - (long long) m.pos());
+        const bool ok = round(m, sl.x, room, true, sl.conf, sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter, got, off, acc, e, sl.cum);
+        if (so) m.request_standin_end(true);
+        if (!ok) {
+            if (gpu_fatal_text(e)) die_gpu_fatal(e);
+            std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
+            bdone(b, "cancel");
+            m.reset();
+            return;
+        }
+        if (m.router_nonfinite()) {
+            bdone(b, "nonfinite");
+            m.reset();
+            return;
+        }
+        int64_t bf = -1, bl = -1;
+        float bo = 0.0f, bn = 0.0f;
+        const bool brake = rb_on && m.rollback_brake(bf, bl, bo, bn);
+        if (brake && sl.rb && slot_rewind(b, bf)) return;   // (the round's tokens are dropped with the rewind, as the solo loop drops them)
+        sl.d_off += off;
+        sl.d_acc += acc;
+        sl.cool = off == 0;   // (the solo loop's rule: a round without drafts does one plain step next)
+        for (int t : got) {
+            slot_emit(b, t);
+            ++sl.produced;
+            bool eos_hit = false;
+            for (int q : eos) eos_hit = eos_hit || t == q;
+            if (eos_hit) return bdone(b, "stop");
+            if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) return bdone(b, "length");
+        }
+        sl.x = got.back();
+    };
+    // the combined window of the decoding slots rows[0..n): one token each, one call; each slot then takes its own logit row
+    const auto combined_window = [&](const int* rows, int n) {
+        int states[strata::ds4::batch::kSlots], toks[strata::ds4::batch::kSlots];
+        for (int i = 0; i < n; ++i) {
+            states[i] = rows[i];
+            toks[i] = bs[rows[i]].x;
+        }
+        std::string e;
+        const bool ok = m.step_rows(states, toks, n, e);
+        if (!ok || m.router_nonfinite()) {   // (the router flag is the engine's: a combined window ends every row in it)
+            if (!ok) {
+                if (gpu_fatal_text(e)) die_gpu_fatal(e);
+                std::fprintf(stderr, "ds4 batch: combined window: %s\n", e.c_str());
+            }
+            for (int i = 0; i < n; ++i) {
+                m.select_slot(rows[i]);
+                bdone(rows[i], ok ? "nonfinite" : "cancel");
+                m.reset();
+            }
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
+            const int b = rows[i];
+            BSlot& sl = bs[b];
+            m.select_slot(b);   // (its position and length for the end test; the logits are the window's row i)
+            const int y = pick_for(sl, i);
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            bool eos_hit = false;
+            for (int t : eos) eos_hit = eos_hit || y == t;
+            if (eos_hit) bdone(b, "stop");
+            else if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) bdone(b, "length");
+            else sl.x = y;
+        }
     };
     // one token of each decoding slot, in turn: what the solo loop does without drafts and penalties (step, then sample)
     const auto batch_window = [&] {
+        if (combined) {
+            int rows[strata::ds4::batch::kSlots], n = 0;
+            for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
+                if (!bs[b].active) continue;
+                if (bs[b].stop) bdone(b, "cancel");
+                else rows[n++] = b;
+            }
+            // (a slot with its own stand-in strictness is stepped alone: the strictness is set for its step only, which a shared window
+            //  does not do; the other slot then decodes its own step too)
+            const auto own_standin = [&](int b) {
+                return bs[b].standin_floor != strata::ds4::standin_req::kAbsent || bs[b].standin_mult != strata::ds4::standin_req::kMultAbsent;
+            };
+            // (a slot that drafts runs its own rounds: the shared window has no drafts)
+            if (n == strata::ds4::batch::kSlots && !own_standin(rows[0]) && !own_standin(rows[1]) && !bs[rows[0]].spec && !bs[rows[1]].spec) {
+                combined_window(rows, n);
+                std::fflush(stdout);
+                return;
+            }
+        }
         for (int b = 0; b < strata::ds4::batch::kSlots; ++b) {
             BSlot& sl = bs[b];
             if (!sl.active) continue;
@@ -887,8 +1120,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 continue;
             }
             m.select_slot(b);
+            // (DS4_ROLLBACK: a restore point at this slot's position when one is due: its token x is not fed yet, as in the solo loop)
+            if (sl.rb && m.rollback_due(sl.produced - 1)) slot_point(b);
+            if (sl.spec && !sl.cool && !sl.pen.active()) {   // (the solo loop's try_spec: a round, drafts from the state's own drafter)
+                spec_turn(b);
+                continue;
+            }
             std::string e;
-            if (!m.step(sl.x, true, e)) {
+            // this slot's own stand-in strictness, only for its step (the block is the engine's; the step reads it), then the engine's back
+            const bool so = m.request_standin_begin(sl.standin_floor, sl.standin_mult, true);
+            const bool stepped = m.step(sl.x, true, e);
+            if (so) m.request_standin_end(true);
+            if (!stepped) {
                 if (gpu_fatal_text(e)) die_gpu_fatal(e);
                 std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
                 bdone(b, "cancel");
@@ -900,8 +1143,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 m.reset();
                 continue;
             }
-            const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++);
-            std::printf("BT %d %d\n", b, y);
+            // (DS4_ROLLBACK: a brake this step set is taken here - it is this slot's; a slot that cannot rewind (pictures) takes it and ignores it)
+            int64_t bf = -1, bl = -1;
+            float bo = 0.0f, bn = 0.0f;
+            const bool brake = rb_on && m.rollback_brake(bf, bl, bo, bn);
+            if (brake && sl.rb && slot_rewind(b, bf)) continue;   // (the point's token goes out again; the next turn steps it)
+            const int y = pick_for(sl, -1);
+            slot_emit(b, y);
             ++sl.produced;
             bool eos_hit = false;
             for (int t : eos) eos_hit = eos_hit || y == t;
@@ -922,6 +1170,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             break;
         if (line == "QUIT") break;
         int admit = -1;   // the slot this request continues in (BGEN)
+        int req_state = strata::ds4::batch::kMain;   // the state this request's read and decode use (its slot, or the main one)
         long long admit_max_new = 0;
         if (batched) {
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -931,21 +1180,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             // (a prompt read does not give way yet: the server frees the slot it reserved when it sees none did)
             if (line.rfind("BYIELD", 0) == 0) continue;
-            if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
-                std::printf("ERR batch: pictures are not supported with --batch\n");
-                std::fflush(stdout);
-                continue;
-            }
-            if (line.rfind("BGEN ", 0) == 0) {
+            // (pictures: BGENI is admitted like BGEN, as GENI of one token; the pictures a state holds go with the state, see `held_of`)
+            if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+                const bool bimg = line.rfind("BGENI ", 0) == 0;
                 int b = -1;
                 std::string rest;
-                if (!strata::ds4::batch::parse_bgen(line, b, admit_max_new, rest) || bs[b].active) {
+                const std::string as_bgen = bimg ? "BGEN " + line.substr(6) : line;   // (parse_bgen reads the BGEN form)
+                if (!strata::ds4::batch::parse_bgen(as_bgen, b, admit_max_new, rest) || bs[b].active) {
                     std::printf("ERR BGEN: no such free slot (--batch 2) or a bad max_new\n");
                     std::fflush(stdout);
                     continue;
                 }
                 admit = b;
-                line = "GEN 1" + rest;   // the prompt and the first token as a request of one token, in the slot's state
+                line = (bimg ? "GENI 1" : "GEN 1") + rest;   // the prompt and the first token as a request of one token, in the slot's state
             }
         }
         const bool geni = line.rfind("GENI ", 0) == 0;
@@ -963,17 +1210,27 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         unsigned long long counter_after = 0;
         if (batched) {
-            const char* why = r.pen.active() ? "penalties are not supported with --batch"
-                              : r.spec > 0 ? "drafting (spec=1) is not supported with --batch"
-                              : r.standin_floor != strata::ds4::standin_req::kAbsent || r.standin_mult != strata::ds4::standin_req::kMultAbsent
-                                  ? "standin_floor / standin_mult are not supported with --batch" : nullptr;
+            // (penalties: the Qwen engine disables them in batch windows, src/core/verify.cpp:7297, so they stay refused.
+            //  standin_floor / standin_mult: per slot, set for the slot's own steps - see batch_window and BSlot.)
+            // (penalties: each slot keeps its own history and window, see pick_for; the Qwen engine disables them in batch windows)
+            const char* why = nullptr;
             const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
+            req_state = set;
             if (why != nullptr) {
                 std::printf("ERR batch: %s\n", why);
                 std::fflush(stdout);
                 continue;
             }
+            // spec=1 is accepted: --batch starts without the drafter (o.dspark is forced off, ds4_main.cpp start), so draft_block() is 0
+            // and the slot decodes one token a window, as the Qwen engine's batch windows do without --batch-mtp (said here, once a request)
+            if (r.spec > 0)
+                std::fprintf(stderr, "ds4 serve: --batch: spec=1 on this request: no drafter runs in batch, so it decodes one token a step\n");
             m.select_slot(set);
+            if (set != held_owner) {   // (the pictures follow their state: the running state's list goes back, this one's comes in)
+                held_of[held_owner] = std::move(held);
+                held = std::move(held_of[set]);
+                held_owner = set;
+            }
             // the sampler's draws are this request's own: with a seed they start at 0, whatever ran before or beside it;
             // without one they are taken from a block of the process counter no other request uses
             const long long want = admit >= 0 ? admit_max_new : r.max_new;
@@ -1135,13 +1392,45 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // own end overwrites as before - so the next request still shares the conversation up to it
         if (from > 0 && from < total) m.checkpoint(1);
         m.set_cancel([&in] { return in.stop.load(); });
-        bool stopped = false;
+        bool stopped = false, yielded = false;
+        int yielded_slot = -1;
+        // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4): the decode windows and a BYIELD come between two pieces, so a piece is one
+        // prefill chunk (feed_unit is the whole prompt for a context longer than the chunk, which left no piece boundary inside a read)
+        const size_t unit = (size_t) (share_decode ? m.chunk_unit() : m.feed_unit());
+        // the BYIELD this read takes at a piece boundary: an admitted read its own slot's; a solo read (no slot decoding) a free slot
+        // the server reserved for it (the part read is parked there, park_read)
+        const auto take_slot = [&]() -> int {
+            if (admit >= 0) return in.take_yield(admit) ? admit : -1;
+            for (int s = 0; s < strata::ds4::batch::kSlots; ++s)
+                if (!bs[s].active && in.take_yield(s)) return s;
+            return -1;
+        };
+        // a solo read that gives way: the part read (`at` tokens, in the main state) is copied into slot `ys` (Model::slot_save here,
+        // slot_load there - the conversation slots' own pair). Nothing moves on a failure: the read goes on where it was.
+        const auto park_read = [&](int ys, size_t at) -> bool {
+            std::vector<uint8_t> buf;
+            std::string e;
+            if (m.slot_save(buf, e) == 0) {
+                std::fprintf(stderr, "ds4 serve: batch: the read gave way to slot %d, but its part read could not be set aside (%s): it goes on\n",
+                             ys, e.c_str());
+                return false;
+            }
+            m.select_slot(ys);
+            held_of[ys].clear();   // (the slot's pictures were its old conversation's: slot_load replaces that state)
+            const bool moved = m.slot_load(buf.data(), buf.size(), (int64_t) at, e);
+            if (!moved) std::fprintf(stderr, "ds4 serve: batch: slot %d did not take the part read (%s)\n", ys, e.c_str());
+            m.select_slot(strata::ds4::batch::kMain);
+            return moved;
+        };
         while (ok && done < total) {
             if (in.stop.load()) {
                 stopped = true;
                 break;
             }
-            size_t n = std::min<size_t>((size_t) m.feed_unit(), total - done);
+            // (with the piece rule above: a tail of less than half a chunk joins the piece before it, so no piece is a short feed)
+            const size_t rem = total - done;
+            size_t n = std::min<size_t>(unit, rem);
+            if (share_decode && rem - n < unit / 2) n = rem;
             if (pin_at > done && pin_at < done + n) n = pin_at - done;
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
@@ -1161,11 +1450,35 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 next_pp = done + 64;
             }
+            // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4, docs/BATCH-ds-stage4.md): between two pieces of this read the decoding slots
+            // take a window; a BYIELD for this admission's slot ends the read here, the part read stays in the slot (no pictures: the held
+            // list would then describe a state it no longer matches)
+            if (ok && done < total && share_decode) {
+                const int ys = pics.empty() && held.empty() ? take_slot() : -1;   // (a read with pictures does not give way)
+                if (ys >= 0 && (admit >= 0 || park_read(ys, done))) {
+                    yielded = true;
+                    yielded_slot = ys;
+                    break;
+                }
+                if (bs[0].active || bs[1].active) {
+                    batch_window();
+                    m.select_slot(req_state);   // (the window selected the slots' states: the read's own again)
+                }
+            }
         }
         m.set_cancel(nullptr);
         m.set_images({});
         if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
         if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
+        if (yielded && ok) {   // the read gave way (stage 4, BYIELD): the part read is the slot's; the server re-admits the rest, then the read goes on
+            std::fprintf(stderr, "ds4 serve: batch: the read of %zu tokens gave way at %zu (slot %d keeps the part read%s)\n", total, done,
+                         yielded_slot, admit < 0 ? ", a solo read" : "");
+            std::printf("YIELDED %d %zu\n", yielded_slot, done);
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, from);
+            if (admit >= 0) std::printf("BADM %d 0\n", admit);   // (a solo read ends at its DONE: the server reads no BADM for it)
+            std::fflush(stdout);
+            continue;
+        }
         if (stopped || (!ok && m.cancelled())) {
             const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
             if (!back) {
@@ -1211,6 +1524,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (r.spec < 0 ? spec : r.spec != 0)
                 std::fprintf(stderr, "ds4 serve: penalties (penalty_last_n=%d) on this request: its drafts are off (the drafted-token verify does not penalise), so it decodes one token a step\n",
                              r.pen.last_n);
+            // the evidence line of the penalties (stage 5: they act in the plain step, drafts or not, and in batch slots too)
+            std::fprintf(stderr, "ds4 serve: penalties on this request: window %d, repeat %g, freq %g, present %g, history %zu tokens\n",
+                         r.pen.last_n, (double) r.pen.repeat, (double) r.pen.freq, (double) r.pen.present, pen_seq.size());
         }
         // one pick: the plain launch when no penalty is on (as before), else the window of the history as it stands
         std::vector<int32_t> pen_win;
@@ -1419,13 +1735,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
         }
         const auto& s = m.stats();
-        std::fprintf(stderr,
-                     "maya ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
-                     "in %.0f ms (%.2f tok/s); CPU lane %.1f%% of the experts\n",
-                     r.ids.size(), from, r.ids.size() - from, t1 - t0,
-                     t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
-                     t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
-                     s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
+        if (admit < 0)   // (a solo request's whole run is this one's; an admitted one prints its line at its end, below or at its BDONE)
+            summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, true);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
         {   // DS4_PROF in serve mode (6 Nov: the one-shot run printed it, serving did not): this request's decode tokens, by stage
@@ -1460,10 +1771,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         // (--batch: a router flag this request left behind must not end the next slot's step; its state is dropped)
         const bool late_nan = batched && !nan_stop && m.router_nonfinite();
+        bool slot_cont = false;   // (the request decodes on in its slot: its summary line is printed at the slot's BDONE)
         if (admit >= 0 && !nan_stop) {   // BADM <slot> <1 = decodes on in the batch windows | 0 = done>
             const bool cont = !late_nan && produced == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                               !in.stop.load() && m.pos() < m.max_context();
             if (cont) {
+                slot_cont = true;
                 BSlot& sl = bs[admit];
                 sl = BSlot{};
                 sl.active = true;
@@ -1475,12 +1788,36 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 sl.top_k = r.top_k;
                 sl.min_p = r.min_p;
                 sl.seed = r.seed;
+                sl.standin_floor = r.standin_floor;
+                sl.standin_mult = r.standin_mult;
+                sl.pen = r.pen;   // (penalties: the history the solo path had at this token, its last token included)
+                sl.pen_seq = pen_on ? pen_seq : std::vector<int32_t>();
+                if (pen_on) std::fprintf(stderr, "ds4 batch: slot %d keeps the request's penalties (window %d, history %zu tokens)\n", admit, r.pen.last_n, sl.pen_seq.size());
+                // DS4_ROLLBACK: the request's restore points, rewinds and hold-back go with the slot. Its admission token went out with the
+                // request's own hold-back (the flush above), so the slot's hold starts with that token as sent.
+                sl.spec = r.spec < 0 ? spec : r.spec != 0;   // (the request's spec key over the engine's, as the solo loop reads it)
+                sl.conf = r.conf >= 0 ? r.conf : conf_min;
+                sl.cum = r.cum;
+                sl.cool = false;
+                sl.rb = rb_req;
+                if (rb_req) {
+                    for (const RbAux& a : rb_aux) sl.rbaux.push_back({a.tag, a.tok, a.counter, a.pen_len});
+                    sl.rewinds = rb_rewinds;
+                    sl.regen = rb_regen;
+                    sl.hold.push(tok);
+                    sl.hold.sent_before(1);
+                }
                 sl.counter = counter;
                 sl.t0 = now_ms();
+                sl.ad_prompt = r.ids.size();
+                sl.ad_reused = from;
+                sl.ad_read_ms = t1 - t0;
             }
             std::printf("BADM %d %d\n", admit, cont ? 1 : 0);
             std::fflush(stdout);
         }
+        if (admit >= 0 && !slot_cont)   // (an admitted request that ends here: its own line, with a rate only from two or more tokens)
+            summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, produced >= 2);
         m.request_end(produced);
         if (late_nan) {
             m.reset();
@@ -1509,7 +1846,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* v = std::getenv("DS4_KV_REFRESH");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        if (kv_refresh && held.empty() && !in.stop.load()) {
+        // (--batch: the refresh is the request's own state's, and only while no slot decodes: a slot's own steps are not idle time)
+        const bool slots_decoding = batched && (bs[0].active || bs[1].active);
+        if (kv_refresh && held.empty() && !in.stop.load() && !slots_decoding) {
+            if (batched) m.select_slot(req_state);
             static const long long idle_ms = [] {
                 const char* v = std::getenv("DS4_KV_REFRESH_IDLE_MS");
                 return v != nullptr ? std::max(0LL, std::atoll(v)) : 0LL;   // (0: the moment the answer is done; a request already waiting skips it)
@@ -1602,7 +1942,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
     if (slot_max > 0) {
-        if (held.empty()) slot_put(" as the engine ended");
+        if (batched) {   // --batch: every idle state's conversation is set aside (a state's own pictures list decides, as in the request path)
+            for (int sidx = 0; sidx < strata::ds4::batch::kSets; ++sidx) {
+                if (sidx < strata::ds4::batch::kSlots && bs[sidx].active) continue;   // (a slot still decoding: its steps end with the engine)
+                m.select_slot(sidx);
+                const std::vector<Pic>& hl = sidx == held_owner ? held : held_of[sidx];
+                if (hl.empty()) slot_put(" as the engine ended");
+            }
+        } else if (held.empty())
+            slot_put(" as the engine ended");
         size_t written = 0;
         while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
             size_t i = SIZE_MAX;
@@ -2016,19 +2364,26 @@ int main(int argc, char** argv) {
     if (batch_n == strata::ds4::batch::kSlots) {   // (--batch 1: one request at a time, as without it)
         std::string why;
         if (!serve_mode) why = " it needs --serve;";
-        if (spec_asked) why += " --dspark on (the drafter cannot be kept per slot yet);";
         for (const std::string& n : strata::ds4::batch::refused_env([](const char* k) { return std::getenv(k); }))
             why += " " + n + " is set (not supported per slot);";
+        const char* comb = std::getenv("STRATA_BATCH_COMBINED");
+        // the combined window feeds its rows without the drafter's taps and seed (seed_drafter, tap): with a loaded drafter it is refused
+        if (comb != nullptr && std::atoi(comb) != 0 && (spec_asked || o.dspark))
+            why += " STRATA_BATCH_COMBINED=1 with --dspark (the combined window does not seed the drafter per row yet);";
         if (!why.empty()) {
             std::fprintf(stderr, "strata-dsv41: --batch 2 refused:%s turn these off, or run without --batch\n", why.c_str());
             return 2;
         }
-        if (o.dspark) std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter is not loaded (not supported per slot)\n");
-        o.dspark = false;
-        o.dspark_auto = false;
-        spec = false;
+        if (comb != nullptr && std::atoi(comb) != 0)
+            std::fprintf(stderr, "ds4: --batch 2: the combined window is on (STRATA_BATCH_COMBINED=1): two slots' rows share one MoE pass\n");
+        // the DSpark drafter loads as without --batch: each slot's rounds draft from the state's own drafter (the drafter's rings and
+        // caches are per state, swapped like the trunk's), and a window with a drafting slot runs that slot's round alone
+        if (spec_asked || o.dspark)
+            std::fprintf(stderr, "ds4: --batch 2: the DSpark drafter loads; each slot drafts its own rounds (its state's drafter and rows)\n");
         o.batch = strata::ds4::batch::kSlots;
         o.batch_context = std::min<long long>(batch_context, o.max_context);   // (clamped, as the Qwen engine does; 0: max_context)
+        // (DS4_MASK defaults to learn with STRATA_STANDIN, as without --batch: the mask learner is one engine-wide learner, shared by the
+        //  slots' tokens, with its tests' request boundaries kept per slot state - docs/BATCH-ds-features.md.)
     }
     if (o.profile.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();

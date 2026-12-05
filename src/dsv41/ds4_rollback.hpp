@@ -111,6 +111,10 @@ public:
         tok = toks_[(size_t) released_++];
         return true;
     }
+    /// The first n tokens were sent already (a slot that takes over a request's hold-back: its admission token went out with the request).
+    void sent_before(int64_t n) {
+        if (n > released_ && n <= emitted()) released_ = n;
+    }
     /// A rewind: the tokens from index n on are dropped; false (nothing changed) when some of them were already sent.
     bool truncate(int64_t n) {
         if (n < released_ || n > emitted()) return false;

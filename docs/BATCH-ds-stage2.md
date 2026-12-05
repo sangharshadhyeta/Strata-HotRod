@@ -44,10 +44,15 @@ taps, `Layer`/`Src` buffers, `serve()` locals).
 
 ## Refused
 
-* At start (exit 2): `--batch` above 2; `--batch-context` without `--batch 2`; without `--serve`; `--dspark on`;
-  more than one GPU; any of the switches in `refused_env` (`ds4_batch.hpp`) set to non-zero; `DS4_PICK=adaptive`.
-* Per request (`ERR`): pictures, active penalties, `spec=1`, `standin_floor` / `standin_mult`.
-* Off with a note: drafter, look-ahead learner, kept conversations. Off silently: chunk learner. `BYIELD` is ignored.
+**Superseded by the feature pass (`BATCH-ds-handover.md`, "Feature pass" and "Still refused or not started").** The list
+below is the stage-2 state, kept for history; the current policy is in `ds4_batch.hpp` (`refused_env`) and the handover.
+
+* At start (exit 2): `--batch` above 2; `--batch-context` without `--batch 2`; without `--serve`; more than one GPU;
+  any of the switches in `refused_env` (`ds4_batch.hpp`) set to non-zero; `DS4_PICK=adaptive`.
+* Per request (`ERR`): active penalties only.
+* Accepted since the feature pass: pictures (`GENI`, `BGENI`), `spec=1`, `standin_floor` / `standin_mult`, `--dspark on`
+  (no drafter runs), the decode stand-ins, fixed `DS4_MASK`, `STRATA_PREFILL_STANDIN`, the prompt chunk learner.
+* Off with a note: look-ahead learner (refused at start), kept conversations. `BYIELD` is ignored.
 
 ## Limits of this stage
 
@@ -58,8 +63,8 @@ which slot ran before changes where an expert is computed); compare with `--no-e
 ## Test (not yet run; needs the GPU free)
 
 ```sh
-cd /root/.claude/jobs/743230e4/tmp
-BIN=/home/Projects/Strata-ds-batch/build-dsv41/strata-dsv41
+cd <scratch>
+BIN=<this tree>/build-dsv41/strata-dsv41
 A=$(seq -s, 1000 1400); B=$(seq -s, 5000 5600)
 run() {  # run <name> <request lines>
   (printf '%b' "$2"; sleep 600; echo QUIT) | systemd-run --scope --quiet -p MemoryMax=24G -p MemorySwapMax=0 \

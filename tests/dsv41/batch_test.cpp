@@ -15,15 +15,34 @@ int main() {
         const auto it = env.find(n);
         return it == env.end() ? nullptr : it->second.c_str();
     };
+    // what runs per slot or as a shared learner, with --batch: none of these refuses the start
     EXPECT(b::refused_env(get).empty());
-    env["DS4_RING"] = "0";
-    env["STRATA_LA_LEARN"] = "0";
-    env["STRATA_DS4_SLOT_KEEP"] = "1";   // (the server's default: turned off with a note, not a refusal)
-    env["DS4_PICK"] = "flow";
-    EXPECT(b::refused_env(get).empty());
+    env["DS4_RING"] = "1";
+    env["DS4_LEND"] = "1";
+    env["DS4_KV_REFRESH"] = "1";
     env["STRATA_STANDIN"] = "1";
+    env["DS4_STANDIN_LEARN"] = "1";
+    env["DS4_STANDIN_BALANCE"] = "1";
+    env["DS4_SUBFIT"] = "1";
+    env["DS4_SWAP_SECOND_PASS"] = "1";
+    env["DS4_MASK"] = "learn";
+    env["DS4_MASK_RESIDENT"] = "1";
     env["DS4_PICK"] = "adaptive";
-    EXPECT(b::refused_env(get).size() == 2);
+    env["STRATA_LOWRANK"] = "1";
+    env["DS4_LAYER_LEARN"] = "1";
+    env["STRATA_LA_LEARN"] = "1";
+    env["STRATA_DS4_DISK_SKIP_W"] = "0.1";
+    env["STRATA_PREFILL_STANDIN"] = "1";
+    env["DS4_CHUNK_LEARN"] = "1";
+    env["STRATA_DS4_SLOT_KEEP"] = "1";
+    EXPECT(b::refused_env(get).empty());
+    // rollback runs per slot (the brake is taken and rewound in each slot's own step): not refused
+    env["DS4_ROLLBACK"] = "1";
+    env["STRATA_ROLLBACK"] = "1";
+    EXPECT(b::refused_env(get).empty());
+    env["DS4_ROLLBACK"] = "0";
+    env["STRATA_ROLLBACK"] = "0";
+    EXPECT(b::refused_env(get).empty());
 
     int s = -1;
     long long n = 0;

@@ -126,6 +126,9 @@ public:
 
     /// Feeds `token` at position pos(); with logits, the next token's logits are left on the head's device.
     bool step(int token, bool logits, std::string& err);
+    /// --batch stage 3 (STRATA_BATCH_COMBINED=1): one window of n rows, row i = one token of state states[i] (n <= 2): the attention of each
+    /// row on its state, the MoE of all rows together. Logits: row i is states[i]'s (sample(..., row = i)). Refused with the stand-ins on.
+    bool step_rows(const int* states, const int* tokens, int n, std::string& err);
     /// Feeds n tokens (windows of up to 16, or a long run in chunks of prefill_chunk); the last `logits_rows` of them get
     /// logits (logits_rows > 16: only a run of one chunk or window).
     bool feed(const int* tokens, int n, int logits_rows, std::string& err);
@@ -136,8 +139,9 @@ public:
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).  `pen` with active() set: the
     /// repeat / frequency / presence penalties over `window` (pen->last_n int32s, oldest first, -1 in the unused front;
     /// penalty::window_row builds it) before the filters, on the greedy pick too.  Null or inactive: the plain pick, as before.
+    /// row >= 0: that logit row (a combined window's slot, stage 3); -1: the last row of the last feed.
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-               const penalty::Params* pen = nullptr, const int32_t* window = nullptr);
+               const penalty::Params* pen = nullptr, const int32_t* window = nullptr, int row = -1);
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
 
@@ -159,6 +163,9 @@ public:
     /// Tokens a feed call takes at a time to use the chunked prompt path (all of a prompt: its chunks run as a
     /// pipeline; 16 without it).
     int feed_unit() const;
+    /// The prefill chunk (the piece a read is cut into when the decode windows and the BYIELD check run between pieces, --batch
+    /// with STRATA_BATCH_DECODE_SHARE): the chunk when there is one, else feed_unit().
+    int chunk_unit() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
@@ -243,9 +250,10 @@ public:
     /// S14: this request's stand-in strictness (the request's standin_floor / standin_mult keys; -1 / -1.0f = absent).  Bounded by the
     /// operator's ceilings (ds4_standin_req.hpp), logged on stderr, not trained into the learners.  Returns true when the request runs
     /// with a non-default setting (then request_standin_end() must follow, whichever way the request ends).  Absent keys: no change, false.
-    bool request_standin_begin(int floor_asked, float mult_asked);
+    /// quiet (--batch slots: set before each of a slot's steps): no notes or log lines; the errors are still printed.
+    bool request_standin_begin(int floor_asked, float mult_asked, bool quiet = false);
     /// S14: puts the engine's own stand-in setting back (a no-op when request_standin_begin changed nothing).
-    void request_standin_end();
+    void request_standin_end(bool quiet = false);
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.

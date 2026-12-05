@@ -853,6 +853,10 @@ struct Dev {
     float* rw_a = nullptr;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     std::vector<void*> allocs;
+    // --batch with STRATA_BATCH_COMBINED (stage 3): one row per slot carried between the layers of a combined window: the residual stream
+    // (bh_res), the attention output of the layer (bh_att) and the MoE's pre-mix (bpre). Allocated only with --batch.
+    // bapre: each slot's attention pre-mix (a_pre, which the FFN's pre-norm reads row by row): the attention writes one row at a time
+    float *bh_res = nullptr, *bh_att = nullptr, *bpre = nullptr, *bapre = nullptr;
     // a window's scratch, rows of up to kWin tokens (the routed experts' rows: kWin * kPicks)
     float *h = nullptr, *h2 = nullptr, *x = nullptr, *qr = nullptr, *q = nullptr, *kvr = nullptr, *ckr = nullptr,
           *cgr = nullptr, *latent = nullptr, *ikr = nullptr, *iq = nullptr, *iw = nullptr, *scores = nullptr,
@@ -1425,6 +1429,15 @@ struct Model::Impl {
                                                                                    : o.max_context;
     }
     int64_t cells() const { return state_cells(state_now); }
+    // The buffers of state s, whether or not it is the live one: the live state's are the plain members, any other state's are its
+    // `_other` entry (swap_state keeps exactly that layout). A window's row binds its own state through these, never through the live
+    // members alone (docs/BATCH-ds-stage3.md, the binding list). Without --batch s is always state_now (kMain): the same pointers as before.
+    Slot& conv_of(int s) { return s == state_now ? conv : conv_other[s]; }
+    uint8_t* win_of(const Layer& l, int s) const { return s == state_now ? l.win : l.win_other[s]; }
+    float* c_kv_of(const Layer& l, int s) const { return s == state_now ? l.c_kv : l.c_kv_other[s]; }
+    float* c_score_of(const Layer& l, int s) const { return s == state_now ? l.c_score : l.c_score_other[s]; }
+    uint8_t* ckv_of(const Src& sr, size_t dev, int s) const { return s == state_now ? sr.ckv[dev] : sr.ckv_other[s][dev]; }
+    uint8_t* ik_of(const Src& sr, size_t dev, int s) const { return s == state_now ? sr.ik[dev] : sr.ik_other[s][dev]; }
     void swap_state(int i) {   // the live state with the `_other` entry i
         std::swap(conv, conv_other[i]);
         for (Layer& l0 : L)
@@ -1687,7 +1700,7 @@ struct Model::Impl {
     StandinTune tune;
     std::string tune_path;
     float tune_b = -1.0f;
-    int64_t tune_last_pos = -1;
+    int64_t tune_last_pos_s[strata::ds4::batch::kSets] = {-1, -1, -1};   // per state (--batch: a slot's steps alternate; kMain alone without --batch)
     long long tune_toks = 0;
     // S14 (ds4_standin_req.hpp): a request that declared its stand-in strictness (standin_floor / standin_mult).  req_loose: the device block
     // holds the request's floor and budget (request_standin_begin .. _end); while it is set the decode steps do NOT train the budget's tuner,
@@ -2378,12 +2391,15 @@ struct Model::Impl {
     // end the device block holds the request's floor and budget (the decode kernels read both from it), and req_loose keeps every learner from
     // training on the request's tokens.  Only the decode block changes: the prompt chunks' STRATA_PREFILL_STANDIN rule and the read-ahead's
     // host copies (standin_floor, standin_budget) stay the engine's own.  The engine takes one command at a time, so no two requests share it.
-    bool request_standin_begin(int floor_asked, float mult_asked) {
+    // quiet (--batch: a slot's strictness is set before each of its steps, so no line per token): the notes and the log lines are left out,
+    // the errors are not, and the request's own counts line is not printed (request_end prints the cumulative one).
+    bool request_standin_begin(int floor_asked, float mult_asked, bool quiet = false) {
         if (floor_asked == standin_req::kAbsent && mult_asked == standin_req::kMultAbsent) return false;   // (no key: nothing is touched)
-        if (req_loose) request_standin_end();   // (a begin without the last one's end: the default comes back first)
+        if (req_loose) request_standin_end(quiet);   // (a begin without the last one's end: the default comes back first)
         if (d_standin == nullptr) {
-            std::fprintf(stderr, "ds4: request: stand-in strictness asked (floor %d, budget factor %g) but the stand-ins are off: ignored\n",
-                         floor_asked, (double) mult_asked);
+            if (!quiet)
+                std::fprintf(stderr, "ds4: request: stand-in strictness asked (floor %d, budget factor %g) but the stand-ins are off: ignored\n",
+                             floor_asked, (double) mult_asked);
             return false;
         }
         const standin_req::Limits lim = standin_req::limits_from_env(standin_floor);
@@ -2392,9 +2408,9 @@ struct Model::Impl {
         ask.mult = mult_asked;
         std::string note;
         const standin_req::Applied a = standin_req::resolve(ask, lim, &note);
-        if (!note.empty()) std::fprintf(stderr, "ds4: request: stand-in strictness clamped: %s\n", note.c_str());
+        if (!note.empty() && !quiet) std::fprintf(stderr, "ds4: request: stand-in strictness clamped: %s\n", note.c_str());
         if (!a.active) {
-            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting (floor %d, budget x1)\n", lim.def_floor);
+            if (!quiet) std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting (floor %d, budget x1)\n", lim.def_floor);
             return false;
         }
         standin_req::Block cur;
@@ -2421,11 +2437,12 @@ struct Model::Impl {
         tune_b = run.budget;   // (the mirror of the device block, so the tuner's next write is seen as a change)
         req_applied = a;
         req_loose = true;
-        std::fprintf(stderr, "ds4: request: %s; the budget's tuner, the pair learner, the substitute fit and the mask learner do not train on this request\n",
-                     standin_req::describe(a, lim).c_str());
+        if (!quiet)
+            std::fprintf(stderr, "ds4: request: %s; the budget's tuner, the pair learner, the substitute fit and the mask learner do not train on this request\n",
+                         standin_req::describe(a, lim).c_str());
         return true;
     }
-    void request_standin_end() {
+    void request_standin_end(bool quiet = false) {
         if (!req_loose) return;
         const standin_req::Block back = req_ses.end();
         req_loose = false;
@@ -2438,7 +2455,8 @@ struct Model::Impl {
             return;
         }
         tune_b = back.budget;
-        std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting is back (floor %d, budget %.4f)\n", back.floor, (double) back.budget);
+        if (!quiet)
+            std::fprintf(stderr, "ds4: request: stand-in strictness: the engine's own setting is back (floor %d, budget %.4f)\n", back.floor, (double) back.budget);
     }
 
     // a request's end: the HotRod features report and save what they have so far (the counters are cumulative and
@@ -3555,7 +3573,7 @@ struct Model::Impl {
         if (prompt_par && o.prefill_chunk < 0 && chunk > 0 && std::getenv("DS4_CHUNK") == nullptr) {   // (the learned chunk: chunk_learn_pass)
             int lv = 0, ls = 0;
             double lf = -1;
-            chunk_learn_migrate();
+            if (o.batch == 0) chunk_learn_migrate();   // (--batch: its own key only; a migration would remove a one-at-a-time line)
             if (chunk_learned_read(lv, ls, lf)) {
                 chunk = std::min(rule_chunk, std::min(kMaxChunk, std::max(1024, lv)));
                 chunk_settled = ls;
@@ -3941,6 +3959,8 @@ struct Model::Impl {
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err);
         if (ok && ds4_dbg("DS4_DBG_DEVH"))
             std::fprintf(stderr, "DBG devh: id=%d h=%p h2=%p\n", d.id, (void*) d.h, (void*) d.h2);
+            if (ok && o.batch > 0) ok = dalloc(d, d.bh_res, W * H * D, err) && dalloc(d, d.bh_att, W * H * D, err) && dalloc(d, d.bpre, W * 8, err) &&
+                                       dalloc(d, d.bapre, W * 8, err);
             if (!ok) return false;
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
@@ -4545,10 +4565,8 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: look-ahead learner: off\n");
             return;
         }
-        if (o.batch > 0) {   // (its state runs from token to token: two conversations would be mixed)
-            std::fprintf(stderr, "ds4: look-ahead learner: off with --batch (it cannot be kept per slot yet)\n");
-            return;
-        }
+        // (--batch: one engine-wide learner. Its guesses for layer s+d come from the same token's activations and are scored against that
+        //  token's routing, and it trains once per decode window (T == 1): two slots' steps are two tokens, nothing carries across them.)
         for (int il = 0; il < g.nl; ++il)
             if (L[(size_t) il].dev != L[0].dev || L[(size_t) il].gate_w == nullptr || L[(size_t) il].n_exp != g.n_exp) {
                 std::fprintf(stderr, "ds4: look-ahead learner: off (the trunk is not on one GPU, or a layer has no router)\n");
@@ -5666,7 +5684,8 @@ struct Model::Impl {
     }
     void chunk_learn_pass(int n, double ms, double wait_ms) {
         static const bool off = std::getenv("DS4_CHUNK_LEARN") != nullptr && std::atoi(std::getenv("DS4_CHUNK_LEARN")) == 0;
-        if (off || o.batch > 0 || cl_done || chunk <= 0 || o.prefill_chunk >= 0 || std::getenv("DS4_CHUNK") != nullptr || devs.empty() || ms <= 0) return;
+        // (--batch: the same learner on its own key (vram_reserve_key carries /batch2); the reads are one at a time, so a read's wait is its own)
+        if (off || cl_done || chunk <= 0 || o.prefill_chunk >= 0 || std::getenv("DS4_CHUNK") != nullptr || devs.empty() || ms <= 0) return;
         const int ce = chunk_eff > 0 ? std::min(chunk_eff, chunk) : chunk;
         if (n < 2 * ce) return;   // (a pass of at least two chunks)
         cl_ms += ms;
@@ -9183,7 +9202,7 @@ struct Model::Impl {
             if (o2.pos > conv.pos) o2.pos = -1;
         conv.rb_ring.rewound_to(ptag);   // (pt is not used after this)
         tune.rollback_reset();
-        tune_last_pos = conv.pos;
+        tune_last_pos_s[state_now] = conv.pos;
         fr_prev = 0;           // (the re-check study: the token before the point's is not the one just before the next)
         fr_prev_flip = 0;
         tag = ptag;
@@ -9730,7 +9749,8 @@ struct Model::Impl {
     // [hd] codes then the scales; nullptr: h_eg).  eg_issue serves the rows already fetched from the row cache (and a
     // row the window needs twice from one read) and hands the rest to the reader's threads; eg_finish waits for them,
     // copies the repeats and keeps the new rows in the cache.  The rows are the file's bytes either way.
-    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b) {
+    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, const std::vector<int32_t>* ct = nullptr) {
+        const std::vector<int32_t>& ctv = ct != nullptr ? *ct : conv.ctoks;   // the row's own Engram ids (a window's row: its state's ctoks)
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (hd + hd / 32);
         b.clear();
@@ -9750,15 +9770,15 @@ struct Model::Impl {
                 const int64_t p = p0 + t;
                 uint8_t* rows = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
                 uint8_t* scales = rows + (size_t) cols * hd;
-                if (conv.ctoks[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
+                if (ctv[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
                     std::memset(rows, 0, per);
                     continue;
                 }
                 int64_t prod[8];
                 bool blocked = false;
                 for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
-                    blocked = blocked || p < s || conv.ctoks[(size_t) (p - s)] < 0;
-                    const int64_t tk = blocked ? pk.eg_pad : conv.ctoks[(size_t) (p - s)];
+                    blocked = blocked || p < s || ctv[(size_t) (p - s)] < 0;
+                    const int64_t tk = blocked ? pk.eg_pad : ctv[(size_t) (p - s)];
                     prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
                 }
                 int64_t rolling = prod[0];
@@ -14135,6 +14155,180 @@ struct Model::Impl {
         learn_samples_req = 0;
     }
 
+    // ---- stage 3 with the stand-ins: step()'s flip re-check, per row of a combined window. Row i took stand-ins when the decode block says
+    // so for its row (used[i]); its top-two gap is judged against its risk (fr_k x risk), as step() judges a token. A close call is run
+    // again alone and exactly (its state rewound to its position, standin_bypass), and the exact logits replace row i. The rows' logits are
+    // the head's rows 0..n-1: row 0 is kept aside (the scratch row kWin-1) while another row is run again. Each row's tuner report is the one
+    // step() writes for its token. The pair learner and the mask learner train on T == 1 windows only, so they do not train here.
+    bool recheck_rows(const int* states, const int* tokens, const int64_t* p0, int n, double t_pass, std::string& err) {
+        Dev& sd = devs[(size_t) L[0].dev];
+        Dev& hd = devs[(size_t) head_dev];
+        const size_t V = (size_t) g.vocab;
+        int used[kWin] = {};
+        float risk[kWin] = {};
+        cudaSetDevice(sd.id);
+        CK(cudaMemcpyAsync(used, &d_standin->used[0], sizeof used, cudaMemcpyDeviceToHost, sd.st));
+        CK(cudaMemcpyAsync(risk, &d_standin->risk[0], sizeof risk, cudaMemcpyDeviceToHost, sd.st));
+        CK(cudaStreamSynchronize(sd.st));
+        const bool tu = tune_on && !req_loose;
+        const double ms_row = (now_ms() - t_pass) / (double) std::max(1, n);
+        // step()'s tuner report of one token: its wall time, its re-check and the verdict (the request boundaries per state as step keeps them)
+        auto report = [&](int i, bool rc, float gap, float rk, bool flipped) {
+            if (!tu) return;
+            tune_last_pos_s[states[i]] = p0[i] + 1;
+            tune.end_token(ms_row / 1000.0, rc, gap, rk, flipped, false);
+            if (++tune_toks % 4096 == 0) tune.save(tune_path);
+        };
+        cudaSetDevice(hd.id);
+        for (int i = 0; i < n; ++i) {
+            if (tu && p0[i] != tune_last_pos_s[states[i]]) {   // a request starts when a decode step does not follow the state's last one
+                tune.begin_request((long long) p0[i]);
+            }
+            if (!used[i]) {   // (no stand-in in this row: a token that cannot flip)
+                report(i, false, 0.0f, 0.0f, false);
+                continue;
+            }
+            ++fr_used;
+            float t2[3];
+            logit_top2(hd.logits + (size_t) i * V, g.vocab, d_top2, hd.st);
+            CK(cudaMemcpyAsync(t2, d_top2, sizeof t2, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            const float gap = t2[0] - t2[1], rk = risk[i];
+            const int before = (int) t2[2];
+            const bool stop_tok = stop_ids.count(before) > 0;
+            if (gap >= fr_k * rk && !stop_tok) {   // (the k gate: it took stand-ins, its gap is not a close call)
+                if (tu) tune.note_skipped();
+                report(i, false, gap, rk, false);
+                continue;
+            }
+            // a close call: row i is run again alone, exactly, at its position (the logits of row 0 are kept aside while it is)
+            if (i != 0) CK(cudaMemcpyAsync(hd.logits + (size_t) (kWin - 1) * V, hd.logits, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+            select_slot(states[i]);
+            conv.pos = p0[i];
+            conv.toks.resize((size_t) p0[i]);
+            conv.ctoks.resize((size_t) p0[i]);
+            standin_bypass = true;
+            const bool ok = forward(&tokens[i], 1, 1, err);
+            standin_bypass = false;
+            if (!ok) return false;
+            --st.tokens;
+            ++fr_checks;
+            cudaSetDevice(hd.id);
+            if (i != 0) {   // the exact row goes to row i; row 0 is the window's again
+                CK(cudaMemcpyAsync(hd.logits + (size_t) i * V, hd.logits, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+                CK(cudaMemcpyAsync(hd.logits, hd.logits + (size_t) (kWin - 1) * V, V * sizeof(float), cudaMemcpyDeviceToDevice, hd.st));
+            }
+            logit_top2(hd.logits + (size_t) i * V, g.vocab, d_top2, hd.st);
+            CK(cudaMemcpyAsync(t2, d_top2, sizeof t2, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            const bool flipped = (int) t2[2] != before;
+            fr_flips += flipped;
+            report(i, true, gap, rk, flipped);
+        }
+        return true;
+    }
+
+    // ---- stage 3 (--batch, STRATA_BATCH_COMBINED=1; docs/BATCH-ds-stage3.md): ONE window with one token from each of n slots
+    // (states[i] takes tokens[i]). The attention of each slot's row runs on its own state (select_slot, then layer_attn with T = 1); the
+    // MoE of all n rows runs together (layer_ffn with T = n, the synchronous path). Row i of the logits is states[i]'s: sample it with
+    // sample(..., row = i). Each slot's conv gains one token and its position moves on as a decode step does. Refused (err) with the
+    // stand-ins on: their flip re-check and per-row flags are per token (not in this pass yet).
+    bool step_rows(const int* states, const int* tokens, int n, std::string& err) {
+        if (o.batch != strata::ds4::batch::kSlots || n < 1 || n > strata::ds4::batch::kSlots) {
+            err = "combined window: needs --batch and 1 to 2 rows";
+            return false;
+        }
+        if (devs.size() != 1 || L.empty()) {
+            err = "combined window: one GPU only";
+            return false;
+        }
+        const int D = g.dim, H = g.hc;
+        Dev& d = devs[(size_t) L[0].dev];
+        const size_t rowb = (size_t) H * D * sizeof(float);
+        std::vector<int64_t> p0(n);
+        std::vector<WinPlan> wps((size_t) n);
+        // the prologue, per slot: its token into its conversation, its embedding row, its window plan (the state's own carried counts)
+        for (int i = 0; i < n; ++i) {
+            select_slot(states[i]);
+            if (tokens[i] < 0 || tokens[i] >= g.vocab) {
+                err = "token " + std::to_string(tokens[i]) + " out of range";
+                return false;
+            }
+            if (conv.pos + 1 > cells()) {
+                err = "the context is full";
+                return false;
+            }
+            p0[(size_t) i] = conv.pos;
+            conv.slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
+            conv.toks.push_back(tokens[i]);
+            conv.ctoks.push_back(ctok(conv.pos, tokens[i]));
+            std::memcpy(h_emb + (size_t) i * D, emb_row(p0[(size_t) i], tokens[i]), (size_t) D * 2);
+            plan_window(p0[(size_t) i], 1, wps[(size_t) i], /*sync=*/true);
+        }
+        cudaSetDevice(d.id);
+        if (d_standin != nullptr) {   // the stand-ins: the rows' flags start at 0 (row t's flags are the route's of row t, as forward's); the budget
+            CK(cudaMemsetAsync(&d_standin->used[0], 0, sizeof(int) * kWin + sizeof(float) * kWin, d.st));
+            if (tune_on && !req_loose) {   // the tuner's budget for this window (step() asks it per token; a window is one budget)
+                const float b = tune.budget_for_next_token();
+                fr_k = tune.k();
+                if (b != tune_b) {
+                    tune_b = b;
+                    CK(cudaMemcpyAsync(&d_standin->budget, &tune_b, sizeof tune_b, cudaMemcpyHostToDevice, d.st));
+                }
+            }
+        }
+        const double t_pass = now_ms();
+        CK(emb_upload(d.emb_rows, h_emb, (size_t) n * D * 2, d.st));
+        embed(d.emb_rows, n, d.h, D, H, d.st);
+        init_pre(d.pre, n, d.st);
+        CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+        CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        WinPlan wpf;   // the shared MoE: the synchronous path, no routing sequence, no pictures
+        wpf.par = false;
+        wpf.async = false;
+        wpf.vl = 0;
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& l = L[(size_t) il];
+            for (int i = 0; i < n; ++i) {
+                // (no state is selected in this loop: row i's attention binds its own state, states[i], through layer_attn)
+                if (l.eg >= 0) {          // this slot's Engram rows for its token, asked before its attention (one batch per layer)
+                    EgBatch& b = *eg_win[(size_t) l.eg];
+                    if (b.live) eg_finish(b);
+                    CK(cudaStreamSynchronize(d.st));   // one host buffer for this Engram layer: the previous row's device copies of it are done first
+                    eg_issue(p0[(size_t) i], 1, l.eg, nullptr, b, &conv_of(states[i]).ctoks);
+                }
+                CK(cudaMemcpyAsync(d.h, d.bh_res + (size_t) i * H * D, rowb, cudaMemcpyDeviceToDevice, d.st));
+                CK(cudaMemcpyAsync(d.pre, d.bpre + (size_t) i * 8, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+                if (!layer_attn(l, 0, p0[(size_t) i], 1, wps[(size_t) i], err, states[i])) return false;
+                CK(cudaMemcpyAsync(d.bh_att + (size_t) i * H * D, d.h, rowb, cudaMemcpyDeviceToDevice, d.st));
+                // the attention's pre-mix of this row: the FFN's pre-norm reads a_pre per row (layer_ffn), so each row keeps its own
+                CK(cudaMemcpyAsync(d.bapre + (size_t) i * 8, d.a_pre, 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+            }
+            // the MoE of the n rows at once: their attention outputs are the window's rows
+            CK(cudaMemcpyAsync(d.h, d.bh_att, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+            CK(cudaMemcpyAsync(d.a_pre, d.bapre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+            if (!layer_ffn(l, 0, p0[0], n, wpf, err)) return false;
+            CK(cudaMemcpyAsync(d.bh_res, d.h, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+            CK(cudaMemcpyAsync(d.bpre, d.pre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        }
+        // the epilogue, per row: its position moves on in its own state; then the head over the rows
+        CK(cudaMemcpyAsync(d.h, d.bh_res, (size_t) n * rowb, cudaMemcpyDeviceToDevice, d.st));
+        CK(cudaMemcpyAsync(d.pre, d.bpre, (size_t) n * 8 * sizeof(float), cudaMemcpyDeviceToDevice, d.st));
+        for (int i = 0; i < n; ++i) {
+            conv_of(states[i]).pos = p0[(size_t) i] + 1;   // (the state's own position: no selection)
+        }
+        cache_tick(n);
+        st.tokens += n;
+        n_logits = n;   // the head over the n rows: row i is states[i]'s (sample at that row)
+        if (!head_rows_dev(head_dev, n, err)) return false;
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        CK(cudaStreamSynchronize(hd.st));
+        // the stand-ins' flip re-check, row by row (a close call is run again alone, exactly): the rows' logits are final after it
+        if (d_standin != nullptr && !recheck_rows(states, tokens, p0.data(), n, t_pass, err)) return false;
+        return true;
+    }
+
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
     bool step(int token, bool want_logits, std::string& err) {
         if (!fr_on || !want_logits || d_standin == nullptr) return forward(&token, 1, want_logits ? 1 : 0, err);
@@ -14155,7 +14349,7 @@ struct Model::Impl {
         if (tu) {   // the budget this token runs at (a request starts when this step does not follow the last decode step)
             // (DS4_ROLLBACK: the request is the server's - request_begin() - so a spec round's position jump or a rewind does not begin a new one,
             //  which would give the tighter budget back; off: a request starts when this step does not follow the last decode step, as before)
-            if (rb_armed ? !tune_req_open : p0 != tune_last_pos) {
+            if (rb_armed ? !tune_req_open : p0 != tune_last_pos_s[state_now]) {
                 tune.begin_request((long long) p0);   // (p0: the state's tokens at the start, the size class of STRATA_FRAGILE_CLASS)
                 tune_req_open = true;
             }
@@ -14190,7 +14384,7 @@ struct Model::Impl {
                                      m->ws_steps, (unsigned long long) h.refused[0], (unsigned long long) h.refused[1]);
                 }
                 if (!tu) return;
-                m->tune_last_pos = m->conv.pos;
+                m->tune_last_pos_s[m->state_now] = m->conv.pos;
                 if (m->rb_armed) m->tune.token_pos((long long) p0);
                 m->tune.end_token((now_ms() - t0) / 1000.0, rc, gap, risk, flipped, explore);
                 if (++m->tune_toks % 4096 == 0) m->tune.save(m->tune_path);
@@ -15873,9 +16067,10 @@ struct Model::Impl {
     }
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    // sync: the window takes the synchronous MoE path and no routing sequence (the batch pass's per-slot plans and its shared MoE; stage 3)
+    void plan_window(int64_t p0, int T, WinPlan& wp, bool sync = false) {
         wp.par = par;
-        wp.async = par || (!sync_decode && T <= async_max_t);
+        wp.async = !sync && (par || (!sync_decode && T <= async_max_t));
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty(); ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
@@ -16301,7 +16496,13 @@ struct Model::Impl {
 
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
+    // One layer of a window: its attention half (layer_attn), then its MoE half (layer_ffn).  Split so a batch pass (stage 3) can run the
+    // attention of each slot's row by itself and the MoE of all the rows at once; the GPU work and its order are unchanged.
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        return layer_attn(L0, mi, p0, T, wp, err) && layer_ffn(L0, mi, p0, T, wp, err);
+    }
+    bool layer_attn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err, int bs = -1) {
+        const int st_ = bs < 0 ? state_now : bs;   // the state whose buffers this attention reads and writes (its row's state in a window)
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -16389,7 +16590,7 @@ struct Model::Impl {
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
         }
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
+        dump_sub(d, "ring_in", l.il, p0, T, win_of(l, st_), (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
@@ -16434,7 +16635,7 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(l.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
+        ring_to_ext(win_of(l, st_), d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -16445,7 +16646,7 @@ struct Model::Impl {
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
         finish(d.kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, l.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
+        if (!l.mtp) ext_to_ring(d.ext, win_of(l, st_), p0, g.win, T, HD, s, spec_win ? l.ring_bak : nullptr);
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -16480,12 +16681,12 @@ struct Model::Impl {
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
-                        CK(cudaMemcpyAsync(l.c_snap, l.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                        CK(cudaMemcpyAsync(l.c_snap + (size_t) R * HD, l.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_snap, c_kv_of(l, st_), ns, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_snap + (size_t) R * HD, c_score_of(l, st_), ns, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(l.c_rows, d.ckr, nr, cudaMemcpyDeviceToDevice, s));
                         CK(cudaMemcpyAsync(l.c_rows + (size_t) kWin * HD, d.cgr, nr, cudaMemcpyDeviceToDevice, s));
                     }
-                    compress_win(d.ckr, d.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
+                    compress_win(d.ckr, d.cgr, c_kv_of(l, st_), c_score_of(l, st_), R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s);
                     dump_sub(d, "ckr", l.il, p0, T, d.ckr, (size_t) T * HD * 4);
                     dump_sub(d, "cgr", l.il, p0, T, d.cgr, (size_t) T * HD * 4);
                 }
@@ -16509,7 +16710,7 @@ struct Model::Impl {
                     fi.pos_step = R;
                     fi.freqs = freqs;
                     fi.quant = 3;
-                    fi.pdst = ks.ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                    fi.pdst = ik_of(ks, (size_t) l.dev, st_) + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
                     finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                     if (!wp.par && !replicate(ks.ik, ks.h_ik, ks.ev_ik, fi.pdst, (size_t) g_first * ik_rb(),
@@ -16540,7 +16741,7 @@ struct Model::Impl {
                             cl.k[t] = wp.cand[l.il][t];
                             nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
                         }
-                        index_score(d.iq, d.iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, d.cand,
+                        index_score(d.iq, d.iw, ik_of(ks, (size_t) l.dev, st_), g.ix_heads, g.ix_hd, T, nmax, d.cand,
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         Rows tr;
                         for (int t = 0; t < T; ++t) {
@@ -16549,7 +16750,7 @@ struct Model::Impl {
                         }
                         topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s);
                     } else {
-                        index_score(d.iq, d.iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
+                        index_score(d.iq, d.iw, ik_of(ks, (size_t) l.dev, st_), g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
                                     lim, d.scores, ss, s);
                         if (l.cand_src) {
                             Rows cr;
@@ -16571,7 +16772,7 @@ struct Model::Impl {
                 fc.pos_step = R;
                 fc.freqs = freqs;
                 fc.quant = 2;
-                fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
+                fc.pdst = ckv_of(sr, (size_t) l.dev, st_) + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(d.latent, ng, HD, HD, fc, s);
                 if (!wp.par && !replicate(sr.ckv, sr.h_ckv, sr.ev_ckv, fc.pdst, (size_t) g_first * ckv_rb(),
@@ -16583,8 +16784,8 @@ struct Model::Impl {
                     x.dst[0] = sr.x_stage;
                     x.bytes[0] = (size_t) ng * ckv_rb();
                     x.n = 1;
-                    if (l.owns_k && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr) {
-                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                    if (l.owns_k && ik_of(srcs[(size_t) l.ik_src], (size_t) l.dev, st_) != nullptr) {
+                        x.src[1] = ik_of(srcs[(size_t) l.ik_src], (size_t) l.dev, st_) + (size_t) g_first * ik_rb();
                         x.dst[1] = sr.x_stage + x_cap() * ckv_rb();
                         x.bytes[1] = (size_t) ng * ik_rb();
                         x.n = 2;
@@ -16595,7 +16796,7 @@ struct Model::Impl {
             if (ng > 0) dump_sub(d, "latent", l.il, p0, ng, d.latent, (size_t) ng * HD * 4);
             dump_sub(d, "topk", l.il, p0, T, d.topk, (size_t) T * topk_stride() * 4);
             for (int t = 0; t < T; ++t) ar.nsel[t] = lim.n[t] > 0 ? wp.topk[l.il][t] : 0;
-            ckv = sr.ckv[(size_t) l.dev];
+            ckv = ckv_of(sr, (size_t) l.dev, st_);
         }
         if (l.mtp) {   // the block's rows (BF16), after the ring's in ext, as every query's selection
             ckv = d.ext + (size_t) g.win * HD;
@@ -16629,6 +16830,20 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
+        return true;
+    }
+
+    // The MoE half of a layer (after its attention; `layer` above is attention then this). It reads the residual stream d.h of T rows, the
+    // window plan wp and the device's scratch; it needs nothing else from the attention half, so a batch pass (stage 3) may run it over
+    // the rows of several conversations at once. The GPU work and its order are those `layer` had.
+    bool layer_ffn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+        Layer& l = member(L0, mi);
+        Dev& d = devs[(size_t) l.dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = d.st;
+        const int nm = L0.nm;
+        const int D = g.dim, H = g.hc, FF = l.ffn;
+        const ArGroup& ag = groups[(size_t) L0.grp].ar;
         // the MoE
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
@@ -17065,7 +17280,7 @@ struct Model::Impl {
     }
 
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-               const penalty::Params* pen = nullptr, const int32_t* window = nullptr) {
+               const penalty::Params* pen = nullptr, const int32_t* window = nullptr, int row = -1) {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         strata::dsv41k::SamplerParams sp;
@@ -17094,7 +17309,8 @@ struct Model::Impl {
             sp.penalty_present = pen->present;
             hist = d_pen_hist;
         }
-        strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, hist, hist_n,
+        // (row: a combined window's logit row of this slot; -1: the last row of the last feed, as before)
+        strata::dsv41k::sample_tokens(d.logits + (size_t) (row >= 0 ? row : std::max(0, n_logits - 1)) * g.vocab, 1, g.vocab, hist, hist_n,
                                        sp, d.tok, d.st);
         int t = -1;
 #if defined(STRATA_METAL)
@@ -17311,6 +17527,9 @@ Model::Model() : p_(new Impl) {}
 Model::~Model() = default;
 bool Model::load(const Options& o, std::string& err) { return p_->load(o, err); }
 bool Model::step(int token, bool logits, std::string& err) { return p_->step(token, logits, err); }
+bool Model::step_rows(const int* states, const int* tokens, int n, std::string& err) {
+    return p_->step_rows(states, tokens, n, err);
+}
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err) {
     Impl& p = *p_;
     p.pm.last = -1;
@@ -17350,13 +17569,14 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     return ok;
 }
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
+int Model::chunk_unit() const { return p_->chunk > 0 ? p_->chunk : feed_unit(); }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_prompt_exact(bool on) { p_->pf_exact = on; }
 bool Model::cancelled() const { return p_->halted; }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, const penalty::Params* pen,
-                  const int32_t* window) {
-    return p_->sample(t, tp, tk, mp, seed, counter, pen, window);
+                  const int32_t* window, int row) {
+    return p_->sample(t, tp, tk, mp, seed, counter, pen, window, row);
 }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
 int Model::image_token() const { return p_->img_tok; }
@@ -17410,8 +17630,8 @@ void Model::save_profile() const { p_->save_profile(); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::request_end(int64_t generated) { p_->request_end(generated); }
 void Model::request_begin() { p_->request_begin(); }
-bool Model::request_standin_begin(int floor_asked, float mult_asked) { return p_->request_standin_begin(floor_asked, mult_asked); }
-void Model::request_standin_end() { p_->request_standin_end(); }
+bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
+void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)

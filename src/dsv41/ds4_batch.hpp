@@ -18,21 +18,12 @@ constexpr int kMain = kSlots;       // the main one's number
 
 inline bool set_nonzero(const char* v) { return v != nullptr && *v != 0 && std::strcmp(v, "0") != 0; }
 
-// The opt-in switches that are on (`get`: getenv) and share state, learn across conversations or make choices that depend
-// on what is resident: with any of them the engine does not start with --batch.  Empty: none.
+// The opt-in switches that are on (`get`: getenv) that the batch engine does not run: with any of them the engine does not start with
+// --batch. Empty: every feature runs with --batch (per slot, or as a shared learner with accounting: docs/BATCH-ds-features.md).
 template <class Get>
 std::vector<std::string> refused_env(Get get) {
-    static const char* const k[] = {
-        "STRATA_STANDIN", "STRATA_PREFILL_STANDIN", "DS4_MASK", "DS4_MASK_RESIDENT", "DS4_STANDIN_LEARN",
-        "DS4_STANDIN_BALANCE", "DS4_SUBFIT", "DS4_SWAP_SECOND_PASS", "STRATA_LOWRANK", "STRATA_DS4_DISK_SKIP_W",
-        "DS4_LAYER_LIVE", "DS4_LAYER_SHARE", "DS4_LAYER_LEARN", "DS4_LAYER_SUB", "DS4_ROLLBACK", "STRATA_ROLLBACK", "DS4_KV_REFRESH",
-        "DS4_RING", "DS4_LEND", "STRATA_LA_LEARN", "DS4_CHUNK_LEARN"};
-    std::vector<std::string> on;
-    for (const char* n : k)
-        if (set_nonzero(get(n))) on.push_back(n);
-    const char* pick = get("DS4_PICK");   // (the adaptive path model learns from timings)
-    if (pick != nullptr && std::strcmp(pick, "adaptive") == 0) on.push_back("DS4_PICK=adaptive");
-    return on;
+    (void) get;
+    return {};
 }
 
 // "BGEN <slot> <max_new> <rest>": slot, max_new and the rest (it starts with its space).  False: not that.
