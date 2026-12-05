@@ -95,6 +95,26 @@ Design, what is not done (admission copy, lent arena), live tests: `BATCH-ds-sta
 |---|---|---|
 | 5 (decode beside a read, BYIELD) | prompt loop: one `batch_window()` between pieces, state reselected; BYIELD of the admission slot takes the queued line and ends the read (`YIELDED`, `DONE`, `BADM`), no pictures/held list | two requests: a long prompt into slot 0 while slot 1 decodes; each answer equal to its solo answer; with a `BYIELD 0` mid-read the read yields and then completes equal to its solo answer; flag unset: identical to stage 2 |
 
+## Features pass 2: every refused feature (current state, supersedes the stage-5 table below)
+
+Per feature: wiring without `--batch`, whether it acts, flags, the log line to grep, bugs found: `BATCH-ds-features.md` (sections 1-10).
+Commits in order: `ab6d1ba1c` penalties per slot; `073d47533` stand-in learners, mask, mask resident, second pass (tuner request
+boundary per state); `40d2f45a8` skip rules, look-ahead learner; `caf43d676` kept conversations (end-of-engine save per state);
+`bd946fe4e` ring, lend, KV refresh (per request state, only when no slot decodes), adaptive pick; `ce8d7a74f` combined-window fix
+(a_pre per row); `a13cce184` combined window binds each row's state (no selection per layer); `ba620e75f` combined window with stand-ins
+(per-row re-check); `37cecda16` rollback per slot; `b90616c3f` DSpark drafter per slot.
+
+Refused now: `STRATA_BATCH_COMBINED=1` with a loaded drafter (`--dspark`, default on): the combined rows are not tapped and seeded
+(`BATCH-ds-features.md` section 10). Use `--dspark none` for the combined window until that is built. Nothing else is refused.
+
+Tests, GPU-free: `batch_test` ok; `serve.test_server` + parallel + admit_order (run in this pass). Not run: the engine (no GPU).
+
+Live tests to run (each needs the card): (1) `--batch 2`, two requests, each answer equal to its solo answer (no flags);
+(2) the same with `STRATA_BATCH_COMBINED=1 --dspark none` (the fix in `ce8d7a74f`); (3) one slot with `DS4_ROLLBACK=1` and a stand-in brake,
+the rewind line `ds4 batch: slot N: rollback: rewound` and an answer equal to the solo run; (4) two slots with `--dspark on`, the line
+`ds4 batch: slot N: drafts A of O kept`, answers equal to solo; (5) kept conversations: a second request continuing the first, `ds4 slots:
+took back`.
+
 ## Stage 5 (what is left per slot): status
 
 No code in this step. Each item is either refused with its reason (table "Still refused or not started") or not started:
