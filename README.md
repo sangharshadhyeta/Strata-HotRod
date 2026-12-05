@@ -624,6 +624,11 @@ contributors (MIT; its notice is kept in [`third_party/project-maya`](third_part
 The author's part, about 540 commits in solid.cpp and about 630 (Qwen) and
 120 (DeepSeek) on top of Strata, was done with Claude Code as an AI coding assistant.
 
+Intel Arc testing of this fork is community work, since the author has no Intel hardware:
+[TawusGames](https://github.com/TawusGames) reported the SYCL link error and benchmarked and debugged it on an Arc B580
+([#13](https://github.com/sangharshadhyeta/Strata-HotRod/issues/13); details in
+[docs/INTEL_ARC.md](docs/INTEL_ARC.md#hotrod-results-from-the-community)).
+
 </div>
 
 <details>
