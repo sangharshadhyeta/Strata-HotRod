@@ -337,8 +337,8 @@ class FakeEngine:
     """Answers (three tokens a prompt). With settle_at, the engine writes a settled prompt-chunk row after that many rounds
     (three prompts a round). QUIT saves a new look-ahead file, as the engine does."""
 
-    def __init__(self, pack, settle_at=None, fail_at=None):
-        self.pack, self.settle_at, self.fail_at = pack, settle_at, fail_at
+    def __init__(self, pack, settle_at=None, fail_at=None, tuner=True):
+        self.pack, self.settle_at, self.fail_at, self.tuner = pack, settle_at, fail_at, tuner
         self.prompts = 0
         self.proc = FakeProc(lambda: (pack / "hotrod-predictor.bin").write_bytes(b"NEW-LEARNED"))
 
@@ -348,6 +348,8 @@ class FakeEngine:
             raise RuntimeError("the engine ended")
         if self.settle_at is not None and self.prompts == 3 * self.settle_at:
             (self.pack / "prefill-chunk.txt").write_text("gpu 4096 1 1000\n", encoding="utf-8")
+            if self.tuner:   # the stand-in tuner's own settled line (the engine's save, STRATA_STANDIN_BURST=1)
+                (self.pack / "standin-tune.txt").write_text("budget 0.1\nquiet 4\nsettled 1\n", encoding="utf-8")
         yield 1
         yield 2
         yield 3
@@ -377,7 +379,7 @@ class TestTraining(unittest.TestCase):
 
     def test_stops_when_the_chunk_settles_after_the_minimum_rounds(self):
         out, _ = self.train(FakeEngine(self.pack, settle_at=1))
-        self.assertEqual(out["stop"], "the prompt chunk settled")
+        self.assertEqual(out["stop"], "the prompt chunk and the stand-in tuner settled")
         self.assertEqual(out["rounds"], DS.TRAIN_MIN_ROUNDS)
         self.assertTrue(out["settled"])
         self.assertIn("hotrod-predictor.bin", out["changed"])
@@ -388,6 +390,32 @@ class TestTraining(unittest.TestCase):
         backup = self.pack / (DS.BACKUP_PREFIX + "t1")
         self.assertEqual((backup / "hotrod-predictor.bin").read_bytes(), b"OLD-LEARNED")
         self.assertEqual((backup / "standin-tune.txt").read_text(encoding="utf-8"), "budget 1.0\n")
+
+    def test_the_chunk_alone_does_not_stop_the_training(self):
+        # 5 Dec: the training also waits for the stand-in tuner's settled line; a chunk that settles while the tuner does not runs to the cap
+        with mock.patch.object(DS, "TRAIN_MAX_ROUNDS", 3):
+            out, _ = self.train(FakeEngine(self.pack, settle_at=1, tuner=False))
+        self.assertEqual(out["rounds"], 3)
+        self.assertIn("round cap", out["stop"])
+        self.assertTrue(out["settled"])
+
+    def test_the_training_engine_starts_the_stand_in_burst(self):
+        seen = {}
+
+        def start(cfg, env, log):
+            seen.update(env)
+            return FakeEngine(self.pack, settle_at=1)
+        DS.train_learners({"exe": "x"}, self.pack, self.work, FakeTok(), say=lambda _m: None, start_engine=start, stamp="t4")
+        self.assertEqual(seen["STRATA_STANDIN_BURST"], "1")
+
+    def test_standin_settled_reads_the_settled_line(self):
+        path = self.pack / "standin-tune.txt"
+        path.write_text("budget 0.1\nquiet 2\nsettled 0\n", encoding="utf-8")
+        self.assertFalse(DS.standin_settled(self.pack))
+        path.write_text("budget 0.1\nquiet 4\nsettled 1\n", encoding="utf-8")
+        self.assertTrue(DS.standin_settled(self.pack))
+        path.unlink()
+        self.assertFalse(DS.standin_settled(self.pack))
 
     def test_the_round_cap_stops_a_chunk_that_never_settles(self):
         with mock.patch.object(DS, "TRAIN_MAX_ROUNDS", 3):

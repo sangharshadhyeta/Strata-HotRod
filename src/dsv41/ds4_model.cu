@@ -5402,6 +5402,10 @@ struct Model::Impl {
                     if (const char* te = std::getenv("STRATA_TUNE_MIN_EFFECT")) tune.set_min_effect(std::atof(te));
                     if (const char* tg = std::getenv("STRATA_TUNE_CUT_GUARD")) tune.set_cut_guard(std::atoi(tg) != 0);
                     if (const char* tx = std::getenv("STRATA_FRAGILE_EXPLORE_EVERY")) tune.set_explore_every(std::atoll(tx));
+                    // 5 Dec: the calibration burst (tools/calibrate_ds.py runs it while it trains the learners): shorter budget tests, and
+                    // the settled rule's count (STRATA_STANDIN_SETTLE: how many quiet tests settle it; the default is in ds4_standin_tune.hpp)
+                    if (const char* sb = std::getenv("STRATA_STANDIN_BURST")) tune.set_burst(std::atoi(sb) != 0);
+                    if (const char* ss = std::getenv("STRATA_STANDIN_SETTLE")) tune.set_settle_quiet(std::atoi(ss));
                     const char* tk = std::getenv("STRATA_TUNE_K");
                     const bool want_margin = tk != nullptr && std::atoi(tk) != 0;
                     tune.set_margin_test(want_margin, envf("STRATA_FRAGILE_K_MULT", 1.0f));

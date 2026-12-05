@@ -221,6 +221,15 @@ def chunk_settled(pack: Path) -> bool:
     return any(len(line.split()) >= 3 and line.split()[-2] == "1" for line in text.splitlines())
 
 
+def standin_settled(pack: Path) -> bool:
+    """The stand-in tuner has settled: a "settled 1" line in <pack>/standin-tune.txt (written by the engine's save, 5 Dec)."""
+    try:
+        text = (pack / "standin-tune.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(len(line.split()) == 2 and line.split()[0] == "settled" and line.split()[1] == "1" for line in text.splitlines())
+
+
 def server_up(port, host: str = "127.0.0.1", timeout: float = 1.0) -> bool:
     try:
         socket.create_connection((host, int(port)), timeout=timeout).close()
@@ -542,7 +551,9 @@ def train_learners(cfg: dict, pack: Path, work: Path, tok, *, say=print, start_e
     tdir = work / "train"
     tdir.mkdir(parents=True, exist_ok=True)
     log = tdir / "engine.log"
-    env = {"STRATA_KEEP_LEFTOVERS": "1", "STRATA_DS4_SLOT_DIR": str(tdir / "slots"), "STRATA_LA_LEARN": "1"}
+    # STRATA_STANDIN_BURST: the stand-in tuner's calibration burst (shorter budget tests; it settles after its last tests kept the base)
+    env = {"STRATA_KEEP_LEFTOVERS": "1", "STRATA_DS4_SLOT_DIR": str(tdir / "slots"), "STRATA_LA_LEARN": "1",
+           "STRATA_STANDIN_BURST": "1"}
     if start_engine is None:
         import serve.server as SRV                       # child_env, engine_args, StrataEngine: the server's own start
 
@@ -573,10 +584,12 @@ def train_learners(cfg: dict, pack: Path, work: Path, tok, *, say=print, start_e
                 for _ in eng.generate(ids, TRAIN_MAX_NEW, {"temperature": 0}, cancel):
                     pass
             settled = chunk_settled(pack)
-            if rounds % 4 == 0 or (settled and rounds >= TRAIN_MIN_ROUNDS):
-                say(f"  learning round {rounds}: the prompt chunk is {'settled' if settled else 'not settled yet'}")
-            if settled and rounds >= TRAIN_MIN_ROUNDS:
-                stop = "the prompt chunk settled"
+            tuned = standin_settled(pack)
+            if rounds % 4 == 0 or (settled and tuned and rounds >= TRAIN_MIN_ROUNDS):
+                say(f"  learning round {rounds}: the prompt chunk is {'settled' if settled else 'not settled yet'}, "
+                    f"the stand-in tuner is {'settled' if tuned else 'not settled yet'}")
+            if settled and tuned and rounds >= TRAIN_MIN_ROUNDS:
+                stop = "the prompt chunk and the stand-in tuner settled"
                 break
     except Exception as e:                               # noqa: BLE001 - the engine ended early: its learned files still save
         why = str(e).strip().splitlines()[0][:200] if str(e).strip() else type(e).__name__

@@ -351,6 +351,57 @@ static void test_save_load() {
     std::filesystem::remove(b_path + ".nob");
 }
 
+// 7 (5 Dec). The calibration burst (set_burst) shortens the budget tests to 200 tokens an arm; the settled rule is a count of quiet
+// budget tests (saved as "quiet", with a derived "settled" line the calibration reads); a file without "quiet" starts unsettled.
+static void test_burst_and_settled() {
+    const std::string path = tmp_path("ds4_standin_tune_burst.txt");
+    StandinTune t;
+    t.configure(0.1f, 4.0f, false, true);
+    CHECK(t.auto_min() == 400);
+    CHECK(!t.settled());
+    CHECK(t.quiet_tests() == 0);
+    t.set_burst(true);
+    CHECK(t.burst());
+    CHECK(t.auto_min() == 200);
+    t.set_burst(false);
+    CHECK(t.auto_min() == 400);
+
+    // a file with a quiet count: the tuner loads it and is settled at the default 4 quiet tests (not at 3)
+    { std::ofstream f(path); f << "budget 0.1\nquiet 3\n"; }
+    StandinTune s;
+    s.configure(0.1f, 4.0f, false, true);
+    CHECK(s.load(path));
+    CHECK(s.quiet_tests() == 3);
+    CHECK(!s.settled());
+    s.set_settle_quiet(3);
+    CHECK(s.settled());
+    const std::string out = path + ".out";
+    CHECK(s.save(out));
+    const std::string saved = slurp(out);
+    CHECK(saved.find("quiet 3\n") != std::string::npos);
+    CHECK(saved.find("settled 1\n") != std::string::npos);
+
+    // no quiet line (a file of before): unsettled, and saved as settled 0
+    { std::ofstream f(path); f << "budget 0.1\n"; }
+    StandinTune u;
+    u.configure(0.1f, 4.0f, false, true);
+    CHECK(u.load(path));
+    CHECK(u.quiet_tests() == 0);
+    CHECK(u.save(out));
+    CHECK(slurp(out).find("settled 0\n") != std::string::npos);
+
+    // the settle count is kept to a sane range: 0 and absurd values are refused (the default stays)
+    StandinTune v;
+    v.set_settle_quiet(0);
+    v.set_settle_quiet(100000);
+    { std::ofstream f(path); f << "budget 0.1\nquiet 4\n"; }
+    CHECK(v.load(path));
+    CHECK(v.settled());
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(out);
+}
+
 // 6. The lifetime counts (alltok / allfl) join at begin_request, are saved and loaded (missing lines are 0), and halve above 200000.
 static void test_lifetime() {
     const std::string a_path = tmp_path("ds4_standin_tune_life_a.txt");
@@ -447,6 +498,7 @@ int main() {
     test_k();
     test_k_evidence();
     test_save_load();
+    test_burst_and_settled();
     test_lifetime();
     if (fails == 0) {
         std::printf("PASS ds4_standin_tune_test: all checks passed\n");
