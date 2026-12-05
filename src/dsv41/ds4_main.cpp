@@ -889,11 +889,25 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the request's own stand-in strictness (standin_floor / standin_mult), put on the engine's stand-in block for this slot's step only
         int standin_floor = strata::ds4::standin_req::kAbsent;
         float standin_mult = strata::ds4::standin_req::kMultAbsent;
+        // the request's penalties and its history (the same window the solo path keeps: the prompt's last token on, then each emitted token)
+        strata::ds4::penalty::Params pen;
+        std::vector<int32_t> pen_seq, pen_win;
     };
     BSlot bs[strata::ds4::batch::kSlots];
     const auto bdone = [&](int b, const char* fin) {
         std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
         bs[b].active = false;
+    };
+    // the next token of a slot's row: its own sampler draws, and with penalties the window of its history, the same the solo path
+    // uses; the picked token joins the history. row: the combined window's logit row of the slot (-1: the slot's own step)
+    const auto pick_for = [&](BSlot& sl, int row) -> int {
+        if (!sl.pen.active())
+            return m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, nullptr, nullptr, row);
+        sl.pen_win.resize((size_t) sl.pen.last_n);
+        strata::ds4::penalty::window_row(sl.pen_seq, sl.pen.last_n, sl.pen_win.data());
+        const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, &sl.pen, sl.pen_win.data(), row);
+        sl.pen_seq.push_back((int32_t) y);
+        return y;
     };
     // STRATA_BATCH_COMBINED=1 (stage 3, docs/BATCH-ds-stage3.md): two decoding slots share one window (the MoE of both rows together);
     // read once. Off (the default): the turn-taking loop below, as before.
@@ -926,7 +940,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int b = rows[i];
             BSlot& sl = bs[b];
             m.select_slot(b);   // (its position and length for the end test; the logits are the window's row i)
-            const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++, nullptr, nullptr, i);
+            const int y = pick_for(sl, i);
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
             bool eos_hit = false;
@@ -976,7 +990,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 m.reset();
                 continue;
             }
-            const int y = m.sample(sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter++);
+            const int y = pick_for(sl, -1);
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
             bool eos_hit = false;
@@ -1040,7 +1054,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (batched) {
             // (penalties: the Qwen engine disables them in batch windows, src/core/verify.cpp:7297, so they stay refused.
             //  standin_floor / standin_mult: per slot, set for the slot's own steps - see batch_window and BSlot.)
-            const char* why = r.pen.active() ? "penalties are not supported with --batch" : nullptr;
+            // (penalties: each slot keeps its own history and window, see pick_for; the Qwen engine disables them in batch windows)
+            const char* why = nullptr;
             const int set = admit >= 0 ? admit : strata::ds4::batch::kMain;   // (a request on the control lines: the main state)
             req_state = set;
             if (why != nullptr) {
@@ -1316,6 +1331,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (r.spec < 0 ? spec : r.spec != 0)
                 std::fprintf(stderr, "ds4 serve: penalties (penalty_last_n=%d) on this request: its drafts are off (the drafted-token verify does not penalise), so it decodes one token a step\n",
                              r.pen.last_n);
+            // the evidence line of the penalties (stage 5: they act in the plain step, drafts or not, and in batch slots too)
+            std::fprintf(stderr, "ds4 serve: penalties on this request: window %d, repeat %g, freq %g, present %g, history %zu tokens\n",
+                         r.pen.last_n, (double) r.pen.repeat, (double) r.pen.freq, (double) r.pen.present, pen_seq.size());
         }
         // one pick: the plain launch when no penalty is on (as before), else the window of the history as it stands
         std::vector<int32_t> pen_win;
@@ -1582,6 +1600,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 sl.seed = r.seed;
                 sl.standin_floor = r.standin_floor;
                 sl.standin_mult = r.standin_mult;
+                sl.pen = r.pen;   // (penalties: the history the solo path had at this token, its last token included)
+                sl.pen_seq = pen_on ? pen_seq : std::vector<int32_t>();
+                if (pen_on) std::fprintf(stderr, "ds4 batch: slot %d keeps the request's penalties (window %d, history %zu tokens)\n", admit, r.pen.last_n, sl.pen_seq.size());
                 sl.counter = counter;
                 sl.t0 = now_ms();
             }
