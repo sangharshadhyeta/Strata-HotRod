@@ -263,7 +263,15 @@ def refusal(cfg: dict, proc_root: str = "/proc") -> str | None:
 
 
 def is_deepseek(cfg: dict) -> bool:
-    return cfg.get("arch") == "deepseek41" or "--pack" in [str(a) for a in cfg.get("args") or []]
+    """A DeepSeek config: its arch says so (setup writes "deepseek41"). A config with no arch is DeepSeek only when its pack is a
+    DeepSeek pack (the pack's ds4.txt, which the DeepSeek engine reads). Qwen's configs also carry --pack, so --pack alone is not it."""
+    arch = cfg.get("arch")
+    if arch:
+        return arch == "deepseek41"
+    args = [str(a) for a in cfg.get("args") or []]
+    if "--pack" not in args or args.index("--pack") + 1 >= len(args):
+        return False
+    return (Path(args[args.index("--pack") + 1]) / "ds4.txt").is_file()
 
 
 def plan(saved: dict | None, *, hip: bool = False, no_calibrate: bool = False) -> str:

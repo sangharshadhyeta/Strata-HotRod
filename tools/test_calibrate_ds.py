@@ -213,7 +213,7 @@ class EntryTests(unittest.TestCase):
             port = srv.getsockname()[1]
             with tempfile.TemporaryDirectory() as d:
                 path = Path(d) / "strata-ds41v.json"
-                path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "port": port,
+                path.write_text(json.dumps({"exe": "/nonexistent/strata-dsv41", "port": port, "arch": "deepseek41",
                                             "args": ["--pack", d]}), encoding="utf-8")
                 lines = []
                 res = DS.run(path, say=lines.append)
@@ -265,10 +265,22 @@ class TestRouting(unittest.TestCase):
             CAL.run({"exe": "x", "arch": "deepseek41", "args": []}, say=lambda _m: None, start_engine=lambda *a, **k: None)
         self.assertIn("calibrate_ds", str(ctx.exception))
 
-    def test_sweep_refuses_a_deepseek_pack_without_arch(self):
-        import calibrate as CAL
-        with self.assertRaises(ValueError):
-            CAL.run({"exe": "x", "args": ["--pack", "/nonexistent/pack"]}, say=lambda _m: None, start_engine=lambda *a, **k: None)
+    def test_a_deepseek_pack_without_arch_is_deepseek(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "pack"
+            pack.mkdir()
+            (pack / "ds4.txt").write_text("arch deepseek41\n", encoding="utf-8")
+            self.assertTrue(DS.is_deepseek({"exe": "x", "args": ["--pack", str(pack)]}))
+
+    def test_a_qwen_config_with_a_pack_is_not_deepseek(self):
+        # Qwen's configs carry --pack too (its online tuner's state lives there): --pack alone never makes a DeepSeek config
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "qwen-pack"
+            pack.mkdir()
+            (pack / "index.txt").write_text("x\n", encoding="utf-8")
+            cfg = {"exe": "x", "args": ["--pack", str(pack)]}
+            self.assertFalse(DS.is_deepseek(cfg))
+            self.assertFalse(DS.is_deepseek({"exe": "x", "arch": "qwen36", "args": ["--pack", "/nonexistent"]}))
 
     def test_setup_routes_deepseek_to_its_own_tuning(self):
         from unittest import mock
