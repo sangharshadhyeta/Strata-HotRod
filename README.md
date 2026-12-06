@@ -82,10 +82,10 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 
 <table width="100%">
 <tr>
-<td align="center" width="25%"><h2>STAND-INS</h2>residency-aware expert substitution: a missed expert is replaced by a resident one when router weight × logit gap ≤ the per-layer budget (RCO / GSQ)</td>
-<td align="center" width="25%"><h2>LOOPING</h2>looped core layers: a loop adapter and N passes, pass-1 expert outputs (real and stand-in) reused in later passes, new pass-2 picks computed or stand-in by switch; <code>--loop-passes</code>, off by default</td>
-<td align="center" width="25%"><h2>LOOK-AHEAD</h2>learned router predictor: prefetches the experts expected to be routed next, SSD → RAM → VRAM, ahead of the layer that needs them</td>
-<td align="center" width="25%"><h2>262K CONTEXT</h2>paged K/V streaming: 8-bit K/V, 32,768 positions per layer resident in VRAM, the rest in RAM</td>
+<td align="center" width="25%"><h2>🧩 STAND-INS</h2>residency-aware expert substitution: a missed expert is replaced by a resident one when router weight × logit gap ≤ the per-layer budget (RCO / GSQ)</td>
+<td align="center" width="25%"><h2>🔁 LOOPING</h2>looped core layers: a loop adapter and N passes, pass-1 expert outputs (real and stand-in) reused in later passes, new pass-2 picks computed or stand-in by switch; <code>--loop-passes</code>, off by default</td>
+<td align="center" width="25%"><h2>🔭 LOOK-AHEAD</h2>learned router predictor: prefetches the experts expected to be routed next, SSD → RAM → VRAM, ahead of the layer that needs them</td>
+<td align="center" width="25%"><h2>📜 262K CONTEXT</h2>paged K/V streaming: 8-bit K/V, 32,768 positions per layer resident in VRAM, the rest in RAM</td>
 </tr>
 </table>
 
