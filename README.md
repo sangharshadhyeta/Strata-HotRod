@@ -1,8 +1,9 @@
+<p align="center"><i> Next Weekend: Looper hardening & Qwen 4 test.</i></p>
+
 <p align="center">We don't take on other hardware: we have only an NVIDIA card to test on, and only weekends, which go into new
 ideas for running big models on small machines. You are free to fork this and make your own changes for your hardware;
 pull requests are welcome.</p>
 
-<p align="center"><i> Next Weekend: Looper hardening & Qwen 4 test.</i></p>
 <p align="center"><i> Coming Soon: <s>A system which rewires the model around the way you use it.</s></i></p>
 
 <p align="center">Watch this first: <a href="https://youtu.be/WSJL4SOIZDg?si=qPTa3jeK4YtDLCPy">NoPlaceLikeLocalhost</a></p>
