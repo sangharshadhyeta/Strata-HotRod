@@ -1046,9 +1046,10 @@ function pushKeyWord(s) {                              // the key's face says th
   return s.kind === "count" ? s.options[0][1].replace(String(s.options[0][0]), String(s.default)) : "Default";
 }
 function isFree(s) { return s.kind === "number" || s.kind === "text"; }
+function fieldText(v) { return typeof v === "number" && Math.abs(v) >= 1e9 ? v.toExponential() : String(v); }
 function numField(si, s) {
   return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
-    `value="${esc(String(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">${s.title ? "" : '<span class="muted small">s</span>'}` +
+    `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">${s.title ? "" : '<span class="muted small">s</span>'}` +
     `<button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`;
 }
 // the push key: lit (in use) it returns the default; white it takes the other choice (a free number: the field takes the value)
@@ -1056,8 +1057,8 @@ function pressKey(si) {
   const s = engSwitches[si];
   if (!s) return;
   if (s.kind === "toggle") return flipToggle(si);
+  if (isFree(s)) { engShow(si); const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
   if (keyOn(s)) return chooseSwitch(si, null, "the default");
-  if (isFree(s)) { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
   const [v, label] = s.options[0];
   chooseSwitch(si, v, label);
 }
@@ -1084,24 +1085,185 @@ function rotaryLit(s, positions) {
   return i > 0 ? i : 0;
 }
 function engMsg(text) { $("eng-msg").textContent = text; }
-// one switch: two cells of the grid, as a Model settings row: its name, help and key; then its control
-function engItem(s, si) {
-  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
-  const label = `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(s.title || ENG_PLATE[s.key] || s.key)}</span>. ` +
-    `${esc(s.help)}${tag}<code>${esc(s.key)}</code></label>`;
-  let ctrl;
-  if (isPushKey(s)) {                                   // a pure on/off, or a setting with only two choices: one push key
-    const on = keyOn(s);
-    const word = s.kind === "toggle" ? (on ? "ON" : "OFF") : pushKeyWord(s);
-    ctrl = `<button type="button" class="eng-key eng-key--one" role="switch" aria-checked="${on}" aria-labelledby="eng-name-${si}" ` +
-      `data-s="${si}"><span class="eng-key__face"><span class="eng-key__word">${esc(word)}</span></span></button>` +
-      (isFree(s) ? numField(si, s) : "");
-  } else {
-    ctrl = `<div class="eng-rot" data-s="${si}"></div>` + (isFree(s) ? numField(si, s) : "");
-  }
-  return label + `<div class="eng-ctrl" data-key="${esc(s.key)}">${ctrl}</div>`;
+// the page's order: topic by topic (as the server first names them).  Every setting that is a key or a typed value is one
+// square key on its topic's panel, its name on the face (red: in use, white: off or the default); the dials have their own
+// area below, with the Reload key.  Pointing at a key (or focusing it) shows its explanation in the panel's readout, which
+// for a typed value also holds the field.
+const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving"];
+function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
+function engIsDial(s) { return !isPushKey(s) && !isFree(s) || (isFree(s) && !isPushKey(s)); }
+function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b)); }
+function engName(s) { return s.title || ENG_PLATE[s.key] || s.key; }
+function engState(s) {
+  if (s.kind === "toggle") return toggleOn(s) ? "ON" : "OFF";
+  if (isFree(s)) return keyOn(s) ? String(fieldText(s.value)) : "Default";
+  return pushKeyWord(s);
 }
-function renderSwitches(file, list) {
+function engSquare(s, si) {
+  const on = keyOn(s);
+  return `<button type="button" class="eng-key eng-key--one eng-sq" ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
+    `aria-describedby="eng-read-all" data-s="${si}"><span class="eng-key__face">` +
+    `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
+}
+function engReadout(s, si) {
+  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
+    (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
+      `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
+      `</div>` + (s.kind === "number" ? engFader(slideLabels(s, String(s.value ?? s.default ?? "")), [5],
+        `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" aria-label="Slide to change ${esc(engName(s))}">`) : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
+}
+// the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
+// setting's own lowest value.  It has no end stops: these settings have no natural maximum.
+function jogValue(s, text, dir) {
+  const low = s.min == null ? -Infinity : s.min;
+  let v = text === "" || !Number.isFinite(Number(text)) ? Math.max(0, low) : Number(text);
+  if (Math.abs(v) > 1000 || (dir > 0 && Math.abs(v) === 1000)) v = dir > 0 ? v * 2 : v / 2;
+  else v += dir * (s.whole || Math.abs(v) >= 100 ? 1 : 0.1);
+  v = s.whole ? Math.round(v) : Math.round(v * 100) / 100;
+  return Math.max(low, v);
+}
+// the value `notches` steps from `base` (the same steps whichever way the knob got there, so it always matches the scale)
+function slideValue(s, base, notches) {
+  let v = base;
+  for (let i = 0; i < Math.abs(notches); i++) v = String(jogValue(s, v, Math.sign(notches)));
+  return v;
+}
+// the printed scale: every second notch of the fader's twenty, as the value it gives from `base`
+function slideLabels(s, base) {
+  const at = base !== "" && Number.isFinite(Number(base)) ? base : String(Math.max(0, s.min ?? 0));
+  return Array.from({length: 11}, (_, i) => scaleText(Number(slideValue(s, at, 2 * i - 10))));
+}
+// a printed number has room for nine characters: a longer one is written to three digits and a power of ten
+function scaleText(v) {
+  const full = fieldText(v);
+  return full.length <= 9 ? full : v.toExponential(2).replace(".00e", "e").replace("e+", "e");
+}
+function slideRelabel(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), face = bar.closest(".eng-fader");
+  if (!s || !el || !face) return;
+  const labels = slideLabels(s, el.value.trim());
+  face.querySelectorAll(".eng-fader__scale span").forEach((span, i) => { span.textContent = labels[i]; });
+}
+const slideBase = new WeakMap();   // the field's value when the knob left the middle
+function slide(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`);
+  if (!s || !el) return;
+  if (!slideBase.has(bar)) {
+    const now = el.value.trim();
+    slideBase.set(bar, now !== "" && Number.isFinite(Number(now)) ? now : String(Math.max(0, s.min ?? 0)));
+  }
+  el.value = fieldText(Number(slideValue(s, slideBase.get(bar), Number(bar.value) / 8)));
+  engMsg("Press Set to save it.");
+}
+// let go: the knob returns to the middle and the scale is printed again around the new value
+function slideEnd(bar) { slideBase.delete(bar); bar.value = "0"; slideRelabel(bar); }
+// the face of a fader: the printed scale (red marks at `red`), then the slot with its knob or knobs
+function engFader(labels, red, inside) {
+  const last = labels.length - 1;
+  const scale = labels.map((v, i) => `<span class="${red.includes(i) ? "is-red" : ""}" style="--at:${i / last}">${v}</span>`).join("");
+  return `<div class="eng-fader"><div class="eng-fader__scale" aria-hidden="true">${scale}</div><div class="eng-fader__slot">${inside}</div></div>`;
+}
+// a low-high range: two thumbs on one track.  They cannot cross; the field above holds the text that Set saves
+function rankPair(s, text) {
+  const [a, b] = String(text).split("-").map(Number), top = s.rank_max;
+  const clamp = (v, d) => (Number.isFinite(v) ? Math.max(0, Math.min(top, Math.round(v))) : d);
+  const lo = clamp(a, 0), hi = clamp(b, top);
+  return [Math.min(lo, hi), Math.max(lo, hi)];
+}
+function engRange(s, si) {
+  const [lo, hi] = rankPair(s, s.value ?? s.default ?? "");
+  const thumb = (end, v, word) => `<input class="eng-range__in" type="range" min="0" max="${s.rank_max}" step="1" value="${v}" data-end="${end}" ` +
+    `data-s="${si}" aria-label="${esc(engName(s))}: ${word} rank">`;
+  return engFader(Array.from({length: s.rank_max + 1}, (_, i) => i), [0, s.rank_max],
+    `<div class="eng-range" style="--lo:${lo / s.rank_max};--hi:${hi / s.rank_max}"><i class="eng-range__track"></i>` +
+    `${thumb("lo", lo, "lowest")}${thumb("hi", hi, "highest")}</div>`);
+}
+function rangeMove(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), box = bar.closest(".eng-range");
+  if (!s || !el || !box) return;
+  const [low, high] = box.querySelectorAll(".eng-range__in");
+  if (Number(low.value) > Number(high.value)) bar.value = bar.dataset.end === "lo" ? high.value : low.value;
+  el.value = `${low.value}-${high.value}`;
+  box.style.setProperty("--lo", String(low.value / s.rank_max));
+  box.style.setProperty("--hi", String(high.value / s.rank_max));
+  engMsg("Press Set to save it.");
+}
+// Set and Default beside the display, always there: Set for a typed setting, Default for one that is not at its default
+function engSideKeys(s, si) {
+  const key = (cls, word, on) => `<button type="button" class="eng-key eng-sidekey ${cls}" data-s="${si}"${on ? "" : " disabled"}>` +
+    `<span class="eng-key__face"><span class="eng-key__word">${word}</span></span></button>`;
+  return key("eng-num__set", "Set", s != null && isFree(s)) + key("eng-default", "Default", s != null && s.value != null);
+}
+let engShown = {};     // per topic, the switch its readout shows (kept across redraws)
+let engPinned = {};    // per topic, a typed setting whose key was pressed: its field stays while the pointer crosses other keys
+function engShow(si, pressed) {
+  const s = engSwitches[si];
+  if (!s) return;
+  const t = "all", box = $("eng-read-all");   // one display for the whole panel
+  if (!box) return;
+  if (pressed) engPinned[t] = isFree(s) ? s.key : null;
+  else if (engPinned[t] && engPinned[t] !== s.key) return;
+  if (box.contains(document.activeElement) && engShown[t] !== s.key) return;   // being typed in: pointing elsewhere keeps it
+  engShown[t] = s.key;
+  box.innerHTML = engReadout(s, si);
+  $(`eng-side-${t}`).innerHTML = engSideKeys(s, si);
+}
+function engDial(s, si) {
+  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  return `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}` +
+    `<code>${esc(s.key)}</code></label><div class="eng-ctrl" data-key="${esc(s.key)}"><div class="eng-rot" data-s="${si}"></div>` +
+    `${isFree(s) ? numField(si, s) : ""}</div>`;
+}
+// the keys fill the panel with no holes, topic after topic.  The rows run in a zigzag (left to right, then right to left),
+// so a topic that goes over a row's end carries on directly underneath and stays one piece.  Each cell draws the sticker's
+// edge on the sides where its neighbour is another topic (or none), which outlines every topic whatever its shape.
+function engPack() {
+  const panel = $("eng-list").querySelector(".eng-panel");
+  if (!panel || !panel.clientWidth) return;
+  let cols = Math.max(3, Math.floor((panel.clientWidth - 8) / 110));
+  // a last row that is more than half blank caps: one column fewer, when that leaves fewer of them
+  const places = panel.querySelectorAll(".eng-cell").length + 1, blanks = (n) => (n - (places % n)) % n;
+  if (cols > 3 && blanks(cols) > cols / 2 && blanks(cols - 1) < blanks(cols)) cols -= 1;
+  panel.style.setProperty("--cols", String(cols));
+  const cells = [...panel.querySelectorAll(".eng-cell")], at = new Map();
+  const rows = Math.ceil((cells.length + 1) / cols);   // the keys and Reload
+  const place = (i) => { const row = Math.floor(i / cols), k = i % cols; return [row, (rows - 1 - row) % 2 ? cols - 1 - k : k]; };
+  cells.forEach((c, i) => {
+    const [row, col] = place(i);
+    c.style.gridRow = String(row + 1);
+    c.style.gridColumn = String(col + 1);
+    c.dataset.row = String(row);
+    c.dataset.col = String(col);
+    c.dataset.span = "1";
+    at.set(`${row},${col}`, c.dataset.topic);
+  });
+  panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());
+  for (let i = cells.length; i < rows * cols - 1; i++) {
+    const [row, col] = place(i), blank = document.createElement("div");
+    blank.className = "eng-blank";
+    blank.setAttribute("aria-hidden", "true");
+    blank.style.gridRow = String(row + 1);
+    blank.style.gridColumn = String(col + 1);
+    blank.innerHTML = "<i></i>";
+    panel.appendChild(blank);
+  }
+  const corner = panel.querySelector(".eng-reload-cell");
+  if (corner) { corner.style.gridRow = String(rows); corner.style.gridColumn = String(cols); }
+  cells.forEach((c) => {
+    const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
+    const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
+    const along = (r) => Array.from({length: span}, (_, n) => other(r, col + n)).some(Boolean);
+    c.classList.toggle("edge-t", along(row - 1));
+    c.classList.toggle("edge-b", along(row + 1));
+    c.classList.toggle("edge-l", other(row, col - 1));
+    c.classList.toggle("edge-r", other(row, col + span));
+  });
+}
+let engPackWidth = 0;
+new ResizeObserver((e) => { const w = Math.round(e[0].contentRect.width); if (w !== engPackWidth) { engPackWidth = w; engPack(); } }).observe($("eng-list"));
+function renderSwitches(file, unordered) {
+  const list = engArrange(unordered);
   engSwitches = list;
   $("eng-file").textContent = file;
   $("eng-card").hidden = !list.length;
@@ -1113,10 +1275,25 @@ function renderSwitches(file, list) {
     else if (active.classList.contains("eng-num__in")) refocus = `#${active.id}`;
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
-  const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
-  $("eng-list").innerHTML = list.map((s, si) => engItem(s, si)).join("");
-  $("eng-list").appendChild(reloadRow);                            // the next free place: right of the last setting
-  list.forEach((s, si) => { if (!isPushKey(s)) mountRotary(si, s); });
+  const reloadKey = $("eng-reload"), reloadRow = $("eng-msg").closest(".eng-reload-row");   // kept: the same nodes, listener and state
+  const topics = [...new Set(list.map(engTopic))];
+  const groups = topics.map((t) => {
+    const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
+    return keys.map(([s, si]) => `<div class="eng-cell eng-group--${esc(ENG_TOPICS[t] || "other")}" data-topic="${esc(ENG_TOPICS[t] || "other")}">${engSquare(s, si)}</div>`).join("");
+  }).join("");
+  const panels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
+    `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all">${engSideKeys(null, -1)}</div></div>` +
+    `<div class="eng-panel">${groups}</div></div>`;
+  const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
+  $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
+  $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);   // its message line stays here
+  const corner = document.createElement("div");
+  corner.className = "eng-reload-cell";
+  corner.appendChild(reloadKey);
+  $("eng-list").querySelector(".eng-panel").appendChild(corner);
+  engPack();
+  dials.forEach(([s, si]) => mountRotary(si, s));
+  list.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
   if (refocus) {
     const again = $("eng-list").querySelector(refocus);
     if (again) again.focus({preventScroll: true});
@@ -1183,8 +1360,26 @@ function setNumber(si) {
 $("eng-list").addEventListener("click", (ev) => {
   const set = ev.target.closest(".eng-num__set");
   if (set) { setNumber(Number(set.dataset.s)); return; }
+  const d = ev.target.closest(".eng-default");
+  if (d) { chooseSwitch(Number(d.dataset.s), null, "the default"); return; }
   const k = ev.target.closest(".eng-key--one");
-  if (k) pressKey(Number(k.dataset.s));
+  if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
+});
+$("eng-list").addEventListener("input", (ev) => {
+  if (ev.target.matches(".eng-slide")) slide(ev.target);
+  else if (ev.target.matches(".eng-range__in")) rangeMove(ev.target);
+  else if (ev.target.matches(".eng-num__in")) {   // typed: the scale follows
+    const bar = ev.target.closest(".eng-read")?.querySelector(".eng-slide");
+    if (bar) slideRelabel(bar);
+  }
+});
+$("eng-list").addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
+$("eng-list").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-slide")) { setNumber(Number(ev.target.dataset.s)); ev.preventDefault(); }
+});
+for (const type of ["mouseover", "focusin"]) $("eng-list").addEventListener(type, (ev) => {
+  const k = ev.target.closest(".eng-sq");
+  if (k) engShow(Number(k.dataset.s));
 });
 $("eng-list").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-num__in")) {

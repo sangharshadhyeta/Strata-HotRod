@@ -93,8 +93,15 @@ SWITCHES = {
 # when the server starts (it is labelled "full" on the page)
 RELOAD_KEYS = {"mtp", "vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
+for _key, _topic in (("kv_grow", "memory"), ("parallel", "serving"), ("dspark", "drafting"), ("pictures", "serving"),
+                    ("client_dead_s", "serving"), ("client_timeout_s", "serving")):
+    if _key in SWITCHES:
+        SWITCHES[_key]["group"] = _topic
 SWITCHES.update(engine_switches.switches())            # the engine's own settings (env and flags): rows of data
 SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
+
+
+WORD_LABELS = {"auto:16384": "16K", "auto:32768": "32K"}   # dial labels short enough not to run into each other
 
 
 def options_of(key: str, cfg: dict | None = None) -> list:
@@ -105,7 +112,7 @@ def options_of(key: str, cfg: dict | None = None) -> list:
         if s["kind"] == "toggle":
             return [(True, "On"), (False, "Off")]
         if s["kind"] == "words":
-            return [(v, "Off" if v == "0" else str(v)) for v in s["values"]]
+            return [(v, WORD_LABELS.get(v, "Off" if v == "0" else str(v))) for v in s["values"]]
         return []
     if s["kind"] in ("toggle", "words"):
         return WORDS[key]
@@ -260,16 +267,18 @@ def view(cfg: dict, path: str | Path, batch_max: int = 0) -> dict:
         item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
                 "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
                 "options": [[o, label] for o, label in opts]}
+        item["group"] = s.get("group", "")
         if "title" in s:
             item["title"] = s["title"]
             item["default_value"] = s["default"]
         if s["kind"] == "number":
-            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"]})
+            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"],
+                         "whole": bool(s.get("whole"))})
         if k == "parallel" and (cfg or {}).get("arch") == "deepseek41":
             fits = f" The memory free at the last start fits {batch_max}." if batch_max > 1 else ""
             item.update({"kind": "number", "title": "Requests at once", "default": 1, "default_value": 1, "default_text": "1",
                          "help": f"How many requests the engine decodes together (--batch).{fits} Default: 1.",
-                         "min": 1, "min_open": False, "off": False})
+                         "min": 1, "min_open": False, "off": False, "whole": True})
         switches.append(item)
     return {"file": Path(path).name, "keys": out, "switches": switches,
             "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
