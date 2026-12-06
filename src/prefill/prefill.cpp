@@ -1506,7 +1506,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     // --loop-adapter type 4 keeps each prompt chunk's real outputs (fp16: core_len x 10 x n_embd x 2 bytes per token; 819 KB per token for 16
     // core layers): a chunk is at most as many tokens as fit 512 MiB, so the record stays under that.  A longer prompt is read in more chunks.
-    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_type() == 4) {
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type())) {
         const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) g.n_embd * 2;
         const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
         if (cap >= 1 && m.T > cap) m.T = cap;
@@ -3467,7 +3467,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                    : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
         // --loop-adapter (loop types 1-4): the pass-1 record for this chunk's rows (re-sized only when a larger chunk comes)
-        if (loop_on && !m.lrec.ensure(T, strata::kernels::loop_adapter().core_len(), (int64_t) g.n_embd, strata::kernels::loop_type() == 4, err))
+        if (loop_on && !m.lrec.ensure(T, strata::kernels::loop_adapter().core_len(), (int64_t) g.n_embd, strata::kernels::loop_keeps(strata::kernels::loop_type()), err))
             return false;
         // the plan index range this call runs: a layer-major pass runs one layer (the stock plan's index is layer - LB)
         const size_t sfrom = phase == PH_LAYER ? (size_t) (lay - LB) : 0;
@@ -4264,17 +4264,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool lp_exact = lp_later && lp_type == 1;
                     strata::kernels::LoopPick lp_pick{};
                     lp_pick.open = lp_later && strata::kernels::loop_p2_open();
-                    if (lp_later && (lp_type == 3 || lp_type == 4)) {
+                    if (lp_later && (lp_type == 3 || strata::kernels::loop_keeps(lp_type))) {
                         lp_pick.on = true;
-                        lp_pick.reuse = lp_type == 4;   // type 4: a reused real pick stays real (its pass-1 combine input is restored)
+                        lp_pick.reuse = strata::kernels::loop_keeps(lp_type);
+                        lp_pick.sub_stay = lp_type == 6;   // type 4: a reused real pick stays real (its pass-1 combine input is restored)
                         lp_pick.orig = lp_or;
                         lp_pick.sub = lp_sb;
                     }
                     // type 4: the reuse map of this layer (the pass-1 rank a later entry reuses, or -1); the rec and the combine are below
-                    int32_t* const lp_ru = lp_core && lp_type == 4 ? m.lrec.reuse + lp_lr * m.lrec.cap * 10 : nullptr;
+                    int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? m.lrec.reuse + lp_lr * m.lrec.cap * 10 : nullptr;
                     if (lp_first) strata::kernels::loop_pick_save(m.ids, lp_or, (int) T, 0, cs);
                     if (lp_later) strata::kernels::loop_pick_count(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
-                    if (lp_later && lp_type == 4)
+                    if (lp_later && strata::kernels::loop_keeps(lp_type))
                         strata::kernels::loop_reuse_mark(m.ids, lp_or, lp_sb, (int) T, 0, lp_ru, m.lrec.cnt, cs);
                     bool sa_now = false;   // this layer's stand-ins ran: the host copy of the picks and the tallies below apply
                     if (sa.on && !lp_exact) {
@@ -5585,7 +5586,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // --loop-adapter type 4 (prompt): pass 1 keeps the real picks' combine inputs (fp16); a later pass writes the reused picks' kept
                     // inputs over their Dm rows (scale 1) before the combine.  The multi-GPU peer combine and the latent path are refused here.
-                    if (lp_core && lp_type == 4 && (lp_first || lp_later)) {
+                    if (lp_core && strata::kernels::loop_keeps(lp_type) && (lp_first || lp_later)) {
                         if (peer_now || latent) {
                             err = "prefill: --loop-adapter type 4 does not run with a multi-GPU expert peer or latent experts yet";
                             return false;

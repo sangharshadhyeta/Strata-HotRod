@@ -204,6 +204,7 @@ struct LoopPick {
     const int32_t* orig = nullptr;
     const uint16_t* sub = nullptr;
     bool on = false;
+    bool sub_stay = false;   ///< type 6: a pick that pass 1 served with a stand-in is a stand-in again (on every rank, whatever the rule says); a reused real pick stays as in type 4
     bool open = false;    ///< STRATA_LOOP_P2_OPEN, a later pass: no stand-in budget bound (the open tail); the floor and the edge stay as configured
     int lo = -1;          ///< type 5, a later pass: the floor of the stand-in rule (0 = every rank, no exact edge); -1 = the configured floor
     bool reuse = false;   ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
@@ -220,6 +221,8 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
 
 /// The loop type in force (STRATA_LOOP_TYPE, read once; 2 when unset).  Any value other than 1..4 is refused by loop_type_check.
 int loop_type();
+/// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
+inline bool loop_keeps(int t) { return t == 4 || t == 6; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
 bool loop_p2_open();
 /// --loop-adapter only: prints the loop type in force once, and refuses at start what is not built (type 4, a bad value).  Returns false

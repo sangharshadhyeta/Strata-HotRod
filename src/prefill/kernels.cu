@@ -1915,12 +1915,13 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
     const bool bud = budget > 0.f;
     int swaps = 0;
     // STRATA_ROUTE_BUDGET_TAIL (budget_tail > 0, as decode's route_resident_k): a rank at or above lo takes the tail test instead of the margin
-    for (int r = bud ? 0 : first; r <= hi && r < 10; ++r) {
+    for (int r = (bud || lp.sub_stay) ? 0 : first; r <= hi && r < 10; ++r) {
         const int e = my[r];
         if (res[e] >= 0) continue;   // resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp): a pick that pass 1 served with a substitute is served real on this pass
         const int lps = strata::kernels::loop_pick_status(lp, t, e);
-        if (lps == 1 || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real)
+        if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real)
+        if (lp.sub_stay && r < first && lps != 1) continue;   // type 6: below the floor only a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;   // uniform across the warp
         const bool trank = budget_tail > 0.f && r >= lo;   // uniform across the warp
         float bv = -INFINITY;
@@ -1943,7 +1944,8 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         const float thr = (edge >= 0.f && lo > 0 && r == lo - 1) ? edge : margin;
         bool take = brank ? weights[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget
                         : trank ? weights[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget_tail : gap <= thr;
-        if (lps == 2 && !lp.reuse && bi >= 0) take = true;   // --loop-adapter type 3: a pick pass 1 served real takes its substitute when the rule has one
+        if (lps == 2 && !lp.reuse && bi >= 0) take = true;
+        if (lps == 1 && lp.sub_stay && bi >= 0) take = true;   // type 6   // --loop-adapter type 3: a pick pass 1 served real takes its substitute when the rule has one
         if (bi >= 0 && take) { my[r] = bi; ++swaps; }
     }
     if (lane == 0) {

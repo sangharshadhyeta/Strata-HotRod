@@ -558,12 +558,13 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     const float cap_row = (cap != nullptr && row_base + t < 32) ? cap[row_base + t] : INFINITY;
     float shift_acc = row_shift != nullptr ? row_shift[t] : 0.0f;
     bool cap_hit = false;
-    for (int r = (cheap != nullptr || bud) ? 0 : first; r <= hi && r < 10 && !fctl; ++r) {
+    for (int r = (cheap != nullptr || bud || lp.sub_stay) ? 0 : first; r <= hi && r < 10 && !fctl; ++r) {
         const int e = my[r];
         if (have(e)) continue;                          // already resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp: e is): a pick that pass 1 served with a stand-in is served real on this pass
         const int lps = loop_pick_status(lp, row_base + t, e);
-        if (lps == 1 || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real; its output is restored)
+        if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real; its output is restored; type 6: a pass-1 stand-in pick is not skipped)
+        if (lp.sub_stay && r < first && lps != 1) continue;   // type 6 visits ranks below the floor only for a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;               // STRATA_ROUTE_BUDGET: this rank takes the budget test (uniform across the warp)
         const bool trank = budget_tail > 0.f && r >= lo;   // STRATA_ROUTE_BUDGET_TAIL: this rank (at or above lo) takes the tail test (uniform across the warp)
         if (!brank) {
@@ -624,6 +625,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                                   : (edge >= 0.f && lo > 0 && r == lo - 1) ? edge : margin);
         // --loop-adapter type 3: a pick that pass 1 served real takes its stand-in whenever the rule has one (the margin does not decide it)
         if (lps == 2 && !lp.reuse && bi >= 0) take = true;
+        if (lps == 1 && lp.sub_stay && bi >= 0) take = true;   // type 6: a pick pass 1 served with a stand-in takes one again, whatever the margin and the budget say
         if (bi >= 0 && trank && bstats != nullptr && lane == 0) atomicAdd(bstats + (take ? 3 : 4), 1ull);   // bstats [3] tail replaced, [4] tail kept exact by the bound
         // STRATA_SUBFIT_APPLY=flip: in the flip re-check's exact window a pick the budget would read exactly takes its stand-in when the pair has a
         // fitted slot (the apply kernel corrects it); unfitted pairs stay exact (gate[4] is the same for the warp: uniform)
@@ -1058,7 +1060,7 @@ __device__ __forceinline__ void route_mask_warp(float* __restrict__ logits, int3
         // --loop-adapter type 3: a pick that pass 1 served with a stand-in is served real on this pass (not moved by the mask either)
         {
             const int lps = loop_pick_status(lp, row, e);   // (uniform across the warp)
-            if (lps == 1 || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick is not moved either)
+            if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick is not moved either)
         }
         // STRATA_MASK_RESIDENT: a masked pick that is already cheap stays (it costs no SSD read); it is still counted as seen
         if (res != nullptr && mask_cheap(e, res, ring, cheap)) continue;   // uniform across the warp
