@@ -269,19 +269,15 @@ body { background: var(--st-bg); }
 .cfg-form > .eng-row-start { grid-column-start: 1; }
 /* one panel per topic: the chrome push keys, square, in a metal frame */
 .eng-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(344px, 1fr)); gap: var(--st-s-4); margin-bottom: var(--st-s-4); }
-.eng-block { display: flex; flex-direction: column; gap: var(--st-s-2); min-width: 0; }
-.eng-panel { display: grid; grid-template-columns: repeat(auto-fill, 104px); justify-content: center; gap: 6px; padding: 8px;
+.eng-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.eng-panel { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; padding: 8px;
   border-radius: 7px; background: var(--chrome); border: 1px solid #2a2d31; box-shadow: inset 0 1px 0 #fff, 0 2px 4px rgba(0, 0, 0, .35); }
-.eng-key.eng-sq { width: 104px; height: 104px; min-width: 0; display: flex; }
+.eng-key.eng-sq { width: 100%; max-width: none; height: 104px; min-width: 0; display: flex; }
 .eng-key.eng-sq .eng-key__face { flex: 1; min-width: 0; min-height: 0; padding: 4px 1px; white-space: normal; display: flex;
   flex-direction: column; align-items: center; justify-content: space-between; overflow: hidden; }
 .eng-sq__name { flex: 1; display: flex; align-items: center; font: 400 13px/1.12 var(--st-font-display); letter-spacing: .02em;
   text-transform: uppercase; overflow-wrap: normal; word-break: keep-all; }
 .eng-sq__state { font: 400 11px/1 var(--st-font-mono); opacity: .85; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.eng-read { min-height: 104px; }
-.eng-read p { margin: 0 0 var(--st-s-2); }
-.eng-read code { display: block; font: 500 11px var(--st-font-mono); color: var(--st-ink-muted); margin-top: 2px; }
-.eng-read .eng-num { display: inline-flex; justify-content: flex-start; margin-right: var(--st-s-2); }
 .eng-dials > .eng-reload-row, .cfg-form.eng-dials > .eng-reload-row { grid-column: 3 / span 2; }
 @media (max-width: 720px) { .cfg-form.eng-dials > .eng-reload-row { grid-column: 1 / -1; } }
 .eng-name { font-weight: var(--st-fw-bold); color: var(--st-ink); }
@@ -587,8 +583,37 @@ body::after {
 /* a phone narrower than three full keys: the keys and their lettering shrink together */
 @media (max-width: 400px) {
   .eng-panels { grid-template-columns: minmax(0, 1fr); }
-  .eng-panel { grid-template-columns: repeat(3, minmax(0, 92px)); gap: 4px; padding: 5px; }
+  .eng-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 5px; }
   .eng-key.eng-sq { width: 100%; height: 92px; }
   .eng-sq__name { font-size: 11px; letter-spacing: 0; }
   .eng-sq__state { font-size: 10px; letter-spacing: 0; }
 }
+
+/* the readout: a green LED display above its panel with Set and Default stacked at its side.  Its height is fixed (a long
+   text scrolls), so the keys below never move while the pointer is over them.  The same in both themes: it is a display. */
+.eng-head { display: flex; align-items: stretch; gap: 6px; min-width: 0; width: 100%; }
+.eng-read { box-sizing: border-box; flex: 1; min-width: 0; height: 128px; overflow-y: auto; padding: 6px 12px; border-radius: 6px;
+  background: radial-gradient(ellipse at 50% 0%, #0f2a17 0%, #06110a 75%); border: 3px solid #8b9097; border-top-color: #d8dce1;
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, .85), 0 2px 4px rgba(0, 0, 0, .35); color: #6dff97; font: 400 12px/1.45 var(--st-font-mono);
+  text-shadow: 0 0 5px rgba(80, 255, 140, .55); scrollbar-color: #2f7a48 transparent; }
+.eng-read .eng-label { margin: 0 0 6px; color: inherit; font: inherit; }
+.eng-read .eng-name { color: #c4ffd6; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+.eng-read code { display: block; font: inherit; font-size: 10.5px; color: #3fb866; margin-top: 2px; }
+.eng-read .eng-idle { height: 100%; display: flex; align-items: center; justify-content: center; margin: 0; letter-spacing: .18em; opacity: .75; text-align: center; }
+.eng-read .eng-num { justify-content: flex-start; }
+.eng-read .eng-num__in { width: 160px; height: 30px; background: #030a05; color: #7dffa3; border: 1px solid #2f7a48; text-shadow: inherit; }
+.eng-read .eng-tag { background: transparent; border: 1px solid #b8a63a; color: #f1dc5a; }
+.eng-side { display: flex; flex-direction: column; gap: 6px; flex: none; height: 128px; }
+.eng-key.eng-sidekey { width: 88px; flex: 1; min-height: 0; display: flex; }
+.eng-sidekey .eng-key__face { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
+.eng-sidekey .eng-key__word { font-size: 15px; letter-spacing: .08em; }
+@media (max-width: 520px) {
+  .eng-read { height: 184px; padding: 6px 8px; font-size: 11px; }
+  .eng-side { height: 184px; }
+  .eng-read .eng-num__in { width: 100%; }
+  .eng-key.eng-sidekey { width: 66px; }
+  .eng-sidekey .eng-key__word { font-size: 13px; letter-spacing: .02em; }
+  .cfg-form.eng-dials { grid-template-columns: minmax(0, 1fr); }
+  .cfg-form.eng-dials > .eng-ctrl { justify-self: center; max-width: 100%; }
+}
+@media (min-width: 521px) and (max-width: 1023px) { .eng-read, .eng-side { height: 144px; } }

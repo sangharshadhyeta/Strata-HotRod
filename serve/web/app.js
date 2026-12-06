@@ -1108,8 +1108,14 @@ function engSquare(s, si) {
 function engReadout(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
-    (isFree(s) ? numField(si, s) +
-      `<button class="st-btn st-btn--secondary eng-default" type="button" data-s="${si}"${keyOn(s) ? "" : " disabled"}>Default</button>` : "");
+    (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
+      `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}"></div>` : "");
+}
+// Set and Default beside the display, always there: Set for a typed setting, Default for one that is not at its default
+function engSideKeys(s, si) {
+  const key = (cls, word, on) => `<button type="button" class="eng-key eng-sidekey ${cls}" data-s="${si}"${on ? "" : " disabled"}>` +
+    `<span class="eng-key__face"><span class="eng-key__word">${word}</span></span></button>`;
+  return key("eng-num__set", "Set", s != null && isFree(s)) + key("eng-default", "Default", s != null && s.value != null);
 }
 let engShown = {};     // per topic, the switch its readout shows (kept across redraws)
 let engPinned = {};    // per topic, a typed setting whose key was pressed: its field stays while the pointer crosses other keys
@@ -1123,6 +1129,7 @@ function engShow(si, pressed) {
   if (box.contains(document.activeElement) && engShown[t] !== s.key) return;   // being typed in: pointing elsewhere keeps it
   engShown[t] = s.key;
   box.innerHTML = engReadout(s, si);
+  $(`eng-side-${t}`).innerHTML = engSideKeys(s, si);
 }
 function engDial(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
@@ -1147,8 +1154,10 @@ function renderSwitches(file, unordered) {
   const topics = [...new Set(list.map(engTopic))];
   const panels = topics.map((t) => {
     const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
-    return keys.length ? `<div class="eng-block"><div class="eng-panel">${keys.map(([s, si]) => engSquare(s, si)).join("")}</div>` +
-      `<div class="eng-read" id="eng-read-${t}" data-t="${t}"><p class="muted small">Point at a key to read what it does.</p></div></div>` : "";
+    return keys.length ? `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-${t}" data-t="${t}">` +
+      `<p class="eng-idle">${esc((ENG_TOPICS[t] || "other").toUpperCase())} · POINT AT A KEY</p></div>` +
+      `<div class="eng-side" id="eng-side-${t}">${engSideKeys(null, -1)}</div></div>` +
+      `<div class="eng-panel">${keys.map(([s, si]) => engSquare(s, si)).join("")}</div></div>` : "";
   }).join("");
   const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
   $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
