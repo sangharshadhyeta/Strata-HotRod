@@ -1021,42 +1021,55 @@ struct LoopRec {
     uint16_t* sub = nullptr;             // device [core_len][cap]
     unsigned long long* cnt = nullptr;   // device [4]: pass-1 substituted picks, later-pass picks of such experts, later-pass picks, reused (run totals)
     uint16_t* rec = nullptr;             // type 4 only: device [core_len][cap][10][ncols] fp16, the pass-1 combine inputs of the real picks
+    bool rec_borrowed = false;           // rec is a slice of the prompt path's loan (carve): not ours to free, and it goes back with the loan
+    int64_t rec_cap = 0;                 // rec's token stride: the rows its layout was carved for (a borrowed slice) or `cap` (own allocation); orig/sub/reuse stride by `cap`
     int32_t* reuse = nullptr;            // type 4 only: device [core_len][cap][10], the pass-1 rank a later entry reuses, or -1
     int64_t cap = 0, cores = 0, ncols = 0;
     void release() {
         if (orig != nullptr) cudaFree(orig);
         if (sub != nullptr) cudaFree(sub);
         if (cnt != nullptr) cudaFree(cnt);
-        if (rec != nullptr) cudaFree(rec);
+        if (rec != nullptr && !rec_borrowed) cudaFree(rec);
         if (reuse != nullptr) cudaFree(reuse);
         orig = nullptr;
         sub = nullptr;
         cnt = nullptr;
         rec = nullptr;
+        rec_borrowed = false;
+        rec_cap = 0;
         reuse = nullptr;
         cap = 0;
         cores = 0;
         ncols = 0;
     }
     // (the caller's device is current: run_impl's OnDevice)
-    bool ensure(int64_t rows, int64_t core_len, int64_t n_embd, bool type4, std::string& err) {
+    bool ensure(int64_t rows, int64_t core_len, int64_t n_embd, bool type4, uint16_t* loan_rec, int64_t loan_rows, std::string& err) {
         const int64_t ncol = type4 ? n_embd : 0;
-        if (cnt != nullptr && rows <= cap && core_len == cores && ncol == ncols) return true;
-        release();
-        if (type4 && core_len * rows * 10 * ncol * 2 > (512ll << 20)) {   // (run_impl caps the chunk at init; this refuses a chunk that would not fit)
-            err = "prefill: --loop-adapter type 4: a prompt chunk of " + std::to_string((long long) rows) + " tokens does not fit the 512 MiB record";
+        if (loan_rec != nullptr && rows > loan_rows) {
+            err = "prefill: --loop-adapter: a prompt chunk of " + std::to_string((long long) rows) + " tokens is more than the " + std::to_string((long long) loan_rows) + " its record was carved for";
             return false;
         }
+        // the loan's slice moves with every layout (a request's own chunk): the record follows it, the counters stay
+        if (loan_rec != nullptr && cnt != nullptr && rows <= cap && core_len == cores && ncol == ncols) {
+            if (rec != nullptr && !rec_borrowed) cudaFree(rec);
+            rec = loan_rec;
+            rec_borrowed = true;
+            rec_cap = loan_rows;
+            return true;
+        }
+        if (cnt != nullptr && rows <= cap && core_len == cores && ncol == ncols && loan_rec == nullptr) return true;
+        release();
         if (cudaMalloc((void**) &orig, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &sub, (size_t) core_len * (size_t) rows * sizeof(uint16_t)) != cudaSuccess ||
             cudaMalloc((void**) &cnt, 4 * sizeof(unsigned long long)) != cudaSuccess ||
-            (type4 && (cudaMalloc((void**) &rec, (size_t) (core_len * rows * 10 * ncol) * sizeof(uint16_t)) != cudaSuccess ||
+            (type4 && ((loan_rec == nullptr && cudaMalloc((void**) &rec, (size_t) (core_len * rows * 10 * ncol) * sizeof(uint16_t)) != cudaSuccess) ||
                        cudaMalloc((void**) &reuse, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess))) {
             (void) cudaGetLastError();
             release();
             err = "prefill: --loop-adapter: the pass-1 record (the loop types) could not be allocated on the GPU";
             return false;
         }
+        if (loan_rec != nullptr) { rec = loan_rec; rec_borrowed = true; rec_cap = loan_rows; } else rec_cap = rows;
         (void) cudaMemset(sub, 0, (size_t) core_len * (size_t) rows * sizeof(uint16_t));
         (void) cudaMemset(cnt, 0, 4 * sizeof(unsigned long long));
         if (reuse != nullptr) (void) cudaMemset(reuse, 0xff, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t));
@@ -1079,11 +1092,13 @@ struct LoopRec {
         }
         std::fprintf(stderr, "strata loop: type %d (prompt): pass-1 picks served by a stand-in %llu; later-pass picks of those experts %llu "
                              "(%.2f per such pick); later-pass picks %llu; reused real picks (type 4) %llu\n",
-                     strata::kernels::loop_type(), h[0], h[1], h[0] ? (double) h[1] / (double) h[0] : 0.0, h[2], h[3]);
+                     strata::kernels::prefill_loop_type(), h[0], h[1], h[0] ? (double) h[1] / (double) h[0] : 0.0, h[2], h[3]);
     }
 };
 
 struct Prefill::Impl {
+    uint16_t* lrec_loan = nullptr;   // --loop-adapter type 4/6/7: the pass-1 record, a slice of the prompt loan (carve); null when the adapter keeps none
+    int64_t lrec_loan_rows = 0;
     LoopRec lrec;   // --loop-adapter, loop types 1-4 (allocated when a chunk runs under the adapter)
     int64_t peer_missing_bytes = 0;   // set_peer's first failing allocation: how far it was past the free memory (see peer_missing_mib)
     const core::WeightTable* wt = nullptr;
@@ -1504,13 +1519,6 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
-    // --loop-adapter type 4 keeps each prompt chunk's real outputs (fp16: core_len x 10 x n_embd x 2 bytes per token; 819 KB per token for 16
-    // core layers): a chunk is at most as many tokens as fit 512 MiB, so the record stays under that.  A longer prompt is read in more chunks.
-    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type())) {
-        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) g.n_embd * 2;
-        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
-        if (cap >= 1 && m.T > cap) m.T = cap;
-    }
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
@@ -1814,6 +1822,12 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
+    m.lrec_loan = nullptr;
+    m.lrec_loan_rows = 0;
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type())) {
+        m.lrec_loan = o.take<uint16_t>((size_t) (strata::kernels::loop_record_per_token(strata::kernels::loop_adapter().core_len(), (int64_t) N) / 2) * T, ok);
+        m.lrec_loan_rows = (int64_t) T;
+    }
     take_stage(o, ss, s, m.stage, ok);
     // The layer-major expert map (STRATA_PREFILL_LAYER_MAJOR=1): a slice of the borrowed loan, taken last so it never
     // starves another buffer, and counted by bytes_needed.  Not fatal: a map that does not fit leaves lm_map null, and
@@ -1837,13 +1851,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (a < end) { m.lm_dev = (uint8_t*) a; m.lm_dev_bytes = (uint64_t) (end - a); }
     }
     m.T = (int64_t) T;
-    // --loop-adapter types that keep the pass-1 outputs use a 512 MiB record: the chunk is capped to what it holds here too (the buffers
-    // may be carved for a bigger chunk, e.g. --prefill auto:16384); the prompt is then read in more, smaller chunks
-    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type()) && m.g != nullptr) {
-        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) m.g->n_embd * 2;
-        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
-        if (cap >= 1 && m.T > cap) m.T = cap;
-    }
     return ok;
 }
 
@@ -2503,12 +2510,6 @@ int64_t Prefill::plan_chunk(int64_t n) const {
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
-    // a loop adapter that keeps the pass-1 outputs holds only so many tokens in its 512 MiB record: a bigger forced chunk is read in pieces
-    if (impl_->g != nullptr && strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type())) {
-        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) impl_->g->n_embd * 2;
-        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
-        if (cap >= 1 && chunk > cap) { chunk = cap; single = false; }
-    }
     force_chunk_ = chunk;
     force_single_ = single;
     force_planned_ = planned;
@@ -2596,6 +2597,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    // --loop-adapter type 4/6/7: the pass-1 record (core_len x T x 10 x n_embd fp16) is part of the loan, so the chunk and the ring are sized with it
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()))
+        o.take<uint16_t>((size_t) (strata::kernels::loop_record_per_token(strata::kernels::loop_adapter().core_len(), (int64_t) N) / 2) * T, ok);
     // the layer-major expert map, borrowed (carve takes it from the same loan, last); an owned layout keeps cudaMalloc
     if (!owned_pages && lm_map_budget() > 0) o.take<uint8_t>((size_t) lm_map_budget(), ok);
     return o.used + (8u << 20);   // alignment slack
@@ -3480,7 +3484,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                    : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
         // --loop-adapter (loop types 1-4): the pass-1 record for this chunk's rows (re-sized only when a larger chunk comes)
-        if (loop_on && !m.lrec.ensure(T, strata::kernels::loop_adapter().core_len(), (int64_t) g.n_embd, strata::kernels::loop_keeps(strata::kernels::loop_type()), err))
+        if (loop_on && !m.lrec.ensure(T, strata::kernels::loop_adapter().core_len(), (int64_t) g.n_embd, strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()), m.lrec_loan, m.lrec_loan_rows, err))
             return false;
         // the plan index range this call runs: a layer-major pass runs one layer (the stock plan's index is layer - LB)
         const size_t sfrom = phase == PH_LAYER ? (size_t) (lay - LB) : 0;
@@ -4273,7 +4277,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     uint16_t* const lp_sb = lp_core ? m.lrec.sub + lp_lr * m.lrec.cap : nullptr;
                     const bool lp_first = lp_core && pass == 0;
                     const bool lp_later = lp_core && pass > 0;
-                    const int lp_type = strata::kernels::loop_type();
+                    const int lp_type = strata::kernels::prefill_loop_type();
                     const bool lp_exact = lp_later && lp_type == 1;
                     strata::kernels::LoopPick lp_pick{};
                     lp_pick.open = lp_later && strata::kernels::loop_p2_open();
@@ -5611,7 +5615,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         float* const rsd4 = use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
-                        uint16_t* const rc4 = m.lrec.rec + lp_lr * m.lrec.cap * 10 * N;
+                        uint16_t* const rc4 = m.lrec.rec + lp_lr * m.lrec.rec_cap * 10 * N;
                         if (lp_first)
                             strata::kernels::loop_reuse_save(m.Dm, m.slot_dev, rsd4, lp_sb, rc4, (int) T, 0, (int) N, m.cs);
                         else

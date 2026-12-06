@@ -9073,6 +9073,21 @@ int loop_type() {
     return v;
 }
 
+int prefill_loop_type() {
+    // the type the prompt path runs (STRATA_PREFILL_LOOP_TYPE, read once); decode keeps loop_type().  Unset: the same as decode.  A type that keeps no pass-1
+    // record (1, 2, 3, 5) takes the record out of the prompt loan, so the chunk grows.
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PREFILL_LOOP_TYPE");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e);
+        // unset: a decode type that keeps pass 1's outputs (6, 7) reads the prompt with its twin that keeps none (2, 5): the pass-1 record (819 KB
+        // per token) leaves the prompt loan, so the chunk grows 1536 -> 4096 and the read goes 80 -> 198 tok/s (6 Dec, 48k-token prompt, RTX 3060).
+        // A 23.6k-token five-fact prompt read the same answers under both.  STRATA_PREFILL_LOOP_TYPE=6 keeps the record.
+        const int t = loop_type();
+        return t == 6 ? 2 : (t == 7 ? 5 : t);
+    }();
+    return v;
+}
+
 bool loop_p2_open() {
     static const bool v = [] { const char* e = std::getenv("STRATA_LOOP_P2_OPEN"); return e != nullptr && std::atoi(e) != 0; }();
     return v;

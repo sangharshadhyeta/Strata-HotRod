@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -19,6 +20,7 @@
 #include <vector>
 
 namespace strata::kernels {
+
 namespace {
 
 constexpr int kChunkTok = 256;
