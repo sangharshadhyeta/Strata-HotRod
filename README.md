@@ -95,7 +95,7 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 The budget is spent unevenly across layers from a measured per-layer error map (RCO), and the substitute is fitted against the
 layer's own output on calibration text (GSQ). The picking rule is this fork's own. Works at 512, 384, 257, 130 and 96 experts per layer.
 
-**Looping.** The core layers run twice through a loop adapter (`--loop-adapter`). Off by default; the About page sets it:
+**Looping.** The core layers run twice through a loop adapter (`--loop-adapter`), the recurrent core and adapter of [Alexey Fateev (alesha-pro)](https://github.com/alesha-pro/Strata), ported onto this engine. Off by default; the About page sets it:
 
 | Switch | Choices | Meaning |
 |---|---|---|
@@ -658,6 +658,8 @@ The DeepSeek engine comes from **[Project Maya](https://github.com/mw00/project-
 contributors (MIT; its notice is kept in [`third_party/project-maya`](third_party/project-maya) on the DeepSeek branch).
 The author's part, about 540 commits in solid.cpp and about 630 (Qwen) and
 120 (DeepSeek) on top of Strata, was done with Claude Code as an AI coding assistant.
+
+The looped core (`--loop-adapter`) and its adapter are the work of **Alexey Fateev ([alesha-pro](https://github.com/alesha-pro))**: [alesha-pro/Strata](https://github.com/alesha-pro/Strata), branch `feat/looped-qwen4exp` (MIT). This fork ported his recurrent core onto its own engine; the loop design and the adapter weights are his.
 
 Intel Arc testing of this fork is community work, since the author has no Intel hardware:
 [TawusGames](https://github.com/TawusGames) reported the SYCL link error and benchmarked and debugged it on an Arc B580
