@@ -130,6 +130,7 @@ inline bool pcie_early_env() {
 }
 enum StageId : int { kStOther = 0, kStHc, kStAttn, kStGdn, kStFfn, kStRouter, kStDoor, kStShared,
                      kStPlan, kStVram, kStPcieWait, kStPcieExp, kStCpuWait, kStRows, kStHcWrite };
+constexpr int kStLater = 0x100;   // --loop-adapter: a stage mark recorded by a later pass (pass > 0) is charged to stage_ms2_
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
 struct RouteResidentCfg;
@@ -1070,7 +1071,7 @@ bool Verifier::stage_mark(cudaStream_t s, int stage, std::string& err) {
     if (stage_cur_ == nullptr) return true;
     cudaEvent_t e = stage_event(s, err);
     if (e == nullptr) return false;
-    stage_cur_->marks.push_back({e, stage});
+    stage_cur_->marks.push_back({e, stage | (stage_later_ ? kStLater : 0)});
     return true;
 }
 
@@ -1081,9 +1082,11 @@ void Verifier::stage_harvest(int key) {
     const StageChain& c = it->second;
     for (size_t k = 1; k < c.marks.size(); ++k) {
         float ms = 0.0f;
-        if (cudaEventElapsedTime(&ms, c.marks[k - 1].ev, c.marks[k].ev) == cudaSuccess)
-            stage_ms_[c.marks[k].stage] += (double) ms;
-        else
+        if (cudaEventElapsedTime(&ms, c.marks[k - 1].ev, c.marks[k].ev) == cudaSuccess) {
+            const int st = c.marks[k].stage;
+            if ((st & kStLater) != 0) stage_ms2_[st & ~kStLater] += (double) ms;
+            else stage_ms_[st] += (double) ms;
+        } else
             (void) cudaGetLastError();
     }
     for (const auto& p : c.shared) {
@@ -1097,8 +1100,22 @@ void Verifier::stage_harvest(int key) {
 void Verifier::stage_report() const {
     if (stage_windows_ == 0) return;
     const double w = (double) stage_windows_;
+    if (!strata::kernels::loop_adapter().loaded()) {   // loop off: the line as it has always been
+        std::fprintf(stderr,
+                     "strata decode stages (ms/window over %lld windows): plan-wait %.3f, vram-experts %.3f, pcie-wait %.3f, "
+                     "pcie-experts %.3f, cpu-wait %.3f, rows+combine %.3f, hc-write %.3f, hc-read %.3f, attn %.3f, gdn %.3f, "
+                     "ffn-read %.3f, router %.3f, doorbell %.3f, shared %.3f, other %.3f; shared stream %.3f (forked, overlaps, "
+                     "not in the sum)\n",
+                     (long long) stage_windows_, stage_ms_[kStPlan] / w, stage_ms_[kStVram] / w, stage_ms_[kStPcieWait] / w,
+                     stage_ms_[kStPcieExp] / w, stage_ms_[kStCpuWait] / w, stage_ms_[kStRows] / w, stage_ms_[kStHcWrite] / w,
+                     stage_ms_[kStHc] / w, stage_ms_[kStAttn] / w, stage_ms_[kStGdn] / w, stage_ms_[kStFfn] / w,
+                     stage_ms_[kStRouter] / w, stage_ms_[kStDoor] / w, stage_ms_[kStShared] / w, stage_ms_[kStOther] / w,
+                     stage_shared_ms_ / w);
+        return;
+    }
+    // --loop-adapter: the first pass and the later passes, the same stages each (the shared stream is not split)
     std::fprintf(stderr,
-                 "strata decode stages (ms/window over %lld windows): plan-wait %.3f, vram-experts %.3f, pcie-wait %.3f, "
+                 "strata decode stages pass1 (ms/window over %lld windows): plan-wait %.3f, vram-experts %.3f, pcie-wait %.3f, "
                  "pcie-experts %.3f, cpu-wait %.3f, rows+combine %.3f, hc-write %.3f, hc-read %.3f, attn %.3f, gdn %.3f, "
                  "ffn-read %.3f, router %.3f, doorbell %.3f, shared %.3f, other %.3f; shared stream %.3f (forked, overlaps, "
                  "not in the sum)\n",
@@ -1107,6 +1124,28 @@ void Verifier::stage_report() const {
                  stage_ms_[kStHc] / w, stage_ms_[kStAttn] / w, stage_ms_[kStGdn] / w, stage_ms_[kStFfn] / w,
                  stage_ms_[kStRouter] / w, stage_ms_[kStDoor] / w, stage_ms_[kStShared] / w, stage_ms_[kStOther] / w,
                  stage_shared_ms_ / w);
+    std::fprintf(stderr,
+                 "strata decode stages pass2+ (ms/window over %lld windows): plan-wait %.3f, vram-experts %.3f, pcie-wait %.3f, "
+                 "pcie-experts %.3f, cpu-wait %.3f, rows+combine %.3f, hc-write %.3f, hc-read %.3f, attn %.3f, gdn %.3f, "
+                 "ffn-read %.3f, router %.3f, doorbell %.3f, shared %.3f, other %.3f\n",
+                 (long long) stage_windows_, stage_ms2_[kStPlan] / w, stage_ms2_[kStVram] / w, stage_ms2_[kStPcieWait] / w,
+                 stage_ms2_[kStPcieExp] / w, stage_ms2_[kStCpuWait] / w, stage_ms2_[kStRows] / w, stage_ms2_[kStHcWrite] / w,
+                 stage_ms2_[kStHc] / w, stage_ms2_[kStAttn] / w, stage_ms2_[kStGdn] / w, stage_ms2_[kStFfn] / w,
+                 stage_ms2_[kStRouter] / w, stage_ms2_[kStDoor] / w, stage_ms2_[kStShared] / w, stage_ms2_[kStOther] / w);
+    // the later-pass counters (device, read here): calls = steps x groups of pass > 0; planned = those the device planned; skipped = the
+    // ones it found all resident (no host wait); reused_miss = reused real picks whose id was not resident at plan time (the H1 count)
+    if (lp_cnt_ != nullptr) {
+        unsigned long long h[8] = {};
+        const OnDevice on(device_);
+        if (cudaDeviceSynchronize() == cudaSuccess && cudaMemcpy(h, lp_cnt_, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::fprintf(stderr,
+                         "strata loop later passes (GPU %d, %lld windows): plan calls %llu (steps x groups), skipped on the device (all "
+                         "resident, no host wait) %llu, reused picks not resident at plan time %llu, host CPU jobs in %lld steps\n",
+                         device_, (long long) stage_windows_, h[4], h[5], h[6], (long long) lp_host_jobs_);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
 }
 
 // --loop-adapter (loop types 1-4): each verifier's pass-1 counters ([0] pass-1 stand-in picks, [1] later-pass picks of those experts, [2]
@@ -1114,7 +1153,7 @@ void Verifier::stage_report() const {
 static std::vector<std::pair<int, unsigned long long*>> g_lp_cnt_blocks;   // (device, counters) of each verifier that allocated them
 static void loop_pick_print(const std::pair<int, unsigned long long*>& b) {
     {
-        unsigned long long h[4] = {};
+        unsigned long long h[8] = {};
         if (cudaSetDevice(b.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
             cudaMemcpy(h, b.second, sizeof h, cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -1262,6 +1301,7 @@ static int loop_learn_mode() {   // 0 off, 1 learn, 2 freeze
 static void loop_learn_configure() {
     if (const char* p = std::getenv("STRATA_LOOP_LEARN_PAIRS")) g_lrn.cfg.pairs = std::min(200, std::max(4, std::atoi(p)));
     if (const char* s = std::getenv("STRATA_LOOP_LEARN_STOP_EVERY")) g_lrn.cfg.stop_every = std::max(0, std::atoi(s));
+    if (const char* m = std::getenv("STRATA_LOOP_LEARN_ACC_MARGIN")) g_lrn.cfg.acc_margin = std::min(1.0, std::max(0.0, std::atof(m)));
 }
 // One own scalar on the current device: idx in the learner's layout ([pass][1 + 2 core_len]).
 static bool loop_learn_write(int idx, float v) {
@@ -2568,7 +2608,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t rec_n = lp4 ? (size_t) cl * (size_t) max_t * 10 * (size_t) g.n_embd : 0;
         if (cudaMalloc((void**) &lp_orig_, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &lp_sub_, (size_t) cl * (size_t) max_t * sizeof(uint16_t)) != cudaSuccess ||
-            cudaMalloc((void**) &lp_cnt_, 4 * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMalloc((void**) &lp_cnt_, 8 * sizeof(unsigned long long)) != cudaSuccess ||
             (lp4 && (cudaMalloc((void**) &lp_rec_, rec_n * sizeof(uint16_t)) != cudaSuccess ||
                      cudaMalloc((void**) &lp_reuse_, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess ||
                      cudaMalloc((void**) &lp_enc_, (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess))) {
@@ -2577,7 +2617,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return false;
         }
         if (cudaMemset(lp_sub_, 0, (size_t) cl * (size_t) max_t * sizeof(uint16_t)) != cudaSuccess ||
-            cudaMemset(lp_cnt_, 0, 4 * sizeof(unsigned long long)) != cudaSuccess)
+            cudaMemset(lp_cnt_, 0, 8 * sizeof(unsigned long long)) != cudaSuccess)
             (void) cudaGetLastError();
         if (lp4) {   // -1: no entry is reused until a later pass marks it
             if (cudaMemset(lp_reuse_, 0xff, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess) (void) cudaGetLastError();
@@ -3140,6 +3180,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
         device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
     }
+    // --loop-adapter later passes: device-planned whatever STRATA_VERIFY_DEVICE_PLAN says, the skip decided per step from the ids on the
+    // device (a reused real pick is neutral there).  Off with always_publish (the table may lag) and, per window, with the adaptive gate,
+    // a stage split or a remote helper (see run): those keep the host's waits.
+    loop_dplan_ = strata::kernels::loop_adapter().loaded() && !always_publish_ && !all_resident_;
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
         if (cudaMalloc((void**) &qcnt_, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != cudaSuccess ||
@@ -3149,16 +3193,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_) {
+    if (all_resident_ || device_plan_ || loop_dplan_) {
         bool ok2 = true;
-        if (device_plan_)
+        if (device_plan_ || loop_dplan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
+        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; loop_dplan_ = false; }
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -3396,6 +3440,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool loop_on = loop_adapter().loaded();
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE, read once): the pass-1 record is top-10 picks per window row (max_t rows)
     const int lp_type = strata::kernels::loop_type();
+    // Later-pass device plan (loop_dplan_, see init) for this window.  Off where the host must see each step: the adaptive gate (it holds a
+    // layer's plan for the adaptive copies), a chain or a cyclic split, the remote helpers, the PCIe balance, the spec split, the layer-major
+    // latent branch and the profiler.  Off, a later pass waits on the host as before.
+    const bool dpl = loop_dplan_ && loop_on && adapt_gate_ == nullptr && next_ == nullptr && !cyc && !split_ && remote_opt_ == nullptr &&
+                     m_bal_ == nullptr && !ar_on() && !latent_ && !prof_on_ && skip_ != nullptr;
     if (loop_on && (K != 10 || lp_orig_ == nullptr || (int64_t) T > lp_rows_)) {
         err = "verify: --loop-adapter's pass-1 record needs top-10 routing and a window within max_t";
         return false;
@@ -3425,6 +3474,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int64_t l = stp.layer;
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+        stage_later_ = loop_on && pass > 0;   // STRATA_DECODE_STAGE_TIMERS: the later passes' marks go to their own set
         stamp(l, 0, grp);
         // --loop-adapter (loop types 1-4): this step's core layer and its slice of the pass-1 record.  Pass 1 (pass 0) records the router's
         // picks and the served substitutes; a later pass counts the picks that a pass-1 substitute served; by type (lp_type) it serves them.
@@ -4566,11 +4616,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
-            if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
-                resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+            // --loop-adapter types 4/6, a later pass: the reused entries are encoded (-(id)-2, what the host publishes) before the device plan
+            // reads the ids, so a reused real pick is neither planned nor a miss there (its output is restored at the combine)
+            const bool enc = lp_later && strata::kernels::loop_keeps(lp_type);
+            if (enc) strata::kernels::loop_reuse_encode(ids_ + tb * K, lp_ru, lp_enc_ + tb * K, (int) n, (int) tb, cs);
+            // E-6 (STRATA_VERIFY_DEVICE_PLAN) or the later-pass device plan: every routed expert resident, this group's plan without the host
+            const bool dplan_s = device_plan_ || (dpl && lp_later);
+            // the later-pass device plan lets a step skip the host's wait, so this step's doorbell must not overwrite the group's ids, x and
+            // weights before the host has read the previous step of the group (its flag is raised after its pool): a bound, one step deep
+            if (dpl && sidx >= 1)
+                wait_flag_ge(m_flag_, (uint32_t) ((int64_t) (sidx - 1) * G + grp + 1), cs);
+            if (dplan_s)
+                resident_plan(enc ? lp_enc_ + tb * K : ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               (uint32_t) ((int64_t) sidx * G + grp + 1), cs);
+            // STRATA_DECODE_STAGE_TIMERS counters of a later pass (device, read at the print): the calls, the skips, the reused misses
+            if (lp_later && hits_.d_res != nullptr)
+                strata::kernels::loop_plan_count(ids_ + tb * K, enc ? lp_ru : nullptr, hits_.d_res + l * g.n_expert, (int) g.n_expert, (int) n,
+                                                 (int) tb, dplan_s ? skip_ + grp : nullptr, (uint32_t) ((int64_t) sidx * G + grp + 1), lp_cnt_, cs);
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
@@ -4586,10 +4650,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // --loop-adapter type 4: a later pass publishes its reused entries encoded (-(id)-2) so that the host dispatch computes nothing
                 // for them; the combine restores their pass-1 outputs whether or not the host skipped them
                 const int32_t* pub_ids = ids_ + tb * K;
-                if (lp_later && strata::kernels::loop_keeps(lp_type)) {
-                    strata::kernels::loop_reuse_encode(ids_ + tb * K, lp_ru, lp_enc_ + tb * K, (int) n, (int) tb, cs);
-                    pub_ids = lp_enc_ + tb * K;
-                }
+                if (enc) pub_ids = lp_enc_ + tb * K;   // (encoded above, before the device plan)
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 // the routing weights go with the ids (k floats): STRATA_TAIL_WEIGHT and the live per-layer thresholds read them on the host.  Until 24 Nov this publish left them
                 // out, so h_w_ stayed zero and the weight rule skipped every missed tail expert whatever its weight.
@@ -4677,6 +4738,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
+        stage_later_ = loop_on && pass > 0;
+        const bool dplan_s = device_plan_ || (dpl && pass > 0);   // this step's device plan (E-6, or a later pass's): the same as in pre
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
         const int32_t* p_counts = pl;
@@ -4752,7 +4815,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 20, grp);
             if (!stage_mark(cs, kStVram, err)) return false;
         } else {
-            if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
+            if (dplan_s) {   // E-6 / later pass: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
@@ -4772,7 +4835,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // share (flag B), while cs runs the VRAM groups; the join below makes the PCIe groups wait for it.  cs keeps its own (stamped)
             // wait on flag B, so the balance's timestamps mean what they did.  The staging region is this group's, reused only by the same
             // group of the next layer, whose fork comes after this layer's PCIe groups on cs.
-            const bool pf_early = pf_cs_ != nullptr && sink_.pcie_mode == 2 && !device_plan_ && !prof_on_;
+            const bool pf_early = pf_cs_ != nullptr && sink_.pcie_mode == 2 && !dplan_s && !prof_on_;
             if (pf_early) {
                 cudaEventRecord(ev_pf_fork_, cs);
                 cudaStreamWaitEvent(pf_cs_, ev_pf_fork_, 0);
@@ -4786,7 +4849,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
             if (!stage_mark(cs, kStVram, err)) return false;   // vram-experts: the resident groups
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+            if (dplan_s) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
@@ -4805,7 +4868,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
             stamp(l, 22, grp);
             if (!stage_mark(cs, kStPcieExp, err)) return false;   // pcie-experts: the fetch and the PCIe groups (no fetch at pcie mode 0)
-            if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
+            if (dplan_s) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 if (!stage_mark(cs, kStCpuWait, err)) return false;
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -5002,6 +5065,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
+    stage_later_ = false;
     if (!stage_mark(cs, kStOther, err)) return false;   // the window's start (marks[0]: no time of its own)
     for (int grp = 0; grp < G; ++grp)
         if (!pre(0, grp)) return false;
@@ -5827,9 +5891,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
         strata::core::expert_dispatch_set_counting(loop_counts_step(run_plan[(size_t) (k / G)].pass));
+        // --loop-adapter later passes: whether this step's pool made a CPU job (STRATA_DECODE_STAGE_TIMERS; host counter, no device sync)
+        const bool lp_host_k = run_plan[(size_t) (k / G)].pass > 0;   // (a later pass exists only with the loop adapter)
+        if (lp_host_k) sink_.cpu_jobs = 0;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (lp_host_k && sink_.cpu_jobs > 0) ++lp_host_jobs_;
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
@@ -7912,6 +7980,9 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
+static std::function<void()> g_graph_oom_hook;
+void set_graph_oom_hook(std::function<void()> hook) { g_graph_oom_hook = std::move(hook); }
+
 bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
                                    const char* what, std::string& err) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
@@ -7942,6 +8013,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
                              "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, exec_bm_.size());
     if (ie != cudaSuccess) {
         err = std::string(what) + cudaGetErrorString(ie);
+        if (ie == cudaErrorMemoryAllocation && g_graph_oom_hook) g_graph_oom_hook();   // learn a larger reserve for the next start
         return false;
     }
     return true;

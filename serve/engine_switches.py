@@ -122,6 +122,9 @@ ROWS = [
      words("1", "2", "3", "4", "5")),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
+    ("STRATA_LOOP_LEARN_ACC_MARGIN", "Loop learner: acceptance guard", "number", 0.02,
+     "The loop learner refuses a change only when the share of drafts accepted clearly drops by more than this "
+     "(0.02 = 2 points, as a mean over its test pairs and a sign test); 0 refuses any clear drop.", num()),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),

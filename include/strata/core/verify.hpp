@@ -115,6 +115,11 @@ struct Changes;
 struct UploadPacker;
 }
 
+/// Called when a window graph cannot be instantiated for want of VRAM even after older graphs were freed.  The serve start
+/// registers one that learns a larger --vram-reserve-mib for the next start: a start with no learned reserve for its context
+/// size (the key includes it) otherwise fails every request the same way, because the start-up learner never sees this capture.
+void set_graph_oom_hook(std::function<void()> hook);
+
 class Verifier {
 public:
     Verifier() = default;
@@ -706,7 +711,7 @@ private:
     // rows (max_t_).  lp_orig_ [core_len][rows][10] router picks of pass 1; lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [3].
     int32_t* lp_orig_ = nullptr;
     uint16_t* lp_sub_ = nullptr;
-    unsigned long long* lp_cnt_ = nullptr;   ///< [4]: pass-1 substitutes, later-pass picks of them, later-pass picks, reused entries (type 4)
+    unsigned long long* lp_cnt_ = nullptr;   ///< [8]: pass-1 substitutes, later-pass picks of them, later-pass picks, reused entries (type 4); [4] later-pass plan calls, [5] device-planned, [6] reused entries not resident (loop_plan_count)
     int64_t lp_rows_ = 0;
     // --loop-adapter type 4: the pass-1 real outputs (fp16) [core_len][rows][10][N], the reuse map [core_len][rows][10] (the pass-1 rank a later
     // entry reuses, or -1), and the encoded ids the host dispatch reads ([rows][10]: -(id)-2 = reused).  Allocated for type 4 only.
@@ -767,6 +772,9 @@ private:
 #endif
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
+    /// --loop-adapter later passes: planned on the device whatever STRATA_VERIFY_DEVICE_PLAN says (allocated with skip_ at init; off when the
+    /// loop is off, with always_publish, with the adaptive gate or a stage split - see verify.cpp "later-pass device plan")
+    bool loop_dplan_ = false;
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -864,8 +872,11 @@ private:
     };
     std::map<int, StageChain> stage_chains_;
     StageChain* stage_cur_ = nullptr;   // set by capture() around record_window (null: off, or a batch window)
-    double stage_ms_[kStageN] = {};     // summed over the windows harvested, all layers and groups
+    double stage_ms_[kStageN] = {};     // summed over the windows harvested, all layers and groups (loop on: the first pass only)
+    double stage_ms2_[kStageN] = {};    // loop on: the later passes (pass > 0) of the same stages; stage_mark tags them with kStLater
     double stage_shared_ms_ = 0.0;      // the forked shared stream's time (it overlaps the chain: not in the sum)
+    bool stage_later_ = false;          // the step being recorded is a later pass (set by pre / post)
+    int64_t lp_host_jobs_ = 0;          // loop on, later passes: the steps whose host pool made at least one CPU job (host only)
     int64_t stage_windows_ = 0;
     void stage_prepare(int key, int64_t n_layers);
     cudaEvent_t stage_event(cudaStream_t s, std::string& err);

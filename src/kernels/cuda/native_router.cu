@@ -1546,6 +1546,33 @@ void loop_reuse_mark(const int32_t* ids, const int32_t* orig, const uint16_t* su
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// STRATA_DECODE_STAGE_TIMERS counters of a later pass's plan (lp_cnt_ [4..6]): [4] += 1 per call (one step and group), [5] += 1 when the device
+// planned the group (*skip == ring), [6] += the reused entries whose raw id is not resident in the layer's table res (the H1 count: a miss
+// the device plan would have seen before loop_reuse_encode).  Read only at the print; nothing on the decode path waits for it.
+__global__ void loop_plan_count_k(const int32_t* __restrict__ ids, const int32_t* __restrict__ reuse, const int32_t* __restrict__ res,
+                                  int n_expert, int n_el, int row_base, const uint32_t* __restrict__ skip, uint32_t ring,
+                                  unsigned long long* __restrict__ cnt) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicAdd(cnt + 4, 1ull);
+        if (skip != nullptr && *skip == ring) atomicAdd(cnt + 5, 1ull);
+    }
+    unsigned long long miss = 0;
+    if (reuse != nullptr)
+        for (int i = threadIdx.x; i < n_el; i += blockDim.x) {
+            const int t = i / 10, r = i - t * 10;
+            if (reuse[(int64_t) (row_base + t) * 10 + r] < 0) continue;
+            const int32_t id = ids[i];
+            if (id < 0 || id >= n_expert || res[id] < 0) ++miss;
+        }
+    if (miss != 0) atomicAdd(cnt + 6, miss);
+}
+void loop_plan_count(const int32_t* ids, const int32_t* reuse, const int32_t* res, int n_expert, int n_tok, int row_base,
+                     const uint32_t* skip, uint32_t ring, unsigned long long* cnt, void* stream) {
+    if (!ids || !res || !cnt || n_tok < 1) throw std::invalid_argument("loop_plan_count: bad arguments");
+    loop_plan_count_k<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(ids, reuse, res, n_expert, n_tok * 10, row_base, skip, ring, cnt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 void loop_reuse_encode(const int32_t* ids, const int32_t* reuse, int32_t* enc, int n_tok, int row_base, void* stream) {
     if (!ids || !reuse || !enc || n_tok < 1) throw std::invalid_argument("loop_reuse_encode: bad arguments");
     const int n_el = n_tok * 10;

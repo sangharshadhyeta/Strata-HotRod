@@ -12631,6 +12631,24 @@ int main(int argc, char** argv) {
             if (free_b != 0 && !o.vram_reserve_given) {
                 const std::string rfile = vram_reserve_path(o);
                 const std::string key = vram_reserve_key(o);
+                // the start-up value above cannot see a window graph captured later, on a request: when that capture finds no
+                // VRAM (a context size with no learned reserve falls back to the default, too small for the loop build's graphs)
+                // learn 256 MiB more for the next start, once per run, instead of failing every request the same way each time
+                {
+                    const int64_t used = o.vram_reserve_mib;
+                    strata::core::set_graph_oom_hook([rfile, key, used] {
+                        static std::atomic<bool> done{false};
+                        if (done.exchange(true)) return;
+                        auto learned = vram_reserve_read(rfile);
+                        const auto it = learned.find(key);
+                        const int64_t cur = it != learned.end() ? std::max<int64_t>(it->second, used) : used;
+                        const int64_t next = (cur + 256 + 63) / 64 * 64;
+                        learned[key] = next;
+                        vram_reserve_write(rfile, learned);
+                        std::fprintf(stderr, "strata serve: a window graph found no VRAM: VRAM reserve %lld MiB learned for the "
+                                             "next start (this one ran with %lld MiB)\n", (long long) next, (long long) used);
+                    });
+                }
                 if (free_mib < kVramSafeMib) {
                     const int64_t suggest = (o.vram_reserve_mib + (kVramSafeMib - free_mib) + 63) / 64 * 64;
                     auto learned = vram_reserve_read(rfile);

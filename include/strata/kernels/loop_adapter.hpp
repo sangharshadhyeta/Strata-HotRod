@@ -264,6 +264,11 @@ void loop_reuse_mark(const int32_t* ids, const int32_t* orig, const uint16_t* su
                      unsigned long long* cnt, void* stream);
 /// enc [n_tok][10] = the entry's id, or -(id) - 2 when reuse[row][r] >= 0 (what the host dispatch reads as "reused, no work").
 void loop_reuse_encode(const int32_t* ids, const int32_t* reuse, int32_t* enc, int n_tok, int row_base, void* stream);
+/// Later-pass plan counters (STRATA_DECODE_STAGE_TIMERS; cnt [4] steps, [5] device-planned steps, [6] reused entries not resident).
+/// `ids` = the raw router ids of the group (n_tok rows of 10), `reuse` = the layer's reuse map base (nullable: no reuse), `res` = the layer's
+/// device residency table, `skip` = the group's skip word (nullable: not device-planned).
+void loop_plan_count(const int32_t* ids, const int32_t* reuse, const int32_t* res, int n_expert, int n_tok, int row_base,
+                     const uint32_t* skip, uint32_t ring, unsigned long long* cnt, void* stream);
 /// Pass 1: rec [rows][10][N] (fp16) <- parts (fp32) for the entries that were served real (sub bit clear).  The entry's parts row is
 /// slot[entry] (slot nullable: the entry's own index, [n_tok][10][N] parts as decode has them; prompt: the combine's slot map).
 void loop_reuse_save(const float* parts, const int32_t* slot, const float* row_sd, const uint16_t* sub, uint16_t* rec, int n_tok,

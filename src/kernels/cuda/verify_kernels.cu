@@ -1377,11 +1377,15 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
 
     int32_t eid = -1;
     int32_t slot = -1;
+    // --loop-adapter types 4/6: an entry a later pass reuses is published encoded as -(id)-2 (loop_reuse_encode).  Its output is restored at
+    // the combine, so it is neither planned nor a miss: slot stays -1 and it joins no group.  Such ids never occur without the loop.
     if (tid < n) {
         eid = ids[tid];
         s_ids[tid] = eid;
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+        if (eid > -2) {
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            if (slot < 0) atomicOr(&s_bad, 1);
+        }
     }
     __syncthreads();
     if (s_bad) {
@@ -1396,7 +1400,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
-    if (tid < n) {
+    if (tid < n && eid >= 0) {
         for (int j = 0; j < n; ++j) {
             if (s_ids[j] == eid) {
                 if (j < first_j) first_j = j;
@@ -1441,7 +1445,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && eid >= 0) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -1454,10 +1458,12 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     }
     if (tid == 0) {
         const int groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;
-        start[groups] = n;
-        start2[0] = n;
+        int nact = 0;   // the planned entries (reused ones excluded; without the loop: n)
+        for (int j = 0; j < n; ++j) nact += s_ids[j] >= 0;
+        start[groups] = nact;
+        start2[0] = nact;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = nact;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
