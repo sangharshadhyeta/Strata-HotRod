@@ -180,11 +180,11 @@ scores: Qwen3.8-27B 84.3%, Qwen3.8 Max 88.6%.
 
 ## What you see
 
-<p align="center"><img src="docs/media/portal-monitor.png" width="900" alt="The Strata app's Monitor tab while the model is generating: 44 tokens per second, the RTX 3060 at 97% load, 11.7 of 12 GB of video memory, 2,793 experts on the card, and a table of recent requests with a 92 to 94% expert hit rate"><br>
-<sub>The <b>Monitor</b>: speed, card load and memory, the experts on the card, each request's hit rate.</sub></p>
+<p align="center"><img src="docs/media/portal-monitor.png" width="900" alt="The Strata app's Monitor tab while the model answers: 17.3 tokens per second on the recorder with the chart paper, five dials (GPU load, video memory, temperature, power, CPU), PCIe and disk read, the request table with 345 tokens per second of prompt reading, the map of the experts in video memory, and the decode timeline"><br>
+<sub>The <b>Monitor</b>, photographed while the model answers a 10,000-token prompt: speed on the recorder and the chart paper, the dials, the requests with their hit rate, the map of the experts on the card, and the decode timeline of each layer.</sub></p>
 
-<p align="center"><img src="docs/media/portal-chat.png" width="900" alt="The Strata chat: a finished answer with '1,805 tokens, decode 55.1 tok/s' under it"><br>
-<sub>The <b>Chat</b>: under every answer, the number of tokens and the speed.</sub></p>
+<p align="center"><img src="docs/media/portal-about.png" width="900" alt="The Strata app's About page: every switch of the engine with its current value, its default and a short explanation, and the Reload button"><br>
+<sub>The <b>About</b> page: every engine switch with its value, its default and what it does. Change one, press Reload, and the engine restarts with it.</sub></p>
 
 ## How it works
 
