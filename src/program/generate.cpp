@@ -1756,7 +1756,13 @@ static std::string chunk_learn_key(const Options& o) {
            std::to_string((long long) o.max_context) + "/kv" + std::to_string((long long) o.kv_resident) + kv + "/b" +
            std::to_string((long long) o.batch) +
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
-           (o.mtp.empty() ? "/nodraft" : "/draft");
+           (o.mtp.empty() ? "/nodraft" : "/draft") +
+           // a looped run reads the prompt through more layer visits (and, by the prompt type, with or without the pass-1 record in the loan): its
+           // chunk is learned apart from the same machine's unlooped one
+           (!o.loop_adapter.empty() && o.loop_passes != 1
+                ? "/loop" + std::to_string((long long) (o.loop_passes > 0 ? o.loop_passes : 2)) + "t" +
+                      std::to_string((long long) strata::kernels::prefill_loop_type())
+                : std::string());
 }
 static bool chunk_learn_eligible(const Options& o) {
     // a latent pack: on by default (measured on the 145B latent model); any other model: opt-in until it has been measured there (STRATA_PREFILL_CHUNK_LEARN=1)
@@ -4327,9 +4333,10 @@ int main(int argc, char** argv) {
         }
         {
             const char* lm = std::getenv("STRATA_PREFILL_LAYER_MAJOR");   // on by default (prefill.cpp reads it the same way)
-            if (lm == nullptr || std::atoi(lm) != 0) {
-                std::fprintf(stderr, "strata generate: --loop-adapter cannot run with the layer-major prompt read (on by default): "
-                                     "set STRATA_PREFILL_LAYER_MAJOR=0 for this run\n");
+            if ((lm == nullptr || std::atoi(lm) != 0) &&
+                (strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()) || o.loop_cd_omega != 0.0f)) {
+                std::fprintf(stderr, "strata generate: --loop-adapter with a prompt type that keeps the pass-1 record (or --loop-cd-omega) cannot run "
+                                     "with the layer-major prompt read (on by default): set STRATA_PREFILL_LOOP_TYPE=2 or STRATA_PREFILL_LAYER_MAJOR=0\n");
                 return 2;
             }
             const char* kvp = std::getenv("STRATA_KV_PREFETCH");   // off by default (prefill.cpp's own refusal, moved to the start)
