@@ -1108,6 +1108,27 @@ void Verifier::stage_report() const {
                  stage_shared_ms_ / w);
 }
 
+// --loop-adapter (loop types 1-4): each verifier's pass-1 counters ([0] pass-1 stand-in picks, [1] later-pass picks of those experts, [2]
+// later-pass picks), printed at process exit like the route-resident block.  Read once there: no host round trip during a window.
+static std::vector<std::pair<int, unsigned long long*>> g_lp_cnt_blocks;   // (device, counters) of each verifier that allocated them
+static void loop_pick_report() {
+    for (const auto& b : g_lp_cnt_blocks) {
+        unsigned long long h[4] = {};
+        if (cudaSetDevice(b.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+            cudaMemcpy(h, b.second, sizeof h, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        std::fprintf(stderr, "strata loop: type %d (GPU %d): pass-1 picks served by a stand-in %llu; later-pass picks of those experts %llu "
+                             "(%.2f per such pick); later-pass picks %llu; reused real picks (type 4) %llu\n",
+                     strata::kernels::loop_type(), b.first, h[0], h[1], h[0] ? (double) h[1] / (double) h[0] : 0.0, h[2], h[3]);
+    }
+}
+static void loop_pick_register(int dev, unsigned long long* counters) {
+    if (g_lp_cnt_blocks.empty()) std::atexit(loop_pick_report);
+    g_lp_cnt_blocks.emplace_back(dev, counters);
+}
+
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
@@ -1135,6 +1156,24 @@ Verifier::~Verifier() {
     if (pf_cs_) cudaStreamSynchronize(pf_cs_);
     if (la_cs_) cudaStreamSynchronize(la_cs_);
     stage_report();   // STRATA_DECODE_STAGE_TIMERS: the cumulative per-window averages, if any window was timed
+    if (lp_orig_ != nullptr || lp_sub_ != nullptr || lp_cnt_ != nullptr) {   // --loop-adapter: the pass-1 record (loop types 1-4)
+        const OnDevice on_device(device_);
+        if (lp_orig_ != nullptr) cudaFree(lp_orig_);
+        if (lp_sub_ != nullptr) cudaFree(lp_sub_);
+        if (lp_cnt_ != nullptr) cudaFree(lp_cnt_);
+        if (lp_rec_ != nullptr) cudaFree(lp_rec_);
+        if (lp_reuse_ != nullptr) cudaFree(lp_reuse_);
+        if (lp_enc_ != nullptr) cudaFree(lp_enc_);
+        for (auto it = g_lp_cnt_blocks.begin(); it != g_lp_cnt_blocks.end();)
+            it = it->second == lp_cnt_ ? g_lp_cnt_blocks.erase(it) : it + 1;   // (the exit report reads only live counters)
+        (void) cudaGetLastError();
+        lp_orig_ = nullptr;
+        lp_sub_ = nullptr;
+        lp_cnt_ = nullptr;
+        lp_rec_ = nullptr;
+        lp_reuse_ = nullptr;
+        lp_enc_ = nullptr;
+    }
     for (auto& kv : stage_chains_)
         for (cudaEvent_t e : kv.second.owned) cudaEventDestroy(e);
     for (auto& e : exec_)
@@ -2100,6 +2139,35 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     hits_ = hits;
     head_ = head;
     max_t_ = max_t;
+    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): refused at start when the type is not built or unknown (type 4); the pass-1 record
+    // of the core layers (a slice per core layer, a row per window row) is allocated here, before any graph is captured
+    if (!strata::kernels::loop_type_check(err)) return false;
+    if (strata::kernels::loop_adapter().loaded() && max_t > 0) {
+        const int64_t cl = strata::kernels::loop_adapter().core_len();
+        const OnDevice on_device(device_);
+        lp_rows_ = max_t;
+        // type 4 keeps each real pick's output (fp16, K x n_embd per row and core layer): core_len x rows x 10 x n_embd x 2 bytes
+        const bool lp4 = strata::kernels::loop_type() == 4;
+        const size_t rec_n = lp4 ? (size_t) cl * (size_t) max_t * 10 * (size_t) g.n_embd : 0;
+        if (cudaMalloc((void**) &lp_orig_, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &lp_sub_, (size_t) cl * (size_t) max_t * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMalloc((void**) &lp_cnt_, 4 * sizeof(unsigned long long)) != cudaSuccess ||
+            (lp4 && (cudaMalloc((void**) &lp_rec_, rec_n * sizeof(uint16_t)) != cudaSuccess ||
+                     cudaMalloc((void**) &lp_reuse_, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess ||
+                     cudaMalloc((void**) &lp_enc_, (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess))) {
+            (void) cudaGetLastError();
+            err = "verify: --loop-adapter: the pass-1 record (the loop types) could not be allocated on the GPU";
+            return false;
+        }
+        if (cudaMemset(lp_sub_, 0, (size_t) cl * (size_t) max_t * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMemset(lp_cnt_, 0, 4 * sizeof(unsigned long long)) != cudaSuccess)
+            (void) cudaGetLastError();
+        if (lp4) {   // -1: no entry is reused until a later pass marks it
+            if (cudaMemset(lp_reuse_, 0xff, (size_t) cl * (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess) (void) cudaGetLastError();
+            if (cudaMemset(lp_enc_, 0, (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess) (void) cudaGetLastError();
+        }
+        loop_pick_register(device_, lp_cnt_);
+    }
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
 #if defined(STRATA_GPU_METAL)
@@ -2851,6 +2919,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // state ordinals (gdn_slot / qsa_slot) are the layer's own, as the old per-layer index tables were
     const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const bool loop_on = loop_adapter().loaded();
+    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE, read once): the pass-1 record is top-10 picks per window row (max_t rows)
+    const int lp_type = strata::kernels::loop_type();
+    if (loop_on && (K != 10 || lp_orig_ == nullptr || (int64_t) T > lp_rows_)) {
+        err = "verify: --loop-adapter's pass-1 record needs top-10 routing and a window within max_t";
+        return false;
+    }
 
     // STRATA_LOOKAHEAD_GPU_STREAM: set once this window has recorded a look-ahead node on la_cs_ (the join and the wait below)
     bool la_stream_used = false;
@@ -2877,6 +2951,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
+        // --loop-adapter (loop types 1-4): this step's core layer and its slice of the pass-1 record.  Pass 1 (pass 0) records the router's
+        // picks and the served substitutes; a later pass counts the picks that a pass-1 substitute served; by type (lp_type) it serves them.
+        const auto& lpad = strata::kernels::loop_adapter();
+        const bool lp_core = loop_on && l >= lpad.core_start && l < lpad.core_end;
+        const int64_t lp_lr = lp_core ? l - lpad.core_start : 0;
+        int32_t* const lp_or = lp_core ? lp_orig_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
+        uint16_t* const lp_sb = lp_core ? lp_sub_ + lp_lr * lp_rows_ : nullptr;        // [rows]
+        const bool lp_first = lp_core && pass == 0;
+        const bool lp_later = lp_core && pass > 0;
+        const bool lp_exact = lp_later && lp_type == 1;    // type 1: every pick of a later pass is real (no stand-in, mask or prefetch skip)
+        const bool lp_repair = lp_later && (lp_type == 3 || lp_type == 4);   // types 3 and 4: the repair rule (LoopPick: the pass-1 record decides per pick)
+        // type 4: pass 1 keeps its real outputs (rec) and a later pass's reused entries (reuse: the pass-1 rank, or -1) take them at the combine
+        int32_t* const lp_ru = lp_core && lp_type == 4 ? lp_reuse_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
+        uint16_t* const lp_rc = lp_core && lp_type == 4 ? lp_rec_ + lp_lr * lp_rows_ * 10 * N : nullptr;   // [rows][10][N]
+        strata::kernels::LoopPick lp_pick{};
+        if (lp_repair) {
+            lp_pick.on = true;
+            lp_pick.reuse = lp_type == 4;   // type 4: a reused real pick stays real (its output is restored at the combine), no stand-in
+            lp_pick.orig = lp_or;
+            lp_pick.sub = lp_sb;
+        }
         if (stp.save_anchor_before) {
             cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs);
@@ -3708,6 +3803,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // (bf16_gemv_fp32_mmvf_multi3, each output bitwise its single call), the learner's forward per dist where it learns, then the
                 // post-GEMV chain of all dists in ONE launch (route_pred_select).  Off, when a predictor replaces dist 1's router (STRATA_LA_MODEL),
                 // or when the GEMV declines: the per-dist loop below, as before.
+                // --loop-adapter: a target that runs on a later pass.  Type 1: its prefetch guess is not masked (every pick there is real).
+                // Types 1 and 3: no prefetch skip for it (edge / tail), so a pick the later pass serves real is not left unread by the guess.
+                bool pred_mask_ok[3] = {true, true, true}, pred_skip_ok[3] = {true, true, true};
+                for (int di = 0; di < 3; ++di) {
+                    const size_t dd = (size_t) kLookDist[di];
+                    const bool tgt_later = loop_on && sidx + dd < loop_plan.size() && loop_plan[sidx + dd].pass > 0;
+                    pred_mask_ok[di] = !(tgt_later && lp_type == 1);
+                    pred_skip_ok[di] = !(tgt_later && (lp_type == 1 || lp_type == 3 || lp_type == 4));
+                }
                 bool la_done = false;
                 if (la_fuse_la_on() && strata::kernels::route_pred_model_w(tgt[0]) == nullptr) {
                     const uint16_t* wgt[3] = {nullptr, nullptr, nullptr};
@@ -3744,15 +3848,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             p.ids = strata::kernels::route_pred_dev(tgt[di], dist);
                             p.w = strata::kernels::route_pred_weights_at(slot);
                             p.layer = tgt[di];
-                            if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
+                            if (NE == 512 && K == 10 && !route_resident_cfg().win_exact && pred_mask_ok[di])
                                 p.mask = strata::kernels::route_mask_layer(tgt[di], g.n_expert);
                             const bool mres_on = mask_resident_on();
                             p.mres = mres_on && hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr;
                             p.ring = mres_on ? strata::kernels::route_ring_layer(tgt[di], g.n_expert) : nullptr;
                             p.cheap = mres_on ? strata::kernels::route_cheap_layer(tgt[di], g.n_expert) : nullptr;
                             p.res = hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr;
-                            p.edge_on = la_edge_skip;
-                            p.tail_on = la_tail_read;
+                            p.edge_on = la_edge_skip && pred_skip_ok[di];
+                            p.tail_on = la_tail_read && pred_skip_ok[di];
                         }
                         strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s);
                         la_done = true;
@@ -3778,7 +3882,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
                                               strata::kernels::route_pred_weights(), n, s);
                     // STRATA_MASK: the guesses follow the target layer's mask by the router's rule (no row_shift: a prefetch, not an output)
-                    if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
+                    if (NE == 512 && K == 10 && !route_resident_cfg().win_exact && pred_mask_ok[di])
                         if (const uint8_t* mk = strata::kernels::route_mask_layer(tgt[di], g.n_expert)) {
                             // STRATA_MASK_RESIDENT: the same residency tables of the target layer, so the guesses follow the router's new rule
                             const bool mres = mask_resident_on();
@@ -3790,12 +3894,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                     // STRATA_LA_EDGE_SKIP (decode windows: this node runs only for n <= 8): a predicted rank lo-1 pick that a resident
                     // stand-in within the edge would replace is not read ahead (its id becomes -1; route_pred_edge_skip)
-                    if (la_edge_skip && hits_.d_res != nullptr)
+                    if (la_edge_skip && pred_skip_ok[di] && hits_.d_res != nullptr)
                         strata::kernels::route_pred_edge_skip(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
                                                               hits_.d_res + (tgt[di]) * g.n_expert, n, s);
                     // STRATA_LA_TAIL_READ (opt-in): a predicted rank >= lo that the router would serve with a resident stand-in is not read
                     // (its id becomes -1).  The window's budgets are read on the device; under the open rule the kernel returns at once.
-                    if (la_tail_read && hits_.d_res != nullptr)
+                    if (la_tail_read && pred_skip_ok[di] && hits_.d_res != nullptr)
                         strata::kernels::route_pred_tail_read(hits_.d_res + (tgt[di]) * g.n_expert, strata::kernels::route_pred_dev(tgt[di], dist), n, s,
                                                               la_tail_read_v == 2 ? 1 : 0);
                 }
@@ -3864,14 +3968,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        // --loop-adapter: the router's own picks of this group, before any mask or stand-in move of this pass.  Pass 1 saves them (the record);
+        // a later pass counts the picks that a pass-1 substitute served.  Both are device launches only (no host round trip).
+        if (lp_first) strata::kernels::loop_pick_save(ids_ + tb * K, lp_or, n, tb, cs);
+        if (lp_later) strata::kernels::loop_pick_count(ids_ + tb * K, lp_or, lp_sb, n, tb, lp_cnt_, cs);
+        // type 4: the later pass's entries that pass 1 served real (the pass-1 rank to reuse, or -1); the stand-ins and the mask keep them real
+        if (lp_later && lp_type == 4) strata::kernels::loop_reuse_mark(ids_ + tb * K, lp_or, lp_sb, (int) n, (int) tb, lp_ru, lp_cnt_, cs);
         // the look-ahead node: on la_cs_ (above) or the shared stream (STRATA_LOOKAHEAD_GPU_FORK=1), else here on cs
         if (la_gpu && !la_on_sh && !la_on_stream && !lookahead_node(cs)) return false;
         // SPEC-router-fuse step 2 (STRATA_ROUTER_FUSE_POST=0 or STRATA_ROUTER_FUSE=0: off): the layer's mask, its stand-in stage and the learner's
         // label are one launch (native_route_post, below) when the mask or the stand-ins are on; the label is copied there, after route_prior
         // (which writes ids and weights, not the logits).  Otherwise the separate calls, as before.
         const strata::kernels::SubfitRoute sub_r = subfit_route_(l, (int) tb);   // SPEC-substitute-fit stage 2 (all null: off)
-        const bool own_mask_on = NE == 512 && K == 10 && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
-        const bool own_res_on = route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr;
+        // (--loop-adapter type 1, a later pass: no mask and no stand-in stage, so the picks are the router's)
+        const bool own_mask_on = !lp_exact && NE == 512 && K == 10 && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
+        const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr;
         const bool post_own = router_post_on() && NE == 512 && (own_mask_on || own_res_on);   // (NE != 512: the separate calls below)
         const bool label_pass = la_learn_win && (!loop_on || pass == 0);   // the labels of a core layer: pass 0 only (the later passes would overwrite them)
         float* const lab_dev = post_own && label_pass ? strata::kernels::la_learn_label_dev(l, n) : nullptr;
@@ -3887,7 +3998,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (sp_on_ && lrn_gate_ != nullptr && tb == 0)
             strata::kernels::subfit_probe_pre(ids_, lrn_rec_, lrn_gate_, (int) l, K, sp_.pre, sp_.clean, sp_.flag, cs);
         static const float route_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();
-        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
+        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr && !lp_exact)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
         if (post_own) {
             try {
@@ -3915,6 +4026,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 pa.pair_c = lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * 512 * 512 : nullptr;
                 pa.lrn_rec = lrn_rec_ != nullptr ? lrn_rec_ + (size_t) tb * 4 : nullptr;
                 pa.sub = &sub_r;
+                pa.lp = &lp_pick;   // --loop-adapter type 3 (off: lp_pick.on is false)
                 pa.pair_pe = lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * 512 * 512 : nullptr;
                 pa.label = lab_dev;
                 strata::kernels::native_route_post(pa, cs);
@@ -3923,7 +4035,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // STRATA_MASK (opt-in, changes the output): the layer's masked picks move before the stand-ins see them; each move adds its w x gap to
         // the row's row_shift (the flip re-check's risk).  The flip re-check's exact re-run (win_exact) runs unmasked.
         if (!post_own) {
-        if (NE == 512 && K == 10 && !route_resident_cfg().win_exact) {
+        if (NE == 512 && K == 10 && !route_resident_cfg().win_exact && !lp_exact) {
             if (const uint8_t* mk = strata::kernels::route_mask_layer(l, g.n_expert)) {
                 try {
                     // STRATA_MASK_RESIDENT: this layer's residency tables (the rule's `cheap`); none when it is off (the old rule)
@@ -3933,11 +4045,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                        n <= 8 ? mev_ : nullptr, (int) l, (int) tb,   // (STRATA_MASK=learn: the list)
                                                        mres && hits_.d_res != nullptr ? hits_.d_res + l * g.n_expert : nullptr,
                                                        mres ? strata::kernels::route_ring_layer(l, g.n_expert) : nullptr,
-                                                       mres ? strata::kernels::route_cheap_layer(l, g.n_expert) : nullptr, &sub_r);
+                                                       mres ? strata::kernels::route_cheap_layer(l, g.n_expert) : nullptr, &sub_r, &lp_pick);
                 } catch (const std::exception& e) { err = "verify mask: " + std::string(e.what()); return false; }
             }
         }
-        if (route_resident_cfg().margin > 0.0f && NE <= 512 && K == 10 && hits_.d_res != nullptr) {   // any expert count up to 512 (RouteCfg::ne)
+        if (route_resident_cfg().margin > 0.0f && NE <= 512 && K == 10 && hits_.d_res != nullptr && !lp_exact) {   // any expert count up to 512 (RouteCfg::ne)
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
                 native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
@@ -3952,10 +4064,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * 512 * 512 : nullptr,   // STRATA_STANDIN_LEARN: the layer's corrections (=observe: none applied)
                                       lrn_rec_ != nullptr ? lrn_rec_ + (size_t) tb * 4 : nullptr, (int) l,
                                       lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * 512 * 512 : nullptr,
-                                      n <= 8 ? mev_ : nullptr, (int) tb, nullptr, &sub_r);   // (STRATA_MASK=learn: this layer's replaced picks, by row; SPEC-substitute-fit: sub_r)
+                                      n <= 8 ? mev_ : nullptr, (int) tb, nullptr, &sub_r, &lp_pick);   // (STRATA_MASK=learn: this layer's replaced picks, by row; SPEC-substitute-fit: sub_r; --loop-adapter: lp_pick)
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
         }   // !post_own
+        // --loop-adapter: pass 1 marks the ranks whose served pick is not the router's (a substitute or a mask move), after every stage above
+        if (lp_first) strata::kernels::loop_pick_mark(ids_ + tb * K, lp_or, lp_sb, n, tb, lp_cnt_, cs);
         // STRATA_SUBFIT_LOG (opt-in): the stand-in rows' layer input; row 0's probe flags, weights and input after route-resident
         if ((sp_on_ || x_on_) && lrn_gate_ != nullptr) {   // (x_on_ alone: the layer input only, for the learner)
             strata::kernels::subfit_capture_x(mixed_ + (size_t) tb * N, lrn_rec_ + (size_t) tb * 4, lrn_gate_, (int) l,
@@ -3991,10 +4105,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
+                // --loop-adapter type 4: a later pass publishes its reused entries encoded (-(id)-2) so that the host dispatch computes nothing
+                // for them; the combine restores their pass-1 outputs whether or not the host skipped them
+                const int32_t* pub_ids = ids_ + tb * K;
+                if (lp_later && lp_type == 4) {
+                    strata::kernels::loop_reuse_encode(ids_ + tb * K, lp_ru, lp_enc_ + tb * K, (int) n, (int) tb, cs);
+                    pub_ids = lp_enc_ + tb * K;
+                }
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 // the routing weights go with the ids (k floats): STRATA_TAIL_WEIGHT and the live per-layer thresholds read them on the host.  Until 24 Nov this publish left them
                 // out, so h_w_ stayed zero and the weight rule skipped every missed tail expert whatever its weight.
-                doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                doorbell_publish_res(xm, pub_ids, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs, w_ + tb * K, m_w_ + tb * K);
             }
             if (sh_fork_late) {
@@ -4234,10 +4355,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
             // (SPEC-substitute-fit stage 2: with the apply on, the hit rows are added before the combine, so the apply reads the whole parts)
-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 && !sub_on_ && !shd_on_ &&
-                              native_moe_combine_enabled() && n <= 8 &&
+            // (--loop-adapter type 4: the hit rows go into parts first, so the saved and restored outputs are the whole per-pick outputs)
+            hits_in_combine = !(loop_on && lp_type == 4) && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 && !sub_on_ &&
+                              !shd_on_ && native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+        }
+        // --loop-adapter type 4: pass 1 keeps its real picks' outputs (fp16); a later pass writes the reused picks' pass-1 outputs over their
+        // rows, so the combine below adds them with the later pass's router weights (the expert of a reused pick is not recomputed where the
+        // host skipped it, and its row is overwritten here either way)
+        if (loop_on && lp_type == 4 && l >= loop_adapter().core_start && l < loop_adapter().core_end) {
+            const int64_t lr4 = l - loop_adapter().core_start;
+            uint16_t* const rc4 = lp_rec_ + lr4 * lp_rows_ * 10 * N;
+            if (pass == 0)
+                strata::kernels::loop_reuse_save(parts_out, nullptr, nullptr, lp_sub_ + lr4 * lp_rows_, rc4, (int) n, (int) tb, (int) N, cs);
+            else
+                strata::kernels::loop_reuse_restore(parts_out, nullptr, lp_reuse_ + lr4 * lp_rows_ * 10, rc4, (int) n, (int) tb, (int) N, nullptr,
+                                                    cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -8834,3 +8968,35 @@ bool mask_test_end(bool won, double out[4]) {
 }
 
 }  // namespace strata::core
+
+namespace strata::kernels {
+
+// --loop-adapter, STRATA_LOOP_TYPE (read once; 2 when unset).  1 exact, 2 the stock stand-in rule on every pass, 3 repair/swap, 4 repair/keep
+// (refused here: not built).  loop_adapter.hpp has the rules; the decode and the prompt path call loop_type_check at start.
+int loop_type() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_LOOP_TYPE");
+        return e == nullptr || e[0] == '\0' ? 2 : std::atoi(e);
+    }();
+    return v;
+}
+
+bool loop_type_check(std::string& err) {
+    if (!loop_adapter().loaded()) return true;
+    const int t = loop_type();
+    if (t < 1 || t > 4) {
+        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3 or 4 (the loop types of --loop-adapter)";
+        return false;
+    }
+    static const char* const kNames[5] = {"", "exact", "same rules", "repair/swap", "repair/keep"};
+    static const int printed = [t] {   // the start line: once per process
+        std::fprintf(stderr, "strata loop: STRATA_LOOP_TYPE=%d in force (%s)\n", t, kNames[t]);
+        return t;
+    }();
+    (void) printed;
+    // type 4 is built: pass 1 keeps each real pick's output (fp16, K x n_embd per token and core layer = 51 KB; 819 KB per token for 16 layers) and
+    // a later pass reuses it for a re-picked real expert.  Its cap on prompts is applied where the prompt chunk length is set (prefill.cpp).
+    return true;
+}
+
+}  // namespace strata::kernels

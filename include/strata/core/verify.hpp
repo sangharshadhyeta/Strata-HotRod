@@ -693,6 +693,17 @@ private:
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
+    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): the pass-1 record of each core layer, one slice per core layer, rows = the window's
+    // rows (max_t_).  lp_orig_ [core_len][rows][10] router picks of pass 1; lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [3].
+    int32_t* lp_orig_ = nullptr;
+    uint16_t* lp_sub_ = nullptr;
+    unsigned long long* lp_cnt_ = nullptr;   ///< [4]: pass-1 substitutes, later-pass picks of them, later-pass picks, reused entries (type 4)
+    int64_t lp_rows_ = 0;
+    // --loop-adapter type 4: the pass-1 real outputs (fp16) [core_len][rows][10][N], the reuse map [core_len][rows][10] (the pass-1 rank a later
+    // entry reuses, or -1), and the encoded ids the host dispatch reads ([rows][10]: -(id)-2 = reused).  Allocated for type 4 only.
+    uint16_t* lp_rec_ = nullptr;
+    int32_t* lp_reuse_ = nullptr;
+    int32_t* lp_enc_ = nullptr;
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every

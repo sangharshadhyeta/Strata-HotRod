@@ -6887,6 +6887,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
+    // --loop-adapter type 4 (verify.cpp): an entry a later pass reuses is published as -(id) - 2.  Decoded here into its expert id and a reuse
+    // flag: the host computes nothing for it (kind -2, its row zero); the GPU writes the pass-1 output over the row before the combine.  Without
+    // such entries nothing below changes.
+    static thread_local std::vector<int32_t> ids_dec;
+    static thread_local std::vector<uint8_t> reuse_dec;
+    const int64_t n_dec = n_tok * k;
+    bool any_reuse = false;
+    if (ids != nullptr && k >= 1)
+        for (int64_t i = 0; i < n_dec && !any_reuse; ++i) any_reuse = ids[i] <= -2;
+    const uint8_t* reuse = nullptr;   // per entry: 1 = reused (its expert id is ids[i] below); nullptr: none in this window
+    if (any_reuse) {
+        ids_dec.resize((size_t) n_dec);
+        reuse_dec.assign((size_t) n_dec, 0);
+        for (int64_t i = 0; i < n_dec; ++i) {
+            if (ids[i] <= -2) {
+                ids_dec[(size_t) i] = -ids[i] - 2;
+                reuse_dec[(size_t) i] = 1;
+            } else {
+                ids_dec[(size_t) i] = ids[i];
+            }
+        }
+        ids = ids_dec.data();
+        reuse = reuse_dec.data();
+    }
     if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k);
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k);   // the live capture: a few decode windows, bounded
@@ -7070,6 +7094,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
+        // --loop-adapter type 4: all_reuse[i] (i = an expert's first entry): every entry of that expert is reused, so it computes nothing here
+        // and is no miss of this plan.  A partly reused expert keeps its other entries; its reused ones are left out below.
+        bool all_reuse[kMaxWindowEntries];
+        for (int64_t i = 0; i < n; ++i) {
+            all_reuse[i] = reuse != nullptr && reuse[i] != 0;
+            for (int64_t j = 0; all_reuse[i] && reuse != nullptr && j < n; ++j)
+                if (ids[j] == ids[i] && reuse[j] == 0) all_reuse[i] = false;
+        }
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
@@ -7087,7 +7119,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) {
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) && !all_reuse[i]) {
                     ++nmiss;
                     if (!d.miss.empty() && n_tok <= 8) d.miss[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] += 1.0f;   // STRATA_STANDIN_BALANCE
                 }
@@ -7108,7 +7140,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const bool learning = wt_on && learn_active(d.layers);   // STRATA_LAYER_LEARN: this layer has not settled: no weight-rule skips here, the picks are measured
         if (learning && n_tok <= 8) { ++g_sh_stamp; g_sh_rec = true; }
         bool skip_d[kMaxWindowEntries];
-        for (int q = 0; q < nd; ++q) skip_d[q] = false;
+        for (int q = 0; q < nd; ++q) skip_d[q] = all_reuse[distinct[q]];   // --loop-adapter type 4: a fully reused expert is neither copied nor computed
         if ((tail_rank > 0 || cut_rank > 0 || wt_on) && d.peer == nullptr && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             float maxw[kMaxWindowEntries];
@@ -7155,6 +7187,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+        // --loop-adapter type 4: a reused entry of a partly reused expert is no work for the host (kind -2, its row zero); the GPU restores it
+        if (reuse != nullptr)
+            for (int64_t i = 0; i < n; ++i)
+                if (reuse[i] != 0) kind[i] = -2;
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -7206,12 +7242,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             }
             for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) kind[i] = kd;
+                if (first_of[i] == i0 && !(reuse != nullptr && reuse[i] != 0)) kind[i] = kd;   // (a reused entry stays -2)
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
             for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
+                if (first_of[i] == i0 && !(reuse != nullptr && reuse[i] != 0)) {
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;
@@ -7226,7 +7262,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
+                if (first_of[i] == i0 && !(reuse != nullptr && reuse[i] != 0)) {
                     P.dst[entries] = (int32_t) i;
                     P.tok[entries] = (int32_t) (i / k);
                     ++entries;

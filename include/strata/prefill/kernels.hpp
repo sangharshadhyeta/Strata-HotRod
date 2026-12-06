@@ -7,6 +7,7 @@
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/loop_adapter.hpp"   // LoopPick (--loop-adapter loop types)
 
 #include <cstdint>
 
@@ -84,8 +85,11 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 /// router's own picks before any swap.  Tokens without a swap keep the router's weights.  `budget` > 0 (STRATA_ROUTE_BUDGET): ranks below
 /// lo are replaced only when w * gap <= budget (route_resident_k's rule), and the loop starts at rank 0.  `budget_tail` > 0
 /// (STRATA_ROUTE_BUDGET_TAIL): ranks at or above lo are replaced only when w * max(gap, 0) <= budget_tail, instead of the margin.
+/// `lp` (nullable, --loop-adapter loop type 3): the layer's pass-1 record for these rows; a pick pass 1 substituted is served real, a pick
+/// pass 1 served real takes a substitute when the rule has one.  nullptr or lp->on false: the rule as before.
 void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, int lo,
-                   int hi, float margin, float edge, int32_t* pre, void* stream, float budget = 0.f, float budget_tail = 0.f);
+                   int hi, float margin, float edge, int32_t* pre, void* stream, float budget = 0.f, float budget_tail = 0.f,
+                   const strata::kernels::LoopPick* lp = nullptr);
 /// STRATA_PREFILL_STANDIN_AGREE: after standin_route, the router's own pick goes back wherever it was replaced away from a non-resident expert some token still dispatches (that expert is read
 /// anyway: the replacement saved nothing), and the token's weights are the softmax of its chosen logits again.  `needed` is n_expert int32 of scratch.
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream);

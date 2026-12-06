@@ -182,4 +182,72 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
 
+// ---- loop types (STRATA_LOOP_TYPE = 1 | 2 | 3 | 4, default 2, read once; it matters only with --loop-adapter) ----
+// 1 exact: every pick of a later pass is real (no stand-in, mask or prefetch skip on those passes); pass 1 keeps its stand-ins.
+// 2 same rules: the stand-in rule applied afresh on every pass (the stock behaviour).
+// 3 repair/swap: a later-pass pick that pass 1 served with a stand-in is served real; a pick that pass 1 served real takes a
+//   stand-in when the rule has one; a new pick follows the rule.
+// 4 repair/keep: as 3 for the stand-ins; a later-pass pick that pass 1 served real is not stood in and not recomputed where the host can skip
+//   it: pass 1's output of that expert (kept fp16 per row, rank and layer, the combine's input) is written over its row before the combine,
+//   so the router's later weight applies to it.  A new pick follows the rule; a real pass-1 expert not picked again contributes nothing.
+// The pass-1 record of a core layer, per window row: the router's own picks (before any stand-in or mask move) and which of its
+// ranks a substitute served.  Written by pass 1, read by the later passes of the same window.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_LOOP_DEV __host__ __device__ __forceinline__
+#else
+#define STRATA_LOOP_DEV inline
+#endif
+
+/// One core layer's record for the window's rows: `orig` [rows][10] the router's picks of pass 1, `sub` [rows] bit r set when rank r
+/// of that record was served by a substitute.  `on` is set for loop types 3 and 4 (the repair rule applies to this launch).
+struct LoopPick {
+    const int32_t* orig = nullptr;
+    const uint16_t* sub = nullptr;
+    bool on = false;
+    bool reuse = false;   ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
+};
+
+/// Type 3, a pick `e` of row `row` on a later pass: 0 = not one of pass 1's picks (the normal rule), 1 = a pass-1 pick that a substitute
+/// served (it is served real now), 2 = a pass-1 pick served real (it takes a stand-in when the rule has one).
+STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
+    if (!lp.on || lp.orig == nullptr || lp.sub == nullptr) return 0;
+    for (int q = 0; q < 10; ++q)
+        if (lp.orig[(int64_t) row * 10 + q] == e) return ((lp.sub[row] >> q) & 1) != 0 ? 1 : 2;
+    return 0;
+}
+
+/// The loop type in force (STRATA_LOOP_TYPE, read once; 2 when unset).  Any value other than 1..4 is refused by loop_type_check.
+int loop_type();
+/// --loop-adapter only: prints the loop type in force once, and refuses at start what is not built (type 4, a bad value).  Returns false
+/// with the reason in `err`.  True when the adapter is not loaded.
+bool loop_type_check(std::string& err);
+
+/// The pass-1 record kernels, one core layer's slice: `orig` [rows][10] (row index = the window's row), `sub` [rows], `cnt` [3]
+/// (unsigned 64-bit device counters: [0] pass-1 picks served by a substitute, [1] later-pass picks that are such an expert, [2] later-pass
+/// picks).  `ids` is the first row of the group ([n_tok][10]); rows are row_base .. row_base + n_tok - 1.
+/// loop_pick_save copies the router's picks into `orig`; loop_pick_mark sets `sub` from the served picks and adds [0];
+/// loop_pick_count (a later pass, before its stand-ins) adds [1] and [2].
+void loop_pick_save(const int32_t* ids, int32_t* orig, int n_tok, int row_base, void* stream);
+void loop_pick_mark(const int32_t* ids, const int32_t* orig, uint16_t* sub, int n_tok, int row_base, unsigned long long* cnt,
+                    void* stream);
+void loop_pick_count(const int32_t* ids, const int32_t* orig, const uint16_t* sub, int n_tok, int row_base, unsigned long long* cnt,
+                     void* stream);
+
+// ---- loop type 4 (repair/keep): the pass-1 outputs of the real experts are kept (fp16) and a later pass reuses them ----
+// Row indexing as above (row = the window's row).  `ncols` = n_embd (N).  Rank r of row t is entry t*10 + r of `ids`/`reuse`.
+/// reuse [rows][10] (int32): for a later pass, the pass-1 rank q whose real pick equals this entry's pick, or -1.  Also adds [3] (count of
+/// reused entries) to cnt.  `ids` is the pass's router picks (before any stand-in).
+void loop_reuse_mark(const int32_t* ids, const int32_t* orig, const uint16_t* sub, int n_tok, int row_base, int32_t* reuse,
+                     unsigned long long* cnt, void* stream);
+/// enc [n_tok][10] = the entry's id, or -(id) - 2 when reuse[row][r] >= 0 (what the host dispatch reads as "reused, no work").
+void loop_reuse_encode(const int32_t* ids, const int32_t* reuse, int32_t* enc, int n_tok, int row_base, void* stream);
+/// Pass 1: rec [rows][10][N] (fp16) <- parts (fp32) for the entries that were served real (sub bit clear).  The entry's parts row is
+/// slot[entry] (slot nullable: the entry's own index, [n_tok][10][N] parts as decode has them; prompt: the combine's slot map).
+void loop_reuse_save(const float* parts, const int32_t* slot, const float* row_sd, const uint16_t* sub, uint16_t* rec, int n_tok,
+                     int row_base, int ncols, void* stream);
+/// A later pass: parts row slot[entry] (or the entry) <- rec[row][reuse[row][r]] (fp16 -> fp32) for the reused entries.  `row_sd`
+/// (nullable, prompt only): the per-row scale the combine applies; a restored row gets scale 1 (the saved value is the combine's input).
+void loop_reuse_restore(float* parts, const int32_t* slot, const int32_t* reuse, const uint16_t* rec, int n_tok, int row_base, int ncols,
+                        float* row_sd, void* stream);
+
 }  // namespace strata::kernels

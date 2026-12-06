@@ -1014,7 +1014,77 @@ struct PinnedUpload {
     }
 };
 
+// --loop-adapter (loop types 1-4): a prompt chunk's pass-1 record of the core layers, in decode's layout (verify.cpp): per core layer a slice
+// of [rows][10] router picks and [rows] substituted-rank bits, rows = the chunk's tokens.  Sized for the largest chunk so far.
+struct LoopRec {
+    int32_t* orig = nullptr;             // device [core_len][cap][10]
+    uint16_t* sub = nullptr;             // device [core_len][cap]
+    unsigned long long* cnt = nullptr;   // device [4]: pass-1 substituted picks, later-pass picks of such experts, later-pass picks, reused (run totals)
+    uint16_t* rec = nullptr;             // type 4 only: device [core_len][cap][10][ncols] fp16, the pass-1 combine inputs of the real picks
+    int32_t* reuse = nullptr;            // type 4 only: device [core_len][cap][10], the pass-1 rank a later entry reuses, or -1
+    int64_t cap = 0, cores = 0, ncols = 0;
+    void release() {
+        if (orig != nullptr) cudaFree(orig);
+        if (sub != nullptr) cudaFree(sub);
+        if (cnt != nullptr) cudaFree(cnt);
+        if (rec != nullptr) cudaFree(rec);
+        if (reuse != nullptr) cudaFree(reuse);
+        orig = nullptr;
+        sub = nullptr;
+        cnt = nullptr;
+        rec = nullptr;
+        reuse = nullptr;
+        cap = 0;
+        cores = 0;
+        ncols = 0;
+    }
+    // (the caller's device is current: run_impl's OnDevice)
+    bool ensure(int64_t rows, int64_t core_len, int64_t n_embd, bool type4, std::string& err) {
+        const int64_t ncol = type4 ? n_embd : 0;
+        if (cnt != nullptr && rows <= cap && core_len == cores && ncol == ncols) return true;
+        release();
+        if (type4 && core_len * rows * 10 * ncol * 2 > (512ll << 20)) {   // (run_impl caps the chunk at init; this refuses a chunk that would not fit)
+            err = "prefill: --loop-adapter type 4: a prompt chunk of " + std::to_string((long long) rows) + " tokens does not fit the 512 MiB record";
+            return false;
+        }
+        if (cudaMalloc((void**) &orig, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &sub, (size_t) core_len * (size_t) rows * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMalloc((void**) &cnt, 4 * sizeof(unsigned long long)) != cudaSuccess ||
+            (type4 && (cudaMalloc((void**) &rec, (size_t) (core_len * rows * 10 * ncol) * sizeof(uint16_t)) != cudaSuccess ||
+                       cudaMalloc((void**) &reuse, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess))) {
+            (void) cudaGetLastError();
+            release();
+            err = "prefill: --loop-adapter: the pass-1 record (the loop types) could not be allocated on the GPU";
+            return false;
+        }
+        (void) cudaMemset(sub, 0, (size_t) core_len * (size_t) rows * sizeof(uint16_t));
+        (void) cudaMemset(cnt, 0, 4 * sizeof(unsigned long long));
+        if (reuse != nullptr) (void) cudaMemset(reuse, 0xff, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t));
+        (void) cudaGetLastError();
+        cap = rows;
+        cores = core_len;
+        ncols = ncol;
+        return true;
+    }
+    ~LoopRec() { release(); }
+    LoopRec() = default;
+    LoopRec(const LoopRec&) = delete;
+    LoopRec& operator=(const LoopRec&) = delete;
+    void report() const {   // the run's totals (cumulative since the process start); one read per prompt run, after its work
+        if (cnt == nullptr) return;
+        unsigned long long h[4] = {};
+        if (cudaMemcpy(h, cnt, sizeof h, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        std::fprintf(stderr, "strata loop: type %d (prompt): pass-1 picks served by a stand-in %llu; later-pass picks of those experts %llu "
+                             "(%.2f per such pick); later-pass picks %llu; reused real picks (type 4) %llu\n",
+                     strata::kernels::loop_type(), h[0], h[1], h[0] ? (double) h[1] / (double) h[0] : 0.0, h[2], h[3]);
+    }
+};
+
 struct Prefill::Impl {
+    LoopRec lrec;   // --loop-adapter, loop types 1-4 (allocated when a chunk runs under the adapter)
     int64_t peer_missing_bytes = 0;   // set_peer's first failing allocation: how far it was past the free memory (see peer_missing_mib)
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
@@ -1434,6 +1504,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
+    // --loop-adapter type 4 keeps each prompt chunk's real outputs (fp16: core_len x 10 x n_embd x 2 bytes per token; 819 KB per token for 16
+    // core layers): a chunk is at most as many tokens as fit 512 MiB, so the record stays under that.  A longer prompt is read in more chunks.
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_type() == 4) {
+        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) g.n_embd * 2;
+        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
+        if (cap >= 1 && m.T > cap) m.T = cap;
+    }
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
@@ -2894,6 +2971,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return e ? std::atoi(e) != 0 : false;
     }();
     const bool kv_prefetch = kv_prefetch_on;
+    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): refused at start when the type is not built or unknown (the same check as the decode's)
+    if (!strata::kernels::loop_type_check(err)) return false;
     // the K/V prefetch stages the next layer's prefix once per layer: it is not built for the looped passes (refused, not skipped)
     if (kv_prefetch && strata::kernels::loop_adapter().loaded()) {
         err = "prefill: STRATA_KV_PREFETCH=1 cannot run with --loop-adapter (the prefetch is not built for the looped passes): unset one of them";
@@ -3387,6 +3466,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps
                                                    : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
+        // --loop-adapter (loop types 1-4): the pass-1 record for this chunk's rows (re-sized only when a larger chunk comes)
+        if (loop_on && !m.lrec.ensure(T, strata::kernels::loop_adapter().core_len(), (int64_t) g.n_embd, strata::kernels::loop_type() == 4, err))
+            return false;
         // the plan index range this call runs: a layer-major pass runs one layer (the stock plan's index is layer - LB)
         const size_t sfrom = phase == PH_LAYER ? (size_t) (lay - LB) : 0;
         const size_t sto = phase == PH_LAYER ? sfrom + 1 : phase == PH_TAIL ? 0 : loop_plan.size();
@@ -4169,16 +4251,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // (after the debug hook above, so its dumps are the router's own picks).  The residency row is this layer's host_res:
                     // a slot is usable only where it holds a number >= 0 - the test the dispatch below makes, and the lent slots are -1
                     // for the prompt (generate.cpp sets them kNotResident when it lends them).  The router's own picks stay in sa.pre.
+                    // --loop-adapter (loop types 1-4), as decode's: this core layer's pass-1 record; a later pass counts the picks a pass-1 substitute
+                    // served (before its stand-ins); type 1 serves a later pass's picks real (no stand-ins on it), type 3 repairs (LoopPick)
+                    const auto& lpad = strata::kernels::loop_adapter();
+                    const bool lp_core = loop_on && l >= lpad.core_start && l < lpad.core_end;
+                    const int64_t lp_lr = lp_core ? l - lpad.core_start : 0;
+                    int32_t* const lp_or = lp_core ? m.lrec.orig + lp_lr * m.lrec.cap * 10 : nullptr;
+                    uint16_t* const lp_sb = lp_core ? m.lrec.sub + lp_lr * m.lrec.cap : nullptr;
+                    const bool lp_first = lp_core && pass == 0;
+                    const bool lp_later = lp_core && pass > 0;
+                    const int lp_type = strata::kernels::loop_type();
+                    const bool lp_exact = lp_later && lp_type == 1;
+                    strata::kernels::LoopPick lp_pick{};
+                    if (lp_later && (lp_type == 3 || lp_type == 4)) {
+                        lp_pick.on = true;
+                        lp_pick.reuse = lp_type == 4;   // type 4: a reused real pick stays real (its pass-1 combine input is restored)
+                        lp_pick.orig = lp_or;
+                        lp_pick.sub = lp_sb;
+                    }
+                    // type 4: the reuse map of this layer (the pass-1 rank a later entry reuses, or -1); the rec and the combine are below
+                    int32_t* const lp_ru = lp_core && lp_type == 4 ? m.lrec.reuse + lp_lr * m.lrec.cap * 10 : nullptr;
+                    if (lp_first) strata::kernels::loop_pick_save(m.ids, lp_or, (int) T, 0, cs);
+                    if (lp_later) strata::kernels::loop_pick_count(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
+                    if (lp_later && lp_type == 4)
+                        strata::kernels::loop_reuse_mark(m.ids, lp_or, lp_sb, (int) T, 0, lp_ru, m.lrec.cnt, cs);
                     bool sa_now = false;   // this layer's stand-ins ran: the host copy of the picks and the tallies below apply
-                    if (sa.on) {
+                    if (sa.on && !lp_exact) {
                         cudaMemcpyAsync(sa.res + (size_t) l * (size_t) g.n_expert, m.host_res + (size_t) l * (size_t) g.n_expert,
                                         (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
                         standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.lo, sa.hi,
-                                      sa.margin, sa.edge, sa.pre, cs, sa.budget, sa.budget_tail);
+                                      sa.margin, sa.edge, sa.pre, cs, sa.budget, sa.budget_tail, &lp_pick);
                         if (sa.agree)
                             standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs);
                         sa_now = true;
                     }
+                    // --loop-adapter: pass 1 marks the ranks whose served pick is not the router's (after the stand-ins and their agree)
+                    if (lp_first) strata::kernels::loop_pick_mark(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
@@ -5474,6 +5582,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.pend_l = (int) l;
                         m.pend_wall_n = n_stream;
                     }
+                    // --loop-adapter type 4 (prompt): pass 1 keeps the real picks' combine inputs (fp16); a later pass writes the reused picks' kept
+                    // inputs over their Dm rows (scale 1) before the combine.  The multi-GPU peer combine and the latent path are refused here.
+                    if (lp_core && lp_type == 4 && (lp_first || lp_later)) {
+                        if (peer_now || latent) {
+                            err = "prefill: --loop-adapter type 4 does not run with a multi-GPU expert peer or latent experts yet";
+                            return false;
+                        }
+                        float* const rsd4 = use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
+                        uint16_t* const rc4 = m.lrec.rec + lp_lr * m.lrec.cap * 10 * N;
+                        if (lp_first)
+                            strata::kernels::loop_reuse_save(m.Dm, m.slot_dev, rsd4, lp_sb, rc4, (int) T, 0, (int) N, m.cs);
+                        else
+                            strata::kernels::loop_reuse_restore(m.Dm, m.slot_dev, lp_ru, rc4, (int) T, 0, (int) N, rsd4, m.cs);
+                    }
                     if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
                         cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
                         if (!m.pp->p2p && !m.pp->sums)
@@ -6163,6 +6285,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
     sa.report();   // STRATA_PREFILL_STANDIN only
+    m.lrec.report();   // --loop-adapter: the loop types' pass-1 counters (cumulative; nothing when the adapter is off)
     return true;
 }
 
