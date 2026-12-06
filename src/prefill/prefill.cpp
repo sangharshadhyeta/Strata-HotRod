@@ -1837,6 +1837,13 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (a < end) { m.lm_dev = (uint8_t*) a; m.lm_dev_bytes = (uint64_t) (end - a); }
     }
     m.T = (int64_t) T;
+    // --loop-adapter types that keep the pass-1 outputs use a 512 MiB record: the chunk is capped to what it holds here too (the buffers
+    // may be carved for a bigger chunk, e.g. --prefill auto:16384); the prompt is then read in more, smaller chunks
+    if (strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type()) && m.g != nullptr) {
+        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) m.g->n_embd * 2;
+        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
+        if (cap >= 1 && m.T > cap) m.T = cap;
+    }
     return ok;
 }
 
@@ -2496,6 +2503,12 @@ int64_t Prefill::plan_chunk(int64_t n) const {
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
+    // a loop adapter that keeps the pass-1 outputs holds only so many tokens in its 512 MiB record: a bigger forced chunk is read in pieces
+    if (impl_->g != nullptr && strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::loop_type())) {
+        const int64_t per_tok = strata::kernels::loop_adapter().core_len() * 10 * (int64_t) impl_->g->n_embd * 2;
+        const int64_t cap = per_tok > 0 ? (int64_t) (512ll << 20) / per_tok : 1;
+        if (cap >= 1 && chunk > cap) { chunk = cap; single = false; }
+    }
     force_chunk_ = chunk;
     force_single_ = single;
     force_planned_ = planned;
