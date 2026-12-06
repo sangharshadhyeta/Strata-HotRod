@@ -247,9 +247,7 @@ and every answer we read was correct either way.
 
 <div align="justify">
 
-**A look-ahead that learns.** Experts for 1, 2 and 4 layers ahead are guessed on the card and read from the SSD before they
-are needed. Each guess is the router's own score plus a small correction learned live from the real routing; its size is
-chosen per layer by a live contest, and it falls back to the plain router if it ever does worse. For Qwen3.8 IQ3_S a trained one is published ([release](https://github.com/sangharshadhyeta/Strata-HotRod/releases/tag/predictor-qwen38-iq3s-v3), 5.1 MB: 89 / 81 / 74% of the needed experts guessed 1 / 2 / 4 layers ahead on a later week's traffic, where the plain router guessed 78 / 64 / 56%) setup does not download it by default (since 21 Nov the look-ahead starts empty and trains on your PC during the calibration; `HOTROD_PREDICTOR_DOWNLOAD=1 ./setup.sh ...` fetches it, SHA-256 checked), and it keeps learning on your PC; for other models it starts empty and learns from scratch, and a trained one is loaded when its file is kept (`STRATA_LA_LEARN=0` turns it off). DeepSeek's trained one is a manual download (see the DeepSeek install below).
+**A look-ahead that learns.** Experts 1, 2 and 4 layers ahead are guessed on the card and read from the SSD before they are needed: the router's score plus a correction learned live from real routing, falling back to the plain router if it does worse. A trained one for Qwen3.8 IQ3_S (5.1 MB) guessed **89 / 81 / 74%** of the needed experts 1 / 2 / 4 layers ahead, against **78 / 64 / 56%** for the plain router. Otherwise it starts empty and trains during calibration. Fetch it with `HOTROD_PREDICTOR_DOWNLOAD=1 ./setup.sh`; `STRATA_LA_LEARN=0` turns it off.
 
 </div>
 
