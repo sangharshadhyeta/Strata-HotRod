@@ -3027,7 +3027,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (lp_repair) {
             lp_pick.on = true;
             lp_pick.reuse = strata::kernels::loop_keeps(lp_type);
-            lp_pick.sub_stay = lp_type == 6;   // type 6: a pass-1 stand-in pick takes a stand-in again   // type 4: a reused real pick stays real (its output is restored at the combine), no stand-in
+            lp_pick.sub_stay = lp_type == 6 || lp_type == 7;
+            if (lp_type == 7) { lp_pick.new_sub = true; lp_pick.lo = 0; }   // type 7: new picks are stand-ins too (floor 0, no edge, no budget)
+              // type 6: a pass-1 stand-in pick takes a stand-in again   // type 4: a reused real pick stays real (its output is restored at the combine), no stand-in
             lp_pick.orig = lp_or;
             lp_pick.sub = lp_sb;
         }
@@ -9056,8 +9058,17 @@ namespace strata::kernels {
 // (refused here: not built).  loop_adapter.hpp has the rules; the decode and the prompt path call loop_type_check at start.
 int loop_type() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_LOOP_TYPE");
-        return e == nullptr || e[0] == '\0' ? 6 : std::atoi(e);
+        const char* e = std::getenv("STRATA_LOOP_TYPE");   // the numbered form (tests): wins when set
+        if (e != nullptr && e[0] != '\0') return std::atoi(e);
+        // the two settings of the About page:  STRATA_LOOP_P2_RECOMPUTE = standin (default: pass 1's real results are reused as is,
+        // only its stand-ins are computed again) | all (its real picks are computed again too);  STRATA_LOOP_P2_NEW = normal (default: a
+        // pick pass 1 did not make follows the configured rules) | standin (it takes a stand-in: no exact work in pass 2)
+        const char* rc = std::getenv("STRATA_LOOP_P2_RECOMPUTE");
+        const char* nw = std::getenv("STRATA_LOOP_P2_NEW");
+        const bool all = rc != nullptr && std::strcmp(rc, "all") == 0;
+        const bool nsub = nw != nullptr && std::strcmp(nw, "standin") == 0;
+        if (all) return nsub ? 5 : 2;   // all recomputed: stock rules on every pass (2), or every pick a stand-in (5)
+        return nsub ? 7 : 6;            // pass-1 real results reused: new picks normal (6) or stand-ins (7)
     }();
     return v;
 }
@@ -9097,11 +9108,11 @@ bool loop_p2_ranks(int& lo, int& hi) {
 bool loop_type_check(std::string& err) {
     if (!loop_adapter().loaded()) return true;
     const int t = loop_type();
-    if (t < 1 || t > 6) {
-        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3, 4, 5 or 6 (the loop types of --loop-adapter)";
+    if (t < 1 || t > 7) {
+        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3, 4, 5, 6 or 7 (the loop types of --loop-adapter)";
         return false;
     }
-    static const char* const kNames[7] = {"", "exact", "same rules", "repair/swap", "repair/keep", "configured rules then every rank a stand-in", "keep/stay (real outputs reused, stand-ins stay stand-ins)"};
+    static const char* const kNames[8] = {"", "exact", "same rules", "repair/swap", "repair/keep", "configured rules then every rank a stand-in", "keep/stay (real outputs reused, stand-ins stay stand-ins)", "keep/stay, and a new pick is a stand-in too (no exact work in pass 2)"};
     static const int printed = [t] {   // the start line: once per process
         std::fprintf(stderr, "strata loop: STRATA_LOOP_TYPE=%d in force (%s)\n", t, kNames[t]);
         return t;

@@ -4271,7 +4271,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (lp_later && (lp_type == 3 || strata::kernels::loop_keeps(lp_type))) {
                         lp_pick.on = true;
                         lp_pick.reuse = strata::kernels::loop_keeps(lp_type);
-                        lp_pick.sub_stay = lp_type == 6;   // type 4: a reused real pick stays real (its pass-1 combine input is restored)
+                        lp_pick.sub_stay = lp_type == 6 || lp_type == 7;
+                        if (lp_type == 7) { lp_pick.new_sub = true; lp_pick.lo = 0; }   // type 7: new picks are stand-ins too
+                          // type 4: a reused real pick stays real (its pass-1 combine input is restored)
                         lp_pick.orig = lp_or;
                         lp_pick.sub = lp_sb;
                     }

@@ -119,10 +119,12 @@ ROWS = [
     ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
      "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
      "the loop type's own rule.", {"ranks": True}),
-    ("STRATA_LOOP_TYPE", "Loop pass 2", "words", "6",
-     "What pass 2 does with pass 1's picks. 6 reuses pass 1's real experts and keeps its stand-ins; 1 runs every pick exact; "
-     "2 uses pass 1's rules again; 3 repairs a stand-in with a swap; 4 repairs and keeps; 5 makes every pick a stand-in.",
-     words("1", "2", "3", "4", "5")),
+    ("STRATA_LOOP_P2_NEW", "Pass 2 new picks", "words", "normal",
+     "A pick pass 1 did not make: normal follows the stand-in rules set above (it can cost exact work); standin always takes a "
+     "stand-in, so pass 2 does no exact work for it.", words("standin")),
+    ("STRATA_LOOP_P2_RECOMPUTE", "Pass 1 picks in pass 2", "words", "standin",
+     "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too.",
+     words("all")),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
     # serving

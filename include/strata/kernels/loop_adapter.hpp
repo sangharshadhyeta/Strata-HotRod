@@ -207,6 +207,7 @@ struct LoopPick {
     bool sub_stay = false;   ///< type 6: a pick that pass 1 served with a stand-in is a stand-in again (on every rank, whatever the rule says); a reused real pick stays as in type 4
     bool open = false;    ///< STRATA_LOOP_P2_OPEN, a later pass: no stand-in budget bound (the open tail); the floor and the edge stay as configured
     int lo = -1;          ///< type 5, a later pass: the floor of the stand-in rule (0 = every rank, no exact edge); -1 = the configured floor
+    bool new_sub = false; ///< type 7, a later pass: a pick that pass 1 did not make (neither real nor stand-in) takes a stand-in on every rank: no exact work in pass 2
     int hi = -1;          ///< STRATA_LOOP_P2_STANDIN_RANKS, a later pass: the last rank a stand-in may serve; -1 = the configured one
     bool reuse = false;  ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
 };
@@ -225,7 +226,7 @@ int loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
 /// STRATA_LOOP_ABLATE (ablation test only; read once): comma list of lora, entry, mixer - the named adapter parts are bypassed (LoRAs read as absent; the workspace entry / cross-pass mixer are skipped, so R passes through unchanged).
 bool loop_ablate(const char* part);
-inline bool loop_keeps(int t) { return t == 4 || t == 6; }
+inline bool loop_keeps(int t) { return t == 4 || t == 6 || t == 7; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
 bool loop_p2_open();
 /// STRATA_LOOP_P2_STANDIN_RANKS="lo-hi" (read once, default off): in a later pass the ranks lo..hi may be served by a stand-in; ranks below lo are
