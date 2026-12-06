@@ -12,6 +12,9 @@ Where the engine reads each one: docs/FEATURES-qwen.md.
 from __future__ import annotations
 
 
+ROUTER_PICKS = 10     # experts the Qwen router picks per layer: their ranks are 0 .. ROUTER_PICKS - 1
+
+
 def env_on_off(on="1", off="0"):
     return {"on": on, "off": off}
 
@@ -109,6 +112,16 @@ ROWS = [
      words("dynamic", "all", "flip")),
     ("--rope-scaling", "Position scaling", "words", "none", "Only for contexts longer than the model was trained on.",
      words("linear", "yarn")),
+    # the loop: the middle layers run again, pass 1 is the stand-in rows above; these set what pass 2 does
+    ("--loop-adapter", "Loop", "words", "off", "Run the middle layers more than once. own learns from your use; off runs them once.",
+     words("own")),
+    ("--loop-passes", "Loop passes", "number", 2.0, "How many times the middle layers run when the loop is on.", num(2, True)),
+    ("STRATA_LOOP_TYPE", "Loop pass 2", "words", "6",
+     "What pass 2 does with pass 1's picks. 6 reuses pass 1's real experts and keeps its stand-ins; 1 runs every pick exact; "
+     "2 uses pass 1's rules again; 3 repairs a stand-in with a swap; 4 repairs and keeps; 5 makes every pick a stand-in.",
+     words("1", "2", "3", "4", "5")),
+    ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
+     "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),
@@ -117,13 +130,26 @@ ROWS = [
 ]
 
 
+# the page draws one block per topic, in the table's order: the first row of each
+TOPIC_STARTS = {
+    "--prefill": "speed",
+    "--max-context": "memory",
+    "--spec": "drafting",
+    "STRATA_MASK": "learning",
+    "STRATA_FRAGILE_RECHECK": "quality",
+    "--prompt-cache": "serving",
+}
+
+
 def switches() -> dict:
     """The rows as runconfig.SWITCHES entries, in the page's order."""
-    out = {}
+    out, topic = {}, ""
     for name, title, kind, default, help_, extra in ROWS:
+        topic = TOPIC_STARTS.get(name, topic)
         s = {"kind": kind, "default": default, "help": help_, "title": title, "restart": "reload", "not_arch": "deepseek41",
              "write": ("flag" if "on_flag" in extra else "arg") if name.startswith("--") else "env"}
         s.update(extra)
+        s["group"] = topic
         if kind == "number":
             s.update({"min_open": False, "off": False})
         out[name] = s
