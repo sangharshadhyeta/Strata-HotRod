@@ -41,6 +41,7 @@ Nothing leaves your PC.</p>
 </p>
 
 <p align="center">
+  <a href="#what-this-fork-adds">What it adds</a> ·
   <a href="#how-fast">Speed</a> ·
   <a href="#what-you-see">The app</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -76,6 +77,57 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 > (`strata-dsv41`), its own install steps and its own README, for the full model (IQ2_XXS, 7.5-8 tokens/s over a whole answer on this PC, peaking near 10) and
 > the **Coder** (a half-expert coding version, about 9 tokens/s). Everything on this page, `setup.py` included, is for Qwen3.8-Flash-Next.
 > The two branches are kept apart on purpose.
+
+## What this fork adds
+
+<table width="100%">
+<tr>
+<td align="center" width="25%"><h2>🧩 STAND-INS</h2>a missing expert is replaced by one on the card, chosen by a budget</td>
+<td align="center" width="25%"><h2>🔁 LOOPING</h2>the model runs its core layers twice: new, off by default, one switch on the About page</td>
+<td align="center" width="25%"><h2>🔭 LOOK-AHEAD</h2>a learned guess of which experts come next, read before they are needed</td>
+<td align="center" width="25%"><h2>📜 262K CONTEXT</h2>K/V streaming keeps long prompts on a 12 GB card</td>
+</tr>
+</table>
+
+<div align="justify">
+
+**STAND-INS, built on the GSQ and RCO line of work.** When the router asks for an expert that is not on the card, the
+engine does not wait for the drive: it uses a resident expert instead, but only when `router weight × logit gap ≤ budget`,
+that is, only where the swap is least likely to change the answer. Two ideas from the GSQ and RCO papers are what it is
+built on. From **RCO**: the budget is a fixed amount spent *unevenly* across layers, from a measured per-layer error map
+(a skip costs 3-5 times more in the last twelve layers than in the middle ones), and each layer learns its own threshold from the
+work the engine does anyway. From **GSQ**: the substitute for a missing expert is fitted against the layer's own output on
+calibration text, not guessed. The papers are about quantisation and budget allocation; the rule that picks the stand-in
+(router weight × logit gap against the budget, ranks 3-9 only, learned from your own use) is this fork's own. It works at any
+expert count (parity-tested at 512, 384, 257, 130 and 96 experts per layer). See [Where this came from](#where-this-came-from)
+for the papers and [docs/HOTROD-DETAILS.md](docs/HOTROD-DETAILS.md) for what was measured.
+
+**LOOPING, now supported.** The engine can run a looped model: the core layers are passed through twice with a small
+*loop adapter* (`--loop-adapter`), so one set of weights does the work of more layers. It is **off by default**. On the
+**About** page, **Loop passes** reads *Off* (one pass, the normal engine) or 2, and two more switches say what pass 2 does:
+
+| About-page switch | Choices | Meaning |
+|---|---|---|
+| **Loop passes** | Off, 2 | Off is a single pass and the adapter is not loaded |
+| **Pass 2 new picks** | normal, standin | an expert pass 2 picks that pass 1 did not: computed for real, or replaced by a stand-in |
+| **Pass 1 picks in pass 2** | standin, all | the experts pass 1 already computed: their real results are reused (standin) or every pick is recomputed (all) |
+
+Stand-ins work inside the loop, and prompts of any length are read in chunks that fit the loop's record. Measured on one RTX 3060
+12 GB with UD-Q4_K_XL: a decode window takes about **130 ms with the loop off and about 168 ms with it on**, so looping costs
+speed; we do not claim it makes answers better here. It is a switch to try, not the default.
+
+**And more:**
+
+- **Learned look-ahead.** A small predictor, trained from your own use, guesses the next experts so the drive reads them in advance.
+- **K/V streaming and 262K context.** The attention cache is streamed between the card and RAM, so a 117,661-token prompt was read
+  and answered on this PC (needle test, clean stop, release notes of ratrod.v1.3).
+- **Speculative decoding.** The model's own MTP head drafts up to 3 tokens a step, with prompt lookup.
+- **Conversation cache.** A follow-up reads only what is new; picking up a 45K-token conversation takes about 0.4 s.
+- **Images (optional).** With the model's `mmproj` file in the pack and `--vision on`, the engine's own vision tower reads pictures sent to the API.
+- **The Monitor and About pages.** Live speed, dials, the map of the experts in VRAM and the decode timeline, and every engine
+  switch with its default, changeable in the browser (press Reload; the engine restarts with it). See [What you see](#what-you-see).
+
+</div>
 
 ## Can Qwen3.8-Flash-Next run on an RTX 3060 12 GB with low RAM?
 
