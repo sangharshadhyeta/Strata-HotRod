@@ -232,7 +232,8 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
     return 0;
 }
 
-/// The loop type in force (STRATA_LOOP_TYPE, read once; 2 when unset).  Any value other than 1..4 is refused by loop_type_check.
+/// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset; 1..6 are valid).  --loop-adapter own's live learner switches
+/// (STRATA_LOOP_LEARN, _FREEZE, _PAIRS, _STOP_EVERY, _FILE): verify.cpp, "the live learner of the own scalars", with their defaults.
 int loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
 /// STRATA_LOOP_ABLATE (ablation test only; read once): comma list of lora, entry, mixer - the named adapter parts are bypassed (LoRAs read as absent; the workspace entry / cross-pass mixer are skipped, so R passes through unchanged).

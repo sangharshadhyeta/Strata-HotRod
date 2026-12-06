@@ -13826,6 +13826,19 @@ int main(int argc, char** argv) {
             } else
                 std::fprintf(stderr, "strata serve: look-ahead learner: not kept (%s)\n", le.c_str());
         }
+        // --loop-adapter own, STRATA_LOOP_LEARN: the own scalars' file, beside the look-ahead's, one per model fingerprint (the learner starts from it)
+        if (strata::kernels::loop_own()) {
+            const std::string tune = standin_tune_path(o);
+            strata::core::SessionFileIdentity oid;
+            std::string oe;
+            if (!tune.empty() && session_identity(oid, oe, {})) {
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) oid.model);
+                ver.loop_learn_open((std::filesystem::path(tune).parent_path() / ("loop-own-" + std::string(hex) + ".bin")).string());
+            } else {
+                ver.loop_learn_open("");
+            }
+        }
         // STRATA_MTP_LA: the drafter learner's file, beside the main learner's (predictor-<hex>-mtp.bin), loaded before the first request
         if (mtp_la_on && !la_learn_path.empty()) {
             mtp_la_path = la_learn_path.substr(0, la_learn_path.size() - 4) + "-mtp.bin";
@@ -17998,6 +18011,9 @@ int main(int argc, char** argv) {
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (fr_cut >= 1) a = std::min(a, fr_cut - 1);   // STRATA_FRAGILE_RECHECK: rows fr_cut.. are re-decided, not kept
+                // --loop-adapter own, STRATA_LOOP_LEARN: this window's stand-in error, stop sample and acceptance go to the learner, which sets the
+                // next window's own scalars (no-op when the learner is off; drafts are counted only where the drafter ran)
+                ver.loop_learn_window(T, a + 1, a, (!from_sfx && !first_window) ? T - 1 : 0, merged);
                 // A merged window contains prompt rows: every one must still be committed.  Otherwise do not cache accepted rows whose outputs this
                 // request cannot emit (#4677, upstream Strata).
                 if (stop_bound && !merged)

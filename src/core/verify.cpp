@@ -22,6 +22,7 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/paired_test.hpp"
+#include "strata/core/loop_learn.hpp"
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
 #if defined(_WIN32)
@@ -1233,6 +1234,285 @@ void Verifier::stopp_window(int T, const int32_t* tokens, const int32_t* out) {
     }
 }
 
+// ---- --loop-adapter own, STRATA_LOOP_LEARN: the live learner of the own scalars (loop_learn.hpp).  One learner per process (the own scalars
+// belong to the process's loop adapter).  Switches, read once: STRATA_LOOP_LEARN=0 off (the identity: nothing loaded, measured or written);
+// unset or 1 (the default in own mode) learn; STRATA_LOOP_LEARN_FREEZE=1 load the saved values and never change them (nothing measured);
+// STRATA_LOOP_LEARN_PAIRS (24: window pairs per test, 4..200); STRATA_LOOP_LEARN_STOP_EVERY (16: the stop guard samples every this many
+// windows, 0: no stop guard); STRATA_LOOP_LEARN_FILE (the file; default loop-own-<model fingerprint>.bin beside the stand-in tuning, the
+// serve start's loop_learn_open).  The stand-in error is measured for the loop types that reuse a real pick (4, 6); the others log "no signal".
+static strata::core::loop_learn::Learner g_lrn;
+static std::string g_lrn_path;             // the file (loop_learn_open; STRATA_LOOP_LEARN_FILE overrides it)
+static bool g_lrn_setup = false;           // the layout and the configuration are set (the first verifier's lrn_init_)
+static bool g_lrn_loaded = false;          // the file was read (lrn_begin_; loop_learn_open clears it)
+static bool g_lrn_opened = false;          // loop_learn_open ran (the serve start knows the file's path)
+static bool g_lrn_started_logged = false;  // the start line, once
+static bool g_lrn_exit_set = false;        // the exit table is registered, once
+static bool g_lrn_nosig_logged = false;    // "no signal for type N", once
+static bool g_lrn_split_logged = false;    // a split off, once
+
+static int loop_learn_mode() {   // 0 off, 1 learn, 2 freeze
+    static const int v = [] {
+        const char* f = std::getenv("STRATA_LOOP_LEARN_FREEZE");
+        if (f != nullptr && std::atoi(f) == 1) return 2;
+        const char* e = std::getenv("STRATA_LOOP_LEARN");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) == 0 ? 0 : 1;
+    }();
+    return v;
+}
+static void loop_learn_configure() {
+    if (const char* p = std::getenv("STRATA_LOOP_LEARN_PAIRS")) g_lrn.cfg.pairs = std::min(200, std::max(4, std::atoi(p)));
+    if (const char* s = std::getenv("STRATA_LOOP_LEARN_STOP_EVERY")) g_lrn.cfg.stop_every = std::max(0, std::atoi(s));
+}
+// One own scalar on the current device: idx in the learner's layout ([pass][1 + 2 core_len]).
+static bool loop_learn_write(int idx, float v) {
+    const int stride = g_lrn.stride();
+    return strata::kernels::loop_own_set(idx / stride, idx % stride, v);
+}
+static void loop_learn_flush() {
+    for (const std::string& l : g_lrn.take_log()) std::fprintf(stderr, "%s\n", l.c_str());
+}
+// The final table of the values, per step, at exit (host values only: the learner's, no device call)
+static void loop_learn_exit_report() {
+    g_lrn.save_at_exit();   // in-progress values are kept too (the periodic save covers a kill; this covers a normal exit)
+    std::vector<std::string> lines;
+    g_lrn.table(lines);
+    for (const std::string& l : lines) std::fprintf(stderr, "%s\n", l.c_str());
+}
+
+// The serve start (after the model's fingerprint is known, which the verifier's init comes before): the file is read and the learner starts from
+// it on this verifier's device.  Before it, the learner starts from the identity (lrn_init_ calls lrn_begin_ with no file).
+void Verifier::loop_learn_open(const std::string& path) {
+    g_lrn_path = path;
+    if (const char* f = std::getenv("STRATA_LOOP_LEARN_FILE")) g_lrn_path = f;
+    g_lrn_opened = true;
+    g_lrn_loaded = false;
+    const int mode = loop_learn_mode();
+    if (g_lrn_setup && mode != 0 && strata::kernels::loop_own()) lrn_begin_(mode);
+}
+
+// The learner's setup for this verifier (after the STOPP block; the lp buffers exist): the measurement (the SUBERR sums of lp_sube_, the stop
+// guard's reference buffers) when the learner learns, the file, the first phase, and the device values.  Nothing when the own mode is off.
+void Verifier::lrn_init_(int max_t) {
+    lrn_want_ = false;
+    lrn_on_ = false;
+    const int mode = loop_learn_mode();
+    if (!strata::kernels::loop_own() || mode == 0) return;
+    const auto& la = strata::kernels::loop_adapter();
+    const OnDevice on_device(device_);
+    const int type = strata::kernels::loop_type();
+    const bool keeps = strata::kernels::loop_keeps(type);
+    if (!g_lrn_setup) {
+        loop_learn_configure();
+        g_lrn.init(la.extra_passes(), (int) la.core_start, (int) la.core_end, type);
+        g_lrn_setup = true;
+    }
+    const bool one_stage = lb_ == 0 && (le_ < 0 || le_ == g_->n_layers) && next_ == nullptr && !cyclic();
+    if (mode == 1 && !keeps && !g_lrn_nosig_logged) {
+        g_lrn_nosig_logged = true;
+        std::fprintf(stderr, "strata loop learn: no signal for type %d (the stand-in error is measured for the types that reuse a real pick: 4 and 6); "
+                             "the values stay at the identity or the loaded ones\n", type);
+    }
+    if (mode == 1 && keeps && !one_stage && !g_lrn_split_logged) {
+        g_lrn_split_logged = true;
+        std::fprintf(stderr, "strata loop learn: a split layer run has no learner (the values stay as loaded)\n");
+    }
+    if (mode == 1 && keeps && one_stage && lp_sube_ != nullptr && strata::kernels::loop_adapter().loaded()) {   // (R_m0_ is carved later, from the same condition)
+        // the stop guard: the stop ids and the stop probabilities (mapped, as STRATA_LOOP_STOPP's), and the pass-1 head reference's buffers
+        bool ok = true;
+        if (g_lrn.cfg.stop_every > 0) {
+            if (!stopp_on_) {
+                if (mapped(16 * 4, (void**) &h_stopid_, (void**) &m_stopid_) && mapped(max_t * 4, (void**) &h_stopp_, (void**) &m_stopp_))
+                    stopp_on_ = true;
+                else
+                    ok = false;
+            }
+            if (ok && cudaMalloc((void**) &lrn_ref_logits_, (size_t) max_t * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) ok = false;
+            if (ok && cudaMalloc((void**) &lrn_ref_p_, (size_t) max_t * sizeof(float)) != cudaSuccess) ok = false;
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (lrn_ref_logits_ != nullptr) cudaFree(lrn_ref_logits_);
+                if (lrn_ref_p_ != nullptr) cudaFree(lrn_ref_p_);
+                lrn_ref_logits_ = nullptr;
+                lrn_ref_p_ = nullptr;
+                std::fprintf(stderr, "strata loop learn: the stop guard's buffers could not be allocated (the guard is off)\n");
+                ok = true;   // the error guard and the acceptance guard still run
+                g_lrn.cfg.stop_every = 0;
+            }
+        }
+        lrn_want_ = ok;
+        lrn_on_ = ok;
+    }
+    if (mode == 1 && keeps && one_stage && !lrn_on_)
+        std::fprintf(stderr, "strata loop learn: off (the stand-in error could not be measured here: the SUBERR buffers)\n");
+    lrn_begin_(mode);
+}
+
+// The file (once per loop_learn_open), the phase (learning, or frozen at the loaded or the identity values) and this verifier's device values.
+void Verifier::lrn_begin_(int mode) {
+    const OnDevice on_device(device_);
+    const int type = strata::kernels::loop_type();
+    if (mode == 1) g_lrn.path = g_lrn_path;   // (freeze never writes the file)
+    if (!g_lrn_loaded && g_lrn_opened) {   // (before the serve start's loop_learn_open there is no path: the identity, no message)
+        g_lrn_loaded = true;
+        std::string msg;
+        if (!g_lrn_path.empty() && std::filesystem::exists(g_lrn_path)) {
+            if (g_lrn.load(g_lrn_path, msg))
+                std::fprintf(stderr, "strata loop learn: loaded %s (%s)\n", g_lrn_path.c_str(), msg.c_str());
+            else
+                std::fprintf(stderr, "strata loop learn: %s ignored (%s)\n", g_lrn_path.c_str(), msg.c_str());
+        } else if (mode == 2) {
+            std::fprintf(stderr, "strata loop learn: freeze: no saved values (%s), the identity\n", g_lrn_path.c_str());
+        }
+    }
+    const bool learn = mode == 1 && lrn_on_;
+    g_lrn.begin(learn);
+    if ((learn || mode == 2) && !g_lrn_exit_set) {
+        g_lrn_exit_set = true;
+        std::atexit(loop_learn_exit_report);   // the final table of the values (the settle prints it too)
+    }
+    if (learn && !g_lrn_started_logged) {
+        g_lrn_started_logged = true;
+        std::fprintf(stderr, "strata loop learn: learning (loop type %d, %d scalars, %d window pairs per test, stop guard every %d windows%s)\n", type,
+                     g_lrn.n(), g_lrn.cfg.pairs, g_lrn.cfg.stop_every, g_lrn.path.empty() ? "; not saved (no file)" : "");
+    }
+    // the device's values: a device starts at zero (identity), so only the non-zero ones are written
+    for (int i = 0; i < g_lrn.n(); ++i) {
+        const float w = g_lrn.want()[(size_t) i];
+        if (w != 0.0f && !loop_learn_write(i, w)) {
+            std::fprintf(stderr, "strata loop learn: the own scalars could not be written (off)\n");
+            lrn_on_ = false;
+            g_lrn.disable("the own scalars could not be written");
+            break;
+        }
+    }
+    loop_learn_flush();
+}
+
+// The pass-1 head reference: the head (final norm, output, stop ids' softmax) on R_m0_ (the residual after the core's pass 0, captured
+// by the window graph when lrn_on_), for the T rows of the window.  The coda is NOT run (see the report): the reference is the head applied
+// to the pass-1 residual, as the learner's stop guard was specified.  Synchronous; sampled windows only.
+bool Verifier::lrn_head_ref(int T, std::string& err) {
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    const uint64_t N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
+    const bool hh = head_ != nullptr && head_->loaded();
+    cudaStream_t cs = cs_;
+    for (int t = 0; t < T; ++t) {
+        BlockBuffers bb = ss_->block;
+        bb.R = R_m0_ + (size_t) t * HC * N;
+        bb.mixed = head_mixed_ + (size_t) t * N;
+        if (hh) {
+            if (!lm_head_mix(*wt_, g, bb, cs, err)) return false;
+        } else if (!lm_head(*wt_, g, bb, lrn_ref_logits_ + (size_t) t * n_vocab_, cs, err)) {
+            return false;
+        }
+    }
+    if (hh) {
+        try {
+            strata::kernels::native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+            strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, lrn_ref_logits_, (int) N, (int) n_vocab_, T, cs);
+        } catch (const std::exception& e) {
+            err = std::string("loop learn reference head: ") + e.what();
+            return false;
+        }
+    }
+    strata::kernels::loop_stopp_rows(lrn_ref_logits_, (int) n_vocab_, T, m_stopid_, lrn_ref_p_, cs);
+    return cudaStreamSynchronize(cs) == cudaSuccess;
+}
+
+// The stop guard's sample of a window: mean over the emitted rows of |log p_with - log p_ref|, p_with the window's own stop probability
+// (STRATA_LOOP_STOPP's mapped buffer, written by the window graph), p_ref the reference head's.  False when it cannot be taken.
+bool Verifier::lrn_stop_metric(int T, int kept, double& m) {
+    if (!stopp_on_ || h_stopp_ == nullptr || lrn_ref_logits_ == nullptr || lrn_ref_p_ == nullptr || R_m0_ == nullptr || T < 1) return false;
+    std::string err;
+    if (!lrn_head_ref(T, err)) {
+        std::fprintf(stderr, "strata loop learn: the stop guard's reference failed: %s\n", err.c_str());
+        return false;
+    }
+    std::vector<float> pr((size_t) T, 0.0f);
+    {
+        const OnDevice on_device(device_);
+        if (cudaMemcpy(pr.data(), lrn_ref_p_, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    double sum = 0.0;
+    int cnt = 0;
+    for (int t = 0; t < std::min(kept, T); ++t) {
+        const double pw = ((volatile float*) h_stopp_)[t];
+        const double pr_t = pr[(size_t) t];
+        if (!(pw == pw) || !(pr_t == pr_t)) continue;
+        sum += std::fabs(std::log(std::max(pw, 1e-30)) - std::log(std::max(pr_t, 1e-30)));
+        ++cnt;
+    }
+    if (cnt == 0) return false;
+    m = sum / (double) cnt;
+    return true;
+}
+
+// After a serve decode window (see verify.hpp): the window's stand-in error (the SUBERR sums' difference since the last window), the stop
+// sample when the learner asks for one, the learner's step, and the next window's values on the device.  Prompt windows (merged, T > 8) are
+// not learned from, but their sums are taken off the snapshot all the same.
+void Verifier::loop_learn_window(int T, int kept, int accepted, int drafted, bool merged) {
+    if (!lrn_on_ || lp_sube_ == nullptr) return;
+    if (!g_lrn.learning()) {   // idle or frozen: the measurement stops (a terminal phase)
+        lrn_on_ = false;
+        return;
+    }
+    const int cl = strata::kernels::loop_adapter().core_len();
+    const size_t cnt = (size_t) cl * 3;
+    std::vector<double> cur(cnt, 0.0);
+    {
+        const OnDevice on_device(device_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess ||
+            cudaMemcpy(cur.data(), lp_sube_, cnt * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            lrn_on_ = false;
+            g_lrn.disable("the stand-in error could not be read");
+            loop_learn_flush();
+            return;
+        }
+    }
+    if (lrn_snap_.size() != cnt) lrn_snap_.assign(cnt, 0.0);
+    double sd = 0.0, sr = 0.0, n = 0.0;
+    for (int i = 0; i < cl; ++i) {
+        sd += cur[(size_t) i * 3] - lrn_snap_[(size_t) i * 3];
+        sr += cur[(size_t) i * 3 + 1] - lrn_snap_[(size_t) i * 3 + 1];
+        n += cur[(size_t) i * 3 + 2] - lrn_snap_[(size_t) i * 3 + 2];
+    }
+    lrn_snap_ = cur;
+    if (merged || T < 2 || T > 8) return;
+    strata::core::loop_learn::Observation o;
+    o.has_e = n > 0.5 && sr > 0.0;
+    o.e = o.has_e ? sd / sr : 0.0;
+    o.accepted = accepted;
+    o.drafted = drafted;
+    if (o.has_e && g_lrn.want_stop()) {
+        double m = 0.0;
+        if (lrn_stop_metric(T, kept, m)) {
+            o.has_stop = true;
+            o.stop = m;
+        }
+    }
+    g_lrn.observe(o);
+    loop_learn_flush();
+    if (!g_lrn.learning()) {   // the learner went idle in this step
+        lrn_on_ = false;
+        return;
+    }
+    const OnDevice on_device(device_);
+    for (const auto& ch : g_lrn.device_changes()) {
+        if (!loop_learn_write(ch.first, ch.second)) {
+            std::fprintf(stderr, "strata loop learn: the own scalars could not be written (off)\n");
+            lrn_on_ = false;
+            g_lrn.disable("the own scalars could not be written");
+            loop_learn_flush();
+            return;
+        }
+    }
+}
+
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
@@ -1260,6 +1540,15 @@ Verifier::~Verifier() {
     if (pf_cs_) cudaStreamSynchronize(pf_cs_);
     if (la_cs_) cudaStreamSynchronize(la_cs_);
     stage_report();   // STRATA_DECODE_STAGE_TIMERS: the cumulative per-window averages, if any window was timed
+    if (lrn_ref_logits_ != nullptr || lrn_ref_p_ != nullptr) {   // --loop-adapter own, STRATA_LOOP_LEARN: the stop guard's reference buffers
+        const OnDevice on_device(device_);
+        if (lrn_ref_logits_ != nullptr) cudaFree(lrn_ref_logits_);
+        if (lrn_ref_p_ != nullptr) cudaFree(lrn_ref_p_);
+        lrn_ref_logits_ = nullptr;
+        lrn_ref_p_ = nullptr;
+        lrn_on_ = false;
+        (void) cudaGetLastError();
+    }
     if (lp_orig_ != nullptr || lp_sub_ != nullptr || lp_cnt_ != nullptr || lp_sube_ != nullptr) {   // --loop-adapter: the pass-1 record (loop types 1-4)
         const OnDevice on_device(device_);
         if (lp_orig_ != nullptr) cudaFree(lp_orig_);
@@ -2297,7 +2586,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         loop_pick_register(device_, lp_cnt_);
         // STRATA_LOOP_SUBERR (types 4 and 6, opt-in): the stand-in shadow of the reused picks and the error sums.  A failed allocation
         // leaves the measurement off (the loop itself is unchanged).
-        if (lp4 && loop_suberr_env()) {
+        // --loop-adapter own, STRATA_LOOP_LEARN: the learner needs the same sums (lrn_want_: own mode, a learn mode, a keeping type, one stage)
+        lrn_want_ = lp4 && strata::kernels::loop_own() && loop_learn_mode() == 1 && lb_ == 0 && (le_ < 0 || le_ == g.n_layers) &&
+                    next_ == nullptr && !cyclic();
+        if (lp4 && (loop_suberr_env() || lrn_want_)) {
             const size_t capw = (size_t) max_t * 10;
             const size_t plan_words = (size_t) (((4 + (capw + 1) + 2 * capw + 1) & ~1ull) + 4 * capw + 16);
             const size_t sum_n = (size_t) cl * 3;
@@ -2331,7 +2623,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 (void) cudaMemset(lp_sube_, 0, sum_n * sizeof(double));
                 (void) cudaMemset(lp_shid_, 0xff, capw * sizeof(int32_t));   // -1: no stand-in (every entry is written before it is read; this is a guard)
                 (void) cudaMemset(lp_shplan_, 0, plan_words * sizeof(int32_t));
-                loop_suberr_register(device_, lp_sube_, (int) cl);
+                if (loop_suberr_env()) loop_suberr_register(device_, lp_sube_, (int) cl);   // (the learner's sums are read by loop_learn_window, not printed)
             }
         }
     }
@@ -2449,6 +2741,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             std::fprintf(stderr, "strata loop stopp: the mapped buffers could not be allocated (off)\n");
         }
     }
+    // --loop-adapter own, STRATA_LOOP_LEARN: the live learner's setup (its measurement, file and device values; nothing in own mode off)
+    lrn_init_((int) max_t);
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
@@ -4677,7 +4971,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 cudaMemcpyDeviceToDevice, cs);
             }
             if (stp.save_mprev_after) {
-                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                // (--loop-adapter own with STRATA_LOOP_LEARN: the pass-1 residual is kept for the stop guard's reference too, lrn_head_ref)
+                if (pass == 0 && (loop_adapter().cd_omega != 0.0f || lrn_on_)) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
                 }
