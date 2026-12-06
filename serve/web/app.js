@@ -1109,7 +1109,31 @@ function engReadout(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
-      `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}"></div>` : "");
+      `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
+      (s.kind === "number" ? `<div class="eng-jog" tabindex="0" role="spinbutton" data-s="${si}" aria-label="Turn to change ${esc(engName(s))}"><i></i></div>` : "") +
+      `</div>` : "");
+}
+// the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
+// setting's own lowest value.  It has no end stops: these settings have no natural maximum.
+function jogValue(s, text, dir) {
+  const low = s.min == null ? -Infinity : s.min;
+  let v = text === "" || !Number.isFinite(Number(text)) ? Math.max(0, low) : Number(text);
+  if (Math.abs(v) > 1000 || (dir > 0 && Math.abs(v) === 1000)) v = dir > 0 ? v * 2 : v / 2;
+  else v += dir * (s.whole || Math.abs(v) >= 100 ? 1 : 0.1);
+  v = s.whole ? Math.round(v) : Math.round(v * 100) / 100;
+  return Math.max(low, v);
+}
+const jogTurn = new WeakMap();   // each dial's drawn angle
+function jog(dial, dir) {
+  const si = Number(dial.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`);
+  if (!s || !el) return;
+  const v = jogValue(s, el.value.trim(), dir);
+  el.value = fieldText(v);
+  dial.setAttribute("aria-valuenow", String(v));
+  const a = (jogTurn.get(dial) || 0) + dir * 24;
+  jogTurn.set(dial, a);
+  dial.firstChild.style.transform = `rotate(${a}deg)`;
+  engMsg("Press Set to save it.");
 }
 // Set and Default beside the display, always there: Set for a typed setting, Default for one that is not at its default
 function engSideKeys(s, si) {
@@ -1234,6 +1258,38 @@ $("eng-list").addEventListener("click", (ev) => {
   if (d) { chooseSwitch(Number(d.dataset.s), null, "the default"); return; }
   const k = ev.target.closest(".eng-key--one");
   if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
+});
+// turning it: drag up or right to raise, down or left to lower; the wheel; the arrow keys
+let jogDrag = null;
+$("eng-list").addEventListener("pointerdown", (ev) => {
+  const d = ev.target.closest(".eng-jog");
+  if (!d) return;
+  jogDrag = {d, x: ev.clientX, y: ev.clientY};
+  d.setPointerCapture(ev.pointerId);
+  d.focus();
+  ev.preventDefault();
+});
+$("eng-list").addEventListener("pointermove", (ev) => {
+  if (!jogDrag) return;
+  const moved = (jogDrag.y - ev.clientY) + (ev.clientX - jogDrag.x), steps = Math.trunc(moved / 12);
+  if (!steps) return;
+  for (let i = 0; i < Math.abs(steps); i++) jog(jogDrag.d, Math.sign(steps));
+  jogDrag.x = ev.clientX;
+  jogDrag.y = ev.clientY;
+});
+for (const type of ["pointerup", "pointercancel"]) $("eng-list").addEventListener(type, () => { jogDrag = null; });
+$("eng-list").addEventListener("wheel", (ev) => {
+  const d = ev.target.closest(".eng-jog");
+  if (!d) return;
+  ev.preventDefault();
+  jog(d, ev.deltaY < 0 ? 1 : -1);
+}, {passive: false});
+$("eng-list").addEventListener("keydown", (ev) => {
+  const d = ev.target.closest && ev.target.closest(".eng-jog");
+  if (!d) return;
+  const dir = {ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1}[ev.key];
+  if (dir) { jog(d, dir); ev.preventDefault(); }
+  else if (ev.key === "Enter") { setNumber(Number(d.dataset.s)); ev.preventDefault(); }
 });
 for (const type of ["mouseover", "focusin"]) $("eng-list").addEventListener(type, (ev) => {
   const k = ev.target.closest(".eng-sq");
