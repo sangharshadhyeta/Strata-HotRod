@@ -3783,11 +3783,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (stp.save_anchor_before) {
                 cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
             }
-            if (stp.run_workspace_entry) {
+            if (stp.run_workspace_entry && !strata::kernels::loop_ablate("entry")) {
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
             }
-            if (stp.run_cross_pass_mixer) {
+            if (stp.run_cross_pass_mixer && !strata::kernels::loop_ablate("mixer")) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
             }

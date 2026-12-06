@@ -2982,11 +2982,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs);
         }
-        if (stp.run_workspace_entry) {
+        if (stp.run_workspace_entry && !loop_ablate("entry")) {
             loop_workspace_entry(R_anchor_ + (size_t) tb * HC * N, R_mprev_ + (size_t) tb * HC * N, Rt(tb),
                                  pass - 1, n, cs);
         }
-        if (stp.run_cross_pass_mixer) {
+        if (stp.run_cross_pass_mixer && !loop_ablate("mixer")) {
             loop_cross_pass_mixer(Rt(tb), R_mprev_ + (size_t) tb * HC * N, Rt(tb), pass - 1, stp.core_step, n, cs);
         }
         // the previous layer's look-ahead node reads mixed_ (its MoE input); this layer's gr_read_group writes mixed_ on cs.

@@ -869,8 +869,15 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
+bool loop_ablate(const char* part) {
+    static const std::string v = [] { const char* e = std::getenv("STRATA_LOOP_ABLATE"); return std::string(e != nullptr ? e : ""); }();
+    return !v.empty() && v.find(part) != std::string::npos;
+}
+
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;
+    static const bool no_lora = loop_ablate("lora");
+    if (no_lora) return nullptr;
     const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
     const int ti = (int) target;

@@ -222,6 +222,8 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
 /// The loop type in force (STRATA_LOOP_TYPE, read once; 2 when unset).  Any value other than 1..4 is refused by loop_type_check.
 int loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
+/// STRATA_LOOP_ABLATE (ablation test only; read once): comma list of lora, entry, mixer - the named adapter parts are bypassed (LoRAs read as absent; the workspace entry / cross-pass mixer are skipped, so R passes through unchanged).
+bool loop_ablate(const char* part);
 inline bool loop_keeps(int t) { return t == 4 || t == 6; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
 bool loop_p2_open();
