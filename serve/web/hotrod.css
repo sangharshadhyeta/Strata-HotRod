@@ -584,3 +584,11 @@ body::after {
   .plate { padding-inline: 8px; }
   .plate__id { font-size: clamp(18px, 5.8vw, 28px); letter-spacing: .05em; line-height: 1.08; }
 }
+/* a phone narrower than three full keys: the keys and their lettering shrink together */
+@media (max-width: 400px) {
+  .eng-panels { grid-template-columns: minmax(0, 1fr); }
+  .eng-panel { grid-template-columns: repeat(3, minmax(0, 92px)); gap: 4px; padding: 5px; }
+  .eng-key.eng-sq { width: 100%; height: 92px; }
+  .eng-sq__name { font-size: 11px; letter-spacing: 0; }
+  .eng-sq__state { font-size: 10px; letter-spacing: 0; }
+}
