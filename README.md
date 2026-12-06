@@ -82,7 +82,7 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 
 <table width="100%">
 <tr>
-<td align="center" width="25%"><h2>🧩 STAND-INS</h2>residency-aware expert substitution: router weight × logit gap ≤ budget (RCO / GSQ)</td>
+<td align="center" width="25%"><h2>🧩 STAND-INS</h2>residency-aware expert substitution: router weight × logit gap ≤ budget (budget idea from RCO)</td>
 <td align="center" width="25%"><h2>🔁 LOOPING</h2>weight-tied core-layer recurrence · loop adapter · <code>--loop-passes N</code> · off by default</td>
 <td align="center" width="25%"><h2>🔭 LOOK-AHEAD</h2>learned router predictor: SSD → RAM → VRAM prefetch</td>
 <td align="center" width="25%"><h2>📜 262K CONTEXT</h2>paged K/V streaming: 8-bit, 32,768 positions per layer in VRAM</td>
@@ -91,9 +91,10 @@ tokens/s; the learners were still cold, and it has not been measured as widely a
 
 <div align="justify">
 
-**Stand-ins (GSQ / RCO).** A missed expert is replaced by a resident one only when `router weight × logit gap ≤ budget`.
-The budget is spent unevenly across layers from a measured per-layer error map (RCO), and the substitute is fitted against the
-layer's own output on calibration text (GSQ). The picking rule is this fork's own. Works at 512, 384, 257, 130 and 96 experts per layer.
+**Stand-ins.** A missed expert is replaced by a resident one only when `router weight × logit gap ≤ budget`.
+The budget is spent unevenly across layers from a measured per-layer error map, an idea taken from RCO. Fitting the
+substitute to the layer's own output on calibration text is GSQ-inspired and has not shown a gain yet. The picking rule is
+this fork's own. Works at 512, 384, 257, 130 and 96 experts per layer.
 
 **Looping.** The core layers run twice through a loop adapter (`--loop-adapter`), the recurrent core and adapter of [Alexey Fateev (alesha-pro)](https://github.com/alesha-pro/Strata), ported onto this engine. Off by default; the About page sets it:
 
@@ -649,38 +650,31 @@ measurements and have not been independently reproduced.
 
 <div align="justify">
 
-The model is Qwen3.8-Flash-Next by the Qwen team, compressed by ISTA-DASLab. Strata is by Niko1221 and its contributors;
-this fork keeps its [MIT License](LICENSE) and copyright notice. The engine uses parts of
-[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp), and the picture encoder uses llama.cpp's `mtmd`. A few parts and
-every model have their own licenses: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#license). Security: [SECURITY.md](SECURITY.md).
-
-The DeepSeek engine comes from **[Project Maya](https://github.com/mw00/project-maya)** by Peasant Smith (mw00) and its
-contributors (MIT; its notice is kept in [`third_party/project-maya`](third_party/project-maya) on the DeepSeek branch).
-The author's part, about 540 commits in solid.cpp and about 630 (Qwen) and
-120 (DeepSeek) on top of Strata, was done with Claude Code as an AI coding assistant.
-
-The looped core (`--loop-adapter`) and its adapter are the work of **Alexey Fateev ([alesha-pro](https://github.com/alesha-pro))**: [alesha-pro/Strata](https://github.com/alesha-pro/Strata), branch `feat/looped-qwen4exp` (MIT). This fork ported his recurrent core onto its own engine; the loop design and the adapter weights are his.
-
-Intel Arc testing of this fork is community work, since the author has no Intel hardware:
-[TawusGames](https://github.com/TawusGames) reported the SYCL link error and benchmarked and debugged it on an Arc B580
-([#13](https://github.com/sangharshadhyeta/Strata-HotRod/issues/13); details in
-[docs/INTEL_ARC.md](docs/INTEL_ARC.md#hotrod-results-from-the-community)).
-[mpisat](https://github.com/mpisat) benchmarked this fork on an RTX 3060 and carried the Arc Pro B50 testing through
-the SYCL fixes and the prompt-reading port ([#7](https://github.com/sangharshadhyeta/Strata-HotRod/issues/7)).
+Every project, paper, model and person this fork uses, in one place. This fork keeps Strata's [MIT License](LICENSE) and
+copyright notice; a few parts and every model have their own licenses
+([docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#license)). Security: [SECURITY.md](SECURITY.md). The full list with exact
+attribution is [CITATIONS.md](https://github.com/sangharshadhyeta/Strata-HotRod/blob/legacy-solid/CITATIONS.md) and
+[UPSTREAM.md](https://github.com/sangharshadhyeta/Strata-HotRod/blob/legacy-solid/UPSTREAM.md) on the `legacy-solid` branch.
 
 </div>
 
-<details>
-<summary><b>Ideas this fork builds on</b></summary>
+### Code this fork is built on
 
-<div align="justify">
+| Whose | What we use | License |
+|---|---|---|
+| **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and contributors | the Qwen engine this fork extends | MIT |
+| **[alesha-pro/Strata](https://github.com/alesha-pro/Strata)** by Alexey Fateev (branch `feat/looped-qwen4exp`) | the looped core (`--loop-adapter`), its recurrent design and the adapter weights; ported onto this engine | MIT |
+| **[Project Maya](https://github.com/mw00/project-maya)** by Peasant Smith (mw00) and contributors | the DeepSeek engine (notice kept in [`third_party/project-maya`](third_party/project-maya) on the DeepSeek branch) | MIT |
+| **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** | parts of the engine; the picture encoder uses its `mtmd` | MIT |
+| **[solid.cpp](https://github.com/sangharshadhyeta/solid.cpp)** (the author's earlier llama.cpp fork) | the measured lessons, ported one concept at a time | MIT |
+| **[vLLM](https://github.com/vllm-project/vllm)** | a reference for the model's code | Apache-2.0 |
 
-Several changes were first built and measured in [solid.cpp](https://github.com/sangharshadhyeta/solid.cpp), a llama.cpp
-fork for MoE expert caching, and ported here one concept at a time. Prior art behind them:
+### Models
 
-</div>
+Qwen3.8-Flash-Next by the Qwen team, compressed by ISTA-DASLab; DeepSeek-V4.1-Flash and the GSQ-RCO quantisation named in
+the DeepSeek section. Each model keeps its own license.
 
-<div align="justify">
+### Prior art and papers
 
 - [leloch/llama.cpp](https://github.com/leloch/llama.cpp) (moe-cache-pr): the original GPU-resident MoE expert cache.
 - [thecodacus/llama.cpp](https://github.com/thecodacus/llama.cpp) (prefetch-experts, from the
@@ -692,15 +686,30 @@ fork for MoE expert caching, and ported here one concept at a time. Prior art be
 - [aswinkumar99/qwen3.8-flash-next-expert-traces](https://huggingface.co/datasets/aswinkumar99/qwen3.8-flash-next-expert-traces)
   (CC-BY-4.0): the expert-predictor study on this model; the learned look-ahead uses its training target (the router's top-32
   scores plus a hinge), and `--expert-predictor on` downloads its published predictor.
-- [vLLM](https://github.com/vllm-project/vllm): a reference for the model's code, and not reserving memory for unused context.
-- Papers: FlexGen ([2303.06865](https://arxiv.org/abs/2303.06865)) and MoE-Lightning
-  ([2411.11217](https://arxiv.org/abs/2411.11217)) for layer-by-layer prompts; Stream2LLM for reading the prompt while it is
-  written; the expert-prefetch literature (Speculating Experts [2603.19289](https://arxiv.org/abs/2603.19289), PILOT / Fate
+- **RCO** ([2605.00649](https://arxiv.org/abs/2605.00649)): the idea of spending a fixed budget unevenly across layers
+  (`STRATA_LAYER_SENS`); only the idea, with a measured error map instead of RCO's search.
+- **GSQ** ([2604.18556](https://arxiv.org/abs/2604.18556)): inspired fitting the substitute to the layer's output; no gain
+  shown yet.
+- FlexGen ([2303.06865](https://arxiv.org/abs/2303.06865)) and MoE-Lightning ([2411.11217](https://arxiv.org/abs/2411.11217))
+  for layer-by-layer prompts; Stream2LLM for reading the prompt while it is written; the expert-prefetch literature
+  (Speculating Experts [2603.19289](https://arxiv.org/abs/2603.19289), PILOT / Fate
   [2502.12224](https://arxiv.org/abs/2502.12224), FineMoE, SP-MoE [2510.10302](https://arxiv.org/abs/2510.10302), ProMoE,
   PowerInfer-2).
 
-</div>
-</details>
+### Community
+
+- [TawusGames](https://github.com/TawusGames): reported the SYCL link error and benchmarked and debugged it on an Arc B580
+  ([#13](https://github.com/sangharshadhyeta/Strata-HotRod/issues/13);
+  [docs/INTEL_ARC.md](docs/INTEL_ARC.md#hotrod-results-from-the-community)).
+- [mpisat](https://github.com/mpisat): benchmarked this fork on an RTX 3060 and carried the Arc Pro B50 testing through the
+  SYCL fixes and the prompt-reading port ([#7](https://github.com/sangharshadhyeta/Strata-HotRod/issues/7)).
+
+The author has no Intel hardware; Intel Arc testing is community work.
+
+### Authorship
+
+The author's part, about 540 commits in solid.cpp and about 630 (Qwen) and 120 (DeepSeek) on top of Strata, was done with
+Claude Code as an AI coding assistant.
 
 <details>
 <summary><b>Later research that points the same way as the stand-ins</b></summary>
