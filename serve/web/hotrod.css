@@ -267,7 +267,23 @@ body { background: var(--st-bg); }
    faces and the lettering are fixed (the keys look the same in both themes); the plates, rails and text use the page's tokens. */
 .eng-card { gap: var(--st-s-3); }
 .cfg-form > .eng-row-start { grid-column-start: 1; }
-.cfg-form > .eng-sep { grid-column: 1 / -1; border-top: 1px solid var(--st-ink-muted); opacity: .35; }
+/* one panel per topic: the chrome push keys, square, in a metal frame */
+.eng-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(344px, 1fr)); gap: var(--st-s-4); margin-bottom: var(--st-s-4); }
+.eng-block { display: flex; flex-direction: column; gap: var(--st-s-2); min-width: 0; }
+.eng-panel { display: grid; grid-template-columns: repeat(auto-fill, 104px); justify-content: center; gap: 6px; padding: 8px;
+  border-radius: 7px; background: var(--chrome); border: 1px solid #2a2d31; box-shadow: inset 0 1px 0 #fff, 0 2px 4px rgba(0, 0, 0, .35); }
+.eng-key.eng-sq { width: 104px; height: 104px; min-width: 0; display: flex; }
+.eng-key.eng-sq .eng-key__face { flex: 1; min-width: 0; min-height: 0; padding: 4px 1px; white-space: normal; display: flex;
+  flex-direction: column; align-items: center; justify-content: space-between; overflow: hidden; }
+.eng-sq__name { flex: 1; display: flex; align-items: center; font: 400 13px/1.12 var(--st-font-display); letter-spacing: .02em;
+  text-transform: uppercase; overflow-wrap: normal; word-break: keep-all; }
+.eng-sq__state { font: 400 11px/1 var(--st-font-mono); opacity: .85; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.eng-read { min-height: 104px; }
+.eng-read p { margin: 0 0 var(--st-s-2); }
+.eng-read code { display: block; font: 500 11px var(--st-font-mono); color: var(--st-ink-muted); margin-top: 2px; }
+.eng-read .eng-num { display: inline-flex; justify-content: flex-start; margin-right: var(--st-s-2); }
+.eng-dials > .eng-reload-row, .cfg-form.eng-dials > .eng-reload-row { grid-column: 3 / span 2; }
+@media (max-width: 720px) { .cfg-form.eng-dials > .eng-reload-row { grid-column: 1 / -1; } }
 .eng-name { font-weight: var(--st-fw-bold); color: var(--st-ink); }
 .eng-label { font-size: var(--st-fs-sm); overflow-wrap: anywhere; }
 .cfg-form > .eng-ctrl { display: flex; flex-direction: column; align-items: center; justify-self: center; gap: var(--st-s-2); min-width: 0; max-width: 184px; }

@@ -1057,8 +1057,8 @@ function pressKey(si) {
   const s = engSwitches[si];
   if (!s) return;
   if (s.kind === "toggle") return flipToggle(si);
+  if (isFree(s)) { engShow(si); const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
   if (keyOn(s)) return chooseSwitch(si, null, "the default");
-  if (isFree(s)) { const el = $(`eng-num-${si}`); if (el) el.focus(); return; }
   const [v, label] = s.options[0];
   chooseSwitch(si, v, label);
 }
@@ -1085,40 +1085,50 @@ function rotaryLit(s, positions) {
   return i > 0 ? i : 0;
 }
 function engMsg(text) { $("eng-msg").textContent = text; }
-// the page's order: topic by topic (as the server first names them), and inside a topic one kind of control after another
-// (on/off keys, dials, typed values), so that a row holds controls of one height
+// the page's order: topic by topic (as the server first names them).  Every setting that is a key or a typed value is one
+// square key on its topic's panel, its name on the face (red: in use, white: off or the default); the dials have their own
+// area below, with the Reload key.  Pointing at a key (or focusing it) shows its explanation in the panel's readout, which
+// for a typed value also holds the field.
 const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving"];
-function engKind(s) {
-  if (isFree(s)) return 2;
-  if (isPushKey(s)) return 0;
-  return engTopic(s) === ENG_TOPICS.length - 1 ? 3 : 1;   // the last block's dials come last: Reload sits to their right
-}
 function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
-function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b) || engKind(a) - engKind(b)); }
-function engMarkup(list) {
-  return list.map((s, si) => {
-    const prev = list[si - 1];
-    const newTopic = prev && engTopic(prev) !== engTopic(s);
-    const newRow = !prev || newTopic || engKind(prev) !== engKind(s);
-    return (newTopic ? '<div class="eng-sep" role="separator"></div>' : "") + engItem(s, si, newRow);
-  }).join("");
+function engIsDial(s) { return !isPushKey(s) && !isFree(s) || (isFree(s) && !isPushKey(s)); }
+function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b)); }
+function engName(s) { return s.title || ENG_PLATE[s.key] || s.key; }
+function engState(s) {
+  if (s.kind === "toggle") return toggleOn(s) ? "ON" : "OFF";
+  if (isFree(s)) return keyOn(s) ? String(fieldText(s.value)) : "Default";
+  return pushKeyWord(s);
 }
-// one switch: two cells of the grid, as a Model settings row: its name, help and key; then its control
-function engItem(s, si, newRow) {
+function engSquare(s, si) {
+  const on = keyOn(s);
+  return `<button type="button" class="eng-key eng-key--one eng-sq" ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
+    `aria-describedby="eng-read-${engTopic(s)}" data-s="${si}"><span class="eng-key__face">` +
+    `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
+}
+function engReadout(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
-  const label = `<label class="eng-label${newRow ? " eng-row-start" : ""}" id="eng-name-${si}"><span class="eng-name">${esc(s.title || ENG_PLATE[s.key] || s.key)}</span>. ` +
-    `${esc(s.help)}${tag}<code>${esc(s.key)}</code></label>`;
-  let ctrl;
-  if (isPushKey(s)) {                                   // a pure on/off, or a setting with only two choices: one push key
-    const on = keyOn(s);
-    const word = s.kind === "toggle" ? (on ? "ON" : "OFF") : pushKeyWord(s);
-    ctrl = `<button type="button" class="eng-key eng-key--one" role="switch" aria-checked="${on}" aria-labelledby="eng-name-${si}" ` +
-      `data-s="${si}"><span class="eng-key__face"><span class="eng-key__word">${esc(word)}</span></span></button>` +
-      (isFree(s) ? numField(si, s) : "");
-  } else {
-    ctrl = `<div class="eng-rot" data-s="${si}"></div>` + (isFree(s) ? numField(si, s) : "");
-  }
-  return label + `<div class="eng-ctrl" data-key="${esc(s.key)}">${ctrl}</div>`;
+  return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
+    (isFree(s) ? numField(si, s) +
+      `<button class="st-btn st-btn--secondary eng-default" type="button" data-s="${si}"${keyOn(s) ? "" : " disabled"}>Default</button>` : "");
+}
+let engShown = {};     // per topic, the switch its readout shows (kept across redraws)
+let engPinned = {};    // per topic, a typed setting whose key was pressed: its field stays while the pointer crosses other keys
+function engShow(si, pressed) {
+  const s = engSwitches[si];
+  if (!s) return;
+  const t = engTopic(s), box = $(`eng-read-${t}`);
+  if (!box) return;
+  if (pressed) engPinned[t] = isFree(s) ? s.key : null;
+  else if (engPinned[t] && engPinned[t] !== s.key) return;
+  if (box.contains(document.activeElement) && engShown[t] !== s.key) return;   // being typed in: pointing elsewhere keeps it
+  engShown[t] = s.key;
+  box.innerHTML = engReadout(s, si);
+}
+function engDial(s, si) {
+  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  return `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}` +
+    `<code>${esc(s.key)}</code></label><div class="eng-ctrl" data-key="${esc(s.key)}"><div class="eng-rot" data-s="${si}"></div>` +
+    `${isFree(s) ? numField(si, s) : ""}</div>`;
 }
 function renderSwitches(file, unordered) {
   const list = engArrange(unordered);
@@ -1134,9 +1144,17 @@ function renderSwitches(file, unordered) {
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
   const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
-  $("eng-list").innerHTML = engMarkup(list);
-  $("eng-list").appendChild(reloadRow);                            // the next free place: right of the last setting
-  list.forEach((s, si) => { if (!isPushKey(s)) mountRotary(si, s); });
+  const topics = [...new Set(list.map(engTopic))];
+  const panels = topics.map((t) => {
+    const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
+    return keys.length ? `<div class="eng-block"><div class="eng-panel">${keys.map(([s, si]) => engSquare(s, si)).join("")}</div>` +
+      `<div class="eng-read" id="eng-read-${t}" data-t="${t}"><p class="muted small">Point at a key to read what it does.</p></div></div>` : "";
+  }).join("");
+  const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
+  $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
+  $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);
+  dials.forEach(([s, si]) => mountRotary(si, s));
+  list.forEach((s, si) => { if (engShown[engTopic(s)] === s.key) engShow(si); });
   if (refocus) {
     const again = $("eng-list").querySelector(refocus);
     if (again) again.focus({preventScroll: true});
@@ -1203,8 +1221,14 @@ function setNumber(si) {
 $("eng-list").addEventListener("click", (ev) => {
   const set = ev.target.closest(".eng-num__set");
   if (set) { setNumber(Number(set.dataset.s)); return; }
+  const d = ev.target.closest(".eng-default");
+  if (d) { chooseSwitch(Number(d.dataset.s), null, "the default"); return; }
   const k = ev.target.closest(".eng-key--one");
-  if (k) pressKey(Number(k.dataset.s));
+  if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
+});
+for (const type of ["mouseover", "focusin"]) $("eng-list").addEventListener(type, (ev) => {
+  const k = ev.target.closest(".eng-sq");
+  if (k) engShow(Number(k.dataset.s));
 });
 $("eng-list").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-num__in")) {
