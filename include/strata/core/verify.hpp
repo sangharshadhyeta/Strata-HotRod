@@ -406,15 +406,6 @@ public:
     static size_t route_recheck_prefetch_max();
     void mask_learn_settle(bool exact_ok, int32_t exact_top1);
     void mask_learn_window(int T, int kept, bool cut);
-    /// --loop-adapter own, STRATA_LOOP_LEARN (default 1; 0 = off, STRATA_LOOP_LEARN_FREEZE=1 = load and never change): the learner's file,
-    /// given at serve start, after the model's fingerprint is known (the empty path: nothing is loaded or saved).  STRATA_LOOP_LEARN_FILE
-    /// overrides the path.  Reads the file and starts the learner from it on this verifier's device.
-    void loop_learn_open(const std::string& path);
-    void lrn_begin_(int mode);   ///< (lrn_init_, loop_learn_open) the file once, the learner's phase, this device's values
-    /// After each serve decode window, after its sync and before its commit: the window's stand-in error and stop sample, the learner's
-    /// step, and the values the next window runs with (written to the device here).  kept = the rows the window emits, accepted and
-    /// drafted = its drafts (drafted 0: not counted).  Does nothing when the learner is off.
-    void loop_learn_window(int T, int kept, int accepted, int drafted, bool merged);
     std::string standin_learn_report();
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
@@ -736,17 +727,6 @@ private:
     bool stopp_on_ = false;
     void stopp_prepare();                                       ///< host: the stop ids into the mapped buffer (before a window)
     void stopp_window(int T, const int32_t* tokens, const int32_t* out);   ///< host: after a window's sync, record its emitted rows
-    // --loop-adapter own, STRATA_LOOP_LEARN (loop_learn.hpp; verify.cpp "live learner").  lrn_want_: this verifier's learner needs the
-    // measurement (own mode, a learn mode, a keeping loop type, one stage).  lrn_on_: the measurement is running (the SUBERR sums, the stop
-    // guard's pass-1 head reference).  The pass-1 residual the reference reads is R_m0_ (captured after the core's pass 0 when lrn_on_).
-    bool lrn_want_ = false;
-    bool lrn_on_ = false;
-    float* lrn_ref_logits_ = nullptr;   ///< [max_t][n_vocab]: the head on the pass-1 residual of a sampled window
-    float* lrn_ref_p_ = nullptr;        ///< [max_t] device: the stop ids' probability of those logits
-    std::vector<double> lrn_snap_;      ///< the cumulative SUBERR sums at the last window (a window's sums are the difference)
-    bool lrn_head_ref(int T, std::string& err);
-    bool lrn_stop_metric(int T, int kept, double& m);
-    void lrn_init_(int max_t);
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every

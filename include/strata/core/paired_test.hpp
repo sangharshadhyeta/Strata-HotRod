@@ -50,20 +50,6 @@ inline bool pair_diff(double tok_base, double secs_base, double tok_cand, double
     return true;
 }
 
-// One-sided sign test: P(X >= k) for X ~ Binomial(n, 1/2), k of n pair differences having the tested sign (the loop learner's
-// update rule uses it; the tuners above do not).  1 when n < 1 or k < 1.
-inline double sign_test_upper(long long k, long long n) {
-    if (n < 1 || k < 1) return 1.0;
-    if (k > n) return 0.0;
-    double s = 0.0;
-    const double nn = (double) n;
-    for (long long j = k; j <= n; ++j) {
-        const double jj = (double) j;
-        s += std::exp(std::lgamma(nn + 1.0) - std::lgamma(jj + 1.0) - std::lgamma(nn - jj + 1.0) - nn * std::log(2.0));
-    }
-    return std::min(1.0, s);
-}
-
 // Wilson score bounds of f successes in n trials at z = 1.645 (the 90% two-sided interval the tuners use).
 inline void wilson90(long long f, long long n, double& lo, double& hi) {
     if (n <= 0) {
