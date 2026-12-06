@@ -266,6 +266,8 @@ body { background: var(--st-bg); }
    face with dark lettering, the engaged key's face lit red and pressed in; an engraved nameplate over each group.  Colours of the
    faces and the lettering are fixed (the keys look the same in both themes); the plates, rails and text use the page's tokens. */
 .eng-card { gap: var(--st-s-3); }
+.cfg-form > .eng-row-start { grid-column-start: 1; }
+.cfg-form > .eng-sep { grid-column: 1 / -1; border-top: 1px solid var(--st-ink-muted); opacity: .35; }
 .eng-name { font-weight: var(--st-fw-bold); color: var(--st-ink); }
 .eng-label { font-size: var(--st-fs-sm); overflow-wrap: anywhere; }
 .cfg-form > .eng-ctrl { display: flex; flex-direction: column; align-items: center; justify-self: center; gap: var(--st-s-2); min-width: 0; max-width: 184px; }

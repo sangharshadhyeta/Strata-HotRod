@@ -86,6 +86,10 @@ SWITCHES = {
 # when the server starts (it is labelled "full" on the page)
 RELOAD_KEYS = {"vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
+for _key, _topic in (("kv_grow", "memory"), ("parallel", "serving"), ("dspark", "drafting"), ("pictures", "serving"),
+                    ("client_dead_s", "serving"), ("client_timeout_s", "serving")):
+    if _key in SWITCHES:
+        SWITCHES[_key]["group"] = _topic
 SWITCHES.update(engine_switches.switches())            # the engine's own settings (env and flags): rows of data
 SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
 
@@ -251,6 +255,7 @@ def view(cfg: dict, path: str | Path) -> dict:
         item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
                 "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
                 "options": [[o, label] for o, label in opts]}
+        item["group"] = s.get("group", "")
         if "title" in s:
             item["title"] = s["title"]
             item["default_value"] = s["default"]

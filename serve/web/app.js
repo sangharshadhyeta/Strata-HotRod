@@ -1084,10 +1084,24 @@ function rotaryLit(s, positions) {
   return i > 0 ? i : 0;
 }
 function engMsg(text) { $("eng-msg").textContent = text; }
+// the page's order: topic by topic (as the server first names them), and inside a topic one kind of control after another
+// (on/off keys, dials, typed values), so that a row holds controls of one height
+const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving"];
+function engKind(s) { return isFree(s) ? 2 : isPushKey(s) ? 0 : 1; }
+function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
+function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b) || engKind(a) - engKind(b)); }
+function engMarkup(list) {
+  return list.map((s, si) => {
+    const prev = list[si - 1];
+    const newTopic = prev && engTopic(prev) !== engTopic(s);
+    const newRow = !prev || newTopic || engKind(prev) !== engKind(s);
+    return (newTopic ? '<div class="eng-sep" role="separator"></div>' : "") + engItem(s, si, newRow);
+  }).join("");
+}
 // one switch: two cells of the grid, as a Model settings row: its name, help and key; then its control
-function engItem(s, si) {
+function engItem(s, si, newRow) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
-  const label = `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(s.title || ENG_PLATE[s.key] || s.key)}</span>. ` +
+  const label = `<label class="eng-label${newRow ? " eng-row-start" : ""}" id="eng-name-${si}"><span class="eng-name">${esc(s.title || ENG_PLATE[s.key] || s.key)}</span>. ` +
     `${esc(s.help)}${tag}<code>${esc(s.key)}</code></label>`;
   let ctrl;
   if (isPushKey(s)) {                                   // a pure on/off, or a setting with only two choices: one push key
@@ -1101,7 +1115,8 @@ function engItem(s, si) {
   }
   return label + `<div class="eng-ctrl" data-key="${esc(s.key)}">${ctrl}</div>`;
 }
-function renderSwitches(file, list) {
+function renderSwitches(file, unordered) {
+  const list = engArrange(unordered);
   engSwitches = list;
   $("eng-file").textContent = file;
   $("eng-card").hidden = !list.length;
@@ -1114,7 +1129,7 @@ function renderSwitches(file, list) {
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
   const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
-  $("eng-list").innerHTML = list.map((s, si) => engItem(s, si)).join("");
+  $("eng-list").innerHTML = engMarkup(list);
   $("eng-list").appendChild(reloadRow);                            // the next free place: right of the last setting
   list.forEach((s, si) => { if (!isPushKey(s)) mountRotary(si, s); });
   if (refocus) {

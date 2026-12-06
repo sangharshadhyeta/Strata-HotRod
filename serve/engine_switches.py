@@ -117,13 +117,26 @@ ROWS = [
 ]
 
 
+# the page draws one block per topic, in the table's order: the first row of each
+TOPIC_STARTS = {
+    "--prefill": "speed",
+    "--max-context": "memory",
+    "--spec": "drafting",
+    "STRATA_MASK": "learning",
+    "STRATA_FRAGILE_RECHECK": "quality",
+    "--prompt-cache": "serving",
+}
+
+
 def switches() -> dict:
     """The rows as runconfig.SWITCHES entries, in the page's order."""
-    out = {}
+    out, topic = {}, ""
     for name, title, kind, default, help_, extra in ROWS:
+        topic = TOPIC_STARTS.get(name, topic)
         s = {"kind": kind, "default": default, "help": help_, "title": title, "restart": "reload", "not_arch": "deepseek41",
              "write": ("flag" if "on_flag" in extra else "arg") if name.startswith("--") else "env"}
         s.update(extra)
+        s["group"] = topic
         if kind == "number":
             s.update({"min_open": False, "off": False})
         out[name] = s
