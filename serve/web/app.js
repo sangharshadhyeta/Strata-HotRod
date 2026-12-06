@@ -1202,7 +1202,8 @@ function engPack() {
   const cols = Math.max(3, Math.floor((panel.clientWidth - 8) / 110));
   panel.style.setProperty("--cols", String(cols));
   const cells = [...panel.querySelectorAll(".eng-cell")], at = new Map();
-  const place = (i) => { const row = Math.floor(i / cols), k = i % cols; return [row, row % 2 ? cols - 1 - k : k]; };
+  const rows = Math.ceil((cells.length + 1) / cols);   // the keys and Reload
+  const place = (i) => { const row = Math.floor(i / cols), k = i % cols; return [row, (rows - 1 - row) % 2 ? cols - 1 - k : k]; };
   cells.forEach((c, i) => {
     const [row, col] = place(i);
     c.style.gridRow = String(row + 1);
@@ -1213,7 +1214,7 @@ function engPack() {
     at.set(`${row},${col}`, c.dataset.topic);
   });
   panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());
-  for (let i = cells.length; i % cols; i++) {
+  for (let i = cells.length; i < rows * cols - 1; i++) {
     const [row, col] = place(i), blank = document.createElement("div");
     blank.className = "eng-blank";
     blank.setAttribute("aria-hidden", "true");
@@ -1222,6 +1223,8 @@ function engPack() {
     blank.innerHTML = "<i></i>";
     panel.appendChild(blank);
   }
+  const corner = panel.querySelector(".eng-reload-cell");
+  if (corner) { corner.style.gridRow = String(rows); corner.style.gridColumn = String(cols); }
   cells.forEach((c) => {
     const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
     const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
@@ -1247,7 +1250,7 @@ function renderSwitches(file, unordered) {
     else if (active.classList.contains("eng-num__in")) refocus = `#${active.id}`;
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
-  const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
+  const reloadKey = $("eng-reload"), reloadRow = $("eng-msg").closest(".eng-reload-row");   // kept: the same nodes, listener and state
   const topics = [...new Set(list.map(engTopic))];
   const groups = topics.map((t) => {
     const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
@@ -1258,7 +1261,11 @@ function renderSwitches(file, unordered) {
     `<div class="eng-panel">${groups}</div></div>`;
   const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
   $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
-  $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);
+  $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);   // its message line stays here
+  const corner = document.createElement("div");
+  corner.className = "eng-reload-cell";
+  corner.appendChild(reloadKey);
+  $("eng-list").querySelector(".eng-panel").appendChild(corner);
   engPack();
   dials.forEach(([s, si]) => mountRotary(si, s));
   list.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });

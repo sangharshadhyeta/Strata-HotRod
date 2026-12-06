@@ -764,3 +764,12 @@ body::after {
 @media (min-width: 521px) and (max-width: 1023px) { .eng-read, .eng-side { height: 188px; } }
 @media (max-width: 520px) { .eng-read, .eng-side { height: 240px; } .eng-fader__scale span { font-size: 9px; } }
 @media (min-width: 521px) and (max-width: 700px) { .eng-read, .eng-side { height: 196px; } }
+
+/* Reload: the panel's bottom-right key, the size of the others */
+.eng-reload-cell { box-sizing: border-box; min-width: 0; padding: 3px; display: flex; }
+.eng-reload-cell .eng-key.eng-key--reload { width: 100%; max-width: none; min-width: 0; height: 104px; display: flex; }
+.eng-reload-cell .eng-key--reload .eng-key__face { flex: 1; min-width: 0; padding: 2px; display: flex; align-items: center; justify-content: center; }
+.eng-reload-cell .eng-key--reload .eng-key__word { font-size: 18px; letter-spacing: .08em; }
+.eng-dials > .eng-reload-row, .cfg-form.eng-dials > .eng-reload-row { grid-column: 1 / -1; min-height: 20px; }
+@media (max-width: 520px) { .eng-reload-cell .eng-key.eng-key--reload { height: 92px; } .eng-reload-cell .eng-key--reload .eng-key__word { font-size: 14px; letter-spacing: .02em; } }
+.eng-read .eng-fader { width: 100%; }
