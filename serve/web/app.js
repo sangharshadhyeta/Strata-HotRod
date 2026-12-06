@@ -1110,8 +1110,8 @@ function engReadout(s, si) {
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
-      `</div>` + (s.kind === "number" ? `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" ` +
-        `aria-label="Slide to change ${esc(engName(s))}">` : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
+      `</div>` + (s.kind === "number" ? engFader(Array.from({length: 11}, (_, i) => Math.abs(2 * i - 10)), [0, 5, 10],
+        `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" aria-label="Slide to change ${esc(engName(s))}">`) : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
 }
 // the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
 // setting's own lowest value.  It has no end stops: these settings have no natural maximum.
@@ -1136,6 +1136,12 @@ function slide(bar) {
   engMsg("Press Set to save it.");
 }
 function slideEnd(bar) { bar.value = "0"; slideAt.set(bar, 0); }
+// the face of a fader: the printed scale (red marks at `red`), then the slot with its knob or knobs
+function engFader(labels, red, inside) {
+  const last = labels.length - 1;
+  const scale = labels.map((v, i) => `<span class="${red.includes(i) ? "is-red" : ""}" style="--at:${i / last}">${v}</span>`).join("");
+  return `<div class="eng-fader"><div class="eng-fader__scale" aria-hidden="true">${scale}</div><div class="eng-fader__slot">${inside}</div></div>`;
+}
 // a low-high range: two thumbs on one track.  They cannot cross; the field above holds the text that Set saves
 function rankPair(s, text) {
   const [a, b] = String(text).split("-").map(Number), top = s.rank_max;
@@ -1147,8 +1153,9 @@ function engRange(s, si) {
   const [lo, hi] = rankPair(s, s.value ?? s.default ?? "");
   const thumb = (end, v, word) => `<input class="eng-range__in" type="range" min="0" max="${s.rank_max}" step="1" value="${v}" data-end="${end}" ` +
     `data-s="${si}" aria-label="${esc(engName(s))}: ${word} rank">`;
-  return `<div class="eng-range" style="--lo:${lo / s.rank_max};--hi:${hi / s.rank_max}"><i class="eng-range__track"></i>` +
-    `${thumb("lo", lo, "lowest")}${thumb("hi", hi, "highest")}</div>`;
+  return engFader(Array.from({length: s.rank_max + 1}, (_, i) => i), [0, s.rank_max],
+    `<div class="eng-range" style="--lo:${lo / s.rank_max};--hi:${hi / s.rank_max}"><i class="eng-range__track"></i>` +
+    `${thumb("lo", lo, "lowest")}${thumb("hi", hi, "highest")}</div>`);
 }
 function rangeMove(bar) {
   const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), box = bar.closest(".eng-range");
