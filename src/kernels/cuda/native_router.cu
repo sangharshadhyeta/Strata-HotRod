@@ -1569,6 +1569,192 @@ void loop_reuse_restore(float* parts, const int32_t* slot, const int32_t* reuse,
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// STRATA_LOOP_SUBERR (measurement only; loop_adapter.hpp): for a pass-2 reused real pick, the resident stand-in the rule would pick (the
+// best resident expert by logit that is not one of the row's final picks), its plan, and the error against the stored real output.
+// One block per entry (entry = t * 10 + r of the group); 128 threads.
+__global__ void loop_suberr_pick_k(const int32_t* __restrict__ ids, const int32_t* __restrict__ reuse, const float* __restrict__ logits,
+                                   const int32_t* __restrict__ res, int n_expert, int n_slots, int32_t* __restrict__ shadow) {
+    __shared__ float s_v[128];
+    __shared__ int s_i[128];
+    const int i = blockIdx.x;
+    const int t = i / 10;
+    if (reuse[i] < 0) {
+        if (threadIdx.x == 0) shadow[i] = -1;
+        return;
+    }
+    float bv = -INFINITY;
+    int bi = -1;
+    for (int f = threadIdx.x; f < n_expert; f += blockDim.x) {
+        // a candidate must have a slot of the arena: its offset is slot_off[slot] (or slot * blob), so an out-of-range slot is no stand-in
+        if (res[f] < 0 || res[f] >= n_slots) continue;
+        bool used = false;
+        for (int q = 0; q < 10; ++q) used |= ids[t * 10 + q] == f;
+        if (used) continue;
+        const float v = logits[(int64_t) t * n_expert + f];
+        if (bi < 0 || v > bv) { bv = v; bi = f; }
+    }
+    s_v[threadIdx.x] = bv;
+    s_i[threadIdx.x] = bi;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            const int oi = s_i[threadIdx.x + s];
+            const float ov = s_v[threadIdx.x + s];
+            if (oi >= 0 && (s_i[threadIdx.x] < 0 || ov > s_v[threadIdx.x] || (ov == s_v[threadIdx.x] && oi < s_i[threadIdx.x]))) {
+                s_v[threadIdx.x] = ov;
+                s_i[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) shadow[i] = s_i[0];
+}
+// The plan of the shadow groups: one group per valid entry (its stand-in expert, entries [idx, idx + 1)), in the layout of resident_plan
+// (counts | start | dst | tok | pad | ptr | ptr2 | start2).  n_el <= 128.
+// The slot of entry j's stand-in, or -1 when the entry has none (the same rule as the pick kernel, checked again so that no offset is read
+// outside the arena).
+__device__ __forceinline__ int32_t suberr_slot(const int32_t* __restrict__ shadow, const int32_t* __restrict__ res, int j, int n_slots) {
+    const int32_t e = shadow[j];
+    if (e < 0) return -1;
+    const int32_t s = res[e];
+    return (s >= 0 && s < n_slots) ? s : -1;
+}
+__global__ void loop_suberr_plan_k(const int32_t* __restrict__ shadow, const int32_t* __restrict__ res, const uint8_t* __restrict__ cache_base,
+                                   const unsigned long long* __restrict__ slot_off, long long blob, int n_slots, int n_el, int k,
+                                   int32_t* __restrict__ pl, long long capx) {
+    const int i = threadIdx.x;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    int total = 0, before = 0;
+    for (int j = 0; j < n_el; ++j) {
+        const int v = suberr_slot(shadow, res, j, n_slots) >= 0;
+        total += v;
+        if (j < i) before += v;
+    }
+    const int32_t slot_i = i < n_el ? suberr_slot(shadow, res, i, n_slots) : -1;
+    if (slot_i >= 0) {
+        const int32_t slot = slot_i;
+        ptr[before] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[before] = before;
+        dst[before] = i;
+        tok[before] = i / k;
+    }
+    if (i == 0) {
+        start[total] = total;
+        start2[0] = total;
+        counts[0] = total;
+        counts[1] = total;
+        counts[2] = 0;
+    }
+}
+// Error of the shadow outputs against the stored real outputs of the reused entries, weighted by the combine's routing weight:
+// acc[0] += sum (w (shadow - real))^2, acc[1] += sum (w real)^2, acc[2] += 1 per entry.  shadow [n_el][ncols] (entry-major), rec the layer's
+// record [rows][10][ncols] (fp16; row = row_base + t, rank q = reuse), reuse, w and shadow_id [n_el].
+__global__ void loop_suberr_k(const float* __restrict__ shadow, const uint16_t* __restrict__ rec, const int32_t* __restrict__ reuse,
+                              const float* __restrict__ w, const int32_t* __restrict__ shadow_id, int row_base, int ncols,
+                              double* __restrict__ acc) {
+    __shared__ double s_d[128], s_r[128];
+    const int i = blockIdx.x;
+    const int t = i / 10;
+    const bool on = shadow_id[i] >= 0 && reuse[i] >= 0;
+    const int q = on ? reuse[i] : 0;
+    const double wt = (double) w[i];
+    const uint16_t* real = rec + ((int64_t) (row_base + t) * 10 + q) * ncols;
+    const float* sh = shadow + (int64_t) i * ncols;
+    double sd = 0.0, sr = 0.0;
+    if (on) {
+        for (int j = threadIdx.x; j < ncols; j += blockDim.x) {
+            const double rv = (double) __half2float(__ushort_as_half(real[j]));
+            const double dv = (double) sh[j] - rv;
+            sd += wt * wt * dv * dv;
+            sr += wt * wt * rv * rv;
+        }
+    }
+    s_d[threadIdx.x] = sd;
+    s_r[threadIdx.x] = sr;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_d[threadIdx.x] += s_d[threadIdx.x + s];
+            s_r[threadIdx.x] += s_r[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && on) {
+        atomicAdd(acc, s_d[0]);
+        atomicAdd(acc + 1, s_r[0]);
+        atomicAdd(acc + 2, 1.0);
+    }
+}
+void loop_suberr_pick(const int32_t* ids, const int32_t* reuse, const float* logits, const int32_t* res, int n_expert, int n_slots, int n_el,
+                      int32_t* shadow, void* stream) {
+    if (!ids || !reuse || !logits || !res || !shadow || n_el < 1 || n_el > 128 || n_expert < 1 || n_slots < 1)
+        throw std::invalid_argument("loop_suberr_pick: bad arguments");
+    loop_suberr_pick_k<<<(unsigned) n_el, 128, 0, static_cast<cudaStream_t>(stream)>>>(ids, reuse, logits, res, n_expert, n_slots, shadow);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void loop_suberr_plan(const int32_t* shadow, const int32_t* res, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                      int n_slots, int n_el, int k, int32_t* pl, long long capx, void* stream) {
+    if (!shadow || !res || !cache_base || !pl || n_el < 1 || n_el > 128 || k < 1 || capx < n_el || n_slots < 1)
+        throw std::invalid_argument("loop_suberr_plan: bad arguments");
+    loop_suberr_plan_k<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(shadow, res, cache_base, slot_off, blob, n_slots, n_el, k, pl, capx);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void loop_suberr(const float* shadow, const uint16_t* rec, const int32_t* reuse, const float* w, const int32_t* shadow_id, int n_el,
+                 int row_base, int ncols, double* acc, void* stream) {
+    if (!shadow || !rec || !reuse || !w || !shadow_id || !acc || n_el < 1 || ncols < 1) throw std::invalid_argument("loop_suberr: bad arguments");
+    loop_suberr_k<<<(unsigned) n_el, 128, 0, static_cast<cudaStream_t>(stream)>>>(shadow, rec, reuse, w, shadow_id, row_base, ncols, acc);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// STRATA_LOOP_STOPP (measurement only): per row, the softmax probability of the stop ids (ids[0] = count, ids[1..] = the ids; the mapped
+// host memory the host fills before the window).  One block per row, 256 threads.
+__global__ void loop_stopp_k(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids, float* __restrict__ out) {
+    __shared__ float s[256];
+    const float* l = logits + (size_t) blockIdx.x * (size_t) n_vocab;
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < n_vocab; j += blockDim.x) m = fmaxf(m, l[j]);
+    s[threadIdx.x] = m;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) s[threadIdx.x] = fmaxf(s[threadIdx.x], s[threadIdx.x + k]);
+        __syncthreads();
+    }
+    const float mx = s[0];
+    __syncthreads();
+    float z = 0.0f;
+    for (int j = threadIdx.x; j < n_vocab; j += blockDim.x) z += expf(l[j] - mx);
+    s[threadIdx.x] = z;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) s[threadIdx.x] += s[threadIdx.x + k];
+        __syncthreads();
+    }
+    const float zs = s[0];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float ze = 0.0f;
+        const int cnt = ids[0] < 0 ? 0 : (ids[0] > 8 ? 8 : ids[0]);
+        for (int q = 0; q < cnt; ++q) {
+            const int32_t e = ids[1 + q];
+            if (e >= 0 && e < n_vocab) ze += expf(l[e] - mx);
+        }
+        out[blockIdx.x] = zs > 0.0f ? ze / zs : 0.0f;
+    }
+}
+void loop_stopp_rows(const float* logits, int n_vocab, int T, const int32_t* ids, float* out, void* stream) {
+    if (!logits || !ids || !out || T < 1 || n_vocab < 1) throw std::invalid_argument("loop_stopp_rows: bad arguments");
+    loop_stopp_k<<<(unsigned) T, 256, 0, static_cast<cudaStream_t>(stream)>>>(logits, n_vocab, ids, out);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 void native_route_post(const RoutePostArgs& r, void* stream) {
     if (!stream || r.n_tok < 1) throw std::invalid_argument("native_route_post: a stream and at least one row");
     const bool mask_on = r.mask != nullptr && r.logits != nullptr && r.ids != nullptr && r.weights != nullptr && g_mask_stats != nullptr;

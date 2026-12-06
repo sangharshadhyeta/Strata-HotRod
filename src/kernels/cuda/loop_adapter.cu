@@ -26,6 +26,7 @@ constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
 constexpr float kRmsEps = 1e-6f;
+constexpr int kOwnRows = 32768;  // own-mode launch rows (grid y limit is 65535)
 
 struct HostTensor {
     std::vector<int64_t> shape;
@@ -256,6 +257,9 @@ struct LoopAdapterStore {
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
 
+    // Own mode (no file): [T-1][1 + 2 * core_len] scalars, see loop_own_set
+    float* own_params = nullptr;
+
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
         const cudaError_t e = cudaMalloc(&p, bytes);
@@ -303,6 +307,7 @@ struct LoopAdapterStore {
         d_ws_ns = nullptr;
         d_ws_na = nullptr;
         d_ws_rms = nullptr;
+        own_params = nullptr;
         ready = false;
         device = -1;
     }
@@ -310,6 +315,7 @@ struct LoopAdapterStore {
 
 LoopAdapter g_pub;
 bool g_per_pass_cond = true;
+bool g_own = false;  // --loop-adapter own (no file); set by loop_adapter_load
 LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
@@ -535,6 +541,28 @@ __global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const fl
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float xv = x[idx];
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta[idx];
+}
+
+// Own mode (no file): scalars are read on the device (p = own_params of one pass; no __restrict__, the outputs may alias).
+// Entry:  R_out[t, j] = m_prev + g * (anchor - m_prev), p[0] = g
+// Mixer:  R_out[t, j] = x + dk * x + mp * (m_prev - x), p[0] = dk, p[1] = mp
+// Launch: grid((hc_dim + 255) / 256, rows), block(256)
+__global__ void own_entry_kernel(const float* anchor, const float* m_prev, float* R_out, const float* p, int hc_dim) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float mp = m_prev[idx];
+    R_out[idx] = mp + p[0] * (anchor[idx] - mp);
+}
+
+__global__ void own_mixer_kernel(const float* x, const float* m_prev, float* R_out, const float* p, int hc_dim) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float xv = x[idx];
+    R_out[idx] = xv + p[0] * xv + p[1] * (m_prev[idx] - xv);
 }
 
 // GDN alpha/beta epilogue: gate = softplus(alpha + dt) * ssm_a; beta = sigmoid(beta)
@@ -865,6 +893,25 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     return true;
 }
 
+// Own mode: no file, no LoRAs, no mixers or workspace weights.  Per extra pass p: [entry gate, (dk, mp) per core step],
+// all zero, which is the identity (entry keeps m_prev, mixer keeps x).
+bool upload_own_store(LoopAdapterStore& st, int dev, LoopAdapter& cfg, std::string& err) {
+    st.reset();
+    st.device = dev;
+    const int extra_p = cfg.num_passes - 1;
+    const int core_len = cfg.core_end - cfg.core_start;
+    const std::vector<float> zeros((size_t) extra_p * (size_t) (1 + 2 * core_len), 0.0f);
+    st.own_params = st.upload_f32(zeros, err);
+    if (!st.own_params) {
+        st.reset();
+        return false;
+    }
+    cfg.coda_lora_layers = 0;
+    cfg.total_lora_hooks = 0;
+    st.ready = true;
+    return true;
+}
+
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
@@ -900,6 +947,7 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
 void loop_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
+    g_own = false;
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
@@ -923,9 +971,15 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.hc_dim = n_embd * hc;
     cfg.ckpt_path = safetensors_path;
     bool per_pass_cond = true;
+    const bool own = safetensors_path == "own";
+    if (own) {
+        cfg.core_start = 16;
+        cfg.core_end = 32;
+        cfg.coda_lora_layers = 0;
+    }
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
-    {
+    if (!own) {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
         if (dot != std::string::npos && dot + 12 == jpath.size()) jpath.replace(dot, 12, ".json");
@@ -971,20 +1025,24 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         return false;
     }
 
-    std::map<std::string, HostTensor> tensors;
-    if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
-
     const int dev = current_dev();
-    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    if (own) {
+        if (!upload_own_store(g_stores[dev], dev, cfg, err)) return false;
+    } else {
+        std::map<std::string, HostTensor> tensors;
+        if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
+        if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    }
 
     cfg.is_loaded = true;
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
+    g_own = own;
 
     char buf[256];
-    std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
-                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                  cfg.cd_omega);
+    std::snprintf(buf, sizeof buf, "%sT=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f",
+                  own ? "own (no file) " : "", cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers,
+                  cfg.total_lora_hooks, cfg.mode.c_str(), cfg.cd_omega);
     summary = buf;
     return true;
 }
@@ -993,10 +1051,30 @@ bool loop_adapter_replicate(std::string& err) {
     if (!g_pub.loaded()) return true;
     const int dev = current_dev();
     if (g_stores[dev].ready) return true;
+    LoopAdapter cfg_copy = g_pub;
+    if (g_own) return upload_own_store(g_stores[dev], dev, cfg_copy, err);
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
-    LoopAdapter cfg_copy = g_pub;
     return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
+}
+
+bool loop_own() { return g_own && g_pub.loaded(); }
+
+bool loop_own_set(int pass_idx, int slot, float v) {
+    if (!loop_own()) return false;
+    LoopAdapterStore& st = current_store();
+    const int stride = 1 + 2 * g_pub.core_len();
+    if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= g_pub.extra_passes() || slot < 0 || slot >= stride)
+        return false;
+    const size_t off = (size_t) pass_idx * (size_t) stride + (size_t) slot;
+    return cudaMemcpy(st.own_params + off, &v, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+float* loop_own_params(int* n_floats) {
+    if (!loop_own()) return nullptr;
+    LoopAdapterStore& st = current_store();
+    if (n_floats != nullptr) *n_floats = g_pub.extra_passes() * (1 + 2 * g_pub.core_len());
+    return st.own_params;
 }
 
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
@@ -1221,6 +1299,18 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     LoopAdapterStore& st = current_store();
     if (!st.ready) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (g_own) {
+        const int dim = (int) la.hc_dim;
+        if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes()) return;
+        const float* p = st.own_params + (size_t) pass_idx * (size_t) (1 + 2 * la.core_len());
+        for (int t0 = 0; t0 < n_tok; t0 += kOwnRows) {
+            const int nt = std::min(kOwnRows, n_tok - t0);
+            const size_t off = (size_t) t0 * (size_t) dim;
+            own_entry_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                anchor + off, m_prev + off, R_out + off, p, dim);
+        }
+        return;
+    }
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
@@ -1268,6 +1358,20 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     LoopAdapterStore& st = current_store();
     if (!st.ready) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (g_own) {
+        const int dim = (int) la.hc_dim;
+        if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes() || core_step < 0 ||
+            core_step >= la.core_len())
+            return;
+        const float* p = st.own_params + (size_t) pass_idx * (size_t) (1 + 2 * la.core_len()) + 1 + 2 * (size_t) core_step;
+        for (int t0 = 0; t0 < n_tok; t0 += kOwnRows) {
+            const int nt = std::min(kOwnRows, n_tok - t0);
+            const size_t off = (size_t) t0 * (size_t) dim;
+            own_mixer_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x + off, m_prev + off, R_out + off, p, dim);
+        }
+        return;
+    }
     const auto& mx = st.mixers[(size_t) core_step];
     const int hc_dim = (int) la.hc_dim;
     const int n_embd = (int) la.n_embd;
