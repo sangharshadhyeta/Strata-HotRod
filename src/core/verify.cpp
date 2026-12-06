@@ -2969,6 +2969,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         int32_t* const lp_ru = lp_core && lp_type == 4 ? lp_reuse_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
         uint16_t* const lp_rc = lp_core && lp_type == 4 ? lp_rec_ + lp_lr * lp_rows_ * 10 * N : nullptr;   // [rows][10][N]
         strata::kernels::LoopPick lp_pick{};
+        if (lp_later && strata::kernels::loop_p2_open()) lp_pick.open = true;   // STRATA_LOOP_P2_OPEN: a later pass has no budget bound
         if (lp_later && lp_type == 5) lp_pick.lo = 0;   // type 5: pass 1 runs the configured rules, a later pass puts a stand-in on every rank (floor 0, no exact edge)
         if (lp_repair) {
             lp_pick.on = true;
@@ -8982,6 +8983,11 @@ int loop_type() {
         const char* e = std::getenv("STRATA_LOOP_TYPE");
         return e == nullptr || e[0] == '\0' ? 2 : std::atoi(e);
     }();
+    return v;
+}
+
+bool loop_p2_open() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_LOOP_P2_OPEN"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
 

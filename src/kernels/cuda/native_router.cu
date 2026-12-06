@@ -449,8 +449,8 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     const float repl_gap = ((const volatile RouteCfg*) cfg)->repl_gap;
     const float wmax = ((const volatile RouteCfg*) cfg)->wmax;
     const float bm = (layer >= 0 && layer < 256) ? ((const volatile RouteCfg*) cfg)->bmult[layer] : 1.0f;   // STRATA_LAYER_SUB: this layer's share of the budgets (1 when off)
-    const float budget = ((const volatile RouteCfg*) cfg)->budget * bm;
-    const float budget_tail = ((const volatile RouteCfg*) cfg)->budget_tail * bm;
+    const float budget = (lp.lo >= 0 || lp.open) ? 0.0f : ((const volatile RouteCfg*) cfg)->budget * bm;   // (type 5, a later pass: no budget bound either - every pick takes a stand-in)
+    const float budget_tail = (lp.lo >= 0 || lp.open) ? 0.0f : ((const volatile RouteCfg*) cfg)->budget_tail * bm;
     const int ne = ((const volatile RouteCfg*) cfg)->ne;   // routed experts per layer (512 unless the model has fewer)
     const float* l = logits + (size_t) t * ne;
     int32_t* id = ids + (size_t) t * 10;

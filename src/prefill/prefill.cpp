@@ -4263,6 +4263,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int lp_type = strata::kernels::loop_type();
                     const bool lp_exact = lp_later && lp_type == 1;
                     strata::kernels::LoopPick lp_pick{};
+                    lp_pick.open = lp_later && strata::kernels::loop_p2_open();
                     if (lp_later && (lp_type == 3 || lp_type == 4)) {
                         lp_pick.on = true;
                         lp_pick.reuse = lp_type == 4;   // type 4: a reused real pick stays real (its pass-1 combine input is restored)
@@ -4280,7 +4281,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(sa.res + (size_t) l * (size_t) g.n_expert, m.host_res + (size_t) l * (size_t) g.n_expert,
                                         (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
                         standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, lp_later && lp_type == 5 ? 0 : sa.lo, sa.hi,
-                                      sa.margin, lp_later && lp_type == 5 ? -1.0f : sa.edge, sa.pre, cs, sa.budget, sa.budget_tail, &lp_pick);
+                                      sa.margin, lp_later && lp_type == 5 ? -1.0f : sa.edge, sa.pre, cs, lp_later && (lp_type == 5 || lp_pick.open) ? 0.0f : sa.budget, lp_later && (lp_type == 5 || lp_pick.open) ? 0.0f : sa.budget_tail, &lp_pick);
                         if (sa.agree)
                             standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs);
                         sa_now = true;
