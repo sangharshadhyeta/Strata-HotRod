@@ -259,6 +259,8 @@ def view(cfg: dict, path: str | Path) -> dict:
                 "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
                 "options": [[o, label] for o, label in opts]}
         item["group"] = s.get("group", "")
+        if s.get("ranks"):
+            item["rank_max"] = engine_switches.ROUTER_PICKS - 1
         if "title" in s:
             item["title"] = s["title"]
             item["default_value"] = s["default"]

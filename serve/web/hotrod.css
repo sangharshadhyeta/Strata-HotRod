@@ -689,3 +689,49 @@ body::after {
   .eng-sq__name { font-size: 11px; }
   .eng-sq__state { font-size: 10px; }
 }
+
+/* the earlier key size and spacing (square, 6px apart); the topics on solid retro stickers with a cream die-cut edge */
+.eng-panel { grid-auto-rows: 110px; padding: 4px; }
+.eng-cell { padding: 0; background: var(--sticker, #555); justify-content: stretch; }
+.eng-cell .eng-key.eng-sq { height: 104px; padding: 4px; }
+.eng-cell .eng-key.eng-sq .eng-key__face { padding: 4px 1px; }
+.eng-sq__name { font-size: 13px; line-height: 1.12; }
+.eng-sq__state { font-size: 11px; }
+.eng-cell.edge-t { border-top-color: #f4e8c8; }
+.eng-cell.edge-b { border-bottom-color: #f4e8c8; }
+.eng-cell.edge-l { border-left-color: #f4e8c8; }
+.eng-cell.edge-r { border-right-color: #f4e8c8; }
+.eng-group--speed { --sticker: #d4621c; }
+.eng-group--memory { --sticker: #1f5f8b; }
+.eng-group--drafting { --sticker: #6b7f2a; }
+.eng-group--learning { --sticker: #7a2e4d; }
+.eng-group--quality { --sticker: #d9a521; }
+.eng-group--serving { --sticker: #1c7c74; }
+.eng-blank { box-sizing: border-box; min-width: 0; padding: 3px; }
+.eng-blank i { display: block; width: 100%; height: 104px; box-sizing: border-box; border-radius: 5px; border: 1px solid #2a2d31;
+  background: var(--chrome); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .25), 0 2px 4px rgba(0, 0, 0, .35); opacity: .75; }
+@media (max-width: 520px) {
+  .eng-panel { grid-auto-rows: 98px; }
+  .eng-cell .eng-key.eng-sq, .eng-blank i { height: 92px; }
+  .eng-sq__name { font-size: 11px; }
+  .eng-sq__state { font-size: 10px; }
+}
+/* the whole 6px between keys is sticker; where two topics meet, a thin cream die-cut line (drawn inside, taking no room) */
+.eng-panel { padding: 3px; }
+.eng-cell { border: 0; padding: 3px; --t: 0 0 0 0 transparent; --b: 0 0 0 0 transparent; --l: 0 0 0 0 transparent; --r: 0 0 0 0 transparent;
+  box-shadow: var(--t), var(--b), var(--l), var(--r); }
+.eng-cell.edge-t { --t: inset 0 2px 0 #f6ebcb; }
+.eng-cell.edge-b { --b: inset 0 -2px 0 #f6ebcb; }
+.eng-cell.edge-l { --l: inset 2px 0 0 #f6ebcb; }
+.eng-cell.edge-r { --r: inset -2px 0 0 #f6ebcb; }
+
+/* two thumbs on one track: the two inputs lie over each other and only their thumbs take the pointer */
+.eng-range { position: relative; width: min(100%, 420px); height: 22px; margin: 6px 0 0; }
+.eng-range__track { position: absolute; left: 0; right: 0; top: 8px; height: 6px; border-radius: 3px; border: 1px solid #2f7a48; background: #06110a; }
+.eng-range__track::after { content: ""; position: absolute; top: 0; bottom: 0; left: calc(var(--lo) * 100%); right: calc((1 - var(--hi)) * 100%); background: #3fd873; box-shadow: 0 0 6px rgba(80, 255, 140, .7); }
+.eng-range__in { -webkit-appearance: none; appearance: none; position: absolute; inset: 0; width: 100%; height: 22px; margin: 0; background: transparent; pointer-events: none; }
+.eng-range__in::-webkit-slider-runnable-track { background: transparent; height: 22px; }
+.eng-range__in::-moz-range-track { background: transparent; border: 0; }
+.eng-range__in::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; width: 16px; height: 18px; margin-top: 2px; border-radius: 3px; border: 1px solid #2a2d31; background: var(--chrome); box-shadow: 0 2px 4px rgba(0, 0, 0, .6); cursor: ew-resize; }
+.eng-range__in::-moz-range-thumb { pointer-events: auto; width: 14px; height: 16px; border-radius: 3px; border: 1px solid #2a2d31; background: var(--chrome); box-shadow: 0 2px 4px rgba(0, 0, 0, .6); cursor: ew-resize; }
+.eng-range__in:focus-visible { outline: 2px solid #6dff97; outline-offset: 2px; }

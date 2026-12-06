@@ -1111,7 +1111,7 @@ function engReadout(s, si) {
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
       `</div>` + (s.kind === "number" ? `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" ` +
-        `aria-label="Slide to change ${esc(engName(s))}">` : "") : "");
+        `aria-label="Slide to change ${esc(engName(s))}">` : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
 }
 // the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
 // setting's own lowest value.  It has no end stops: these settings have no natural maximum.
@@ -1136,6 +1136,30 @@ function slide(bar) {
   engMsg("Press Set to save it.");
 }
 function slideEnd(bar) { bar.value = "0"; slideAt.set(bar, 0); }
+// a low-high range: two thumbs on one track.  They cannot cross; the field above holds the text that Set saves
+function rankPair(s, text) {
+  const [a, b] = String(text).split("-").map(Number), top = s.rank_max;
+  const clamp = (v, d) => (Number.isFinite(v) ? Math.max(0, Math.min(top, Math.round(v))) : d);
+  const lo = clamp(a, 0), hi = clamp(b, top);
+  return [Math.min(lo, hi), Math.max(lo, hi)];
+}
+function engRange(s, si) {
+  const [lo, hi] = rankPair(s, s.value ?? s.default ?? "");
+  const thumb = (end, v, word) => `<input class="eng-range__in" type="range" min="0" max="${s.rank_max}" step="1" value="${v}" data-end="${end}" ` +
+    `data-s="${si}" aria-label="${esc(engName(s))}: ${word} rank">`;
+  return `<div class="eng-range" style="--lo:${lo / s.rank_max};--hi:${hi / s.rank_max}"><i class="eng-range__track"></i>` +
+    `${thumb("lo", lo, "lowest")}${thumb("hi", hi, "highest")}</div>`;
+}
+function rangeMove(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), box = bar.closest(".eng-range");
+  if (!s || !el || !box) return;
+  const [low, high] = box.querySelectorAll(".eng-range__in");
+  if (Number(low.value) > Number(high.value)) bar.value = bar.dataset.end === "lo" ? high.value : low.value;
+  el.value = `${low.value}-${high.value}`;
+  box.style.setProperty("--lo", String(low.value / s.rank_max));
+  box.style.setProperty("--hi", String(high.value / s.rank_max));
+  engMsg("Press Set to save it.");
+}
 // Set and Default beside the display, always there: Set for a typed setting, Default for one that is not at its default
 function engSideKeys(s, si) {
   const key = (cls, word, on) => `<button type="button" class="eng-key eng-sidekey ${cls}" data-s="${si}"${on ? "" : " disabled"}>` +
@@ -1168,27 +1192,29 @@ function engDial(s, si) {
 function engPack() {
   const panel = $("eng-list").querySelector(".eng-panel");
   if (!panel || !panel.clientWidth) return;
-  const cols = Math.max(3, Math.floor((panel.clientWidth - 12) / 112));
+  const cols = Math.max(3, Math.floor((panel.clientWidth - 8) / 110));
   panel.style.setProperty("--cols", String(cols));
   const cells = [...panel.querySelectorAll(".eng-cell")], at = new Map();
-  // the last row's keys widen to take up what is left over, so the panel has no holes
-  const last = cells.length % cols || cols, full = cells.length - last;
+  const place = (i) => { const row = Math.floor(i / cols), k = i % cols; return [row, row % 2 ? cols - 1 - k : k]; };
   cells.forEach((c, i) => {
-    const row = Math.floor(i / cols);
-    let k = i % cols, span = 1;
-    if (i >= full) {
-      const j = i - full, wide = Math.floor(cols / last), more = cols % last;
-      k = j * wide + Math.min(j, more);
-      span = wide + (j < more ? 1 : 0);
-    }
-    const col = row % 2 ? cols - k - span : k;
+    const [row, col] = place(i);
     c.style.gridRow = String(row + 1);
-    c.style.gridColumn = `${col + 1} / span ${span}`;
+    c.style.gridColumn = String(col + 1);
     c.dataset.row = String(row);
     c.dataset.col = String(col);
-    c.dataset.span = String(span);
-    for (let n = 0; n < span; n++) at.set(`${row},${col + n}`, c.dataset.topic);
+    c.dataset.span = "1";
+    at.set(`${row},${col}`, c.dataset.topic);
   });
+  panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());
+  for (let i = cells.length; i % cols; i++) {
+    const [row, col] = place(i), blank = document.createElement("div");
+    blank.className = "eng-blank";
+    blank.setAttribute("aria-hidden", "true");
+    blank.style.gridRow = String(row + 1);
+    blank.style.gridColumn = String(col + 1);
+    blank.innerHTML = "<i></i>";
+    panel.appendChild(blank);
+  }
   cells.forEach((c) => {
     const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
     const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
@@ -1300,7 +1326,10 @@ $("eng-list").addEventListener("click", (ev) => {
   const k = ev.target.closest(".eng-key--one");
   if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
 });
-$("eng-list").addEventListener("input", (ev) => { if (ev.target.matches(".eng-slide")) slide(ev.target); });
+$("eng-list").addEventListener("input", (ev) => {
+  if (ev.target.matches(".eng-slide")) slide(ev.target);
+  else if (ev.target.matches(".eng-range__in")) rangeMove(ev.target);
+});
 $("eng-list").addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
 $("eng-list").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-slide")) { setNumber(Number(ev.target.dataset.s)); ev.preventDefault(); }

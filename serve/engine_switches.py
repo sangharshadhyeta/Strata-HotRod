@@ -12,6 +12,9 @@ Where the engine reads each one: docs/FEATURES-qwen.md.
 from __future__ import annotations
 
 
+ROUTER_PICKS = 10     # experts the Qwen router picks per layer: their ranks are 0 .. ROUTER_PICKS - 1
+
+
 def env_on_off(on="1", off="0"):
     return {"on": on, "off": off}
 
