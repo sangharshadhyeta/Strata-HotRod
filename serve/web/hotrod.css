@@ -791,3 +791,6 @@ body::after {
 @media (min-width: 521px) and (max-width: 700px) { .eng-read, .eng-side { height: 196px; } }
 @media (max-width: 520px) { .eng-read, .eng-side { height: 240px; } }
 @media (max-width: 340px) { .eng-fader { padding-left: 5px; padding-right: 5px; } .eng-fader__scale span { font-size: 8px; } }
+/* the display's number field has no up/down arrows: the fader below it does that job */
+.eng-read .eng-num__in[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+.eng-read .eng-num__in::-webkit-inner-spin-button, .eng-read .eng-num__in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
