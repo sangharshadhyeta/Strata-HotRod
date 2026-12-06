@@ -776,7 +776,18 @@ body::after {
 
 /* a narrow display: five numbers fit, not eleven (the ticks stay) */
 .eng-read { container-type: inline-size; }
-@container (max-width: 560px) {
+@container (max-width: 720px) {
   .eng-fader:has(.eng-slide) .eng-fader__scale span { color: transparent; white-space: nowrap; }
   .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(1), .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(6),
   .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(11) { color: #f4f4f0; } }
+
+/* the end numbers read inwards from their ticks, so a long one stays on the face */
+.eng-fader:has(.eng-slide) .eng-fader__scale span:first-child { transform: translateX(-12px); text-align: left; }
+.eng-fader:has(.eng-slide) .eng-fader__scale span:first-child::after { margin-left: 11px; }
+.eng-fader:has(.eng-slide) .eng-fader__scale span:last-child { transform: translateX(calc(-100% + 12px)); text-align: right; }
+.eng-fader:has(.eng-slide) .eng-fader__scale span:last-child::after { margin-right: 11px; }
+.eng-read, .eng-side { height: 174px; }
+@media (min-width: 521px) and (max-width: 1023px) { .eng-read, .eng-side { height: 192px; } }
+@media (min-width: 521px) and (max-width: 700px) { .eng-read, .eng-side { height: 196px; } }
+@media (max-width: 520px) { .eng-read, .eng-side { height: 240px; } }
+@media (max-width: 340px) { .eng-fader { padding-left: 5px; padding-right: 5px; } .eng-fader__scale span { font-size: 8px; } }

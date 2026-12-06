@@ -1132,7 +1132,12 @@ function slideValue(s, base, notches) {
 // the printed scale: every second notch of the fader's twenty, as the value it gives from `base`
 function slideLabels(s, base) {
   const at = base !== "" && Number.isFinite(Number(base)) ? base : String(Math.max(0, s.min ?? 0));
-  return Array.from({length: 11}, (_, i) => fieldText(Number(slideValue(s, at, 2 * i - 10))));
+  return Array.from({length: 11}, (_, i) => scaleText(Number(slideValue(s, at, 2 * i - 10))));
+}
+// a printed number has room for nine characters: a longer one is written to three digits and a power of ten
+function scaleText(v) {
+  const full = fieldText(v);
+  return full.length <= 9 ? full : v.toExponential(2).replace(".00e", "e").replace("e+", "e");
 }
 function slideRelabel(bar) {
   const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), face = bar.closest(".eng-fader");
