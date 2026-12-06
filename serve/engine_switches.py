@@ -113,8 +113,6 @@ ROWS = [
     ("--rope-scaling", "Position scaling", "words", "none", "Only for contexts longer than the model was trained on.",
      words("linear", "yarn")),
     # the loop: the middle layers run again, pass 1 is the stand-in rows above; these set what pass 2 does
-    ("--loop-adapter", "Loop", "words", "off", "Run the middle layers more than once. own learns from your use; off runs them once.",
-     words("own")),
     ("--loop-passes", "Loop passes", "number", 2.0, "How many times the middle layers run when the loop is on.", num(2, True)),
     ("STRATA_LOOP_TYPE", "Loop pass 2", "words", "6",
      "What pass 2 does with pass 1's picks. 6 reuses pass 1's real experts and keeps its stand-ins; 1 runs every pick exact; "
@@ -122,9 +120,6 @@ ROWS = [
      words("1", "2", "3", "4", "5")),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
-    ("STRATA_LOOP_LEARN_ACC_MARGIN", "Loop learner: acceptance guard", "number", 0.02,
-     "The loop learner refuses a change only when the share of drafts accepted clearly drops by more than this "
-     "(0.02 = 2 points, as a mean over its test pairs and a sign test); 0 refuses any clear drop.", num()),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),
