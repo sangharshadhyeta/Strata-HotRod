@@ -182,14 +182,15 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
 
-// ---- loop types (STRATA_LOOP_TYPE = 1 | 2 | 3 | 4, default 2, read once; it matters only with --loop-adapter) ----
-// 1 exact: every pick of a later pass is real (no stand-in, mask or prefetch skip on those passes); pass 1 keeps its stand-ins.
-// 2 same rules: the stand-in rule applied afresh on every pass (the stock behaviour).
-// 3 repair/swap: a later-pass pick that pass 1 served with a stand-in is served real; a pick that pass 1 served real takes a
-//   stand-in when the rule has one; a new pick follows the rule.
-// 4 repair/keep: as 3 for the stand-ins; a later-pass pick that pass 1 served real is not stood in and not recomputed where the host can skip
-//   it: pass 1's output of that expert (kept fp16 per row, rank and layer, the combine's input) is written over its row before the combine,
-//   so the router's later weight applies to it.  A new pick follows the rule; a real pass-1 expert not picked again contributes nothing.
+// ---- loop types (STRATA_LOOP_TYPE = 1..7, default 6, read once; it matters only with --loop-adapter) ----
+// 1 exact: every pick of a later pass is real (no stand-in, mask or prefetch skip on those passes).
+// 2 stock: the stock stand-in rule recomputed on each pass.
+// 3 repair/swap: a later-pass pick that pass 1 served with a stand-in is served real; a pass-1 real pick takes a stand-in when the rule has one.
+// 4 keeps real: pass 1's real outputs are reused; pass-1 stand-ins become real in later passes.
+// 5 all stand-ins: pass 1 runs the stock rule; every later-pass rank is a stand-in and nothing from pass 1 is reused.
+// 6 keeps, stand-ins stay (default): pass 1's real outputs are reused; pass-1 stand-ins stay stand-ins.
+// 7 keeps, new picks stand-in: as 6, and a pick pass 1 did not make is a stand-in too.
+// The prompt path runs prefill_loop_type() (STRATA_PREFILL_LOOP_TYPE, default 6 -> 2 and 7 -> 5).
 // The pass-1 record of a core layer, per window row: the router's own picks (before any stand-in or mask move) and which of its
 // ranks a substitute served.  Written by pass 1, read by the later passes of the same window.
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -221,7 +222,7 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
     return 0;
 }
 
-/// The loop type in force (STRATA_LOOP_TYPE, read once; 2 when unset).  Any value other than 1..4 is refused by loop_type_check.
+/// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset, or the About-page settings).  Any value other than 1..7 is refused by loop_type_check.
 int loop_type();
 /// The loop type the prompt path runs: STRATA_PREFILL_LOOP_TYPE (read once), else loop_type().  Decode always uses loop_type().
 int prefill_loop_type();

@@ -72,7 +72,8 @@ SWITCHES = {
     "kv_grow": {"kind": "toggle", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
                 "help": "The conversation cache grows as a conversation grows."},
     "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
-                 "help": "How many requests the engine decodes together (--batch)."},
+                 "help": "How many requests the engine decodes together (--batch). With a loop adapter loaded, 2 or more makes the "
+                         "engine refuse to start: --loop-adapter does not support --batch > 0 yet."},
     "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
                "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
     "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
@@ -307,7 +308,7 @@ def check(key: str, v, cfg: dict):
         if s["kind"] == "number" and s.get("whole") and v != int(v):
             raise ValueError(f"{key}: expected a whole number, not {v!r}")
         if s["kind"] == "number":                      # the same rule the server applies to the file's own value
-            return float(_number(key, v, lo=s["min"], lo_open=s["min_open"]))
+            return float(_number(key, v, lo=s["min"], lo_open=s["min_open"], hi=s.get("max")))
         return _option(key, v, options_of(key, cfg))
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind

@@ -114,19 +114,22 @@ ROWS = [
      words("linear", "yarn")),
     # the loop: the middle layers run again, pass 1 is the stand-in rows above; these set what pass 2 does
     ("--loop-passes", "Loop passes", "number", 2.0,
-     "How many times the middle layers run. Off is a single pass: no pass 2, the loop does not run.",
-     {**num(1, True), "off_value": 1}),
+     "How many times the middle layers run. Applies only when a loop adapter is configured; valid values are 1 (off) or 2 to 8.",
+     {**num(1, True), "off_value": 1, "max": 8}),
     ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
      "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
-     "the loop type's own rule.", {"ranks": True}),
+     "the loop type's own rule. Applies only when a loop adapter is loaded.", {"ranks": True}),
     ("STRATA_LOOP_P2_NEW", "Pass 2 new picks", "words", "normal",
      "A pick pass 1 did not make: normal follows the stand-in rules set above (it can cost exact work); standin always takes a "
-     "stand-in, so pass 2 does no exact work for it.", words("standin")),
+     "stand-in, so pass 2 does no exact work for it. Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, "
+     "overrides these rows.", words("standin")),
     ("STRATA_LOOP_P2_RECOMPUTE", "Pass 1 picks in pass 2", "words", "standin",
-     "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too.",
+     "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too. "
+     "Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, overrides these rows.",
      words("all")),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
-     "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
+     "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
+     "loaded.", env_on_off()),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),

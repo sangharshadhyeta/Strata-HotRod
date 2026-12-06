@@ -1097,6 +1097,10 @@ struct LoopRec {
 };
 
 struct Prefill::Impl {
+    // a looped layer-major read in segments (Prefill::run): while set, run_impl returns at the pinned-RAM admission instead of falling back to the
+    // chunk-major loop, and says so in lm_ram_short (nothing has run at that point, so the caller retries a shorter segment)
+    bool lm_seg_probe = false;
+    bool lm_ram_short = false;
     uint16_t* lrec_loan = nullptr;   // --loop-adapter type 4/6/7: the pass-1 record, a slice of the prompt loan (carve); null when the adapter keeps none
     int64_t lrec_loan_rows = 0;
     LoopRec lrec;   // --loop-adapter, loop types 1-4 (allocated when a chunk runs under the adapter)
@@ -6053,6 +6057,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fprintf(stderr, "strata prefill: layer-major not taken for this prompt (%lld tokens, chunk %lld): its residuals need "
                                  "%.1f GiB of pinned RAM, %.1f GiB available above the %.1f GiB floor\n", (long long) n, (long long) C,
                          need / 1073741824.0, above_floor(mem->available) / 1073741824.0, floor_bytes / 1073741824.0);
+            if (m.lm_seg_probe) {   // a segmented read: a shorter segment, not the chunk-major loop
+                m.lm_ram_short = true;
+                err = "prefill: the layer-major state of this segment does not fit the pinned RAM";
+                return false;
+            }
             lm = false;
         }
     }
@@ -6091,6 +6100,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             (void) cudaGetLastError();
             std::fprintf(stderr, "strata prefill: layer-major not taken for this prompt (%lld tokens, chunk %lld): pinned host memory "
                                  "for the residuals not available\n", (long long) n, (long long) C);
+            if (m.lm_seg_probe) {
+                m.lm_ram_short = true;
+                err = "prefill: the layer-major state of this segment could not be pinned";
+                return false;
+            }
             lm = false;
         }
         if (!lm) lm_stage_on = false;
@@ -6588,12 +6602,50 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     strata::core::router_trace_request(n);   // STRATA_ROUTER_TRACE_PREFILL: a request record, so its prefill records and decode windows can be grouped
     const auto t_run0 = std::chrono::steady_clock::now();
     // a cyclic split's first stage runs the whole prompt's visits (run_cyclic), then the same drain as a stock run
-    const bool body_ok = cyc_ != nullptr && cyc_stage_ == 0 ? run_cyclic(tokens, n, pos0, err) : run_impl(tokens, n, pos0, err);
+    bool body_ok = false;
+    bool segmented = false;
+    // a looped prompt's layer-major state is three residuals per token (R, R_anchor, R_mprev): a long prompt's does not fit the pinned RAM at
+    // once.  It is read in segments - each one a whole layer-major pass over its tokens (every layer's experts once per segment), the K/V and the
+    // recurrent state carrying across them as they carry across chunks - the longest that the admission accepts, halved while it does not
+    // (nothing has run when it refuses), and the chunk-major loop only for what is left when a segment would be under two chunks.
+    static const bool lm_env_run = [] { const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR"); return v == nullptr || std::atoi(v) != 0; }();
+    if (cyc_ == nullptr && lm_env_run && strata::kernels::loop_adapter().loaded() && hand_in_ == nullptr && next_ == nullptr &&
+        n > 2 * impl_->T) {
+        segmented = true;
+        const int64_t Cc = impl_->T;
+        int64_t seg = n, done = 0;
+        body_ok = true;
+        impl_->lm_seg_probe = true;
+        while (done < n) {
+            const int64_t want = std::min<int64_t>(n - done, seg);
+            impl_->lm_ram_short = false;
+            std::string e;
+            if (run_impl(tokens + done, want, pos0 + done, e)) { done += want; continue; }
+            if (impl_->lm_ram_short) {
+                const int64_t half = (want / 2) / Cc * Cc;
+                if (half >= 2 * Cc) {
+                    std::fprintf(stderr, "strata prefill: the looped layer-major read takes segments of %lld tokens (%lld did not fit the pinned RAM)\n",
+                                 (long long) half, (long long) want);
+                    seg = half;
+                    continue;
+                }
+                impl_->lm_seg_probe = false;   // no room for two chunks: the chunk-major loop reads the rest
+                if (!run_impl(tokens + done, n - done, pos0 + done, err)) body_ok = false;
+                break;
+            }
+            err = e;
+            body_ok = false;
+            break;
+        }
+        impl_->lm_seg_probe = false;
+    } else {
+        body_ok = cyc_ != nullptr && cyc_stage_ == 0 ? run_cyclic(tokens, n, pos0, err) : run_impl(tokens, n, pos0, err);
+    }
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
     // a layer-major prompt that ran whole: its time per token is the sample of the map arm run_impl chose
-    if (body_ok && drain_ok && t_lm_choice.active)
+    if (body_ok && drain_ok && t_lm_choice.active && !segmented)
         lm_map_record(t_lm_choice, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_run0).count() / (double) n);
     t_lm_choice = {};
 

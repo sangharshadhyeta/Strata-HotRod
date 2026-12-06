@@ -4327,6 +4327,8 @@ int main(int argc, char** argv) {
     if (!o.loop_adapter.empty() && o.loop_passes == 1)
         std::fprintf(stderr, "strata generate: --loop-passes 1: a single pass, the loop adapter is not loaded\n");
     if (!o.loop_adapter.empty() && o.loop_passes != 1) {   // --loop-passes 1 = one pass, no pass 2: the same as no loop
+        if (!o.serve && o.spec < 2)
+            std::fprintf(stderr, "strata generate: --loop-adapter: plain decode (--spec below 2) runs the stock layers without the loop; use --spec 2 or more for the looped decode\n");
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;
