@@ -1111,18 +1111,21 @@ void Verifier::stage_report() const {
 // --loop-adapter (loop types 1-4): each verifier's pass-1 counters ([0] pass-1 stand-in picks, [1] later-pass picks of those experts, [2]
 // later-pass picks), printed at process exit like the route-resident block.  Read once there: no host round trip during a window.
 static std::vector<std::pair<int, unsigned long long*>> g_lp_cnt_blocks;   // (device, counters) of each verifier that allocated them
-static void loop_pick_report() {
-    for (const auto& b : g_lp_cnt_blocks) {
+static void loop_pick_print(const std::pair<int, unsigned long long*>& b) {
+    {
         unsigned long long h[4] = {};
         if (cudaSetDevice(b.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
             cudaMemcpy(h, b.second, sizeof h, cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
-            continue;
+            return;
         }
         std::fprintf(stderr, "strata loop: type %d (GPU %d): pass-1 picks served by a stand-in %llu; later-pass picks of those experts %llu "
                              "(%.2f per such pick); later-pass picks %llu; reused real picks (type 4) %llu\n",
                      strata::kernels::loop_type(), b.first, h[0], h[1], h[0] ? (double) h[1] / (double) h[0] : 0.0, h[2], h[3]);
     }
+}
+static void loop_pick_report() {   // (only counters whose verifier is still alive at exit; a destroyed verifier printed its own)
+    for (const auto& b : g_lp_cnt_blocks) loop_pick_print(b);
 }
 static void loop_pick_register(int dev, unsigned long long* counters) {
     if (g_lp_cnt_blocks.empty()) std::atexit(loop_pick_report);
@@ -1160,7 +1163,7 @@ Verifier::~Verifier() {
         const OnDevice on_device(device_);
         if (lp_orig_ != nullptr) cudaFree(lp_orig_);
         if (lp_sub_ != nullptr) cudaFree(lp_sub_);
-        if (lp_cnt_ != nullptr) cudaFree(lp_cnt_);
+        if (lp_cnt_ != nullptr) { loop_pick_print({device_, lp_cnt_}); cudaFree(lp_cnt_); }   // the loop counters, before they go (the exit report would read freed memory)
         if (lp_rec_ != nullptr) cudaFree(lp_rec_);
         if (lp_reuse_ != nullptr) cudaFree(lp_reuse_);
         if (lp_enc_ != nullptr) cudaFree(lp_enc_);
@@ -2966,6 +2969,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         int32_t* const lp_ru = lp_core && lp_type == 4 ? lp_reuse_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
         uint16_t* const lp_rc = lp_core && lp_type == 4 ? lp_rec_ + lp_lr * lp_rows_ * 10 * N : nullptr;   // [rows][10][N]
         strata::kernels::LoopPick lp_pick{};
+        if (lp_later && lp_type == 5) lp_pick.lo = 0;   // type 5: pass 1 runs the configured rules, a later pass puts a stand-in on every rank (floor 0, no exact edge)
         if (lp_repair) {
             lp_pick.on = true;
             lp_pick.reuse = lp_type == 4;   // type 4: a reused real pick stays real (its output is restored at the combine), no stand-in
@@ -8984,11 +8988,11 @@ int loop_type() {
 bool loop_type_check(std::string& err) {
     if (!loop_adapter().loaded()) return true;
     const int t = loop_type();
-    if (t < 1 || t > 4) {
-        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3 or 4 (the loop types of --loop-adapter)";
+    if (t < 1 || t > 5) {
+        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3, 4 or 5 (the loop types of --loop-adapter)";
         return false;
     }
-    static const char* const kNames[5] = {"", "exact", "same rules", "repair/swap", "repair/keep"};
+    static const char* const kNames[6] = {"", "exact", "same rules", "repair/swap", "repair/keep", "configured rules then every rank a stand-in"};
     static const int printed = [t] {   // the start line: once per process
         std::fprintf(stderr, "strata loop: STRATA_LOOP_TYPE=%d in force (%s)\n", t, kNames[t]);
         return t;

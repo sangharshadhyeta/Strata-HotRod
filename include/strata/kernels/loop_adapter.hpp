@@ -204,6 +204,7 @@ struct LoopPick {
     const int32_t* orig = nullptr;
     const uint16_t* sub = nullptr;
     bool on = false;
+    int lo = -1;          ///< type 5, a later pass: the floor of the stand-in rule (0 = every rank, no exact edge); -1 = the configured floor
     bool reuse = false;   ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
 };
 
