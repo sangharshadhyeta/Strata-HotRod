@@ -1111,7 +1111,7 @@ function engReadout(s, si) {
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
       `</div>` + (s.kind === "number" ? engFader(slideLabels(s, String(s.value ?? s.default ?? "")), [5],
-        `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" aria-label="Slide to change ${esc(engName(s))}">`) : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
+        `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="${slideRest(s, String(s.value ?? s.default ?? ""))}" data-s="${si}" aria-label="Slide to change ${esc(engName(s))}">`) : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
 }
 // the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
 // setting's own lowest value.  It has no end stops: these settings have no natural maximum.
@@ -1130,10 +1130,15 @@ function slideValue(s, base, notches) {
   return v;
 }
 // the printed scale: every second notch of the fader's twenty, as the value it gives from `base`
+// A value at its lowest (the default of Stand-in edge, 0 for most) has nothing below it: the scale then starts at that value on the
+// left end and the knob rests there, so the knob stands at the lowest value instead of the scale printing it five times.
+function slideAtFloor(s, base) { return s.min != null && base !== "" && Number.isFinite(Number(base)) && Number(base) <= s.min; }
 function slideLabels(s, base) {
   const at = base !== "" && Number.isFinite(Number(base)) ? base : String(Math.max(0, s.min ?? 0));
-  return Array.from({length: 11}, (_, i) => scaleText(Number(slideValue(s, at, 2 * i - 10))));
+  const shift = slideAtFloor(s, at) ? 10 : 0;
+  return Array.from({length: 11}, (_, i) => scaleText(Number(slideValue(s, at, 2 * i - 10 + shift))));
 }
+function slideRest(s, base) { return slideAtFloor(s, base) ? "-80" : "0"; }
 // a printed number has room for nine characters: a longer one is written to three digits and a power of ten
 function scaleText(v) {
   const full = fieldText(v);
@@ -1143,6 +1148,7 @@ function slideRelabel(bar) {
   const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), face = bar.closest(".eng-fader");
   if (!s || !el || !face) return;
   const labels = slideLabels(s, el.value.trim());
+  bar.value = slideRest(s, el.value.trim());
   face.querySelectorAll(".eng-fader__scale span").forEach((span, i) => { span.textContent = labels[i]; });
 }
 const slideBase = new WeakMap();   // the field's value when the knob left the middle
@@ -1153,11 +1159,12 @@ function slide(bar) {
     const now = el.value.trim();
     slideBase.set(bar, now !== "" && Number.isFinite(Number(now)) ? now : String(Math.max(0, s.min ?? 0)));
   }
-  el.value = fieldText(Number(slideValue(s, slideBase.get(bar), Number(bar.value) / 8)));
+  const base = slideBase.get(bar), shift = slideAtFloor(s, base) ? 10 : 0;   // from the floor the knob's left end is notch 0
+  el.value = fieldText(Number(slideValue(s, base, Number(bar.value) / 8 + shift)));
   engMsg("Press Set to save it.");
 }
 // let go: the knob returns to the middle and the scale is printed again around the new value
-function slideEnd(bar) { slideBase.delete(bar); bar.value = "0"; slideRelabel(bar); }
+function slideEnd(bar) { slideBase.delete(bar); slideRelabel(bar); }
 // the face of a fader: the printed scale (red marks at `red`), then the slot with its knob or knobs
 function engFader(labels, red, inside) {
   const last = labels.length - 1;
@@ -1207,7 +1214,7 @@ function engShow(si, pressed) {
   if (box.contains(document.activeElement) && engShown[t] !== s.key) return;   // being typed in: pointing elsewhere keeps it
   engShown[t] = s.key;
   box.innerHTML = engReadout(s, si);
-  $(`eng-side-${t}`).innerHTML = engSideKeys(s, si);
+  $("eng-side-keys").innerHTML = engSideKeys(s, si);
 }
 function engDial(s, si) {
   const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
@@ -1224,7 +1231,7 @@ function engPack() {
   const cols = Math.max(3, Math.floor((panel.clientWidth - 8) / 110));
   panel.style.setProperty("--cols", String(cols));
   const cells = [...panel.querySelectorAll(".eng-cell")], at = new Map();
-  const rows = Math.ceil((cells.length + 1) / cols);   // the keys and Reload
+  const rows = Math.ceil(cells.length / cols);
   const place = (i) => { const row = Math.floor(i / cols), k = i % cols; return [row, (rows - 1 - row) % 2 ? cols - 1 - k : k]; };
   cells.forEach((c, i) => {
     const [row, col] = place(i);
@@ -1236,7 +1243,7 @@ function engPack() {
     at.set(`${row},${col}`, c.dataset.topic);
   });
   panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());
-  for (let i = cells.length; i < rows * cols - 1; i++) {
+  for (let i = cells.length; i < rows * cols; i++) {
     const [row, col] = place(i), blank = document.createElement("div");
     blank.className = "eng-blank";
     blank.setAttribute("aria-hidden", "true");
@@ -1245,8 +1252,6 @@ function engPack() {
     blank.innerHTML = "<i></i>";
     panel.appendChild(blank);
   }
-  const corner = panel.querySelector(".eng-reload-cell");
-  if (corner) { corner.style.gridRow = String(rows); corner.style.gridColumn = String(cols); }
   cells.forEach((c) => {
     const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
     const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
@@ -1279,15 +1284,12 @@ function renderSwitches(file, unordered) {
     return keys.map(([s, si]) => `<div class="eng-cell eng-group--${esc(ENG_TOPICS[t] || "other")}" data-topic="${esc(ENG_TOPICS[t] || "other")}">${engSquare(s, si)}</div>`).join("");
   }).join("");
   const panels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
-    `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all">${engSideKeys(null, -1)}</div></div>` +
+    `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all"><div class="eng-side__keys" id="eng-side-keys">${engSideKeys(null, -1)}</div></div></div>` +
     `<div class="eng-panel">${groups}</div></div>`;
   const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
   $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
   $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);   // its message line stays here
-  const corner = document.createElement("div");
-  corner.className = "eng-reload-cell";
-  corner.appendChild(reloadKey);
-  $("eng-list").querySelector(".eng-panel").appendChild(corner);
+  $("eng-side-all").appendChild(reloadKey);   // the third key under Set and Default, the same node every redraw
   engPack();
   dials.forEach(([s, si]) => mountRotary(si, s));
   list.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
@@ -1360,7 +1362,7 @@ $("eng-list").addEventListener("click", (ev) => {
   const d = ev.target.closest(".eng-default");
   if (d) { chooseSwitch(Number(d.dataset.s), null, "the default"); return; }
   const k = ev.target.closest(".eng-key--one");
-  if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
+  if (k && k.dataset.s !== undefined) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
 });
 $("eng-list").addEventListener("input", (ev) => {
   if (ev.target.matches(".eng-slide")) slide(ev.target);

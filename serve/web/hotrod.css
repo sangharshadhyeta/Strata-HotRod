@@ -297,6 +297,11 @@ body { background: var(--st-bg); }
   text-shadow: 0 -1px 0 rgba(0, 0, 0, .35); transform: translateY(2px);
   box-shadow: inset 0 3px 6px rgba(0, 0, 0, .45), inset 0 -1px 0 rgba(255, 255, 255, .2), 0 0 0 1px rgba(0, 0, 0, .3); }
 .eng-key:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 3px; }
+/* a lit key in a topic takes that topic's sticker colour instead of red (the Reload key keeps its own red) */
+.eng-cell .eng-key[aria-checked="true"] .eng-key__face, .eng-cell .eng-key[aria-pressed="true"] .eng-key__face {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--sticker) 68%, #fff) 0%, var(--sticker) 100%); color: var(--sticker-ink, #fff);
+  text-shadow: var(--sticker-shadow, 0 -1px 0 rgba(0, 0, 0, .3)); }
+.eng-group--quality { --sticker-ink: #1b1712; --sticker-shadow: none; }
 .eng-key:disabled, .eng-key[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
 /* the Reload key: a momentary push key under its own nameplate; its message sits beside it */
 .eng-reload-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--st-s-3); max-width: 100%; }
@@ -607,6 +612,9 @@ body::after {
 .eng-key.eng-sidekey { width: 88px; flex: 1; min-height: 0; display: flex; }
 .eng-sidekey .eng-key__face { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px; }
 .eng-sidekey .eng-key__word { font-size: 15px; letter-spacing: .08em; }
+.eng-side__keys { display: contents; }               /* Set and Default are redrawn as the display changes; Reload under them is not */
+.eng-side .eng-key--reload { min-width: 0; }
+.eng-side .eng-key--reload .eng-key__face { min-height: 0; }
 @media (max-width: 520px) {
   .eng-read { height: 184px; padding: 6px 8px; font-size: 11px; }
   .eng-side { height: 184px; }
