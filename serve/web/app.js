@@ -1110,7 +1110,7 @@ function engReadout(s, si) {
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
-      `</div>` + (s.kind === "number" ? engFader(Array.from({length: 11}, (_, i) => Math.abs(2 * i - 10)), [0, 5, 10],
+      `</div>` + (s.kind === "number" ? engFader(slideLabels(s, String(s.value ?? s.default ?? "")), [5],
         `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" aria-label="Slide to change ${esc(engName(s))}">`) : "") + (s.rank_max != null ? engRange(s, si) : "") : "");
 }
 // the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
@@ -1123,19 +1123,36 @@ function jogValue(s, text, dir) {
   v = s.whole ? Math.round(v) : Math.round(v * 100) / 100;
   return Math.max(low, v);
 }
-const slideAt = new WeakMap();   // where each slider was, in notches, since it left the middle
+// the value `notches` steps from `base` (the same steps whichever way the knob got there, so it always matches the scale)
+function slideValue(s, base, notches) {
+  let v = base;
+  for (let i = 0; i < Math.abs(notches); i++) v = String(jogValue(s, v, Math.sign(notches)));
+  return v;
+}
+// the printed scale: every second notch of the fader's twenty, as the value it gives from `base`
+function slideLabels(s, base) {
+  const at = base !== "" && Number.isFinite(Number(base)) ? base : String(Math.max(0, s.min ?? 0));
+  return Array.from({length: 11}, (_, i) => fieldText(Number(slideValue(s, at, 2 * i - 10))));
+}
+function slideRelabel(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`), face = bar.closest(".eng-fader");
+  if (!s || !el || !face) return;
+  const labels = slideLabels(s, el.value.trim());
+  face.querySelectorAll(".eng-fader__scale span").forEach((span, i) => { span.textContent = labels[i]; });
+}
+const slideBase = new WeakMap();   // the field's value when the knob left the middle
 function slide(bar) {
   const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`);
   if (!s || !el) return;
-  const at = Number(bar.value) / 8, from = slideAt.get(bar) || 0;
-  if (at === from) return;
-  let v = el.value.trim();
-  for (let i = 0; i < Math.abs(at - from); i++) v = String(jogValue(s, v, Math.sign(at - from)));
-  el.value = fieldText(Number(v));
-  slideAt.set(bar, at);
+  if (!slideBase.has(bar)) {
+    const now = el.value.trim();
+    slideBase.set(bar, now !== "" && Number.isFinite(Number(now)) ? now : String(Math.max(0, s.min ?? 0)));
+  }
+  el.value = fieldText(Number(slideValue(s, slideBase.get(bar), Number(bar.value) / 8)));
   engMsg("Press Set to save it.");
 }
-function slideEnd(bar) { bar.value = "0"; slideAt.set(bar, 0); }
+// let go: the knob returns to the middle and the scale is printed again around the new value
+function slideEnd(bar) { slideBase.delete(bar); bar.value = "0"; slideRelabel(bar); }
 // the face of a fader: the printed scale (red marks at `red`), then the slot with its knob or knobs
 function engFader(labels, red, inside) {
   const last = labels.length - 1;
@@ -1343,6 +1360,10 @@ $("eng-list").addEventListener("click", (ev) => {
 $("eng-list").addEventListener("input", (ev) => {
   if (ev.target.matches(".eng-slide")) slide(ev.target);
   else if (ev.target.matches(".eng-range__in")) rangeMove(ev.target);
+  else if (ev.target.matches(".eng-num__in")) {   // typed: the scale follows
+    const bar = ev.target.closest(".eng-read")?.querySelector(".eng-slide");
+    if (bar) slideRelabel(bar);
+  }
 });
 $("eng-list").addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
 $("eng-list").addEventListener("keydown", (ev) => {

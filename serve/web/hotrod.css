@@ -773,3 +773,10 @@ body::after {
 .eng-dials > .eng-reload-row, .cfg-form.eng-dials > .eng-reload-row { grid-column: 1 / -1; min-height: 20px; }
 @media (max-width: 520px) { .eng-reload-cell .eng-key.eng-key--reload { height: 92px; } .eng-reload-cell .eng-key--reload .eng-key__word { font-size: 14px; letter-spacing: .02em; } }
 .eng-read .eng-fader { width: 100%; }
+
+/* a narrow display: five numbers fit, not eleven (the ticks stay) */
+.eng-read { container-type: inline-size; }
+@container (max-width: 560px) {
+  .eng-fader:has(.eng-slide) .eng-fader__scale span { color: transparent; white-space: nowrap; }
+  .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(1), .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(6),
+  .eng-fader:has(.eng-slide) .eng-fader__scale span:nth-child(11) { color: #f4f4f0; } }
