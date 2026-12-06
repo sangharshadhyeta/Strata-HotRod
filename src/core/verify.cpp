@@ -1170,107 +1170,6 @@ static void loop_pick_register(int dev, unsigned long long* counters) {
     if (g_lp_cnt_blocks.empty()) std::atexit(loop_pick_report);
     g_lp_cnt_blocks.emplace_back(dev, counters);
 }
-// STRATA_LOOP_SUBERR (opt-in, read once; measurement only): the stand-in error of the reused real picks, per core step (verify.hpp lp_sube_).
-static bool loop_suberr_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_LOOP_SUBERR");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
-struct LoopSubErrBlock {
-    int dev;
-    double* sums;   // [steps][3]: sum (w (stand-in - real))^2, sum (w real)^2, count
-    int steps;
-};
-static std::vector<LoopSubErrBlock> g_lp_sub_blocks;
-static void loop_suberr_print(const LoopSubErrBlock& b) {
-    std::vector<double> h((size_t) b.steps * 3, 0.0);
-    if (cudaSetDevice(b.dev) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
-        cudaMemcpy(h.data(), b.sums, h.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return;
-    }
-    double all_d = 0.0, all_r = 0.0, all_n = 0.0;
-    for (int i = 0; i < b.steps; ++i) {
-        const double sd = h[(size_t) i * 3], sr = h[(size_t) i * 3 + 1], cnt = h[(size_t) i * 3 + 2];
-        std::fprintf(stderr, "strata loop suberr: step %d rel_err %.6g n %.0f\n", i, sr > 0.0 ? std::sqrt(sd / sr) : NAN, cnt);
-        all_d += sd;
-        all_r += sr;
-        all_n += cnt;
-    }
-    std::fprintf(stderr, "strata loop suberr: all rel_err %.6g n %.0f\n", all_r > 0.0 ? std::sqrt(all_d / all_r) : NAN, all_n);
-}
-static void loop_suberr_report() {   // (only blocks whose verifier is still alive at exit; a destroyed verifier printed its own)
-    for (const auto& b : g_lp_sub_blocks) loop_suberr_print(b);
-}
-static void loop_suberr_register(int dev, double* sums, int steps) {
-    if (g_lp_sub_blocks.empty()) std::atexit(loop_suberr_report);
-    g_lp_sub_blocks.push_back({dev, sums, steps});
-}
-// STRATA_LOOP_STOPP (opt-in, read once; measurement only): the probability the model gives the stop ids at each emitted row of a window
-// (verify.hpp stopp_*).  Process-wide totals, printed at exit.
-static bool loop_stopp_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_LOOP_STOPP");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
-static std::vector<int64_t> g_stop_ids = {248044, 248046};   // the engine's default stop ids (generate.cpp's eos_ids)
-struct LoopStoppStats {
-    unsigned long long windows = 0, rows = 0, ends = 0;
-    double sum_p = 0.0, end_sum = 0.0;
-    unsigned long long hist[7] = {};   // 0, <1e-4, <1e-3, <1e-2, <0.1, <0.5, >=0.5
-};
-static LoopStoppStats g_stopp;
-static int loop_stopp_bucket(double p) {
-    if (p <= 0.0) return 0;
-    if (p < 1e-4) return 1;
-    if (p < 1e-3) return 2;
-    if (p < 1e-2) return 3;
-    if (p < 0.1) return 4;
-    if (p < 0.5) return 5;
-    return 6;
-}
-static void loop_stopp_report() {
-    const LoopStoppStats& s = g_stopp;
-    std::fprintf(stderr, "strata loop stopp: windows %llu mean_p %.6g buckets [%llu, %llu, %llu, %llu, %llu, %llu, %llu] ended_at_p %.6g (ends %llu)\n",
-                 s.windows, s.rows ? s.sum_p / (double) s.rows : NAN, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.hist[4], s.hist[5], s.hist[6],
-                 s.ends ? s.end_sum / (double) s.ends : NAN, s.ends);
-}
-void verify_set_loop_stop_ids(const std::vector<int64_t>& ids) { g_stop_ids = ids; }
-void Verifier::stopp_prepare() {
-    if (!stopp_on_ || h_stopid_ == nullptr) return;
-    const int cnt = (int) std::min<size_t>(g_stop_ids.size(), 8);
-    h_stopid_[0] = cnt;
-    for (int q = 0; q < 8; ++q) h_stopid_[1 + q] = q < cnt ? (int32_t) g_stop_ids[(size_t) q] : -1;
-}
-void Verifier::stopp_window(int T, const int32_t* tokens, const int32_t* out) {
-    if (!stopp_on_ || h_stopp_ == nullptr || T < 1 || tokens == nullptr || out == nullptr) return;
-    // the emitted rows: row 0, and row t while every earlier row's pick was the next input (the draft it was checked against)
-    int last = T - 1;
-    for (int j = 1; j < T; ++j)
-        if (tokens[j] != out[j - 1]) {
-            last = j - 1;
-            break;
-        }
-    ++g_stopp.windows;
-    for (int t = 0; t <= last; ++t) {
-        const double p = ((volatile float*) h_stopp_)[t];
-        if (!(p == p)) continue;   // NaN: not counted
-        ++g_stopp.rows;
-        g_stopp.sum_p += p;
-        ++g_stopp.hist[loop_stopp_bucket(p)];
-        bool stop = false;
-        for (int64_t e : g_stop_ids) stop |= (int64_t) out[t] == e;
-        if (stop) {
-            ++g_stopp.ends;
-            g_stopp.end_sum += p;
-            break;
-        }
-    }
-}
 
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
@@ -1299,26 +1198,11 @@ Verifier::~Verifier() {
     if (pf_cs_) cudaStreamSynchronize(pf_cs_);
     if (la_cs_) cudaStreamSynchronize(la_cs_);
     stage_report();   // STRATA_DECODE_STAGE_TIMERS: the cumulative per-window averages, if any window was timed
-    if (lp_orig_ != nullptr || lp_sub_ != nullptr || lp_cnt_ != nullptr || lp_sube_ != nullptr) {   // --loop-adapter: the pass-1 record (loop types 1-4)
+    if (lp_orig_ != nullptr || lp_sub_ != nullptr || lp_cnt_ != nullptr) {   // --loop-adapter: the pass-1 record (loop types 1-4)
         const OnDevice on_device(device_);
         if (lp_orig_ != nullptr) cudaFree(lp_orig_);
         if (lp_sub_ != nullptr) cudaFree(lp_sub_);
         if (lp_cnt_ != nullptr) { loop_pick_print({device_, lp_cnt_}); cudaFree(lp_cnt_); }   // the loop counters, before they go (the exit report would read freed memory)
-        if (lp_sube_ != nullptr) {   // STRATA_LOOP_SUBERR: the error sums, printed before they go
-            for (auto it = g_lp_sub_blocks.begin(); it != g_lp_sub_blocks.end();) {
-                if (it->sums == lp_sube_) {
-                    loop_suberr_print(*it);
-                    it = g_lp_sub_blocks.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            cudaFree(lp_sube_);
-        }
-        if (lp_shid_ != nullptr) cudaFree(lp_shid_);
-        if (lp_shplan_ != nullptr) cudaFree(lp_shplan_);
-        if (lp_shout_ != nullptr) cudaFree(lp_shout_);
-        if (lp_slot_off_d_ != nullptr) cudaFree(lp_slot_off_d_);
         if (lp_rec_ != nullptr) cudaFree(lp_rec_);
         if (lp_reuse_ != nullptr) cudaFree(lp_reuse_);
         if (lp_enc_ != nullptr) cudaFree(lp_enc_);
@@ -1331,11 +1215,6 @@ Verifier::~Verifier() {
         lp_rec_ = nullptr;
         lp_reuse_ = nullptr;
         lp_enc_ = nullptr;
-        lp_sube_ = nullptr;
-        lp_shid_ = nullptr;
-        lp_shplan_ = nullptr;
-        lp_shout_ = nullptr;
-        lp_slot_off_d_ = nullptr;
     }
     for (auto& kv : stage_chains_)
         for (cudaEvent_t e : kv.second.owned) cudaEventDestroy(e);
@@ -1387,13 +1266,9 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_, h_stopid_, h_stopp_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
-    h_stopid_ = nullptr;
-    h_stopp_ = nullptr;
-    m_stopid_ = nullptr;
-    m_stopp_ = nullptr;
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -2334,45 +2209,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (cudaMemset(lp_enc_, 0, (size_t) max_t * 10 * sizeof(int32_t)) != cudaSuccess) (void) cudaGetLastError();
         }
         loop_pick_register(device_, lp_cnt_);
-        // STRATA_LOOP_SUBERR (types 4 and 6, opt-in): the stand-in shadow of the reused picks and the error sums.  A failed allocation
-        // leaves the measurement off (the loop itself is unchanged).
-        if (lp4 && loop_suberr_env()) {
-            const size_t capw = (size_t) max_t * 10;
-            const size_t plan_words = (size_t) (((4 + (capw + 1) + 2 * capw + 1) & ~1ull) + 4 * capw + 16);
-            const size_t sum_n = (size_t) cl * 3;
-            lp_shid_ = nullptr;
-            lp_shplan_ = nullptr;
-            lp_shout_ = nullptr;
-            lp_sube_ = nullptr;
-            lp_slot_off_d_ = nullptr;
-            // the shadow plan's slot offsets: the host table as the host plan reads it (sized arenas); null: slot * blob (uniform arenas)
-            const bool sized_slots = hits.slot_off != nullptr && hits.n_slots > 0;
-            if (cudaMalloc((void**) &lp_shid_, capw * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc((void**) &lp_shplan_, plan_words * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc((void**) &lp_shout_, capw * (size_t) g.n_embd * sizeof(float)) != cudaSuccess ||
-                cudaMalloc((void**) &lp_sube_, sum_n * sizeof(double)) != cudaSuccess ||
-                (sized_slots && (cudaMalloc((void**) &lp_slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) != cudaSuccess ||
-                                 cudaMemcpy(lp_slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
-                                            cudaMemcpyHostToDevice) != cudaSuccess))) {
-                (void) cudaGetLastError();
-                if (lp_shid_ != nullptr) cudaFree(lp_shid_);
-                if (lp_shplan_ != nullptr) cudaFree(lp_shplan_);
-                if (lp_shout_ != nullptr) cudaFree(lp_shout_);
-                if (lp_sube_ != nullptr) cudaFree(lp_sube_);
-                if (lp_slot_off_d_ != nullptr) cudaFree(lp_slot_off_d_);
-                lp_shid_ = nullptr;
-                lp_shplan_ = nullptr;
-                lp_shout_ = nullptr;
-                lp_sube_ = nullptr;
-                lp_slot_off_d_ = nullptr;
-                std::fprintf(stderr, "strata loop suberr: the measurement buffers could not be allocated (off)\n");
-            } else {
-                (void) cudaMemset(lp_sube_, 0, sum_n * sizeof(double));
-                (void) cudaMemset(lp_shid_, 0xff, capw * sizeof(int32_t));   // -1: no stand-in (every entry is written before it is read; this is a guard)
-                (void) cudaMemset(lp_shplan_, 0, plan_words * sizeof(int32_t));
-                loop_suberr_register(device_, lp_sube_, (int) cl);
-            }
-        }
     }
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
@@ -2472,20 +2308,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 const int mode = gv != nullptr ? std::atoi(gv) : (bonus > 0.0f ? 2 : 0);
                 strata::kernels::route_group_set(li.labels_dev, mode, bonus);
             }
-        }
-    }
-    // STRATA_LOOP_STOPP (opt-in, measurement only): the stop ids and the per-row stop probabilities, mapped (read after the window's sync)
-    stopp_on_ = false;
-    if (loop_stopp_env()) {
-        if (mapped(16 * 4, (void**) &h_stopid_, (void**) &m_stopid_) && mapped(T * 4, (void**) &h_stopp_, (void**) &m_stopp_)) {
-            stopp_on_ = true;
-            static const bool reg = [] {
-                std::atexit(loop_stopp_report);
-                return true;
-            }();
-            (void) reg;
-        } else {
-            std::fprintf(stderr, "strata loop stopp: the mapped buffers could not be allocated (off)\n");
         }
     }
     // ---- mapped staging
@@ -4619,37 +4441,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::loop_reuse_restore(parts_out, nullptr, lp_reuse_ + lr4 * lp_rows_ * 10, rc4, (int) n, (int) tb, (int) N, nullptr,
                                                     cs);
         }
-        // STRATA_LOOP_SUBERR (measurement only; off = lp_sube_ null): a reused real pick's stand-in, the resident expert the rule would take
-        // for it, run on this group's activations (its own plan, one group per entry) and compared with the pass-1 output that the restore
-        // above wrote.  Both are weighted by the combine's routing weight.  The stand-in experts are resident, so no PCIe or host work.
-        if (lp_sube_ != nullptr && loop_on && pass > 0 && strata::kernels::loop_keeps(lp_type) && l >= loop_adapter().core_start &&
-            l < loop_adapter().core_end && K == 10 && n * 10 <= 128 && hits_.d_res != nullptr && hits_.cache_base != nullptr &&
-            hits_.n_slots > 0 && (hits_.slot_off == nullptr || lp_slot_off_d_ != nullptr) &&   // sized arena: its offsets on the device, or not measured
-            !latent_ && strata::kernels::cpu::expert_layout().native) {   // (latent experts run at the latent width: not measured)
-            const int64_t lrs = l - loop_adapter().core_start;
-            const int32_t* lres = hits_.d_res + l * g.n_expert;
-            const int n_el = (int) n * 10;
-            const int64_t capx = (int64_t) max_t_ * K;
-            // the stand-ins' slots index the arena through the table the host plan uses (lp_slot_off_d_; null: slot * blob)
-            strata::kernels::loop_suberr_pick(ids_ + (size_t) tb * K, lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * 10,
-                                              logits_ + (size_t) tb * g.n_expert, lres, (int) g.n_expert, (int) hits_.n_slots, n_el, lp_shid_,
-                                              cs);
-            strata::kernels::loop_suberr_plan(lp_shid_, lres, hits_.cache_base, lp_slot_off_d_, (long long) hits_.blob, (int) hits_.n_slots, n_el,
-                                              (int) K, lp_shplan_, (long long) capx, cs);
-            const auto& fs = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
-            const NativeExpertLayout Ls = native_expert_layout(fs.gu_type, fs.d_type, fs.n_embd, fs.n_ff);
-            const int32_t* sp = lp_shplan_;   // the plan's layout: counts | start | dst | tok | pad | ptr (as the group's plan)
-            const int64_t ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-            const int32_t* s_start = sp + 4;
-            const int32_t* s_dst = s_start + capx + 1;
-            const int32_t* s_tok = s_dst + capx;
-            const unsigned long long* s_ptr = (const unsigned long long*) (sp + ptr_off);
-            native_expert_grouped(Ls, s_ptr, s_start, sp, s_dst, s_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
-                                  lp_shout_ + (size_t) tb * K * N, cs, 0);
-            strata::kernels::loop_suberr(lp_shout_ + (size_t) tb * K * N, lp_rec_ + (size_t) lrs * lp_rows_ * 10 * N,
-                                         lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * 10, w_ + (size_t) tb * K, lp_shid_, n_el, (int) tb,
-                                         (int) N, lp_sube_ + lrs * 3, cs);
-        }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
         if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4912,8 +4703,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             sp.temperature = 0.0f;
             sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
         }
-        // STRATA_LOOP_STOPP (opt-in): each row's probability of the stop ids, into the mapped buffer (no extra sync)
-        if (stopp_on_) loop_stopp_rows(head_logits_, (int) n_vocab_, T, m_stopid_, m_stopp_, cs);
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         // STRATA_ROUTE_BUDGET_DYN: each row's top-1 minus top-2 raw logit (read by route_budget_after, after the window's sync)
@@ -5397,7 +5186,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
-    stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
     cyc_entered_ = false;
@@ -5755,7 +5543,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    stopp_window(T, tokens, out);   // STRATA_LOOP_STOPP (no-op when off)
     note_nonfinite(T, nullptr);
     if (dtr_ != nullptr) draft_trace_write(T, tokens, pos0, out);   // STRATA_DRAFT_TRACE (measurement)
     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
@@ -8322,7 +8109,6 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     if (lb_ == 0) router_trace_tokens(tokens, T);   // STRATA_ROUTER_TRACE (measurement)
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
@@ -8493,7 +8279,6 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     }
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    if (out != nullptr) stopp_window(T, last_tokens_, out);   // STRATA_LOOP_STOPP (no-op when off)
     note_nonfinite(T, nullptr);
     if (dtr_ != nullptr && T == last_t_)   // STRATA_DRAFT_TRACE (measurement): the window pl_launch staged
         draft_trace_write(T, last_tokens_, last_pos0_, h_out_);

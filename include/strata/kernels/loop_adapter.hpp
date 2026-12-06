@@ -104,25 +104,12 @@ const LoopAdapter& loop_adapter();
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-/// `safetensors_path == "own"` loads no file: the core [16, 32) runs with no LoRAs and only a few learned scalars per
-/// pass (identity at init, see loop_own_set).
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
 bool loop_adapter_replicate(std::string& err);
-
-/// True when the loaded loop adapter is the own mode (`--loop-adapter own`, no file).
-bool loop_own();
-
-/// Set one own scalar on the current CUDA device: `pass_idx` 0..T-2; `slot` 0 = entry gate, 1 + 2*i = delta_kappa and
-/// 2 + 2*i = mixer scale of core step i.  Returns false if not own mode or out of range.
-bool loop_own_set(int pass_idx, int slot, float v);
-
-/// Device pointer to the own scalars of the current CUDA device, `[T-1][1 + 2*core_len]` FP32 (layout as loop_own_set).
-/// `n_floats` (nullable) gets the element count.  nullptr if not own mode.
-float* loop_own_params(int* n_floats);
 
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
@@ -276,22 +263,5 @@ void loop_reuse_save(const float* parts, const int32_t* slot, const float* row_s
 /// (nullable, prompt only): the per-row scale the combine applies; a restored row gets scale 1 (the saved value is the combine's input).
 void loop_reuse_restore(float* parts, const int32_t* slot, const int32_t* reuse, const uint16_t* rec, int n_tok, int row_base, int ncols,
                         float* row_sd, void* stream);
-
-// ---- STRATA_LOOP_SUBERR (measurement only, opt-in): how good the stand-in would have been for a reused real pick ----
-// n_el = n_tok * 10 entries (entry t * 10 + r).  loop_suberr_pick: shadow[e] = the best resident expert by logit that is not one of the
-// row's picks (ids = the row's final picks), or -1 where reuse[e] < 0; a candidate needs a slot in [0, n_slots) (the slot's offset is
-// slot_off[slot] or slot * blob).  loop_suberr_plan: a one-group-per-entry plan of those experts (pl in the layout of resident_plan;
-// capx = the plan's entry capacity; slot_off as in the host plan, null: slot * blob).  loop_suberr: acc[0] += sum (w (shadow - real))^2, acc[1] +=
-// sum (w real)^2 over the reused entries (real = the rec of the reused rank, fp16), acc[2] += the entry count.  n_el <= 128.
-void loop_suberr_pick(const int32_t* ids, const int32_t* reuse, const float* logits, const int32_t* res, int n_expert, int n_slots, int n_el,
-                      int32_t* shadow, void* stream);
-void loop_suberr_plan(const int32_t* shadow, const int32_t* res, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
-                      int n_slots, int n_el, int k, int32_t* pl, long long capx, void* stream);
-void loop_suberr(const float* shadow, const uint16_t* rec, const int32_t* reuse, const float* w, const int32_t* shadow_id, int n_el,
-                 int row_base, int ncols, double* acc, void* stream);
-
-// ---- STRATA_LOOP_STOPP (measurement only, opt-in): the softmax probability of the stop ids, per row ----
-// logits [T][n_vocab] fp32 (device).  ids: device int32, ids[0] = count (0..8), ids[1..] = the stop ids.  out[T] = sum of softmax over the ids.
-void loop_stopp_rows(const float* logits, int n_vocab, int T, const int32_t* ids, float* out, void* stream);
 
 }  // namespace strata::kernels

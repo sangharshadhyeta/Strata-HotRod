@@ -709,24 +709,6 @@ private:
     uint16_t* lp_rec_ = nullptr;
     int32_t* lp_reuse_ = nullptr;
     int32_t* lp_enc_ = nullptr;
-    // STRATA_LOOP_SUBERR (type 4/6, measurement only; null when off): the stand-in shadow of each reused pick - its expert [rows][10] (-1: none),
-    // its plan (pl layout), its expert output [rows][10][N] (fp32) - and the error sums [core_len][3] (double: sum diff^2, sum real^2, count).
-    int32_t* lp_shid_ = nullptr;
-    int32_t* lp_shplan_ = nullptr;
-    float* lp_shout_ = nullptr;
-    double* lp_sube_ = nullptr;
-    // device copy of VerifyHits::slot_off for the shadow plan (sized arenas): slot_off_d_ is uploaded only for the all-resident / device
-    // plans, so the shadow plan cannot read it.  Null with slot_off null (the plan uses slot * blob, as the host plan does).
-    unsigned long long* lp_slot_off_d_ = nullptr;
-    // STRATA_LOOP_STOPP (opt-in, measurement only; null when off): the stop ids (mapped host memory: [0] count, [1..8] ids, written before
-    // each window) and the probability of the stop ids per row of the window (mapped: written by the window graph, read after its sync).
-    int32_t* h_stopid_ = nullptr;
-    int32_t* m_stopid_ = nullptr;
-    float* h_stopp_ = nullptr;
-    float* m_stopp_ = nullptr;
-    bool stopp_on_ = false;
-    void stopp_prepare();                                       ///< host: the stop ids into the mapped buffer (before a window)
-    void stopp_window(int T, const int32_t* tokens, const int32_t* out);   ///< host: after a window's sync, record its emitted rows
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every
@@ -1058,8 +1040,5 @@ private:
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
-
-/// The stop ids the engine ends requests on (the generate options' eos_ids); STRATA_LOOP_STOPP reads them.  Process-wide.
-void verify_set_loop_stop_ids(const std::vector<int64_t>& ids);
 
 }  // namespace strata::core
