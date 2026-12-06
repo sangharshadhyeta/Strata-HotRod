@@ -759,6 +759,9 @@ void layer_live_persist(const std::string& path, int n_layers);
 /// The verifier's host-mapped router weights of the window slice about to be served ([n_tok * k], indexed like the ids); null when not set.  Thread-local: set just before the
 /// pool call and cleared after it.
 void expert_dispatch_set_weights(const float* w);
+/// --loop-adapter: does the next callback's step count toward the per-layer slot layout (verify sets it beside the weights)?
+/// True unless set otherwise, so without the loop every call counts.
+void expert_dispatch_set_counting(bool counts);
 /// STRATA_ROUTER_TRACE (measurement only): the window's token ids, written as their own record before the window's layer-0 record
 /// (tools/predictor/trace_reader.py pairs them in order and checks the row count).  The verifier calls it as it launches a window;
 /// a no-op when the trace is off.

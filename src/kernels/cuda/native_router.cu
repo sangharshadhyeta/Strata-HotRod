@@ -2053,6 +2053,7 @@ struct LaBatch {
     int L, H, lo, n, Nd, Nsd, Nset, timing;
     float exact_w;               // STRATA_LA_EXACT_W: the weight of a true pick below the stand-in floor in the loss (1: as the rest)
     const uint8_t* mask;         // [L][512]: the route mask's base (route_mask_layer(0, 512)); nullptr: no mask, or another GPU's
+    const int* pair_ok;          // [Nsd]: 1 = the (s,d) pair is learned and scored this window (0: it crosses a pass boundary under the loop)
 };
 // the true rank of each expert (ties by index) and the true 32nd logit: grid (n, L), a thread per expert
 __global__ void la_b_rank_k(LaBatch a) {
@@ -2074,6 +2075,7 @@ __global__ void la_b_score_k(LaBatch a) {
     const int t = blockIdx.x, sd = blockIdx.y, c = blockIdx.z, e = threadIdx.x;
     const int s = sd / a.Nd, m = s + a.dist[sd % a.Nd];
     if (m >= a.L) return;
+    if (!a.pair_ok[sd]) return;   // a pair that crosses a pass boundary (the loop adapter): not scored
     if (c > 0 && !a.live[sd * kLaSlots + c]) return;
     const size_t row = (size_t) m * kLaTok + t;
     if (a.rk[row * kLaE + e] >= a.lo || a.res[(size_t) m * kLaE + e] >= 0) return;
@@ -2099,7 +2101,7 @@ __global__ void la_b_prep_k(LaBatch a) {   // grid ceil(Nset / 64), block 64
     if (z >= a.Nset) return;
     const int sd = z / kLaNSlots, c = z % kLaNSlots + 1;
     const int s = sd / a.Nd;
-    int ok = s + a.dist[sd % a.Nd] < a.L && a.live[sd * kLaSlots + c];
+    int ok = s + a.dist[sd % a.Nd] < a.L && a.live[sd * kLaSlots + c] && a.pair_ok[sd];
     if (a.frozen[sd]) {   // the frozen leader alone, in its cadence's windows (STRATA_LA_CADENCE=0: every 4th batch)
         const bool due = a.cad_on ? la_cadence::trains_at(a.cad[sd].due, a.win) : la_cadence::legacy_trains(a.tick[sd]);
         if (a.lead[sd] != c || !due) ok = 0;
@@ -2190,6 +2192,7 @@ __global__ void la_b_mark_k(unsigned long long* kst, unsigned long long* kacc, i
 __device__ __forceinline__ void la_decide_one(const LaBatch& a, int sd, int w, int& mn, int& any) {
     unsigned long long* c = a.cnt + (size_t) sd * kLaCnt;
     a.reset[sd] = 0;
+    if (!a.pair_ok[sd]) return;   // a pair that crosses a pass boundary (the loop adapter): no leader, cadence or gate change
     a.tick[sd] += 1;
     const int s = sd / a.Nd, dd = sd % a.Nd;
     const bool was_frozen = a.frozen[sd] != 0;
@@ -2360,6 +2363,9 @@ struct LaLearn {
     int* lead = nullptr;         // [Nsd]
     int* frozen = nullptr;       // [Nsd]
     int* reset = nullptr;        // [Nsd]
+    int* pair_ok = nullptr;      // [Nsd]: 1 = the pair is learned this window (la_learn_set_pair_ok; all 1 unless the loop adapter sets some 0)
+    float* u_scr = nullptr;      // [kLaTok][kLaRows]: one pair's projections for a forward that does not train (la_learn_forward_scratch_at)
+    float* pred_scr = nullptr;   // [kLaSlots][kLaTok][kLaE]: the same, the slots' logits
     unsigned long long* cnt = nullptr;   // [Nsd][kLaCnt]
     unsigned long long* st = nullptr;    // [3]
     unsigned long long* tot_ns = nullptr;
@@ -2429,6 +2435,9 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     dalloc((void**) &s->lead, (size_t) s->Nsd * sizeof(int));
     dalloc((void**) &s->frozen, (size_t) s->Nsd * sizeof(int));
     dalloc((void**) &s->reset, (size_t) s->Nsd * sizeof(int));
+    dalloc((void**) &s->pair_ok, (size_t) s->Nsd * sizeof(int));
+    dalloc((void**) &s->u_scr, (size_t) kLaTok * kLaRows * sizeof(float));
+    dalloc((void**) &s->pred_scr, (size_t) kLaSlots * kLaTok * kLaE * sizeof(float));
     dalloc((void**) &s->cnt, (size_t) s->Nsd * kLaCnt * sizeof(unsigned long long));
     dalloc((void**) &s->st, 3 * sizeof(unsigned long long));
     dalloc((void**) &s->tot_ns, sizeof(unsigned long long));
@@ -2465,7 +2474,8 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         }
         cudaFree(s->x); cudaFree(s->u); cudaFree(s->pred); cudaFree(s->lab); cudaFree(s->rk); cudaFree(s->thr); cudaFree(s->g);
         cudaFree(s->du); cudaFree(s->act); cudaFree(s->tstep); cudaFree(s->steps); cudaFree(s->tick); cudaFree(s->live);
-        cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->cnt); cudaFree(s->st); cudaFree(s->tot_ns);
+        cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->pair_ok); cudaFree(s->u_scr); cudaFree(s->pred_scr);
+        cudaFree(s->cnt); cudaFree(s->st); cudaFree(s->tot_ns);
         cudaFree(s->wait_ns); cudaFree(s->nwin); cudaFree(s->rinfo); cudaFree(s->kst); cudaFree(s->kacc);
         cudaFree(s->cad); cudaFree(s->ntrain);
         if (s->gate_min_h != nullptr) cudaFreeHost(s->gate_min_h);
@@ -2486,6 +2496,8 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     }
     std::vector<int> live((size_t) s->Nsd * kLaSlots, 1);
     cudaMemcpy(s->live, live.data(), live.size() * sizeof(int), cudaMemcpyHostToDevice);
+    const std::vector<int> pair_ok((size_t) s->Nsd, 1);   // every pair learned, as without the loop adapter
+    cudaMemcpy(s->pair_ok, pair_ok.data(), pair_ok.size() * sizeof(int), cudaMemcpyHostToDevice);
     s->logged.assign((size_t) s->Nsd, 0);
     char buf[160];
     std::snprintf(buf, sizeof buf, "%lld layers, %zu MiB of VRAM%s", (long long) L, s->bytes >> 20, timing ? ", timing on" : "");
@@ -2533,6 +2545,41 @@ void la_learn_forward_at(int64_t l, int dist, const float* x, int n, void* strea
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+// the looped adapter's later passes: the same forward (the same leader's correction on the route) for a pair whose training buffers
+// belong to pass 0 - it writes its projections into the scratch and saves no input, so the window's training data is not overwritten
+void la_learn_forward_scratch_at(int64_t l, int dist, const float* x, int n, void* stream, float* route) {
+    if (!la_learn_active() || n < 1 || n > kLaTok || la_dist_index(dist) < 0 || route == nullptr) return;
+    LaLearn& s = *g_la;
+    const int sd = (int) l * kLaNd + la_dist_index(dist);
+    LaFwdArgs a{};
+    a.x = x;
+    a.xsave = nullptr;
+    a.u = s.u_scr;
+    a.pred = s.pred_scr;
+    a.route = route;
+    a.lead = s.lead + sd;
+    a.n = n;
+    a.H = s.H;
+    for (int c = 1; c < kLaSlots; ++c) {
+        a.A[c] = s.A[c] + (size_t) sd * la_rank(c) * s.H;
+        a.B[c] = s.B[c] + (size_t) sd * kLaE * la_rank(c);
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    la_fwd_u_k<<<kLaRows, 256, 0, cs>>>(a);
+    la_fwd_pred_k<<<(n * kLaE + 255) / 256, 256, 0, cs>>>(a);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+// the looped adapter: which (layer, dist) pairs train and score this window (pair_ok[layer * kLaNd + dist index]; the learner's
+// own index, la_learn_dist_index).  Without it every pair is 1.
+bool la_learn_set_pair_ok(const int* ok, int n) {
+    if (!la_learn_active() || ok == nullptr || n != g_la->Nsd) return false;
+    return cudaMemcpy(g_la->pair_ok, ok, (size_t) n * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
+}
+int la_learn_num_dists() { return kLaNd; }
+int la_learn_dist_index(int dist) { return la_dist_index(dist); }
 
 // SPEC-router-fuse step 2: the label slab of layer l (rows 0..n-1 of this window), for the post-routing kernel's label copy; nullptr when off.
 float* la_learn_label_dev(int64_t l, int n) {
@@ -2620,7 +2667,7 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
     a.rk = s.rk; a.thr = s.thr; a.mask = mask; a.g = s.g; a.du = s.du; a.act = s.act; a.tstep = s.tstep;
     a.steps = s.steps; a.live = s.live; a.lead = s.lead; a.frozen = s.frozen; a.reset = s.reset; a.tick = s.tick;
     a.cnt = s.cnt; a.st = s.st; a.tot_ns = s.tot_ns; a.wait_ns = s.wait_ns; a.nwin = s.nwin;
-    a.rinfo = s.rinfo; a.kst = s.kst; a.kacc = s.kacc;
+    a.rinfo = s.rinfo; a.kst = s.kst; a.kacc = s.kacc; a.pair_ok = s.pair_ok;
     a.cad = s.cad; a.ntrain = s.ntrain; a.gate_min = s.gate_min_d; a.gate_done = s.gate_min_d + 1; a.cad_on = s.cad_on ? 1 : 0; a.win = win;
     for (int i = 0; i < Nd; ++i) a.dist[i] = dist[i];
     a.L = s.L; a.H = s.H; a.lo = s.lo; a.n = n; a.Nd = Nd; a.Nsd = s.Nsd; a.Nset = s.Nset; a.timing = s.timing ? 1 : 0;

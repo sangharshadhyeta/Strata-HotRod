@@ -39,6 +39,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -46,6 +47,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -1027,7 +1029,9 @@ void Verifier::stage_prepare(int key, int64_t n_layers) {
     c.used = 0;
     c.marks.clear();
     c.shared.clear();
-    const size_t need = (size_t) n_layers * 2 * kStagePerLayer + 8;   // two token groups at most, plus the window's ends
+    // (a looped window runs up to n_layers * T steps: the core's layers once per pass; without the adapter T is 1)
+    const size_t passes = strata::kernels::loop_adapter().loaded() ? (size_t) strata::kernels::loop_adapter().num_passes : 1;
+    const size_t need = (size_t) n_layers * passes * 2 * kStagePerLayer + 8;   // two token groups at most, plus the window's ends
     c.owned.reserve(need);
     for (size_t i = 0; i < need; ++i) {
         cudaEvent_t e = nullptr;
@@ -1137,6 +1141,12 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
+    for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
+        if ((int) v == cyc_loaded_) continue;
+        for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
+            for (auto& e : *tab)
+                if (e) cudaGraphExecDestroy(e);
+    }
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -1985,6 +1995,8 @@ std::string Verifier::standin_learn_report() {
     return out;
 }
 
+static void la_loop_set_pairs(int64_t n_layers, int64_t qsa_interval);   // (defined with loop_slot_counting_on, below)
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -2033,6 +2045,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::string lm;
         const bool ok = strata::kernels::la_learn_alloc(g.n_layers, g.n_embd, route_resident_cfg().lo, la_learn_timing_on(), lm);
         std::fprintf(stderr, "strata verify: STRATA_LA_LEARN: %s%s\n", ok ? "on, " : "NOT on: ", lm.c_str());
+        if (ok && strata::kernels::loop_adapter().loaded()) la_loop_set_pairs(g.n_layers, g.qsa_interval);   // --loop-adapter: pairs across passes do not learn
     }
     // STRATA_LA_TAIL_READ=1: its stand-in counter (the same rule: allocated before any graph capture)
     if (strata::core::la_tail_read_level() != 0 && strata::kernels::route_pred_active())
@@ -2121,6 +2134,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
+    if (cyclic()) {
+        bool ok_c = !cyc_visits_.empty() && cyc_out_.size() == cyc_visits_.size();
+        for (size_t j = 0; ok_c && j < cyc_visits_.size(); ++j) {
+            const auto& v = cyc_visits_[j];
+            ok_c = !v.steps.empty() && (v.embed || hand_in_ != nullptr) && (v.head || cyc_out_[j] != nullptr);
+            for (const auto& s : v.steps) ok_c = ok_c && s.layer >= lb_ && s.layer < le_;
+        }
+        if (!ok_c) { err = "verify: the cyclic split's visits or their hand-off buffers are wrong"; return false; }
+    }
+    sched_ = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -2134,7 +2157,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval));
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
@@ -2144,6 +2168,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {
         const auto& lay0 = strata::kernels::cpu::expert_layout();
         latent_ = lay0.native && lay0.latent;
+        // --loop-adapter: refused at start, not skipped - the latent tail's per-window sequence is per layer, not per step
+        if (latent_ && strata::kernels::loop_adapter().loaded()) {
+            err = "verify: this pack's experts are latent: --loop-adapter does not run with latent experts yet";
+            return false;
+        }
         if (latent_) {
             const strata::core::LatentShared& li = strata::core::latent_shared_info();
             if (strata::core::latent_shared_d() == nullptr || strata::core::latent_shared_u() == nullptr || li.labels_dev == nullptr ||
@@ -2195,15 +2224,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: mapped latent staging allocation failed";
         return false;
     }
-    if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
-        if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
+    if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (step, group)
+        const size_t bal_n = std::max<size_t>((size_t) g.n_layers,
+                                              strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_).size());
+        if (!mapped(bal_n * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
             err = "verify: mapped balance stamps allocation failed";
             return false;
         }
-        bal_p_.assign((size_t) g.n_layers * 2, 0.0);
-        bal_nc_.assign((size_t) g.n_layers * 2, 0);
-        bal_np_.assign((size_t) g.n_layers * 2, 0);
-        bal_ok_.assign((size_t) g.n_layers * 2, 0);
+        bal_p_.assign(bal_n * 2, 0.0);
+        bal_nc_.assign(bal_n * 2, 0);
+        bal_np_.assign(bal_n * 2, 0);
+        bal_ok_.assign(bal_n * 2, 0);
         bal_->on = true;
     }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
@@ -2236,6 +2267,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+        if (strata::kernels::loop_adapter().loaded()) {
+            R_anchor_ = b.take<float>(T * HC * N);
+            R_mprev_ = b.take<float>(T * HC * N);
+            R_m0_ = b.take<float>(T * HC * N);
+            ab_alpha_ = b.take<float>(T * HV);
+            ab_beta_ = b.take<float>(T * HV);
+        }
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
@@ -2594,6 +2632,56 @@ bool Verifier::window_self_commits(int T) const {
     return T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();
 }
 
+// --loop-adapter: the learner's (layer, dist) pairs that learn in a window.  A pair learns when its source and its target are both on
+// pass 0 and every step between them is too: then the source's saved input and the target's label are this window's pass-0 ones,
+// and the target is the physical layer `dist` on.  A pair that crosses a pass boundary (a core layer's next visit is on a later
+// pass) does not learn: its pair_ok is 0 (native_router.cu skips it in scoring, training and the decision).
+static void la_loop_set_pairs(int64_t n_layers, int64_t qsa_interval) {
+    const auto plan = strata::kernels::build_loop_schedule(n_layers, qsa_interval, 0, n_layers);
+    const int nd = strata::kernels::la_learn_num_dists();
+    static constexpr int kDists[3] = {1, 2, 4};   // the learner's distances (native_router.cu kLaDist)
+    std::vector<int> ok((size_t) n_layers * (size_t) nd, 0);
+    for (size_t k = 0; k < plan.size(); ++k) {
+        if (plan[k].pass != 0) continue;
+        for (int dist : kDists) {
+            const int di = strata::kernels::la_learn_dist_index(dist);
+            if (di < 0 || di >= nd) continue;
+            const size_t t = k + (size_t) dist;
+            if (t >= plan.size() || plan[t].layer != plan[k].layer + dist) continue;
+            bool same_pass = true;
+            for (size_t j = k + 1; j <= t && same_pass; ++j) same_pass = plan[j].pass == 0;
+            if (same_pass) ok[(size_t) plan[k].layer * (size_t) nd + (size_t) di] = 1;
+        }
+    }
+    strata::kernels::la_learn_set_pair_ok(ok.data(), (int) ok.size());
+}
+
+bool loop_slot_counting_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_LOOP_SLOTS"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+bool loop_counts_step(int pass) {
+    return !strata::kernels::loop_adapter().loaded() || pass == 0 || loop_slot_counting_on();
+}
+
+void Verifier::cyc_select(int visit) {
+    if (visit == cyc_loaded_ || visit < 0 || visit >= (int) cyc_graphs_.size()) return;
+    CycGraphs& out = cyc_graphs_[(size_t) cyc_loaded_];
+    std::memcpy(out.exec, exec_, sizeof exec_);
+    std::memcpy(out.exec_nr, exec_nr_, sizeof exec_nr_);
+    const CycGraphs& in = cyc_graphs_[(size_t) visit];
+    std::memcpy(exec_, in.exec, sizeof exec_);
+    std::memcpy(exec_nr_, in.exec_nr, sizeof exec_nr_);
+    cyc_loaded_ = visit;
+}
+
+std::vector<strata::kernels::LoopStep> Verifier::cyc_owner_steps() const {
+    std::vector<strata::kernels::LoopStep> all;
+    for (const auto& v : cyc_visits_) all.insert(all.end(), v.steps.begin(), v.steps.end());
+    return all;
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -2655,7 +2743,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool self_commit = window_self_commits(T);
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
-    const int side_mixer_mode = g_side_mixer();
+    const int side_mixer_mode = loop_adapter().loaded() ? 0 : g_side_mixer();
     const bool side_mixer = side_mixer_mode >= 1;
     const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
@@ -2725,13 +2813,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = Verifier::handoff_floats(g);
-    if (lb_ > 0) {
+    const bool cyc = cyclic() && !batch_rec_;
+    const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+    if (cyc ? !cvis->embed : lb_ > 0) {
         const float* hin = hand_in_ + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
-        if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
+        // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
+        if (cyc && cvis->mprev_in == 1)
+            cudaMemcpyAsync(R_mprev_, R_, (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        else if (cyc && cvis->mprev_in == 2)
+            copy_from_mapped(R_mprev_, hin + (size_t) T * HB, (int64_t) T * HC * N, cs);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
@@ -2751,15 +2847,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
 
-    // per-layer state indices (GDN and QSA layers are numbered separately)
-    std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
-    {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
-            else gdn_idx[(size_t) l] = gi++;
-        }
-    }
+    // execution schedule (0..n_layers-1 when the loop adapter is off; expands the core passes when on): each step's
+    // state ordinals (gdn_slot / qsa_slot) are the layer's own, as the old per-layer index tables were
+    const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const bool loop_on = loop_adapter().loaded();
 
     // STRATA_LOOKAHEAD_GPU_STREAM: set once this window has recorded a look-ahead node on la_cs_ (the join and the wait below)
     bool la_stream_used = false;
@@ -2770,6 +2861,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* wr = LayerView(wt, l).get("ffn_gate_inp.weight");
         la_all_gates = wr != nullptr && wr->kind == WeightKind::Bf16InF32;
     }
+    // (under the loop adapter the pairs that cross a pass boundary are not learned: la_loop_set_pairs; the later passes forward into scratch)
     const bool la_learn_win = la_learn_env_on() && la_all_gates && strata::kernels::la_learn_active() && G == 1 && !batch_rec_ &&
                               T <= 8 && lb_ == 0 && le_ == g.n_layers && NE == 512 && K == 10 && hits_.d_res != nullptr &&
                               native_router_enabled() && strata::kernels::route_pred_active() &&
@@ -2778,10 +2870,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // of the single-request graph, whose learner nodes would then run without their training batch: 24 Oct review)
     if (T >= 0 && T < 9 && !batch_rec_) la_win_[T] = la_learn_win;
 
-    // ---------------------------------------------------------------- pre(l, group): up to the ring
-    auto pre = [&](int64_t l, int grp) -> bool {
+    // ---------------------------------------------------------------- pre(sidx, group): up to the ring
+    auto pre = [&](size_t sidx, int grp) -> bool {
+        const LoopStep& stp = loop_plan[sidx];
+        const int64_t l = stp.layer;
+        const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
+        if (stp.save_anchor_before) {
+            cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs);
+        }
+        if (stp.run_workspace_entry) {
+            loop_workspace_entry(R_anchor_ + (size_t) tb * HC * N, R_mprev_ + (size_t) tb * HC * N, Rt(tb),
+                                 pass - 1, n, cs);
+        }
+        if (stp.run_cross_pass_mixer) {
+            loop_cross_pass_mixer(Rt(tb), R_mprev_ + (size_t) tb * HC * N, Rt(tb), pass - 1, stp.core_step, n, cs);
+        }
         // the previous layer's look-ahead node reads mixed_ (its MoE input); this layer's gr_read_group writes mixed_ on cs.
         // One wait per layer, on grp 0: the latest record on la_cs_ is the previous layer's last group's node, and la_cs_ runs
         // in order, so it covers both groups.  The node was forked a whole post() earlier, so the wait is normally free.
@@ -2796,10 +2902,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
             if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
         }
-        // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
-        // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
-        if (l == 1 && ple_on) {
+        // the previous step's FFN write, folded into this step's first read (unless already materialized)
+        bool pending = loop_on
+                           ? (stp.pending_before && sidx > 0 && !cvec().covers(loop_plan[sidx - 1].layer))
+                           : (l > 0 && !cvec().covers(l - 1));
+        if (l == 1 && pass == 0 && ple_on) {
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
@@ -2972,14 +3079,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
-                const int64_t gi = gdn_idx[(size_t) l];
+                const int64_t gi = stp.gdn_slot;
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
+                // looped adapter: this layer's LoRA on the GDN projections (the side branches and the fused a/b path step aside)
+                const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
+                const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                                  loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+                const bool gdn_sidem = sidem && !has_gdn_l;
+                const bool gdn_side_proj = side_proj && !has_gdn_l;
+                const bool gdn_br = br && !has_gdn_l;
+                if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -2987,7 +3101,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
@@ -3003,7 +3117,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
-                if (br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
+                if (gdn_br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
                     fork(0);
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -3012,8 +3126,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;   // the side mixer computes the gates on its branch
+                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -3037,22 +3152,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
                 stamp(l, 3, grp);
-                if (br) {   // gate, beta and z, before the recurrence reads them
+                if (gdn_br) {   // gate, beta and z, before the recurrence reads them
                     join(0);
                     join(1);
                 } else {
-                if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                if (has_ab_l) {
+                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
+                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
+                    loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
+                    loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
+                    loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
+                                         (const float*) wdt->data, (const float*) wsa->data,
+                                         gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
+                } else if (!fuse_ab && !gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
                 stamp(l, 5, grp);
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
-                if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                if (gdn_sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                     err = "verify: the GDN gates' branch could not join";
                     return false;
                 }
@@ -3098,9 +3222,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
             } else {
                 // ======================= QSA =======================
-                const int64_t qi = qsa_idx[(size_t) l];
+                const int64_t qi = stp.qsa_slot;
+                // looped adapter: this layer's LoRA on the QSA projections
+                const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -3146,7 +3276,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
-                const bool qbr = br && qb;
+                const bool qbr = br && qb && !has_qsa_l;
                 if (qbr) {
                     fork(0);
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -3233,6 +3363,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                      (int) (NH * 2 * HD), n, ns);
+                    if (has_qsa_l)
+                        loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
+                                      LoopTarget::kQsaQ, n, ns);
                     if (qb) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -3283,6 +3416,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 7, grp);
                 mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (has_qsa_l) {
+                    loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                  LoopTarget::kQsaK, n, cs);
+                    loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                  LoopTarget::kQsaV, n, cs);
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -3467,6 +3606,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                if (has_qsa_l)
+                    loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
+                                  pass, l, LoopTarget::kQsaO, n, cs);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -3547,25 +3689,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 // STRATA_MTP_LA: in a learning window, the drafter's plain router on the source layer's input, then the learner's forward (once
                 // per window: this layer only, before the dists)
-                if (la_learn_win && l == mtp_src_ && mtp_gate_ != nullptr && strata::kernels::la_mtp_active()) {
+                if (la_learn_win && (!loop_on || pass == 0) && l == mtp_src_ && mtp_gate_ != nullptr && strata::kernels::la_mtp_active()) {
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, mtp_gate_, strata::kernels::la_mtp_route(), 512, N, 512, n, s);
                     strata::kernels::la_mtp_forward(mixed_ + tb * N, n, s);
                 }
                 // dist 4 (STRATA_LA_LEARN=1 only, after dists 1 and 2: the nearest deadline first in the warm loop); without the learner, dists 1 and 2
                 static constexpr int kLookDist[3] = {1, 2, 4};
                 const int n_look = la_learn_env_on() ? 3 : 2;
+                // the physical layer that runs `dist` steps after this one (-1: none).  Without the loop adapter that is the
+                // old l + dist; under it, the schedule's next steps (a core layer's next visit may be on a later pass)
+                int64_t tgt[3] = {-1, -1, -1};
+                for (int di = 0; di < 3; ++di) {
+                    const size_t d = (size_t) kLookDist[di];
+                    if (!loop_on) tgt[di] = l + (int64_t) d < g.n_layers ? l + (int64_t) d : -1;
+                    else tgt[di] = sidx + d < loop_plan.size() ? loop_plan[sidx + d].layer : -1;
+                }
                 // SPEC-router-fuse step 1 (STRATA_ROUTER_FUSE=0 or STRATA_ROUTER_FUSE_LA=0: off): the dists' router GEMVs in ONE launch
                 // (bf16_gemv_fp32_mmvf_multi3, each output bitwise its single call), the learner's forward per dist where it learns, then the
                 // post-GEMV chain of all dists in ONE launch (route_pred_select).  Off, when a predictor replaces dist 1's router (STRATA_LA_MODEL),
                 // or when the GEMV declines: the per-dist loop below, as before.
                 bool la_done = false;
-                if (la_fuse_la_on() && strata::kernels::route_pred_model_w(l + 1) == nullptr) {
+                if (la_fuse_la_on() && strata::kernels::route_pred_model_w(tgt[0]) == nullptr) {
                     const uint16_t* wgt[3] = {nullptr, nullptr, nullptr};
                     uint32_t live = 0;
                     for (int di = 0; di < n_look; ++di) {
-                        const int dist = kLookDist[di];
-                        if (l + dist >= g.n_layers) break;
-                        const LayerView vt(wt, l + dist);
+                        if (tgt[di] < 0) break;
+                        const LayerView vt(wt, tgt[di]);
                         const WeightRef* w_next = vt.get("ffn_gate_inp.weight");
                         if (w_next == nullptr || w_next->kind != WeightKind::Bf16InF32) continue;
                         wgt[di] = (const uint16_t*) w_next->data;
@@ -3575,9 +3724,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                                   NE, (int64_t) 8 * NE, N, NE, n, s)) {
                         for (int di = 0; di < n_look; ++di) {
                             if (((live >> di) & 1u) == 0u) continue;
-                            if (la_learn_win)
-                                strata::kernels::la_learn_forward_at(l, kLookDist[di], mixed_ + tb * N, n, s,
-                                                                     strata::kernels::route_pred_logits_at(strata::kernels::route_pred_slot(kLookDist[di])));
+                            if (la_learn_win) {
+                                // a later pass forwards into scratch (the same correction, no training input saved)
+                                float* const route_di = strata::kernels::route_pred_logits_at(strata::kernels::route_pred_slot(kLookDist[di]));
+                                if (pass == 0)
+                                    strata::kernels::la_learn_forward_at(l, kLookDist[di], mixed_ + tb * N, n, s, route_di);
+                                else
+                                    strata::kernels::la_learn_forward_scratch_at(l, kLookDist[di], mixed_ + tb * N, n, s, route_di);
+                            }
                         }
                         strata::kernels::RoutePredDist pd[3];
                         for (int di = 0; di < 3; ++di) {
@@ -3587,16 +3741,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int dist = kLookDist[di];
                             const int slot = strata::kernels::route_pred_slot(dist);
                             p.logits = strata::kernels::route_pred_logits_at(slot);
-                            p.ids = strata::kernels::route_pred_dev(l + dist, dist);
+                            p.ids = strata::kernels::route_pred_dev(tgt[di], dist);
                             p.w = strata::kernels::route_pred_weights_at(slot);
-                            p.layer = l + dist;
+                            p.layer = tgt[di];
                             if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
-                                p.mask = strata::kernels::route_mask_layer(l + dist, g.n_expert);
+                                p.mask = strata::kernels::route_mask_layer(tgt[di], g.n_expert);
                             const bool mres_on = mask_resident_on();
-                            p.mres = mres_on && hits_.d_res != nullptr ? hits_.d_res + (l + dist) * g.n_expert : nullptr;
-                            p.ring = mres_on ? strata::kernels::route_ring_layer(l + dist, g.n_expert) : nullptr;
-                            p.cheap = mres_on ? strata::kernels::route_cheap_layer(l + dist, g.n_expert) : nullptr;
-                            p.res = hits_.d_res != nullptr ? hits_.d_res + (l + dist) * g.n_expert : nullptr;
+                            p.mres = mres_on && hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr;
+                            p.ring = mres_on ? strata::kernels::route_ring_layer(tgt[di], g.n_expert) : nullptr;
+                            p.cheap = mres_on ? strata::kernels::route_cheap_layer(tgt[di], g.n_expert) : nullptr;
+                            p.res = hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr;
                             p.edge_on = la_edge_skip;
                             p.tail_on = la_tail_read;
                         }
@@ -3606,40 +3760,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 for (int di = 0; !la_done && di < n_look; ++di) {
                     const int dist = kLookDist[di];
-                    if (l + dist >= g.n_layers) break;
-                    const LayerView vt(wt, l + dist);
+                    if (tgt[di] < 0) break;
+                    const LayerView vt(wt, tgt[di]);
                     const WeightRef* w_next = vt.get("ffn_gate_inp.weight");
                     if (w_next == nullptr || w_next->kind != WeightKind::Bf16InF32) continue;
                     // STRATA_LA_MODEL: the next layer's guess from its trained predictor (on this layer's router input, as it was trained)
-                    const uint16_t* w_lam = dist == 1 ? strata::kernels::route_pred_model_w(l + 1) : nullptr;
+                    const uint16_t* w_lam = dist == 1 ? strata::kernels::route_pred_model_w(tgt[0]) : nullptr;
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, w_lam != nullptr ? w_lam : (const uint16_t*) w_next->data,
                                               strata::kernels::route_pred_logits(), NE, N, NE, n, s);
                     if (w_lam != nullptr)
-                        strata::kernels::route_pred_bias_add(strata::kernels::route_pred_logits(), strata::kernels::route_pred_model_b(l + 1), n, s);
+                        strata::kernels::route_pred_bias_add(strata::kernels::route_pred_logits(), strata::kernels::route_pred_model_b(tgt[0]), n, s);
                     // STRATA_LA_LEARN: the leader's slot of the learned correction replaces the guess; this window's input is kept for the training steps
-                    if (la_learn_win) strata::kernels::la_learn_forward(l, dist, mixed_ + tb * N, n, s);
-                    native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(l + dist, dist),
+                    if (la_learn_win) {   // (a later pass forwards into scratch: see the fused path above)
+                        if (pass == 0) strata::kernels::la_learn_forward(l, dist, mixed_ + tb * N, n, s);
+                        else strata::kernels::la_learn_forward_scratch_at(l, dist, mixed_ + tb * N, n, s, strata::kernels::route_pred_logits());
+                    }
+                    native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
                                               strata::kernels::route_pred_weights(), n, s);
                     // STRATA_MASK: the guesses follow the target layer's mask by the router's rule (no row_shift: a prefetch, not an output)
                     if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
-                        if (const uint8_t* mk = strata::kernels::route_mask_layer(l + dist, g.n_expert)) {
+                        if (const uint8_t* mk = strata::kernels::route_mask_layer(tgt[di], g.n_expert)) {
                             // STRATA_MASK_RESIDENT: the same residency tables of the target layer, so the guesses follow the router's new rule
                             const bool mres = mask_resident_on();
-                            strata::kernels::native_route_mask(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(l + dist, dist),
-                                                               strata::kernels::route_pred_weights(), mk, n, nullptr, s, nullptr, (int) (l + dist), 0,
-                                                               mres && hits_.d_res != nullptr ? hits_.d_res + (l + dist) * g.n_expert : nullptr,
-                                                               mres ? strata::kernels::route_ring_layer(l + dist, g.n_expert) : nullptr,
-                                                               mres ? strata::kernels::route_cheap_layer(l + dist, g.n_expert) : nullptr);
+                            strata::kernels::native_route_mask(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
+                                                               strata::kernels::route_pred_weights(), mk, n, nullptr, s, nullptr, (int) (tgt[di]), 0,
+                                                               mres && hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr,
+                                                               mres ? strata::kernels::route_ring_layer(tgt[di], g.n_expert) : nullptr,
+                                                               mres ? strata::kernels::route_cheap_layer(tgt[di], g.n_expert) : nullptr);
                         }
                     // STRATA_LA_EDGE_SKIP (decode windows: this node runs only for n <= 8): a predicted rank lo-1 pick that a resident
                     // stand-in within the edge would replace is not read ahead (its id becomes -1; route_pred_edge_skip)
                     if (la_edge_skip && hits_.d_res != nullptr)
-                        strata::kernels::route_pred_edge_skip(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(l + dist, dist),
-                                                              hits_.d_res + (l + dist) * g.n_expert, n, s);
+                        strata::kernels::route_pred_edge_skip(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
+                                                              hits_.d_res + (tgt[di]) * g.n_expert, n, s);
                     // STRATA_LA_TAIL_READ (opt-in): a predicted rank >= lo that the router would serve with a resident stand-in is not read
                     // (its id becomes -1).  The window's budgets are read on the device; under the open rule the kernel returns at once.
                     if (la_tail_read && hits_.d_res != nullptr)
-                        strata::kernels::route_pred_tail_read(hits_.d_res + (l + dist) * g.n_expert, strata::kernels::route_pred_dev(l + dist, dist), n, s,
+                        strata::kernels::route_pred_tail_read(hits_.d_res + (tgt[di]) * g.n_expert, strata::kernels::route_pred_dev(tgt[di], dist), n, s,
                                                               la_tail_read_v == 2 ? 1 : 0);
                 }
             } catch (const std::exception& e) { err = "verify look-ahead node: " + std::string(e.what()); return false; }
@@ -3657,9 +3814,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        // looped adapter: this pass's router gate LoRA is added to the logits before the top-k (the shared expert's gate row
+        // then stays in its own launch, below)
+        const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
+        const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && fused_router_experts(NE) && K == 10) {
+        if (has_gate_l && w_router != nullptr) {
+            try {
+                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                          NE, n, cs);
+                loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
+                              LoopTarget::kMoeGate, n, cs);
+                if (native_router_enabled() && fused_router_experts(NE) && K == 10)
+                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                else
+                    router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+            } catch (const std::exception& e) { err = "verify router (loop): " + std::string(e.what()); return false; }
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && fused_router_experts(NE) && K == 10) {
             try {
                 // STRATA_ROUTER_FUSED=1: the GEMV and the top-10 in one launch (native_router.cu).  Taken only without the _aux
                 // (STRATA_LFUSE shared-gate) row, which needs the GEMV launch of its own; n <= 4 rows (shared memory).
@@ -3702,9 +3873,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool own_mask_on = NE == 512 && K == 10 && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
         const bool own_res_on = route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr;
         const bool post_own = router_post_on() && NE == 512 && (own_mask_on || own_res_on);   // (NE != 512: the separate calls below)
-        float* const lab_dev = post_own && la_learn_win ? strata::kernels::la_learn_label_dev(l, n) : nullptr;
+        const bool label_pass = la_learn_win && (!loop_on || pass == 0);   // the labels of a core layer: pass 0 only (the later passes would overwrite them)
+        float* const lab_dev = post_own && label_pass ? strata::kernels::la_learn_label_dev(l, n) : nullptr;
         // STRATA_LA_LEARN: this layer's router logits are the label of this window's batch (copied here; the batch runs after the window)
-        if (la_learn_win && lab_dev == nullptr) {
+        if (label_pass && lab_dev == nullptr) {
             try {
                 strata::kernels::la_learn_label(l, logits_ + tb * NE, n, cs);
             } catch (const std::exception& e) { err = "verify look-ahead learner: " + std::string(e.what()); return false; }
@@ -3731,8 +3903,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 pa.row_shift = n <= 8 && row_shift_ != nullptr ? row_shift_ + tb : nullptr;
                 pa.res = own_res_on ? hits_.d_res + l * g.n_expert : nullptr;
                 pa.rstats = rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr;
-                pa.want = n <= 8 && !strata::kernels::route_rows_counting() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr;
-                pa.rows = n <= 8 ? strata::kernels::route_rows_layer(l) : nullptr;
+                // the swap round's demand (want, rows) decides the slot layout: with the loop adapter an extra pass counts
+                // only under STRATA_LOOP_SLOTS=1 (loop_counts_step); the stand-ins, mask and learners count every pass
+                const bool slot_count = loop_counts_step(pass);
+                pa.want = slot_count && n <= 8 && !strata::kernels::route_rows_counting() ? strata::kernels::route_want_layer(l, g.n_expert) : nullptr;
+                pa.rows = slot_count && n <= 8 ? strata::kernels::route_rows_layer(l) : nullptr;
                 pa.repl = n <= 8 ? strata::kernels::route_repl_layer(l, g.n_expert) : nullptr;
                 pa.rring = n <= 8 ? strata::kernels::route_ring_layer(l, g.n_expert) : nullptr;
                 pa.rcheap = n <= 8 ? strata::kernels::route_cheap_layer(l, g.n_expert) : nullptr;
@@ -3803,11 +3978,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                              (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                              (uint32_t) ((int64_t) sidx * G + grp + 1), cs);
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
                 doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((int64_t) sidx * G + grp + 1), cs);
             else
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
@@ -3866,7 +4041,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0),
+                                    loop_on ? pass : -1, loop_on ? l : -1);
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -3894,11 +4070,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
         return e && e[0] == '1';
     }();
-    const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+    const bool fuse_head_gr = !loop_on && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    auto post = [&](int64_t l, int grp) -> bool {
+    auto post = [&](size_t sidx, int grp) -> bool {
+        const LoopStep& stp = loop_plan[sidx];
+        const int64_t l = stp.layer;
+        const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+        const uint32_t ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
         const int32_t* p_counts = pl;
@@ -3982,7 +4161,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
                 if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
-                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((l - lb_) * 2 + grp) * 4, cs);
+                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((int64_t) sidx * 2 + grp) * 4, cs);
                 else
                     wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
@@ -4010,7 +4189,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!stage_mark(cs, kStVram, err)) return false;   // vram-experts: the resident groups
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
             if (!stage_mark(cs, kStPcieWait, err)) return false;   // pcie-wait: the PCIe share's flag
             if (pf_early) {
@@ -4036,7 +4215,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
-                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
+                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 2, nullptr, cs);
                     else
                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
@@ -4139,12 +4318,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         if (!stage_mark(cs, kStRows, err)) return false;   // rows+combine: the copy, the hit add, the shared join, the combine
         stamp(l, 24, grp);
-        if (l == g.n_layers - 1) {
+        // looped adapter: LoopCD-Hidden on this step's rows (the core's last layer on the last pass), and the core's
+        // materialized checkpoints after this step's write
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1 &&
+                             loop_adapter().cd_omega != 0.0f;
+        auto loop_after = [&] {
+            if (stp.save_anchor_after) {
+                cudaMemcpyAsync(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs);
+            }
+            if (stp.save_mprev_after) {
+                if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
+                    cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
+                if (cd_here) loop_cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), loop_adapter().cd_omega, n, cs);
+                cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs);
+            }
+        };
+        // the model's final step: the head reads the materialized rows (a core ending at the last layer runs its
+        // checkpoints and LoopCD on them first)
+        if (cyc ? (cvis->head && sidx + 1 == loop_plan.size()) : (l == g.n_layers - 1 && sidx + 1 == loop_plan.size())) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
                 else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+                if (loop_on && stp.materialize_after) loop_after();
             }
+        } else if (loop_on && stp.materialize_after) {
+            if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+            else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+            if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            loop_after();
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
@@ -4154,19 +4360,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     if (!stage_mark(cs, kStOther, err)) return false;   // the window's start (marks[0]: no time of its own)
     for (int grp = 0; grp < G; ++grp)
-        if (!pre(lb_, grp)) return false;
-    for (int64_t l = lb_; l < le_; ++l)
+        if (!pre(0, grp)) return false;
+    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
         for (int grp = 0; grp < G; ++grp) {
-            if (!post(l, grp)) return false;
-            // STRATA_DRAFT_TRACE: this group's rows of the residual after layer l (single-sequence windows; read once the window is done)
-            if (dtr_ != nullptr && !batch_rec_)
+            if (!post(sidx, grp)) return false;
+            const int64_t l = loop_plan[sidx].layer;
+            // STRATA_DRAFT_TRACE: this group's rows of the residual after layer l (single-sequence windows; read once the window is done).
+            // Under the loop adapter the trace keeps the first pass only: one row per layer, as without the adapter
+            if (dtr_ != nullptr && !batch_rec_ && (!loop_on || loop_plan[sidx].pass == 0))
                 if (const int slot = draft_trace_slot(l); slot >= 0 &&
                     cudaMemcpyAsync(dtr_ + ((size_t) slot * MT + tb_[grp]) * HC * N, Rt(tb_[grp]),
                                     (size_t) (te_[grp] - tb_[grp]) * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
                     err = "verify: the draft trace's copy failed";
                     return false;
                 }
-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
         }
     // STRATA_LOOKAHEAD_GPU_STREAM: the look-ahead stream joins back into cs once per window, after the last layer's node.
     // Before the layer-split return too: graph capture needs every forked stream joined to the origin stream.
@@ -4180,7 +4388,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::kernels::la_learn_window_end(cs);
         } catch (const std::exception& e) { err = "verify look-ahead learner: " + std::string(e.what()); return false; }
     }
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+    if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
+        float* hout = cyc_out_[(size_t) cyc_visit_];
+        copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
+        copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
+        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        if (cvis->mprev_out) copy_from_mapped(hout + (size_t) T * HB, R_mprev_, (int64_t) T * HC * N, cs);
+        return true;
+    }
+    if (!cyc && le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
@@ -4507,8 +4723,9 @@ bool Verifier::capture_commit(std::string& err) {
 #else
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
 #endif
+        const bool commit_batch_eff = commit_batch && !loop_adapter().loaded();
         bool gdn_batched = false;
-        if (commit_batch) {
+        if (commit_batch_eff) {
             int64_t n_gdn = 0;
             bool norms_ok = true;   // the per-layer loop checks each layer's ssm_norm.weight: keep that check
             for (int64_t l = lb_; l < le_ && norms_ok; ++l)
@@ -4527,7 +4744,7 @@ bool Verifier::capture_commit(std::string& err) {
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
-        if (commit_batch && ok && !g_no_batch_kv) {
+        if (commit_batch_eff && ok && !g_no_batch_kv) {
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
@@ -4552,36 +4769,41 @@ bool Verifier::capture_commit(std::string& err) {
                 qsa_batched = true;
             }
         }
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        const auto commit_plan = cyclic() ? cyc_owner_steps() : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
+            const LoopStep& stp = commit_plan[sidx];
+            const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) && qsa_batched) {
                 ++qsa_index;
             } else if (!is_qsa_layer(g, l) && gdn_batched) {
                 ++gdn_index;
             } else if (!is_qsa_layer(g, l)) {
+                const int64_t gi = stp.gdn_slot;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
+                const float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
-                gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
-                                    beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
+                gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C, gate_L_ + (size_t) gi * MT * HV,
+                                    beta_L_ + (size_t) gi * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
                                     (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
                 ++gdn_index;
             } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
+                const int64_t qi = stp.qsa_slot;
+                const QsaState& st = ss.qsa_states[qi];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 if (!g_no_batch_kv) {
-                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
+                    native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
                                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
                 } else {
                     for (int64_t t = 0; t < MT; ++t)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + t) * ID, commit_ + 2 + t, 0,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + t) * ID, commit_ + 2 + t, 0,
                                                   (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
@@ -4719,7 +4941,7 @@ bool Verifier::handoff_failed(std::string& err) const {
 }
 
 bool Verifier::chain_overlap() const {
-    return next_ != nullptr && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
+    return next_ != nullptr && !cyclic() && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
            next_->hflag_in_h_ == hflag_out_h_ && next_->device_ != device_ && !next_->ple_stage();
 }
 
@@ -4761,6 +4983,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
+    const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
+    cyc_entered_ = false;
+    if (hop >= 0) {
+        if (hop >= (int) cyc_hops_->size() || (*cyc_hops_)[(size_t) hop].ver != this) {
+            err = "verify: the cyclic split's itinerary does not start on this stage";
+            return false;
+        }
+        cyc_visit_ = (*cyc_hops_)[(size_t) hop].visit;
+        cyc_select(cyc_visit_);
+    }
+    const LoopVisit* cvis = hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (lb_ == 0) router_trace_tokens(tokens, T);   // STRATA_ROUTER_TRACE (measurement): the window's tokens beside its routing
@@ -4784,7 +5018,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
-    const bool do_ple = ss.ple.ready() && ple_stage();
+    const bool do_ple = ss.ple.ready() && ple_stage() && (cvis == nullptr || cvis->ple);
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -4860,7 +5094,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const int64_t steps = (le_ - lb_) * G;
+    const std::vector<LoopStep>& run_plan = cvis != nullptr ? cvis->steps : sched_;
+    const int64_t steps = (int64_t) run_plan.size() * G;
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     if (ar_on() && !test_stall) {
         if (do_ple) {
@@ -4878,7 +5113,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     } else
     for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k / G;
+        const int64_t l = run_plan[(size_t) (k / G)].layer;
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
@@ -4944,10 +5179,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
+        strata::core::expert_dispatch_set_counting(loop_counts_step(run_plan[(size_t) (k / G)].pass));
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         strata::core::expert_dispatch_set_weights(nullptr);
+        strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
@@ -5053,7 +5290,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
+    if (cvis != nullptr && !cvis->head) {   // a cyclic visit before the last: the next hop reads its hand-off
+        if (cvis->owner_first) ++windows;
+        Verifier* nv = (*cyc_hops_)[(size_t) hop + 1].ver;
+        nv->cyc_hop_ = hop + 1;
+        nv->cyc_entered_ = true;
+        if (!nv->run(T, tokens, pos0, pool, user, out, err)) return false;
+        return true;
+    }
+    if (cvis == nullptr && le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
@@ -6777,6 +7022,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: init_slots needs at least one session";
         return false;
     }
+    if (cyclic()) {
+        err = "verify: batch windows do not run on a cyclic layer split";
+        return false;
+    }
+    if (strata::kernels::loop_adapter().loaded()) {   // --loop-adapter: refused at start (the batch windows walk the layers once, not the schedule)
+        err = "verify: --batch windows do not run with --loop-adapter yet";
+        return false;
+    }
     for (SessionState* x : slots) {
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
             x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
@@ -7211,6 +7464,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         strata::core::expert_dispatch_set_weights(h_w_);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         strata::core::expert_dispatch_set_weights(nullptr);
+        strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7397,6 +7651,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         strata::core::expert_dispatch_set_weights(h_w_);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         strata::core::expert_dispatch_set_weights(nullptr);
+        strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
         // with external serving the poll may have released the GPU's waits (flags at UINT32_MAX) while this layer's pool ran: the
         // plain stores below would lower them again and block the GPU at the next layer with nobody serving it
@@ -7655,7 +7910,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
-    fl_total_ = (le_ - lb_) * G;
+    fl_total_ = (int64_t) sched_.size() * G;   // (the loop's steps)
     fl_prof_ = prof_on_ && G == 1 && prof_pin_ != nullptr;
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7711,7 +7966,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     while (fl_k_ < fl_total_) {
-        const int64_t l = lb_ + fl_k_ / G;
+        const int64_t l = sched_[(size_t) (fl_k_ / G)].layer;
         const uint32_t want = (uint32_t) (fl_k_ + 1);
         if (*(volatile uint32_t*) h_seq_ < want) {
             const double now = now_ms();
@@ -7741,10 +7996,12 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
+        strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) (fl_k_ / G)].pass));
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         strata::core::expert_dispatch_set_weights(nullptr);
+        strata::core::expert_dispatch_set_counting(true);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();

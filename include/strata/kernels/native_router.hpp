@@ -260,6 +260,14 @@ void la_learn_forward(int64_t l, int dist, const float* x, int n, void* stream);
 /// SPEC-router-fuse step 1: la_learn_forward with the dist's route scratch (route_pred_logits_at(route_pred_slot(dist)) on entry: the
 /// plain logits; the leader's on exit).  la_learn_forward is this with route_pred_logits().
 void la_learn_forward_at(int64_t l, int dist, const float* x, int n, void* stream, float* route);
+/// --loop-adapter, a later pass: la_learn_forward_at's forward (the same leader's correction on `route`) with its projections in
+/// scratch, saving no input - the training buffers of the pair stay those of pass 0.
+void la_learn_forward_scratch_at(int64_t l, int dist, const float* x, int n, void* stream, float* route);
+/// --loop-adapter: which (layer, dist) pairs learn and score this window.  ok[layer * la_learn_num_dists() + la_learn_dist_index(dist)];
+/// n must be the learner's (layers x dists).  Without the loop adapter every pair is 1 (the default).  False when the learner is off.
+bool la_learn_set_pair_ok(const int* ok, int n);
+int la_learn_num_dists();
+int la_learn_dist_index(int dist);
 void la_learn_label(int64_t l, const float* true_logits, int n, void* stream);
 /// SPEC-router-fuse step 2: layer l's label slab (rows 0..n-1 this window) for the post-routing kernel's copy; nullptr when the learner is off.
 float* la_learn_label_dev(int64_t l, int n);

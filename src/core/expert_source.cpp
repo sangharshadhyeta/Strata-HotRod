@@ -6105,6 +6105,7 @@ bool ls_stats_on() { static const bool on = [] { const char* e = std::getenv("ST
 bool slot_share_on() { static const bool on = [] { const char* e = std::getenv("STRATA_SLOT_SHARE"); return e != nullptr && e[0] == '1'; }(); return on; }
 bool cross_swap_on() { static const bool on = [] { const char* e = std::getenv("STRATA_CROSS_SWAP"); return e == nullptr || e[0] != '0'; }(); return on; }   // on by default (24 Nov); =0 turns it off
 bool ls_on() { return ls_stats_on() || slot_share_on() || cross_swap_on(); }
+static thread_local bool t_ls_counts = true;   // expert_dispatch_set_counting (a looped extra pass: false)
 // once the cross-layer swap has settled it reads only ratios (each layer's share of its own picks), so the counters need only a sample: every 16th window
 // (ls_set_sampled(true)); a wake goes back to every window.  The counts stay comparable between layers, so the shares - and the wake test - are unbiased.
 std::atomic<uint32_t> g_ls_win{0};
@@ -6588,6 +6589,7 @@ float tail_weight_layer_mult(int64_t layer) {
 }
 void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank >= 1 && rank < 10 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
+void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
 
 namespace {
 // STRATA_ROUTER_TRACE=<file> (measurement only, off by default): one record per call of expert_pool_dispatch_multi, i.e. for every MoE layer of every
@@ -7417,7 +7419,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_expert = e;
                 return;
             }
-            if (ls_on()) ls_note(d.layers, kind[i]);
+            if (ls_on() && t_ls_counts) ls_note(d.layers, kind[i]);
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero - or its low-rank copy's output (STRATA_LOWRANK=1, native only)
                 if (!(native && !latent && lowrank_apply(d.layers, (int) e, x_f + (size_t) t * H, row, Hout)))
                     std::memset(row, 0, (size_t) Hout * sizeof(float));
