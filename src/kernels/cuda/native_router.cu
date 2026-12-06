@@ -440,7 +440,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     // the floor lives in host-mapped memory, read at every launch, so a captured graph follows a change the host makes between
     // windows: the floor, the margin and the edge margin
     const int lo = lp.lo >= 0 ? lp.lo : ((const volatile RouteCfg*) cfg)->lo;   // --loop-adapter type 5, a later pass: the floor is overridden (0)
-    const int hi = ((const volatile RouteCfg*) cfg)->hi;
+    const int hi = lp.hi >= 0 ? lp.hi : ((const volatile RouteCfg*) cfg)->hi;   // STRATA_LOOP_P2_STANDIN_RANKS, a later pass: the last stand-in rank
     const float margin = ((const volatile RouteCfg*) cfg)->margin;
     const float edge = lp.lo >= 0 ? -1.0f : ((const volatile RouteCfg*) cfg)->edge;   // (no exact edge rank under the override)
     const float bias = ((const volatile RouteCfg*) cfg)->bias;

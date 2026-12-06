@@ -4264,6 +4264,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool lp_exact = lp_later && lp_type == 1;
                     strata::kernels::LoopPick lp_pick{};
                     lp_pick.open = lp_later && strata::kernels::loop_p2_open();
+                    {   // STRATA_LOOP_P2_STANDIN_RANKS: a later pass's stand-in ranks (below lo is exact)
+                        int rlo = -1, rhi = -1;
+                        if (lp_later && strata::kernels::loop_p2_ranks(rlo, rhi)) { lp_pick.lo = rlo; lp_pick.hi = rhi; }
+                    }
                     if (lp_later && (lp_type == 3 || strata::kernels::loop_keeps(lp_type))) {
                         lp_pick.on = true;
                         lp_pick.reuse = strata::kernels::loop_keeps(lp_type);

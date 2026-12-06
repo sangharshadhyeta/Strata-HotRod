@@ -265,7 +265,7 @@ def view(cfg: dict, path: str | Path) -> dict:
             item["title"] = s["title"]
             item["default_value"] = s["default"]
         if s["kind"] == "number":
-            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"],
+            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "off_value": s.get("off_value", 0), "default_value": s["default"],
                          "whole": bool(s.get("whole"))})
         switches.append(item)
     return {"file": Path(path).name, "keys": out, "switches": switches,

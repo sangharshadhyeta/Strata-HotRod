@@ -3020,6 +3020,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         strata::kernels::LoopPick lp_pick{};
         if (lp_later && strata::kernels::loop_p2_open()) lp_pick.open = true;   // STRATA_LOOP_P2_OPEN: a later pass has no budget bound
         if (lp_later && lp_type == 5) lp_pick.lo = 0;   // type 5: pass 1 runs the configured rules, a later pass puts a stand-in on every rank (floor 0, no exact edge)
+        {   // STRATA_LOOP_P2_STANDIN_RANKS: a later pass's stand-in ranks (whatever the type; below lo is exact)
+            int rlo = -1, rhi = -1;
+            if (lp_later && strata::kernels::loop_p2_ranks(rlo, rhi)) { lp_pick.lo = rlo; lp_pick.hi = rhi; }
+        }
         if (lp_repair) {
             lp_pick.on = true;
             lp_pick.reuse = strata::kernels::loop_keeps(lp_type);
@@ -9061,6 +9065,33 @@ int loop_type() {
 bool loop_p2_open() {
     static const bool v = [] { const char* e = std::getenv("STRATA_LOOP_P2_OPEN"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
+}
+
+// STRATA_LOOP_P2_STANDIN_RANKS="lo-hi" (read once; unset or malformed = off): in a later pass the ranks lo..hi may be served by a stand-in and
+// the rest are exact (below lo) or as configured (above hi).  No regex: two whole numbers around one dash, 0 <= lo <= hi <= 9.
+bool loop_p2_ranks(int& lo, int& hi) {
+    struct P2Ranks { bool on; int lo, hi; };
+    static const P2Ranks v = [] {
+        const char* e = std::getenv("STRATA_LOOP_P2_STANDIN_RANKS");
+        const P2Ranks none{false, -1, -1};
+        if (e == nullptr || e[0] == '\0') return none;
+        char* end = nullptr;
+        const long a = std::strtol(e, &end, 10);
+        if (end == e || *end != '-') {
+            std::fprintf(stderr, "strata: STRATA_LOOP_P2_STANDIN_RANKS='%s' is not lo-hi (ignored)\n", e);
+            return none;
+        }
+        const char* rest = end + 1;
+        const long b = std::strtol(rest, &end, 10);
+        if (end == rest || *end != '\0' || a < 0 || b < a || b > 9) {
+            std::fprintf(stderr, "strata: STRATA_LOOP_P2_STANDIN_RANKS='%s' needs 0 <= lo <= hi <= 9 (ignored)\n", e);
+            return none;
+        }
+        return P2Ranks{true, (int) a, (int) b};
+    }();
+    lo = v.lo;
+    hi = v.hi;
+    return v.on;
 }
 
 bool loop_type_check(std::string& err) {

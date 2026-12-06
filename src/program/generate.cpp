@@ -1191,7 +1191,7 @@ void usage() {
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
-                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4318,7 +4318,9 @@ int main(int argc, char** argv) {
     // so every later measurement already excludes its weights; the stages that load later price its copy (stage_room).
     // Refused at start, not at the first prompt, where the loop and one of our paths cannot both run.
     int64_t loop_vram_bytes = 0;   // the adapter's device bytes on the primary GPU (free-memory delta across its load)
-    if (!o.loop_adapter.empty()) {
+    if (!o.loop_adapter.empty() && o.loop_passes == 1)
+        std::fprintf(stderr, "strata generate: --loop-passes 1: a single pass, the loop adapter is not loaded\n");
+    if (!o.loop_adapter.empty() && o.loop_passes != 1) {   // --loop-passes 1 = one pass, no pass 2: the same as no loop
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;

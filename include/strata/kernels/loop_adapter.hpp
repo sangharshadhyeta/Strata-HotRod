@@ -207,7 +207,8 @@ struct LoopPick {
     bool sub_stay = false;   ///< type 6: a pick that pass 1 served with a stand-in is a stand-in again (on every rank, whatever the rule says); a reused real pick stays as in type 4
     bool open = false;    ///< STRATA_LOOP_P2_OPEN, a later pass: no stand-in budget bound (the open tail); the floor and the edge stay as configured
     int lo = -1;          ///< type 5, a later pass: the floor of the stand-in rule (0 = every rank, no exact edge); -1 = the configured floor
-    bool reuse = false;   ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
+    int hi = -1;          ///< STRATA_LOOP_P2_STANDIN_RANKS, a later pass: the last rank a stand-in may serve; -1 = the configured one
+    bool reuse = false;  ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
 };
 
 /// Type 3, a pick `e` of row `row` on a later pass: 0 = not one of pass 1's picks (the normal rule), 1 = a pass-1 pick that a substitute
@@ -227,6 +228,9 @@ bool loop_ablate(const char* part);
 inline bool loop_keeps(int t) { return t == 4 || t == 6; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
 bool loop_p2_open();
+/// STRATA_LOOP_P2_STANDIN_RANKS="lo-hi" (read once, default off): in a later pass the ranks lo..hi may be served by a stand-in; ranks below lo are
+/// exact (no exact edge, no budget bound: the ranks decide).  Returns true and the range when set; false when unset or malformed.
+bool loop_p2_ranks(int& lo, int& hi);
 /// --loop-adapter only: prints the loop type in force once, and refuses at start what is not built (type 4, a bad value).  Returns false
 /// with the reason in `err`.  True when the adapter is not loaded.
 bool loop_type_check(std::string& err);
