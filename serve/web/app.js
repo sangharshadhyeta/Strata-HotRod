@@ -1046,9 +1046,10 @@ function pushKeyWord(s) {                              // the key's face says th
   return s.kind === "count" ? s.options[0][1].replace(String(s.options[0][0]), String(s.default)) : "Default";
 }
 function isFree(s) { return s.kind === "number" || s.kind === "text"; }
+function fieldText(v) { return typeof v === "number" && Math.abs(v) >= 1e9 ? v.toExponential() : String(v); }
 function numField(si, s) {
   return `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
-    `value="${esc(String(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">${s.title ? "" : '<span class="muted small">s</span>'}` +
+    `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">${s.title ? "" : '<span class="muted small">s</span>'}` +
     `<button class="st-btn st-btn--secondary eng-num__set" type="button" data-s="${si}">Set</button></div>`;
 }
 // the push key: lit (in use) it returns the default; white it takes the other choice (a free number: the field takes the value)
@@ -1087,7 +1088,11 @@ function engMsg(text) { $("eng-msg").textContent = text; }
 // the page's order: topic by topic (as the server first names them), and inside a topic one kind of control after another
 // (on/off keys, dials, typed values), so that a row holds controls of one height
 const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving"];
-function engKind(s) { return isFree(s) ? 2 : isPushKey(s) ? 0 : 1; }
+function engKind(s) {
+  if (isFree(s)) return 2;
+  if (isPushKey(s)) return 0;
+  return engTopic(s) === ENG_TOPICS.length - 1 ? 3 : 1;   // the last block's dials come last: Reload sits to their right
+}
 function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
 function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b) || engKind(a) - engKind(b)); }
 function engMarkup(list) {

@@ -94,6 +94,9 @@ SWITCHES.update(engine_switches.switches())            # the engine's own settin
 SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
 
 
+WORD_LABELS = {"auto:16384": "16K", "auto:32768": "32K"}   # dial labels short enough not to run into each other
+
+
 def options_of(key: str, cfg: dict | None = None) -> list:
     """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
     runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
@@ -102,7 +105,7 @@ def options_of(key: str, cfg: dict | None = None) -> list:
         if s["kind"] == "toggle":
             return [(True, "On"), (False, "Off")]
         if s["kind"] == "words":
-            return [(v, "Off" if v == "0" else str(v)) for v in s["values"]]
+            return [(v, WORD_LABELS.get(v, "Off" if v == "0" else str(v))) for v in s["values"]]
         return []
     if s["kind"] in ("toggle", "words"):
         return WORDS[key]
