@@ -1102,7 +1102,7 @@ function engState(s) {
 function engSquare(s, si) {
   const on = keyOn(s);
   return `<button type="button" class="eng-key eng-key--one eng-sq" ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
-    `aria-describedby="eng-read-${engTopic(s)}" data-s="${si}"><span class="eng-key__face">` +
+    `aria-describedby="eng-read-all" data-s="${si}"><span class="eng-key__face">` +
     `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
 }
 function engReadout(s, si) {
@@ -1110,8 +1110,8 @@ function engReadout(s, si) {
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
-      (s.kind === "number" ? `<div class="eng-jog" tabindex="0" role="spinbutton" data-s="${si}" aria-label="Turn to change ${esc(engName(s))}"><i></i></div>` : "") +
-      `</div>` : "");
+      `</div>` + (s.kind === "number" ? `<input class="eng-slide" type="range" min="-80" max="80" step="8" value="0" data-s="${si}" ` +
+        `aria-label="Slide to change ${esc(engName(s))}">` : "") : "");
 }
 // the dial's one step: whole numbers by 1, others by 0.1, a thousand and more by doubling or halving; never below the
 // setting's own lowest value.  It has no end stops: these settings have no natural maximum.
@@ -1123,18 +1123,19 @@ function jogValue(s, text, dir) {
   v = s.whole ? Math.round(v) : Math.round(v * 100) / 100;
   return Math.max(low, v);
 }
-const jogTurn = new WeakMap();   // each dial's drawn angle
-function jog(dial, dir) {
-  const si = Number(dial.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`);
+const slideAt = new WeakMap();   // where each slider was, in notches, since it left the middle
+function slide(bar) {
+  const si = Number(bar.dataset.s), s = engSwitches[si], el = $(`eng-num-${si}`);
   if (!s || !el) return;
-  const v = jogValue(s, el.value.trim(), dir);
-  el.value = fieldText(v);
-  dial.setAttribute("aria-valuenow", String(v));
-  const a = (jogTurn.get(dial) || 0) + dir * 24;
-  jogTurn.set(dial, a);
-  dial.firstChild.style.transform = `rotate(${a}deg)`;
+  const at = Number(bar.value) / 8, from = slideAt.get(bar) || 0;
+  if (at === from) return;
+  let v = el.value.trim();
+  for (let i = 0; i < Math.abs(at - from); i++) v = String(jogValue(s, v, Math.sign(at - from)));
+  el.value = fieldText(Number(v));
+  slideAt.set(bar, at);
   engMsg("Press Set to save it.");
 }
+function slideEnd(bar) { bar.value = "0"; slideAt.set(bar, 0); }
 // Set and Default beside the display, always there: Set for a typed setting, Default for one that is not at its default
 function engSideKeys(s, si) {
   const key = (cls, word, on) => `<button type="button" class="eng-key eng-sidekey ${cls}" data-s="${si}"${on ? "" : " disabled"}>` +
@@ -1146,7 +1147,7 @@ let engPinned = {};    // per topic, a typed setting whose key was pressed: its 
 function engShow(si, pressed) {
   const s = engSwitches[si];
   if (!s) return;
-  const t = engTopic(s), box = $(`eng-read-${t}`);
+  const t = "all", box = $("eng-read-all");   // one display for the whole panel
   if (!box) return;
   if (pressed) engPinned[t] = isFree(s) ? s.key : null;
   else if (engPinned[t] && engPinned[t] !== s.key) return;
@@ -1161,6 +1162,45 @@ function engDial(s, si) {
     `<code>${esc(s.key)}</code></label><div class="eng-ctrl" data-key="${esc(s.key)}"><div class="eng-rot" data-s="${si}"></div>` +
     `${isFree(s) ? numField(si, s) : ""}</div>`;
 }
+// the keys fill the panel with no holes, topic after topic.  The rows run in a zigzag (left to right, then right to left),
+// so a topic that goes over a row's end carries on directly underneath and stays one piece.  Each cell draws the sticker's
+// edge on the sides where its neighbour is another topic (or none), which outlines every topic whatever its shape.
+function engPack() {
+  const panel = $("eng-list").querySelector(".eng-panel");
+  if (!panel || !panel.clientWidth) return;
+  const cols = Math.max(3, Math.floor((panel.clientWidth - 12) / 112));
+  panel.style.setProperty("--cols", String(cols));
+  const cells = [...panel.querySelectorAll(".eng-cell")], at = new Map();
+  // the last row's keys widen to take up what is left over, so the panel has no holes
+  const last = cells.length % cols || cols, full = cells.length - last;
+  cells.forEach((c, i) => {
+    const row = Math.floor(i / cols);
+    let k = i % cols, span = 1;
+    if (i >= full) {
+      const j = i - full, wide = Math.floor(cols / last), more = cols % last;
+      k = j * wide + Math.min(j, more);
+      span = wide + (j < more ? 1 : 0);
+    }
+    const col = row % 2 ? cols - k - span : k;
+    c.style.gridRow = String(row + 1);
+    c.style.gridColumn = `${col + 1} / span ${span}`;
+    c.dataset.row = String(row);
+    c.dataset.col = String(col);
+    c.dataset.span = String(span);
+    for (let n = 0; n < span; n++) at.set(`${row},${col + n}`, c.dataset.topic);
+  });
+  cells.forEach((c) => {
+    const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
+    const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
+    const along = (r) => Array.from({length: span}, (_, n) => other(r, col + n)).some(Boolean);
+    c.classList.toggle("edge-t", along(row - 1));
+    c.classList.toggle("edge-b", along(row + 1));
+    c.classList.toggle("edge-l", other(row, col - 1));
+    c.classList.toggle("edge-r", other(row, col + span));
+  });
+}
+let engPackWidth = 0;
+new ResizeObserver((e) => { const w = Math.round(e[0].contentRect.width); if (w !== engPackWidth) { engPackWidth = w; engPack(); } }).observe($("eng-list"));
 function renderSwitches(file, unordered) {
   const list = engArrange(unordered);
   engSwitches = list;
@@ -1176,18 +1216,19 @@ function renderSwitches(file, unordered) {
   }
   const reloadRow = $("eng-reload").closest(".eng-reload-row");   // kept: its listener and state stay on the same node
   const topics = [...new Set(list.map(engTopic))];
-  const panels = topics.map((t) => {
+  const groups = topics.map((t) => {
     const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
-    return keys.length ? `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-${t}" data-t="${t}">` +
-      `<p class="eng-idle">${esc((ENG_TOPICS[t] || "other").toUpperCase())} · POINT AT A KEY</p></div>` +
-      `<div class="eng-side" id="eng-side-${t}">${engSideKeys(null, -1)}</div></div>` +
-      `<div class="eng-panel">${keys.map(([s, si]) => engSquare(s, si)).join("")}</div></div>` : "";
+    return keys.map(([s, si]) => `<div class="eng-cell eng-group--${esc(ENG_TOPICS[t] || "other")}" data-topic="${esc(ENG_TOPICS[t] || "other")}">${engSquare(s, si)}</div>`).join("");
   }).join("");
+  const panels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
+    `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all">${engSideKeys(null, -1)}</div></div>` +
+    `<div class="eng-panel">${groups}</div></div>`;
   const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
   $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
   $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);
+  engPack();
   dials.forEach(([s, si]) => mountRotary(si, s));
-  list.forEach((s, si) => { if (engShown[engTopic(s)] === s.key) engShow(si); });
+  list.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
   if (refocus) {
     const again = $("eng-list").querySelector(refocus);
     if (again) again.focus({preventScroll: true});
@@ -1259,37 +1300,10 @@ $("eng-list").addEventListener("click", (ev) => {
   const k = ev.target.closest(".eng-key--one");
   if (k) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
 });
-// turning it: drag up or right to raise, down or left to lower; the wheel; the arrow keys
-let jogDrag = null;
-$("eng-list").addEventListener("pointerdown", (ev) => {
-  const d = ev.target.closest(".eng-jog");
-  if (!d) return;
-  jogDrag = {d, x: ev.clientX, y: ev.clientY};
-  d.setPointerCapture(ev.pointerId);
-  d.focus();
-  ev.preventDefault();
-});
-$("eng-list").addEventListener("pointermove", (ev) => {
-  if (!jogDrag) return;
-  const moved = (jogDrag.y - ev.clientY) + (ev.clientX - jogDrag.x), steps = Math.trunc(moved / 12);
-  if (!steps) return;
-  for (let i = 0; i < Math.abs(steps); i++) jog(jogDrag.d, Math.sign(steps));
-  jogDrag.x = ev.clientX;
-  jogDrag.y = ev.clientY;
-});
-for (const type of ["pointerup", "pointercancel"]) $("eng-list").addEventListener(type, () => { jogDrag = null; });
-$("eng-list").addEventListener("wheel", (ev) => {
-  const d = ev.target.closest(".eng-jog");
-  if (!d) return;
-  ev.preventDefault();
-  jog(d, ev.deltaY < 0 ? 1 : -1);
-}, {passive: false});
+$("eng-list").addEventListener("input", (ev) => { if (ev.target.matches(".eng-slide")) slide(ev.target); });
+$("eng-list").addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
 $("eng-list").addEventListener("keydown", (ev) => {
-  const d = ev.target.closest && ev.target.closest(".eng-jog");
-  if (!d) return;
-  const dir = {ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1}[ev.key];
-  if (dir) { jog(d, dir); ev.preventDefault(); }
-  else if (ev.key === "Enter") { setNumber(Number(d.dataset.s)); ev.preventDefault(); }
+  if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-slide")) { setNumber(Number(ev.target.dataset.s)); ev.preventDefault(); }
 });
 for (const type of ["mouseover", "focusin"]) $("eng-list").addEventListener(type, (ev) => {
   const k = ev.target.closest(".eng-sq");
