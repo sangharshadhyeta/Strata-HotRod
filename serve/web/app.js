@@ -1096,7 +1096,10 @@ function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTop
 function engName(s) { return s.title || ENG_PLATE[s.key] || s.key; }
 function engState(s) {
   if (s.kind === "toggle") return toggleOn(s) ? "ON" : "OFF";
-  if (isFree(s)) return keyOn(s) ? String(fieldText(s.value)) : "Default";
+  if (isFree(s)) {
+    if (s.off && s.off_value && s.value === s.off_value) return "OFF";   // a row whose off is a number (Loop passes: 1 = single pass)
+    return keyOn(s) ? String(fieldText(s.value)) : "Default";
+  }
   return pushKeyWord(s);
 }
 function engSquare(s, si) {
@@ -1136,7 +1139,11 @@ function slideAtFloor(s, base) { return s.min != null && base !== "" && Number.i
 function slideLabels(s, base) {
   const at = base !== "" && Number.isFinite(Number(base)) ? base : String(Math.max(0, s.min ?? 0));
   const shift = slideAtFloor(s, at) ? 10 : 0;
-  return Array.from({length: 11}, (_, i) => scaleText(Number(slideValue(s, at, 2 * i - 10 + shift))));
+  const offAt = s.off && s.off_value ? s.off_value : null;   // the printed scale says Off where the setting is off (Loop passes: 1)
+  return Array.from({length: 11}, (_, i) => {
+    const v = Number(slideValue(s, at, 2 * i - 10 + shift));
+    return offAt !== null && v === offAt ? "Off" : scaleText(v);
+  });
 }
 function slideRest(s, base) { return slideAtFloor(s, base) ? "-80" : "0"; }
 // a printed number has room for nine characters: a longer one is written to three digits and a power of ten
