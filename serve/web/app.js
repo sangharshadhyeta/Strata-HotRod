@@ -1066,7 +1066,7 @@ function pressKey(si) {
 function rotaryPositions(s) {
   if (isFree(s)) {
     const p = [[null, "Default"]];
-    if (s.off) p.push([0, "Off"]);
+    if (s.off) p.push([s.off_value || 0, "Off"]);
     p.push(["custom", "Custom"]);
     return p;
   }
@@ -1077,7 +1077,7 @@ function rotaryPositions(s) {
 function rotaryLit(s, positions) {
   if (isFree(s)) {
     if (s.value == null) return 0;
-    if (s.off && s.value === 0) return positions.findIndex(([v]) => v === 0);
+    if (s.off && s.value === (s.off_value || 0)) return positions.findIndex(([v]) => v === (s.off_value || 0));
     return positions.length - 1;                       // a free value: Custom
   }
   if (s.value == null) return 0;

@@ -113,13 +113,18 @@ ROWS = [
     ("--rope-scaling", "Position scaling", "words", "none", "Only for contexts longer than the model was trained on.",
      words("linear", "yarn")),
     # the loop: the middle layers run again, pass 1 is the stand-in rows above; these set what pass 2 does
-    ("--loop-adapter", "Loop", "words", "off", "Run the middle layers more than once. own learns from your use; off runs them once.",
-     words("own")),
-    ("--loop-passes", "Loop passes", "number", 2.0, "How many times the middle layers run when the loop is on.", num(2, True)),
-    ("STRATA_LOOP_TYPE", "Loop pass 2", "words", "6",
-     "What pass 2 does with pass 1's picks. 6 reuses pass 1's real experts and keeps its stand-ins; 1 runs every pick exact; "
-     "2 uses pass 1's rules again; 3 repairs a stand-in with a swap; 4 repairs and keeps; 5 makes every pick a stand-in.",
-     words("1", "2", "3", "4", "5")),
+    ("--loop-passes", "Loop passes", "number", 2.0,
+     "How many times the middle layers run. Off is a single pass: no pass 2, the loop does not run.",
+     {**num(1, True), "off_value": 1}),
+    ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
+     "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
+     "the loop type's own rule.", {"ranks": True}),
+    ("STRATA_LOOP_P2_NEW", "Pass 2 new picks", "words", "normal",
+     "A pick pass 1 did not make: normal follows the stand-in rules set above (it can cost exact work); standin always takes a "
+     "stand-in, so pass 2 does no exact work for it.", words("standin")),
+    ("STRATA_LOOP_P2_RECOMPUTE", "Pass 1 picks in pass 2", "words", "standin",
+     "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too.",
+     words("all")),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget).", env_on_off()),
     # serving
@@ -151,6 +156,6 @@ def switches() -> dict:
         s.update(extra)
         s["group"] = topic
         if kind == "number":
-            s.update({"min_open": False, "off": False})
+            s.update({"min_open": False, "off": "off_value" in extra})
         out[name] = s
     return out
