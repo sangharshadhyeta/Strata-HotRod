@@ -1731,6 +1731,15 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
 }
+// setenv(..., 0) on both platforms: an explicit setting of the user wins
+static void strata_set_env_default(const char* name, const char* value) {
+#if defined(_WIN32)
+    if (std::getenv(name) == nullptr) _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
 struct ChunkLearn {
     bool on = false, settled = false;
     std::string path, key;
@@ -1746,8 +1755,9 @@ static std::string chunk_learn_key(const Options& o) {
     cudaGetDevice(&dev);
     if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess) name = pr.name;
     for (char& c : name) if (c == ' ') c = '_';
-    const long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
-    const long long ram_gib = pages > 0 && psz > 0 ? ((long long) pages * psz) >> 30 : 0;
+    // the platform layer's own probe (GlobalMemoryStatusEx on Windows, the same sysconf pair elsewhere): the RAM
+    // figure in the learned-chunk key stays what it was on every platform
+    const long long ram_gib = (long long) (strata::platform::total_physical_memory() >> 30);
     // the read time depends on the expert cache the chunk leaves, and the context, the K/V residency and format, the batch slots and a
     // draft take that cache (vram_reserve_key's terms): a chunk learned under one of them is not used under another
     std::string kv = o.kv;
@@ -3992,23 +4002,23 @@ int main(int argc, char** argv) {
                 o.prefill_chunk = 0;
                 o.prefill_auto = false;
             } else {
-                setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);   // the CPU share computes at the model's width: not for a latent pack
+                strata_set_env_default("STRATA_PREFILL_CPU_SHARE", "0");   // the CPU share computes at the model's width: not for a latent pack
                 // Prompt and decode never run together in serve, so the prompt path borrows the expert cache down to the engine's floor of 128
                 // slots (the auto rule held back 15%): a bigger chunk, fewer per-chunk costs.  Measured 15 Nov, the 145B latent model on the RTX 3060 12 GB, a
                 // 13.5K-token prompt: chunk 1280-1536 -> 1536 with 981 slots lent, read 255-263 -> 291 tok/s.  STRATA_PREFILL_LEND_PCT overrides.
-                setenv("STRATA_PREFILL_LEND_PCT", "100", 0);
+                strata_set_env_default("STRATA_PREFILL_LEND_PCT", "100");
                 // The expert products on the fp16 path (dequant + GEMM) by default.  The latent MMQ path (STRATA_PREFILL_NVFP4=w4a8) works and reads
                 // the same logits to within int8 rounding (KL 1.6e-6 against the windows, the fp16 path 8e-8), but its extra buffers cost loan: chunk 1280
                 // against 1536, and the read was 329 against 332 tok/s on a 13.5K-token prompt.
-                setenv("STRATA_PREFILL_NVFP4", "fp16", 0);
+                strata_set_env_default("STRATA_PREFILL_NVFP4", "fp16");
             }
             // Stand-ins ON by default for a latent pack (the Qwen branch's setting: ranks 3-9 take any resident stand-in, the edge rank 2 only
             // within 1 logit).  Measured 15 Nov on the RTX 3060 12 GB, SSD mode: decode 6.7-7.6 -> 15.7-16.8 tok/s on three questions whose
             // answers read correct.  Already-set variables win; STRATA_ROUTE_RESIDENT=0 turns them off.
             if (std::getenv("STRATA_ROUTE_RESIDENT") == nullptr) {
-                setenv("STRATA_ROUTE_RESIDENT", "1e30", 0);
-                setenv("STRATA_ROUTE_RESIDENT_RANKS", "3-9", 0);
-                setenv("STRATA_ROUTE_RESIDENT_EDGE", "1", 0);
+                strata_set_env_default("STRATA_ROUTE_RESIDENT", "1e30");
+                strata_set_env_default("STRATA_ROUTE_RESIDENT_RANKS", "3-9");
+                strata_set_env_default("STRATA_ROUTE_RESIDENT_EDGE", "1");
                 std::fprintf(stderr, "strata generate: latent experts: stand-ins on by default (ranks 3-9, edge 1; STRATA_ROUTE_RESIDENT=0 turns them off)\n");
             }
             // The learned look-ahead ON by default too (STRATA_LA_LEARN=0 turns it off; its state is saved beside the pack and kept).  Measured
@@ -4016,7 +4026,7 @@ int main(int argc, char** argv) {
             // layers ahead hit 90.7 / 84.5 / 78.6% against the plain router's 85.2 / 76.5 / 70.0%.  Decode speed was the same as with it off
             // (two rounds of three questions each, within noise): the accuracy is the gain so far, not speed.
             if (std::getenv("STRATA_LA_LEARN") == nullptr) {
-                setenv("STRATA_LA_LEARN", "1", 0);
+                strata_set_env_default("STRATA_LA_LEARN", "1");
                 std::fprintf(stderr, "strata generate: latent experts: the learned look-ahead on by default (STRATA_LA_LEARN=0 turns it off)\n");
             }
             // The residency profile learns too (serve mode): the engine saves what its adaptive tier learned as profile-learned.bin beside the
