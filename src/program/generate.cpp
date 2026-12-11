@@ -1746,8 +1746,18 @@ struct ChunkLearn {
     int chosen = 0, c_a = 0, c_b = 0, probe = 0;
     strata::prefill::chunk_learn::Accum acc;   // the reads of one chunk size summed until six chunks' worth (chunk_learn_sample)
     double us_a = 0, us_b = 0, eps = 0.05;
+    // the wait rule (the DeepSeek branch's; STRATA_PREFILL_CHUNK_RULE=model keeps the two-point model above): the line's us_a is then the
+    // reference wait fraction f_ref, c_a the reference chunk, c_b the candidate chunk, us_b the candidate's fraction.  rd_*: the wait and
+    // GPU time of the runs of the read in progress; w_*: the reads of one chunk size summed until six chunks' worth.
+    bool wait = false;
+    double rd_wait = 0, rd_gpu = 0, w_wait = 0, w_gpu = 0, w_wall = 0;
+    int64_t w_tok = 0;
 };
 namespace cl_pure = strata::prefill::chunk_learn;   // the pure part (include/strata/prefill/chunk_learn.hpp)
+static bool chunk_learn_wait_rule() {   // STRATA_PREFILL_CHUNK_RULE=model: the two-point model (the first version); anything else: the wait fraction
+    const char* v = std::getenv("STRATA_PREFILL_CHUNK_RULE");
+    return v == nullptr || std::string(v) != "model";
+}
 static std::string chunk_learn_key(const Options& o) {
     cudaDeviceProp pr{};
     std::string name = "unknown";
@@ -1767,6 +1777,7 @@ static std::string chunk_learn_key(const Options& o) {
            std::to_string((long long) o.batch) +
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? "/nodraft" : "/draft") +
+           (chunk_learn_wait_rule() ? "/w" : "") +   // (the wait rule's lines are their own: the model rule's line of the same machine is kept as it is)
            // a looped run reads the prompt through more layer visits (and, by the prompt type, with or without the pass-1 record in the loan): its
            // chunk is learned apart from the same machine's unlooped one
            (!o.loop_adapter.empty() && o.loop_passes != 1
@@ -1804,7 +1815,10 @@ static void chunk_learn_load(ChunkLearn& L, const Options& o) {
             L.settled = e.settled != 0; L.chosen = e.chosen; L.c_a = e.c_a; L.us_a = e.us_a; L.c_b = e.c_b; L.us_b = e.us_b;
         }
     }
-    if (!L.settled && L.c_a > 0 && L.c_b == 0) L.probe = cl_pure::probe_for(L.c_a);   // 0: no room below the reference (not used)
+    L.wait = chunk_learn_wait_rule();
+    if (L.wait) {   // the candidate chunk of an unsettled line is the next read's cut
+        if (!L.settled && L.c_a > 0 && L.c_b > 0) L.probe = L.c_b;
+    } else if (!L.settled && L.c_a > 0 && L.c_b == 0) L.probe = cl_pure::probe_for(L.c_a);   // 0: no room below the reference (not used)
 }
 static void chunk_learn_store(const ChunkLearn& L) {
     if (!L.on) return;
@@ -1865,6 +1879,55 @@ static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_u
     L.settled = true; L.chosen = best;   // a value below the reference caps the next start; none: the auto chunk stays free
     std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d, %.1f at %d: settled at %d (read cost accepted: %.0f%%)%s\n",
                  L.us_a, L.c_a, L.us_b, L.c_b, best > 0 ? best : L.c_a, 100.0 * L.eps, best > 0 ? "; the arena follows at the next start" : "; no cap");
+    chunk_learn_store(L);
+}
+
+// The wait rule (the DeepSeek branch's step, chunk_learn_pass in ds4_model.cu), with the verdict on the measured read.  f = the share of the GPU
+// timeline spent waiting for the experts' copies over six chunks' worth of reads; the first figure, at the arena's chunk, is the reference.  One step
+// proposes the chunk where the wait would cost eps more, chunk' = chunk * (f / (f + eps))^1.5 (rounded to 256) - here at most a halving a step and
+// never below 512: on this engine a small chunk's cost is mostly the experts it re-reads (host staging, the SSD), which the wait counter does not see
+// (6 Dec test: f read 0% at a 505 chunk, and the 24K-token read went from 417 to 81 tok/s).  So the proposal is only read, never believed: the
+// candidate is judged on its real microseconds a token (the line's us_a / us_b): accepted when within eps of the reference's, else the two-point
+// model (cl_pure::settle_pair) picks the smallest chunk within eps, or none.  chosen = 0: no cap (the auto chunk stays).  Never goes above the reference.
+static void chunk_learn_sample_wait(ChunkLearn& L, int64_t tokens, double wait_ms, double gpu_ms, double wall_ms, int c_used) {
+    if (!L.on || !L.wait || L.settled || !(gpu_ms > 0.0) || !(wall_ms > 0.0) || c_used < 256) return;
+    if (tokens < 2 * (int64_t) c_used) return;   // a pass of at least two chunks
+    L.w_wait += wait_ms; L.w_gpu += gpu_ms; L.w_wall += wall_ms; L.w_tok += tokens;
+    if (L.w_tok < (int64_t) cl_pure::kSampleChunks * c_used) return;   // a steady figure: six chunks' worth, from one read or several
+    const double f = std::min(1.0, L.w_wait / L.w_gpu);
+    const double us = 1000.0 * L.w_wall / (double) L.w_tok;
+    const int64_t toks = L.w_tok;
+    L.w_wait = L.w_gpu = L.w_wall = 0; L.w_tok = 0;
+    auto r256 = [](double c) { return (int) (std::lround(c / 256.0) * 256); };
+    const double eps = L.eps;
+    if (L.c_a == 0 || L.c_b == 0) {   // the reference was just read
+        L.c_a = c_used; L.us_a = us;
+        const double step = std::max(0.5, std::pow(std::max(f, 0.01) / (f + eps), 1.5));
+        const int next = std::max(cl_pure::kMinChunk, std::min(c_used, r256((double) c_used * step)));
+        if (c_used - next < 256) {
+            L.settled = true; L.chosen = 0; L.probe = 0;
+            std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference): no room to go down: settled, no cap\n",
+                         c_used, us, (long long) toks, 100.0 * f);
+        } else {
+            L.c_b = next; L.us_b = 0; L.probe = next;
+            std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference; the read cost accepted: %.0f%%): the next long read tests %d\n",
+                         c_used, us, (long long) toks, 100.0 * f, 100.0 * eps, next);
+        }
+        chunk_learn_store(L);
+        return;
+    }
+    // the candidate was read (about L.c_b): its real cost decides
+    L.us_b = us;
+    int best = 0;   // 0: no cap
+    // a cap is only taken at a chunk that was read and cost no more than the accepted share: no fit between two points
+    // (the fit chose an unread chunk that read 8% slower than the auto one)
+    if (us <= (1.0 + eps) * L.us_a) best = c_used;
+    L.c_b = c_used;
+    L.settled = true; L.probe = 0;
+    L.chosen = best >= L.c_a ? 0 : best;
+    std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d (waited %.0f%% for the SSD), %.1f at %d: settled at %d (read cost accepted: %.0f%%)%s\n",
+                 L.us_a, (int) L.c_a, 100.0 * f, us, c_used, L.chosen > 0 ? L.chosen : (int) L.c_a, 100.0 * eps,
+                 L.chosen > 0 ? "; the arena follows at the next start" : "; no cap");
     chunk_learn_store(L);
 }
 
@@ -15909,7 +15972,12 @@ int main(int argc, char** argv) {
                         sp.force_chunk(chunk_learn.probe, false, false);   // the learner's second point
                     else if (!planned && chunk_learn.settled && chunk_learn.chosen >= 256 && chunk_learn.chosen < sp.chunk())
                         sp.force_chunk(chunk_learn.chosen, false, false);   // settled: used from this read on (the arena follows at the next start)
+                    sp.set_wait_probe(chunk_learn.on && chunk_learn.wait && !chunk_learn.settled);
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
+                    if (chunk_learn.on && chunk_learn.wait && !chunk_learn.settled) {
+                        const auto w = sp.last_wait();
+                        chunk_learn.rd_wait += w.wait_ms; chunk_learn.rd_gpu += w.gpu_ms;
+                    }
                     strata::prefill::Prefill::set_on_layer_pass(nullptr);
                     return ok;
                 };
@@ -16697,6 +16765,7 @@ int main(int argc, char** argv) {
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const int64_t il_parts_before = il_parts;   // (a slot's decode inside this read is not the read's time: no sample then)
                 const auto tsp = Clock::now();
+                chunk_learn.rd_wait = chunk_learn.rd_gpu = 0;
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
@@ -16706,7 +16775,11 @@ int main(int argc, char** argv) {
                     const int64_t rt = read_to - at;
                     const int64_t C = (chunk_learn.probe > 0 && chunk_learn.probe < sp.chunk() && rt >= cl_pure::kPassChunks * (int64_t) chunk_learn.probe) ? chunk_learn.probe : sp.chunk();
                     const int64_t nch = (rt + C - 1) / C;
-                    chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
+                    if (chunk_learn.wait)
+                        chunk_learn_sample_wait(chunk_learn, rt, chunk_learn.rd_wait, chunk_learn.rd_gpu,
+                                               std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
+                    else
+                        chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
                 }
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();

@@ -138,6 +138,12 @@ public:
     /// its first token; `single`: the segment is one chunk (the stage helper may bind); `planned`: the chunks came
     /// from a --prefill-pipe plan (such a read takes no CPU share: its chunks overlap on the stages by design).
     void force_chunk(int64_t chunk, bool single, bool planned);
+    /// The learned prompt chunk's wait figure (the DeepSeek branch's rule): with the probe on, a run times its GPU timeline by phase (the
+    /// STRATA_PREFILL_TIMING events, without its log) and keeps, for the last run, how long the GPU waited for the experts' copies
+    /// (the "wait copy" phase) and the timeline's total; f = wait / gpu.  Off by default (no events).
+    void set_wait_probe(bool on) { wait_probe_ = on; }
+    struct WaitSample { double wait_ms = 0.0, gpu_ms = 0.0; };
+    WaitSample last_wait() const { return last_wait_; }
     /// One log line for a planned segment (the same as a whole read logs when its plan differs from chunk()).
     static void log_plan(int64_t n, int64_t chunk, int stages);
     /// The expert blobs this stage and the later ones copied host -> device so far (PrefillStats::experts_streamed).
@@ -343,6 +349,8 @@ private:
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
+    bool wait_probe_ = false;           ///< set_wait_probe
+    WaitSample last_wait_{};            ///< the last run's wait and GPU time (set_wait_probe)
     struct MultiCtx;                    ///< run_multi's job table, alive only inside that call
     MultiCtx* multi_ = nullptr;
     bool force_single_ = false, force_planned_ = false;

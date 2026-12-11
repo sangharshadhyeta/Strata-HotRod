@@ -3060,6 +3060,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     } help_scope{m, helped};
     PfTimer pt;
+    const bool pt_print = pt.on;   // (the log is STRATA_PREFILL_TIMING's; the wait probe times without it)
+    if (wait_probe_) pt.on = true;
+    last_wait_ = {};
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
     const cudaStream_t cs = (cudaStream_t) m.cs;
@@ -4401,6 +4404,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     double cpu_ms = 0;                    // the thread's time (the measured share)
                     std::future<bool> cpu_fut;
                     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
+                    int64_t nskip = 0, rtot = T * K;   // reused picks that take no row (a later loop pass), the computed rows
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
                     int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
                     bool cpu_cold = false;                // auto: one-time costs in the window (no reading)
@@ -4617,11 +4621,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             pt.mark(kPfHostGroup, cs);
                         }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
+                        // --loop-adapter, a later pass of a type that keeps the pass-1 outputs (4/6/7): the decode rule - a reused pick computes
+                        // nothing (its pass-1 output is written over its combine row below) - so its entry takes no GEMM row and its expert
+                        // no read for it.  The skipped entries' rows go last, after every computed row (rtot = the computed rows' end);
+                        // STRATA_PREFILL_REUSE_SKIP=0 computes them as before (the A/B).
+                        static const bool reuse_skip_on = [] { const char* v = std::getenv("STRATA_PREFILL_REUSE_SKIP"); return v == nullptr || v[0] != '0'; }();
+                        std::vector<int32_t> ru_h;
+                        if (reuse_skip_on && lp_later && lp_ru != nullptr && !latent) {
+                            ru_h.resize((size_t) (T * K));
+                            cudaMemcpy(ru_h.data(), lp_ru, (size_t) (T * K) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                        }
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                            if (!ru_h.empty() && ru_h[(size_t) i] >= 0) { ++nskip; continue; }
                             ++m.cnt[(size_t) e];
                         }
+                        rtot = T * K - nskip;
                         // STRATA_PREFILL_STANDIN: the picks replaced and the reads avoided, against the router's own picks (sa.pre_h).
                         // The dispatch (m.cnt) reads the stand-ins; the wanted counts below read the router's picks, as decode's
                         // `want` counts them before its swap (else the residency would follow the stand-ins and never see what the
@@ -4704,7 +4720,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         std::vector<char> on_peer;
-                        int64_t rows_local = T * K, rows_peer = 0;
+                        int64_t rows_local = rtot, rows_peer = 0;
                         if (m.pp && pre_mmq) {
                             on_peer.assign((size_t) m.g->n_expert, 0);
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
@@ -4721,7 +4737,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 on_peer[(size_t) e] = 1;
                                 rows_peer += c;
                             }
-                            rows_local = T * K - rows_peer;
+                            rows_local = rtot - rows_peer;
                         }
                         {
                             int32_t r = 0;
@@ -4740,8 +4756,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             rows_local -= rows_cpu;
                         }
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+                        int64_t skip_at = rtot;
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
+                            if (!ru_h.empty() && ru_h[(size_t) i] >= 0) {   // reused: a row of its own after the computed ones, filled at the combine
+                                slot_h[(size_t) i] = (int32_t) skip_at;
+                                src_h[(size_t) skip_at++] = (int32_t) (i / K);
+                                continue;
+                            }
                             const int32_t p = fill[(size_t) e]++;
                             slot_h[(size_t) i] = p;
                             src_h[(size_t) p] = latent ? (int32_t) ((i / K) * LG + lat_lab[e]) : (int32_t) (i / K);   // latent: the xl row token*G + group
@@ -4764,7 +4786,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool sort_all = detail::mmq_resident_sort_requested();
                         const bool sort_full = !sort_all && use_mmq && mmq_plan().group_sort[(size_t) l] &&
                                                order.size() >= (size_t) MMQ_GROUP;
-                        if (detail::mmq_resident_sort_eligible((sort_all || sort_full) && on_peer.empty(), use_mmq, lay.native,
+                        if (detail::mmq_resident_sort_eligible((sort_all || sort_full) && on_peer.empty() && nskip == 0, use_mmq, lay.native,
                                 m.cache != nullptr, m.host_res ? m.host_res + (size_t) l * m.g->n_expert : nullptr,
                                 m.g->n_expert, stream_all, !stream_all || seq_start[sidx] == seq_start[sidx + 1]))
                             detail::mmq_resident_sort_rows(ids_h, T * K, (int32_t) K, m.cnt, m.off, order, slot_h, src_h,
@@ -4827,7 +4849,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 std::fill(m.cpu_ones, m.cpu_ones + n1, 1.0f);
                                 m.cpu_ones_n = n1;
                             }
-                            const int64_t r0c = T * K - rows_cpu;
+                            const int64_t r0c = rtot - rows_cpu;
                             const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
                             if (cpu_share_env() < 0.0) {
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
@@ -5612,7 +5634,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.pend_n_gpu = n_stream - n_cpu;
                         }
                         stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
-                        const int64_t r0c = T * K - rows_cpu;
+                        const int64_t r0c = rtot - rows_cpu;
                         cudaMemcpyAsync(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
                                         cudaMemcpyHostToDevice, m.cs);
                         if (use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off)
@@ -6316,6 +6338,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     if (pt.on) {
         pt.fold();
+        double total = 0.0;
+        for (double v : pt.ms) total += v;
+        last_wait_ = {pt.ms[kPfWaitCopy], total};
+    }
+    if (pt.on && pt_print) {
         double total = 0.0;
         for (double v : pt.ms) total += v;
         std::string line;
