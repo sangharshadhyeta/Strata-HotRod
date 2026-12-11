@@ -1036,7 +1036,8 @@ struct Options {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
-    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given); the cap when loop_auto is set
+    bool loop_auto = false;                ///< --loop-auto (or --loop-passes auto): each window may pick its pass count up to the cap (not built yet: see below)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
@@ -1197,7 +1198,8 @@ void usage() {
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json); 'own' = no file (zero-start low-rank entry/mixer and scalars; rank and chunk sized from the free VRAM, overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
-                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8)\n"
+                 "  --loop-passes N|auto recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8); auto = the cap 2 with the per-window pick (--loop-auto)\n"
+                 "  --loop-auto          each window may pick its pass count up to the --loop-passes cap (the pick is not built yet: every window runs the cap)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -3284,7 +3286,16 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
-        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-passes") {
+            const std::string v = next("--loop-passes");
+            if (v == "auto") {   // the cap is the default 2 (the loop's own default T); the per-window pick is --loop-auto's
+                o.loop_auto = true;
+                o.loop_passes = 0;
+            } else {
+                o.loop_passes = std::atoi(v.c_str());
+            }
+        } else if (a == "--loop-auto")
+            o.loop_auto = true;
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -4409,14 +4420,18 @@ int main(int argc, char** argv) {
     int64_t loop_vram_bytes = 0;   // the adapter's device bytes on the primary GPU (free-memory delta across its load)
     if (!o.loop_adapter.empty() && o.loop_passes == 1)
         std::fprintf(stderr, "strata generate: --loop-passes 1: a single pass, the loop adapter is not loaded\n");
+    if (o.loop_auto && o.loop_adapter.empty())
+        std::fprintf(stderr, "strata generate: --loop-auto needs --loop-adapter; ignored\n");
     if (!o.loop_adapter.empty() && o.loop_passes != 1) {   // --loop-passes 1 = one pass, no pass 2: the same as no loop
         if (!o.serve && o.spec < 2)
             std::fprintf(stderr, "strata generate: --loop-adapter: plain decode (--spec below 2) runs the stock layers without the loop; use --spec 2 or more for the looped decode\n");
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
-            return 2;
-        }
+        // --batch with a loop runs: the batch windows walk the loop's schedule and every per-visit state is per slot (verify.cpp init_slots
+        // refuses a slot whose visit state differs from the stage's own, and capture_commit_batch commits each visit).  The refusal that
+        // was here is lifted; it is unproven on a GPU until the batch-vs-solo test (docs/LOOP_EXCEPTIONS.md, E6) has run.
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        if (o.loop_auto)   // the per-window pick is not built: until it is, every window runs the cap, as --loop-passes N does
+            std::fprintf(stderr, "strata generate: --loop-auto: every window runs the cap of %d passes; the per-window pick waits for the pass-2 skip "
+                                 "(STRATA_LOOP_SKIP=on or token logs the rule's decisions)\n", passes);
         if (passes < 2 || passes > 8) {
             std::fprintf(stderr, "strata generate: --loop-passes %d: the recurrent core runs 2..8 passes\n", passes);
             return 2;

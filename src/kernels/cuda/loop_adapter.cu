@@ -277,6 +277,7 @@ struct LoopAdapterStore {
     float* own_h = nullptr;       // [own_chunk, hc, rank]
     float* own_d = nullptr;       // [own_chunk, hc_dim]
     float* own_scale = nullptr;   // [own_chunk]
+    float* own_step_dev = nullptr;   // one float: the own step max the RMS-match kernel reads (loop_own_step_update writes it between windows)
     // Own learner measurements (loop_own_acc_alloc): own_acc_n doubles, zeroed before each decode window; null: nothing is measured.
     double* own_acc = nullptr;
     int own_acc_n = 0;
@@ -336,6 +337,7 @@ struct LoopAdapterStore {
         own_h = nullptr;
         own_d = nullptr;
         own_scale = nullptr;
+        own_step_dev = nullptr;
         own_acc = nullptr;
         own_acc_n = 0;
         own_row = nullptr;
@@ -358,6 +360,8 @@ bool g_row_on = false;
 int g_row0 = 0;
 // Set by loop_own_set, cleared by loop_own_save and loop_own_load: the save writes only what a learner changed since the last save or load.
 bool g_own_dirty = false;
+// C2 (STRATA_LOOP_OWN_ENTRY): the rank whose per-direction energy the entry measures (loop_own_entry_energy_on); 0 = not measured, nothing launched.
+int g_own_entry_rank = 0;
 LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
@@ -681,10 +685,32 @@ __global__ void own_lr_up_kernel(const float* __restrict__ H, const float* __res
     Dl[(size_t) t * (size_t) hc_dim + (size_t) j] = acc;
 }
 
+// C2 (STRATA_LOOP_OWN_ENTRY): acc[r] += sum over the chunk's (row, stream) entries of H[., ., r]^2, one block per direction r.  H is the chunk's
+// own_h as own_lr_down_kernel wrote it ([nt * hc][rank]); n_rows_hc = nt * hc.  The learner's step for direction r is eps * sqrt(e / acc[r]),
+// with e the entry's sum of m_prev^2 (the same window, the same rows), so the row count cancels.  Launch: grid(rank), block(256).
+__global__ void own_rank_energy_kernel(const float* __restrict__ H, int64_t n_rows_hc, int rank, double* __restrict__ acc) {
+    __shared__ double smem[256];
+    const int r = blockIdx.x;
+    double sum = 0.0;
+    for (int64_t k = threadIdx.x; k < n_rows_hc; k += blockDim.x) {
+        const double h = (double) H[k * (int64_t) rank + r];
+        sum += h * h;
+    }
+    smem[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) atomicAdd(acc + r, smem[0]);
+}
+
 // Own mode RMS-match step, per row: scale[t] = min(1, step * rms(R) / rms(Dl)) (0 when Dl is all zero), so the added change is at most
-// `step` times the residual's RMS.  Launch: grid(nt), block(any multiple of warpSize up to 1024; the host launches 256)
+// `step` times the residual's RMS.  `step_dev` is a device cell (the store's own_step_dev), read here, so a change of the step between
+// windows takes effect in the recorded graphs too.  Launch: grid(nt), block(any multiple of warpSize up to 1024; the host launches 256)
 __global__ void own_rms_scale_kernel(const float* __restrict__ R, const float* __restrict__ Dl, float* __restrict__ scale, int hc_dim,
-                                     float step) {
+                                     const float* __restrict__ step_dev) {
+    const float step = *step_dev;
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const float* rr = R + (size_t) t * (size_t) hc_dim;
@@ -1060,8 +1086,8 @@ void own_lr_delta(LoopAdapterStore& st, const float* src, const float* D, const 
 }
 
 // Own mode, after the residual R of nt rows holds the step's base: R += the delta of own_lr_delta, clamped to `step` times R's RMS.
-void own_lr_apply(LoopAdapterStore& st, float* R, int nt, int hc_dim, float step, cudaStream_t cs) {
-    own_rms_scale_kernel<<<(unsigned) nt, 256, 0, cs>>>(R, st.own_d, st.own_scale, hc_dim, step);
+void own_lr_apply(LoopAdapterStore& st, float* R, int nt, int hc_dim, cudaStream_t cs) {
+    own_rms_scale_kernel<<<(unsigned) nt, 256, 0, cs>>>(R, st.own_d, st.own_scale, hc_dim, st.own_step_dev);
     own_add_scaled_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(R, st.own_d, st.own_scale, hc_dim);
 }
 
@@ -1158,20 +1184,35 @@ bool own_core_env(LoopAdapter& cfg, std::string& err) {
     return true;
 }
 
-// STRATA_LOOP_OWN_STEP_MAX (read once): the largest added change of an own step, as a fraction of the residual's RMS (default 0.1).
-float own_step_max() {
-    static const float v = [] {
+// STRATA_LOOP_OWN_STEP_MAX: the largest added change of an own step, as a fraction of the residual's RMS.  Set in the environment, it is
+// fixed at that value (an explicit override).  Unset, it starts at kOwnStepStart and loop_own_step_update moves it to the median of the
+// measured later-pass change (STRATA_LOOP_SKIP=measure).  kOwnStepStart is the value in force until a measurement exists: the default
+// this code always had, kept as the starting point rather than tuned.
+constexpr float kOwnStepStart = 0.1f;
+float g_own_step = kOwnStepStart;
+bool g_own_step_fixed = false;
+
+void own_step_setup() {
+    static const bool once = [] {
         const char* e = std::getenv("STRATA_LOOP_OWN_STEP_MAX");
-        if (e == nullptr || e[0] == '\0') return 0.1f;
+        if (e == nullptr || e[0] == '\0') return true;
         char* end = nullptr;
         const double d = std::strtod(e, &end);
         if (end == e || *end != '\0' || !(d > 0.0)) {
-            std::fprintf(stderr, "strata loop: STRATA_LOOP_OWN_STEP_MAX='%s' is not a positive number (0.1 used)\n", e);
-            return 0.1f;
+            std::fprintf(stderr, "strata loop: STRATA_LOOP_OWN_STEP_MAX='%s' is not a positive number (%g used)\n", e,
+                         (double) kOwnStepStart);
+            return true;
         }
-        return (float) d;
+        g_own_step = (float) d;
+        g_own_step_fixed = true;
+        return true;
     }();
-    return v;
+    (void) once;
+}
+
+float own_step_max() {
+    own_step_setup();
+    return g_own_step;
 }
 
 // Own mode: no file, no LoRAs, no mixers or workspace weights.  The scalars start at zero and the up-projections too, so the delta is
@@ -1222,9 +1263,17 @@ bool upload_own_store(LoopAdapterStore& st, int dev, LoopAdapter& cfg, std::stri
     st.own_h = static_cast<float*>(st.alloc_dev(chunk * (size_t) cfg.hc * (size_t) rank * sizeof(float), err));
     st.own_d = static_cast<float*>(st.alloc_dev(chunk * (size_t) hc_dim * sizeof(float), err));
     st.own_scale = static_cast<float*>(st.alloc_dev(chunk * sizeof(float), err));
-    if (!st.own_h || !st.own_d || !st.own_scale) {
+    st.own_step_dev = static_cast<float*>(st.alloc_dev(sizeof(float), err));
+    if (!st.own_h || !st.own_d || !st.own_scale || !st.own_step_dev) {
         st.reset();
         return false;
+    }
+    {   // the step cell starts at the value in force (the env's, or the start value; a measured update moves it later)
+        const float v = own_step_max();
+        if (cudaMemcpy(st.own_step_dev, &v, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            st.reset();
+            return false;
+        }
     }
     cfg.coda_lora_layers = 0;
     cfg.total_lora_hooks = 0;
@@ -1445,6 +1494,63 @@ bool loop_own_set(int pass_idx, int slot, float v) {
     return ok;
 }
 
+// C2: the fixed unit direction of entry column r over the n_embd outputs: DCT-II mode r + 1, sqrt(2 / n) cos(pi (2i + 1)(r + 1) / (2n)).  No seed,
+// the same on every machine (up to libm).  Why a fixed basis: the learner moves one signed coefficient per rank direction (a derivative-free
+// ladder needs a scalar per move), and each direction is a smooth, mutually orthogonal pattern over the channels.
+static double entry_dir_value(int64_t n, int r, int64_t i) {
+    const double pi = 3.14159265358979323846;
+    return std::sqrt(2.0 / (double) n) * std::cos(pi * (double) (2 * i + 1) * (double) (r + 1) / (2.0 * (double) n));
+}
+
+bool loop_own_set_entry_column(int pass_idx, int r, double s) {
+    if (!loop_own()) return false;
+    const int64_t n = g_pub.n_embd;
+    const int rank = g_pub.entry_rank;
+    if (pass_idx < 0 || pass_idx >= g_pub.extra_passes() || r < 0 || r >= rank) return false;
+    const int64_t stride = own_stride(n, rank);
+    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) kOwnScalars + (size_t) rank * (size_t) n;   // U_e [n_embd, rank]
+    if (u0 + (size_t) n * (size_t) rank > g_own_host.size()) return false;
+    for (int64_t i = 0; i < n; ++i)
+        g_own_host[u0 + (size_t) i * (size_t) rank + (size_t) r] = (float) (s * entry_dir_value(n, r, i));
+    g_own_dirty = true;   // the next loop_own_save writes the host copy, as in loop_own_set
+    int prev = -1;
+    (void) cudaGetDevice(&prev);
+    bool ok = true;
+    for (int d = 0; d < kMaxDevices; ++d) {
+        LoopAdapterStore& st = g_stores[d];
+        if (!st.ready || st.own_params == nullptr) continue;
+        // one column: n values, one per row of U_e, the rows rank floats apart on both sides
+        const float* src = g_own_host.data() + u0 + (size_t) r;
+        if (cudaSetDevice(d) != cudaSuccess ||
+            cudaMemcpy2D(st.own_params + u0 + (size_t) r, (size_t) rank * sizeof(float), src, (size_t) rank * sizeof(float), sizeof(float),
+                         (size_t) n, cudaMemcpyHostToDevice) != cudaSuccess)
+            ok = false;
+    }
+    if (prev >= 0) (void) cudaSetDevice(prev);
+    return ok;
+}
+
+bool loop_own_entry_coeff(int pass_idx, double* out) {
+    if (!loop_own() || out == nullptr) return false;
+    const int64_t n = g_pub.n_embd;
+    const int rank = g_pub.entry_rank;
+    if (pass_idx < 0 || pass_idx >= g_pub.extra_passes()) return false;
+    LoopAdapterStore& st = current_store();
+    if (st.own_params == nullptr) return false;
+    const int64_t stride = own_stride(n, rank);
+    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) kOwnScalars + (size_t) rank * (size_t) n;
+    std::vector<float> u((size_t) n * (size_t) rank);
+    if (cudaMemcpy(u.data(), st.own_params + u0, u.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    for (int r = 0; r < rank; ++r) {
+        double c = 0.0;
+        for (int64_t i = 0; i < n; ++i) c += (double) u[(size_t) i * (size_t) rank + (size_t) r] * entry_dir_value(n, r, i);
+        out[r] = c;
+    }
+    return true;
+}
+
+void loop_own_entry_energy_on(int rank) { g_own_entry_rank = rank > 0 ? rank : 0; }
+
 float* loop_own_params(int* n_floats) {
     if (!loop_own()) return nullptr;
     LoopAdapterStore& st = current_store();
@@ -1492,6 +1598,23 @@ bool loop_own_acc_read(double* host, int n_doubles) {
 }
 
 float loop_own_step_bound() { return own_step_max(); }
+
+// Between windows (never inside a prompt read): moves the own step max to v on every ready device, as loop_own_set does for the parameters.
+// Nothing happens when the env fixes the value, or when v is not positive or is already in force.  Returns true when the value changed.
+bool loop_own_step_update(float v) {
+    own_step_setup();
+    if (g_own_step_fixed || !(v > 0.0f) || v == g_own_step) return false;
+    g_own_step = v;
+    int prev = -1;
+    (void) cudaGetDevice(&prev);
+    for (int d = 0; d < kMaxDevices; ++d) {
+        LoopAdapterStore& st = g_stores[d];
+        if (!st.ready || st.own_step_dev == nullptr) continue;
+        if (cudaSetDevice(d) == cudaSuccess) (void) cudaMemcpy(st.own_step_dev, &v, sizeof(float), cudaMemcpyHostToDevice);
+    }
+    if (prev >= 0) (void) cudaSetDevice(prev);
+    return true;
+}
 
 // --- per-row measurement buffer (loop_adapter.hpp: loop_own_row_*) ---
 void loop_own_row_attach(double* buf, int rows, int passes) {
@@ -1925,7 +2048,6 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
         const int rank = la.entry_rank;
         if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes()) return;
         const float* p = st.own_params + (size_t) pass_idx * (size_t) own_stride(la.n_embd, rank);
-        const float step = own_step_max();
         for (int t0 = 0; t0 < n_tok; t0 += la.own_chunk) {
             const int nt = std::min(la.own_chunk, n_tok - t0);
             const size_t off = (size_t) t0 * (size_t) dim;
@@ -1935,13 +2057,17 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             if (st.own_acc != nullptr)
                 loop_skip_measure(m_prev + off, anchor + off, (int64_t) nt * dim, nt,
                                   st.own_acc + loop_own_acc_entry(pass_idx), cs);
+            // C2: this chunk's energy per entry direction, from the H that own_lr_delta just wrote (only with the entry learner's buffer)
+            if (st.own_acc != nullptr && g_own_entry_rank > 0 && st.own_acc_n >= 9 * la.extra_passes() + la.extra_passes() * g_own_entry_rank)
+                own_rank_energy_kernel<<<(unsigned) rank, 256, 0, cs>>>(st.own_h, (int64_t) nt * hc, rank,
+                                                                        st.own_acc + loop_own_acc_rank(la.extra_passes(), rank, pass_idx, 0));
             own_entry_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(anchor + off, m_prev + off,
                                                                                                   R_out + off, p, dim);
             // STRATA_LOOP_SKIP=measure (captured with the window only): this row's own delta against the entry's output, before the add
             if (st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
                 loop_own_row_ratio(st.own_d, R_out + off, dim, nt,
                                    st.own_row + loop_own_row_index(0, st.own_row_passes, st.own_row_rows, pass_idx, g_row0 + t0), cs);
-            own_lr_apply(st, R_out + off, nt, dim, step, cs);
+            own_lr_apply(st, R_out + off, nt, dim, cs);
         }
         return;
     }
@@ -2039,7 +2165,6 @@ void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const floa
         }
         const int64_t stride = own_stride(la.n_embd, rank);
         const float* p = st.own_params + (size_t) pass_idx * (size_t) stride;   // p[1 + 2 * bnd] = dk, p[2 + 2 * bnd] = mp
-        const float step = own_step_max();
         for (int t0 = 0; t0 < n_tok; t0 += la.own_chunk) {
             const int nt = std::min(la.own_chunk, n_tok - t0);
             const size_t off = (size_t) t0 * (size_t) dim;
@@ -2057,7 +2182,7 @@ void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const floa
             if (st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
                 loop_own_row_ratio(st.own_d, R_out + off, dim, nt,
                                    st.own_row + loop_own_row_index(1 + bnd, st.own_row_passes, st.own_row_rows, pass_idx, g_row0 + t0), cs);
-            own_lr_apply(st, R_out + off, nt, dim, step, cs);
+            own_lr_apply(st, R_out + off, nt, dim, cs);
         }
         return;
     }

@@ -1242,30 +1242,96 @@ static void loop_suberr_register(int dev, double* sums, int steps, int per) {
     if (g_lp_sub_blocks.empty()) std::atexit(loop_suberr_report);
     g_lp_sub_blocks.push_back({dev, sums, steps, per});
 }
-// STRATA_LOOP_SKIP (read once; off or measure; any other value prints one line and is off; only off and measure are built): how big a later
-// pass's change is, per decode window (verify.hpp lp_skip_).  Measurement only: no output changes.
-static bool loop_skip_measure_env() {
-    static const bool on = [] {
+// STRATA_LOOP_SKIP (read once): how big a later pass's change is, per decode window (verify.hpp lp_skip_).  off (the default); measure
+// (the signals, no decision); on (the window-level rule is learned live and each window's decision is logged; nothing is skipped yet);
+// token (the same rule per row of a window).  Any other value prints one line and is off.
+enum class SkipMode { kOff, kMeasure, kOn, kToken };
+static SkipMode loop_skip_mode() {
+    static const SkipMode m = [] {
         const char* v = std::getenv("STRATA_LOOP_SKIP");
-        if (v == nullptr || std::strcmp(v, "off") == 0) return false;
-        if (std::strcmp(v, "measure") == 0) return true;
-        std::fprintf(stderr, "STRATA_LOOP_SKIP=%s: only off and measure are built; off used\n", v);
-        return false;
+        if (v == nullptr || std::strcmp(v, "off") == 0) return SkipMode::kOff;
+        if (std::strcmp(v, "measure") == 0) return SkipMode::kMeasure;
+        if (std::strcmp(v, "on") == 0) return SkipMode::kOn;
+        if (std::strcmp(v, "token") == 0) return SkipMode::kToken;
+        std::fprintf(stderr, "STRATA_LOOP_SKIP=%s: only off, measure, on and token are built; off used\n", v);
+        return SkipMode::kOff;
     }();
-    return on;
+    return m;
 }
-// The skip skeleton's bound on a later pass's relative change, COMPUTED from the measured pass-2 changes (no hand-set number): the skipped
-// change must stay below what pass 2 normally changes, so the bound is the low end of that measured distribution.  The quantile 0.1 is
-// the bottom decile: a skip that leaves less change than pass 2 makes in 9 windows of 10 is below its normal change.  Returns NaN when no
-// window measured pass 2 (then the verdict reports nothing found).
-constexpr double kSkipBoundQuantile = 0.1;
+// The skip skeleton's bound on a later pass's relative change, computed from the measured pass-2 changes: the bound is the quantile of
+// those changes at the risk share (skip_risk).  A skipped change at or below it is larger than at most that share of what pass 2 normally
+// changes.  Returns NaN when no window measured pass 2 (then the verdict reports nothing found).
+// STRATA_LOOP_SKIP_RISK: the one risk appetite on this path, so it is a setting: the share of the measured pass-2 changes a skipped change may
+// exceed.  Default 0.1 (the bottom decile); valid 0 < r <= 1.
+constexpr double kSkipRiskDefault = 0.1;
+static double skip_risk() {
+    static const double r = [] {
+        const char* e = std::getenv("STRATA_LOOP_SKIP_RISK");
+        if (e == nullptr || e[0] == '\0') return kSkipRiskDefault;
+        char* end = nullptr;
+        const double d = std::strtod(e, &end);
+        if (end == e || *end != '\0' || !(d > 0.0 && d <= 1.0)) {
+            std::fprintf(stderr, "strata loop: STRATA_LOOP_SKIP_RISK='%s' is not a fraction in (0, 1] (%g used)\n", e, kSkipRiskDefault);
+            return kSkipRiskDefault;
+        }
+        return d;
+    }();
+    return r;
+}
+// The bound from a list of measured later-pass changes (the risk share's quantile of them).  Taken by value: sorted here.
+static double skip_bound_of(std::vector<double> later) {
+    if (later.empty()) return NAN;
+    std::sort(later.begin(), later.end());
+    const size_t i = std::min(later.size() - 1, (size_t) ((double) later.size() * skip_risk()));
+    return later[i];
+}
 static double skip_bound_from(const std::vector<std::pair<double, double>>& pairs) {
     std::vector<double> later;
     for (const auto& p : pairs) later.push_back(p.second);   // (entry change, pass-2 core change) per window
-    if (later.empty()) return NAN;
-    std::sort(later.begin(), later.end());
-    return later[(size_t) ((double) later.size() * kSkipBoundQuantile)];
+    return skip_bound_of(std::move(later));
 }
+// The live learner of STRATA_LOOP_SKIP=on (windows) and token (rows): the samples so far, the rule learned from them (own_learn::skip_decide
+// over the samples, the bound from their changes), and what the rule would have done.  A sample is judged by the rule learned BEFORE it, so a
+// decision never sees its own window.  The rule is refreshed when the samples have grown by an eighth (a geometric schedule: the cost of a
+// refresh is linear in the samples, so the total stays linear).  Nothing is applied: would_* only counts.
+struct LiveLearner {
+    const char* name = "";
+    std::vector<strata::core::own_learn::SkipSample> s;
+    strata::core::own_learn::SkipLive v;
+    double bound = NAN;
+    size_t cached = 0;
+    unsigned long long samples = 0, eligible = 0, would = 0, would_matched = 0;
+    int state = -1;   // the logged state: 0 no threshold, 1 threshold found, 2 held-out check met
+    void judge(const strata::core::own_learn::SkipSample& x) {
+        ++samples;
+        if (!v.found || !strata::core::own_learn::skip_eligible(x, v.theta, bound)) return;
+        ++eligible;
+        if (!v.held_ok) return;
+        ++would;
+        if (x.change <= bound) ++would_matched;   // the skipped change would have stayed at or below the bound
+    }
+    void refresh() {
+        if (s.size() < cached + std::max<size_t>(1, cached / 8)) return;
+        cached = s.size();
+        std::vector<double> changes;
+        changes.reserve(s.size());
+        for (const auto& x : s) changes.push_back(x.change);
+        bound = skip_bound_of(std::move(changes));
+        v = strata::core::own_learn::skip_decide(s, bound);
+        const int st = !v.found ? 0 : v.held_ok ? 2 : 1;
+        if (st != state) {
+            state = st;
+            const char* what = st == 0 ? "no margin threshold clears the training samples"
+                               : st == 1 ? "a margin threshold clears the training samples, the held-out check is not met"
+                                         : "the held-out check is met: this rule would skip";
+            std::fprintf(stderr, "STRATA_LOOP_SKIP %s: %s (%zu samples, bound %.4g, theta %.4g, share %.4g); not applied, no skip is built\n",
+                         name, what, s.size(), bound, v.theta, v.share);
+        }
+    }
+};
+// The windows measured before the own step max follows their median (STRATA_LOOP_OWN_STEP_MAX unset).  16: the median of fewer values moves
+// with a single window, so a run's first windows do not set the step.  A stated count, not tuned.
+constexpr size_t kStepMinWindows = 16;
 struct LoopSkipBlock {
     double* sums = nullptr;          // the device sums (verify.hpp lp_skip_): 3 x passes
     int passes = 0;                  // T: index 0 is the first later pass's entry, index 3p the core end of later pass p (p = 1 .. T-1)
@@ -1286,6 +1352,11 @@ struct LoopSkipBlock {
     // that has both.  P = later passes.
     std::vector<std::vector<double>> dist;
     std::vector<std::vector<std::pair<double, double>>> corr;
+    // STRATA_LOOP_SKIP=on / token: the live learners (see LiveLearner).  win: one sample per window (its rows' smallest margin, largest
+    // own-delta ratio, the first later pass's change).  rw: one sample per row (token only).  Both stay empty in measure mode.
+    SkipMode mode = SkipMode::kOff;
+    LiveLearner win{"on (window)"};
+    LiveLearner rw{"token (row)"};
 };
 static std::vector<LoopSkipBlock> g_lp_skip_blocks;
 static LoopSkipBlock* loop_skip_find(const double* sums) {
@@ -1306,6 +1377,15 @@ static void loop_skip_deciles(std::vector<double>& v, const char* label) {
         std::fprintf(stderr, " %.4g", v[i]);
     }
     std::fprintf(stderr, "\n");
+}
+// One live learner's totals: the samples, what its learned rule would skip, and how many of those kept the change at or below the bound.
+static void live_print(const LiveLearner& l) {
+    const double n = (double) l.samples, e = (double) l.eligible, w = (double) l.would;
+    std::fprintf(stderr,
+                 "STRATA_LOOP_SKIP %s: samples %llu, the rule would skip %llu (share %.4g), of them %llu once the held-out check was met, "
+                 "and %llu of those kept the change at or below the bound (%.4g); not applied\n",
+                 l.name, l.samples, l.eligible, n > 0.0 ? e / n : NAN, l.would, l.would_matched,
+                 w > 0.0 ? (double) l.would_matched / w : NAN);
 }
 static void loop_skip_print(const LoopSkipBlock& b) {
     const double n1 = (double) b.n1, n2 = (double) b.n2, np = (double) b.np;
@@ -1372,6 +1452,11 @@ static void loop_skip_print(const LoopSkipBlock& b) {
                      "STRATA_LOOP_SKIP measure: skip skeleton (not applied): theta %.4g would skip %.4g of the windows; held-out check %s "
                      "(%lld held-out windows, mean change %.4g, measured bound %.4g)\n",
                      v.theta, v.share, v.held_ok ? "met" : "not met", v.n_held, v.mean_held, bound);
+    // the live learners (STRATA_LOOP_SKIP=on / token): what the learned rule would have done, sample by sample; nothing is applied
+    if (b.mode == SkipMode::kOn || b.mode == SkipMode::kToken) {
+        live_print(b.win);
+        if (b.mode == SkipMode::kToken) live_print(b.rw);
+    }
 }
 static void loop_skip_report() {   // (only blocks whose verifier is still alive at exit; a destroyed verifier printed its own)
     for (const auto& b : g_lp_skip_blocks) loop_skip_print(b);
@@ -1386,6 +1471,16 @@ static void loop_skip_register(double* sums, int passes) {
     const size_t P = (size_t) (passes - 1);
     b.dist.assign(4 * P, std::vector<double>());
     b.corr.assign(P, std::vector<std::pair<double, double>>());
+    b.mode = loop_skip_mode();
+    if (b.mode == SkipMode::kOn || b.mode == SkipMode::kToken) {
+        b.win.name = b.mode == SkipMode::kOn ? "on (window)" : "token (window)";
+        // what runs: the rule is learned and logged; no window or row is skipped (the window split that would skip pass 2 is not built)
+        std::fprintf(stderr, "STRATA_LOOP_SKIP %s: learns and logs; skipping arrives in a later version (no pass 2 is skipped)\n",
+                     b.mode == SkipMode::kOn ? "on" : "token");
+        if (!strata::kernels::loop_own())   // the own-delta signal is written by the own mode's launches only: the file adapter has no ratio to judge by
+            std::fprintf(stderr, "STRATA_LOOP_SKIP %s: the own-delta signal exists only with --loop-adapter own; the rule has no samples\n",
+                         b.mode == SkipMode::kOn ? "on" : "token");
+    }
     g_lp_skip_blocks.push_back(b);
 }
 static void loop_skip_drop(const double* sums) {   // the report of a verifier that is going: printed, then forgotten
@@ -1528,6 +1623,18 @@ void Verifier::loop_skip_window() {
     }
     // the skip skeleton's pair: the entry against the first later pass's own core change (the change a skip of that pass would leave)
     if (has1 && b->passes > 1 && has[1] != 0) b->pairs.push_back({s1, s[1]});
+    // The own step max, when STRATA_LOOP_OWN_STEP_MAX is not set: the median of the measured pass-2 change, the same quantity the skip
+    // bound reads.  Only once kStepMinWindows windows are measured (before that the value in force stays), and only in own mode.
+    if (strata::kernels::loop_own() && b->pairs.size() >= kStepMinWindows) {
+        std::vector<double> later;
+        for (const auto& p : b->pairs) later.push_back(p.second);
+        std::sort(later.begin(), later.end());
+        const size_t n = later.size();
+        const double med = n % 2 == 1 ? later[n / 2] : 0.5 * (later[n / 2 - 1] + later[n / 2]);   // the median (the mean of the two middle values when n is even)
+        const double before = (double) strata::kernels::loop_own_step_bound();
+        if (strata::kernels::loop_own_step_update((float) med))
+            std::fprintf(stderr, "strata loop own: step max %.4g -> %.4g (median of %zu measured later-pass changes)\n", before, med, n);
+    }
     // per-row signals: this window's rows (a row with a count of 0 was not measured; the buffer was zeroed before the window)
     if (lp_row_ != nullptr && b->dist.size() == 4 * (size_t) (b->passes - 1)) {
         const int P = b->passes - 1;
@@ -1556,6 +1663,46 @@ void Verifier::loop_skip_window() {
                 if (entry >= 0.0 && mg[2] > 0.0) b->corr[(size_t) q].push_back({mg[0], entry});
             }
         }
+        // STRATA_LOOP_SKIP=on|token: the live samples.  A row's sample: its router margin, its largest own-delta ratio over the later passes
+        // and the change of its last mixer step on the first later pass (kind 2, q 0).  A window's sample: the smallest margin over its rows,
+        // the largest ratio over them (every row must have a ratio: the own mode writes them), and the first later pass's change (s[1]).  Each
+        // sample is judged by the rule learned from the samples before it; then it is added, and the rule is refreshed.
+        if (b->mode == SkipMode::kOn || b->mode == SkipMode::kToken) {
+            double mmin = INFINITY, rmax = -INFINITY;
+            bool all_rows = true;
+            for (int row = 0; row < R; ++row) {
+                const double* mg = &rb[(size_t) strata::kernels::loop_own_row_index(3, P, R, 0, row)];
+                if (!(mg[2] > 0.0)) continue;
+                double rrow = -INFINITY, chg = NAN;
+                for (int q = 0; q < P; ++q) {
+                    for (int k = 0; k < 3; ++k) {
+                        const double* a = &rb[(size_t) strata::kernels::loop_own_row_index(k, P, R, q, row)];
+                        if (!(a[2] > 0.0 && a[1] > 0.0)) continue;
+                        const double ratio = std::sqrt(a[0] / a[1]);
+                        rrow = std::max(rrow, ratio);
+                        if (q == 0 && k == 2) chg = ratio;
+                    }
+                }
+                if (!(rrow > -INFINITY)) {   // no own-delta signal on this row
+                    all_rows = false;
+                    continue;
+                }
+                mmin = std::min(mmin, mg[0]);
+                rmax = std::max(rmax, rrow);
+                if (b->mode == SkipMode::kToken && chg == chg) {
+                    const strata::core::own_learn::SkipSample x{mg[0], rrow, chg};
+                    b->rw.judge(x);
+                    b->rw.s.push_back(x);
+                }
+            }
+            if (b->mode == SkipMode::kToken) b->rw.refresh();
+            if (has[1] != 0 && all_rows && mmin < INFINITY) {
+                const strata::core::own_learn::SkipSample x{mmin, rmax, s[1]};
+                b->win.judge(x);
+                b->win.s.push_back(x);
+            }
+            b->win.refresh();
+        }
     }
 }
 
@@ -1572,9 +1719,11 @@ void Verifier::own_learn_init(bool keeps_real) {
     own_learn_on_ = false;
     own_learn_gate_ = own_learn_flag("STRATA_LOOP_OWN_GATE");
     own_learn_mixer_ = own_learn_flag("STRATA_LOOP_OWN_MIXER");
-    if (!own_learn_gate_ && !own_learn_mixer_) return;
+    own_learn_entry_ = own_learn_flag("STRATA_LOOP_OWN_ENTRY");
+    own_learn_rank_ = 0;
+    if (!own_learn_gate_ && !own_learn_mixer_ && !own_learn_entry_) return;
     if (!strata::kernels::loop_own()) {
-        std::fprintf(stderr, "strata loop own: STRATA_LOOP_OWN_GATE and STRATA_LOOP_OWN_MIXER need --loop-adapter own; off\n");
+        std::fprintf(stderr, "strata loop own: STRATA_LOOP_OWN_GATE, STRATA_LOOP_OWN_MIXER and STRATA_LOOP_OWN_ENTRY need --loop-adapter own; off\n");
         return;
     }
     if (!keeps_real) {
@@ -1584,15 +1733,25 @@ void Verifier::own_learn_init(bool keeps_real) {
         return;
     }
     const int P = strata::kernels::loop_adapter().extra_passes();
+    // C2: the entry's rank directions (STRATA_LOOP_OWN_ENTRY) need one energy sum per extra pass and direction after the 9 per pass
+    // (loop_own_acc_rank); the rank is the loaded entry's, and a rank of 0 has no directions to learn
+    const int R = own_learn_entry_ ? strata::kernels::loop_adapter().entry_rank : 0;
+    if (own_learn_entry_ && R < 1) {
+        std::fprintf(stderr, "strata loop own: STRATA_LOOP_OWN_ENTRY: the own entry has no rank; the entry learner stays off\n");
+        own_learn_entry_ = false;
+    }
+    own_learn_rank_ = own_learn_entry_ ? R : 0;
     std::string err;
     {
         const OnDevice on_device(device_);
-        if (!strata::kernels::loop_own_acc_alloc(9 * P, err)) {
+        if (!strata::kernels::loop_own_acc_alloc(9 * P + P * own_learn_rank_, err)) {
             std::fprintf(stderr, "strata loop own: the learner is off: %s\n", err.c_str());
             (void) cudaGetLastError();
+            own_learn_rank_ = 0;
             return;
         }
     }
+    strata::kernels::loop_own_entry_energy_on(own_learn_rank_);   // 0 unless C2: then the entry measures its energy per direction
     // the starting values are the device's (a saved file may have set them); each parameter's slot is read at its pass's block
     std::vector<strata::core::own_learn::Param> params;
     {
@@ -1624,15 +1783,48 @@ void Verifier::own_learn_init(bool keeps_real) {
             }
         }
     }
-    if (params.empty()) return;
+    // C2: one parameter per entry rank direction and extra pass (kind 1, slot = the direction); the start value is the device's coefficient
+    // (zero at identity, or the loaded file's).  Same ladder, held-out check and log as C1; only its write differs (loop_own_set_entry_column).
+    if (own_learn_rank_ > 0) {
+        const size_t c1 = params.size();
+        bool read_ok = true;
+        for (int p = 1; p <= P && read_ok; ++p) {
+            std::vector<double> coeff((size_t) own_learn_rank_, 0.0);
+            {
+                const OnDevice on_device(device_);
+                read_ok = strata::kernels::loop_own_entry_coeff(p - 1, coeff.data());
+                if (!read_ok) (void) cudaGetLastError();
+            }
+            for (int r = 0; read_ok && r < own_learn_rank_; ++r) {
+                strata::core::own_learn::Param prm;
+                prm.pass = p;
+                prm.slot = r;
+                prm.value = coeff[(size_t) r];
+                prm.kind = 1;
+                params.push_back(prm);
+            }
+        }
+        if (!read_ok) {   // the entry's start values cannot be read: C2 stays off rather than start from a guess
+            std::fprintf(stderr, "strata loop own: STRATA_LOOP_OWN_ENTRY: the entry's coefficients cannot be read; the entry learner stays off\n");
+            params.resize(c1);
+            own_learn_rank_ = 0;
+            strata::kernels::loop_own_entry_energy_on(0);
+        }
+    }
+    if (params.empty()) {
+        own_learn_rank_ = 0;
+        strata::kernels::loop_own_entry_energy_on(0);
+        return;
+    }
     own_learn_.init(params);
     own_learn_on_ = true;
     own_learn_passes_ = P;
     sube_snap_.clear();
     std::fprintf(stderr,
-                 "strata loop own: learner on (gate %s, mixer %s): %zu parameters over %d extra passes; the objective is each pass's relative "
-                 "stand-in error (STRATA_LOOP_SUBERR's shadow, measured while on); step bound %g of the residual RMS (STRATA_LOOP_OWN_STEP_MAX)\n",
-                 own_learn_gate_ ? "on" : "off", own_learn_mixer_ ? "on" : "off", params.size(), P,
+                 "strata loop own: learner on (gate %s, mixer %s, entry %s): %zu parameters over %d extra passes; the objective is each pass's "
+                 "relative stand-in error (STRATA_LOOP_SUBERR's shadow, measured while on); step bound %g of the residual RMS "
+                 "(STRATA_LOOP_OWN_STEP_MAX)\n",
+                 own_learn_gate_ ? "on" : "off", own_learn_mixer_ ? "on" : "off", own_learn_rank_ > 0 ? "on" : "off", params.size(), P,
                  (double) strata::kernels::loop_own_step_bound());
 }
 
@@ -1664,7 +1856,7 @@ void Verifier::own_learn_window() {
         }
     }
     // the step bounds: this window's own measurements (zeroed before the window, read after its sync)
-    const size_t nacc = (size_t) 9 * (size_t) P;
+    const size_t nacc = (size_t) 9 * (size_t) P + (size_t) P * (size_t) own_learn_rank_;   // C2: the entry's energy per pass and direction after the 9
     std::vector<double> acc(nacc, 0.0);
     bool have = false;
     {
@@ -1675,9 +1867,18 @@ void Verifier::own_learn_window() {
     const auto& params = own_learn_.params();
     const double eps = (double) strata::kernels::loop_own_step_bound();
     std::vector<double> step(params.size(), 0.0);
+    std::vector<double> prio(params.size(), 0.0);   // C2's trial order: a direction's measured contribution (larger first)
     for (size_t j = 0; j < params.size() && have; ++j) {
         const int q = params[j].pass - 1;
-        if (params[j].slot == 0) {   // the entry gate: |dg| * rms(anchor - m_prev) <= eps * rms(m_prev)
+        if (params[j].kind == 1) {   // C2, the entry's direction r: |dc| * rms(H_r) / sqrt(n) <= eps * rms(R), rms(R) ~ rms(m_prev): |dc| <= eps * sqrt(e / h2_r)
+            const size_t oe = (size_t) strata::kernels::loop_own_acc_entry(q);
+            const double e = acc[oe + 1];
+            const double h2 = acc[(size_t) strata::kernels::loop_own_acc_rank(P, own_learn_rank_, q, params[j].slot)];
+            if (acc[oe + 2] > 0.0 && e > 0.0 && h2 > 0.0) {
+                step[j] = eps * std::sqrt(e / h2);
+                prio[j] = std::sqrt(h2 / e);   // the direction's contribution per unit coefficient, relative to the residual
+            }
+        } else if (params[j].slot == 0) {   // the entry gate: |dg| * rms(anchor - m_prev) <= eps * rms(m_prev)
             const size_t o = (size_t) strata::kernels::loop_own_acc_entry(q);
             const double d = acc[o], e = acc[o + 1];
             if (acc[o + 2] > 0.0 && d > 0.0 && e > 0.0) step[j] = eps / std::sqrt(d / e);
@@ -1692,26 +1893,29 @@ void Verifier::own_learn_window() {
         }
     }
     strata::core::own_learn::Event ev;
-    own_learn_.window_end(err, step, ev);
+    own_learn_.window_end(err, step, ev, own_learn_rank_ > 0 ? &prio : nullptr);
     using strata::core::own_learn::Event;
+    // the log names a C2 move's rank direction as such; the C1 lines keep their text
+    const bool col = ev.param >= 0 && (size_t) ev.param < params.size() && params[(size_t) ev.param].kind == 1;
+    const char* what = col ? "entry direction" : "slot";
     switch (ev.kind) {
     case Event::Start:
-        std::fprintf(stderr, "strata loop own: trial pass %d slot %d: %.6g -> candidate %.6g (step %.3g)\n", ev.pass, ev.slot, ev.from, ev.to,
+        std::fprintf(stderr, "strata loop own: trial pass %d %s %d: %.6g -> candidate %.6g (step %.3g)\n", ev.pass, what, ev.slot, ev.from, ev.to,
                      ev.delta);
         break;
     case Event::Keep:
         std::fprintf(stderr,
-                     "strata loop own: KEPT pass %d slot %d: %.6g -> %.6g (training pairs %lld, mean ln ratio %.4g; held-out pairs %lld, mean %.4g)\n",
-                     ev.pass, ev.slot, ev.from, ev.to, ev.n, ev.mean, ev.nh, ev.mean_h);
+                     "strata loop own: KEPT pass %d %s %d: %.6g -> %.6g (training pairs %lld, mean ln ratio %.4g; held-out pairs %lld, mean %.4g)\n",
+                     ev.pass, what, ev.slot, ev.from, ev.to, ev.n, ev.mean, ev.nh, ev.mean_h);
         break;
     case Event::RejectRule:
-        std::fprintf(stderr, "strata loop own: dropped pass %d slot %d candidate %.6g (training pairs %lld, mean ln ratio %.4g)\n", ev.pass,
-                     ev.slot, ev.to, ev.n, ev.mean);
+        std::fprintf(stderr, "strata loop own: dropped pass %d %s %d candidate %.6g (training pairs %lld, mean ln ratio %.4g)\n", ev.pass,
+                     what, ev.slot, ev.to, ev.n, ev.mean);
         break;
     case Event::RejectHeld:
         std::fprintf(stderr,
-                     "strata loop own: dropped pass %d slot %d candidate %.6g (the held-out pairs do not agree: %lld pairs, mean %.4g)\n",
-                     ev.pass, ev.slot, ev.to, ev.nh, ev.mean_h);
+                     "strata loop own: dropped pass %d %s %d candidate %.6g (the held-out pairs do not agree: %lld pairs, mean %.4g)\n",
+                     ev.pass, what, ev.slot, ev.to, ev.nh, ev.mean_h);
         break;
     case Event::NoData:
         std::fprintf(stderr,
@@ -1728,8 +1932,10 @@ void Verifier::own_learn_window() {
         const OnDevice on_device(device_);
         for (const auto& kv : w) {
             const auto& prm = params[(size_t) kv.first];
-            if (!strata::kernels::loop_own_set(prm.pass - 1, prm.slot, (float) kv.second))
-                std::fprintf(stderr, "strata loop own: could not write pass %d slot %d\n", prm.pass, prm.slot);
+            // C2 writes the whole column of the entry's up-projection (coefficient times its fixed direction); C1 writes one own float
+            const bool ok = prm.kind == 1 ? strata::kernels::loop_own_set_entry_column(prm.pass - 1, prm.slot, kv.second)
+                                          : strata::kernels::loop_own_set(prm.pass - 1, prm.slot, (float) kv.second);
+            if (!ok) std::fprintf(stderr, "strata loop own: could not write pass %d %s %d\n", prm.pass, prm.kind == 1 ? "entry direction" : "slot", prm.slot);
         }
     }
 }
@@ -2791,7 +2997,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // of the core layers (a slice per core layer, a row per window row) is placed in the window carve below (loop_record_sizes, E8/C6): one
     // arena with the rest of the window's buffers, so one sizing function and one free
     if (!strata::kernels::loop_type_check(err)) return false;
-    const bool skip_measure = loop_skip_measure_env();   // STRATA_LOOP_SKIP (read once: an unknown value is reported here, once)
+    const bool skip_measure = loop_skip_mode() != SkipMode::kOff;   // STRATA_LOOP_SKIP (read once: an unknown value is reported here, once)
     if (strata::kernels::loop_adapter().loaded() && max_t > 0) {
         const int64_t cl = strata::kernels::loop_adapter().core_len();
         const OnDevice on_device(device_);
@@ -3636,7 +3842,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = g.n_qsa_layers();
+    // the batch's per-slot tail snapshot is indexed by the QSA VISIT (qi = stp.qsa_slot): its stride is the whole model's visit count,
+    // which is the layer count when no loop is loaded (loop_visit_count then equals it), and the count the slots' qsa_states are carved with
+    const int64_t nQall = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -5435,14 +5643,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
-        // (no pending write, no inject)
+        // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read.
+        // Without STRATA_FUSE_HEAD_GR there is no pending write (post() wrote the last layer's residual).  With it, post()
+        // skipped that write, so this read folds it in (apply: R_out = R + bo_prev * 2 sigmoid(inj_prev / hc)), exactly as
+        // the bf16 fused head below does; the Q8_0 kernels honour `apply` like the bf16 ones.  Without this the head read
+        // the residual from before the last layer (this branch comes first in the chain, so the bf16 fused branch never ran).
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         if (mix_q8) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
+                if (fuse_head_gr) { a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC; a.inject_out = head_inj_; }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
@@ -5450,6 +5662,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.mixed = head_mixed_ + t * N;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
+            // (E12) the final step's checkpoint, as in the bf16 fused head: its residual is the write this read just made
+            if (fuse_head_gr && loop_mprev_last) cudaMemcpyAsync(R_mprev_, Rt(0), (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         }
         else if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -8091,10 +8305,18 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             err = "verify: a slot's session is not carved like the stage's own (layer range) or holds more cells than it (context)";
             return false;
         }
+        // --loop-adapter: a slot holds the same visit state as the stage's own session (the later passes' K/V and GDN states), or a
+        // window would read or write a visit the slot does not have
+        if (strata::kernels::loop_adapter().loaded() && (x->qsa_alloc != ss_->qsa_alloc || x->gdn_alloc != ss_->gdn_alloc)) {
+            err = "verify: a slot's session does not carry the loop's visit state (its qsa/gdn visits differ from the stage's own)";
+            return false;
+        }
     }
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    // the tail snapshot holds one indexer tail per QSA visit (a loop's later passes take their own): the visit count, the layer count unloaded
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim,
+                  nQ = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g_->qsa_interval, 0, g_->n_layers);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -8182,7 +8404,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
+    // the tail snapshot's stride: one per QSA visit (the layer count unloaded), as init_slots sizes it and the record writes it
+    const int64_t CB = 2 + MT, nQ = (int64_t) loop_visit_count(LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -8196,9 +8419,13 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         for (int t = 0; t < S; ++t)
             if (t == 0 || rows[t] != rows[t - 1])
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        // E1/E6: one step per VISIT of the window's schedule (build_loop_schedule over [lb_, le_); with no loop it is one step per layer, in
+        // order, whose slots are the running counts the batch commit used to keep).  A visit reads and writes its own state slot (gdn_slot,
+        // qsa_slot), the staging rows the record wrote for it and its own tail snapshot, so a later pass's visit is committed like the first
+        const auto commit_sched = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        for (size_t sidx = 0; sidx < commit_sched.size() && ok; ++sidx) {
+            const int64_t l = commit_sched[sidx].layer;
+            const int64_t gdn_index = commit_sched[sidx].gdn_slot, qsa_index = commit_sched[sidx].qsa_slot;
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
@@ -8242,7 +8469,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                          gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_);
-                ++gdn_index;
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
@@ -8259,7 +8485,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                                   0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
-                ++qsa_index;
             }
         }
         if (ok && ss_->ple.ready() && ple_stage())

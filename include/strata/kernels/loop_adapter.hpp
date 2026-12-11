@@ -131,6 +131,17 @@ bool loop_own();
 /// Returns false if not own mode or out of range.
 bool loop_own_set(int pass_idx, int slot, float v);
 
+/// C2 (STRATA_LOOP_OWN_ENTRY): sets the entry's up-projection column r of extra pass pass_idx to s times its fixed unit direction (the DCT-II
+/// mode r + 1 over n_embd, loop_adapter.cu), on every ready device, and marks the own parameters dirty.  Between windows only, like loop_own_set.
+bool loop_own_set_entry_column(int pass_idx, int r, double s);
+/// C2: the coefficient of each entry direction (out[0..rank-1]) of extra pass pass_idx on the current CUDA device: the projection of its up-projection
+/// columns onto their fixed unit directions (the start value of the learner, and the value a loaded file gives).  False if not own mode.
+bool loop_own_entry_coeff(int pass_idx, double* out);
+
+/// Move the own step max (STRATA_LOOP_OWN_STEP_MAX's value in force) to v, between windows, on every ready device.  Does nothing when the env
+/// fixes the value, when v is not positive, or when v is already in force.  Returns true when the value changed.
+bool loop_own_step_update(float v);
+
 /// Device pointer to the own parameters of the current CUDA device, `[T-1][own_stride]` FP32 (layout as loop_own_set).
 /// `n_floats` (nullable) gets the element count.  nullptr if not own mode.
 float* loop_own_params(int* n_floats);
@@ -400,6 +411,11 @@ bool loop_own_acc_read(double* host, int n_doubles);
 float loop_own_step_bound();   // the step bound in force (own_step_max)
 inline int loop_own_acc_entry(int q) { return 9 * q; }
 inline int loop_own_acc_mix(int /*passes*/, int q, int b) { return 9 * q + 3 + 3 * b; }
+// C2 (STRATA_LOOP_OWN_ENTRY): after the 9 doubles per pass, one sum of squares per pass q and rank direction r: the entry's H[t, s, r] over the
+// window's rows and streams.  Filled only after loop_own_entry_energy_on(rank); the learner's step for direction r is eps * sqrt(e / h2[r]).
+inline int loop_own_acc_rank(int passes, int rank, int q, int r) { return 9 * passes + q * rank + r; }
+/// C2: the entry's per-direction energy is measured from the next window on (rank > 0), and its accumulators are in the learner's buffer.
+void loop_own_entry_energy_on(int rank);
 
 // ---- STRATA_LOOP_SKIP=measure: per-row signals (measurement only; src/kernels/cuda/loop_own_row.cu) ----
 // Each row t of a call adds to acc[3t] (a value sum), acc[3t+1] (a second sum), acc[3t+2] (1 when the row was measured).

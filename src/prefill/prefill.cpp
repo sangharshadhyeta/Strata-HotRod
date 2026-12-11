@@ -1063,6 +1063,12 @@ static uint64_t loop_lm_rec_bytes_per_token() {
 static uint64_t loop_rec_elems(int64_t core_len, int64_t n_embd, int64_t rows) {
     return (uint64_t) (strata::kernels::loop_record_per_token(core_len, n_embd) / 2) * (uint64_t) rows;
 }
+// The device record's slices: one per core layer, or ONE slot under the checkpoint alias.  Under the alias every prompt is layer-major
+// (run_impl refuses the rest), and a layer-major visit is one (plan step, chunk) call: its pass-0 save is downloaded to the host right
+// after the save (lmh.rec_h), and its later-pass visit uploads its own slice before the restore reads it.  No other visit runs between
+// those two on the stream, so no two layers' slices are live on the device at once, and the host copy is the record between passes.
+// The loan's share of this list is loop_rec_elems(loop_rec_slots(core), N, rows): counted by bytes_needed_impl and carved by carve alike.
+static int64_t loop_rec_slots(int64_t core_len) { return checkpoint_alias_on() ? 1 : core_len; }
 // the record is a slice of the prompt's loan when the loaded type keeps it (loop types 4, 6, 7)
 static bool loop_rec_loaned() {
     return strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type());
@@ -1078,7 +1084,7 @@ struct LoopRecLoan {
     int32_t* orig = nullptr;     // [core][rows][10]
     uint16_t* sub = nullptr;     // [core][rows]
     int32_t* reuse = nullptr;    // [core][rows][10], the keeping types only
-    uint16_t* rec = nullptr;     // [core][rows][10][n_embd] fp16, the keeping types only
+    uint16_t* rec = nullptr;     // [core][rows][10][n_embd] fp16, the keeping types only; [1][rows][10][n_embd] under the checkpoint alias (loop_rec_slots)
     int64_t rows = 0;
 };
 // The loop's takes from the chunk loan, one list for carve (out set) and bytes_needed_impl (out null, counting): the small parts in one take,
@@ -1088,7 +1094,7 @@ static void take_loop_rec(Alloc& o, bool& ok, int64_t rows, int64_t n_embd, Loop
     const int64_t core = strata::kernels::loop_adapter().core_len();
     const bool keeps = loop_rec_loaned();
     uint8_t* const small = o.take<uint8_t>((size_t) loop_rec_small_bytes(core, rows, keeps), ok);
-    uint16_t* const rec = keeps ? o.take<uint16_t>((size_t) loop_rec_elems(core, n_embd, rows), ok) : nullptr;
+    uint16_t* const rec = keeps ? o.take<uint16_t>((size_t) loop_rec_elems(loop_rec_slots(core), n_embd, rows), ok) : nullptr;
     if (out == nullptr) return;
     *out = LoopRecLoan{};
     if (small != nullptr) {
@@ -4437,6 +4443,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const auto& lpad = strata::kernels::loop_adapter();
                     const bool lp_core = loop_on && l >= lpad.core_start && l < lpad.core_end;
                     const int64_t lp_lr = lp_core ? l - lpad.core_start : 0;
+                    // the device record's slot of this visit: its own core layer, or slot 0 under the checkpoint alias (loop_rec_slots: one
+                    // layer's slice is live at a time there, the host copy carries the rest).  orig and sub keep one slice per core layer
+                    const int64_t rec_slot = checkpoint_alias_on() ? 0 : lp_lr;
                     int32_t* const lp_or = lp_core ? m.lrec.orig + lp_lr * m.lrec.cap * 10 : nullptr;
                     uint16_t* const lp_sb = lp_core ? m.lrec.sub + lp_lr * m.lrec.cap : nullptr;
                     const bool lp_first = lp_core && pass == 0;
@@ -4463,7 +4472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  cudaMemcpyAsync(lp_sb, lmh.sub_h + (size_t) lp_lr * lmh.nrec + c0, (size_t) lm_h * sizeof(uint16_t),
                                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                                  (lmh.rec_h == nullptr ||
-                                  cudaMemcpyAsync(m.lrec.rec + lp_lr * m.lrec.rec_cap * 10 * N,
+                                  cudaMemcpyAsync(m.lrec.rec + rec_slot * m.lrec.rec_cap * 10 * N,
                                                   lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * 10 * N, (size_t) lm_h * 10 * N * sizeof(uint16_t),
                                                   cudaMemcpyHostToDevice, cs) == cudaSuccess);
                         // -1 matches no expert: a token without a record has no reuse and no substitute in this pass (loop_pick_status is 0)
@@ -5842,7 +5851,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         float* const rsd4 = use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
-                        uint16_t* const rc4 = m.lrec.rec + lp_lr * m.lrec.rec_cap * 10 * N;
+                        uint16_t* const rc4 = m.lrec.rec + rec_slot * m.lrec.rec_cap * 10 * N;
                         if (lp_first)
                             strata::kernels::loop_reuse_save(m.Dm, m.slot_dev, rsd4, lp_sb, rc4, (int) T, 0, (int) N, m.cs);
                         else

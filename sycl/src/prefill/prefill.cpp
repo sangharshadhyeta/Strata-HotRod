@@ -4464,8 +4464,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (sa.on) {
                         cudaMemcpyAsync(sa.res + (size_t) l * (size_t) g.n_expert, m.host_res + (size_t) l * (size_t) g.n_expert,
                                         (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
-                        standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.lo, sa.hi,
-                                      sa.margin, sa.edge, sa.pre, cs, sa.budget, sa.budget_tail);
+                        // no loop table here (this copy has no --loop-adapter): the one rule serves every row, as the CUDA path with lp null
+                        const StandinRule sr{sa.lo, sa.hi, sa.edge, sa.budget, sa.budget_tail};
+                        standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.margin, sa.pre, cs,
+                                      sr, sr, nullptr, nullptr);
                         if (sa.agree)
                             standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs);
                         sa_now = true;

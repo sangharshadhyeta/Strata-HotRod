@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -13,29 +14,48 @@ namespace strata::kernels {
 
 namespace {
 
-// The block size of the row reduction.  A power of two; the reduction is a shared-memory tree with a barrier per step, so it does not
-// depend on the warp width (no warpSize assumption), and the launches below always use this size.
-constexpr int kRowThreads = 256;
+// The logical reduction width: 256 lanes, fixed.  Lane l sums the row's elements j = l, l + 256, ..., and the lanes are then combined by a
+// tree of halves.  That order is the same whatever block the device runs, so the sums do not depend on the device.  The physical block
+// (row_block) only decides how many threads share the 256 lanes.  256 is the width the sums were first taken at; it is a fixed order, not
+// a tuned size.
+constexpr int kLanes = 256;
+
+// The physical block for a row of dim values: the largest power of two no bigger than the device's threads per block, the logical width and
+// the row length.  A device whose attribute cannot be read runs the logical width (the sums are the same either way).
+int row_block(int dim) {
+    int dev = 0;
+    int maxt = kLanes;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&maxt, cudaDevAttrMaxThreadsPerBlock, dev) != cudaSuccess) {
+        (void) cudaGetLastError();   // the failed query must not surface as the launch's error
+        maxt = kLanes;
+    }
+    const int cap = std::min(std::min(kLanes, maxt), dim);
+    int b = 1;
+    while (b * 2 <= cap) b *= 2;
+    return b;
+}
 
 // One block per row t: acc[3t] += sum delta^2, acc[3t+1] += sum base^2 (the delta and the residual it is added to), acc[3t+2] += 1.
 __global__ void own_row_ratio_k(const float* __restrict__ delta, const float* __restrict__ base, int dim, double* __restrict__ acc) {
     const int t = blockIdx.x;
     const float* dr = delta + (size_t) t * (size_t) dim;
     const float* br = base + (size_t) t * (size_t) dim;
-    double sd = 0.0, sb = 0.0;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        const double a = (double) dr[j], b = (double) br[j];
-        sd += a * a;
-        sb += b * b;
+    __shared__ double s1[kLanes], s2[kLanes];
+    for (int lane = threadIdx.x; lane < kLanes; lane += blockDim.x) {
+        double sd = 0.0, sb = 0.0;
+        for (int j = lane; j < dim; j += kLanes) {
+            const double a = (double) dr[j], b = (double) br[j];
+            sd += a * a;
+            sb += b * b;
+        }
+        s1[lane] = sd;
+        s2[lane] = sb;
     }
-    __shared__ double s1[kRowThreads], s2[kRowThreads];
-    s1[threadIdx.x] = sd;
-    s2[threadIdx.x] = sb;
     __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
-            s1[threadIdx.x] += s1[threadIdx.x + s];
-            s2[threadIdx.x] += s2[threadIdx.x + s];
+    for (int s = kLanes / 2; s > 0; s >>= 1) {
+        for (int i = threadIdx.x; i < s; i += blockDim.x) {
+            s1[i] += s1[i + s];
+            s2[i] += s2[i + s];
         }
         __syncthreads();
     }
@@ -61,7 +81,7 @@ __global__ void row_margin_k(const float* __restrict__ w, int K, double* __restr
 
 void loop_own_row_ratio(const float* delta, const float* base, int dim, int nt, double* acc, void* stream) {
     if (!delta || !base || !acc || dim < 1 || nt < 1) throw std::invalid_argument("loop_own_row_ratio: bad arguments");
-    own_row_ratio_k<<<(unsigned) nt, kRowThreads, 0, static_cast<cudaStream_t>(stream)>>>(delta, base, dim, acc);
+    own_row_ratio_k<<<(unsigned) nt, row_block(dim), 0, static_cast<cudaStream_t>(stream)>>>(delta, base, dim, acc);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(std::string("loop_own_row_ratio: ") + cudaGetErrorString(error));
 }

@@ -106,6 +106,12 @@ Each entry: **Where**, **What**, **Why** (class), **Break if removed**, **Fix th
 - **Fix**: the batch window iterates the same `loop_plan` as the single window, with visit-indexed staging (E1) and visit-indexed state for each slot (the slot's session must carry the visit state of C1). The per-slot checks at 7592-7598 (`layer_lo`, `gdn_ord0`, `qsa_ord0` equality) must also cover the extra visit carve.
 - **Cost and measure**: batch throughput with a loop; measure with --batch 2 and 3 on fixed prompt sets, both loop on and off. Quality: per-slot answers read in full.
 - **Deps and files**: verify.cpp (batch path) and generate.cpp (the start refusal, 4410). Large change: runs last in the verify batch.
+- **Status (qwen-own-next)**: the refusal is lifted (generate.cpp start check, serve/runconfig.py help). The batch path already walked
+  `sched_` (run_slot_rows); what was missing, fixed by reading: (1) capture_commit_batch walked the layers with running counters, so a later
+  pass's GDN and QSA visits were never committed; it now walks build_loop_schedule over [lb_, le_) with each visit's gdn_slot / qsa_slot.
+  (2) The batch tail snapshot (tail_snap_b_, its stride in the record as `nQall`, and the commit's `nQ`) held one slot per layer, but the
+  record indexes it by QSA visit: it is now sized and strided by loop_visit_count(kQsa, 0, n_layers) (= the layer count unloaded).
+  (3) init_slots refuses a slot whose qsa_alloc / gdn_alloc differ from the stage's own session (loaded only). Still unverified on a GPU.
 
 #### E7. Later-pass device plan on, pass 0 host plan: an asymmetric rule
 - **Where**: verify.cpp:3016-3035 (`loop_dplan_` = loaded && !always_publish && !all_resident; allocates `skip_`, `slot_off_d_`); 3273-3279 (`dpl`: the per-window switch: off with adaptive gate, chain, cyclic split, remote, m_bal, ar, latent, profiler); 4486-4500 (`dplan_s = device_plan_ || (dpl && lp_later)`, and the wait `if (dpl && sidx >= 1) wait_flag_ge(...)`).

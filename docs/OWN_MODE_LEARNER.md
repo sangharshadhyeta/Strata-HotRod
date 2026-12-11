@@ -260,7 +260,7 @@ Status: STRATA_LOOP_SKIP=measure reports the two signals below; nothing is skipp
 ### 9.2 The decision (window level)
 
 - A window runs one pass only when every row is decisive: margin at or above a learned threshold, and own-delta size at or below the bound.
-- The bound is computed from the measured later-pass change: `skip_bound_from` (verify.cpp) takes the bottom decile (kSkipBoundQuantile = 0.1) of the per-window pass-2 relative change. The threshold is chosen by `skip_verdict` (loop_own_learn.hpp) on training windows, and held-out windows (every fourth, as in the learner) must agree at the one-sided 90% bound before it is used.
+- The bound is computed from the measured later-pass change: `skip_bound_from` (verify.cpp) takes the quantile at the risk share of the per-window pass-2 relative change. The risk share is the setting STRATA_LOOP_SKIP_RISK (default 0.1, the bottom decile; valid 0 < r <= 1). Formula: bound = sorted[floor(n * r)], so a skipped change at or below the bound is larger than at most the share r of the pass-2 changes. The threshold is chosen by `skip_verdict` (loop_own_learn.hpp) on training windows, and held-out windows (`held_index`, the rule of section 9.7) must agree at the one-sided 90% bound before it is used.
 - A rotating shadow fraction of eligible windows still runs pass 2, so the held-out check stays live and the skip stops if it fails.
 
 ### 9.3 Graph variants (T x passes)
@@ -285,3 +285,34 @@ Status: STRATA_LOOP_SKIP=measure reports the two signals below; nothing is skipp
 - Nothing here is built or timed. The copy cost of A, the graph count, and whether a window-level skip changes answers are all unmeasured.
 - The margin-to-token-change relation is unmeasured (section 9.1).
 - The bound in 9.2 is computed from measured pass-2 change but has not been checked on live data.
+
+### 9.7 Learner statistics (no fixed counts; loop_own_learn.hpp)
+
+- Pair: d = ln(e_base / e_cand) over a base window and the candidate window after it. Noise: consecutive base windows at unchanged parameters differ only by window noise. n_noise is the sample of their differences d_bb = ln(e_base_prev / e_base_now), and the per-window noise floor is sigma = sqrt(var(d_bb) / 2). Two base windows differ by sqrt(2) sigma, which is why the division is by 2. A kept move clears the chain, so no noise pair spans it.
+- Decision pair count: n_need = max(2, ceil((z * sd_d / sigma)^2)), with z = kZ90 (the one-sided 90% normal quantile) and sd_d the sample sd of the trial's training d. This is the sample at which the test resolves an effect as large as the noise floor. Why no fixed count: the count follows from the spread the run actually shows, so a noisy trial waits longer and a quiet one decides sooner.
+- Decision: once the training pairs reach n_need, the candidate is kept when mean_d - z * se_d > 0 AND the held-out pairs agree (held_n >= 2 and mean_held - z * se_held > 0). Otherwise it is dropped. No cap by count: a trial cannot span a move, because a kept move ends the trial, so the pairs of one trial are one regime.
+- Held-out pairs: pair index i is held out when floor(sqrt(i + 1)) steps up at i (i = 0, 3, 8, 15, ...), so after n pairs floor(sqrt(n)) are held out. Why sqrt: the held-out veto's error falls more slowly than the training decision's (n^-1/4 against n^-1/2), so its count grows as sqrt(n). This is a heuristic chosen for that reason. No share is tuned and no optimum is claimed.
+- The minimum of two values (kSampleMin) is the smallest sample with a variance, not a tuned number.
+
+### 9.8 The own step max (STRATA_LOOP_OWN_STEP_MAX)
+
+- Unset: it starts at 0.1, the value this code always used, kept as the starting point. With STRATA_LOOP_SKIP=measure and own mode, once 16 windows are measured (kStepMinWindows: the median of fewer values moves with one window), the verifier sets it to the median of the measured later-pass relative change, the same quantity as the skip bound. loop_own_step_update writes the device cell the RMS-match kernel reads, so recorded graphs see the new value, and every change is logged.
+- Set in the environment: fixed at that value, no update.
+- Caveat: in own mode the step is part of the own delta itself, so under measure a derived step changes the own output, not only the measurement. The measure flag is a diagnostic flag; the derived value is therefore not the default of a no-measure run.
+
+### 9.9 Built so far: the live rule, log only (STRATA_LOOP_SKIP=on and token)
+
+- What runs: under `on`, each decode window's sample (smallest router margin over its rows, largest own-delta ratio over them, the first later pass's change) is judged by the rule learned from the windows before it, then added. The rule is own_learn::skip_decide (loop_own_learn.hpp): theta is a 10%..90% quantile of the training margins, the held-out samples (held_index) must agree at the one-sided 90% bound, and the bound is the STRATA_LOOP_SKIP_RISK quantile of the measured changes. `token` does the same per row (the row's change is its last mixer step on the first later pass). The rule is refreshed on a geometric schedule (every eighth more samples); LiveLearner in verify.cpp.
+- What does not run: no window or row is skipped. Output is the same as `measure`. The log says "not applied" on every state change and at exit ("would skip", and how many of those kept the change at or below the bound).
+- `--loop-auto` (or `--loop-passes auto`) is accepted and runs the cap (2 by default) on every window, as now. The per-window pick is blocked (9.10).
+- Own mode only: the ratio signal is written by the own kernels, so the file adapter has no samples (one line says so).
+
+### 9.10 What blocks the skip itself
+
+- The margin and the own-delta ratio are produced inside the window graph, after pass 1's core exit and before pass 2. The graph variant is chosen on the host at launch (exec_ by T), so no host choice of 1 or N passes can use this window's own signals. A device-side choice needs a conditional graph node (none is used in record_window) or a host sync inside the window (the graph would split into two).
+- Route A, the split: graph A = the window up to pass 1's core exit, with a decision kernel that writes one word (min margin >= theta and max ratio <= bound, both as device scalars the learner writes between windows); the host reads that word after an event (one small read per window; its cost is unmeasured); graph B1 = pass 2 and the tail as today, or graph B0 = the copy of pass-1 K/V and GDN slots into pass 2's slots (9.4 A) and the same tail. Graph keys become (T, passes, variant). The N=1 and no-loop paths keep the single graph.
+- Route B, a conditional IF node: the same decision on the device, with pass 2 in the node's body. It avoids the host read, but stream capture does not create conditional nodes, so the body has to be built with the explicit graph API (cudaGraphAddNode, a handle set by the decision kernel, and the body captured with cudaStreamBeginCaptureToGraph). Not checked against CUDA 13.3 here.
+- Why neither is built: record_window is one pass over the layer schedule with closures for pre/post, pending residual writes folded into the next mixer, a look-ahead stream forked and joined once per window, stage chains and hand-offs, and the head after the loop. Both routes need that recording to stop at pass 1's core exit and resume in a second capture with the same state. The capture, prelaunch, run and pipelined launch paths (exec_, exec_nr_, cyc_graphs_, batch graphs) all change with it. Built without a build or a GPU run, a mistake there gives wrong tokens without an error, so the split waits for a session that can build and compare outputs against STRATA_LOOP_SKIP=off.
+- The K/V and GDN copy of 9.4 would be conditional on the same decision, so it has the same blocker. Its slot map (which pass-2 ordinal each core layer's K/V and GDN state uses) has to be read from session_init's carve before the copy is written.
+- Shadow share (for when skipping exists): a rotating share of eligible windows still takes pass 2 and is compared. The share is meant to come from the learner's n_need (the existing noise-floor logic in loop_own_learn.hpp); not built, since nothing is skipped yet.
+- Per-token skip as a speedup is blocked by the GDN layers: the recurrence advances one state in place for each token, so a row left out of pass 2 cannot simply be dropped from the sequence. The row-wise kernels (MoE routing, cross-pass mixer, QSA attention with each row's K/V position) could be compacted; the GDN step needs per-row state saves first. `token` therefore only measures.

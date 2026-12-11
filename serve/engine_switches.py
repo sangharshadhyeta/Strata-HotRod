@@ -129,6 +129,10 @@ ROWS = [
     ("--loop-passes", "Loop passes", "number", 2.0,
      "How many times the middle layers run. Applies only when a loop adapter is configured; valid values are 1 (off) or 2 to 8.",
      {**num(1, True), "off_value": 1, "max": 8}),
+    ("--loop-auto", "Pass count per window", "toggle", False,
+     "Each window may pick its own pass count, up to the Loop passes setting (the same as --loop-passes auto). Not built yet: every "
+     "window runs the cap today, as without this. Applies only when a loop adapter is configured.",
+     flags("--loop-auto")),
     ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
      "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
      "the loop type's own rule. Applies only when a loop adapter is loaded.", {"ranks": True}),
@@ -149,14 +153,29 @@ ROWS = [
      "loaded.", env_on_off()),
     ("STRATA_LOOP_SKIP", "Pass 2 skip", "words", "off",
      "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
-     "pass's change is. Applies only when a loop adapter is loaded.",
-     words("measure")),
+     "pass's change is. on learns live from the windows whether a rule holds (a router margin threshold, and the own-delta bound) and "
+     "logs what it would skip: learns and logs; skipping arrives in a later version, so no pass 2 is skipped yet. token learns and logs "
+     "the same rule per row; it is measure-only, since a skipped row cannot leave the GDN recurrence. "
+     "Applies only when a loop adapter is loaded.",
+     words("measure", "on", "token")),
+    ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,
+     "The share of the measured pass 2 changes that a skipped change may be larger than: the skip bound is that quantile of them. "
+     "A fraction from 0 to 1; it sets the bound in the measure, on and token reports. Applies only with the pass 2 skip set to "
+     "measure, on or token.",
+     num(0.0)),
     ("STRATA_LOOP_OWN_GATE", "Own entry learner", "toggle", False,
      "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
      "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_OWN_MIXER", "Own mixer learner", "toggle", False,
      "Learns the own loop's mixer scalars at the first and last core step for each extra pass, under the same held-out check. "
      "Applies only with --loop-adapter own.", env_on_off()),
+    ("STRATA_LOOP_OWN_ENTRY", "Own low-rank entry learner", "toggle", False,
+     "Learns the own loop's low-rank entry for each extra pass from the live decode windows: one coefficient per rank direction, moved "
+     "in turn with the same held-out check as the gate and the mixer. Applies only with --loop-adapter own.", env_on_off()),
+    ("STRATA_LOOP_OWN_STEP_MAX", "Own step bound", "number", None,
+     "The largest change an own pass may add, as a share of the residual's size. Unset, it starts at 0.1 and, with the pass 2 skip set "
+     "to measure, follows the median of the measured pass 2 change. A value here fixes it. Applies only with --loop-adapter own.",
+     num(0.0)),
     ("STRATA_LOOP_SLOTS", "Pass 2 counts slot demand", "toggle", False,
      "Off (the default): the expert-slot layout counts pass 1's demand only, so the loop does not move slots toward the core layers. "
      "On: every pass counts its demand. Applies only when a loop adapter is loaded.", env_on_off()),

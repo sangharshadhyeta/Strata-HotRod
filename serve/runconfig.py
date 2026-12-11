@@ -72,8 +72,8 @@ SWITCHES = {
     "kv_grow": {"kind": "toggle", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
                 "help": "The conversation cache grows as a conversation grows."},
     "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
-                 "help": "How many requests the engine decodes together (--batch). With a loop adapter loaded, 2 or more makes the "
-                         "engine refuse to start: --loop-adapter does not support --batch > 0 yet."},
+                 "help": "How many requests the engine decodes together (--batch). Works with a loop adapter loaded too: each "
+                         "request keeps its own loop state."},
     "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
                "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
     "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,

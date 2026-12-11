@@ -736,7 +736,9 @@ private:
     // (loop_own_acc_*, zeroed before each decode window).  sube_snap_ is lp_sube_ at the last window (the per-window difference).
     bool own_learn_on_ = false;
     bool own_learn_gate_ = false, own_learn_mixer_ = false;
+    bool own_learn_entry_ = false;          ///< STRATA_LOOP_OWN_ENTRY (C2): the low-rank entry's rank directions are learned too
     int own_learn_passes_ = 0;
+    int own_learn_rank_ = 0;                ///< the entry rank the C2 measurements are laid out for (0: no C2 parameters)
     strata::core::own_learn::Learner own_learn_;
     std::vector<double> sube_snap_;
     void own_learn_init(bool keeps_real);   ///< at init: reads the flags, allocates the learner's measurements, sets the parameters
