@@ -391,6 +391,16 @@ void loop_stopp_rows(const float* logits, int n_vocab, int T, const int32_t* ids
 // acc[1] += sum x^2, acc[2] += n_rows (double).  Accumulates across calls; the host reads acc after the window's sync.
 void loop_skip_measure(const float* x, const float* y, int64_t n_el, int n_rows, double* acc, void* stream);
 
+// ---- own-mode learner measurements (loop_adapter.cu): 9 doubles per extra pass q, each a (d, e, count) triple of loop_skip_measure ----
+// entry (anchor vs m_prev) at 9q; the mixer's boundary step b (0 first core step, 1 last) at 9q + 3 + 3b.  Allocated only by the learner; zeroed
+// before each decode window; null (nothing launched) otherwise.
+bool loop_own_acc_alloc(int n_doubles, std::string& err);
+void loop_own_acc_reset(void* stream);
+bool loop_own_acc_read(double* host, int n_doubles);
+float loop_own_step_bound();   // the step bound in force (own_step_max)
+inline int loop_own_acc_entry(int q) { return 9 * q; }
+inline int loop_own_acc_mix(int /*passes*/, int q, int b) { return 9 * q + 3 + 3 * b; }
+
 // ---- STRATA_LOOP_SKIP=measure: per-row signals (measurement only; src/kernels/cuda/loop_own_row.cu) ----
 // Each row t of a call adds to acc[3t] (a value sum), acc[3t+1] (a second sum), acc[3t+2] (1 when the row was measured).
 // loop_own_row_ratio: acc[3t] += sum delta^2, acc[3t+1] += sum base^2 over the row (dim floats): delta = the own pass's change (the
