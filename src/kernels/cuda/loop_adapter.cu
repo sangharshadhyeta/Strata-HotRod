@@ -12,10 +12,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -275,6 +277,13 @@ struct LoopAdapterStore {
     float* own_h = nullptr;       // [own_chunk, hc, rank]
     float* own_d = nullptr;       // [own_chunk, hc_dim]
     float* own_scale = nullptr;   // [own_chunk]
+    // Own learner measurements (loop_own_acc_alloc): own_acc_n doubles, zeroed before each decode window; null: nothing is measured.
+    double* own_acc = nullptr;
+    int own_acc_n = 0;
+    // Per-row measurement buffer (loop_own_row_attach; not owned): double [4][own_row_passes][own_row_rows][3]; null: nothing is measured.
+    double* own_row = nullptr;
+    int own_row_rows = 0;
+    int own_row_passes = 0;
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -327,6 +336,11 @@ struct LoopAdapterStore {
         own_h = nullptr;
         own_d = nullptr;
         own_scale = nullptr;
+        own_acc = nullptr;
+        own_acc_n = 0;
+        own_row = nullptr;
+        own_row_rows = 0;
+        own_row_passes = 0;
         ready = false;
         device = -1;
     }
@@ -338,6 +352,12 @@ bool g_own = false;  // --loop-adapter own (no file); set by loop_adapter_load
 // Own mode: the host copy of every own parameter.  It is the source of each device's replica (loop_adapter_replicate uploads it, so a
 // replica carries the current values, not the start values) and loop_own_set writes it as well as the devices.
 std::vector<float> g_own_host;
+// The per-row measurement's capture state: on only while a decode window's graph is recorded (verify.cpp), with the window row of the
+// group being recorded.  Off everywhere else, so prompt reads and the learner's own launches write nothing to the per-row buffer.
+bool g_row_on = false;
+int g_row0 = 0;
+// Set by loop_own_set, cleared by loop_own_save and loop_own_load: the save writes only what a learner changed since the last save or load.
+bool g_own_dirty = false;
 LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
@@ -1157,8 +1177,8 @@ float own_step_max() {
 // Own mode: no file, no LoRAs, no mixers or workspace weights.  The scalars start at zero and the up-projections too, so the delta is
 // exactly zero and the pass is the identity (entry keeps m_prev, mixer keeps x).  The down-projections get a fixed deterministic
 // start (uniform, scale 1/sqrt(n_embd)) so that a later learner has a gradient to move; they do not change the output while U is zero.
-// TODO(own-save): the own parameters are not written to or read from the learned-state files yet (no whole-or-nothing save helper
-// for them was found); they start at identity on every load.
+// The learned values are kept across restarts by loop_own_save / loop_own_load (below): the file holds g_own_host, the start values are only
+// the first load's.
 int64_t own_param_count(const LoopAdapter& cfg) { return (int64_t) (cfg.num_passes - 1) * own_stride(cfg.n_embd, cfg.entry_rank); }
 
 // Own mode start values into g_own_host (see upload_own_store): zero everywhere except the down-projections D_e and D_m.
@@ -1411,6 +1431,7 @@ bool loop_own_set(int pass_idx, int slot, float v) {
     const size_t off = (size_t) pass_idx * (size_t) stride + (size_t) slot;
     if (off >= g_own_host.size()) return false;
     g_own_host[off] = v;
+    g_own_dirty = true;   // the next loop_own_save writes the host copy (the file is the whole vector, see loop_own_save)
     int prev = -1;
     (void) cudaGetDevice(&prev);
     bool ok = true;
@@ -1430,6 +1451,220 @@ float* loop_own_params(int* n_floats) {
     if (n_floats != nullptr)
         *n_floats = (int) (g_pub.extra_passes() * own_stride(g_pub.n_embd, g_pub.entry_rank));
     return st.own_params;
+}
+
+// --- own-mode learner measurements (loop_adapter.hpp: loop_own_acc_*) ---
+// The sums live on the current device's store.  They are launched only by the own entry and mixer below, and only while allocated, so a
+// run without the learner launches nothing extra.  The decode window zeroes them before it launches (loop_own_acc_reset), so a prompt read
+// between windows adds nothing that a window then reads.
+bool loop_own_acc_alloc(int n_doubles, std::string& err) {
+    if (!loop_own() || n_doubles < 1) {
+        err = "loop_adapter: the own learner measurements need own mode";
+        return false;
+    }
+    LoopAdapterStore& st = current_store();
+    if (!st.ready) {
+        err = "loop_adapter: the own learner measurements need a loaded adapter on this device";
+        return false;
+    }
+    if (st.own_acc == nullptr || st.own_acc_n < n_doubles) {
+        st.own_acc = static_cast<double*>(st.alloc_dev((size_t) n_doubles * sizeof(double), err));
+        if (st.own_acc == nullptr) return false;
+        st.own_acc_n = n_doubles;
+    }
+    if (cudaMemset(st.own_acc, 0, (size_t) st.own_acc_n * sizeof(double)) != cudaSuccess) {
+        err = "loop_adapter: cannot zero the own learner measurements";
+        return false;
+    }
+    return true;
+}
+
+void loop_own_acc_reset(void* stream) {
+    LoopAdapterStore& st = current_store();
+    if (st.own_acc == nullptr) return;
+    (void) cudaMemsetAsync(st.own_acc, 0, (size_t) st.own_acc_n * sizeof(double), static_cast<cudaStream_t>(stream));
+}
+
+bool loop_own_acc_read(double* host, int n_doubles) {
+    LoopAdapterStore& st = current_store();
+    if (st.own_acc == nullptr || host == nullptr || n_doubles < 1 || n_doubles > st.own_acc_n) return false;
+    return cudaMemcpy(host, st.own_acc, (size_t) n_doubles * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+float loop_own_step_bound() { return own_step_max(); }
+
+// --- per-row measurement buffer (loop_adapter.hpp: loop_own_row_*) ---
+void loop_own_row_attach(double* buf, int rows, int passes) {
+    LoopAdapterStore& st = current_store();
+    st.own_row = buf;
+    st.own_row_rows = buf != nullptr ? rows : 0;
+    st.own_row_passes = buf != nullptr ? passes : 0;
+}
+
+void loop_own_row_capture(bool on, int row0) {
+    g_row_on = on;
+    g_row0 = row0;
+}
+
+
+// --- own-mode learned parameters on disk (--loop-adapter own) ---
+// The file is the magic "SOWN", a u32 version, the loop shape (n_embd, num_passes, core_start, core_end, entry_rank, hc, the float count) and
+// then the float count of FP32 values in g_own_host's layout (loop_own_set).  Load is whole or nothing: the file is read in full and checked
+// against the shape and its own length, then copied to the host copy and to every device; if a device copy fails, the previous values are
+// written back.  Nothing is half-loaded.  A file adapter never writes or reads this file (its learned files have other names and magics), and
+// own mode never reads a file of another shape or version: each refusal is one reason, and the caller logs that one line.
+namespace {
+
+constexpr char kOwnMagic[4] = {'S', 'O', 'W', 'N'};
+constexpr uint32_t kOwnFileVersion = 1;
+
+struct OwnFileHeader {
+    char magic[4];
+    uint32_t version;
+    int64_t n_embd, num_passes, core_start, core_end, entry_rank, hc, n_floats;
+};
+
+// Writes `vals` to every device that holds a replica of the own parameters.  False on the first failed copy (the caller restores).
+bool own_upload_all(const std::vector<float>& vals) {
+    int prev = -1;
+    (void) cudaGetDevice(&prev);
+    bool ok = true;
+    for (int d = 0; d < kMaxDevices; ++d) {
+        LoopAdapterStore& st = g_stores[d];
+        if (!st.ready || st.own_params == nullptr) continue;
+        if (cudaSetDevice(d) != cudaSuccess ||
+            cudaMemcpy(st.own_params, vals.data(), vals.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+            ok = false;
+    }
+    if (prev >= 0) (void) cudaSetDevice(prev);
+    return ok;
+}
+
+}  // namespace
+
+// STRATA_OWN_SAVE (read once): unset or any value but 0 = on.  0 = the own parameters are neither saved nor loaded (each start is the identity).
+bool loop_own_save_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_OWN_SAVE");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool loop_own_save(const std::string& path, std::string& msg) {
+    if (!loop_own()) {
+        msg = "not own mode";
+        return false;
+    }
+    if (!g_own_dirty) {
+        msg = "unchanged since the last save or load";
+        return true;
+    }
+    const LoopAdapter& cfg = g_pub;
+    OwnFileHeader h{};
+    std::memcpy(h.magic, kOwnMagic, sizeof kOwnMagic);
+    h.version = kOwnFileVersion;
+    h.n_embd = cfg.n_embd;
+    h.num_passes = cfg.num_passes;
+    h.core_start = cfg.core_start;
+    h.core_end = cfg.core_end;
+    h.entry_rank = cfg.entry_rank;
+    h.hc = cfg.hc;
+    h.n_floats = (int64_t) g_own_host.size();
+    // a temporary file beside the target, then a rename: the target is either the old file or the new one, never a partial write
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            msg = "cannot open " + tmp;
+            return false;
+        }
+        f.write(reinterpret_cast<const char*>(&h), (std::streamsize) sizeof h);
+        f.write(reinterpret_cast<const char*>(g_own_host.data()), (std::streamsize) (g_own_host.size() * sizeof(float)));
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            msg = "write failed: " + tmp;
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(tmp, ec2);
+        msg = "rename failed: " + path;
+        return false;
+    }
+    g_own_dirty = false;
+    msg = "saved " + path + " (" + std::to_string(h.n_floats) + " values)";
+    return true;
+}
+
+bool loop_own_load(const std::string& path, std::string& msg) {
+    if (!loop_own()) {
+        msg = "not own mode";
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        msg = "no saved state yet";
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        msg = "cannot open " + path;
+        return false;
+    }
+    OwnFileHeader h{};
+    f.read(reinterpret_cast<char*>(&h), (std::streamsize) sizeof h);
+    if (!f) {
+        msg = "file too short (ignored)";
+        return false;
+    }
+    if (std::memcmp(h.magic, kOwnMagic, sizeof kOwnMagic) != 0) {
+        msg = "not an own-mode file (ignored)";
+        return false;
+    }
+    if (h.version != kOwnFileVersion) {
+        msg = "own-mode file version " + std::to_string(h.version) + " is not " + std::to_string(kOwnFileVersion) + " (ignored)";
+        return false;
+    }
+    const LoopAdapter& cfg = g_pub;
+    if (h.n_embd != (int64_t) cfg.n_embd || h.num_passes != (int64_t) cfg.num_passes || h.core_start != (int64_t) cfg.core_start ||
+        h.core_end != (int64_t) cfg.core_end || h.entry_rank != (int64_t) cfg.entry_rank || h.hc != (int64_t) cfg.hc ||
+        h.n_floats != (int64_t) g_own_host.size()) {
+        msg = "saved for another loop shape (ignored)";
+        return false;
+    }
+    // the file must be exactly the header and its floats: a short or a long file is refused before any value is taken
+    f.seekg(0, std::ios::end);
+    const std::streamoff size = f.tellg();
+    const std::streamoff want = (std::streamoff) sizeof h + (std::streamoff) h.n_floats * (std::streamoff) sizeof(float);
+    if (size != want) {
+        msg = "file length does not match its header (ignored)";
+        return false;
+    }
+    f.seekg((std::streamoff) sizeof h, std::ios::beg);
+    std::vector<float> vals((size_t) h.n_floats);
+    f.read(reinterpret_cast<char*>(vals.data()), (std::streamsize) (vals.size() * sizeof(float)));
+    if (!f) {
+        msg = "read failed (ignored)";
+        return false;
+    }
+    // commit: the host copy and every device, or the previous values back on both
+    const std::vector<float> old = g_own_host;
+    g_own_host = std::move(vals);
+    if (!own_upload_all(g_own_host)) {
+        g_own_host = old;
+        (void) own_upload_all(old);
+        msg = "device copy failed: the previous values are kept";
+        return false;
+    }
+    g_own_dirty = false;
+    msg = "loaded " + path + " (" + std::to_string(h.n_floats) + " values)";
+    return true;
 }
 
 namespace {
@@ -1696,8 +1931,16 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             const size_t off = (size_t) t0 * (size_t) dim;
             own_lr_delta(st, anchor + off, p + kOwnScalars, p + kOwnScalars + (size_t) rank * (size_t) n_embd, nt, hc, n_embd, dim,
                          rank, cs);
+            // the learner's measurement of this pass's entry (own_acc): m_prev against the anchor, read before the entry writes R_out
+            if (st.own_acc != nullptr)
+                loop_skip_measure(m_prev + off, anchor + off, (int64_t) nt * dim, nt,
+                                  st.own_acc + loop_own_acc_entry(pass_idx), cs);
             own_entry_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(anchor + off, m_prev + off,
                                                                                                   R_out + off, p, dim);
+            // STRATA_LOOP_SKIP=measure (captured with the window only): this row's own delta against the entry's output, before the add
+            if (st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
+                loop_own_row_ratio(st.own_d, R_out + off, dim, nt,
+                                   st.own_row + loop_own_row_index(0, st.own_row_passes, st.own_row_rows, pass_idx, g_row0 + t0), cs);
             own_lr_apply(st, R_out + off, nt, dim, step, cs);
         }
         return;
@@ -1803,8 +2046,17 @@ void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const floa
             // the delta reads x before the scalar mix writes R_out (the two may be the same buffer)
             own_lr_delta(st, x + off, p + kOwnScalars + 2 * (size_t) rank * (size_t) n_embd, p + kOwnScalars + 3 * (size_t) rank * (size_t) n_embd,
                          nt, hc, n_embd, dim, rank, cs);
+            // the learner's measurement at a boundary step (own_acc): this step's input x against m_prev, before the mix writes R_out
+            if (st.own_acc != nullptr)
+                loop_skip_measure(x + off, m_prev + off, (int64_t) nt * dim, nt,
+                                  st.own_acc + loop_own_acc_mix(la.extra_passes(), pass_idx, bnd), cs);
             own_mixer_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(x + off, m_prev + off, R_out + off,
                                                                                                     p + 1 + 2 * bnd, dim);
+            // STRATA_LOOP_SKIP=measure (captured with the window only): this row's own delta (own_d, written above) against R_out, the
+            // residual the delta is added to, which is the mixer's output here (after the mix, before the add)
+            if (st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
+                loop_own_row_ratio(st.own_d, R_out + off, dim, nt,
+                                   st.own_row + loop_own_row_index(1 + bnd, st.own_row_passes, st.own_row_rows, pass_idx, g_row0 + t0), cs);
             own_lr_apply(st, R_out + off, nt, dim, step, cs);
         }
         return;
@@ -1926,6 +2178,22 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
     if (!la.loaded() || omega == 0.0f || n_tok <= 0) return;
     loop_cd_hidden_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc);
+}
+
+// Loop type 8 (STRATA_LOOP_P2_NEW=none) for a prompt chunk: one thread per row, the same rule as the decode warp (loop_pin_row).  Every row
+// is independent (its own ten picks, its own logits), so there is no reduction and no block-size assumption: any launch shape is correct.
+namespace {
+__global__ void loop_pin_picks_kernel(const float* __restrict__ logits, int64_t ne, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                      const int32_t* __restrict__ orig, int64_t T) {
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    loop_pin_row(logits + t * ne, orig + t * 10, ids + t * 10, weights + t * 10);
+}
+}  // namespace
+
+void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, void* stream) {
+    if (T <= 0) return;
+    loop_pin_picks_kernel<<<(unsigned) ((T + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(logits, ne, ids, weights, orig, T);
 }
 
 }  // namespace strata::kernels

@@ -1025,6 +1025,29 @@ static int loop_ckpt_dev() {
 }
 // the checkpoints the layer-major host copies carry, n tokens each: R_anchor and R_mprev, and R_m0 with cd (the same list as loop_ckpt_dev)
 static int loop_ckpt_host() { return loop_ckpt_dev(); }
+
+// THE CHECKPOINT ALIAS.  R_mprev takes no loan bytes of its own: in a layer-major visit it is staged from the host at the visit's start
+// (read by the cross-pass mixer or the workspace entry) and written at the end of the visit's FFN half (loop_mat), then copied back to the
+// host.  Between those two points the FFN scratch `gated` is idle: it is written and read only inside each half's hc GEMM and gr_mix_r call
+// (the bf16_proj into gated, then gr_mix_r out of it), and neither window overlaps a half's hc GEMM.  So R_mprev == gated.  R_anchor is
+// staged the same way, and its two windows (the entry's read at the visit's start, and the write at the FFN half's end and the download)
+// lie before the attention half's region writes and after the FFN half's region reads, so it lives in the attention/MoE region, which
+// is at least T * 49 KB (the qsa set's Qf alone).  Both windows are proved by reading every use (prefill.cpp carve, the half loop,
+// the loop_mat block); a chunk-major read keeps both across visits, so the alias is only taken when every prompt is layer-major:
+// generate.cpp sets it for one GPU with no layer split, peer or helper cache, and the alias itself needs the walk off
+// (stream_all_min above any chunk) and a loop with core_start >= 1 (a save_anchor_before at the visit start would sit in the region
+// through the whole layer).  STRATA_PREFILL_CHECKPOINT_ALIAS=0 turns it off: the loan and the carve are then the separate buffers.
+static bool g_ckpt_alias_cfg = false;
+void Prefill::set_checkpoint_alias(bool on) { g_ckpt_alias_cfg = on; }
+static bool checkpoint_alias_on() {
+    static const bool env_off = [] { const char* v = std::getenv("STRATA_PREFILL_CHECKPOINT_ALIAS"); return v != nullptr && std::atoi(v) == 0; }();
+    static const bool lm_off = [] { const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR"); return v != nullptr && std::atoi(v) == 0; }();
+    const auto& la = strata::kernels::loop_adapter();
+    if (!g_ckpt_alias_cfg || env_off || lm_off || !la.loaded() || la.core_start < 1) return false;
+    return stream_all_min() > 32768;   // the largest auto chunk: the routed-stream walk (which refuses layer-major) can never start
+}
+// The checkpoints that take their own loan bytes: loop_ckpt_dev, less R_anchor and R_mprev when aliased (R_m0 with cd stays a loan buffer)
+static int loop_ckpt_loan() { return loop_ckpt_dev() - (checkpoint_alias_on() ? 2 : 0); }
 // the pass-1 record the layer-major read keeps on the host, per token (all core layers): the router's picks `orig` (10 int32) and the
 // substitute bits `sub` (u16) for every loop type, which a later pass reads; the real outputs `rec` (fp16 [10][n_embd]) for the keeping types
 // (4, 6, 7).  The reuse map is not carried: a later pass writes it and reads it within its own visit (loop_reuse_mark, then the restore).
@@ -1808,15 +1831,22 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
     // the checkpoints in loop_ckpt_dev's order (R_anchor, R_mprev, then R_m0 only with cd: the contrastive mix alone reads it, so
     // without cd its 40 KB a token stays in the chunk's budget); none without a loop. bytes_needed_impl counts the same list
+    // With the checkpoint alias (checkpoint_alias_on) R_anchor and R_mprev take no bytes here: R_mprev is set to `gated` below, R_anchor to
+    // the attention/MoE region; loop_ckpt_loan counts the same takes.
     {
         const int ckpt = loop_ckpt_dev();
+        const bool alias = checkpoint_alias_on();
         float** const bufs[3] = {&m.R_anchor, &m.R_mprev, &m.R_m0};
-        for (int i = 0; i < 3; ++i) *bufs[i] = i < ckpt ? o.take<float>(T * D, ok) : nullptr;
+        for (int i = 0; i < 3; ++i) {
+            if (alias && i < 2) { *bufs[i] = nullptr; continue; }
+            *bufs[i] = i < ckpt ? o.take<float>(T * D, ok) : nullptr;
+        }
     }
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.gated = o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    if (checkpoint_alias_on()) m.R_mprev = m.gated;   // the checkpoint alias: R_mprev lives in the FFN scratch (see checkpoint_alias_on)
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
@@ -1837,6 +1867,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
+        if (checkpoint_alias_on()) {   // R_anchor lives at the region's start (a layer-major visit's entry window and its FFN half's end: see checkpoint_alias_on)
+            // the region is never smaller than one residual: the qsa set's Qf alone is T x 12288 floats
+            if (region < (uint64_t) T * D * 4) ok = false;
+            m.R_anchor = (float*) base;
+        }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
@@ -2653,12 +2688,12 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        for (int i = 0; i < loop_ckpt_dev(); ++i) f(T * D);   // R_anchor, R_mprev, (R_m0 only with cd): carve's list
+        for (int i = 0; i < loop_ckpt_loan(); ++i) f(T * D);   // R_anchor, R_mprev, (R_m0 only with cd): carve's list (aliased: R_m0 only)
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D);
-        for (int i = 0; i < loop_ckpt_dev(); ++i) f(T * D);   // R_anchor, R_mprev, (R_m0 only with cd): carve's list
+        for (int i = 0; i < loop_ckpt_loan(); ++i) f(T * D);   // R_anchor, R_mprev, (R_m0 only with cd): carve's list (aliased: R_m0 only)
         f(T * D);
     }
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
@@ -3234,11 +3269,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         float* anchor = nullptr;   // --loop-adapter: R_anchor of every chunk (n * D floats, token order; none on the GPU)
         float* mprev = nullptr;    // --loop-adapter: R_mprev of every chunk, the same layout
         float* m0 = nullptr;       // --loop-adapter with cd: R_m0 of every chunk, the same layout (the last pass's contrastive mix reads it)
-        // --loop-adapter: the pass-1 record of every core layer, for every token (loop_lm_rec_bytes_per_token): [core layer][n] router picks
-        // (10 int32 each), [core layer][n] substitute bits, and with the keeping types [core layer][n][10][n_embd] fp16 real outputs
+        // --loop-adapter: the pass-1 record of every core layer, for the first `nrec` tokens (loop_lm_rec_bytes_per_token): [core layer][nrec]
+        // router picks (10 int32 each), [core layer][nrec] substitute bits, and with the keeping types [core layer][nrec][10][n_embd] fp16 real
+        // outputs.  A keeping type keeps it only as far as the RAM that is free above the floor reaches (the admission in run_impl): a token past
+        // nrec has no record, its picks are -1 in the device table, so the later pass routes it as type 2 does (no reuse, no substitute to keep).
+        // loop_rec says the loop keeps the record (true also with nrec 0: the rows still take their -1 picks, so the flag is not the pointers).
         int32_t* orig_h = nullptr;
         uint16_t* sub_h = nullptr;
         uint16_t* rec_h = nullptr;
+        bool loop_rec = false;
+        int64_t nrec = 0;
         // the first n_dev tokens' state is on the GPU instead (the loan's tail, Impl::lm_dev; not freed here): the four
         // device arrays hold n_dev tokens each, and the host arrays above hold tokens [n_dev, n)
         int64_t n_dev = 0;
@@ -4411,20 +4451,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? m.lrec.reuse + lp_lr * m.lrec.cap * 10 : nullptr;
                     // layer-major (the host copies of the pass-1 record, see LmHost): a later visit of this core layer loads its chunk's rows
                     // of the record from the host before it reads them - the device slices hold the last chunk's rows of each layer only
-                    const bool lm_rec = phase == PH_LAYER && lmh.orig_h != nullptr && lp_core;
+                    const bool lm_rec = phase == PH_LAYER && lmh.loop_rec && lp_core;
+                    // the chunk's rows that have a host record: the first lmh.nrec tokens (all of them, unless the admission kept fewer).  The
+                    // rest of the chunk has no pass-1 picks, so its later pass routes them as type 2 does (one pipeline: only the record differs)
+                    const int64_t lm_h = lm_rec ? std::max<int64_t>(0, std::min<int64_t>(T, lmh.nrec - c0)) : 0;
                     if (lm_rec && lp_later) {
-                        const bool up = cudaMemcpyAsync(lp_or, lmh.orig_h + ((size_t) lp_lr * n + c0) * 10, (size_t) T * 10 * sizeof(int32_t),
-                                                        cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                                        cudaMemcpyAsync(lp_sb, lmh.sub_h + (size_t) lp_lr * n + c0, (size_t) T * sizeof(uint16_t),
-                                                        cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                                        (lmh.rec_h == nullptr ||
-                                         cudaMemcpyAsync(m.lrec.rec + lp_lr * m.lrec.rec_cap * 10 * N,
-                                                         lmh.rec_h + ((size_t) lp_lr * n + c0) * 10 * N, (size_t) T * 10 * N * sizeof(uint16_t),
-                                                         cudaMemcpyHostToDevice, cs) == cudaSuccess);
+                        bool up = true;
+                        if (lm_h > 0)
+                            up = cudaMemcpyAsync(lp_or, lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * 10, (size_t) lm_h * 10 * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+                                 cudaMemcpyAsync(lp_sb, lmh.sub_h + (size_t) lp_lr * lmh.nrec + c0, (size_t) lm_h * sizeof(uint16_t),
+                                                 cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+                                 (lmh.rec_h == nullptr ||
+                                  cudaMemcpyAsync(m.lrec.rec + lp_lr * m.lrec.rec_cap * 10 * N,
+                                                  lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * 10 * N, (size_t) lm_h * 10 * N * sizeof(uint16_t),
+                                                  cudaMemcpyHostToDevice, cs) == cudaSuccess);
+                        // -1 matches no expert: a token without a record has no reuse and no substitute in this pass (loop_pick_status is 0)
+                        if (up && lm_h < T)
+                            up = cudaMemsetAsync(lp_or + lm_h * 10, 0xFF, (size_t) (T - lm_h) * 10 * sizeof(int32_t), cs) == cudaSuccess &&
+                                 cudaMemsetAsync(lp_sb + lm_h, 0, (size_t) (T - lm_h) * sizeof(uint16_t), cs) == cudaSuccess;
                         if (!up) {
                             err = "prefill: the layer-major pass-1 record upload failed";
                             return false;
                         }
+                    }
+                    // type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the rows' ten picks are pass 1's, pinned before any count reads them, as
+                    // decode's route kernel does (native_router.cu: the pin replaces the router's top-ten, then the stand-in substitution runs on
+                    // the pinned ids; the CCE bias and the mask moves choose nothing on a pinned row).  Only the rows with a pass-1 record can be
+                    // pinned: the admission's spilled rows (past lmh.nrec, lp_or = -1) keep the router's picks and take the type-2 twin's rule.
+                    if (lp_later && lp_pick.pin) {
+                        const int64_t pin_rows = lm_rec ? lm_h : (int64_t) T;
+                        if (pin_rows > 0) strata::kernels::loop_pin_picks(m.logits, g.n_expert, m.ids, m.w, lp_or, pin_rows, cs);
                     }
                     if (lp_first) strata::kernels::loop_pick_save(m.ids, lp_or, (int) T, 0, cs);
                     if (lp_later) strata::kernels::loop_pick_count(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
@@ -4436,21 +4493,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
                         // the policy's floor (type 5, type 7 later passes, STRATA_LOOP_P2_STANDIN_RANKS) and last rank override the configured ones,
                         // with no exact edge under a floor override, and no budget bound under a floor override or an open budget (native_router.cu)
-                        const bool floor_over = lp_pick.lo >= 0;
-                        const bool no_budget = floor_over || lp_pick.open;
-                        standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, floor_over ? lp_pick.lo : sa.lo,
-                                      lp_pick.hi >= 0 ? lp_pick.hi : sa.hi, sa.margin, floor_over ? -1.0f : sa.edge, sa.pre, cs,
-                                      no_budget ? 0.0f : sa.budget, no_budget ? 0.0f : sa.budget_tail, &lp_pick);
+                        // the rows past the kept record (the admission's spill, lmh.nrec) take the non-keeping twin's visit: type 2's policy, with
+                        // the same rule, so the kernel reads its rule for those rows (standin_route, lp_norec).  Not a keeping type: the same as the visit
+                        const strata::kernels::LoopPick lp_norec = strata::kernels::loop_keeps(lp_type) ? strata::core::loop_visit_policy(2, pass, lp_core, nullptr, nullptr) : lp_pick;
+                        auto rule_of = [&](const strata::kernels::LoopPick& P) -> StandinRule {
+                            const bool floor_over = P.lo >= 0;
+                            const bool no_budget = floor_over || P.open;
+                            return StandinRule{floor_over ? P.lo : sa.lo, P.hi >= 0 ? P.hi : sa.hi, floor_over ? -1.0f : sa.edge,
+                                               no_budget ? 0.0f : sa.budget, no_budget ? 0.0f : sa.budget_tail};
+                        };
+                        standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.margin, sa.pre, cs,
+                                      rule_of(lp_pick), rule_of(lp_norec), &lp_pick, &lp_norec);
                         if (sa.agree)
                             standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs);
                         sa_now = true;
                     }
                     // --loop-adapter: pass 1 marks the ranks whose served pick is not the router's (after the stand-ins and their agree)
                     if (lp_first) strata::kernels::loop_pick_mark(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
-                    if (lm_rec && lp_first) {   // layer-major: this chunk's rows of the pass-1 picks and substitute bits go to the host
-                        const bool down = cudaMemcpyAsync(lmh.orig_h + ((size_t) lp_lr * n + c0) * 10, lp_or, (size_t) T * 10 * sizeof(int32_t),
+                    if (lm_rec && lp_first && lm_h > 0) {   // layer-major: this chunk's rows (those with a record) of the pass-1 picks and substitute bits go to the host
+                        const bool down = cudaMemcpyAsync(lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * 10, lp_or, (size_t) lm_h * 10 * sizeof(int32_t),
                                                           cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
-                                          cudaMemcpyAsync(lmh.sub_h + (size_t) lp_lr * n + c0, lp_sb, (size_t) T * sizeof(uint16_t),
+                                          cudaMemcpyAsync(lmh.sub_h + (size_t) lp_lr * lmh.nrec + c0, lp_sb, (size_t) lm_h * sizeof(uint16_t),
                                                           cudaMemcpyDeviceToHost, cs) == cudaSuccess;
                         if (!down) {
                             err = "prefill: the layer-major pass-1 record download failed";
@@ -5784,8 +5847,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::loop_reuse_save(m.Dm, m.slot_dev, rsd4, lp_sb, rc4, (int) T, 0, (int) N, m.cs);
                         else
                             strata::kernels::loop_reuse_restore(m.Dm, m.slot_dev, lp_ru, rc4, (int) T, 0, (int) N, rsd4, m.cs);
-                        if (lm_rec && lp_first && lmh.rec_h != nullptr &&
-                            cudaMemcpyAsync(lmh.rec_h + ((size_t) lp_lr * n + c0) * 10 * N, rc4, (size_t) T * 10 * N * sizeof(uint16_t),
+                        if (lm_rec && lp_first && lm_h > 0 && lmh.rec_h != nullptr &&
+                            cudaMemcpyAsync(lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * 10 * N, rc4, (size_t) lm_h * 10 * N * sizeof(uint16_t),
                                             cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {   // layer-major: the pass-1 real outputs, after their save
                             err = "prefill: the layer-major pass-1 record download failed";
                             return false;
@@ -6116,8 +6179,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }();
     const bool walk_all = m.ring > STAGE && std::min(C, n) >= stream_all_min() && m.src != nullptr;
     // the CPU share (small chunks' experts on the pool) does not decide it: a layer-major run simply skips the share
-    bool lm = lm_env && n > C && LB == 0 && LE == g.n_layers && hand_in_ == nullptr && next_ == nullptr && !helped &&
+    // With the checkpoint alias every prompt is layer-major, a single chunk included: the loan has no chunk-major checkpoints to hold it
+    // (checkpoint_alias_on).  Without it the decision is as before.
+    const bool alias = checkpoint_alias_on();
+    bool lm = lm_env && (n > C || alias) && LB == 0 && LE == g.n_layers && hand_in_ == nullptr && next_ == nullptr && !helped &&
               m.pp == nullptr && !walk_all;
+    if (alias && !lm) {   // the loan was sized for the aliased carve: a chunk-major read would write the checkpoints past it
+        err = "prefill: the checkpoint alias needs the layer-major path, and this prompt cannot take it (a layer split, a peer or helper "
+              "cache, or the routed-stream walk); the loan was sized without the checkpoint's bytes";
+        return false;
+    }
     // the layer-major pass runs every chunk of a layer before the next layer, so each chunk's residual checkpoints (R_anchor, R_mprev, and R_m0
     // with cd) and its pass-1 record (loop_lm_rec_bytes_per_token) go through pinned host copies, n tokens each.  Their RAM is part of the
     // admission below: a prompt whose copies do not fit is read in shorter segments (Prefill::run), never refused here.
@@ -6143,7 +6214,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     // The expert map for this prompt (STRATA_PREFILL_LM_MAP_AUTO, see LmChoice): the static budget unless the choice is on.
     // Skipped, the map's region is the residuals' room too (lm_dev0 below), so this arm reads as STRATA_PREFILL_LM_MAP_MIB=0.
-    bool lm_map_use = lm_map_budget() > 0;
+    // A single-chunk prompt (n <= C, layer-major only under the checkpoint alias) has no later chunk to reuse a layer's streamed experts, so the
+    // map is skipped and its room holds the residuals (lm_dev0 below): the same path as STRATA_PREFILL_LM_MAP_MIB=0.  n > C is as before.
+    bool lm_map_use = lm_map_budget() > 0 && n > C;
     if (lm && lm_map_use && lm_map_auto_on() && n >= 1024) {
         lm_map_choose(n, t_lm_choice);
         lm_map_use = t_lm_choice.arm == 0;
@@ -6176,9 +6249,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     if (lm) {   // the residuals are pinned (they cannot be paged out): refused when they would not leave the memory floor free
-        uint64_t need = (uint64_t) layer_major_host_bytes(n - n_dev);   // the host part: its R, checkpoints and record
-        // the GPU part's host copies: its checkpoints and its record (the checkpoints and the record of all n tokens are on the host)
-        need += (uint64_t) n_dev * ((uint64_t) D * 4 * (uint64_t) loop_ckpt_host() + loop_lm_rec_bytes_per_token());
+        // The pass-1 record of a keeping type (loop_keeps: 4, 6, 7) is not part of the need the tier is asked to give back for (20 GB for a
+        // 24k prompt on 12 Dec emptied the expert tier).  It is kept for the first lmh.nrec tokens only, sized from the RAM that is free above
+        // the floor after the need (below); a token past it has no record and is routed as type 2.  Every other loop type, and a no-loop run,
+        // still count the whole record in the need, as before.
+        const uint64_t rec_tok = loop_lm_rec_bytes_per_token();
+        const bool spill_rec = rec_tok != 0 && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type());
+        // the host part: its R, checkpoints and record; the GPU part's host copies: its checkpoints and its record (the checkpoints and the
+        // record of all n tokens are on the host)
+        uint64_t need = (uint64_t) layer_major_host_bytes(n - n_dev);
+        need += (uint64_t) n_dev * ((uint64_t) D * 4 * (uint64_t) loop_ckpt_host() + rec_tok);
+        if (spill_rec) need -= (uint64_t) n * rec_tok;   // the residuals only (layer_major_host_bytes counts n tokens' record, the spill sizes it below)
         const uint64_t floor_bytes = host_floor_bytes();
         auto above_floor = [&](uint64_t available) -> uint64_t { return available > floor_bytes ? available - floor_bytes : 0; };
         auto mem = core::sample_host_memory();
@@ -6190,7 +6271,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         uint64_t given = 0;
         const uint64_t avail_before = mem ? mem->available : 0;
         // the most the tier can still give back (set_ram_give_back_room; unknown = no bound, as before), less what the asks below return
-        // Bounded only when the loop's pass-1 record is part of the need (a loop run): a no-loop run asks as it always did (its need is R alone)
+        // Bounded whenever a loop is loaded (its residual copies and, for the non-keeping types, the whole record are in the need; a keeping
+        // type's record is never asked of the tier, see spill_rec): a no-loop run asks as it always did (its need is R alone)
         const uint64_t room_start = g_ram_give_back_room && loop_lm_rec_bytes_per_token() != 0 ? g_ram_give_back_room() : UINT64_MAX;
         uint64_t room_left = room_start;
         bool room_short = false;   // the first ask was not made: the tier cannot cover the need even with everything it has
@@ -6231,7 +6313,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = "prefill: the layer-major state of this segment does not fit the pinned RAM";
                 return false;
             }
+            if (alias) {   // never the chunk-major read under the alias (the loan has no room for its checkpoints)
+                err = "prefill: the layer-major state does not fit the pinned RAM, and the checkpoint alias forbids the chunk-major read";
+                return false;
+            }
             lm = false;
+        }
+        // the record's token count (nrec): every token when the record is not kept or fits; a keeping type takes the RAM that is free above
+        // the floor and the need, less the measured margin, in whole tokens.  No measurement (no sample): no record, so every token is type 2.
+        // Nothing is asked of the tier for it.  The tokens past nrec are routed as type 2 by the same pipeline (the -1 picks, see LmHost).
+        lmh.loop_rec = rec_tok != 0;
+        lmh.nrec = (int64_t) n;
+        if (spill_rec) {
+            uint64_t free_above = 0;
+            if (mem) {
+                const uint64_t ab = above_floor(mem->available);
+                free_above = ab > need ? ab - need : 0;
+                const uint64_t mg = ram_margin_bytes();
+                free_above = free_above > mg ? free_above - mg : 0;
+            }
+            lmh.nrec = (int64_t) std::min<uint64_t>((uint64_t) n, free_above / rec_tok);
+            if (lmh.nrec < (int64_t) n)
+                std::fprintf(stderr, "strata prefill: the pass-1 record of loop type %d is kept for %lld of %lld tokens (%.2f GiB free above the "
+                                     "floor after the residuals): the other tokens keep no record and their later pass is routed as type 2\n",
+                             strata::kernels::prefill_loop_type(), (long long) lmh.nrec, (long long) n, free_above / 1073741824.0);
         }
     }
     if (lm) {
@@ -6264,9 +6369,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         float** const host_ck[3] = {&lmh.anchor, &lmh.mprev, &lmh.m0};   // loop_ckpt_host()'s list: n tokens each, as the admission counted
         bool ok = host_arr((void**) &lmh.R, nh * D * 4);   // R only (step 1: the next layer's norm is recomputed)
         for (int i = 0; ok && i < loop_ckpt_host(); ++i) ok = host_arr((void**) host_ck[i], (size_t) n * D * 4);
-        // the pass-1 record: [core layer][n] picks and substitute bits, and [core layer][n][10][N] real outputs for the keeping types
-        if (ok && loop_lm_rec_bytes_per_token() != 0) {
-            const size_t cores = (size_t) strata::kernels::loop_adapter().core_len(), nn = (size_t) n;
+        // the pass-1 record: [core layer][nrec] picks and substitute bits, and [core layer][nrec][10][N] real outputs for the keeping types
+        // (nrec = n unless the admission kept fewer tokens' record; a zero-size array is not allocated, so lmh.loop_rec is the flag)
+        if (ok && lmh.loop_rec) {
+            const size_t cores = (size_t) strata::kernels::loop_adapter().core_len(), nn = (size_t) lmh.nrec;
             ok = host_arr((void**) &lmh.orig_h, cores * nn * 10 * sizeof(int32_t)) &&
                  host_arr((void**) &lmh.sub_h, cores * nn * sizeof(uint16_t)) &&
                  (!strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()) ||
@@ -6280,6 +6386,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (m.lm_seg_probe) {
                 m.lm_ram_short = true;
                 err = "prefill: the layer-major state of this segment could not be pinned";
+                return false;
+            }
+            if (alias) {   // never the chunk-major read under the alias (the loan has no room for its checkpoints)
+                err = "prefill: the layer-major residuals could not be pinned, and the checkpoint alias forbids the chunk-major read";
                 return false;
             }
             lm = false;
@@ -6791,9 +6901,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // recurrent state carrying across them as they carry across chunks - the longest that the admission accepts, halved while it does not
     // (nothing has run when it refuses), and the chunk-major loop only for what is left when a segment would be under two chunks.
     static const bool lm_env_run = [] { const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR"); return v == nullptr || std::atoi(v) != 0; }();
+    // With the checkpoint alias every prompt goes through this loop (a single-chunk prompt too: its layer-major read is the only read the
+    // loan can hold), and a refused segment halves down to 256 tokens, then errors: the chunk-major read is never taken under the alias.
+    const bool alias = checkpoint_alias_on();
     if (cyc_ == nullptr && lm_env_run && strata::kernels::loop_adapter().loaded() && hand_in_ == nullptr && next_ == nullptr &&
-        n > 2 * impl_->T) {
-        segmented = true;
+        (n > 2 * impl_->T || alias)) {
+        segmented = n > 2 * impl_->T;
         const int64_t Cc = impl_->T;
         int64_t seg = n, done = 0;
         body_ok = true;
@@ -6803,6 +6916,18 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             impl_->lm_ram_short = false;
             std::string e;
             if (run_impl(tokens + done, want, pos0 + done, e)) { done += want; continue; }
+            if (impl_->lm_ram_short && alias) {
+                const int64_t half = (want / 2) / 256 * 256;   // segments on the 256-token grid the prompt path works on
+                if (half >= 256) {
+                    std::fprintf(stderr, "strata prefill: the looped layer-major read takes segments of %lld tokens (%lld did not fit the pinned RAM)\n",
+                                 (long long) half, (long long) want);
+                    seg = half;
+                    continue;
+                }
+                err = "prefill: a 256-token layer-major segment does not fit the pinned RAM, and the checkpoint alias forbids the chunk-major read";
+                body_ok = false;
+                break;
+            }
             if (impl_->lm_ram_short) {
                 const int64_t half = (want / 2) / Cc * Cc;
                 if (half >= 2 * Cc) {

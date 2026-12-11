@@ -1070,10 +1070,16 @@ void usage() {
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
-                 "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
-                 "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
-                 "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
-                 "                       allocated at start\n"
+                 "  --kv-grow            (default on) the K/V takes VRAM only for the cells the requests reach and the\n"
+                 "                       expert cache holds the rest, giving slots back as the context grows. It applies\n"
+                 "                       with one GPU, --expert-profile and no --batch; elsewhere the whole --max-context\n"
+                 "                       is allocated at start. With KV streaming (--kv-resident) the pinned RAM copy of\n"
+                 "                       the K/V grows with the context too, in 1,024-cell chunks: reserved for the whole\n"
+                 "                       context, pinned as far as the cells reached, and kept pinned until exit (not with\n"
+                 "                       --batch, nor on WSL2 or Windows: the full copy is pinned at start). The RAM\n"
+                 "                       tier leaves the reserved part free (STRATA_KV_HOST_RESERVE=0 lets it use it).\n"
+                 "                       STRATA_KV_HOST_GROW=0 pins the whole copy at start; --no-kv-grow and\n"
+                 "                       STRATA_KV_GROW=0 turn both growths off (STRATA_KV_GROW=1/0 also)\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -5333,6 +5339,12 @@ int main(int argc, char** argv) {
             : 0;
     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+    // The loop's checkpoint alias (prefill.cpp checkpoint_alias_on): on only where every prompt of this run is read layer-major - one
+    // GPU, no layer split (stages), no peer tier and no helper caches, which refuse the layer-major read and keep the separate buffers.
+    // Set here, before any Prefill sizing, so bytes_needed and carve agree for the whole run.
+    strata::prefill::Prefill::set_checkpoint_alias(strata::kernels::loop_adapter().loaded() && !multi_gpu && !split_auto &&
+                                                   split_at.empty() && o.peer_device < 0 && o.expert_cache_remote[0] == 0 &&
+                                                   o.expert_cache_remote[1] == 0 && o.expert_cache_remote[2] == 0);
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
@@ -14010,6 +14022,28 @@ int main(int argc, char** argv) {
             } else
                 std::fprintf(stderr, "strata serve: look-ahead learner: not kept (%s)\n", le.c_str());
         }
+        // --loop-adapter own: the learned own parameters of this model (loop-own-<hex>.bin beside the stand-in tuning), loaded before the first
+        // request.  They are saved at each request's end and at QUIT, and only after a learner changed them (STRATA_OWN_SAVE=0 turns it off).
+        // A file that does not fit this loop (another magic, version or shape) is refused whole, with one line here.
+        std::string own_save_path;
+        if (strata::kernels::loop_own() && strata::kernels::loop_own_save_on()) {
+            const std::string tune = standin_tune_path(o);
+            strata::core::SessionFileIdentity oid;
+            std::string oe;
+            if (tune.empty())
+                std::fprintf(stderr, "strata serve: own loop parameters: not kept (no expert profile directory)\n");
+            else if (session_identity(oid, oe, {})) {
+                char hex[17];
+                std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) oid.model);
+                own_save_path = (std::filesystem::path(tune).parent_path() / ("loop-own-" + std::string(hex) + ".bin")).string();
+                std::string om;
+                if (strata::kernels::loop_own_load(own_save_path, om))
+                    std::fprintf(stderr, "strata serve: own loop parameters: loaded %s\n", own_save_path.c_str());
+                else
+                    std::fprintf(stderr, "strata serve: own loop parameters: start from identity (%s)\n", om.c_str());
+            } else
+                std::fprintf(stderr, "strata serve: own loop parameters: not kept (%s)\n", oe.c_str());
+        }
         // STRATA_MTP_LA: the drafter learner's file, beside the main learner's (predictor-<hex>-mtp.bin), loaded before the first request
         if (mtp_la_on && !la_learn_path.empty()) {
             mtp_la_path = la_learn_path.substr(0, la_learn_path.size() - 4) + "-mtp.bin";
@@ -19078,6 +19112,11 @@ int main(int argc, char** argv) {
                 strata::core::Verifier::la_learn_request_end(la_learn_path, la_rep);
                 std::fputs(la_rep.c_str(), stderr);
             }
+            if (!own_save_path.empty()) {   // --loop-adapter own: the learned parameters, when a learner changed them (whole file; see loop_own_save)
+                std::string om;
+                if (!strata::kernels::loop_own_save(own_save_path, om))
+                    std::fprintf(stderr, "strata serve: own loop parameters: cannot save %s (%s)\n", own_save_path.c_str(), om.c_str());
+            }
             if (!mask_learn_file.empty()) {   // STRATA_MASK=learn: the table is saved at each request's end
                 std::string lm;
                 if (!strata::core::mask_learn_save(mask_learn_file, lm)) std::fprintf(stderr, "strata serve: mask learn: cannot save %s (%s)\n", mask_learn_file.c_str(), lm.c_str());
@@ -19200,6 +19239,11 @@ int main(int argc, char** argv) {
             std::string la_rep;
             strata::core::Verifier::la_learn_request_end(la_learn_path, la_rep);
             std::fputs(la_rep.c_str(), stderr);
+        }
+        if (!own_save_path.empty()) {   // --loop-adapter own: at QUIT, the learned parameters when a learner changed them (whole file)
+            std::string om;
+            if (!strata::kernels::loop_own_save(own_save_path, om))
+                std::fprintf(stderr, "strata serve: own loop parameters: cannot save %s (%s)\n", own_save_path.c_str(), om.c_str());
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)

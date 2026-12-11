@@ -127,6 +127,11 @@ public:
     /// --prefill-pipe for this run: 0 off (the buffers' chunks), 1 today's chunk count evened out (STRATA_PREFILL_EQUAL's
     /// rule), a number > 1 the rig's b/a in tokens (setup's --calibrate measures it). Default: STRATA_PREFILL_PIPE, else 0.
     static void set_pipe(double value);
+    /// Checkpoint alias for this run (--loop-adapter): set by the engine when every prompt of this configuration is read
+    /// layer-major (one GPU, no layer split, no peer or helper cache).  With it, R_mprev shares the FFN scratch `gated` and
+    /// R_anchor the attention/MoE region, in layer-major visits only (see checkpoint_alias_on in prefill.cpp).  Read by
+    /// bytes_needed and carve alike, so the loan and the carve agree.  Must be set before the first sizing.
+    static void set_checkpoint_alias(bool on);
     /// The same for the next prompts only (the `pipe=` request key, setup's calibration); < 0 = the run's own value.
     static void set_pipe_request(double value);
     /// The --prefill-pipe value in force (the request's, else the run's).

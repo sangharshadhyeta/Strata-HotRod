@@ -1898,8 +1898,9 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
 // Ranks are visited in order (a swap changes the set already picked).  A token with a swap gets its ten weights again as the softmax of the
 // chosen logits, as route_resident_k does; a token without one keeps the router's weights.  `pre` (T x 10) keeps the router's own ten.
 __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                const int32_t* __restrict__ res, int n_expert, int lo, int hi, float margin, float edge,
-                                int32_t* __restrict__ pre, float budget, float budget_tail, const strata::kernels::LoopPick lp) {
+                                const int32_t* __restrict__ res, int n_expert, float margin, int32_t* __restrict__ pre,
+                                const strata::kernels::LoopPick lp, const strata::kernels::LoopPick lpn,
+                                const StandinRule ra, const StandinRule rb) {
     const int t = blockIdx.x;
     const int lane = threadIdx.x;   // one warp
     const float* l = logits + (size_t) t * n_expert;
@@ -1909,19 +1910,27 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
     __syncwarp();   // every lane has read the router's ids before lane 0 writes them below
     if (lane == 0)
         for (int r = 0; r < 10; ++r) pre[t * 10 + r] = my[r];
+    // A row with its pass-1 record takes the visit's policy and rule (lp, ra).  A row past the kept record (the admission's spill, prefill.cpp)
+    // has no pass-1 picks (-1 in the table): it takes the non-keeping twin's policy and rule (lpn, rb), which is what that type does on this
+    // visit, so the spilled token is routed as type 2 routes it.  A call without a loop table (orig null) is always a record row.  Uniform per row.
+    const bool rec = lp.orig == nullptr || lp.orig[(int64_t) t * 10] >= 0;
+    const strata::kernels::LoopPick& P = rec ? lp : lpn;
+    const StandinRule& R = rec ? ra : rb;
+    const int lo = R.lo, hi = R.hi;
+    const float edge = R.edge, budget = R.budget, budget_tail = R.budget_tail;
     const int first = (edge >= 0.f && lo > 0) ? lo - 1 : lo;
     // STRATA_ROUTE_BUDGET (budget > 0, as decode's route_resident_k): the loop starts at rank 0; a rank below lo takes the budget test
     // (w * gap <= budget, w = the router's renormalised weight on the pick, read before any swap) instead of the margin / edge
     const bool bud = budget > 0.f;
     int swaps = 0;
     // STRATA_ROUTE_BUDGET_TAIL (budget_tail > 0, as decode's route_resident_k): a rank at or above lo takes the tail test instead of the margin
-    for (int r = (bud || lp.sub_stay) ? 0 : first; r <= hi && r < 10; ++r) {
+    for (int r = (bud || P.sub_stay) ? 0 : first; r <= hi && r < 10; ++r) {
         const int e = my[r];
         if (res[e] >= 0) continue;   // resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp): a pick that pass 1 served with a substitute is served real on this pass
-        const int lps = strata::kernels::loop_pick_status(lp, t, e);
-        if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real)
-        if (lp.sub_stay && r < first && lps != 1) continue;   // type 6: below the floor only a pick that pass 1 served with a stand-in
+        const int lps = strata::kernels::loop_pick_status(P, t, e);
+        if ((lps == 1 && !P.sub_stay) || (lps == 2 && P.reuse)) continue;   // (type 4: a reused real pick stays real)
+        if (P.sub_stay && r < first && lps != 1) continue;   // type 6: below the floor only a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;   // uniform across the warp
         const bool trank = budget_tail > 0.f && r >= lo;   // uniform across the warp
         float bv = -INFINITY;
@@ -1944,8 +1953,11 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         const float thr = (edge >= 0.f && lo > 0 && r == lo - 1) ? edge : margin;
         bool take = brank ? weights[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget
                         : trank ? weights[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget_tail : gap <= thr;
-        if (lps == 2 && !lp.reuse && bi >= 0) take = true;
-        if (lps == 1 && lp.sub_stay && bi >= 0) take = true;   // type 6   // --loop-adapter type 3: a pick pass 1 served real takes its substitute when the rule has one
+        if (lps == 2 && !P.reuse && bi >= 0) take = true;
+        if (lps == 1 && P.sub_stay && bi >= 0) take = true;   // type 6   // --loop-adapter type 3: a pick pass 1 served real takes its substitute when the rule has one
+        // type 7 (native_router.cu route_resident_k, the same rule): a pick that pass 1 did not make (neither real nor substitute) takes a
+        // stand-in whatever the margin says.  Without it the prompt's type 7 kept the router's pick on these rows and decode did not.
+        if (lps == 0 && P.new_sub && bi >= 0) take = true;
         if (bi >= 0 && take) { my[r] = bi; ++swaps; }
     }
     if (lane == 0) {
@@ -2668,12 +2680,14 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
     check("route");
 }
-void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, int lo,
-                   int hi, float margin, float edge, int32_t* pre, void* stream, float budget, float budget_tail,
-                   const strata::kernels::LoopPick* lp) {
-    standin_route_k<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(logits, ids, weights, res, (int) n_expert, lo, hi, margin,
-                                                                   edge, pre, budget, budget_tail,
-                                                                   lp != nullptr ? *lp : strata::kernels::LoopPick{});
+void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, float margin,
+                   int32_t* pre, void* stream, const StandinRule& rule, const StandinRule& rule_norec,
+                   const strata::kernels::LoopPick* lp, const strata::kernels::LoopPick* lp_norec) {
+    const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
+    // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read
+    const strata::kernels::LoopPick twin = lp_norec != nullptr ? *lp_norec : strata::kernels::LoopPick{};
+    standin_route_k<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(logits, ids, weights, res, (int) n_expert, margin, pre, keep, twin,
+                                                                   rule, rule_norec);
     check("standin_route");
 }
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream) {

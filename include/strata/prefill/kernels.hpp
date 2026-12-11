@@ -80,16 +80,28 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
-/// STRATA_PREFILL_STANDIN: the decode stand-in rule (route_resident_k) on the top-10 in place, ranks lo..hi, `margin` logits (`edge` for the
-/// rank lo - 1 when >= 0).  `res` is the layer's residency row (slot or -1, the experts the GPU holds now); `pre` (T x 10) receives the
-/// router's own picks before any swap.  Tokens without a swap keep the router's weights.  `budget` > 0 (STRATA_ROUTE_BUDGET): ranks below
-/// lo are replaced only when w * gap <= budget (route_resident_k's rule), and the loop starts at rank 0.  `budget_tail` > 0
+/// One stand-in rule's values for a visit: the floor `lo` and the last rank `hi`, the exact edge (`edge` >= 0: rank lo - 1 takes a stand-in
+/// only within `edge`), and the budget bounds (0 = off, as STRATA_ROUTE_BUDGET / _TAIL).  A prompt chunk of a loop has two of these: the
+/// visit's own rule, and the rule of the non-keeping twin's visit for the rows that keep no pass-1 record (see standin_route).
+struct StandinRule {
+    int lo;
+    int hi;
+    float edge;
+    float budget;
+    float budget_tail;
+};
+/// STRATA_PREFILL_STANDIN: the decode stand-in rule (route_resident_k) on the top-10 in place, ranks lo..hi of `rule`, `margin` logits (`rule.edge`
+/// for the rank lo - 1 when >= 0).  `res` is the layer's residency row (slot or -1, the experts the GPU holds now); `pre` (T x 10) receives the
+/// router's own picks before any swap.  Tokens without a swap keep the router's weights.  `rule.budget` > 0 (STRATA_ROUTE_BUDGET): ranks below
+/// lo are replaced only when w * gap <= budget (route_resident_k's rule), and the loop starts at rank 0.  `rule.budget_tail` > 0
 /// (STRATA_ROUTE_BUDGET_TAIL): ranks at or above lo are replaced only when w * max(gap, 0) <= budget_tail, instead of the margin.
 /// `lp` (nullable, --loop-adapter loop type 3): the layer's pass-1 record for these rows; a pick pass 1 substituted is served real, a pick
-/// pass 1 served real takes a substitute when the rule has one.  nullptr or lp->on false: the rule as before.
-void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, int lo,
-                   int hi, float margin, float edge, int32_t* pre, void* stream, float budget = 0.f, float budget_tail = 0.f,
-                   const strata::kernels::LoopPick* lp = nullptr);
+/// pass 1 served real takes a substitute when the rule has one.  nullptr or lp->on false: the rule as before.  A row whose record is absent
+/// (its entry in lp->orig is -1: a token past the record the admission kept, prefill.cpp) takes `rule_norec` and `lp_norec` instead (the non-keeping
+/// twin's visit); with lp null both rules are the same.
+void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, float margin,
+                   int32_t* pre, void* stream, const StandinRule& rule, const StandinRule& rule_norec,
+                   const strata::kernels::LoopPick* lp = nullptr, const strata::kernels::LoopPick* lp_norec = nullptr);
 /// STRATA_PREFILL_STANDIN_AGREE: after standin_route, the router's own pick goes back wherever it was replaced away from a non-resident expert some token still dispatches (that expert is read
 /// anyway: the replacement saved nothing), and the token's weights are the softmax of its chosen logits again.  `needed` is n_expert int32 of scratch.
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream);

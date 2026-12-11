@@ -53,6 +53,9 @@ ROWS = [
     ("STRATA_LOOKAHEAD_PROMOTE", "Look-ahead promotion", "toggle", True,
      "Move experts the look-ahead keeps finding onto the card.", env_on_off()),
     ("STRATA_READ_AHEAD", "Read-ahead", "toggle", True, "Read from the drive before the data is asked for.", env_on_off()),
+    ("STRATA_PREFILL_CHECKPOINT_ALIAS", "Loop checkpoint alias", "toggle", True,
+     "With a loop adapter on one GPU, the loop's residual checkpoints share the prompt's scratch, so the prompt chunk can grow; "
+     "every prompt is then read layer-major. Off: separate buffers, as before. Applies only when a loop adapter is loaded.", env_on_off()),
     # memory
     ("--max-context", "Context size", "number", 4096.0, "The longest conversation, in tokens.", num(512, True)),
     ("--kv", "Conversation memory format", "words", "fp16", "How the conversation is kept; smaller formats use less card memory.",
@@ -131,12 +134,16 @@ ROWS = [
      "the loop type's own rule. Applies only when a loop adapter is loaded.", {"ranks": True}),
     ("STRATA_LOOP_P2_NEW", "Pass 2 new picks", "words", "normal",
      "A pick pass 1 did not make: normal follows the stand-in rules set above (it can cost exact work); standin always takes a "
-     "stand-in, so pass 2 does no exact work for it. Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, "
-     "overrides these rows.", words("standin")),
+     "stand-in, so pass 2 does no exact work for it; none makes pass 2 take exactly pass 1's experts, with no new pick and no "
+     "stand-in decision for one. Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, "
+     "overrides these rows.", words("standin", "none")),
     ("STRATA_LOOP_P2_RECOMPUTE", "Pass 1 picks in pass 2", "words", "standin",
      "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too. "
      "Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, overrides these rows.",
      words("all")),
+    ("STRATA_OWN_SAVE", "Own loop parameters saved", "toggle", True,
+     "The learned parameters of own mode (--loop-adapter own) are kept between restarts: loaded at start, saved at each request's end "
+     "and at QUIT once a learner changed them. Applies only when the own loop adapter is loaded.", env_on_off()),
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
@@ -144,6 +151,12 @@ ROWS = [
      "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
      "pass's change is. Applies only when a loop adapter is loaded.",
      words("measure")),
+    ("STRATA_LOOP_OWN_GATE", "Own entry learner", "toggle", False,
+     "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
+     "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),
+    ("STRATA_LOOP_OWN_MIXER", "Own mixer learner", "toggle", False,
+     "Learns the own loop's mixer scalars at the first and last core step for each extra pass, under the same held-out check. "
+     "Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_SLOTS", "Pass 2 counts slot demand", "toggle", False,
      "Off (the default): the expert-slot layout counts pass 1's demand only, so the loop does not move slots toward the core layers. "
      "On: every pass counts its demand. Applies only when a loop adapter is loaded.", env_on_off()),

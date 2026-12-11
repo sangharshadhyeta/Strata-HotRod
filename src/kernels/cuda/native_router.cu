@@ -472,6 +472,10 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
         }
         if (lane == 0) margin_out[row_base + t] = fminf(margin_out[row_base + t], m1 - m2);
     }
+    // --loop-adapter type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's ten picks are pass 1's, so the router's own top-ten is replaced
+    // here, before any count below (want, rows, detail) reads the picks.  The row's logits are this pass's; the pinned ids come from the record
+    // (lp.orig, indexed by the window row).  Lane 0 writes the row's ids and weights, as the bias path below does.
+    if (lane == 0 && lp.pin && lp.orig != nullptr) loop_pin_row(l, lp.orig + (size_t) (row_base + t) * 10, id, weights + (size_t) t * 10);
     if (lane == 0) {
         // detail (decode rows, cumulative, STRATA_TRACE_ADAPT): [r] picks of rank r not resident, [10] the router weight on them
         // (x1e6), [11] rows, [12] rows whose top-1 is not resident, [13] rows with a non-resident pick among the top 5
@@ -502,7 +506,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
         // logits with `bias` (= ln(1 + beta), i.e. the score times 1 + beta) added to every resident expert, so a near tie goes to the expert
         // that costs nothing to fetch.  Counted above (want, rows, detail) from the router's own picks.  The weights stay the softmax of the
         // UNBIASED logits of the chosen experts: every chosen expert is computed exactly as the router would score it.
-        if (bias > 0.f) {
+        if (bias > 0.f && !lp.pin) {   // (type 8: the row's picks are pass 1's, pinned above; the bias chooses no pick)
             int32_t pick[10];
             for (int r = 0; r < 10; ++r) {
                 int best = -1;
@@ -1063,6 +1067,8 @@ __device__ __forceinline__ void route_mask_warp(float* __restrict__ logits, int3
             const int lps = loop_pick_status(lp, row, e);   // (uniform across the warp)
             if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick is not moved either)
         }
+        // --loop-adapter type 8: a later pass takes pass 1's picks as they are; the mask moves nothing on it (a move would be a new pick)
+        if (lp.pin) continue;
         // STRATA_MASK_RESIDENT: a masked pick that is already cheap stays (it costs no SSD read); it is still counted as seen
         if (res != nullptr && mask_cheap(e, res, ring, cheap)) continue;   // uniform across the warp
         const bool all = mask[e] == 2;   // level 2 (graduated, STRATA_MASK=learn): moves at every rank

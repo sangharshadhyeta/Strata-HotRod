@@ -9,6 +9,7 @@
 //   * Distinct GDN and QSA recurrent/KV state slots per pass p = 1..T-1 while sharing 100% of base weights & RAM experts.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -134,6 +135,15 @@ bool loop_own_set(int pass_idx, int slot, float v);
 /// `n_floats` (nullable) gets the element count.  nullptr if not own mode.
 float* loop_own_params(int* n_floats);
 
+/// Own mode: STRATA_OWN_SAVE (read once; unset or any value but 0 = on).  0: the learned own parameters are neither saved nor loaded.
+bool loop_own_save_on();
+/// Own mode: writes the host copy of the own parameters to `path` (a temporary file, then a rename: whole or nothing).  Writes only when
+/// loop_own_set changed a value since the last save or load; returns true with "unchanged" otherwise.  False with the reason in `msg`.
+bool loop_own_save(const std::string& path, std::string& msg);
+/// Own mode: loads `path` into the host copy and every device, whole or nothing.  A file of another magic, version or loop shape, a file of the
+/// wrong length, or a missing file is refused with the reason in `msg` and changes nothing.  Call it only between requests (see loop_own_set).
+bool loop_own_load(const std::string& path, std::string& msg);
+
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
@@ -247,7 +257,9 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 // 5 all stand-ins: pass 1 runs the stock rule; every later-pass rank is a stand-in and nothing from pass 1 is reused.
 // 6 keeps, stand-ins stay (default): pass 1's real outputs are reused; pass-1 stand-ins stay stand-ins.
 // 7 keeps, new picks stand-in: as 6, and a pick pass 1 did not make is a stand-in too.
-// The prompt path runs prefill_loop_type() (STRATA_PREFILL_LOOP_TYPE, default 6 -> 2 and 7 -> 5).
+// 8 keeps, no new picks (STRATA_LOOP_P2_NEW=none): as 6, and a later pass takes exactly pass 1's ten picks of each row (loop_pin_row).
+//   Nothing is chosen anew on that pass, so no stand-in decision and no mask move is made for it.
+// The prompt path runs prefill_loop_type() (STRATA_PREFILL_LOOP_TYPE, default 6 -> 2, 7 -> 5, 8 -> 8: the record is kept for it).
 // The pass-1 record of a core layer, per window row: the router's own picks (before any stand-in or mask move) and which of its
 // ranks a substitute served.  Written by pass 1, read by the later passes of the same window.
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -268,7 +280,29 @@ struct LoopPick {
     bool new_sub = false; ///< type 7, a later pass: a pick that pass 1 did not make (neither real nor stand-in) takes a stand-in on every rank: no exact work in pass 2
     int hi = -1;          ///< STRATA_LOOP_P2_STANDIN_RANKS, a later pass: the last rank a stand-in may serve; -1 = the configured one
     bool reuse = false;  ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
+    bool pin = false;    ///< type 8, a later pass: the row's ten picks are pass 1's (`orig`), not the router's own; see loop_pin_row
 };
+
+/// Type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's ten picks are pass 1's, in pass 1's rank order.  `pin` is the record's [10] of
+/// this row, written by pass 1 of the same rows, so every id is a valid expert.  Nothing is chosen anew: `id` takes the pinned picks and `w`
+/// the softmax of their logits `l` (this pass's [ne] logits of the row), the rule the router applies over its own ten.  Every caller runs it
+/// before the row's counts (`want`, `rows`, the detail counters), so the counts see the picks that are served.
+STRATA_LOOP_DEV void loop_pin_row(const float* l, const int32_t* pin, int32_t* id, float* w) {
+    float m = -INFINITY;
+    for (int r = 0; r < 10; ++r) {
+        const float v = l[pin[r]];
+        m = v > m ? v : m;
+    }
+    float ex[10], sum = 0.f;
+    for (int r = 0; r < 10; ++r) {
+        ex[r] = expf(l[pin[r]] - m);
+        sum += ex[r];
+    }
+    for (int r = 0; r < 10; ++r) {
+        id[r] = pin[r];
+        w[r] = ex[r] / sum;
+    }
+}
 
 /// Type 3, a pick `e` of row `row` on a later pass: 0 = not one of pass 1's picks (the normal rule), 1 = a pass-1 pick that a substitute
 /// served (it is served real now), 2 = a pass-1 pick served real (it takes a stand-in when the rule has one).
@@ -279,14 +313,14 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
     return 0;
 }
 
-/// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset, or the About-page settings).  Any value other than 1..7 is refused by loop_type_check.
+/// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset, or the About-page settings).  Any value other than 1..8 is refused by loop_type_check.
 int loop_type();
 /// The loop type the prompt path runs: STRATA_PREFILL_LOOP_TYPE (read once), else loop_type().  Decode always uses loop_type().
 int prefill_loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
 /// STRATA_LOOP_ABLATE (ablation test only; read once): comma list of lora, entry, mixer - the named adapter parts are bypassed (LoRAs read as absent; the workspace entry / cross-pass mixer are skipped, so R passes through unchanged).
 bool loop_ablate(const char* part);
-inline bool loop_keeps(int t) { return t == 4 || t == 6 || t == 7; }
+inline bool loop_keeps(int t) { return t == 4 || t == 6 || t == 7 || t == 8; }
 /// Bytes of the pass-1 record a prompt chunk of one token takes (the real picks' outputs, fp16): core_len x 10 x n_embd x 2.
 inline int64_t loop_record_per_token(int64_t core_len, int64_t n_embd) { return core_len * 10 * n_embd * 2; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
@@ -297,6 +331,10 @@ bool loop_p2_ranks(int& lo, int& hi);
 /// --loop-adapter only: prints the loop type in force once, and refuses at start what is not built (type 4, a bad value).  Returns false
 /// with the reason in `err`.  True when the adapter is not loaded.
 bool loop_type_check(std::string& err);
+/// Loop type 8 for a prompt chunk: pins the ten picks of each of the `T` rows to `orig` ([T][10], the pass-1 record of those rows) and
+/// recomputes the weights from `logits` ([T][ne]) with the decode kernel's rule (loop_pin_row).  Run before any stand-in decision of the
+/// later pass, so the prompt serves the same picks as decode.
+void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, void* stream);
 
 /// The pass-1 record kernels, one core layer's slice: `orig` [rows][10] (row index = the window's row), `sub` [rows], `cnt` [3]
 /// (unsigned 64-bit device counters: [0] pass-1 picks served by a substitute, [1] later-pass picks that are such an expert, [2] later-pass
@@ -352,5 +390,23 @@ void loop_stopp_rows(const float* logits, int n_vocab, int T, const int32_t* ids
 // x and y: n_el floats of a group's residual rows (flat; x = the later state, y = the state it is compared with).  acc[0] += sum (x - y)^2,
 // acc[1] += sum x^2, acc[2] += n_rows (double).  Accumulates across calls; the host reads acc after the window's sync.
 void loop_skip_measure(const float* x, const float* y, int64_t n_el, int n_rows, double* acc, void* stream);
+
+// ---- STRATA_LOOP_SKIP=measure: per-row signals (measurement only; src/kernels/cuda/loop_own_row.cu) ----
+// Each row t of a call adds to acc[3t] (a value sum), acc[3t+1] (a second sum), acc[3t+2] (1 when the row was measured).
+// loop_own_row_ratio: acc[3t] += sum delta^2, acc[3t+1] += sum base^2 over the row (dim floats): delta = the own pass's change (the
+//   low-rank delta, own_d) and base = the residual it is added to, so sqrt(acc[0] / acc[1]) is the row's |delta| / |R|.
+// loop_row_margin: acc[3t] += w[t*K] - w[t*K+1]: the router's top-1 minus top-2 weight of the row (ranks are in descending order).
+void loop_own_row_ratio(const float* delta, const float* base, int dim, int nt, double* acc, void* stream);
+void loop_row_margin(const float* w, int K, int nt, double* acc, void* stream);
+
+// The per-row buffer of the measurement: double [4][passes][rows][3].  Kinds: 0 the own entry's delta, 1 and 2 the own mixer's delta at the
+// first and the last core step, 3 the router margin (pass 0, the core's exit).  The own launches write it only while `loop_own_row_capture`
+// is on (the decode window's graph is recorded with it on; prompt reads are never recorded, so they write nothing).  attach: the store's
+// buffer (nullptr detaches; not owned here: the caller frees it, and zeroes it before each window itself).
+void loop_own_row_attach(double* buf, int rows, int passes);
+void loop_own_row_capture(bool on, int row0);
+inline int64_t loop_own_row_index(int kind, int passes, int rows, int q, int row) {
+    return ((((int64_t) kind * passes) + q) * rows + row) * 3;
+}
 
 }  // namespace strata::kernels

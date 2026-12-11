@@ -1201,8 +1201,9 @@ static bool loop_suberr_env() {
 }
 struct LoopSubErrBlock {
     int dev;
-    double* sums;   // [steps][3]: sum (w (stand-in - real))^2, sum (w real)^2, count
+    double* sums;   // [steps][3]: sum (w (stand-in - real))^2, sum (w real)^2, count.  steps = passes x per: pass p (1-based) at steps (p-1)*per ..
     int steps;
+    int per;        // core layers per pass (the steps of one extra pass); 0: no per-pass lines
 };
 static std::vector<LoopSubErrBlock> g_lp_sub_blocks;
 static void loop_suberr_print(const LoopSubErrBlock& b) {
@@ -1220,14 +1221,26 @@ static void loop_suberr_print(const LoopSubErrBlock& b) {
         all_r += sr;
         all_n += cnt;
     }
+    // per later pass (depth measurement, passes 3 and up included): the same error summed over that pass's core layers
+    if (b.per > 0 && b.steps > b.per) {
+        for (int p = 0; p * b.per < b.steps; ++p) {
+            double pd = 0.0, pr = 0.0, pn = 0.0;
+            for (int i = p * b.per; i < (p + 1) * b.per && i < b.steps; ++i) {
+                pd += h[(size_t) i * 3];
+                pr += h[(size_t) i * 3 + 1];
+                pn += h[(size_t) i * 3 + 2];
+            }
+            std::fprintf(stderr, "strata loop suberr: extra pass %d rel_err %.6g n %.0f\n", p + 1, pr > 0.0 ? std::sqrt(pd / pr) : NAN, pn);
+        }
+    }
     std::fprintf(stderr, "strata loop suberr: all rel_err %.6g n %.0f\n", all_r > 0.0 ? std::sqrt(all_d / all_r) : NAN, all_n);
 }
 static void loop_suberr_report() {   // (only blocks whose verifier is still alive at exit; a destroyed verifier printed its own)
     for (const auto& b : g_lp_sub_blocks) loop_suberr_print(b);
 }
-static void loop_suberr_register(int dev, double* sums, int steps) {
+static void loop_suberr_register(int dev, double* sums, int steps, int per) {
     if (g_lp_sub_blocks.empty()) std::atexit(loop_suberr_report);
-    g_lp_sub_blocks.push_back({dev, sums, steps});
+    g_lp_sub_blocks.push_back({dev, sums, steps, per});
 }
 // STRATA_LOOP_SKIP (read once; off or measure; any other value prints one line and is off; only off and measure are built): how big a later
 // pass's change is, per decode window (verify.hpp lp_skip_).  Measurement only: no output changes.
@@ -1241,20 +1254,58 @@ static bool loop_skip_measure_env() {
     }();
     return on;
 }
+// The skip skeleton's bound on a later pass's relative change, COMPUTED from the measured pass-2 changes (no hand-set number): the skipped
+// change must stay below what pass 2 normally changes, so the bound is the low end of that measured distribution.  The quantile 0.1 is
+// the bottom decile: a skip that leaves less change than pass 2 makes in 9 windows of 10 is below its normal change.  Returns NaN when no
+// window measured pass 2 (then the verdict reports nothing found).
+constexpr double kSkipBoundQuantile = 0.1;
+static double skip_bound_from(const std::vector<std::pair<double, double>>& pairs) {
+    std::vector<double> later;
+    for (const auto& p : pairs) later.push_back(p.second);   // (entry change, pass-2 core change) per window
+    if (later.empty()) return NAN;
+    std::sort(later.begin(), later.end());
+    return later[(size_t) ((double) later.size() * kSkipBoundQuantile)];
+}
 struct LoopSkipBlock {
-    double* sums = nullptr;          // the device sums (verify.hpp lp_skip_)
-    double snap[6] = {};             // the device sums at the last window: a window's own sums are the difference
-    unsigned long long n1 = 0, n2 = 0, np = 0;   // windows with the later pass's entry (s1), with the final core end (s2), with both
+    double* sums = nullptr;          // the device sums (verify.hpp lp_skip_): 3 x passes
+    int passes = 0;                  // T: index 0 is the first later pass's entry, index 3p the core end of later pass p (p = 1 .. T-1)
+    std::vector<double> snap;        // the device sums at the last window: a window's own sums are the difference
+    unsigned long long n1 = 0, n2 = 0, np = 0;   // windows with the first later pass's entry (s1), with the last pass's core end (s2), with both
     unsigned long long below[4] = {};            // windows whose s1 is below 0.01, 0.02, 0.05, 0.1
-    double rows1 = 0.0, rows2 = 0.0;             // rows measured at the entry / at the core end
+    double rows1 = 0.0, rows2 = 0.0;             // rows measured at the entry / at the last core end
     double sum1 = 0.0, sum2 = 0.0;               // sums of s1 over n1 windows, of s2 over n2 windows
     double p1 = 0.0, p2 = 0.0, q1 = 0.0, q2 = 0.0, c12 = 0.0;   // over np windows: sum s1, sum s2, sum s1^2, sum s2^2, sum s1 s2
+    std::vector<std::pair<double, double>> pairs;   // (s1, the first later pass's core end s) of each window with both: the skip skeleton's input
+    struct Depth {                                   // one later pass's core end (the depth measurement)
+        unsigned long long n = 0, below[4] = {};
+        double sum = 0.0, rows = 0.0;
+    };
+    std::vector<Depth> depth;                        // [p] for later pass p (index 0 unused)
+    // per-row signals (STRATA_LOOP_SKIP=measure): dist[kind * P + q] = one value per measured row (kind 0 entry delta, 1 and 2 the mixer's
+    // first and last step delta, 3 the router margin at q 0), each as |delta| / |state| or the margin; corr[q] = (margin, entry delta) per row
+    // that has both.  P = later passes.
+    std::vector<std::vector<double>> dist;
+    std::vector<std::vector<std::pair<double, double>>> corr;
 };
 static std::vector<LoopSkipBlock> g_lp_skip_blocks;
 static LoopSkipBlock* loop_skip_find(const double* sums) {
     for (auto& b : g_lp_skip_blocks)
         if (b.sums == sums) return &b;
     return nullptr;
+}
+// The deciles 10% .. 90% of v (sorted here; v is the caller's copy).  An empty list says so.
+static void loop_skip_deciles(std::vector<double>& v, const char* label) {
+    if (v.empty()) {
+        std::fprintf(stderr, "STRATA_LOOP_SKIP measure: %s: no rows measured\n", label);
+        return;
+    }
+    std::sort(v.begin(), v.end());
+    std::fprintf(stderr, "STRATA_LOOP_SKIP measure: %s, %zu rows, deciles", label, v.size());
+    for (int d = 1; d <= 9; ++d) {
+        const size_t i = std::min(v.size() - 1, v.size() * (size_t) d / 10);
+        std::fprintf(stderr, " %.4g", v[i]);
+    }
+    std::fprintf(stderr, "\n");
 }
 static void loop_skip_print(const LoopSkipBlock& b) {
     const double n1 = (double) b.n1, n2 = (double) b.n2, np = (double) b.np;
@@ -1268,14 +1319,73 @@ static void loop_skip_print(const LoopSkipBlock& b) {
     std::fprintf(stderr, "STRATA_LOOP_SKIP measure: share of windows with s1 below 0.01 %.4g, 0.02 %.4g, 0.05 %.4g, 0.1 %.4g\n",
                  n1 > 0.0 ? (double) b.below[0] / n1 : NAN, n1 > 0.0 ? (double) b.below[1] / n1 : NAN,
                  n1 > 0.0 ? (double) b.below[2] / n1 : NAN, n1 > 0.0 ? (double) b.below[3] / n1 : NAN);
+    // depth (passes 3 and up; with two passes the last pass is the line above): each later pass's core-end step and its share below the cuts
+    for (int p = 1; p < b.passes && b.passes > 2 && p < (int) b.depth.size(); ++p) {
+        const auto& d = b.depth[(size_t) p];
+        const double nd = (double) d.n;
+        std::fprintf(stderr,
+                     "STRATA_LOOP_SKIP measure: later pass %d core end windows %llu rows %.0f mean_s %.6g; share below 0.01 %.4g, 0.02 %.4g, "
+                     "0.05 %.4g, 0.1 %.4g\n",
+                     p + 1, d.n, d.rows, nd > 0.0 ? d.sum / nd : NAN, nd > 0.0 ? (double) d.below[0] / nd : NAN,
+                     nd > 0.0 ? (double) d.below[1] / nd : NAN, nd > 0.0 ? (double) d.below[2] / nd : NAN,
+                     nd > 0.0 ? (double) d.below[3] / nd : NAN);
+    }
+    // per-row signals (STRATA_LOOP_SKIP=measure): deciles of each row's own-delta size per later pass (|delta| / |state|, the state the
+    // delta is added to) and of the router margin (top-1 minus top-2 weight at the core's exit, pass 0), with the margin's correlation to the
+    // entry delta over the rows that have both.  The pass-2 shadow (whether the verified token changes) is not in these numbers: it needs
+    // the pass-1 reference (the coda on the core's exit), which this report does not run.
+    if (!b.dist.empty() && b.dist.size() == 4 * (size_t) (b.passes - 1)) {
+        const int P = b.passes - 1;
+        static const char* const kind_name[3] = {"own entry delta/|R|", "own mixer first-step delta/|x|", "own mixer last-step delta/|x|"};
+        for (int q = 0; q < P; ++q) {
+            for (int k = 0; k < 3; ++k) {
+                std::vector<double> v = b.dist[(size_t) k * (size_t) P + (size_t) q];
+                char label[96];
+                std::snprintf(label, sizeof label, "later pass %d %s", q + 1, kind_name[k]);
+                loop_skip_deciles(v, label);
+            }
+            const auto& c = b.corr[(size_t) q];
+            double n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+            for (const auto& xy : c) {
+                n += 1.0;
+                sx += xy.first;
+                sy += xy.second;
+                sxx += xy.first * xy.first;
+                syy += xy.second * xy.second;
+                sxy += xy.first * xy.second;
+            }
+            const double cov = n * sxy - sx * sy, va = n * sxx - sx * sx, vb = n * syy - sy * sy;
+            std::fprintf(stderr, "STRATA_LOOP_SKIP measure: later pass %d corr(router margin, entry delta/|R|) %.4g over %.0f rows\n", q + 1,
+                         n > 1.0 && va > 0.0 && vb > 0.0 ? cov / std::sqrt(va * vb) : NAN, n);
+        }
+        std::vector<double> mg = b.dist[3 * (size_t) P];
+        loop_skip_deciles(mg, "router margin top-1 minus top-2 at the core exit (pass 0)");
+    }
+    // the skip skeleton (decides nothing; the held-out check is printed, the skip is not built)
+    const double bound = skip_bound_from(b.pairs);
+    const auto v = strata::core::own_learn::skip_verdict(b.pairs, bound);
+    if (!v.found)
+        std::fprintf(stderr, "STRATA_LOOP_SKIP measure: skip skeleton (not applied): no threshold keeps the later pass's change under the measured bound %.4g on the %lld training windows\n",
+                     bound, v.n_train);
+    else
+        std::fprintf(stderr,
+                     "STRATA_LOOP_SKIP measure: skip skeleton (not applied): theta %.4g would skip %.4g of the windows; held-out check %s "
+                     "(%lld held-out windows, mean change %.4g, measured bound %.4g)\n",
+                     v.theta, v.share, v.held_ok ? "met" : "not met", v.n_held, v.mean_held, bound);
 }
 static void loop_skip_report() {   // (only blocks whose verifier is still alive at exit; a destroyed verifier printed its own)
     for (const auto& b : g_lp_skip_blocks) loop_skip_print(b);
 }
-static void loop_skip_register(double* sums) {
+static void loop_skip_register(double* sums, int passes) {
     if (g_lp_skip_blocks.empty()) std::atexit(loop_skip_report);
     LoopSkipBlock b;
     b.sums = sums;
+    b.passes = passes;
+    b.snap.assign((size_t) 3 * (size_t) passes, 0.0);
+    b.depth.assign((size_t) passes, LoopSkipBlock::Depth{});
+    const size_t P = (size_t) (passes - 1);
+    b.dist.assign(4 * P, std::vector<double>());
+    b.corr.assign(P, std::vector<std::pair<double, double>>());
     g_lp_skip_blocks.push_back(b);
 }
 static void loop_skip_drop(const double* sums) {   // the report of a verifier that is going: printed, then forgotten
@@ -1359,24 +1469,44 @@ void Verifier::loop_skip_window() {
     if (lp_skip_ == nullptr) return;
     LoopSkipBlock* b = loop_skip_find(lp_skip_);
     if (b == nullptr) return;
-    double cur[6] = {};
+    const size_t K = (size_t) 3 * (size_t) b->passes;
+    std::vector<double> cur(K, 0.0);
     {
         const OnDevice on_device(device_);
-        if (cudaMemcpy(cur, lp_skip_, 3 * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess ||
-            cudaMemcpy(cur + 3, lp_skip_ + 3, 3 * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpy(cur.data(), lp_skip_, K * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
             return;
         }
     }
-    const double d1 = cur[0] - b->snap[0], e1 = cur[1] - b->snap[1], r1 = cur[2] - b->snap[2];
-    const double d2 = cur[3] - b->snap[3], e2 = cur[4] - b->snap[4], r2 = cur[5] - b->snap[5];
-    for (int i = 0; i < 6; ++i) b->snap[i] = cur[i];
+    // the same rule for every index: the window's own sums are the difference to the last window (the snapshot)
+    auto diff = [&](size_t i) { return cur[i] - b->snap[i]; };
+    const double d1 = diff(0), e1 = diff(1), r1 = diff(2);
     b->rows1 += r1;
-    b->rows2 += r2;
     const bool has1 = r1 > 0.0 && e1 > 0.0;
-    const bool has2 = r2 > 0.0 && e2 > 0.0;
-    const double s1 = has1 ? std::sqrt(d1 / e1) : 0.0;   // the relative step of the later pass's entry: ||m1 - m0|| / ||m1||
-    const double s2 = has2 ? std::sqrt(d2 / e2) : 0.0;   // the relative change of the final pass's core: ||m2 - m1|| / ||m2||
+    const double s1 = has1 ? std::sqrt(d1 / e1) : 0.0;   // the relative step of the first later pass's entry: ||m1 - m0|| / ||m1||
+    // each later pass p's core end: ||m_p - m_(p-1)|| / ||m_p||, from the sums at index 3p
+    const int last = b->passes - 1;
+    std::vector<double> s((size_t) b->passes, 0.0);
+    std::vector<char> has((size_t) b->passes, 0);
+    for (int p = 1; p <= last; ++p) {
+        const size_t o = 3 * (size_t) p;
+        const double dp = diff(o), ep = diff(o + 1), rp = diff(o + 2);
+        has[(size_t) p] = rp > 0.0 && ep > 0.0;
+        s[(size_t) p] = has[(size_t) p] ? std::sqrt(dp / ep) : 0.0;
+        LoopSkipBlock::Depth& dd = b->depth[(size_t) p];
+        dd.rows += rp;
+        if (has[(size_t) p]) {
+            static const double cut_d[4] = {0.01, 0.02, 0.05, 0.1};
+            ++dd.n;
+            dd.sum += s[(size_t) p];
+            for (int k = 0; k < 4; ++k)
+                if (s[(size_t) p] < cut_d[k]) ++dd.below[k];
+        }
+    }
+    b->rows2 += diff(3 * (size_t) last + 2);
+    for (size_t i = 0; i < K; ++i) b->snap[i] = cur[i];
+    const bool has2 = has[(size_t) last] != 0;
+    const double s2 = s[(size_t) last];   // the last pass's core change, as before: ||m_last - m_(last-1)|| / ||m_last||
     if (has1) {
         static const double cut[4] = {0.01, 0.02, 0.05, 0.1};
         ++b->n1;
@@ -1396,6 +1526,219 @@ void Verifier::loop_skip_window() {
         b->q2 += s2 * s2;
         b->c12 += s1 * s2;
     }
+    // the skip skeleton's pair: the entry against the first later pass's own core change (the change a skip of that pass would leave)
+    if (has1 && b->passes > 1 && has[1] != 0) b->pairs.push_back({s1, s[1]});
+    // per-row signals: this window's rows (a row with a count of 0 was not measured; the buffer was zeroed before the window)
+    if (lp_row_ != nullptr && b->dist.size() == 4 * (size_t) (b->passes - 1)) {
+        const int P = b->passes - 1;
+        const int R = lp_rows_;
+        const size_t n = (size_t) 4 * (size_t) P * (size_t) R * 3;
+        std::vector<double> rb(n, 0.0);
+        {
+            const OnDevice on_device(device_);
+            if (cudaMemcpy(rb.data(), lp_row_, n * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+        }
+        for (int row = 0; row < R; ++row) {
+            const double* mg = &rb[(size_t) strata::kernels::loop_own_row_index(3, P, R, 0, row)];
+            if (mg[2] > 0.0) b->dist[3 * (size_t) P].push_back(mg[0]);   // the router margin (kind 3, q 0)
+            for (int q = 0; q < P; ++q) {
+                double entry = -1.0;
+                for (int k = 0; k < 3; ++k) {
+                    const double* a = &rb[(size_t) strata::kernels::loop_own_row_index(k, P, R, q, row)];
+                    if (!(a[2] > 0.0 && a[1] > 0.0)) continue;
+                    const double ratio = std::sqrt(a[0] / a[1]);   // |delta| / |state|
+                    b->dist[(size_t) k * (size_t) P + (size_t) q].push_back(ratio);
+                    if (k == 0) entry = ratio;
+                }
+                if (entry >= 0.0 && mg[2] > 0.0) b->corr[(size_t) q].push_back({mg[0], entry});
+            }
+        }
+    }
+}
+
+// --- own-mode learner (STRATA_LOOP_OWN_GATE, STRATA_LOOP_OWN_MIXER; include/strata/core/loop_own_learn.hpp) ---
+// Off unless set (read once, here).  The objective is each extra pass's relative stand-in error over the reused real picks: STRATA_LOOP_SUBERR's
+// shadow, which the learner turns on for itself.  The step bounds are the own measurements of the entry and the mixer's boundary steps
+// (loop_adapter.cu, zeroed before each decode window).  A value is written only here, after a decode window's sync and before the next one.
+static bool own_learn_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+
+void Verifier::own_learn_init(bool keeps_real) {
+    own_learn_on_ = false;
+    own_learn_gate_ = own_learn_flag("STRATA_LOOP_OWN_GATE");
+    own_learn_mixer_ = own_learn_flag("STRATA_LOOP_OWN_MIXER");
+    if (!own_learn_gate_ && !own_learn_mixer_) return;
+    if (!strata::kernels::loop_own()) {
+        std::fprintf(stderr, "strata loop own: STRATA_LOOP_OWN_GATE and STRATA_LOOP_OWN_MIXER need --loop-adapter own; off\n");
+        return;
+    }
+    if (!keeps_real) {
+        std::fprintf(stderr,
+                     "strata loop own: this loop type has no stand-in target (only the keep types 4, 6 and 7 keep pass 1's real outputs); "
+                     "the parameters stay at identity\n");
+        return;
+    }
+    const int P = strata::kernels::loop_adapter().extra_passes();
+    std::string err;
+    {
+        const OnDevice on_device(device_);
+        if (!strata::kernels::loop_own_acc_alloc(9 * P, err)) {
+            std::fprintf(stderr, "strata loop own: the learner is off: %s\n", err.c_str());
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    // the starting values are the device's (a saved file may have set them); each parameter's slot is read at its pass's block
+    std::vector<strata::core::own_learn::Param> params;
+    {
+        const OnDevice on_device(device_);
+        int n_floats = 0;
+        float* dp = strata::kernels::loop_own_params(&n_floats);
+        const int64_t stride = P > 0 ? n_floats / P : 0;
+        for (int p = 1; p <= P; ++p) {
+            std::vector<int> slots;
+            if (own_learn_gate_) slots.push_back(0);
+            if (own_learn_mixer_) {
+                slots.push_back(1);
+                slots.push_back(2);
+                slots.push_back(3);
+                slots.push_back(4);
+            }
+            for (int slot : slots) {
+                float v = 0.0f;
+                if (dp != nullptr && stride > 0 &&
+                    cudaMemcpy(&v, dp + (size_t) (p - 1) * (size_t) stride + (size_t) slot, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    v = 0.0f;
+                    (void) cudaGetLastError();
+                }
+                strata::core::own_learn::Param prm;
+                prm.pass = p;
+                prm.slot = slot;
+                prm.value = (double) v;
+                params.push_back(prm);
+            }
+        }
+    }
+    if (params.empty()) return;
+    own_learn_.init(params);
+    own_learn_on_ = true;
+    own_learn_passes_ = P;
+    sube_snap_.clear();
+    std::fprintf(stderr,
+                 "strata loop own: learner on (gate %s, mixer %s): %zu parameters over %d extra passes; the objective is each pass's relative "
+                 "stand-in error (STRATA_LOOP_SUBERR's shadow, measured while on); step bound %g of the residual RMS (STRATA_LOOP_OWN_STEP_MAX)\n",
+                 own_learn_gate_ ? "on" : "off", own_learn_mixer_ ? "on" : "off", params.size(), P,
+                 (double) strata::kernels::loop_own_step_bound());
+}
+
+void Verifier::own_learn_window() {
+    if (!own_learn_on_) return;
+    const int P = own_learn_passes_;
+    const int64_t cl = strata::kernels::loop_adapter().core_len();
+    // the objective: each extra pass's relative stand-in error over this window (the difference to the last window's sums)
+    std::vector<double> err((size_t) P, -1.0);
+    const size_t nsum = (size_t) cl * (size_t) P * 3;
+    if (lp_sube_ != nullptr) {
+        std::vector<double> cur(nsum, 0.0);
+        const OnDevice on_device(device_);
+        if (cudaMemcpy(cur.data(), lp_sube_, nsum * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            if (sube_snap_.size() != nsum) sube_snap_.assign(nsum, 0.0);
+            for (int q = 0; q < P; ++q) {
+                double sd = 0.0, sr = 0.0, sn = 0.0;
+                for (int64_t i = 0; i < cl; ++i) {
+                    const size_t k = ((size_t) q * (size_t) cl + (size_t) i) * 3;
+                    sd += cur[k] - sube_snap_[k];
+                    sr += cur[k + 1] - sube_snap_[k + 1];
+                    sn += cur[k + 2] - sube_snap_[k + 2];
+                }
+                if (sn > 0.0 && sr > 0.0) err[(size_t) q] = std::sqrt(sd / sr);
+            }
+            sube_snap_ = cur;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    // the step bounds: this window's own measurements (zeroed before the window, read after its sync)
+    const size_t nacc = (size_t) 9 * (size_t) P;
+    std::vector<double> acc(nacc, 0.0);
+    bool have = false;
+    {
+        const OnDevice on_device(device_);
+        have = strata::kernels::loop_own_acc_read(acc.data(), (int) nacc);
+        if (!have) (void) cudaGetLastError();
+    }
+    const auto& params = own_learn_.params();
+    const double eps = (double) strata::kernels::loop_own_step_bound();
+    std::vector<double> step(params.size(), 0.0);
+    for (size_t j = 0; j < params.size() && have; ++j) {
+        const int q = params[j].pass - 1;
+        if (params[j].slot == 0) {   // the entry gate: |dg| * rms(anchor - m_prev) <= eps * rms(m_prev)
+            const size_t o = (size_t) strata::kernels::loop_own_acc_entry(q);
+            const double d = acc[o], e = acc[o + 1];
+            if (acc[o + 2] > 0.0 && d > 0.0 && e > 0.0) step[j] = eps / std::sqrt(d / e);
+        } else {                     // the mixer's scalars at the first (b 0) or last (b 1) core step, on x against m_prev
+            const int b = params[j].slot <= 2 ? 0 : 1;
+            const size_t o = (size_t) strata::kernels::loop_own_acc_mix(P, q, b);
+            const double d = acc[o], e = acc[o + 1];
+            if (acc[o + 2] > 0.0 && e > 0.0) {
+                if (params[j].slot == 1 || params[j].slot == 3) step[j] = eps;                 // dk: |dk| * rms(x) <= eps * rms(R), rms(R) ~ rms(x)
+                else if (d > 0.0) step[j] = eps / std::sqrt(d / e);                            // mp: |mp| * rms(m_prev - x) <= eps * rms(x)
+            }
+        }
+    }
+    strata::core::own_learn::Event ev;
+    own_learn_.window_end(err, step, ev);
+    using strata::core::own_learn::Event;
+    switch (ev.kind) {
+    case Event::Start:
+        std::fprintf(stderr, "strata loop own: trial pass %d slot %d: %.6g -> candidate %.6g (step %.3g)\n", ev.pass, ev.slot, ev.from, ev.to,
+                     ev.delta);
+        break;
+    case Event::Keep:
+        std::fprintf(stderr,
+                     "strata loop own: KEPT pass %d slot %d: %.6g -> %.6g (training pairs %lld, mean ln ratio %.4g; held-out pairs %lld, mean %.4g)\n",
+                     ev.pass, ev.slot, ev.from, ev.to, ev.n, ev.mean, ev.nh, ev.mean_h);
+        break;
+    case Event::RejectRule:
+        std::fprintf(stderr, "strata loop own: dropped pass %d slot %d candidate %.6g (training pairs %lld, mean ln ratio %.4g)\n", ev.pass,
+                     ev.slot, ev.to, ev.n, ev.mean);
+        break;
+    case Event::RejectHeld:
+        std::fprintf(stderr,
+                     "strata loop own: dropped pass %d slot %d candidate %.6g (the held-out pairs do not agree: %lld pairs, mean %.4g)\n",
+                     ev.pass, ev.slot, ev.to, ev.nh, ev.mean_h);
+        break;
+    case Event::NoData:
+        std::fprintf(stderr,
+                     "strata loop own: no stand-in error in %lld windows in a row (STRATA_LOOP_SUBERR's shadow is not measured for this "
+                     "residency or loop type); the learner waits\n",
+                     (long long) strata::core::own_learn::kNoDataReport);
+        break;
+    default:
+        break;
+    }
+    // the next window's values, written between windows (never during a prompt read: the prompt read is not a window)
+    std::vector<std::pair<int, double>> w;
+    if (own_learn_.next_writes(w)) {
+        const OnDevice on_device(device_);
+        for (const auto& kv : w) {
+            const auto& prm = params[(size_t) kv.first];
+            if (!strata::kernels::loop_own_set(prm.pass - 1, prm.slot, (float) kv.second))
+                std::fprintf(stderr, "strata loop own: could not write pass %d slot %d\n", prm.pass, prm.slot);
+        }
+    }
+}
+
+void Verifier::own_learn_report() {
+    if (!own_learn_on_) return;
+    std::fprintf(stderr,
+                 "strata loop own: learner totals: %lld windows, %lld trials, %lld kept, %lld dropped by the rule, %lld dropped by the held-out check\n",
+                 own_learn_.windows(), own_learn_.trials(), own_learn_.kept(), own_learn_.rejected_rule(), own_learn_.rejected_held());
 }
 
 Verifier::~Verifier() {
@@ -1425,6 +1768,7 @@ Verifier::~Verifier() {
     if (pf_cs_) cudaStreamSynchronize(pf_cs_);
     if (la_cs_) cudaStreamSynchronize(la_cs_);
     stage_report();   // STRATA_DECODE_STAGE_TIMERS: the cumulative per-window averages, if any window was timed
+    own_learn_report();   // the own learner's totals (no-op when off)
     if (lp_orig_ != nullptr || lp_sub_ != nullptr || lp_cnt_ != nullptr || lp_sube_ != nullptr) {   // --loop-adapter: the pass-1 record (loop types 1-4)
         const OnDevice on_device(device_);
         // (the record's tables lie in the window arena: freed with it, below)
@@ -2454,12 +2798,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lp_rows_ = max_t;
         // type 4 keeps each real pick's output (fp16, K x n_embd per row and core layer): core_len x rows x 10 x n_embd x 2 bytes
         const bool lp4 = strata::kernels::loop_keeps(strata::kernels::loop_type());
-        // STRATA_LOOP_SUBERR (types 4 and 6, opt-in): the stand-in shadow of the reused picks and the error sums.  A failed allocation
-        // leaves the measurement off (the loop itself is unchanged).
-        if (lp4 && loop_suberr_env()) {
+        own_learn_init(lp4);   // own-mode learner (opt-in): before the error sums below, which it needs as its objective
+        // STRATA_LOOP_SUBERR (types 4 and 6, opt-in; also while the own learner runs): the stand-in shadow of the reused picks and the error
+        // sums, per extra pass.  A failed allocation leaves the measurement off (the loop itself is unchanged).
+        if (lp4 && (loop_suberr_env() || own_learn_on_)) {
             const size_t capw = (size_t) max_t * 10;
             const size_t plan_words = (size_t) (((4 + (capw + 1) + 2 * capw + 1) & ~1ull) + 4 * capw + 16);
-            const size_t sum_n = (size_t) cl * 3;
+            const size_t sum_n = (size_t) cl * 3 * (size_t) strata::kernels::loop_adapter().extra_passes();
             lp_shid_ = nullptr;
             lp_shplan_ = nullptr;
             lp_shout_ = nullptr;
@@ -2490,19 +2835,37 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 (void) cudaMemset(lp_sube_, 0, sum_n * sizeof(double));
                 (void) cudaMemset(lp_shid_, 0xff, capw * sizeof(int32_t));   // -1: no stand-in (every entry is written before it is read; this is a guard)
                 (void) cudaMemset(lp_shplan_, 0, plan_words * sizeof(int32_t));
-                loop_suberr_register(device_, lp_sube_, (int) cl);
+                if (loop_suberr_env())   // (the printed report is the measurement's; the learner reads the sums without it)
+                    loop_suberr_register(device_, lp_sube_, (int) ((size_t) cl * (size_t) strata::kernels::loop_adapter().extra_passes()),
+                                         (int) cl);
             }
         }
-        // STRATA_LOOP_SKIP=measure (any loaded loop type has a later pass): six running sums on the device.  A failed allocation leaves the
-        // measurement off (the loop itself is unchanged).
+        // STRATA_LOOP_SKIP=measure (any loaded loop type has a later pass): 3 running sums per pass index (entry, then each later pass's core
+        // end; see verify.hpp lp_skip_).  A failed allocation leaves the measurement off (the loop itself is unchanged).
         if (skip_measure) {
-            if (cudaMalloc((void**) &lp_skip_, 6 * sizeof(double)) != cudaSuccess) {
+            const size_t skip_n = 3 * (size_t) strata::kernels::loop_adapter().num_passes;
+            if (cudaMalloc((void**) &lp_skip_, skip_n * sizeof(double)) != cudaSuccess) {
                 (void) cudaGetLastError();
                 lp_skip_ = nullptr;
                 std::fprintf(stderr, "STRATA_LOOP_SKIP measure: the measurement buffer could not be allocated (off)\n");
             } else {
-                (void) cudaMemset(lp_skip_, 0, 6 * sizeof(double));
-                loop_skip_register(lp_skip_);
+                (void) cudaMemset(lp_skip_, 0, skip_n * sizeof(double));
+                loop_skip_register(lp_skip_, strata::kernels::loop_adapter().num_passes);
+            }
+        }
+        // STRATA_LOOP_SKIP=measure, per-row signals (loop_own_row_* in loop_adapter.hpp): one row each for the own-delta sizes (own mode's launches
+        // write it through the store's attachment) and the router margin (written by the window's own launch).  A failed allocation leaves these
+        // off; the sums above are unchanged.
+        if (skip_measure && lp_skip_ != nullptr) {
+            const int P = strata::kernels::loop_adapter().extra_passes();
+            const size_t row_n = 4 * (size_t) P * (size_t) max_t * 3;
+            if (cudaMalloc((void**) &lp_row_, row_n * sizeof(double)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                lp_row_ = nullptr;
+                std::fprintf(stderr, "STRATA_LOOP_SKIP measure: the per-row buffer could not be allocated (off)\n");
+            } else {
+                (void) cudaMemset(lp_row_, 0, row_n * sizeof(double));
+                if (strata::kernels::loop_own()) strata::kernels::loop_own_row_attach(lp_row_, (int) max_t, P);
             }
         }
     }
@@ -3130,8 +3493,9 @@ strata::kernels::LoopPick loop_visit_policy(int type, int pass, bool core, const
     if (repair) {
         lp.on = true;
         lp.reuse = loop_keeps(type);   // type 4: a reused real pick stays real (its output is restored at the combine), no stand-in
-        lp.sub_stay = type == 6 || type == 7;   // type 6: a pass-1 stand-in pick takes a stand-in again
+        lp.sub_stay = type == 6 || type == 7 || type == 8;   // type 6: a pass-1 stand-in pick takes a stand-in again
         if (type == 7) { lp.new_sub = true; lp.lo = 0; }   // type 7: new picks are stand-ins too (floor 0, no edge, no budget)
+        lp.pin = type == 8;   // type 8: the later pass takes pass 1's ten picks of the row (no new pick, no stand-in decision for one)
         lp.orig = orig;
         lp.sub = sub;
     }
@@ -3189,6 +3553,11 @@ void Verifier::la_learn_request_end(const std::string& path, std::string& report
     report = strata::kernels::la_learn_report();
 }
 void Verifier::la_learn_before_launch() {
+    // every decode window launches through here (prelaunch, run, pl_launch): the own learner's sums start at zero for this window
+    if (own_learn_on_) strata::kernels::loop_own_acc_reset(cs_);
+    if (lp_row_ != nullptr)   // STRATA_LOOP_SKIP=measure: this window's per-row sums start at zero (whether or not own mode attached them)
+        cudaMemsetAsync(lp_row_, 0, (size_t) 4 * (size_t) strata::kernels::loop_adapter().extra_passes() * (size_t) lp_rows_ * 3 * sizeof(double),
+                        cs_);
     if (la_learn_env_on()) strata::kernels::la_learn_pre_launch(cs_);
     if (strata::kernels::la_mtp_active()) strata::kernels::la_mtp_pre_launch(cs_);   // STRATA_MTP_LA: the drafter's batch and copies first
 }
@@ -3407,7 +3776,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                            : (l > 0 && !cvec().covers(l - 1));
         // STRATA_LOOP_SKIP=measure (measurement only; lp_skip_ null when off): a later pass's entry reads m0 = R_anchor_ (the pass-1 entry) and
         // m1 = R_mprev_ (the previous pass's core output), so their step ||m1 - m0||^2 and ||m1||^2 are taken here, before the entry writes R
-        if (lp_skip_ != nullptr && pass > 0 && stp.run_workspace_entry)
+        // (the first later pass only: index 0 of lp_skip_; the later passes' steps are taken at their core ends)
+        if (lp_skip_ != nullptr && pass == 1 && stp.run_workspace_entry)
             strata::kernels::loop_skip_measure(R_mprev_ + (size_t) tb * HC * N, R_anchor_ + (size_t) tb * HC * N, (int64_t) n * HC * N, n,
                                                lp_skip_, cs);
         // (E13) the entry reads R, which a deferred write has not yet written: a deferred write must never reach an entry step
@@ -3415,6 +3785,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             err = "verify loop: a pending residual write reached the entry";
             return false;
         }
+        // STRATA_LOOP_SKIP=measure: the own launches below record their per-row deltas for this group's rows (tb ..): on only while recording
+        loop_own_row_capture(lp_row_ != nullptr && loop_on, (int) tb);
         if (stp.run_workspace_entry && !loop_ablate("entry")) {
             loop_workspace_entry(R_anchor_ + (size_t) tb * HC * N, R_mprev_ + (size_t) tb * HC * N, Rt(tb),
                                  pass - 1, n, cs);
@@ -3430,6 +3802,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 loop_cross_pass_mixer(Rt(tb), R_mprev_ + (size_t) tb * HC * N, Rt(tb), pass - 1, stp.core_step, n, cs);
             }
         }
+        loop_own_row_capture(false, 0);
         // the previous layer's look-ahead node reads mixed_ (its MoE input); this layer's gr_read_group writes mixed_ on cs.
         // One wait per layer, on grp 0: the latest record on la_cs_ is the previous layer's last group's node, and la_cs_ runs
         // in order, so it covers both groups.  The node was forked a whole post() earlier, so the wait is normally free.
@@ -4402,6 +4775,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        // STRATA_LOOP_SKIP=measure: the router's top-1 minus top-2 weight of each row of this group, at the core's last layer on pass 1 (the
+        // router's own output, before any mask or stand-in).  Kind 3 of the per-row buffer, q 0; one row per token.
+        if (lp_row_ != nullptr && loop_on && pass == 0 && l == loop_adapter().core_end - 1)
+            strata::kernels::loop_row_margin(w_ + tb * K, (int) K, (int) n,
+                                             lp_row_ + strata::kernels::loop_own_row_index(3, loop_adapter().extra_passes(), (int) lp_rows_, 0, (int) tb),
+                                             cs);
         // --loop-adapter: the router's own picks of this group, before any mask or stand-in move of this pass.  Pass 1 saves them (the record);
         // a later pass counts the picks that a pass-1 substitute served.  Both are device launches only (no host round trip).
         if (lp_first) strata::kernels::loop_pick_save(ids_ + tb * K, lp_or, n, tb, cs);
@@ -4864,7 +5243,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   lp_shout_ + (size_t) tb * K * N, cs, 0);
             strata::kernels::loop_suberr(lp_shout_ + (size_t) tb * K * N, lp_rec_ + (size_t) lrs * lp_rows_ * 10 * N,
                                          lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * 10, w_ + (size_t) tb * K, lp_shid_, n_el, (int) tb,
-                                         (int) N, lp_sube_ + lrs * 3, cs);
+                                         (int) N, lp_sube_ + ((size_t) (pass - 1) * (size_t) loop_adapter().core_len() + (size_t) lrs) * 3, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -4963,10 +5342,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 cudaMemcpyDeviceToDevice, cs);
             }
             if (stp.save_mprev_after) {
-                // STRATA_LOOP_SKIP=measure: the final pass's core output m2 against the previous pass's output m1 (R_mprev_ is written below, so it
-                // still holds m1 here); before LoopCD, so the residual measured is the core's own
-                if (lp_skip_ != nullptr && pass > 0 && pass == loop_adapter().num_passes - 1)
-                    strata::kernels::loop_skip_measure(Rt(tb), R_mprev_ + (size_t) tb * HC * N, (int64_t) n * HC * N, n, lp_skip_ + 3, cs);
+                // STRATA_LOOP_SKIP=measure: a later pass's core output m_p against the previous pass's output m_(p-1) (R_mprev_ is written below,
+                // so it still holds m_(p-1) here); before LoopCD, so the residual measured is the core's own.  Every later pass (index 3p)
+                if (lp_skip_ != nullptr && pass > 0)
+                    strata::kernels::loop_skip_measure(Rt(tb), R_mprev_ + (size_t) tb * HC * N, (int64_t) n * HC * N, n,
+                                                       lp_skip_ + 3 * (size_t) pass, cs);
                 if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
@@ -6010,6 +6390,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     stopp_window(T, tokens, out);   // STRATA_LOOP_STOPP (no-op when off)
     loop_skip_window();             // STRATA_LOOP_SKIP=measure (no-op when off): the window has synced
+    own_learn_window();             // the own learner (no-op when off): this window's error and step bounds, then the next window's values
     note_nonfinite(T, nullptr);
     if (dtr_ != nullptr) draft_trace_write(T, tokens, pos0, out);   // STRATA_DRAFT_TRACE (measurement)
     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
@@ -8753,6 +9134,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (out != nullptr) stopp_window(T, last_tokens_, out);   // STRATA_LOOP_STOPP (no-op when off)
     loop_skip_window();                                        // STRATA_LOOP_SKIP=measure (no-op when off): done() has seen the window finish
+    own_learn_window();                                        // the own learner (no-op when off): done() has seen the window finish
     note_nonfinite(T, nullptr);
     if (dtr_ != nullptr && T == last_t_)   // STRATA_DRAFT_TRACE (measurement): the window pl_launch staged
         draft_trace_write(T, last_tokens_, last_pos0_, h_out_);
@@ -9530,12 +9912,15 @@ int loop_type() {
         if (e != nullptr && e[0] != '\0') return std::atoi(e);
         // the two settings of the About page:  STRATA_LOOP_P2_RECOMPUTE = standin (default: pass 1's real results are reused as is,
         // only its stand-ins are computed again) | all (its real picks are computed again too);  STRATA_LOOP_P2_NEW = normal (default: a
-        // pick pass 1 did not make follows the configured rules) | standin (it takes a stand-in: no exact work in pass 2)
+        // pick pass 1 did not make follows the configured rules) | standin (it takes a stand-in: no exact work in pass 2) | none (pass 2 takes
+        // exactly pass 1's picks: no new pick, so no stand-in decision for one; type 8)
         const char* rc = std::getenv("STRATA_LOOP_P2_RECOMPUTE");
         const char* nw = std::getenv("STRATA_LOOP_P2_NEW");
         const bool all = rc != nullptr && std::strcmp(rc, "all") == 0;
         const bool nsub = nw != nullptr && std::strcmp(nw, "standin") == 0;
-        if (all) return nsub ? 5 : 2;   // all recomputed: stock rules on every pass (2), or every pick a stand-in (5)
+        const bool none = nw != nullptr && std::strcmp(nw, "none") == 0;
+        if (all) return nsub ? 5 : 2;   // all recomputed: stock rules on every pass (2), or every pick a stand-in (5); 'none' with 'all' is refused by loop_type_check
+        if (none) return 8;             // pass-1 real results reused, pass 2 takes pass 1's ten picks (the pin, loop_pin_row)
         return nsub ? 7 : 6;            // pass-1 real results reused: new picks normal (6) or stand-ins (7)
     }();
     return v;
@@ -9591,11 +9976,23 @@ bool loop_p2_ranks(int& lo, int& hi) {
 bool loop_type_check(std::string& err) {
     if (!loop_adapter().loaded()) return true;
     const int t = loop_type();
-    if (t < 1 || t > 7) {
-        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3, 4, 5, 6 or 7 (the loop types of --loop-adapter)";
+    if (t < 1 || t > 8) {
+        err = "strata: STRATA_LOOP_TYPE must be 1, 2, 3, 4, 5, 6, 7 or 8 (the loop types of --loop-adapter)";
         return false;
     }
-    static const char* const kNames[8] = {"", "exact", "same rules", "repair/swap", "repair/keep", "configured rules then every rank a stand-in", "keep/stay (real outputs reused, stand-ins stay stand-ins)", "keep/stay, and a new pick is a stand-in too (no exact work in pass 2)"};
+    // STRATA_LOOP_P2_NEW=none (type 8) keeps pass 1's picks for pass 2; STRATA_LOOP_P2_RECOMPUTE=all recomputes them, so the two do not describe one
+    // pass 2.  Refused here, not mapped to one of them.  (STRATA_LOOP_TYPE, when set, overrides both rows, so it is not refused.)
+    {
+        const char* num = std::getenv("STRATA_LOOP_TYPE");
+        const char* nw = std::getenv("STRATA_LOOP_P2_NEW");
+        const char* rc = std::getenv("STRATA_LOOP_P2_RECOMPUTE");
+        const bool numbered = num != nullptr && num[0] != '\0';
+        if (!numbered && nw != nullptr && rc != nullptr && std::strcmp(nw, "none") == 0 && std::strcmp(rc, "all") == 0) {
+            err = "strata: STRATA_LOOP_P2_NEW=none needs STRATA_LOOP_P2_RECOMPUTE=standin (the default): with all, pass 1's picks are computed again, not kept";
+            return false;
+        }
+    }
+    static const char* const kNames[9] = {"", "exact", "same rules", "repair/swap", "repair/keep", "configured rules then every rank a stand-in", "keep/stay (real outputs reused, stand-ins stay stand-ins)", "keep/stay, and a new pick is a stand-in too (no exact work in pass 2)", "keep/stay, and pass 2 takes pass 1's picks (no new pick)"};
     static const int printed = [t] {   // the start line: once per process
         std::fprintf(stderr, "strata loop: STRATA_LOOP_TYPE=%d in force (%s)\n", t, kNames[t]);
         return t;

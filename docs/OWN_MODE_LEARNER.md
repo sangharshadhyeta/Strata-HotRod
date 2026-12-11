@@ -244,3 +244,44 @@ Defects in the reverted commit, for the restore agent (all in d739c512b, not in 
 8. Persistence follows the chunk and stand-in files: fingerprint plus loop key, tmp + rename, whole-or-nothing, start settled.
 9. Biggest risk: the router picks change with the gate, so the reused set and the sample composition change between A and B windows, and the stand-in error is only a proxy for answer quality. Guards are proxies too; the final acceptance stays a read of the answers.
 10. Measure first from the learner's own trial windows: sigma_d, N_reuse, coda state size, and whether head weights are VRAM-resident.
+
+## 9. Window-level skip design (design only; not built)
+
+Status: STRATA_LOOP_SKIP=measure reports the two signals below; nothing is skipped and no default changes. This section states how a skip would be built later.
+
+### 9.1 Signals (measured under STRATA_LOOP_SKIP=measure)
+
+- Per-row own-delta size: |delta| / |R| for each row, from the own entry (kind 0) and the own mixer at its first and last core step (kinds 1 and 2). The delta is the raw low-rank delta (own_d, before the RMS clamp), and R is the residual it is added to (the entry's output, or the mixer's output). The clamp is not applied, so the value is informative even when the clamp does not bind. Kernel: `loop_own_row_ratio` (src/kernels/cuda/loop_own_row.cu), called in own mode's entry and mixer branches (src/kernels/cuda/loop_adapter.cu) between the delta and the add.
+- Per-row decisiveness: the router's top-1 minus top-2 weight at the core's last layer, pass 1, per row. The router writes its K ranks in descending order (router_top10 is a stable descending argsort), so ranks 0 and 1 are the two largest weights. Kernel: `loop_row_margin` (loop_own_row.cu), called in verify.cpp right after the router writes `w_` and before any mask or stand-in edit.
+- Why the margin: it is computed by the existing routing step, so it costs one small launch per group and no extra model work. The alternatives were rejected. Draft/verify agreement exists only per window (Controller::observe, generate.cpp), not per row. The head on the core-exit residual needs a head read the loop does not run; it is the reference cost in section 4.
+- Printed: per later pass, deciles of each signal over the measured rows, and the correlation of margin with the entry delta over rows that have both (`loop_skip_print`, verify.cpp).
+- Not printed: the correlation of either signal with whether pass 2 changed the verified token. That needs the coda-and-head reference of section 4 for the pass-1 token, so it is not measurable from the draft/verify rows alone. The printed correlation is margin against entry delta, not the shadow.
+
+### 9.2 The decision (window level)
+
+- A window runs one pass only when every row is decisive: margin at or above a learned threshold, and own-delta size at or below the bound.
+- The bound is computed from the measured later-pass change: `skip_bound_from` (verify.cpp) takes the bottom decile (kSkipBoundQuantile = 0.1) of the per-window pass-2 relative change. The threshold is chosen by `skip_verdict` (loop_own_learn.hpp) on training windows, and held-out windows (every fourth, as in the learner) must agree at the one-sided 90% bound before it is used.
+- A rotating shadow fraction of eligible windows still runs pass 2, so the held-out check stays live and the skip stops if it fails.
+
+### 9.3 Graph variants (T x passes)
+
+- The decode window graph is recorded per T (record_window). With passes used as a second axis, the set is T x {1, ..., passes}. For auto passes with cap 2 this is 2 variants per T, so the graph cache doubles. A depth cap N gives T x N variants.
+- Alternative: one graph per T with pass 2 always recorded and a device flag that makes the later pass's kernels no-ops. This keeps one variant per T, but the work is still launched, so it saves no time.
+
+### 9.4 Pass-2 K/V and GDN state for a skipped window
+
+- A. Copy of pass-1 values. At window end, device copies move the pass-1 K/V and GDN slots of each layer into the pass-2 slots of the same rows. Later windows read the pass-2 slots as before, so no attention or GDN kernel changes. Cost: one device copy per layer and row, paid only on skipped windows.
+- B. Pass-1-only slot mapping. The slot table gets a per-row indirection, so later steps read the pass-1 slots for skipped rows. This avoids the copy but changes the attention and GDN kernels, which all read the slot table.
+- Chosen for the first version: A. It needs no kernel change and its cost is bounded by the window's state size. B is the follow-up if the copy shows up in measured time.
+
+### 9.5 Per-token compaction (follow-up, not designed in detail)
+
+- Skipping per token (only some rows skip pass 2) needs the recomputing rows gathered into a smaller batch, run through pass 2, and scattered back. The graphs are fixed-shape per T, so compaction needs a variant per count of recomputed rows, or padding to a few buckets.
+- The masked alternative (run every row, skip only the writes) costs the same compute as no skip, so it saves no time. It is only useful to check the signal.
+- Compacted rows keep their own slots, so B (the slot table) is the natural fit for compaction state.
+
+### 9.6 Unverified
+
+- Nothing here is built or timed. The copy cost of A, the graph count, and whether a window-level skip changes answers are all unmeasured.
+- The margin-to-token-change relation is unmeasured (section 9.1).
+- The bound in 9.2 is computed from measured pass-2 change but has not been checked on live data.

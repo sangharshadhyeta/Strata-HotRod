@@ -27,6 +27,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/loop_own_learn.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -720,11 +721,27 @@ private:
     int32_t* lp_shplan_ = nullptr;
     float* lp_shout_ = nullptr;
     double* lp_sube_ = nullptr;
-    // STRATA_LOOP_SKIP=measure (measurement only; null when off or not loaded): device double [6], running sums: the later pass's entry
-    // (sum ||m1 - m0||^2, sum ||m1||^2, rows) at [0..2] and the final pass's core end (sum ||m2 - m1||^2, sum ||m2||^2, rows) at [3..5].
+    // STRATA_LOOP_SKIP=measure (measurement only; null when off or not loaded): device double [3 * T], running sums: the first later pass's
+    // entry (sum ||m1 - m0||^2, sum ||m1||^2, rows) at [0..2] and each later pass p's core end (sum ||m_p - m_(p-1)||^2, sum ||m_p||^2, rows)
+    // at [3p..3p+2] (pass 1 at [3..5], as before; passes 3 and up are the depth measurement).
     // loop_skip_window reads them after each window's sync and keeps the per-window differences on the host.
     double* lp_skip_ = nullptr;
+    // STRATA_LOOP_SKIP=measure, per-row signals (loop_own_row_* in loop_adapter.hpp): device double [4][P][rows][3] (P = extra passes, rows =
+    // lp_rows_): the own-delta sizes of the entry and the mixer's two boundary steps (own mode only) and the router margin at the core's exit
+    // (kind 3).  Zeroed before each decode window; read after its sync (loop_skip_window).  Null when off.
+    double* lp_row_ = nullptr;
     void loop_skip_window();   ///< host: after a window's sync, this window's step sizes (no-op when lp_skip_ is null)
+    // Own-mode learner (STRATA_LOOP_OWN_GATE / STRATA_LOOP_OWN_MIXER, include/strata/core/loop_own_learn.hpp): on only in own mode with a flag
+    // set.  Its objective is the stand-in error per extra pass (lp_sube_, measured while on); its step bounds are the own measurements
+    // (loop_own_acc_*, zeroed before each decode window).  sube_snap_ is lp_sube_ at the last window (the per-window difference).
+    bool own_learn_on_ = false;
+    bool own_learn_gate_ = false, own_learn_mixer_ = false;
+    int own_learn_passes_ = 0;
+    strata::core::own_learn::Learner own_learn_;
+    std::vector<double> sube_snap_;
+    void own_learn_init(bool keeps_real);   ///< at init: reads the flags, allocates the learner's measurements, sets the parameters
+    void own_learn_window();                ///< decode window end (after its sync): the objective and step bounds in, the next window's values out
+    void own_learn_report();                ///< at destruction: the learner's totals
     // device copy of VerifyHits::slot_off for the shadow plan (sized arenas): slot_off_d_ is uploaded only for the all-resident / device
     // plans, so the shadow plan cannot read it.  Null with slot_off null (the plan uses slot * blob, as the host plan does).
     unsigned long long* lp_slot_off_d_ = nullptr;
