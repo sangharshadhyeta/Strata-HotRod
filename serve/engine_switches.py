@@ -64,6 +64,9 @@ ROWS = [
     ("STRATA_KV_HOST_GROW", "Conversation RAM grows as it grows", "toggle", True,
      "Pinned RAM for a streamed conversation grows with its length; the rest of the RAM holds experts. Follows --kv-grow.",
      env_on_off()),
+    ("STRATA_KV_HOST_RESERVE", "Keep room for conversation RAM", "toggle", True,
+     "Keeps the RAM a conversation may still grow into out of the expert tier, so growing never needs experts given back. Off: the tier takes it and gives it back when needed.",
+     env_on_off()),
     ("--expert-cache", "Experts kept on the card", "number", None, "How many experts stay in card memory.", num(0, True)),
     ("--mmap-experts", "Read experts from the file", "toggle", False, "Read experts in place from the model file.",
      flags("--mmap-experts")),
@@ -75,6 +78,10 @@ ROWS = [
     ("STRATA_PIN_SEGS", "Lock RAM for copies", "toggle", True, "Lock the experts' RAM so the card can copy it directly.",
      env_on_off()),
     ("STRATA_RAM_TIER_GIB", "RAM for experts (GiB)", "number", None, "How much RAM may hold experts.", num()),
+    ("STRATA_RAM_RESTORE", "Refill RAM experts after a prompt", "toggle", True,
+     "After a request, the experts a prompt gave back to free its RAM are read back into the RAM tier, as far as RAM stays above the "
+     "floor, the margin and the band. Off: the tier stays smaller after each prompt.",
+     env_on_off()),
     ("--memory-limit-mib", "Memory limit (MiB)", "number", None, "Cap on the memory the engine uses; 0 is no limit.",
      num(0, True)),
     ("--ple-io", "Word table access", "words", "direct", "How the large word table is read.", words("mmap", "ram")),
@@ -137,6 +144,9 @@ ROWS = [
      "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
      "pass's change is. Applies only when a loop adapter is loaded.",
      words("measure")),
+    ("STRATA_LOOP_SLOTS", "Pass 2 counts slot demand", "toggle", False,
+     "Off (the default): the expert-slot layout counts pass 1's demand only, so the loop does not move slots toward the core layers. "
+     "On: every pass counts its demand. Applies only when a loop adapter is loaded.", env_on_off()),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),

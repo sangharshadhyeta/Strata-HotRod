@@ -12,6 +12,11 @@
 #include <thread>
 #include <vector>
 
+namespace strata::core {
+/// src/core/layer.cpp: the one stream-ordered copy for anything that may touch a grown host K/V copy (cut at its chunk edges).
+cudaError_t qsa_memcpy_async(void* dst, const void* src, size_t n, cudaStream_t s);
+}  // namespace strata::core
+
 namespace strata::core::conversation_detail {
 
 /// Conversation snapshot / checkpoint copies go through a private non-blocking stream of the current device
@@ -41,7 +46,7 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
-    e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
+    e = core::qsa_memcpy_async(dst, src, bytes, s);   // cut at the chunk edges of a grown host K/V copy
     if (e != cudaSuccess || queued) return e;
     e = cudaStreamSynchronize(s);
     core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress

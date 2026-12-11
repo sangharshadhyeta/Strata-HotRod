@@ -858,6 +858,37 @@ bool qsa_kv_host_pin(int64_t cells) {
     for (const auto& up : g_host_pools) up->blocks = std::max(up->blocks, host_blocks(*up, cells));
     return true;
 }
+/// The bytes from `p` to the end of its pinned chunk: a copy from (or to) a host K/V pointer must not run past this,
+/// because each chunk is its own registration and a single copy that spans two of them is refused (invalid argument).
+/// ~0 for any other pointer (the full copy, a device pointer, a pointer outside the grown copies).
+uint64_t qsa_host_copy_left(const void* p) {
+    const uint8_t* q = static_cast<const uint8_t*>(p);
+    for (const auto& up : g_host_pools) {
+        const HostPool& hp = *up;
+        if (q < hp.base || q >= hp.base + hp.reserved) continue;
+        return hp.chunk - (uint64_t) (q - hp.base) % hp.chunk;
+    }
+    return ~(uint64_t) 0;
+}
+/// THE copy for every transfer that may touch a grown host K/V copy (kv_stream.cu's stage, unstage and ring restore, and
+/// conversation_copy.hpp's copy_nonblocking, which every snapshot, restore and parked copy goes through).  The copy is cut
+/// at the chunk edge of either side: a host side inside a grown copy never runs past its own registration, and a
+/// device-only copy (or a host side outside the grown copies) is one call, as before.  Stream-ordered like cudaMemcpyAsync.
+cudaError_t qsa_memcpy_async(void* dst, const void* src, size_t n, cudaStream_t s) {
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* q = static_cast<const uint8_t*>(src);
+    while (n > 0) {
+        const uint64_t l_src = qsa_host_copy_left(q), l_dst = qsa_host_copy_left(d);
+        const uint64_t edge = l_src < l_dst ? l_src : l_dst;   // >= 1: a chunk's end is always past its start
+        const size_t piece = edge < n ? (size_t) edge : n;
+        const cudaError_t e = cudaMemcpyAsync(d, q, piece, cudaMemcpyDefault, s);
+        if (e != cudaSuccess) return e;
+        d += piece;
+        q += piece;
+        n -= piece;
+    }
+    return cudaSuccess;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);

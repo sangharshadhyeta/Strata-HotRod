@@ -511,15 +511,45 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
 //   delta[t, j] = sum_r tmp[t, r] * mix_b[j, r]
 //   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta
 // Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
-__global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                     const float* __restrict__ mix_b, const float* __restrict__ g_eff,
-                                     const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
-                                     int rank) {
+// The fused gr-write of one element (E13): x[j] = r[j] + bo[d] * 2 * sigmoid(inj[c] / hc), with c = j / n_embd (the
+// stream) and d = j % n_embd (the block output column).  The same expression as native_gr_post (the 1/hc scale folded
+// in as a multiply, the weight as fmaf(2, sigmoid, 0), and the output as one fmaf), so the value is the one a separate
+// gr_write would have stored.  `r`, `bo`, `inj` are this token's rows; `scale` is 1/hc.
+__device__ __forceinline__ float loop_gr_elem(const float* r, const float* bo, const float* inj, int j, int n_embd,
+                                              float scale) {
+    const int c = j / n_embd;
+    const int d = j - c * n_embd;
+    const float weight = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-__fmaf_rn(scale, inj[c], 0.0f))), 0.0f);
+    return __fmaf_rn(bo[d], weight, r[j]);
+}
+
+// The write on its own (E13): R_out = gr_write(x_pre, bo, inj) for n_tok rows.  Used where the mixer cannot fold it
+// (own mode, which reads all of x; or the mixer is off, which must still leave the residual written).
+// Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
+__global__ void loop_gr_write_kernel(const float* x_pre, const float* bo, const float* inj, float* R_out, int hc_dim,
+                                     int n_embd, int hc, float scale) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
-    const float xv = x[idx];
+    // (x_pre and R_out may be the same buffer: this thread reads its own element before it writes it)
+    R_out[idx] = loop_gr_elem(x_pre + (size_t) t * (size_t) hc_dim, bo + (size_t) t * (size_t) n_embd,
+                              inj + (size_t) t * (size_t) hc, j, n_embd, scale);
+}
+
+// `bo` (the fold's block output, or nullptr): when set, x is the fused gr-write of `x` (x is then the pre-write residual)
+__global__ void mixer_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
+                                     const float* __restrict__ mix_b, const float* __restrict__ g_eff,
+                                     const float* __restrict__ dk_eff, float* __restrict__ R_out, int hc_dim,
+                                     int rank, const float* __restrict__ bo, const float* __restrict__ inj, int n_embd,
+                                     int hc, float scale) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float xv = bo ? loop_gr_elem(x + (size_t) t * (size_t) hc_dim, bo + (size_t) t * (size_t) n_embd,
+                                       inj + (size_t) t * (size_t) hc, j, n_embd, scale)
+                        : x[idx];
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = mix_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
@@ -556,12 +586,16 @@ __global__ void workspace_combine_delta_kernel(const float* __restrict__ anchor,
 // CrossPassMixer elementwise combine after cuBLAS computed delta [nt, hc_dim]
 __global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const float* __restrict__ delta,
                                            const float* __restrict__ g_eff, const float* __restrict__ dk_eff,
-                                           float* __restrict__ R_out, int hc_dim) {
+                                           float* __restrict__ R_out, int hc_dim, const float* __restrict__ bo,
+                                           const float* __restrict__ inj, int n_embd, int hc, float scale) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (j >= hc_dim) return;
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
-    const float xv = x[idx];
+    // (bo == nullptr: no fold, x is the mixer's x; otherwise x is the pre-write residual of the fused gr-write)
+    const float xv = bo ? loop_gr_elem(x + (size_t) t * (size_t) hc_dim, bo + (size_t) t * (size_t) n_embd,
+                                       inj + (size_t) t * (size_t) hc, j, n_embd, scale)
+                        : x[idx];
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta[idx];
 }
 
@@ -1398,26 +1432,34 @@ float* loop_own_params(int* n_floats) {
     return st.own_params;
 }
 
-int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
-    const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
-    const int64_t I = std::max<int64_t>(qsa_interval, 1);
-    int64_t n_core_gdn = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
-        if ((l % I) != (I - 1)) ++n_core_gdn;
-    }
-    return n_core_gdn * (int64_t) la.extra_passes();
+namespace {
+
+// Layers of `kind` below `x`.  QSA layers are `l % I == I - 1`, so exactly `x / I` of them lie below `x`.
+int64_t kind_below(LoopStateKind kind, int64_t I, int64_t x) { return kind == LoopStateKind::kQsa ? x / I : x - x / I; }
+
+// Layers of `kind` in `[lo, hi)`; zero for an empty range.
+int64_t kind_in(LoopStateKind kind, int64_t I, int64_t lo, int64_t hi) {
+    return hi <= lo ? 0 : kind_below(kind, I, hi) - kind_below(kind, I, lo);
 }
 
-int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
+// The state row of a core layer's extra visit.  An owner's extra rows follow its base rows of the kind, which end at
+// `hi`: `kind_below(hi)` rows come first, then pass p's block of the owner's `h` core layers of that kind, and inside
+// a block the layer's rank among them.  build_loop_schedule (a range holding the whole core) and build_loop_itinerary
+// (a stage holding part of it) both assign their extra rows by this one rule, so the carve and the walk agree.
+int64_t extra_row(LoopStateKind kind, int64_t I, int64_t hi, int pass, int64_t h, int64_t rank) {
+    return kind_below(kind, I, hi) + (int64_t) (pass - 1) * h + rank;
+}
+
+}  // namespace
+
+int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
-    int64_t n_core_qsa = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
-        if ((l % I) == (I - 1)) ++n_core_qsa;
-    }
-    return n_core_qsa * (int64_t) la.extra_passes();
+    const int64_t lo = std::max<int64_t>(layer_lo, 0), hi = std::max<int64_t>(layer_hi, lo);
+    // pass 0: every layer of the kind in the range; the extra passes revisit only the core layers of the kind
+    const int64_t base = kind_in(kind, I, lo, hi);
+    const int64_t core = kind_in(kind, I, std::max<int64_t>(lo, la.core_start), std::min<int64_t>(hi, la.core_end));
+    return base + (int64_t) la.extra_passes() * core;
 }
 
 std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
@@ -1450,9 +1492,6 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
         return out;
     }
 
-    // Extra slots in SessionState immediately follow this stage's base range [ord0, ord0 + base_range).
-    int64_t next_extra_gdn = layer_hi - layer_hi / I;
-    int64_t next_extra_qsa = layer_hi / I;
     // Prelude + Core pass 0
     for (int64_t l = layer_lo; l < std::min<int64_t>(layer_hi, (int64_t) la.core_end); ++l) {
         LoopStep s;
@@ -1474,8 +1513,13 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
                 s.layer = l;
                 s.pass = p;
                 s.core_step = i;
-                if ((l % I) == (I - 1)) s.qsa_slot = next_extra_qsa++;
-                else s.gdn_slot = next_extra_gdn++;
+                // the extra rows follow the range's base rows (extra_row); this range holds the whole core
+                const LoopStateKind kind = (l % I) == (I - 1) ? LoopStateKind::kQsa : LoopStateKind::kGdn;
+                const int64_t h = kind_in(kind, I, la.core_start, la.core_end);
+                const int64_t rank = kind_in(kind, I, la.core_start, l);
+                const int64_t row = extra_row(kind, I, layer_hi, p, h, rank);
+                if (kind == LoopStateKind::kQsa) s.qsa_slot = row;
+                else s.gdn_slot = row;
                 s.run_workspace_entry = (i == 0);
                 s.run_cross_pass_mixer = true;
                 s.save_mprev_after = (i == la.core_len() - 1);
@@ -1503,6 +1547,14 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
         cur.materialize_after = (cur.layer == n_layers - 1 && cur.pass == 0) || stage_exit || cur.save_anchor_after ||
                                 cur.save_mprev_after || next_needs_r;
         cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
+        // E13: when the next step is a cross-pass mixer and nothing else needs R here, this step's write may stay
+        // pending: that mixer folds it in (loop_cross_pass_mixer_fused).  materialize_after is left as it was.
+        const bool next_mixer_only = (idx + 1 < out.size()) && out[idx + 1].run_cross_pass_mixer &&
+                                     !out[idx + 1].run_workspace_entry && !out[idx + 1].save_anchor_before;
+        const bool other_reason = (cur.layer == n_layers - 1 && cur.pass == 0) || stage_exit ||
+                                  cur.save_anchor_after || cur.save_mprev_after;
+        cur.defer_write_after = next_mixer_only && !other_reason;
+        if (cur.defer_write_after) out[idx + 1].fold_pending_write = true;
     }
     return out;
 }
@@ -1530,7 +1582,6 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
         return o;
     };
     auto stage_end = [&](int o) { return o + 1 < S ? stage_begin[(size_t) o + 1] : n_layers; };
-    auto F = [&](bool q, int64_t x) { return q ? x / I : x - x / I; };   // layers of the type in [0, x)
     // per owner and type: the core layers it holds (h) and each one's rank (r)
     std::vector<int64_t> rank((size_t) n_layers, 0), h_g((size_t) S, 0), h_q((size_t) S, 0);
     for (int64_t l = A; l < B; ++l) {
@@ -1541,8 +1592,8 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
         LoopStep s;
         s.layer = l;
         s.pass = 0;
-        if (is_q(l)) s.qsa_slot = F(true, l);
-        else s.gdn_slot = F(false, l);
+        if (is_q(l)) s.qsa_slot = kind_below(LoopStateKind::kQsa, I, l);
+        else s.gdn_slot = kind_below(LoopStateKind::kGdn, I, l);
         return s;
     };
     std::vector<LoopStep> order;
@@ -1555,9 +1606,11 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
             s.layer = l;
             s.pass = p;
             s.core_step = (int) (l - A);
-            const int64_t slot = F(q, stage_end(o)) + (int64_t) (p - 1) * (q ? h_q[(size_t) o] : h_g[(size_t) o]) + rank[(size_t) l];
-            if (q) s.qsa_slot = slot;
-            else s.gdn_slot = slot;
+            const LoopStateKind kind = q ? LoopStateKind::kQsa : LoopStateKind::kGdn;
+            const int64_t h = q ? h_q[(size_t) o] : h_g[(size_t) o];
+            const int64_t row = extra_row(kind, I, stage_end(o), p, h, rank[(size_t) l]);
+            if (q) s.qsa_slot = row;
+            else s.gdn_slot = row;
             s.run_workspace_entry = l == A;
             s.run_cross_pass_mixer = true;
             order.push_back(s);
@@ -1603,6 +1656,14 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
             cur.materialize_after = (cur.layer == n_layers - 1 && cur.pass == 0) || exit || cur.save_anchor_after ||
                                     cur.save_mprev_after || next_needs_r;
             cur.pending_before = i > 0 && !v.steps[i - 1].materialize_after;
+            // E13 (as in build_loop_schedule): a write needed only by the next cross-pass mixer of this visit may stay
+            // pending.  A visit's last step always materializes (exit), so the fold never crosses a visit boundary.
+            const bool next_mixer_only = i + 1 < v.steps.size() && v.steps[i + 1].run_cross_pass_mixer &&
+                                         !v.steps[i + 1].run_workspace_entry && !v.steps[i + 1].save_anchor_before;
+            const bool other_reason = (cur.layer == n_layers - 1 && cur.pass == 0) || exit || cur.save_anchor_after ||
+                                      cur.save_mprev_after;
+            cur.defer_write_after = next_mixer_only && !other_reason;
+            if (cur.defer_write_after) v.steps[i + 1].fold_pending_write = true;
         }
     }
     std::fill(seen.begin(), seen.end(), false);
@@ -1681,19 +1742,49 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     }
 }
 
+// The residual write of `n_tok` rows on the stream (E13), in chunks like the mixer's own launches.
+static void launch_gr_write(const float* x_pre, const float* bo, const float* inj, float* R_out, int n_tok, int hc,
+                            int n_embd, cudaStream_t cs) {
+    const int hc_dim = hc * n_embd;
+    const float scale = 1.0f / (float) hc;
+    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - t0);
+        loop_gr_write_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+            x_pre + (size_t) t0 * (size_t) hc_dim, bo + (size_t) t0 * (size_t) n_embd,
+            inj + (size_t) t0 * (size_t) hc, R_out + (size_t) t0 * (size_t) hc_dim, hc_dim, n_embd, hc, scale);
+    }
+}
+
 void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pass_idx, int core_step, int n_tok,
                            void* stream) {
     const LoopAdapter& la = g_pub;
-    if (!la.loaded() || n_tok <= 0) return;
-    LoopAdapterStore& st = current_store();
-    if (!st.ready) return;
+    loop_cross_pass_mixer_fused(x, nullptr, nullptr, (int) la.hc, (int) la.n_embd, m_prev, R_out, pass_idx, core_step,
+                                n_tok, stream);
+}
+
+void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const float* inj, int hc, int n_embd,
+                                 const float* m_prev, float* R_out, int pass_idx, int core_step, int n_tok,
+                                 void* stream) {
+    const LoopAdapter& la = g_pub;
+    if (n_tok <= 0) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    // the fold's write lands even when the mixer is off: it is the residual the next visit reads (never dropped)
+    const bool mixer_on = la.loaded() && current_store().ready;
+    if (!mixer_on) {
+        if (bo) launch_gr_write(x_pre, bo, inj, R_out, n_tok, hc, n_embd, cs);
+        return;
+    }
+    LoopAdapterStore& st = current_store();
     if (g_own) {   // own mode: the mixer runs at the first and the last core step only; the others are the identity.
         // Shared with the prompt read (prefill.cpp, ~line 3832): the parameters change only between requests (see loop_own_set).
         const int dim = (int) la.hc_dim;
-        const int hc = (int) la.hc;
-        const int n_embd = (int) la.n_embd;
         const int rank = la.entry_rank;
+        // own mode's low-rank delta reads all of x before the mix, so a fold is written into R_out first (same values)
+        const float* x = x_pre;
+        if (bo) {
+            launch_gr_write(x_pre, bo, inj, R_out, n_tok, hc, n_embd, cs);
+            x = R_out;
+        }
         if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes() || core_step < 0 ||
             core_step >= la.core_len())
             return;
@@ -1719,19 +1810,21 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         return;
     }
     const auto& mx = st.mixers[(size_t) core_step];
-    const int hc_dim = (int) la.hc_dim;
-    const int n_embd = (int) la.n_embd;
-    const int hc = (int) la.hc;
+    const int hc_dim = hc * n_embd;   // = la.hc_dim (cfg.hc_dim = n_embd * hc at load)
     const int rank = la.mixer_rank;
+    const float scale = 1.0f / (float) hc;   // the fold's 1/hc (gr_write's scale), unused without a fold
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
-        const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
+        const float* x_ptr = x_pre + (size_t) t0 * (size_t) hc_dim;
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
+        // the fold's operands for these rows (nullptr: no fold, and the combine reads x_ptr as is)
+        const float* bo_ptr = bo ? bo + (size_t) t0 * (size_t) n_embd : nullptr;
+        const float* inj_ptr = bo ? inj + (size_t) t0 * (size_t) hc : nullptr;
 
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
@@ -1741,13 +1834,14 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
                         &zero, st.d_ws_na, hc_dim);
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
+                x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim, bo_ptr,
+                inj_ptr, n_embd, hc, scale);
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
             mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                hc_dim, rank);
+                hc_dim, rank, bo_ptr, inj_ptr, n_embd, hc, scale);
         }
     }
 }

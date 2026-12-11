@@ -5056,6 +5056,10 @@ uint64_t FileExpertSource::publish_promotions(const std::vector<float>& usage, c
         if (can) {
             complement_offsets_[i] = p.at;
             sync_cheap(i);   // STRATA_ROUTE_RAM_FLOOR
+            {   // back in the tier: no longer one of the experts give_back_ram took (restore_ram_tier's list)
+                std::lock_guard<std::mutex> lk(tier_mu_);
+                if (i < gave_back_.size()) gave_back_[i] = 0;
+            }
             ++published;
             if (pf_funnel_on()) pf_published.fetch_add(1, std::memory_order_relaxed);
             promo_n_.fetch_add(1, std::memory_order_relaxed);
@@ -5209,6 +5213,9 @@ uint64_t FileExpertSource::give_back_ram(uint64_t bytes, const std::vector<float
                 fr.erase(fr.begin() + (std::ptrdiff_t) k);
                 complement_parked_[(size_t) layer].push_back(at);
                 if (seg_i >= 0) ++pin_segs_[(size_t) seg_i].parked;   // STRATA_PIN_SEGS: unpark_ram counts them back
+                // the expert's contents went with the pages: restore_ram_tier reads it back (until it is published again)
+                if (gave_back_.size() != (size_t) (n_layers_ * n_expert_)) gave_back_.assign((size_t) (n_layers_ * n_expert_), 0);
+                gave_back_[i] = 1;
                 break;
             }
         }
@@ -5318,6 +5325,84 @@ uint64_t FileExpertSource::unpark_ram(uint64_t bytes) {
     (void) bytes;
     return 0;
 #endif
+}
+
+// ---- restore_ram_tier --------------------------------------------------------------------------------------------------
+// give_back_ram takes a prompt's RAM from the tier by madvise(MADV_DONTNEED) on the coldest places: the experts' contents
+// go with the pages (the arena is anonymous memory), and the parked places come back empty.  Nothing refilled them: a
+// place only fills through a look-ahead promotion of an expert that the decode predicts, so the tier lost one prompt's
+// worth of experts for every prompt (the next prompt gave back the next coldest, and so on).  The restore reads the
+// given-back experts back once the request is over, while RAM stays above the floor plus margin plus band (the caller's
+// budget), and stops at the next request (restore_stop).
+
+uint64_t FileExpertSource::given_back_bytes() const {
+    std::lock_guard<std::mutex> lk(tier_mu_);
+    uint64_t total = 0;
+    const size_t n = gave_back_.size() < complement_offsets_.size() ? gave_back_.size() : complement_offsets_.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (gave_back_[i] == 0 || complement_offsets_[i] != kNoComplement) continue;   // back in the tier already
+        const size_t layer = i / (size_t) n_expert_;
+        if (layer < layer_blob_bytes_.size()) total += layer_blob_bytes_[layer];
+    }
+    return total;
+}
+
+void FileExpertSource::restore_ram_tier(uint64_t bytes, const std::vector<float>& usage, const std::vector<char>& busy) {
+    conv_fill_stop();   // one thread at a time: a conv_fill still running (it shares conv_th_) stops first
+    if (bytes == 0 || !complement_ready_ || complement_host_ == nullptr || promo_flag_ == nullptr ||
+        exchange_storage_.active() || given_back_bytes() == 0)
+        return;   // no promotion state (the look-ahead promotion was never on), or nothing given back
+    // 1. the parked places back to the free lists, on THIS thread: unpark_ram page-locks a segment again (cudaHostRegister and
+    // its device alias), which must run on the serve thread that holds the engine's device, not on the restore thread
+    const uint64_t unparked = unpark_ram(bytes);
+    conv_stop_.store(false, std::memory_order_release);
+    conv_th_ = std::thread([this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
+}
+
+void FileExpertSource::restore_run(uint64_t bytes, uint64_t unparked, std::vector<float> usage, std::vector<char> busy) {
+    // 2. the given-back experts the tier does not hold and no GPU holds, the most used first (the hot ones come back first)
+    std::vector<std::pair<float, size_t>> cand;
+    {
+        std::lock_guard<std::mutex> lk(tier_mu_);
+        for (size_t i = 0; i < gave_back_.size() && i < complement_offsets_.size(); ++i) {
+            if (gave_back_[i] == 0 || complement_offsets_[i] != kNoComplement) continue;
+            if (i < busy.size() && busy[i] != 0) continue;
+            cand.emplace_back(i < usage.size() ? usage[i] : 0.0f, i);
+        }
+    }
+    std::sort(cand.begin(), cand.end(), [](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    uint64_t taken = 0;   // the bytes read into places: the budget is the RAM these reads take (the places' pages)
+    int64_t done = 0;
+    for (const auto& [u, i] : cand) {
+        (void) u;
+        if (conv_stop_.load(std::memory_order_acquire)) break;   // a request is coming: stop at this candidate
+        if (exchange_storage_.active()) break;
+        const int64_t layer = (int64_t) (i / (size_t) n_expert_), expert = (int64_t) (i % (size_t) n_expert_);
+        const uint64_t n = layer_blob_bytes_[(size_t) layer];
+        if (taken + n > bytes) continue;   // this layer's blob does not fit the budget: a smaller one may
+        // a free place of the layer must exist: promote_read counts a shortage when it finds none, and publish_promotions
+        // answers a shortage by evicting, which a restore never does
+        {
+            std::lock_guard<std::mutex> lk(tier_mu_);
+            if ((size_t) layer >= complement_free_.size() || complement_free_[(size_t) layer].empty()) continue;
+        }
+        promote_read(layer, expert);
+        // publish it now: the serve loop joins this thread before any request runs, so no window reads the tier meanwhile
+        if (publish_promotions(usage, busy) > 0) {
+            // a resident again, as before the give-back, not a look-ahead promotion: the give-back's order (promotions last)
+            // must not keep it ahead of the tier's own colder experts
+            promo_flag_[i].store(0, std::memory_order_relaxed);
+            taken += n;
+            ++done;
+        }
+    }
+    restore_taken_.fetch_add(taken, std::memory_order_relaxed);
+    if (done > 0 || unparked > 0)
+        std::fprintf(stderr, "strata serve: RAM tier restore (between requests): %lld given-back experts read back into the "
+                             "tier (%.2f GiB; %.2f GiB of parked places unparked), %.2f GiB still given back\n",
+                     (long long) done, taken / 1073741824.0, unparked / 1073741824.0, given_back_bytes() / 1073741824.0);
 }
 
 uint64_t FileExpertSource::parked_ram_bytes() const {
@@ -6101,6 +6186,8 @@ bool sample_want(int64_t layer) {
 // ---- STRATA_LAYER_STATS=1 (opt-in diagnostic): per depth band, how the routed picks were served: VRAM hit / PCIe or another GPU / CPU exact / skipped.  Off: one branch per pick. ----
 std::atomic<uint64_t> g_ls[kLayerMultCap][4];
 std::atomic<uint32_t> g_ls_calls{0};
+// E11: the slot-demand picks counted and the ones a looped extra pass left out (STRATA_LOOP_SLOTS): printed with the layer stats
+std::atomic<uint64_t> g_ls_counted{0}, g_ls_not_counted{0};
 bool ls_stats_on() { static const bool on = [] { const char* e = std::getenv("STRATA_LAYER_STATS"); return e != nullptr && e[0] == '1'; }(); return on; }
 bool slot_share_on() { static const bool on = [] { const char* e = std::getenv("STRATA_SLOT_SHARE"); return e != nullptr && e[0] == '1'; }(); return on; }
 bool cross_swap_on() { static const bool on = [] { const char* e = std::getenv("STRATA_CROSS_SWAP"); return e == nullptr || e[0] != '0'; }(); return on; }   // on by default (24 Nov); =0 turns it off
@@ -6119,6 +6206,8 @@ void ls_note(int64_t layer, int32_t kind) {
 void ls_report(size_t n_layers) {   // every 1024 windows, from the last layer: six depth bands
     g_ls_win.fetch_add(1, std::memory_order_relaxed);   // the window count the sampled counters follow (ls_report runs once per window, at the last layer)
     if (!ls_stats_on() || (g_ls_calls.fetch_add(1, std::memory_order_relaxed) & 1023u) != 1023u) return;
+    std::fprintf(stderr, "strata serve: slot demand: %llu picks counted, %llu left out by the loop's counting switch (STRATA_LOOP_SLOTS)\n",
+                 (unsigned long long) g_ls_counted.load(std::memory_order_relaxed), (unsigned long long) g_ls_not_counted.load(std::memory_order_relaxed));
     std::fprintf(stderr, "strata serve: layer stats (picks per depth band: VRAM hit / PCIe / CPU exact / skipped, and the share each is of the band's picks):\n");
     const size_t bands = 6, per = (n_layers + bands - 1) / bands;
     for (size_t b = 0; b < bands; ++b) {
@@ -7393,9 +7482,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
         const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
         if (latent) {
-            // the D stage's rows of this layer are in host memory when its doorbell reaches layer + 1 (verify.cpp's `pre`)
+            // the D stage's rows of this visit are in host memory when its doorbell reaches visit + 1 (verify.cpp's `pre`).  The visit is the
+            // plan step verify set before this call (latent_visit_current; without a loop it is the layer, as d.layers was)
             const volatile uint32_t* xlseq = strata::core::latent_xlseq_current();
-            const uint32_t want = (uint32_t) d.layers + 1;
+            const uint32_t want = (uint32_t) strata::core::latent_visit_current() + 1;
             const auto w0 = std::chrono::steady_clock::now();
             while (*xlseq < want) {
                 if (std::chrono::steady_clock::now() - w0 > std::chrono::seconds(10)) {
@@ -7455,7 +7545,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_expert = e;
                 return;
             }
-            if (ls_on() && t_ls_counts) ls_note(d.layers, kind[i]);
+            if (ls_on()) {   // E11: the demand a call leaves out (STRATA_LOOP_SLOTS=0: a later pass) is counted apart, for the A/B's report
+                if (t_ls_counts) { ls_note(d.layers, kind[i]); g_ls_counted.fetch_add(1, std::memory_order_relaxed); }
+                else g_ls_not_counted.fetch_add(1, std::memory_order_relaxed);
+            }
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero - or its low-rank copy's output (STRATA_LOWRANK=1, native only)
                 if (!(native && !latent && lowrank_apply(d.layers, (int) e, x_f + (size_t) t * H, row, Hout)))
                     std::memset(row, 0, (size_t) Hout * sizeof(float));

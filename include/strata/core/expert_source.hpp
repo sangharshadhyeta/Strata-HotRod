@@ -762,6 +762,13 @@ void expert_dispatch_set_weights(const float* w);
 /// --loop-adapter: does the next callback's step count toward the per-layer slot layout (verify sets it beside the weights)?
 /// True unless set otherwise, so without the loop every call counts.
 void expert_dispatch_set_counting(bool counts);
+/// E14 (latent experts with a loop): the visit (the step's index in the window's plan; the layer without a loop) whose D rows the next
+/// pool call's latent CPU share waits for.  Verify sets it on its thread before each pool call, as the weights above.  The D stage's
+/// doorbell counts visits too, so the wait is "doorbell >= visit + 1".
+inline int64_t& latent_visit_current() {
+    static int64_t v = 0;
+    return v;
+}
 /// STRATA_ROUTER_TRACE (measurement only): the window's token ids, written as their own record before the window's layer-0 record
 /// (tools/predictor/trace_reader.py pairs them in order and checks the row count).  The verifier calls it as it launches a window;
 /// a no-op when the trace is off.
@@ -940,6 +947,21 @@ public:
     /// Parked places back to the free list (per layer, round-robin, up to `bytes`), for the tier to refill.  Returns
     /// the bytes moved (whole places).  Caller: the serve thread, when RAM is back above the memory floor.
     uint64_t unpark_ram(uint64_t bytes);
+    /// The bytes of the experts give_back_ram gave up WITH their contents (a madvise'd place reads zeros, so they are not
+    /// in the tier any more) and that the tier does not hold now.  restore_ram_tier reads them back.
+    uint64_t given_back_bytes() const;
+    /// Between requests, after the last one (the serve thread, no window or prefill in flight): one background thread
+    /// unparks up to `bytes` of parked places (unpark_ram: their segments are page-locked again) and reads the given-back
+    /// experts back into free places, the most used first, publishing each one it read (publish_promotions: no request is
+    /// in flight, and the next request starts only after restore_stop has joined this thread).  `busy`: the experts a GPU
+    /// holds (not read).  A place is taken from a free list only, never by eviction.
+    void restore_ram_tier(uint64_t bytes, const std::vector<float>& usage, const std::vector<char>& busy);
+    /// The bytes restore_ram_tier read into places since the last call: the guard credits them as the tier's own RAM (a
+    /// refill of given-back places), not as growth by another program that its margin must cover.
+    uint64_t restore_taken_take() { return restore_taken_.exchange(0, std::memory_order_relaxed); }
+    /// Stops and joins the restore (or the conv_fill thread, which shares it).  The serve loop calls it before a request
+    /// reads the tier, the guard or the drive.
+    void restore_stop() { conv_fill_stop(); }
     /// The bytes of the parked places (given-back RAM the tier does not take until unpark_ram).
     uint64_t parked_ram_bytes() const;
     /// The bytes of the free (unparked) places: room the tier refills by itself.
@@ -1420,6 +1442,13 @@ private:
     std::vector<std::vector<uint64_t>> complement_free_;   ///< per layer: places release_resident_place gave up (free)
     std::vector<std::vector<uint64_t>> complement_parked_;   // places give_back_ram gave up: no taker sees them until
                                                              // unpark_ram (under tier_mu_)
+    /// per (layer, expert): give_back_ram gave its place up WITH the expert's contents (cleared when the expert is published
+    /// into the tier again: restore_ram_tier's list).  Sized on the first give-back; under tier_mu_.
+    std::vector<char> gave_back_;
+    /// restore_ram_tier's thread body (see there): reads and publishes the given-back experts one by one (`unparked`: the
+    /// bytes restore_ram_tier unparked on the serve thread, for its log line).
+    void restore_run(uint64_t bytes, uint64_t unparked, std::vector<float> usage, std::vector<char> busy);
+    std::atomic<uint64_t> restore_taken_{0};   ///< restore_run's bytes read into places (restore_taken_take)
     uint64_t last_union_freed_bytes_ = 0;   // give_back_ram's union pass: bytes madvise'd in whole huge pages
     mutable std::mutex tier_mu_;                      ///< complement_free_ / complement_parked_: the io workers' promotion
                                                       ///< check vs the serve thread's release / take

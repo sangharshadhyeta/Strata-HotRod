@@ -6,8 +6,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+
+namespace strata::core {   // src/core/layer.cpp: the one copy for a grown host K/V copy (cut at its chunk edges)
+cudaError_t qsa_memcpy_async(void* dst, const void* src, size_t n, cudaStream_t s);
+}  // namespace strata::core
 
 namespace strata::kernels {
 namespace {
@@ -257,8 +262,8 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+            if (strata::core::qsa_memcpy_async(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a],
+                                               (size_t) (run * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
                 check("ring restore");
         b += run;
     }
@@ -269,8 +274,8 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::qsa_memcpy_async(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), (cudaStream_t) stream) !=
+            cudaSuccess)
             check("stage");
 }
 
@@ -279,8 +284,8 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+        if (strata::core::qsa_memcpy_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
+                                           (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
             check("unstage");
 }
 

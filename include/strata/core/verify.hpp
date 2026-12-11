@@ -73,6 +73,10 @@ std::string mask_risk_line();
 bool loop_slot_counting_on();
 /// Does a step of `pass` count its demand for the slot layout?  True without the loop adapter, and for pass 0 always.
 bool loop_counts_step(int pass);
+/// --loop-adapter (E10): the pick policy of one core visit, the single table both the decode and the prompt path read.  `type` is the
+/// loop type in force, `pass` the visit's pass, `core` whether its layer is a core layer; `orig` / `sub` are that layer's pass-1 record
+/// rows for this window (null for a non-core visit).  Pass 1 (pass 0) gets the default pick (no fields set).
+strata::kernels::LoopPick loop_visit_policy(int type, int pass, bool core, const int32_t* orig, const uint16_t* sub);
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -699,7 +703,8 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): the pass-1 record of each core layer, one slice per core layer, rows = the window's
-    // rows (max_t_).  lp_orig_ [core_len][rows][10] router picks of pass 1; lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [3].
+    // rows (max_t_).  lp_orig_ [core_len][rows][10] router picks of pass 1; lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [8].
+    // (E8/C6) These tables lie in the window arena (the carve in init; sizes from loop_record_sizes), freed with it.
     int32_t* lp_orig_ = nullptr;
     uint16_t* lp_sub_ = nullptr;
     unsigned long long* lp_cnt_ = nullptr;   ///< [8]: pass-1 substitutes, later-pass picks of them, later-pass picks, reused entries (type 4); [4] later-pass plan calls, [5] device-planned, [6] reused entries not resident (loop_plan_count)
@@ -910,6 +915,11 @@ private:
     bool la_win_[9] = {};               // STRATA_LA_LEARN: this window size's graph runs the learner (its batch follows each launch)
     const uint16_t* mtp_gate_ = nullptr; // STRATA_MTP_LA: the drafter's router weight (set_mtp_la)
     int mtp_src_ = -1;                   // STRATA_MTP_LA: the source layer whose router input the drafter's learner reads
+    // the learner's visits: the position of (layer, pass) in the full schedule, la_visit_of_[pass * la_visit_L_ + layer] (-1: none);
+    // set in init with the learner (no loop: the visit is the layer)
+    std::vector<int> la_visit_of_;
+    int64_t la_visit_L_ = 0;
+    int la_visit(int64_t layer, int pass) const;
     void la_learn_before_launch();      // before a window's graph launch: the last batch's weights are done
     bool la_learn_after_launch(int T, std::string& err);   // after a learning window's launch: its batch, on the side stream
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the

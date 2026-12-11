@@ -54,6 +54,12 @@ struct LoopStep {
     bool run_cross_pass_mixer = false; ///< true before every core_step on pass >= 1
     bool materialize_after = false;    ///< true if R must be materialized at end of this step
     bool pending_before = false;       ///< true if previous step left a deferred FFN write
+    // E13: the fused gr-write at pass boundaries.  The two flags describe one pair of steps: a step whose residual
+    // write is needed only by the next cross-pass mixer may leave that write pending (defer_write_after), and the
+    // mixer then folds it in (fold_pending_write, loop_cross_pass_mixer_fused).  materialize_after is unchanged: a
+    // caller that does not fold still materializes exactly as before.  Both are false in the no-loop schedule.
+    bool defer_write_after = false;    ///< this step's write may stay pending: its successor is a cross-pass mixer that folds it
+    bool fold_pending_write = false;   ///< this mixer step folds its predecessor's pending write (the predecessor deferred it)
 };
 
 struct LoopAdapter {
@@ -131,9 +137,18 @@ float* loop_own_params(int* n_floats);
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
-/// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.
-int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
-int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
+/// The two recurrent state kinds a session carves: GDN (recurrent + conv state) and QSA (KV cache).  Layer l is QSA
+/// when `l % qsa_interval == qsa_interval - 1`, GDN otherwise.
+enum class LoopStateKind : int { kGdn = 0, kQsa = 1 };
+
+/// Number of state rows of `kind` that the layers `[layer_lo, layer_hi)` need: one visit per layer of that kind on
+/// pass 0, plus one visit per core layer of that kind on each extra pass (passes 1..T-1).  This is the one number
+/// every state carve sizes from (session_bytes, session_init, the conversation bounds): with no loop it is the plain
+/// layer count, and with a loop it counts the same visits that build_loop_schedule / build_loop_itinerary enumerate
+/// (a stage holding part of the core revisits only its own core layers, as the itinerary does).  Unloaded, the extra
+/// passes are zero, so the callers need no loaded() branch.
+int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi);
+
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
 /// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
@@ -180,6 +195,31 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
 /// `x`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `x`).
 void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pass_idx, int core_step, int n_tok,
                            void* stream);
+
+/// The same mixer with the predecessor's residual write folded in (E13, the fused gr-write at a pass boundary).
+///
+/// Without a fold this is `loop_cross_pass_mixer(x_pre, m_prev, R_out, ...)`.  With a fold, the predecessor left its
+/// residual unwritten, and the write it owes is `x = gr_write(x_pre, bo, inj)`: `x[t, c * n_embd + d] = x_pre[t, c * n_embd + d]
+/// + bo[t, d] * 2 * sigmoid(inj[t, c] / hc)` (the gr_write / native_gr_post expression, bitwise).  That x is computed
+/// inside the mixer's combine kernel, so the write costs no launch, and the mixer writes `R_out = mix(x, m_prev)`.
+///
+/// Contract (the verify.cpp caller):
+///  - `x_pre` is the residual before the deferred write, `bo` the predecessor's block output `[n_tok, n_embd]`, `inj`
+///    its injection `[n_tok, hc]`; all three are the same rows the caller's gr_write would have read.  `hc`, `n_embd`
+///    are the model's (hc * n_embd = hc_dim).  Pass `bo == nullptr` (inj, hc, n_embd unused) for no fold: then `x_pre` is
+///    the mixer's x exactly as `loop_cross_pass_mixer` takes it.
+///  - Fold only when the predecessor's write really is pending: `LoopStep::fold_pending_write` is set on the step AND the
+///    predecessor's layer is not cvec-covered (a control vector applies between the write and the mixer).  Otherwise
+///    the predecessor materialized, and the caller passes no fold.
+///  - The write always lands, even when the mixer itself is off (not loaded, or no store): the residual is the next
+///    visit's input.  A residual is never dropped at a fold, and an entry (LoopStep::run_workspace_entry) never follows a
+///    pending write (the schedule materializes before every entry).
+///  - `R_out` may alias `x_pre` (the in-place form, the one the verify path uses).  `m_prev` is read by the norm only.
+///  - Own mode reads all of x (its low-rank delta), so there the write is done into `R_out` first and the mixer reads
+///    that: the same values, no launch saving.
+void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const float* inj, int hc, int n_embd,
+                                 const float* m_prev, float* R_out, int pass_idx, int core_step, int n_tok,
+                                 void* stream);
 
 /// Add LoRA delta `y += (x @ A^T) @ B_eff^T` for `n_tok` rows with arbitrary input/output row strides.
 /// No-op if no LoRA is registered for `(pass, layer, target)`.

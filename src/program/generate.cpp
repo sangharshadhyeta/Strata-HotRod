@@ -4410,21 +4410,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
             return 2;
         }
-        {
-            const char* lm = std::getenv("STRATA_PREFILL_LAYER_MAJOR");   // on by default (prefill.cpp reads it the same way)
-            if ((lm == nullptr || std::atoi(lm) != 0) &&
-                (strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()) || o.loop_cd_omega != 0.0f)) {
-                std::fprintf(stderr, "strata generate: --loop-adapter with a prompt type that keeps the pass-1 record (or --loop-cd-omega) cannot run "
-                                     "with the layer-major prompt read (on by default): set STRATA_PREFILL_LOOP_TYPE=2 or STRATA_PREFILL_LAYER_MAJOR=0\n");
-                return 2;
-            }
-            const char* kvp = std::getenv("STRATA_KV_PREFETCH");   // off by default (prefill.cpp's own refusal, moved to the start)
-            if (kvp != nullptr && std::atoi(kvp) != 0) {
-                std::fprintf(stderr, "strata generate: --loop-adapter cannot run with STRATA_KV_PREFETCH=1 (the prefetch is not "
-                                     "built for the looped passes): unset one of them\n");
-                return 2;
-            }
-        }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         if (passes < 2 || passes > 8) {
             std::fprintf(stderr, "strata generate: --loop-passes %d: the recurrent core runs 2..8 passes\n", passes);
@@ -6603,6 +6588,15 @@ int main(int argc, char** argv) {
                 }
             }
             floor_kept += learned_b + read_reserve;
+            // THE HOST K/V GROW's RESERVE: the RAM its copies have not pinned yet stays free, so the copies' growth never
+            // needs the tier to give experts back (the give-back is the fallback, not the plan).  The tier is then the size
+            // it was before the grow: the copies' whole reserved size is kept out of it, pinned now or later.
+            // STRATA_KV_HOST_RESERVE=0 (default 1) leaves the tier everything above the floor and lets the give-back pay for the
+            // growth: the live measurement of whether it can, before the reserve is dropped
+            const char* kv_res_env = std::getenv("STRATA_KV_HOST_RESERVE");
+            if (!(kv_res_env != nullptr && kv_res_env[0] == '0') && strata::core::qsa_kv_host_grow() &&
+                strata::core::qsa_kv_host_reserved_bytes() > strata::core::qsa_kv_host_bytes())
+                floor_kept += strata::core::qsa_kv_host_reserved_bytes() - strata::core::qsa_kv_host_bytes();
             if (read_reserve > 0)
                 std::fprintf(stderr, "strata generate: --resident-budget-gib auto: %.2f GiB kept free for a long prompt read (learned: %lld bytes per token, longest read %lld tokens)\n",
                              (double) read_reserve / 1073741824.0, (long long) rr_bpt, (long long) rr_tok);
@@ -8862,17 +8856,38 @@ int main(int argc, char** argv) {
         quiesce();
         const uint64_t floor_b = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
         const uint64_t margin = strata::prefill::Prefill::ram_margin_bytes();
+        // The RAM tier gives its coldest places back in rounds until the copy's RAM is admitted: each round asks for what is
+        // still short of floor + need + a headroom (256 MiB, or the measured margin when larger), then samples again.  A
+        // round that gives nothing ends the loop (no place it may release, a staged swap, a pinned arena).  The prefill's
+        // own give-back runs after this and takes what is still short for its residuals.
+        const uint64_t headroom = std::max<uint64_t>(margin, 256ull << 20);
         auto mem = strata::core::sample_host_memory();
-        if (mem && src.can_give_back() && mem->available < floor_b + need + margin) {
-            const uint64_t got = src.give_back_ram(floor_b + need + margin - mem->available, drive.d.usage);
+        uint64_t asked = 0, got_all = 0;
+        int rounds = 0;
+        bool can_give = src.can_give_back();
+        for (int round = 0; round < 8 && can_give &&
+                            !(mem && strata::core::conversation_memory_admit(mem->available, need, floor_b)); ++round) {
+            const uint64_t target = floor_b + need + headroom;
+            const uint64_t short_by = mem && target > mem->available ? target - mem->available : target;
+            if (round > 0) quiesce();   // a round's staged swaps land before its places are released
+            const uint64_t got = src.give_back_ram(short_by, drive.d.usage);
+            asked += short_by;
+            got_all += got;
             kvh_given += got;
+            ++rounds;
             mem = strata::core::sample_host_memory();
+            can_give = src.can_give_back();
+            if (got == 0) break;
         }
         if (!mem || !strata::core::conversation_memory_admit(mem->available, need, floor_b)) {
             std::fprintf(stderr, "strata: the K/V host copy cannot grow to %lld cells: it needs %.2f GiB of RAM, %.2f GiB "
-                                 "available above the %.2f GiB memory floor\n", (long long) cells, (double) need / 1073741824.0,
+                                 "available above the %.2f GiB memory floor (RAM tier give-back %s: %d round(s), asked %.3f GiB, "
+                                 "got %.3f GiB%s)\n",
+                         (long long) cells, (double) need / 1073741824.0,
                          mem && mem->available > floor_b ? (double) (mem->available - floor_b) / 1073741824.0 : 0.0,
-                         (double) floor_b / 1073741824.0);
+                         (double) floor_b / 1073741824.0, can_give ? "possible" : "not possible now", rounds,
+                         (double) asked / 1073741824.0, (double) got_all / 1073741824.0,
+                         rounds > 0 && got_all == 0 ? "; the tier released nothing: no place it may give up, or a staged swap" : "");
             return false;
         }
         if (!strata::core::qsa_kv_host_pin(cells)) return false;
@@ -9154,6 +9169,14 @@ int main(int argc, char** argv) {
                 const uint64_t got = src.give_back_ram(bytes, drive.d.usage);
                 g_ram_read_borrowed.fetch_add(got);   // taken for a read's working state: temporary, so it is the first to go back (the guard)
                 return got;
+            });
+        // the most that tier can give back (run_impl reads it before it asks, so a need beyond it asks for nothing): the RAM its places
+        // still hold, which is its resident bytes less the parked ones (give_back_ram parks what it has given back); 0 on a page-locked arena
+        if (resident_ok && src.complement_ready())
+            strata::prefill::Prefill::set_ram_give_back_room([&]() -> uint64_t {
+                if (!src.can_give_back()) return 0;
+                const uint64_t held = src.resident_bytes(), parked = src.parked_ram_bytes();
+                return held > parked ? held - parked : 0;
             });
         // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
         // from the SSD whenever the RAM could not keep its copy (31 GB: auto:32768 read prompts ~3x slower than auto).
@@ -14123,6 +14146,12 @@ int main(int argc, char** argv) {
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") break;
+            // the RAM tier's restore (started after the last request, below) runs while the server waits for a line: it is
+            // stopped and joined here, before this request reads the tier, the guard below or the drive
+            src.restore_stop();
+            // what the restore read into the tier's places since the last request is the tier refilling itself: the guard
+            // below credits it with the unparked bytes (G6), so it is not measured as a drop another program caused
+            ram_unparked += src.restore_taken_take();
             // 20 Oct: the memory floor is held between requests, not only for a prompt or a save.  8095 was OOM-killed
             // (cgroup MemoryMax 29G) at an 81k turn: what is allocated after the auto tier is sized (vision, pinned
             // buffers, the server's own process in the same group) left 1.2 GiB available at the first request, the floor
@@ -14894,10 +14923,11 @@ int main(int argc, char** argv) {
             }
             auto kv_quiesce = adapt_quiesce;
             // the host copy (KV streaming): this prompt's cells are pinned before the prompt path writes them
+            // a RAM shortfall refuses this request only (the engine and its state stay as they are): the failure is before
+            // the prompt path touches the K/V, and the copies pinned so far stay pinned
             if (!kvh_ensure(n + 256, kv_quiesce)) {
-                std::printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free\n");
-                std::fflush(stdout);
-                return 1;
+                std::printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
+                continue;
             }
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
@@ -15197,6 +15227,12 @@ int main(int argc, char** argv) {
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
+                return 1;
+            }
+            // a borrowed prefix is copied from the donor's K/V: the host copy is pinned to its tokens before that copy (a
+            // no-op when the donor was live that far: the pins never shrink)
+            if (borrow && !kvh_ensure((int64_t) parked.tokens + 256, kv_quiesce)) {
+                std::printf("ERR the K/V host copy cannot grow to the borrowed conversation: no RAM is free\n");
                 return 1;
             }
             if (borrow) {
@@ -15854,7 +15890,7 @@ int main(int argc, char** argv) {
                         int64_t extra_p = 0;
                         if (lm_device_on && tokens > want_p)
                             extra_p = std::max<int64_t>(0, std::min<int64_t>(
-                                cache_slots_for(*p.cache, strata::prefill::Prefill::layer_major_host_bytes(tokens)),
+                                cache_slots_for(*p.cache, strata::prefill::Prefill::layer_major_state_bytes(tokens)),
                                 p.cache->slots() - 128 - need_p));
                         first = (int32_t) (p.cache->slots() - need_p - extra_p);
                     }
@@ -18036,8 +18072,12 @@ int main(int argc, char** argv) {
                 }
                 // the host copy (KV streaming): the window's cells and the drafter's beyond them, pinned before the window writes them
                 if (!kvh_ensure(p + T + 64, adapt_quiesce)) {
-                    std::printf("ERR the K/V host copy cannot grow: no RAM is free\n");
-                    return 1;
+                    // a RAM shortfall ends this request as a non-finite window does (its tokens so far stand, the K/V of this
+                    // window is not written); the engine goes on, and the copies pinned so far stay pinned
+                    std::fprintf(stderr, "strata serve: the K/V host copy cannot grow for this request (%lld cells): the request "
+                                         "ends with finish=error\n", (long long) (p + T + 64));
+                    finish = "error";
+                    break;
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
@@ -18720,6 +18760,23 @@ int main(int argc, char** argv) {
                     const int64_t i = (int64_t) l * g.n_expert + x;
                     return (i >= 0 && i < (int64_t) host_res.size() && host_res[(size_t) i] >= 0) || src.resident_blob(l, x) != nullptr;
                 });
+            // RAM tier restore (STRATA_RAM_RESTORE=0 turns it off): a give-back for a prompt took the coldest experts' contents
+            // out of the tier, and nothing refilled them, so every later prompt started with fewer resident experts.  Now that no
+            // request runs, the given-back experts are read back in the background (restore_ram_tier, stopped before the next
+            // request), as far as available RAM stays above the floor plus the margin plus the band: the guard's own thresholds,
+            // so the next request keeps the RAM the guard keeps.  Off the decode path: nothing here runs while a request does.
+            static const bool ram_restore_on = [] { const char* v = std::getenv("STRATA_RAM_RESTORE"); return !(v != nullptr && std::string(v) == "0"); }();
+            if (ram_restore_on && src.given_back_bytes() > 0) {
+                const uint64_t floor_r = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                const uint64_t band_r = (ram_measured >= 2 || ram_margin > 0) ? ram_margin : ram_last_given;
+                const uint64_t keep_r = floor_r + ram_margin + band_r;
+                auto mem_r = strata::core::sample_host_memory();
+                if (mem_r && mem_r->available > keep_r) {
+                    std::vector<char> busy_r(host_res.size(), 0);
+                    for (size_t k = 0; k < busy_r.size(); ++k) busy_r[k] = host_res[k] >= 0 ? 1 : 0;   // a GPU-held expert needs no copy
+                    src.restore_ram_tier(std::min<uint64_t>(mem_r->available - keep_r, src.given_back_bytes()), drive.d.usage, busy_r);
+                }
+            }
             // the work the engine's own helpers did during this request (always on; the differences of lifetime counters): swap rounds and swaps (quality swaps among them),
             // the router look-ahead's predicted experts and the layers it skipped.  A zero beside a busy request is the sign of a helper that stopped.
             {

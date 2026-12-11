@@ -90,6 +90,9 @@ public:
     /// The pinned host memory a layer-major prompt of `n_tokens` allocates (its residual, row scales and xn16 images, the
     /// bf16x2 low part counted): what the page-cache warm must leave free for the longest prompt --max-context allows.
     static uint64_t layer_major_host_bytes(int64_t n_tokens);
+    /// The residual state a layer-major prompt keeps per token of `n_tokens` (R, and the loop's checkpoints), without the loop's pass-1
+    /// record: the part layer_major_host_bytes counts that the device-side sizing uses (generate's loan tail of extra slots).
+    static uint64_t layer_major_state_bytes(int64_t n_tokens);
     /// The RAM the layer-major residuals must leave free (generate sets --conversation-cache-min-free-mib; default 2560 MiB).
     static void set_host_floor_bytes(uint64_t bytes);
     static uint64_t host_floor_bytes();
@@ -101,6 +104,10 @@ public:
     /// prompt's residuals are short above the floor; it returns the bytes it gave back.  Serve thread only, between decode
     /// windows.  Empty (the default): no give-back.
     static void set_ram_give_back(std::function<uint64_t(uint64_t)> fn);
+    /// The most the RAM tier could still give back (its resident bytes not already given back; 0 when its arena is page-locked).  run_impl
+    /// reads it before asking: a layer-major need the tier cannot cover even with all of it is not asked for, so the tier keeps its experts
+    /// (a looped 24k prompt needs ~20 GB of pass-1 record: asking would empty the tier and still refuse the prompt).  Empty: no bound.
+    static void set_ram_give_back_room(std::function<uint64_t()> fn);
     /// Layer-major progress: called on the thread running run() after each layer's pass over every chunk, with the prompt
     /// position the run has reached in that layer's pass, pos0 + n * (layer + 1) / n_layers (host-side issue, not a GPU
     /// wait).  Empty (the default): nothing.  Not on_chunk's semantics (on_chunk still hands rows over at the tail).

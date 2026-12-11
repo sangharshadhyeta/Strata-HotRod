@@ -2424,17 +2424,17 @@ __global__ void la_fwd_pred_k(LaFwdArgs a) {   // grid ceil(n * 512 / 256), bloc
     a.route[i] = sel;
 }
 
-// the batch (one window, after its graph): every (source s, dist d, slot c) at once.  sd = s * kLaNd + dd is the (s,d) index, its target
-// layer is s + kLaDist[dd] (skipped when past the last layer), and z = sd * kLaNSlots + (c - 1) the trained set.
+// the batch (one window, after its graph): every (source visit s, dist d, slot c) at once.  sd = s * kLaNd + dd is the (visit, dist)
+// index, its target is the visit tgt[sd] (-1: none; the next schedule step at that dist), and z = sd * kLaNSlots + (c - 1) the trained set.
 struct LaBatch {
     float* A[kLaSlots]; float* B[kLaSlots]; float* mA[kLaSlots]; float* vA[kLaSlots]; float* mB[kLaSlots]; float* vB[kLaSlots];
-    const float* x;              // [L][8][H]: each source's MoE input (this window)
+    const float* x;              // [V][8][H]: each source visit's MoE input (this window)
     const float* u;              // [Nsd][8][28]
     const float* pred;           // [Nsd][4][8][512]: the slots' logits from the source's forward (this window)
-    const float* lab;            // [L][8][512]: each layer's router logits (this window)
-    const int* res;              // [L][512]: the card-resident flags (>= 0: resident)
-    int* rk;                     // [L][8][512]: the true rank of each expert
-    float* thr;                  // [L][8]: the true 32nd logit
+    const float* lab;            // [V][8][512]: each visit's router logits (this window)
+    const int* res;              // [L][512]: the card-resident flags (>= 0: resident), by physical layer
+    int* rk;                     // [V][8][512]: the true rank of each expert
+    float* thr;                  // [V][8]: the true 32nd logit
     float* g;                    // [Nset][8][512]: d loss / d logit, batch-averaged
     float* du;                   // [Nset][8][16]: g B for the set's rows
     int* act;                    // [Nset]: 1 when the set trains this window
@@ -2460,12 +2460,14 @@ struct LaBatch {
     int cad_on;                  // STRATA_LA_CADENCE (default 1): the due-based leader cadence; 0 = the legacy every-4th-batch rule
     int win;                     // this batch's window index (every window counts, batched or not)
     int dist[kLaNd];
-    int L, H, lo, n, Nd, Nsd, Nset, timing;
+    int V, H, lo, n, Nd, Nsd, Nset, timing;
     float exact_w;               // STRATA_LA_EXACT_W: the weight of a true pick below the stand-in floor in the loss (1: as the rest)
     const uint8_t* mask;         // [L][512]: the route mask's base (route_mask_layer(0, 512)); nullptr: no mask, or another GPU's
-    const int* pair_ok;          // [Nsd]: 1 = the (s,d) pair is learned and scored this window (0: it crosses a pass boundary under the loop)
+    const int* pair_ok;          // [Nsd]: 1 = the (visit, dist) pair learns and scores this window (0: no target this window)
+    const int* tgt;              // [Nsd]: the target visit of the pair (-1: none)
+    const int* tgt_layer;        // [Nsd]: the target visit's physical layer (the residency and the mask rows)
 };
-// the true rank of each expert (ties by index) and the true 32nd logit: grid (n, L), a thread per expert
+// the true rank of each expert (ties by index) and the true 32nd logit: grid (n, V), a thread per expert
 __global__ void la_b_rank_k(LaBatch a) {
     __shared__ float s[kLaE];
     const int t = blockIdx.x, m = blockIdx.y, e = threadIdx.x;
@@ -2483,16 +2485,17 @@ __global__ void la_b_rank_k(LaBatch a) {
 // than 2 * lo non-resident predictions of the slot are above it.  A non-live candidate is not scored.
 __global__ void la_b_score_k(LaBatch a) {
     const int t = blockIdx.x, sd = blockIdx.y, c = blockIdx.z, e = threadIdx.x;
-    const int s = sd / a.Nd, m = s + a.dist[sd % a.Nd];
-    if (m >= a.L) return;
-    if (!a.pair_ok[sd]) return;   // a pair that crosses a pass boundary (the loop adapter): not scored
+    const int m = a.tgt[sd];   // the target visit (its label rows); tl is its physical layer (its residency)
+    if (m < 0) return;
+    if (!a.pair_ok[sd]) return;   // no target this window: not scored
+    const int tl = a.tgt_layer[sd];
     if (c > 0 && !a.live[sd * kLaSlots + c]) return;
     const size_t row = (size_t) m * kLaTok + t;
-    if (a.rk[row * kLaE + e] >= a.lo || a.res[(size_t) m * kLaE + e] >= 0) return;
+    if (a.rk[row * kLaE + e] >= a.lo || a.res[(size_t) tl * kLaE + e] >= 0) return;
     const float* p = a.pred + ((size_t) sd * kLaSlots + c) * kLaTok * kLaE + (size_t) t * kLaE;
     const float pe = p[e];
     int above = 0;
-    for (int f = 0; f < kLaE; ++f) above += (a.res[(size_t) m * kLaE + f] < 0) && (p[f] > pe || (p[f] == pe && f < e));
+    for (int f = 0; f < kLaE; ++f) above += (a.res[(size_t) tl * kLaE + f] < 0) && (p[f] > pe || (p[f] == pe && f < e));
     unsigned long long* cc = a.cnt + (size_t) sd * kLaCnt;
     if (c == 0) {
         atomicAdd(cc + 0, 1ull);
@@ -2510,8 +2513,7 @@ __global__ void la_b_prep_k(LaBatch a) {   // grid ceil(Nset / 64), block 64
     const int z = blockIdx.x * blockDim.x + threadIdx.x;
     if (z >= a.Nset) return;
     const int sd = z / kLaNSlots, c = z % kLaNSlots + 1;
-    const int s = sd / a.Nd;
-    int ok = s + a.dist[sd % a.Nd] < a.L && a.live[sd * kLaSlots + c] && a.pair_ok[sd];
+    int ok = a.tgt[sd] >= 0 && a.live[sd * kLaSlots + c] && a.pair_ok[sd];
     if (a.frozen[sd]) {   // the frozen leader alone, in its cadence's windows (STRATA_LA_CADENCE=0: every 4th batch)
         const bool due = a.cad_on ? la_cadence::trains_at(a.cad[sd].due, a.win) : la_cadence::legacy_trains(a.tick[sd]);
         if (a.lead[sd] != c || !due) ok = 0;
@@ -2526,7 +2528,7 @@ __global__ void la_b_grad_k(LaBatch a) {   // grid (n, Nset), block 512
     const int t = blockIdx.x, z = blockIdx.y, e = threadIdx.x;
     if (!a.act[z]) return;
     const int sd = z / kLaNSlots, c = z % kLaNSlots + 1, r = la_rank(c);
-    const int s = sd / a.Nd, m = s + a.dist[sd % a.Nd];
+    const int m = a.tgt[sd], tl = a.tgt_layer[sd];
     __shared__ float sh[32];
     __shared__ float P[16][kLaE];
     const size_t row = (size_t) m * kLaTok + t;
@@ -2539,9 +2541,9 @@ __global__ void la_b_grad_k(LaBatch a) {   // grid (n, Nset), block 512
     // STRATA_LA_EXACT_W (a.exact_w, 1: off): the true picks below the stand-in floor (ranks 0 .. lo-1, the ones a miss reads from RAM or
     // the SSD) weigh w times as much as the rest of the top 32 - the placement solver's rank weighting, in the learner's loss
     if (top && a.rk[row * kLaE + e] < a.lo) g *= a.exact_w;
-    // STRATA_MASK=learn: an expert at level 2 (masked at every rank, never routed or read) has no weight in the loss.  m is the TARGET layer
-    // (the layer whose label row this is); level 1 stays in the loss (exact below its rank lo-1)
-    if (a.mask != nullptr && a.mask[(size_t) m * kLaE + e] == 2) g = 0.0f;
+    // STRATA_MASK=learn: an expert at level 2 (masked at every rank, never routed or read) has no weight in the loss.  tl is the TARGET
+    // visit's layer (its label row is m); level 1 stays in the loss (exact below its rank lo-1)
+    if (a.mask != nullptr && a.mask[(size_t) tl * kLaE + e] == 2) g = 0.0f;
     g /= (float) a.n;
     a.g[((size_t) z * kLaTok + t) * kLaE + e] = g;
     for (int k = 0; k < r; ++k) P[k][e] = g * a.B[c][(size_t) sd * kLaE * r + e * r + k];
@@ -2602,12 +2604,11 @@ __global__ void la_b_mark_k(unsigned long long* kst, unsigned long long* kacc, i
 __device__ __forceinline__ void la_decide_one(const LaBatch& a, int sd, int w, int& mn, int& any) {
     unsigned long long* c = a.cnt + (size_t) sd * kLaCnt;
     a.reset[sd] = 0;
-    if (!a.pair_ok[sd]) return;   // a pair that crosses a pass boundary (the loop adapter): no leader, cadence or gate change
+    if (!a.pair_ok[sd]) return;   // no target this window: no leader, cadence or gate change
     a.tick[sd] += 1;
-    const int s = sd / a.Nd, dd = sd % a.Nd;
     const bool was_frozen = a.frozen[sd] != 0;
     int L = a.lead[sd];
-    const bool tgt = s + a.dist[dd] < a.L;
+    const bool tgt = a.tgt[sd] >= 0;
     bool trained_leader = false;
     if (a.cad_on) {
         // what this window's training trains, from the state before this window's decision (the training kernels may be skipped
@@ -2745,7 +2746,7 @@ __global__ void la_b_end_k(LaBatch a) {
 }
 
 struct LaLearn {
-    int L = 0, H = 0, lo = 6, Nd = kLaNd, Nsd = 0, Nset = 0;
+    int L = 0, V = 0, H = 0, lo = 6, Nd = kLaNd, Nsd = 0, Nset = 0;   // L physical layers, V visits (V == L without a loop)
     int dist[kLaNd] = {};        // the instance's distances (kLaDist for the main learner; {1} for the drafter's)
     bool timing = false;
     bool pending = false;        // a batch was launched and its done event is not yet waited on by a launch
@@ -2757,12 +2758,12 @@ struct LaLearn {
     float* vA[kLaSlots] = {};
     float* mB[kLaSlots] = {};
     float* vB[kLaSlots] = {};
-    float* x = nullptr;          // [L][8][H]
+    float* x = nullptr;          // [V][8][H]: each visit's input
     float* u = nullptr;          // [Nsd][8][28]
     float* pred = nullptr;       // [Nsd][4][8][512]
-    float* lab = nullptr;        // [L][8][512]
-    int* rk = nullptr;           // [L][8][512]
-    float* thr = nullptr;        // [L][8]
+    float* lab = nullptr;        // [V][8][512]: each visit's label
+    int* rk = nullptr;           // [V][8][512]
+    float* thr = nullptr;        // [V][8]
     float* g = nullptr;          // [Nset][8][512]
     float* du = nullptr;         // [Nset][8][16]
     int* act = nullptr;          // [Nset]
@@ -2773,7 +2774,11 @@ struct LaLearn {
     int* lead = nullptr;         // [Nsd]
     int* frozen = nullptr;       // [Nsd]
     int* reset = nullptr;        // [Nsd]
-    int* pair_ok = nullptr;      // [Nsd]: 1 = the pair is learned this window (la_learn_set_pair_ok; all 1 unless the loop adapter sets some 0)
+    int* pair_ok = nullptr;      // [Nsd]: 1 = the pair is learned this window (la_learn_set_pairs; without a loop every pair is 1)
+    int* tgt = nullptr;          // [Nsd]: the pair's target visit (-1: none)
+    int* tgt_layer = nullptr;    // [Nsd]: the target visit's physical layer
+    std::vector<int> vis_layer, vis_pass;   // host: each visit's physical layer and pass (-1: unknown, the learner has no schedule)
+    std::vector<int> tgt_h;                 // host: tgt
     float* u_scr = nullptr;      // [kLaTok][kLaRows]: one pair's projections for a forward that does not train (la_learn_forward_scratch_at)
     float* pred_scr = nullptr;   // [kLaSlots][kLaTok][kLaE]: the same, the slots' logits
     unsigned long long* cnt = nullptr;   // [Nsd][kLaCnt]
@@ -2802,15 +2807,16 @@ struct LaLearn {
 };
 static LaLearn* g_la = nullptr;
 
-// one learner instance: L layers, H wide, Nd distances per layer (the caller sets the dists), lo the stand-in floor
-static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& msg) {
+// one learner instance: L layers, V visits (0: V = L, no loop), H wide, Nd distances per visit (the caller sets the dists), lo the stand-in floor
+static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& msg, int V = 0) {
     LaLearn* s = new LaLearn();
     s->L = L;
+    s->V = V > 0 ? V : L;
     s->H = H;
     s->lo = lo;
     s->timing = timing;
     s->Nd = Nd;
-    s->Nsd = Nd * s->L;
+    s->Nsd = Nd * s->V;
     s->Nset = s->Nsd * kLaNSlots;
     bool ok = true;
     auto dalloc = [&](void** p, size_t bytes) {
@@ -2829,12 +2835,12 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         dalloc((void**) &s->mB[c], rb);
         dalloc((void**) &s->vB[c], rb);
     }
-    dalloc((void**) &s->x, (size_t) s->L * kLaTok * s->H * sizeof(float));
+    dalloc((void**) &s->x, (size_t) s->V * kLaTok * s->H * sizeof(float));
     dalloc((void**) &s->u, (size_t) s->Nsd * kLaTok * kLaRows * sizeof(float));
     dalloc((void**) &s->pred, (size_t) s->Nsd * kLaSlots * kLaTok * kLaE * sizeof(float));
-    dalloc((void**) &s->lab, (size_t) s->L * kLaTok * kLaE * sizeof(float));
-    dalloc((void**) &s->rk, (size_t) s->L * kLaTok * kLaE * sizeof(int));
-    dalloc((void**) &s->thr, (size_t) s->L * kLaTok * sizeof(float));
+    dalloc((void**) &s->lab, (size_t) s->V * kLaTok * kLaE * sizeof(float));
+    dalloc((void**) &s->rk, (size_t) s->V * kLaTok * kLaE * sizeof(int));
+    dalloc((void**) &s->thr, (size_t) s->V * kLaTok * sizeof(float));
     dalloc((void**) &s->g, (size_t) s->Nset * kLaTok * kLaE * sizeof(float));
     dalloc((void**) &s->du, (size_t) s->Nset * kLaTok * 16 * sizeof(float));
     dalloc((void**) &s->act, (size_t) s->Nset * sizeof(int));
@@ -2846,6 +2852,8 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     dalloc((void**) &s->frozen, (size_t) s->Nsd * sizeof(int));
     dalloc((void**) &s->reset, (size_t) s->Nsd * sizeof(int));
     dalloc((void**) &s->pair_ok, (size_t) s->Nsd * sizeof(int));
+    dalloc((void**) &s->tgt, (size_t) s->Nsd * sizeof(int));
+    dalloc((void**) &s->tgt_layer, (size_t) s->Nsd * sizeof(int));
     dalloc((void**) &s->u_scr, (size_t) kLaTok * kLaRows * sizeof(float));
     dalloc((void**) &s->pred_scr, (size_t) kLaSlots * kLaTok * kLaE * sizeof(float));
     dalloc((void**) &s->cnt, (size_t) s->Nsd * kLaCnt * sizeof(unsigned long long));
@@ -2884,7 +2892,8 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         }
         cudaFree(s->x); cudaFree(s->u); cudaFree(s->pred); cudaFree(s->lab); cudaFree(s->rk); cudaFree(s->thr); cudaFree(s->g);
         cudaFree(s->du); cudaFree(s->act); cudaFree(s->tstep); cudaFree(s->steps); cudaFree(s->tick); cudaFree(s->live);
-        cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->pair_ok); cudaFree(s->u_scr); cudaFree(s->pred_scr);
+        cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->pair_ok); cudaFree(s->tgt); cudaFree(s->tgt_layer);
+        cudaFree(s->u_scr); cudaFree(s->pred_scr);
         cudaFree(s->cnt); cudaFree(s->st); cudaFree(s->tot_ns);
         cudaFree(s->wait_ns); cudaFree(s->nwin); cudaFree(s->rinfo); cudaFree(s->kst); cudaFree(s->kacc);
         cudaFree(s->cad); cudaFree(s->ntrain);
@@ -2906,39 +2915,62 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     }
     std::vector<int> live((size_t) s->Nsd * kLaSlots, 1);
     cudaMemcpy(s->live, live.data(), live.size() * sizeof(int), cudaMemcpyHostToDevice);
-    const std::vector<int> pair_ok((size_t) s->Nsd, 1);   // every pair learned, as without the loop adapter
-    cudaMemcpy(s->pair_ok, pair_ok.data(), pair_ok.size() * sizeof(int), cudaMemcpyHostToDevice);
     s->logged.assign((size_t) s->Nsd, 0);
     char buf[160];
-    std::snprintf(buf, sizeof buf, "%lld layers, %zu MiB of VRAM%s", (long long) L, s->bytes >> 20, timing ? ", timing on" : "");
+    if (s->V == s->L)
+        std::snprintf(buf, sizeof buf, "%lld layers, %zu MiB of VRAM%s", (long long) L, s->bytes >> 20, timing ? ", timing on" : "");
+    else
+        std::snprintf(buf, sizeof buf, "%lld layers, %d visits, %zu MiB of VRAM%s", (long long) L, s->V, s->bytes >> 20, timing ? ", timing on" : "");
     msg = buf;
     return s;
 }
-bool la_learn_alloc(int64_t n_layers, int64_t n_embd, int lo, bool timing, std::string& msg) {
+// the pair tables before a schedule is given (the dists must be set): without a loop, visit v's target at dist d is visit v + d (the next layer)
+// when that exists, every pair learns (as before the visits).  With more visits than layers nothing learns until la_learn_set_pairs.
+static void la_default_pairs(LaLearn& s) {
+    const bool identity = s.V == s.L;
+    s.vis_layer.assign((size_t) s.V, -1);
+    s.vis_pass.assign((size_t) s.V, -1);
+    if (identity)
+        for (int v = 0; v < s.V; ++v) { s.vis_layer[(size_t) v] = v; s.vis_pass[(size_t) v] = 0; }
+    s.tgt_h.assign((size_t) s.Nsd, -1);
+    std::vector<int> ok((size_t) s.Nsd, identity ? 1 : 0), tl((size_t) s.Nsd, 0);
+    for (int sd = 0; identity && sd < s.Nsd; ++sd) {
+        const int t = sd / s.Nd + s.dist[sd % s.Nd];
+        if (t < s.V) s.tgt_h[(size_t) sd] = t;
+        tl[(size_t) sd] = s.tgt_h[(size_t) sd] >= 0 ? s.tgt_h[(size_t) sd] : 0;
+    }
+    cudaMemcpy(s.pair_ok, ok.data(), ok.size() * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(s.tgt, s.tgt_h.data(), s.tgt_h.size() * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(s.tgt_layer, tl.data(), tl.size() * sizeof(int), cudaMemcpyHostToDevice);
+}
+bool la_learn_alloc(int64_t n_layers, int64_t n_embd, int lo, bool timing, std::string& msg, int64_t n_visits) {
     if (g_la != nullptr) { msg = "already on"; return true; }
     if (n_layers <= 0 || n_embd <= 0) { msg = "no layers"; return false; }
+    if (n_visits != 0 && n_visits < n_layers) { msg = "fewer visits than layers"; return false; }
     note_scratch_dev();
     if (!scratch_here()) { msg = "not on the scratch GPU"; return false; }
-    LaLearn* s = la_new((int) n_layers, (int) n_embd, lo, kLaNd, timing, msg);
+    LaLearn* s = la_new((int) n_layers, (int) n_embd, lo, kLaNd, timing, msg, (int) n_visits);
     if (s == nullptr) return false;
     for (int i = 0; i < kLaNd; ++i) s->dist[i] = kLaDist[i];
+    la_default_pairs(*s);
     g_la = s;
     return true;
 }
 bool la_learn_active() { return g_la != nullptr && scratch_here(); }
 
 // the forward, on cs (in the window's graph)
-void la_learn_forward(int64_t l, int dist, const float* x, int n, void* stream) {
-    la_learn_forward_at(l, dist, x, n, stream, route_pred_logits());
+void la_learn_forward(int64_t visit, int dist, const float* x, int n, void* stream) {
+    la_learn_forward_at(visit, dist, x, n, stream, route_pred_logits());
 }
 // SPEC-router-fuse step 1: the same forward with its route scratch given (the dist's slot: route_pred_logits_at).
-void la_learn_forward_at(int64_t l, int dist, const float* x, int n, void* stream, float* route) {
+void la_learn_forward_at(int64_t visit, int dist, const float* x, int n, void* stream, float* route) {
     if (!la_learn_active() || n < 1 || n > kLaTok || la_dist_index(dist) < 0 || route == nullptr) return;
     LaLearn& s = *g_la;
-    const int sd = (int) l * kLaNd + la_dist_index(dist);
+    if (visit < 0 || visit >= s.V) return;
+    const int sd = (int) visit * kLaNd + la_dist_index(dist);
     LaFwdArgs a{};
     a.x = x;
-    a.xsave = dist == kLaDist[0] ? s.x + (size_t) l * kLaTok * s.H : nullptr;   // the first distance saves the input
+    a.xsave = dist == kLaDist[0] ? s.x + (size_t) visit * kLaTok * s.H : nullptr;   // the first distance saves the input
     a.u = s.u + (size_t) sd * kLaTok * kLaRows;
     a.pred = s.pred + (size_t) sd * kLaSlots * kLaTok * kLaE;
     a.route = route;
@@ -2956,12 +2988,13 @@ void la_learn_forward_at(int64_t l, int dist, const float* x, int n, void* strea
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-// the looped adapter's later passes: the same forward (the same leader's correction on the route) for a pair whose training buffers
-// belong to pass 0 - it writes its projections into the scratch and saves no input, so the window's training data is not overwritten
-void la_learn_forward_scratch_at(int64_t l, int dist, const float* x, int n, void* stream, float* route) {
+// the same forward (the same leader's correction on the route) with its projections in the scratch and no input saved: the visit's own
+// buffers (u, pred, x) are left as they are
+void la_learn_forward_scratch_at(int64_t visit, int dist, const float* x, int n, void* stream, float* route) {
     if (!la_learn_active() || n < 1 || n > kLaTok || la_dist_index(dist) < 0 || route == nullptr) return;
     LaLearn& s = *g_la;
-    const int sd = (int) l * kLaNd + la_dist_index(dist);
+    if (visit < 0 || visit >= s.V) return;
+    const int sd = (int) visit * kLaNd + la_dist_index(dist);
     LaFwdArgs a{};
     a.x = x;
     a.xsave = nullptr;
@@ -2982,26 +3015,45 @@ void la_learn_forward_scratch_at(int64_t l, int dist, const float* x, int n, voi
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-// the looped adapter: which (layer, dist) pairs train and score this window (pair_ok[layer * kLaNd + dist index]; the learner's
-// own index, la_learn_dist_index).  Without it every pair is 1.
-bool la_learn_set_pair_ok(const int* ok, int n) {
-    if (!la_learn_active() || ok == nullptr || n != g_la->Nsd) return false;
-    return cudaMemcpy(g_la->pair_ok, ok, (size_t) n * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
+// the schedule's visits (before the first window): each visit's physical layer and pass, and per (visit, dist) index (la_learn_dist_index)
+// its target visit (-1: none) and ok (1: the pair learns and scores this window).  The arrays are [n_visits * la_learn_num_dists()].
+bool la_learn_set_pairs(const int* visit_layer, const int* visit_pass, const int* tgt, const int* ok, int n_visits) {
+    if (!la_learn_active() || visit_layer == nullptr || visit_pass == nullptr || tgt == nullptr || ok == nullptr) return false;
+    LaLearn& s = *g_la;
+    if (n_visits != s.V) return false;
+    const size_t n = (size_t) s.Nsd;
+    std::vector<int> tl(n, 0), ts(n, -1), oks(n, 0);
+    for (int v = 0; v < s.V; ++v) {
+        if (visit_layer[v] < 0 || visit_layer[v] >= s.L) return false;
+        s.vis_layer[(size_t) v] = visit_layer[v];
+        s.vis_pass[(size_t) v] = visit_pass[v];
+    }
+    for (size_t sd = 0; sd < n; ++sd) {
+        const int t = tgt[sd];
+        if (t < -1 || t >= s.V) return false;
+        ts[sd] = t;
+        oks[sd] = ok[sd] != 0 && t >= 0 ? 1 : 0;
+        tl[sd] = t >= 0 ? visit_layer[t] : 0;
+    }
+    s.tgt_h = ts;
+    return cudaMemcpy(s.pair_ok, oks.data(), n * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(s.tgt, ts.data(), n * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpy(s.tgt_layer, tl.data(), n * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 int la_learn_num_dists() { return kLaNd; }
 int la_learn_dist_index(int dist) { return la_dist_index(dist); }
 
 // SPEC-router-fuse step 2: the label slab of layer l (rows 0..n-1 of this window), for the post-routing kernel's label copy; nullptr when off.
-float* la_learn_label_dev(int64_t l, int n) {
-    if (!la_learn_active() || n < 1 || n > kLaTok || l < 0 || l >= g_la->L) return nullptr;
-    return g_la->lab + (size_t) l * kLaTok * kLaE;
+float* la_learn_label_dev(int64_t visit, int n) {
+    if (!la_learn_active() || n < 1 || n > kLaTok || visit < 0 || visit >= g_la->V) return nullptr;
+    return g_la->lab + (size_t) visit * kLaTok * kLaE;
 }
-// the label of layer l for this window (on cs, in the graph): its router logits, kept for the batch
-void la_learn_label(int64_t l, const float* tl, int n, void* stream) {
-    if (!la_learn_active() || n < 1 || n > kLaTok) return;
+// the label of visit `visit` for this window (on cs, in the graph): its router logits, kept for the batch
+void la_learn_label(int64_t visit, const float* tl, int n, void* stream) {
+    if (!la_learn_active() || n < 1 || n > kLaTok || visit < 0 || visit >= g_la->V) return;
     LaLearn& s = *g_la;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (cudaMemcpyAsync(s.lab + (size_t) l * kLaTok * kLaE, tl, (size_t) n * kLaE * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+    if (cudaMemcpyAsync(s.lab + (size_t) visit * kLaTok * kLaE, tl, (size_t) n * kLaE * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
         const auto error = cudaGetLastError();
         throw std::runtime_error(cudaGetErrorString(error));
     }
@@ -3077,10 +3129,10 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
     a.rk = s.rk; a.thr = s.thr; a.mask = mask; a.g = s.g; a.du = s.du; a.act = s.act; a.tstep = s.tstep;
     a.steps = s.steps; a.live = s.live; a.lead = s.lead; a.frozen = s.frozen; a.reset = s.reset; a.tick = s.tick;
     a.cnt = s.cnt; a.st = s.st; a.tot_ns = s.tot_ns; a.wait_ns = s.wait_ns; a.nwin = s.nwin;
-    a.rinfo = s.rinfo; a.kst = s.kst; a.kacc = s.kacc; a.pair_ok = s.pair_ok;
+    a.rinfo = s.rinfo; a.kst = s.kst; a.kacc = s.kacc; a.pair_ok = s.pair_ok; a.tgt = s.tgt; a.tgt_layer = s.tgt_layer;
     a.cad = s.cad; a.ntrain = s.ntrain; a.gate_min = s.gate_min_d; a.gate_done = s.gate_min_d + 1; a.cad_on = s.cad_on ? 1 : 0; a.win = win;
     for (int i = 0; i < Nd; ++i) a.dist[i] = dist[i];
-    a.L = s.L; a.H = s.H; a.lo = s.lo; a.n = n; a.Nd = Nd; a.Nsd = s.Nsd; a.Nset = s.Nset; a.timing = s.timing ? 1 : 0;
+    a.V = s.V; a.H = s.H; a.lo = s.lo; a.n = n; a.Nd = Nd; a.Nsd = s.Nsd; a.Nset = s.Nset; a.timing = s.timing ? 1 : 0;
     static const float exact_w = [] { const char* v = std::getenv("STRATA_LA_EXACT_W"); const float w = v != nullptr ? (float) std::atof(v) : 4.0f; return w > 0.0f ? w : 1.0f; }();   // (default 4 since 7 Nov: the weight v2 was trained with; =1 the old loss)
     a.exact_w = exact_w;
     cudaStream_t sd_s = s.side;
@@ -3089,7 +3141,7 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
         if (s.timing) la_b_mark_k<<<1, 1, 0, sd_s>>>(s.kst, s.kacc, k, end);
     };
     mark(0, 0);
-    la_b_rank_k<<<dim3(n, s.L), kLaE, 0, sd_s>>>(a);
+    la_b_rank_k<<<dim3(n, s.V), kLaE, 0, sd_s>>>(a);
     mark(0, 1);
     mark(1, 0);
     la_b_score_k<<<dim3(n, s.Nsd, kLaSlots), kLaE, 0, sd_s>>>(a);
@@ -3131,6 +3183,12 @@ static bool la_learn_read(LaLearn& s, std::vector<unsigned long long>& cnt, std:
            cudaMemcpy(lead.data(), s.lead, lead.size() * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
            cudaMemcpy(frozen.data(), s.frozen, frozen.size() * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
+// a visit's name in the stats lines: its layer, and its pass when the learner has a loop (more visits than layers)
+static std::string la_vis_name(const LaLearn& s, int v) {
+    std::string n = "layer " + std::to_string(s.vis_layer[(size_t) v]);
+    if (s.V != s.L) n += " pass " + std::to_string(s.vis_pass[(size_t) v]);
+    return n;
+}
 // the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
 static std::string la_report_inst(LaLearn& s, const char* name) {
     const std::string pre = std::string("strata serve: ") + name;
@@ -3149,7 +3207,7 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
         hit_p[dd] += (double) c[3];
         if (frozen[sd] && !s.logged[sd]) {   // the chosen r of each layer, logged once
             s.logged[sd] = 1;
-            out += pre + ": layer " + std::to_string(sd / s.Nd) + " d=" + std::to_string(s.dist[dd]) + " chose r=" +
+            out += pre + ": " + la_vis_name(s, sd / s.Nd) + " d=" + std::to_string(s.dist[dd]) + " chose r=" +
                    std::to_string(la_rank(L)) + " (" + std::to_string(c[15]) + " changes, " + std::to_string(c[2]) + " picks)\n";
         }
     }
@@ -3187,7 +3245,7 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
         } else {
             std::vector<int> per;
             for (int sd = 0; sd < s.Nsd; ++sd)
-                if (sd / s.Nd + s.dist[sd % s.Nd] < s.L && cd[sd].per > 0) per.push_back(cd[sd].per);
+                if (s.tgt_h[(size_t) sd] >= 0 && cd[sd].per > 0) per.push_back(cd[sd].per);
             std::sort(per.begin(), per.end());
             const int med = per.empty() ? 0 : per[per.size() / 2];
             out += pre + ": trained in " + std::to_string(nt) + " of " + std::to_string(s.win) + " windows";
@@ -3204,7 +3262,7 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
         if (n_rs == s.resets_seen[(size_t) sd]) continue;
         s.resets_seen[(size_t) sd] = n_rs;
         const unsigned long long* q = ri.data() + (size_t) sd * kLaSlots;
-        out += pre + ": layer " + std::to_string(sd / s.Nd) + " d=" + std::to_string(s.dist[sd % s.Nd]) +
+        out += pre + ": " + la_vis_name(s, sd / s.Nd) + " d=" + std::to_string(s.dist[sd % s.Nd]) +
                " reset (" + std::to_string(n_rs) + " so far): at " + std::to_string(q[0]) + " recent picks the plain router had " +
                std::to_string(q[1]) + " hits, the leader r=" + std::to_string(la_rank((int) q[3])) + " " + std::to_string(q[2]) + "\n";
     }
@@ -3263,9 +3321,19 @@ static bool la_save_inst(LaLearn& s, const char* path, std::string& msg) {
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) { msg = "cannot write " + tmp; return false; }
     // version 3: one word per (s,d) of kLaDist (kLaNd per layer): the leader's rank, | 256 when the (s,d) is frozen (its leader alone trains,
-    // every 4th window); version 2 had dists 1 and 2 only (la_learn_load maps it)
-    const uint32_t hdr[5] = {0x314C414Cu, 3u, (uint32_t) s.L, (uint32_t) s.H, (uint32_t) kLaE};
+    // every 4th window); version 2 had dists 1 and 2 only (la_learn_load maps it).  Version 4 (a loop: more visits than layers): after
+    // the header, the visit count and each visit's (layer, pass); the (s,d) words and data are then per visit, sd = visit * kLaNd + dd
+    const bool looped = s.V != s.L;
+    const uint32_t hdr[5] = {0x314C414Cu, looped ? 4u : 3u, (uint32_t) s.L, (uint32_t) s.H, (uint32_t) kLaE};
     bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1;
+    if (looped) {
+        const uint32_t nv = (uint32_t) s.V;
+        ok = ok && std::fwrite(&nv, sizeof nv, 1, f) == 1;
+        for (int v = 0; ok && v < s.V; ++v) {
+            const uint32_t lp[2] = {(uint32_t) s.vis_layer[(size_t) v], (uint32_t) s.vis_pass[(size_t) v]};
+            ok = std::fwrite(lp, sizeof lp, 1, f) == 1;
+        }
+    }
     for (int sd = 0; ok && sd < s.Nsd; ++sd) {
         const uint32_t r = (uint32_t) la_rank(lead[sd]) | (frozen[sd] ? 256u : 0u);
         ok = std::fwrite(&r, sizeof r, 1, f) == 1;
@@ -3299,22 +3367,47 @@ static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = "no file"; return false; }
     uint32_t hdr[5] = {0, 0, 0, 0, 0};
-    bool ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == 0x314C414Cu && (hdr[1] == 1u || hdr[1] == 2u || hdr[1] == 3u) &&
-              (int) hdr[2] == s.L && (int) hdr[3] == s.H && hdr[4] == (uint32_t) kLaE && (hdr[1] == 3u || s.Nd == kLaNd);
+    bool ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == 0x314C414Cu && (hdr[1] >= 1u && hdr[1] <= 4u) &&
+              (int) hdr[2] == s.L && (int) hdr[3] == s.H && hdr[4] == (uint32_t) kLaE && (hdr[1] >= 3u || s.Nd == kLaNd);
     if (!ok) { std::fclose(f); msg = "not a LAL1 file for this model"; return false; }
-    // the file's (s,d) list: version 3 has every dist of kLaDist; versions 1 and 2 had dists 1 and 2 only, which map onto the first two
-    // entries of kLaDist (dist 4 then starts from the plain router, not frozen)
-    const int file_nd = hdr[1] == 3u ? s.Nd : 2;
-    const int n_file = file_nd * s.L;
-    std::vector<int> rl((size_t) s.Nsd, 0), fzv((size_t) s.Nsd, 0), fsd((size_t) n_file, 0);
+    // the file's visits: versions 1 to 3 have one per layer (pass 0); version 4 lists them.  Each file visit goes to this learner's visit of
+    // the same layer and pass; a file visit this schedule does not have (-1) is read and dropped.
+    // The file's (s,d) list: versions 3 and 4 have every dist of kLaDist; versions 1 and 2 had dists 1 and 2 only, which map onto the first
+    // two entries of kLaDist (dist 4 then starts from the plain router, not frozen)
+    std::vector<int> fv_layer, fv_pass;
+    if (hdr[1] == 4u) {
+        uint32_t nv = 0;
+        ok = std::fread(&nv, sizeof nv, 1, f) == 1 && nv >= (uint32_t) s.L && nv <= (1u << 16);
+        for (uint32_t v = 0; ok && v < nv; ++v) {
+            uint32_t lp[2] = {0, 0};
+            ok = std::fread(lp, sizeof lp, 1, f) == 1 && lp[0] < (uint32_t) s.L;
+            fv_layer.push_back((int) lp[0]);
+            fv_pass.push_back((int) lp[1]);
+        }
+    } else {
+        for (int l = 0; l < s.L; ++l) { fv_layer.push_back(l); fv_pass.push_back(0); }
+    }
+    const int file_nd = hdr[1] >= 3u ? s.Nd : 2;
+    const int n_fv = (int) fv_layer.size();
+    const int n_file = file_nd * n_fv;
+    std::vector<int> fv_cur((size_t) n_fv, -1);
+    int n_skip = 0;
+    for (int fv = 0; fv < n_fv; ++fv) {
+        for (int v = 0; v < s.V && fv_cur[(size_t) fv] < 0; ++v)
+            if (s.vis_layer[(size_t) v] == fv_layer[(size_t) fv] && s.vis_pass[(size_t) v] == fv_pass[(size_t) fv]) fv_cur[(size_t) fv] = v;
+        if (fv_cur[(size_t) fv] < 0) n_skip += 1;
+    }
+    std::vector<int> fzv((size_t) s.Nsd, 0), fsd((size_t) n_file, -1), frl((size_t) n_file, 0);
     for (int fi = 0; ok && fi < n_file; ++fi) {
         uint32_t w = 0;
         ok = std::fread(&w, sizeof w, 1, f) == 1;
         const uint32_t r = w & 255u;
         ok = ok && (r == 0 || r == 4 || r == 8 || r == 16) && (w >> 9) == 0;
-        const int sd = (fi / file_nd) * s.Nd + fi % file_nd;
+        frl[(size_t) fi] = (int) r;
+        const int v = fv_cur[(size_t) (fi / file_nd)];
+        if (v < 0) continue;
+        const int sd = v * s.Nd + fi % file_nd;
         fsd[(size_t) fi] = sd;
-        rl[(size_t) sd] = (int) r;
         fzv[(size_t) sd] = (int) ((w >> 8) & 1u);
     }
     std::vector<float> hA[kLaSlots], hB[kLaSlots];
@@ -3327,14 +3420,15 @@ static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
     }
     std::vector<int> lead((size_t) s.Nsd, 0);
     for (int fi = 0; ok && fi < n_file; ++fi) {   // the data follow the words in the file's order
-        const int sd = fsd[(size_t) fi];
-        const int rL = rl[(size_t) sd];
+        const int rL = frl[(size_t) fi];
         if (rL == 0) continue;
         const int cL = rL == 4 ? 1 : (rL == 8 ? 2 : 3);
-        lead[(size_t) sd] = cL;
         std::vector<uint16_t> ra((size_t) rL * s.H), rb((size_t) kLaE * rL);
         ok = std::fread(ra.data(), sizeof(uint16_t), ra.size(), f) == ra.size() && std::fread(rb.data(), sizeof(uint16_t), rb.size(), f) == rb.size();
         if (!ok) break;
+        const int sd = fsd[(size_t) fi];
+        if (sd < 0) continue;
+        lead[(size_t) sd] = cL;
         std::vector<float> al(ra.size()), bl(rb.size());
         for (size_t i = 0; i < ra.size(); ++i) al[i] = __half2float(__ushort_as_half(ra[i]));
         for (size_t i = 0; i < rb.size(); ++i) bl[i] = __half2float(__ushort_as_half(rb[i]));
@@ -3386,6 +3480,7 @@ static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
     int nfrozen = 0;
     for (int v : fzv) nfrozen += v;
     msg = "loaded, " + std::to_string(nfrozen) + " of " + std::to_string(s.Nsd) + " frozen";
+    if (n_skip > 0) msg += ", " + std::to_string(n_skip) + " file visits not in this schedule";
     return true;
 }
 bool la_learn_load(const char* path, std::string& msg) {
@@ -3488,6 +3583,7 @@ bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
         return false;
     }
     s->dist[0] = 1;
+    la_default_pairs(*s);
     g_lam = s;
     return true;
 }
