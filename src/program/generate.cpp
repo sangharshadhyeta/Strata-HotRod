@@ -1190,7 +1190,7 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
-                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+                 "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json); 'own' = no file (zero-start low-rank entry/mixer and scalars; rank and chunk sized from the free VRAM, overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
@@ -1782,7 +1782,10 @@ static std::string chunk_learn_key(const Options& o) {
            // chunk is learned apart from the same machine's unlooped one
            (!o.loop_adapter.empty() && o.loop_passes != 1
                 ? "/loop" + std::to_string((long long) (o.loop_passes > 0 ? o.loop_passes : 2)) + "t" +
-                      std::to_string((long long) strata::kernels::prefill_loop_type())
+                      std::to_string((long long) strata::kernels::prefill_loop_type()) +
+                      // own mode (--loop-adapter own) has no 472 MiB adapter on the GPU, so its cache and loan differ from a file adapter's:
+                      // it learns its own chunk and never reads or overwrites the file adapter's line
+                      (o.loop_adapter == "own" ? "own" : "")
                 : std::string());
 }
 static bool chunk_learn_eligible(const Options& o) {
@@ -3731,6 +3734,7 @@ int main(int argc, char** argv) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
     }
+    strata::core::verify_set_loop_stop_ids(o.eos_ids);   // STRATA_LOOP_STOPP: the stop ids the requests end on (no effect when off)
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
         o.tokens = {248045};
         o.max_new = 1;
@@ -6090,6 +6094,11 @@ int main(int argc, char** argv) {
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
+            // THE HOST K/V GROW (KV streaming): the same family and the same off switches (--no-kv-grow, STRATA_KV_GROW=0),
+            // with its own STRATA_KV_HOST_GROW=0 because the VRAM switch means VRAM (off with streaming). A batch engine
+            // carves its slots' copies whole, as before.
+            const char* hv = std::getenv("STRATA_KV_HOST_GROW");
+            strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0') && o.batch == 0);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -6099,11 +6108,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (strata::core::qsa_kv_host_grow())
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM now (the host copy grows with the context, to %.2f GiB at the "
+                                     "full context)\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                             (double) strata::core::qsa_kv_host_reserved_bytes() / 1073741824.0);
+            else
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -8827,6 +8845,48 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
+    };
+    // ---- THE HOST K/V GROW (KV streaming; layer.cpp's qsa_kv_host_*).  The pinned RAM copy of every streamed QSA state (the
+    // main layers, the drafter's ring, the loop's extra slots alike) covers the cells the requests have reached, and grows
+    // with them.  Called where kvg_ensure is, with the same cell count, before anything reads or writes those cells.
+    // Growth takes RAM: the RAM tier gives its coldest places back first, as the serve guard does.  When the RAM cannot be
+    // had the request fails, as a VRAM grow does.  Pinned copies are never unpinned (as the full copy never was).
+    int64_t kvh_cells = 0;    // the cells the copies were last ensured for
+    int64_t kvh_gib = 0;      // the last whole GiB of pinned copy printed
+    int64_t kvh_grows = 0;    // growth steps that pinned something
+    uint64_t kvh_given = 0;   // RAM the RAM tier gave back for them
+    auto kvh_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        if (cells <= kvh_cells || !strata::core::qsa_kv_host_grow()) return true;
+        const uint64_t need = strata::core::qsa_kv_host_need(cells);
+        if (need == 0) { kvh_cells = cells; return true; }
+        quiesce();
+        const uint64_t floor_b = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
+        const uint64_t margin = strata::prefill::Prefill::ram_margin_bytes();
+        auto mem = strata::core::sample_host_memory();
+        if (mem && src.can_give_back() && mem->available < floor_b + need + margin) {
+            const uint64_t got = src.give_back_ram(floor_b + need + margin - mem->available, drive.d.usage);
+            kvh_given += got;
+            mem = strata::core::sample_host_memory();
+        }
+        if (!mem || !strata::core::conversation_memory_admit(mem->available, need, floor_b)) {
+            std::fprintf(stderr, "strata: the K/V host copy cannot grow to %lld cells: it needs %.2f GiB of RAM, %.2f GiB "
+                                 "available above the %.2f GiB memory floor\n", (long long) cells, (double) need / 1073741824.0,
+                         mem && mem->available > floor_b ? (double) (mem->available - floor_b) / 1073741824.0 : 0.0,
+                         (double) floor_b / 1073741824.0);
+            return false;
+        }
+        if (!strata::core::qsa_kv_host_pin(cells)) return false;
+        kvh_cells = cells;
+        ++kvh_grows;
+        const double gib = (double) strata::core::qsa_kv_host_bytes() / 1073741824.0;
+        if ((int64_t) gib > kvh_gib) {   // one line per whole GiB pinned, never one per chunk
+            kvh_gib = (int64_t) gib;
+            std::fprintf(stderr, "strata generate: K/V host copy: %lld cells, %.2f of %.2f GiB pinned (%.2f GiB given back by "
+                                 "the RAM tier so far)\n", (long long) cells, gib,
+                         (double) strata::core::qsa_kv_host_reserved_bytes() / 1073741824.0,
+                         (double) kvh_given / 1073741824.0);
+        }
+        return true;
     };
     // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
@@ -14490,6 +14550,11 @@ int main(int argc, char** argv) {
                         refuse(err);
                         continue;
                     }
+                    // the host copy of a streamed state (KV streaming) is pinned as far as the file's cells, first
+                    if (!kvh_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                        refuse("the K/V host copy cannot grow to the saved conversation: no RAM is free", strata::core::SessionError::memory);
+                        continue;
+                    }
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
@@ -14828,6 +14893,12 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             auto kv_quiesce = adapt_quiesce;
+            // the host copy (KV streaming): this prompt's cells are pinned before the prompt path writes them
+            if (!kvh_ensure(n + 256, kv_quiesce)) {
+                std::printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free\n");
+                std::fflush(stdout);
+                return 1;
+            }
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
@@ -15117,6 +15188,11 @@ int main(int argc, char** argv) {
                                  slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                 }
+            }
+            // the host copy (KV streaming) first: a parked conversation is restored whole, and it may be longer than this prompt
+            if (incoming && !kvh_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
+                std::printf("ERR the K/V host copy cannot grow to the parked conversation: no RAM is free\n");
+                return 1;
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
@@ -17958,6 +18034,11 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                // the host copy (KV streaming): the window's cells and the drafter's beyond them, pinned before the window writes them
+                if (!kvh_ensure(p + T + 64, adapt_quiesce)) {
+                    std::printf("ERR the K/V host copy cannot grow: no RAM is free\n");
+                    return 1;
+                }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
@@ -19115,6 +19196,7 @@ int main(int argc, char** argv) {
                 // the elastic K/V first: its hot experts move into slots of the loan, which are refilled after it
                 kvg_started = true;
                 kvg_start(first);
+                if (!kvh_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;   // the host copy (KV streaming)
                 if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= first) {
@@ -19167,6 +19249,7 @@ int main(int argc, char** argv) {
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
             kvg_start(xcache.slots());
+            if (!kvh_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;   // the host copy (KV streaming)
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
@@ -19222,6 +19305,7 @@ int main(int argc, char** argv) {
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
         kvg_started = true;
         kvg_start(xcache.slots());
+        if (!kvh_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;   // the host copy (KV streaming)
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
     }
     for (int64_t pos = pos_start;; ++pos) {
@@ -20200,6 +20284,11 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
                         "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
+        if (strata::core::qsa_kv_host_grow())
+            std::printf("%-24s %.2f of %.2f GiB pinned, %lld growth steps, %.2f GiB given back by the RAM tier\n",
+                        "  host K/V", (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                        (double) strata::core::qsa_kv_host_reserved_bytes() / 1073741824.0, (long long) kvh_grows,
+                        (double) kvh_given / 1073741824.0);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;
             std::printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",

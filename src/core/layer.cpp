@@ -42,6 +42,7 @@
 #include <limits>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <memory>
 #include <vector>
@@ -567,6 +568,107 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 #endif
 }
 
+// ---- the host K/V grow (KV streaming; --kv-grow, STRATA_KV_HOST_GROW).  A streamed state's pinned copy is one VIRTUAL
+// range for the whole context, carved exactly as the full copy is (the same pointers, the same identity layout); only
+// the chunks the cells reached are registered (pinned, device-mapped), and more are pinned as the context grows.  ONE
+// rule for every QSA state: the main layers, the drafter's ring and the loop's extra slots all come through
+// qsa_state_init, so they grow alike.  A chunk is kHostChunkBlocks blocks of K/V (1,024 cells): the unit of pinning,
+// rounded to the page.  Pinned stays pinned until exit, as the full copy always was (nothing shrinks).
+constexpr int64_t kHostChunkBlocks = 256;
+bool g_kv_host_grow = false;
+uint64_t g_kv_host_reserved = 0;   // bytes of the virtual ranges: what the copies would pin at the full context
+struct HostPool {
+    uint8_t* base = nullptr;               // the reserved range (page aligned, MAP_NORESERVE)
+    uint64_t reserved = 0;                 // its size: a whole number of chunks
+    uint64_t chunk = 0;                    // bytes per chunk (a whole number of pages)
+    int64_t n_blocks = 0, page_size = 0;   // the context's pages; cells per page
+    int64_t blocks = 0;                    // blocks the pinned chunks cover
+    std::vector<uint64_t> off, per_block;  // each array of the carve: its offset in the range, bytes per block
+    std::vector<char> pinned;              // per chunk
+};
+std::vector<std::unique_ptr<HostPool>> g_host_pools;
+
+int64_t host_blocks(const HostPool& p, int64_t cells) {
+    return std::min<int64_t>(p.n_blocks, std::max<int64_t>(0, (cells + p.page_size - 1) / p.page_size));
+}
+/// The chunks `blocks` blocks of every array reach that are not pinned yet.
+std::vector<uint64_t> host_missing(const HostPool& p, int64_t blocks) {
+    std::vector<char> want(p.pinned.size(), 0);
+    for (size_t a = 0; a < p.off.size(); ++a) {
+        const uint64_t lo = p.off[a], hi = p.off[a] + (uint64_t) blocks * p.per_block[a];
+        if (hi <= lo) continue;
+        for (uint64_t c = lo / p.chunk; c <= (hi - 1) / p.chunk; ++c) want[(size_t) c] = 1;
+    }
+    std::vector<uint64_t> out;
+    for (size_t c = 0; c < want.size(); ++c)
+        if (want[c] && !p.pinned[c]) out.push_back(c);
+    return out;
+}
+/// Pins chunk `c`: false when the driver refuses it, or maps it at another address (the carve's pointers are the host
+/// pointers, so the device pointer of the chunk must be the same; a driver without UVA would read garbage).
+bool host_pin(HostPool& p, uint64_t c) {
+    uint8_t* h = p.base + c * p.chunk;
+    if (cudaHostRegister(h, (size_t) p.chunk, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void* d = nullptr;
+    if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess || d != (void*) h) {
+        (void) cudaGetLastError();
+        (void) cudaHostUnregister(h);
+        return false;
+    }
+    p.pinned[(size_t) c] = 1;
+    g_kv_host_bytes += p.chunk;
+    return true;
+}
+/// Reserves the carve of one streamed state (`per`: bytes per block of each array, in the carve's order) and pins its
+/// first chunk.  nullptr when the grow is off or the driver will not pin the chunk at its own address: the caller
+/// then takes today's full copy (kv_host_alloc).  `off` receives each array's offset.
+HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_t page_size, std::vector<uint64_t>& off) {
+#ifdef _WIN32
+    (void) per; (void) pages; (void) page_size; (void) off;
+    return nullptr;
+#else
+    static bool said = false;
+    const long sz = sysconf(_SC_PAGESIZE);
+    const uint64_t page = sz > 0 ? (uint64_t) sz : 4096;
+    uint64_t block = 0;
+    for (const uint64_t b : per) block += b;
+    const uint64_t chunk = std::max<uint64_t>(page, (uint64_t) kHostChunkBlocks * block + page - 1) / page * page;
+    off.clear();
+    uint64_t used = 0;
+    for (const uint64_t b : per) {   // the Cursor's arithmetic (align_up16), so the carve lands where it always did
+        off.push_back(used);
+        used = align_up16(used + (uint64_t) pages * b);
+    }
+    const uint64_t reserved = (used + chunk - 1) / chunk * chunk;
+    void* m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    auto p = std::make_unique<HostPool>();
+    p->base = (uint8_t*) m;
+    p->reserved = reserved;
+    p->chunk = chunk;
+    p->n_blocks = pages;
+    p->page_size = page_size;
+    p->per_block = per;
+    p->off = off;
+    p->pinned.assign((size_t) (reserved / chunk), 0);
+    if (!host_pin(*p, 0)) {
+        munmap(m, (size_t) reserved);
+        if (!said) {
+            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned whole at start (the driver does not pin a "
+                                 "registered range at its own address: no growth)\n");
+            said = true;
+        }
+        return nullptr;
+    }
+    g_kv_host_reserved += reserved;
+    g_host_pools.push_back(std::move(p));
+    return g_host_pools.back().get();
+#endif
+}
+
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
@@ -716,6 +818,46 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+void qsa_set_kv_host_grow(bool enabled) {
+#ifdef _WIN32
+    g_kv_host_grow = false;
+#else
+    // WSL2 (/dev/dxg) keeps today's full copy: its registration path is the one the driver caps
+    g_kv_host_grow = enabled && !std::filesystem::exists("/dev/dxg");
+#endif
+}
+bool qsa_kv_host_grow() { return g_kv_host_grow && !g_host_pools.empty(); }
+uint64_t qsa_kv_host_reserved_bytes() { return g_kv_host_reserved; }
+uint64_t qsa_kv_host_need(int64_t cells) {
+    uint64_t n = 0;
+    for (const auto& p : g_host_pools) n += (uint64_t) host_missing(*p, host_blocks(*p, cells)).size() * p->chunk;
+    return n;
+}
+bool qsa_kv_host_pin(int64_t cells) {
+    // every streamed state alike: the chunks of this call are unpinned again if a later one is refused, so the copies
+    // are either all grown to `cells` or as they were
+    std::vector<std::pair<HostPool*, uint64_t>> done;
+    for (const auto& up : g_host_pools) {
+        HostPool& p = *up;
+        const int64_t want = host_blocks(p, cells);
+        if (want <= p.blocks) continue;
+        for (const uint64_t c : host_missing(p, want)) {
+            if (!host_pin(p, c)) {
+                for (auto it = done.rbegin(); it != done.rend(); ++it) {
+                    (void) cudaHostUnregister(it->first->base + it->second * it->first->chunk);
+                    it->first->pinned[(size_t) it->second] = 0;
+                    g_kv_host_bytes -= it->first->chunk;
+                }
+                std::fprintf(stderr, "strata: KV streaming: the host copy could not pin more RAM for %lld cells "
+                                     "(the driver refused a chunk); nothing was pinned for it\n", (long long) cells);
+                return false;
+            }
+            done.emplace_back(&p, c);
+        }
+    }
+    for (const auto& up : g_host_pools) up->blocks = std::max(up->blocks, host_blocks(*up, cells));
+    return true;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -851,9 +993,23 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // the arrays of the carve, bytes per block, in the carve's order (the same arithmetic as the elastic K/V's)
+        const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
+        const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        std::vector<uint64_t> per;
+        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
+        else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
+        else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
+        else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
+        // THE HOST K/V GROW (see host_pool_open): the same carve, in a range reserved for the whole context, of which only
+        // the first chunk is pinned now; nullptr: the full copy as before
+        std::vector<uint64_t> hoff;
+        HostPool* hp = g_kv_host_grow ? host_pool_open(per, pages, s.page_size, hoff) : nullptr;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
+        if (hp != nullptr) {
+            h = d = hp->base;   // the chunks are pinned at their own addresses (host_pin checks it): device == host
+        } else if ((h = kv_host_alloc(bytes)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
@@ -862,7 +1018,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                  (double) g_kv_host_bytes / 1073741824.0);
             return 0;
         }
-        g_kv_host_bytes += bytes;
+        if (hp == nullptr) {   // the full copy: pinned now, all of it
+            g_kv_host_bytes += bytes;
+            g_kv_host_reserved += bytes;
+        }
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -879,6 +1038,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+        }
+        if (hp != nullptr) {   // the carve must have put each array where the reserved range says it is
+            const void* got[4] = {nullptr, nullptr, nullptr, nullptr};
+            if (st.kv_hybrid) { got[0] = st.host.k_q; got[1] = st.host.k_scale; got[2] = st.host.v_q4; }
+            else if (st.kv_q4) { got[0] = st.host.k_q4; got[1] = st.host.v_q4; }
+            else if (st.kv_int8) { got[0] = st.host.k_q; got[1] = st.host.v_q; got[2] = st.host.k_scale; got[3] = st.host.v_scale; }
+            else { got[0] = st.host.k_pool; got[1] = st.host.v_pool; }
+            for (size_t a = 0; a < per.size(); ++a)
+                if (got[a] != (const void*) (d + hoff[a])) {
+                    std::fprintf(stderr, "strata: KV streaming: the host copy's arrays do not match its reserved range\n");
+                    return 0;
+                }
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its

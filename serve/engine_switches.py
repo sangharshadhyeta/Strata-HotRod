@@ -61,6 +61,9 @@ ROWS = [
      "Card memory for the conversation grows as it grows; the rest holds experts.", flags("--kv-grow", "--no-kv-grow")),
     ("STRATA_KV_GROW_INIT", "Starting conversation memory", "number", 16384.0, "Tokens of room mapped at the start.",
      num(1, True)),
+    ("STRATA_KV_HOST_GROW", "Conversation RAM grows as it grows", "toggle", True,
+     "Pinned RAM for a streamed conversation grows with its length; the rest of the RAM holds experts. Follows --kv-grow.",
+     env_on_off()),
     ("--expert-cache", "Experts kept on the card", "number", None, "How many experts stay in card memory.", num(0, True)),
     ("--mmap-experts", "Read experts from the file", "toggle", False, "Read experts in place from the model file.",
      flags("--mmap-experts")),
@@ -130,6 +133,10 @@ ROWS = [
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
+    ("STRATA_LOOP_SKIP", "Pass 2 skip", "words", "off",
+     "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
+     "pass's change is. Applies only when a loop adapter is loaded.",
+     words("measure")),
     # serving
     ("--prompt-cache", "Conversations remembered", "number", 6.0, "Checkpoints kept so a repeated start is not re-read.",
      num(0, True)),

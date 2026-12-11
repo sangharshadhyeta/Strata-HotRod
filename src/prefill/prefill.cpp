@@ -1722,7 +1722,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (strata::kernels::loop_adapter().loaded()) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
-        m.R_m0 = o.take<float>(T * D, ok);
+        // R_m0 is written and read only by the contrastive-decoding mix (cd_omega != 0): without it the buffer is not taken, so its
+        // 40 KB a token stays in the chunk's budget (own mode, and a file adapter with cd off, lose nothing)
+        m.R_m0 = strata::kernels::loop_adapter().cd_omega != 0.0f ? o.take<float>(T * D, ok) : nullptr;
     } else {
         m.R_anchor = m.R_mprev = m.R_m0 = nullptr;
     }
@@ -2562,12 +2564,12 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); if (strata::kernels::loop_adapter().cd_omega != 0.0f) f(T * D); }   // R_anchor, R_mprev, (R_m0 only with cd)
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); }
+        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); if (strata::kernels::loop_adapter().cd_omega != 0.0f) f(T * D); }   // R_anchor, R_mprev, (R_m0 only with cd)
         f(T * D);
     }
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);

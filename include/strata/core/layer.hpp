@@ -304,8 +304,22 @@ int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
-/// Pinned host bytes the streamed states hold (their host copies).
+/// Pinned host bytes the streamed states hold (their host copies): with the host grow, the chunks pinned so far.
 uint64_t qsa_kv_host_bytes();
+/// THE HOST K/V GROW (KV streaming; --kv-grow, STRATA_KV_HOST_GROW): each streamed state's host copy is reserved for the
+/// whole context but pinned only as far as the cells the requests reach (in chunks of 1,024 cells), and grows with
+/// them.  Every streamed state (main layers, the drafter's ring, the loop's extra slots) grows by the same rule.  Set
+/// before the session is initialized.  Off, and on WSL2 and Windows: the full copy is pinned at start, as before.
+/// Pinned stays pinned until exit.
+void qsa_set_kv_host_grow(bool enabled);
+bool qsa_kv_host_grow();
+/// The whole copies' size (what they pin at the full context), for the log line.
+uint64_t qsa_kv_host_reserved_bytes();
+/// Bytes more the chunks of `cells` cells need pinned, in all the streamed states (0: they are pinned already).
+uint64_t qsa_kv_host_need(int64_t cells);
+/// Pins those chunks in every streamed state, all or nothing.  Call before anything reads or writes the cells.
+/// false: the driver refused a chunk (the copies are as they were).
+bool qsa_kv_host_pin(int64_t cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

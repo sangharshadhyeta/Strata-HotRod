@@ -1,0 +1,246 @@
+# Own-mode loop learner: design note
+
+Status: design only. No source changed, nothing built or run.
+
+Scope: the learner for `--loop-adapter own` (no file; a few learned parameters per extra pass, identity at start,
+learned live while serving). The adapter's kernels are being restored by another agent; this note fixes the update
+rule, the signals and their cost, the stages, and the held-out check.
+
+Line numbers are HEAD `73c08d468` (checked with `git grep <commit>`). The worktree has uncommitted edits from the
+restore agent (verify.cpp, generate.cpp, loop_adapter.hpp/.cu, native_router.cu) that move lines. The own-mode history
+is commit `d739c512b` and its revert `f4d154152`.
+
+Estimates are marked "est." Nothing in this note has been measured on this machine.
+
+## 0. The loop as the learner sees it
+
+- Schedule (loop_adapter.cu:1026, extra passes at :1071, coda at :1089-1095): prelude and core pass 0 on layers 0-31,
+  then extra core passes p = 1..T-1 over layers 16-31, then the coda, layers 32-47, on the output of the last pass.
+  The coda layers use base state slots (`base_gdn`, `base_qsa`, loop_adapter.cu:1094-1095), the same slots the live
+  stream writes.
+- The workspace entry runs before core step 0 of each extra pass (verify.cpp:3041, reads `R_anchor_` and `R_mprev_`).
+  The cross-pass mixer runs before every core step (verify.cpp:3045). Prompt reads call the same two kernels
+  (prefill.cpp:3828, 3832), so the own parameters also change prompt KV.
+- `R_mprev_` is written at the end of every pass (verify.cpp:4531-4545). Pass 1's entry reads it while it still holds
+  m0 (the pass-0 end residual). After pass 1 it holds m1 and m0 is gone. `R_m0_` exists (verify.cpp:2383) but is
+  filled only when `cd_omega != 0` (verify.cpp:4539-4541).
+- The head runs once per window on the last pass's output (verify.cpp:4548). Its logits buffer is `head_logits_`
+  (verify.cpp:2419); the vocabulary is `output.weight` ne1 (verify.cpp:2259). docs/INTEL.md:499 gives the head as
+  2560 x 248320.
+- Loop type: `loop_type()` (verify.cpp:9059; the type table is loop_adapter.hpp:186-192). `loop_keeps()` is types
+  4, 6, 7 (loop_adapter.hpp:232). `prefill_loop_type()` maps 6 to 2 and 7 to 5 (verify.cpp:9076-9089), so the default
+  prompt read keeps no pass-1 record.
+
+Three consequences drive the design:
+
+1. Any "without the extra pass" reference is coda(m0) followed by the head. Nothing computes pass-0 logits today.
+   The coda is 16 layers and it is not cheap.
+2. A coda reference writes the coda's recurrent GDN state and KV rows. The schedule gives the coda only base slots,
+   so the reference needs a snapshot and restore, or scratch slots. The size of that state is not known from the code.
+3. A stand-in error target (pass-1 real output) exists only for types 4, 6, 7, because only those keep the pass-1
+   record (loop_adapter.hpp:232, reuse save at loop_adapter.hpp:270, fp16).
+
+## 1. Existing learners and the pattern to reuse
+
+| learner | what it measures and how it decides | persistence | where |
+|---|---|---|---|
+| Prompt chunk learner | Times real prompt reads (no extra work). Two points: reference chunk, then a candidate. Settles when the cost is within eps (default 0.05). | Key includes the loop passes and prefill type (generate.cpp:1761, :1784). Whole-or-nothing via tmp + rename (generate.cpp:1823-1842). | generate.cpp:1711-1931 |
+| Stand-in learner | Per-pair decayed least squares (decay 0.98), prior from parent groups, ready at 32 samples, 4096 pairs per layer. Its sample needs the exact successor, which comes from the flip re-check (generate.cpp:18019-18026). Off without the re-check (generate.cpp:13957). | standin-learn-<hex>.bin, saved at request end (generate.cpp:13970, :18949). | verify.cpp:1636 (settle), :1675 (sums), :1771 (save); standin_pool.hpp:19-23 |
+| Subfit learner | Ridge on features, every 4th sample held out, fit at 0.20 gain and revoked below 0.10, decided at request end. The only learner here with a held-out check computed from stored samples. | subfit-learn-<hex>.bin, tmp + rename (subfit_learn.cpp:662). | subfit_learn.hpp:1-20, :44-47 |
+| Look-ahead learner | Wilson and Newcombe 90% bounds, freeze and cadence. | predictor-<hex>.bin, saved at most every 2 min (generate.cpp:18930-18936). | la_cadence.hpp:1-12 |
+| Online tuner | Interleaved A B blocks of decode windows, paired t-test, a guard run, settled cadence of about 1.5% of windows. | online-tune.txt (generate.cpp:11184, :11208). | online_tuner.hpp:1-30 |
+| Paired test | `Rule` (min pairs, cap, delta, z) and `decide` (Move, Keep, Continue), with a quality veto. | none (a routine). | paired_test.hpp:31, :38, :95; used at verify.cpp:6988 |
+| Re-check gate | Wilson bounds; threshold mover needs kMoveRows = 2000 moved rows. | with the model fingerprint. | recheck_gate.hpp:33, :344-351 |
+
+The file key for all of them is the model fingerprint from `session_identity` (generate.cpp:10349, used at :13872),
+with the file placed beside the stand-in tuning file (`standin_tune_path`, generate.cpp:1705).
+
+Pattern to reuse:
+
+- Decide with `paired::decide` (paired_test.hpp:95) on interleaved windows, as the online tuner does.
+- Hold out every fourth item, as the subfit learner does (subfit_learn.hpp:44).
+- Key the state by fingerprint and loop configuration, write tmp + rename, load at serve start, start settled.
+
+No new mechanism is needed. The own-mode state is a few dozen floats.
+
+## 2. Signals and what each costs
+
+Costs are per decode window. "est." means an estimate from the code, not a measurement.
+
+| signal | what it is | source | extra device work | cost |
+|---|---|---|---|---|
+| (a) stand-in error | Relative error between a stand-in expert's output and the pass-1 real output, on reused real picks. Objective of the learner. Defined for types 4, 6, 7. | pass-1 real output: fp16 record (loop_adapter.hpp:270). Count of reused picks: cnt[3] (loop_adapter.hpp:259). | One stand-in expert FFN per reused pick, resident weights, plus a reduction. The reverted code did this (d739c512b, verify.cpp `loop_suberr_pick/plan`). | N_reuse x expert weight bytes / VRAM bandwidth. Expert size not read here. |
+| (b) stop probability, loop vs stock | p_stop at the same position with and without the extra pass. Strong guard. | loop-on: `head_logits_` (free). Reference: needs coda(m0) + head. | Reference: 16 coda layers + head + state snapshot. | Loop-on part: one softmax sum over 248320 logits per row (about 1 MB read per row, est. microseconds). Reference: a T=2 window is 64 layer evaluations (16 + 16 + 16 + 16), so the reference adds about 25% to that window, plus the head read: 2560 x 248320 weights at 4 to 8 bits is 0.36-0.68 GB, est. 1-2 ms per read at 360 GB/s if VRAM-resident. |
+| (c) draft acceptance | MTP drafts accepted of proposed. Mild guard. | `Controller::observe` (controller.cpp:57), called at generate.cpp:18225. | none | free |
+| (d) latent step norm | ||m1 - m0|| / ||m1||. | m0 is copied at the pass-1 entry (verify.cpp:3041 reads it then). Needs a side buffer; R_m0_ (verify.cpp:2383) is the natural one. | copy of 40 KB per token (hc 4 x n_embd 2560 x fp32) plus one reduction | est. tens of microseconds per window, mostly launch cost. Must check it does not break the window graph. |
+| (e) accepted-token margin, pass 2 vs pass 1 | Logit margin of the accepted token in pass 2 minus the same in pass 1. | pass 2: `head_logits_` (free). Pass 1: coda(m0) + head, the same reference as (b). | same as (b) | The task text says "one output-head evaluation". That understates it: the coda must run first. |
+
+Shared cost: (b) and (e) share one reference, coda(m0) + head, run only on sampled windows. For a window sampled at
+rate r, the amortized cost is r x 25% (T=2) plus the head read. At r = 1/64 that is est. 0.4% of decode time.
+
+Note on (a): the reverted code computed the stand-in shadow for every reused pick in every window, so its cost is
+the full per-window cost in (a). The learner can run (a) only in trial windows and sample it otherwise.
+
+## 3. Candidate update rules
+
+No backprop, no exact-expert reference. All three are assessed against the same live signals.
+
+### Rule A: paired ladder on the entry gate (recommended for C1)
+
+- Parameter: one gate g_p per extra pass (T-1 scalars; one scalar for the default T=2).
+- Update: round robin over the gates. The candidate is g' = g +/- delta, with delta set by the RMS bound in section 6.
+  The change is kept only if `paired::decide` returns Move (z = 2, paired_test.hpp:95) on fresh windows, and no guard trips.
+- Signal: (a) per window, relative error e_w = sqrt(sum diff^2 / sum real^2) over that window's reused picks, as the
+  reverted SUBERR sums were defined. Paired difference d = ln(e_cand / e_base) per pair. Guards: (b), (c), (d).
+- Step bound: |delta g| x RMS(anchor - m_prev) <= eps x RMS(m_prev). eps is a flag (proposal 0.05, to measure).
+- Cost per window: (a) only. No extra core pass. The stand-in GEMVs are priced in section 2. The reference for the
+  guards runs on trial windows and at 1/64 in the settled state.
+- Settle (est.): the pairs needed are about (2.8 x sigma_d / delta)^2 for 80% power at 97.5% one-sided. With sigma_d
+  = 0.05 and delta = 0.02 that is about 49 pairs, or about 100 windows, per candidate. Two candidates per gate.
+  sigma_d is unknown. The first trial windows measure it.
+- Failure modes: (1) changing g changes the pass-2 router picks, so the reused set and N_reuse change between A and B
+  windows. Normalize by reused count and report the counts with the result. (2) The error may not be monotone in g
+  (a flat line, or a two-sided curve). (3) Drift in the prompt mix between trial windows.
+
+### Rule B: SPSA over alternating windows (not recommended first)
+
+- Parameter: the mixer scalars and, later, the low-rank entry.
+- Update: draw a random sign vector Delta (+/-1 per coordinate). Serve window k at theta + c Delta, window k+1 at
+  theta - c Delta. Then theta <- theta - eta (f+ - f-) / (2c) Delta, with the RMS bound on each step.
+- Signal: (a) on the two windows. Cost: no extra compute (both windows are served anyway). Exposure: half the traffic
+  runs at a perturbed theta, with a small c.
+- Settle (est.): SPSA's gradient noise grows with the number of coordinates. For 32 mixer scalars, est. thousands of
+  windows. Unlike Rule A, it cannot tell which coordinate moved the error.
+- Failure modes: the two windows have different content, and nothing cancels that noise except the number of
+  iterations. The step size c is the trade-off between exposure and noise. It cannot scale to the low-rank entry
+  (about r x 10240 parameters per pass).
+- Not usable as a same-window comparison: a same-window probe needs the layers after the gate run again (a second core
+  pass plus the coda). That is one extra pass per probe, which breaks the zero-overhead rule.
+
+### Rule C: closed-form ridge on a surrogate target (C2 and C3 only; needs the owner's decision)
+
+- Surrogate target: the pass-1 residual at each core step (m1_i). Regressors for the mixer at step i are [x_i, m_prev_i - x_i],
+  and the target is R1_i - x_i. The mixer is then a 2 x 2 solve per step.
+- Cost: a per-step copy of the pass-1 residual (40 KB per token per step, est. 0.65 MB per token for 16 steps) and a
+  Gram accumulation of about 4 x 10240 MACs per token per step (est., negligible). Memory is the larger cost.
+- Caveat: this aims pass 2's state at pass 1's state. It is not the owner's objective (stand-in error). Using it changes
+  what the learner optimizes. The owner must approve that. Live A/B on stand-in error still decides.
+- Held-out check: free, from the stored samples (every fourth window held out).
+- Failure modes: pass 1 is not a target the loop must reach. Rank r against a 10240-wide target may overfit without a
+  ridge term.
+
+### Rejected
+
+- Direct ridge on stand-in error. The entry is affine in g (R = m_prev + g D), but the stand-in output is not. A linear
+  fit needs the Jacobian through the expert, which costs extra work. The existing subfit ridge learns stand-in
+  corrections, not loop gates, so it does not apply.
+- Same-window loop-on vs loop-off comparison with SPSA or finite differences. Each probe is an extra pass.
+
+## 4. Recommended rule and staged plan
+
+Recommended: Rule A for the entry gate (C1). Rule A's coordinate ladder can extend to the mixer scalars at the window
+boundary (the task's "mixer at the window's boundary layers": core step 0 and the last core step, 4 scalars per pass).
+Rule B is not needed first. Rule C only after the owner approves its surrogate.
+
+Stage C1: entry gates only (T-1 scalars), types 4, 6, 7 only.
+- Accept the stage if: on a trial, the held-out relative stand-in error improves with `paired::decide` returning Move;
+  the guards (section 5) do not trip; and the same gain shows on a second trial.
+- Stop the work if: no candidate reaches Move within the cap on three consecutive sweeps; or the best gain is under the
+  minimum effect (proposal 1%), which means the own mode has no measured effect for that type; or a strong guard trip
+  occurs more than once in a session (rollback each time).
+
+Stage C2: low-rank entry, rank r, with the Rule C surrogate (owner approval first).
+- Accept if: the held-out stand-in error beats C1 alone on the same test.
+- Stop if: ranks 1 to 4 do not beat C1.
+
+Stage C3: mixer scalars at the boundary steps, with the Rule A ladder.
+- Accept if: the ladder adds a gain over C1 on the held-out test.
+- Stop if: no candidate passes after one full sweep.
+
+Types 1, 2, 3, 5 have no stand-in target in this design (type 1 has no stand-ins; type 2 and 5 keep no pass-1
+record; type 3 has its reference in the other direction). For these the learner stays at identity and prints that at
+start. Nothing in the learner hard-codes type 6.
+
+## 5. The held-out check, from live traffic, without extra compute
+
+1. A trial runs incumbent and candidate on alternating decode windows (A B A B), as in the online tuner.
+2. The candidate is proposed from windows before the trial began (the training set). The accept decision uses only the
+   trial's windows, which were not used to propose it.
+3. Within the trial, windows with index mod 4 == 3 form a held-out subset, as in subfit (kHoldEvery = 4). A change is
+   kept only if the held-out pairs also agree in sign at 90% one-sided.
+4. Guard windows: the reference (coda(m0) + head) runs on every trial window, A and B. In the settled state it runs on
+   1 window in 64.
+5. Whole or nothing: the candidate is written to the device between windows and kept only at the trial's end. On a
+   guard trip the last kept vector is written back (a device write between windows, no rebuild, since the kernels read
+   the scalars from memory; the reverted kernels do this at d739c512b, loop_adapter.cu `own_entry_kernel`).
+
+Guards and their thresholds (proposals; each to be measured on the first trial windows):
+
+- Strong, (b): trip when loop-on p_stop is at least 2x the reference and at least 1e-3 above it, or when loop-on p_stop
+  is at least 0.5 where the reference is below 0.05. A reference window is rare: the stop event happens once per turn.
+- Mild, (c): trip when the held-out acceptance drop is more than 2 points at a 90% bound. The user's noise figure is 1
+  to 2 points.
+- Step norm, (d): trip when the ratio exceeds 2x its running median under the kept vector.
+- On a trip: restore the kept vector and hold the learner off for a cooldown (proposal 500 windows).
+
+## 6. Safety rules
+
+- Identity at start: all zero. The entry gives R = m_prev and the mixer gives R = x. This is the plain loop with no
+  anchor and no mixing, not the stock 48-layer model. The stop guard compares against the stock reference (the coda on
+  m0), not against theta = 0.
+- Step bound for the entry gate: |delta g| x RMS(D) <= eps x RMS(m_prev), with D = anchor - m_prev.
+- Step bound for the mixer: |delta dk| x RMS(x) + |delta mp| x RMS(m_prev - x) <= eps x RMS(R). Both RMS values are
+  reductions over the current window; the kept vector's RMS can be cached per window.
+- Persistence: file `loop-own-<hex>.txt` beside the stand-in tuning file (generate.cpp:1705). Key: the model fingerprint
+  (generate.cpp:10349), plus the loop type, the passes, the core range and cd_omega. The chunk key already includes the
+  passes and type (generate.cpp:1784), so this follows it. Format: text, one line per key, like prefill-chunk.txt.
+  Save only on a kept change, with tmp + rename (pattern: verify.cpp:1787). Load at serve start, next to where the
+  stand-in and look-ahead files are loaded (generate.cpp:13921-13976). Start settled and re-check slowly (online_tuner.hpp
+  header).
+- Prompt reads: the prompt path uses the same kernels (prefill.cpp:3828). Apply changes only between requests, and keep
+  prompt reads on the kept vector. Prompt reads are not learning samples.
+- Multi-GPU layer split: `loop_adapter_replicate` (loop_adapter.cu:994) copies the adapter to other devices. Learned
+  values must go to every replica, and a replica created later must start from the kept vector, not from zero.
+
+## 7. What could not be determined from the code
+
+Measure these first, on live traffic through the learner's own first trial windows. Do not run separate tests.
+
+1. Per-window noise of the relative stand-in error (sigma_d) and N_reuse per window for type 6. This sets the minimum
+   effect and the window counts. The settle figures above assume sigma_d = 0.05.
+2. Expert FFN bytes and the cost of a stand-in shadow pass (native expert layout, not read here).
+3. The size of the coda's GDN and QSA state, and whether a coda reference can use scratch slots or needs a snapshot.
+4. Whether the head weights are VRAM-resident on the target machines. If they are in RAM, the reference head read costs far
+   more than the 1-2 ms estimate.
+5. How often stop events occur at positions a sampled reference would see. If rare, the strong guard has little power
+   at 1/64 sampling, and it has to run on trial windows.
+6. Whether the stand-in error is monotone in g, or two-sided.
+7. Whether the CUDA window graph reads the scalar buffers from memory, not as baked constants, so that a between-window
+   write takes effect without a rebuild.
+8. Whether the RMS reductions and the m0 copy can run without adding graph launches per window.
+9. Whether `d739c512b` allocates 2 MiB, as its commit message says. The layout is 1 + 2 x core_len floats per extra
+   pass, which is 33 floats (132 bytes) for T=2. Either the message or the layout is wrong, or the allocation is
+   rounded. Check when the restore lands.
+10. Whether the stop reference (coda on m0) is affected by the learned state at all. m0 is pass-0 output and does not
+    depend on the own parameters. This would make the reference reusable across candidates in one window.
+
+Defects in the reverted commit, for the restore agent (all in d739c512b, not in HEAD):
+
+- `upload_own_store` writes zeros, and `loop_adapter_replicate` calls it. A replica made after learning starts at zero.
+- `loop_own_set` writes only the current device's store.
+- The load hard-codes core [16, 32) for "own" instead of taking the options.
+- The stop ids are hard-coded to {248044, 248046}. The request's eos ids should be used.
+- The shadow stand-in pass (`loop_suberr_pick/plan`) was never verified end to end, as the commit says.
+
+## 8. Ten-line summary
+
+1. Rule A: a paired ladder over the entry gate g_p (one scalar per extra pass), with `paired::decide` on alternating windows, a step bound from the RMS of (anchor - m_prev), and a held-out subset of every fourth window.
+2. Objective: relative stand-in error on reused real picks (types 4, 6, 7 only). Types 1, 2, 3, 5 stay at identity.
+3. Free signals: the draft acceptance (c), the loop-side stop probability, and the step norm copy (d) at about 40 KB per token.
+4. The stop guard and the pass-1 margin need a reference, coda(m0) + head, which is 16 layers plus a head read, and a state snapshot for the coda. This is not a single head evaluation.
+5. Estimated reference cost: about 25% on a sampled window (T=2) plus a head read; est. 0.4% amortized at 1/64 sampling.
+6. Stage C1 (gates) is accepted when the held-out error improves on a second trial with guards clean. It stops if no candidate passes in three sweeps.
+7. Stage C2 (low-rank entry) and C3 (boundary mixer) follow, C2 only after the owner approves a surrogate ridge target.
+8. Persistence follows the chunk and stand-in files: fingerprint plus loop key, tmp + rename, whole-or-nothing, start settled.
+9. Biggest risk: the router picks change with the gate, so the reused set and the sample composition change between A and B windows, and the stand-in error is only a proxy for answer quality. Guards are proxies too; the final acceptance stays a read of the answers.
+10. Measure first from the learner's own trial windows: sigma_d, N_reuse, coda state size, and whether head weights are VRAM-resident.
