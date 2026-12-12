@@ -3800,6 +3800,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t ci = c0 / C;
         const bool mj = multi_ != nullptr;   // co-prefill: this chunk is a whole prompt of its own session
         const int64_t T = mj ? multi_->len[(size_t) ci] : std::min(C, n - c0), p0 = mj ? 0 : pos0 + c0;
+        // STRATA_KV_GROW_DEBUG=1 (debug aid): the highest K/V cell this chunk writes, against the cells the elastic K/V has mapped
+        static const bool kv_grow_dbg = [] { const char* e = std::getenv("STRATA_KV_GROW_DEBUG"); return e != nullptr && e[0] == '1'; }();
+        if (kv_grow_dbg)
+            std::fprintf(stderr, "strata kv-grow debug: prefill chunk phase %d writes cells %lld..%lld (max cell id %lld), mapped %lld cells\n",
+                         phase, (long long) p0, (long long) (p0 + T - 1), (long long) (p0 + T - 1),
+                         (long long) core::qsa_kv_elastic_cells());
         core::SessionState job_ss;
         if (mj) {
             job_ss = *multi_->ss[(size_t) ci];

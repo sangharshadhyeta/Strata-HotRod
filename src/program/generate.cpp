@@ -9078,6 +9078,8 @@ int main(int argc, char** argv) {
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
+    // STRATA_KV_GROW_DEBUG=1: the elastic K/V's mapped cells around each grow, and each prompt loan (debug aid only)
+    const bool kv_dbg = [] { const char* e = std::getenv("STRATA_KV_GROW_DEBUG"); return e != nullptr && e[0] == '1'; }();
     auto kvg_start = [&](int64_t top) {
         kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
                  !host_res.empty() && srcp != nullptr && top > kvg.floor;
@@ -9101,6 +9103,10 @@ int main(int argc, char** argv) {
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        if (kv_dbg)
+            std::fprintf(stderr, "strata kv-grow debug: grow asked for %lld cells (target %lld): mapped %lld cells before, %lld chunks "
+                                 "to map, cache slots [%lld, %lld) unmapped\n", (long long) cells, (long long) target,
+                         (long long) strata::core::qsa_kv_elastic_cells(), (long long) need, (long long) kvg.lo, (long long) kvg.top);
         quiesce();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
@@ -9204,6 +9210,9 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
+        if (kv_dbg)
+            std::fprintf(stderr, "strata kv-grow debug: mapped %lld cells after the grow (%lld chunks taken from the cache, %lld new)\n",
+                         (long long) kvg.cells, (long long) kvg.spare.size(), (long long) fresh);
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
@@ -16338,12 +16347,17 @@ int main(int argc, char** argv) {
                         // a request's smaller chunk can need MORE slots than the auto chunk's region (p.first) holds.  The
                         // loan starts where the chunk itself needs it (the 128-slot floor aside); a chunk that cannot be
                         // lent even then is halved until it can, instead of ending the engine.
+                        // The elastic K/V (kvg_ensure) took the cache slots [kvg.lo, kvg.top) for its pools, so they are unmapped now.
+                        // The loan (its chunk, and the layer-major tail after it) always runs up to the cache's last slot, so it
+                        // starts at or above kvg.top.  No grow yet (kvg.lo == kvg.top): no floor.  Before this, a 22398-token prompt
+                        // after the K/V grew to 24576 cells put its loan tail on unmapped slots ("dequant launch: illegal memory access").
+                        const int64_t kv_floor = p.cache == &xcache && kvg.on && kvg.lo < kvg.top ? kvg.top : 0;
                         int64_t need_p = part_slots(p, want_p);
-                        while ((need_p <= 0 || need_p + 128 > p.cache->slots()) && want_p > 256) {
+                        while ((need_p <= 0 || need_p + 128 > p.cache->slots() || p.cache->slots() - need_p < kv_floor) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             need_p = part_slots(p, want_p);
                         }
-                        if (need_p <= 0 || need_p + 128 > p.cache->slots()) {
+                        if (need_p <= 0 || need_p + 128 > p.cache->slots() || p.cache->slots() - need_p < kv_floor) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
@@ -16364,8 +16378,13 @@ int main(int argc, char** argv) {
                         if (lm_device_on && tokens > want_p)
                             extra_p = std::max<int64_t>(0, std::min<int64_t>(
                                 cache_slots_for(*p.cache, strata::prefill::Prefill::layer_major_state_bytes(tokens)),
-                                p.cache->slots() - 128 - need_p));
+                                p.cache->slots() - std::max<int64_t>(128, kv_floor) - need_p));
                         first = (int32_t) (p.cache->slots() - need_p - extra_p);
+                        if (kv_dbg)
+                            std::fprintf(stderr, "strata kv-grow debug: loan for %lld tokens: chunk %lld (%lld slots), layer-major tail "
+                                         "%lld slots, first slot %d; K/V unmapped slots [%lld, %lld), floor %lld\n", (long long) tokens,
+                                         (long long) want_p, (long long) need_p, (long long) extra_p, (int) first,
+                                         (long long) kvg.lo, (long long) kvg.top, (long long) kv_floor);
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now) {
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
