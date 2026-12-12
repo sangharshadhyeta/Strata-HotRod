@@ -1942,8 +1942,10 @@ static void chunk_learn_sample_wait(ChunkLearn& L, int64_t tokens, double wait_m
     chunk_learn_store(L);
 }
 
-/// GPU name, total VRAM, context, K/V mode and format, batch and whether a draft is loaded: a short string
-static std::string vram_reserve_key(const Options& o) {
+/// GPU name, total VRAM, context, K/V mode and format, batch and whether a draft is loaded: a short string.  `batch` is the --batch
+/// the key is for (the start's own, or the one asked for before the slots were carved); `with_cells` = false leaves out the
+/// --batch-context part (the saved slot choice is keyed that way, so a plain start finds it).
+static std::string vram_reserve_key_for(const Options& o, int batch, bool with_cells) {
     cudaDeviceProp p{};
     std::string name = "unknown";
     unsigned long long total_mib = 0;
@@ -1954,9 +1956,9 @@ static std::string vram_reserve_key(const Options& o) {
     for (char& c : name)
         if (c == '"' || c == '\\') c = '_';   // the file is read back by its quotes: a key keeps none
     return name + " " + std::to_string(total_mib) + "MiB ctx" + std::to_string((long long) o.max_context) + " kv" +
-           std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(o.batch) +
+           std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(batch) +
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
-           (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
+           (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? " nodraft" : " draft") +
            // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
            [] {
@@ -1966,6 +1968,10 @@ static std::string vram_reserve_key(const Options& o) {
                return n > 0 ? " fs" + std::to_string(std::min(64, n)) : std::string();
            }();
 }
+static std::string vram_reserve_key(const Options& o) { return vram_reserve_key_for(o, o.batch, true); }
+/// The key of the saved --batch slot size (vram-reserve.json, same file and format as the reserve): the VRAM key of the --batch in force
+/// without the c<cells> part, so a later plain start finds the cells the last start needed, plus " slots" (its own entry, not the reserve's).
+static std::string batch_slots_key(const Options& o, int batch) { return vram_reserve_key_for(o, batch, false) + " slots"; }
 /// The key of the RAM entries (ram-reserve.json): the VRAM key, the vision path (--vision: its embeddings and image buffers
 /// are RAM the gap and margin measure), and the memory floor the tier is sized above.  --vision is o.vision.
 static std::string ram_reserve_key(const Options& o) {
@@ -2867,7 +2873,124 @@ static void recheck_prefetch(strata::core::ExpertSource* src, const std::vector<
     }
 }
 
+// ---- --batch start fallback ----------------------------------------------------------------------------------------------
+// A start that fails today is retried; a start that works is never touched.  The first attempt runs the existing sizing and
+// allocations exactly as before.  Only where it would end in an error - the prompt path's buffers do not fit beside the expert
+// cache, or the cache holds no slot at all (the verify windows need one) - the engine execs itself with the same arguments and
+// a larger --vram-reserve-mib (the cache gives back the MiB the failing allocation lacked, plus the batch windows' arena), and
+// from the second retry --prefill 256.  Each retry prints one line saying what it reduced.  STRATA_START_FALLBACK counts the
+// retries (at most kStartFallbackMax).  Linux only: on Windows exec would start a new process under the launcher, so there the
+// failure stays as it was.
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+static std::vector<std::string> g_start_argv;   ///< the command line as the engine was started (for the fallback's exec)
+static constexpr int kStartFallbackMax = 3;
+static int start_fallback_attempt() {
+    const char* v = std::getenv("STRATA_START_FALLBACK");
+    return v != nullptr ? std::atoi(v) : 0;
+}
+// The batch windows' device arena after the expert cache (Verifier::batch_tail_layout, with the window size the verifier is
+// initialised with: kVerifyMaxT with --batch-mtp, else max(spec, min(slots, kVerifyMaxT)) - the same rule as the verifier's init).
+static int64_t batch_tail_device_bytes(const strata::core::ModelGeometry& g, int slots, int spec, bool batch_mtp) {
+    if (slots <= 0) return 0;
+    const int max_t = batch_mtp ? (int) strata::kernels::kVerifyMaxT
+                                : std::max(spec, std::min(slots, (int) strata::kernels::kVerifyMaxT));
+    return (int64_t) strata::core::Verifier::batch_tail_layout(g, slots, max_t).total;
+}
+// The smallest slot a --batch slot can serve: one prompt chunk, the speculative window and one chunk of safety.  --prefill 0 reads the
+// prompt in verify windows, so the window stands for the chunk then.
+static int64_t batch_slot_floor_cells(const Options& o) {
+    const int64_t chunk = o.prefill_chunk > 0 ? o.prefill_chunk : (int64_t) strata::kernels::kVerifyMaxT;
+    return 2 * chunk + std::max<int64_t>(o.spec, 0);
+}
+// The cells a slot's session holds now: the same rule as the carve (--batch-context below --max-context, else --max-context).
+static int64_t batch_slot_cells_now(const Options& o) {
+    return o.batch_context > 0 && o.batch_context < o.max_context ? o.batch_context : o.max_context;
+}
+// The start fallback's slot halving.  Each step is max(cells / 2, floor) and the search ends at the first step that frees `need_b` bytes over
+// all the slots (device 0's share, priced by session_bytes, the arithmetic the carve uses) or at the floor.  One restart takes every step.
+// A need of zero or less, or a slot already at the floor, takes none.
+struct BatchShrink { int64_t from = 0, cells = 0, freed_b = 0; int halvings = 0; };
+static BatchShrink batch_slot_shrink(const Options& o, const strata::core::ModelGeometry& g, int64_t K, int64_t hi0, int64_t need_b) {
+    BatchShrink r;
+    r.from = r.cells = batch_slot_cells_now(o);
+    const int64_t floor_c = batch_slot_floor_cells(o);
+    if (o.batch <= 0 || need_b <= 0 || r.cells <= floor_c) return r;
+    const int64_t full = (int64_t) strata::core::session_bytes(g, r.cells, K, 0, hi0);
+    for (;;) {
+        r.cells = std::max<int64_t>(r.cells / 2, floor_c);
+        r.halvings++;
+        r.freed_b = (int64_t) o.batch * (full - (int64_t) strata::core::session_bytes(g, r.cells, K, 0, hi0));
+        if (r.freed_b >= need_b || r.cells == floor_c) return r;
+    }
+}
+// The saved slot choice (vram-reserve.json, batch_slots_key).  g_slots_batch is the --batch the key is made from (set before the carve, when
+// the slots are sized: the carve may give back slots, the key must not change with it); g_slots_from_saved says the cells in force came from
+// that choice.  STRATA_START_SLOTS is set (to the cells) only by a restart that shrank the slots: the engine that starts under it saves the
+// cells that worked once it serves.  A user's own --batch-context is never saved, so the marker is the only way to tell the two apart.
+static int g_slots_batch = 0;
+static bool g_slots_from_saved = false;
+static const char* const kStartSlotsEnv = "STRATA_START_SLOTS";
+static bool start_slots_restart() { return std::getenv(kStartSlotsEnv) != nullptr; }
+// The slot step's words in the start fallback line.
+static std::string batch_shrink_what(const Options& o, const BatchShrink& sh) {
+    return "slots of " + std::to_string(sh.from) + " cells" +
+           (o.batch_context > 0 ? (g_slots_from_saved ? " (the saved choice, a starting point)" : " (your --batch-context, a starting point)")
+                                : std::string()) +
+           " shrunk to " + std::to_string(sh.cells) + " (frees " + std::to_string(sh.freed_b >> 20) + " MiB; conversations longer than " +
+           std::to_string(sh.cells) + " cells run alone)";
+}
+// Re-executes this engine with the same arguments.  `reserve_mib` >= 0 sets --vram-reserve-mib (an explicit reserve, so no learned one is read),
+// `batch_context` > 0 sets --batch-context, and `smaller_chunk` sets --prefill 256.  Returns only when the retry cannot be made; the caller then
+// fails as it did before.
+static bool start_fallback_restart(const std::string& what, int64_t reserve_mib, bool smaller_chunk, int64_t batch_context) {
+#if defined(_WIN32)
+    (void) what; (void) reserve_mib; (void) smaller_chunk; (void) batch_context;
+    return false;
+#else
+    const int attempt = start_fallback_attempt();
+    if (attempt >= kStartFallbackMax || g_start_argv.empty()) return false;
+    std::vector<std::string> av;
+    for (size_t i = 0; i < g_start_argv.size(); ++i) {
+        const std::string& a = g_start_argv[i];
+        const bool replaced = (reserve_mib >= 0 && a == "--vram-reserve-mib") || (batch_context > 0 && a == "--batch-context") ||
+                              (smaller_chunk && a == "--prefill");
+        if (replaced && i + 1 < g_start_argv.size()) { ++i; continue; }   // the value after it is replaced below
+        av.push_back(a);
+    }
+    std::string how;   // what the restart sets, for the line
+    if (batch_context > 0) {
+        av.push_back("--batch-context"); av.push_back(std::to_string(batch_context));
+        how += "--batch-context " + std::to_string(batch_context);
+    }
+    if (reserve_mib >= 0) {
+        av.push_back("--vram-reserve-mib"); av.push_back(std::to_string(reserve_mib));
+        how += std::string(how.empty() ? "" : " and ") + "--vram-reserve-mib " + std::to_string(reserve_mib);
+    }
+    if (smaller_chunk) {
+        av.push_back("--prefill"); av.push_back("256");
+        how += std::string(how.empty() ? "" : " and ") + "--prefill 256";
+    }
+    std::fprintf(stderr, "strata serve: --batch start fallback %d of %d: %s, restarting with %s\n",
+                 attempt + 1, kStartFallbackMax, what.c_str(), how.c_str());
+    std::fflush(nullptr);
+    setenv("STRATA_START_FALLBACK", std::to_string(attempt + 1).c_str(), 1);
+    // the slot marker: set only when this restart shrinks the slots, cleared otherwise, so no later restart inherits it
+    if (batch_context > 0) setenv(kStartSlotsEnv, std::to_string((long long) batch_context).c_str(), 1);
+    else unsetenv(kStartSlotsEnv);
+    std::vector<char*> cav;
+    for (auto& s : av) cav.push_back(const_cast<char*>(s.c_str()));
+    cav.push_back(nullptr);
+    execv("/proc/self/exe", cav.data());
+    std::fprintf(stderr, "strata serve: the restart could not be started (exec failed)\n");
+    unsetenv(kStartSlotsEnv);
+    return false;
+#endif
+}
+
 int main(int argc, char** argv) {
+    g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -6286,6 +6409,23 @@ int main(int argc, char** argv) {
         o.batch_groups = 1;
     }
     if (o.batch > 0) {
+        g_slots_batch = o.batch;
+        // the cells the last start needed (saved by the serve path after a slot-shrink fallback, batch_slots_key): a start with no
+        // --batch-context of its own uses them as its starting point, so its first attempt fits and no restart is needed.  An explicit
+        // --batch-context always wins; a saved value at or above --max-context is not a shrink and is ignored.  No --batch: never read.
+        if (o.batch_context <= 0) {
+            const std::string sfile = vram_reserve_path(o);
+            const std::string skey = batch_slots_key(o, o.batch);
+            const auto saved = vram_reserve_read(sfile);
+            const auto it = saved.find(skey);
+            if (it != saved.end() && it->second > 0 && it->second < o.max_context) {
+                o.batch_context = it->second;
+                g_slots_from_saved = true;
+                std::fprintf(stderr, "strata serve: --batch: slots of %lld cells from the saved choice (the last start needed them "
+                                     "smaller than --max-context; delete \"%s\" from %s or pass --batch-context to change)\n",
+                             (long long) o.batch_context, skey.c_str(), sfile.c_str());
+            }
+        }
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
         // --batch-context: the slot sessions hold fewer cells than the main one (a conversation that would outgrow one runs solo)
@@ -7101,6 +7241,26 @@ int main(int argc, char** argv) {
             }
         }
         if (o.expert_cache == 0) {
+            // --batch: the verify windows need the expert tier, at least one slot, and the slots' sessions and this reserve left none.
+            // The retry comes first from the slots: halving them (one restart, the fewest halvings that free what one slot and the
+            // batch windows' arena lack) leaves the reserve as asked.  Only when the slots reach their floor short of it does the reserve
+            // come down to what leaves one slot (the old retry), with the MiB the halved slots freed counted.
+            if (o.batch > 0) {
+                const int64_t tail_b = batch_tail_device_bytes(g, o.batch, o.spec, batch_mtp);
+                const int64_t room_b = (int64_t) free_b - mtp_bind - pipe_first - fs_bytes - blob - tail_b - (prefill_mib << 20);
+                if (room_b < ((int64_t) o.vram_reserve_mib << 20)) {
+                    const int64_t lack_b = ((int64_t) o.vram_reserve_mib << 20) - room_b;
+                    const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+                    const BatchShrink sh = batch_slot_shrink(o, g, K, hi0, lack_b);
+                    const int64_t reserve_after = std::min<int64_t>(o.vram_reserve_mib, (room_b + sh.freed_b) / (1ll << 20));
+                    if (sh.halvings > 0 && (sh.freed_b >= lack_b || reserve_after >= kSmallReserveMib))
+                        start_fallback_restart(batch_shrink_what(o, sh), sh.freed_b >= lack_b ? -1 : reserve_after, false, sh.cells);
+                    else if (reserve_after >= kSmallReserveMib)
+                        start_fallback_restart("the expert cache holds no slot at a " + std::to_string(o.vram_reserve_mib) +
+                                               " MiB reserve (one slot is " + std::to_string(blob >> 20) + " MiB, the batch windows' arena " +
+                                               std::to_string(tail_b >> 20) + " MiB)", reserve_after, false, -1);
+                }
+            }
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
                                                             : std::min(o.vram_reserve_mib, kSmallReserveMib);
@@ -9830,6 +9990,41 @@ int main(int argc, char** argv) {
                 }
                 err.clear();
                 continue;
+            }
+            // --batch: the prompt path's own buffers (no loan: the cache had too few slots to lend) and the batch windows' arena do not
+            // fit beside the expert cache.  The start is retried with the MiB they lack added to the reserve (the cache, sized first,
+            // gives them back), and from the second retry with a 256-token chunk.  The MiB come from the real counts: the owned
+            // buffers of the chunk that failed (Prefill::bytes_needed_owned), the headroom own_fits keeps (512 MiB), and the arena.
+            if (o.batch > 0 && err.find("do not fit") != std::string::npos) {
+                size_t fb_now = 0, tb_now = 0;
+                cudaMemGetInfo(&fb_now, &tb_now);
+                (void) cudaGetLastError();
+                const int64_t own_b = (int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr);
+                const int64_t tail_b = batch_tail_device_bytes(g, o.batch, o.spec, batch_mtp);
+                const int64_t short_b = own_b + (512ll << 20) + tail_b - (int64_t) fb_now;
+                const int64_t more_mib = (short_b + (1ll << 20) - 1) >> 20;
+                if (more_mib > 0) {
+                    const bool smaller = start_fallback_attempt() >= 1 && o.prefill_chunk > 256;
+                    // The slots are halved first, and the reserve rises by the MiB the prompt path lacks in the same restart.  The cache is sized
+                    // from whatever is free above the reserve, so MiB the slots give back alone would only grow the cache; the reserve is what
+                    // keeps them for the prompt path.  The freed MiB cover the rise, so the cache keeps its slots, and it gives up MiB only
+                    // when the slots reach their floor first.
+                    const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+                    const BatchShrink sh = batch_slot_shrink(o, g, K, hi0, (int64_t) more_mib << 20);
+                    if (sh.halvings > 0)
+                        start_fallback_restart(batch_shrink_what(o, sh), o.vram_reserve_mib + more_mib, smaller, sh.cells);
+                    else
+                        start_fallback_restart("the " + std::to_string(o.prefill_chunk) + "-token prompt buffers (" +
+                                               std::to_string(own_b >> 20) + " MiB) and the batch windows' arena (" +
+                                               std::to_string(tail_b >> 20) + " MiB) lack " + std::to_string(more_mib) +
+                                               " MiB beside the expert cache", o.vram_reserve_mib + more_mib, smaller, -1);
+                    std::fprintf(stderr, "strata serve: --batch: no restart is left: the prompt path's %lld-token buffers and the "
+                                         "batch windows need %lld MiB more than the %lld MiB free beside the expert cache "
+                                         "(restart attempts used: %d of %d); a smaller --max-context, --kv q4_0, a smaller "
+                                         "--prefill, or --batch 2 would make room\n",
+                                 (long long) o.prefill_chunk, (long long) (more_mib), (long long) (fb_now >> 20),
+                                 start_fallback_attempt(), kStartFallbackMax);
+                }
             }
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
@@ -12818,6 +13013,18 @@ int main(int argc, char** argv) {
             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
+            // a start that went through a slot-shrink fallback has served: the cells it runs with worked, so they are the saved choice
+            // (batch_slots_key) for the next start, and a plain start begins there instead of failing and restarting.  The saved value only
+            // moves here, on a start that served; a start that needs them smaller again is shrunk again by the fallback and saves that.
+            if (start_slots_restart() && g_slots_batch > 0 && o.batch > 0 && o.batch_context > 0 && o.batch_context < o.max_context) {
+                const std::string sfile = vram_reserve_path(o);
+                const std::string skey = batch_slots_key(o, g_slots_batch);
+                auto saved = vram_reserve_read(sfile);
+                saved[skey] = o.batch_context;
+                vram_reserve_write(sfile, saved);
+                std::fprintf(stderr, "strata serve: --batch: slots of %lld cells saved for the next start (this start needed them "
+                                     "smaller than --max-context)\n", (long long) o.batch_context);
+            }
             // the reserve for the next start (vram-reserve.json): a start that ends below the safe line records the
             // reserve the warning below suggests; one that ends well above it lowers a learned value again (not below
             // the default), so the learned value can come down as well as go up

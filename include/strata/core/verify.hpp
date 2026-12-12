@@ -243,6 +243,12 @@ public:
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
     static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
+    /// The batch windows' device arena that init_slots takes AFTER the expert cache is sized: the commit rows (slots x (2 + max_t)
+    /// ints, 256-byte aligned), then the tail snapshot (per slot, per QSA visit of the loop's schedule, TS floats each).  `tail_off`
+    /// is where the snapshot starts, `total` the arena's size.  init_slots allocates with it and the start's fallback sizing
+    /// (generate.cpp) reads the same number, so the two cannot disagree.
+    struct BatchTailLayout { uint64_t tail_off = 0, total = 0; };
+    static BatchTailLayout batch_tail_layout(const ModelGeometry& g, int64_t slots, int max_t);
 
     /// CYCLIC LAYER SPLIT (looped adapter, a stage boundary inside the recurrent core): the window visits the
     /// physical stages in the order of `hops` (shared by every stage; each entry is a stage's verifier and its

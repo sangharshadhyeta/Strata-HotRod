@@ -6285,6 +6285,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const uint64_t room_start = g_ram_give_back_room && loop_lm_rec_bytes_per_token() != 0 ? g_ram_give_back_room() : UINT64_MAX;
         uint64_t room_left = room_start;
         bool room_short = false;   // the first ask was not made: the tier cannot cover the need even with everything it has
+        double ask_scale = 1.0;    // asked / became available, from the previous ask (1 until one is measured)
+        uint64_t last_ask = 0, last_got = 0;
+        int asks = 0;
         for (int attempt = 0; attempt < 6 && need > 0 && mem && g_ram_give_back &&
                               !core::conversation_memory_admit(mem->available, need, floor_bytes); ++attempt) {
             const uint64_t above = above_floor(mem->available);
@@ -6298,13 +6301,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // not a fixed 1 GiB; 20 Oct: a fixed 256 MiB left a 45k prompt 0.1 GiB short when another program took part of
             // what was freed, which is why the margin is measured and learned rather than guessed.  Added on the first
             // attempt only: a retry asks for what is still short, the margin is not added again on every try.  Never past the room
-            const uint64_t ask = std::min(room_left, short_by + (attempt == 0 ? ram_margin_bytes() : 0));
+            // 12 Dec: a 13.6k-token prompt was 0.02 GiB short after the tier gave back 0.76 GiB, of which only half showed as available
+            // (whole huge pages, cgroup accounting).  What the last ask returned against what became available is the loss of this box
+            // right now; the retry asks for the shortfall scaled by it, so a rounding loss is asked for, not left short.
+            const uint64_t ask = std::min(room_left, (uint64_t) ((double) short_by * ask_scale) + (attempt == 0 ? ram_margin_bytes() : 0));
+            const uint64_t avail_pre = mem->available;
             const uint64_t got = g_ram_give_back(ask);
+            last_ask = ask; last_got = got; ++asks;
             if (got == 0) break;
             given += got;
             room_left = got < room_left ? room_left - got : 0;
             mem = core::sample_host_memory();
+            const uint64_t freed = mem && mem->available > avail_pre ? mem->available - avail_pre : 0;
+            if (freed == 0) break;   // what the tier returns does not show as available: more asks would only empty it
+            if (got > freed) ask_scale = (double) got / (double) freed;
         }
+        if (asks > 0 && need > 0 && mem && !core::conversation_memory_admit(mem->available, need, floor_bytes))   // the tier is the reason when it had no more to give
+            std::fprintf(stderr, "strata prefill: the RAM tier could not cover the layer-major state: %d ask(s), the last asked %.3f GiB and got %.3f GiB "
+                                 "(gave back %.3f GiB in all, %.3f GiB of room left, available %.3f GiB, need %.3f GiB above the floor)\n",
+                         asks, last_ask / 1073741824.0, last_got / 1073741824.0, given / 1073741824.0, room_start == UINT64_MAX ? -1.0 : room_left / 1073741824.0,
+                         mem->available / 1073741824.0, need / 1073741824.0);
         if (room_short)   // said once: the admission below refuses the read (the segment or chunk-major path), and the tier keeps its experts
             std::fprintf(stderr, "strata prefill: the RAM tier is not asked to give back for this prompt (%lld tokens, chunk %lld): its "
                                  "layer-major state needs %.1f GiB beyond what is free, and the tier can give back at most %.1f GiB\n",
@@ -6909,11 +6925,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // the pass-1 record (up to 819 KB per token): a long prompt's does not fit the pinned RAM at once.  It is read in segments - each one a whole layer-major pass over its tokens (every layer's experts once per segment), the K/V and the
     // recurrent state carrying across them as they carry across chunks - the longest that the admission accepts, halved while it does not
     // (nothing has run when it refuses), and the chunk-major loop only for what is left when a segment would be under two chunks.
+    // A run without a loop takes the same segmented read: its state (R alone, 40 KB a token) is smaller but a long prompt's does not fit the
+    // pinned RAM above the floor either, and the whole prompt used to drop to the chunk-major loop (the layer-major decision is for every prompt).
+    // With the RAM free for the first segment the call is the one run_impl it always was, so a run that fits is unchanged.
     static const bool lm_env_run = [] { const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR"); return v == nullptr || std::atoi(v) != 0; }();
     // With the checkpoint alias every prompt goes through this loop (a single-chunk prompt too: its layer-major read is the only read the
     // loan can hold), and a refused segment halves down to 256 tokens, then errors: the chunk-major read is never taken under the alias.
     const bool alias = checkpoint_alias_on();
-    if (cyc_ == nullptr && lm_env_run && strata::kernels::loop_adapter().loaded() && hand_in_ == nullptr && next_ == nullptr &&
+    if (cyc_ == nullptr && lm_env_run && hand_in_ == nullptr && next_ == nullptr &&
         (n > 2 * impl_->T || alias)) {
         segmented = n > 2 * impl_->T;
         const int64_t Cc = impl_->T;

@@ -8284,6 +8284,18 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
+Verifier::BatchTailLayout Verifier::batch_tail_layout(const ModelGeometry& g, int64_t slots, int max_t) {
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    const int64_t S = slots, CB = 2 + max_t;
+    // the tail snapshot holds one indexer tail per QSA visit (a loop's later passes take their own): the visit count, the layer count unloaded
+    const int64_t TS = (s.idx_block - 1) * g.idx_key_dim,
+                  nQ = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
+    BatchTailLayout l;
+    l.tail_off = ((uint64_t) S * CB * 4 + 255) & ~255ull;
+    l.total = l.tail_off + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4;
+    return l;
+}
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
@@ -8312,24 +8324,20 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
-    const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    // the tail snapshot holds one indexer tail per QSA visit (a loop's later passes take their own): the visit count, the layer count unloaded
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim,
-                  nQ = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g_->qsa_interval, 0, g_->n_layers);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
         return false;
     }
-    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    const BatchTailLayout lay = batch_tail_layout(*g_, S, max_t_);
+    if (cudaMalloc(&d, lay.total) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
     commitb_ = (int32_t*) d;
-    tail_snap_b_ = (float*) ((uint8_t*) d + a);
+    tail_snap_b_ = (float*) ((uint8_t*) d + lay.tail_off);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_q_.assign(slots.size(), nullptr);
