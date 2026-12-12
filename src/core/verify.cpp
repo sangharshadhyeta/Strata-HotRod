@@ -3864,7 +3864,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
-        ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        ple_key_ = b.take<float>(T * (HC * N)); ple_val_ = b.take<float>(T * N);
         if (latent_) {   // the latent stages' scratch: all sized from T, K, the group count and the latent width
             const uint64_t LG = (uint64_t) lat_G_, LELL = (uint64_t) lat_ELL_;
             lat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
