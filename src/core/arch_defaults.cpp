@@ -82,4 +82,42 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
     return set;
 }
 
+std::vector<std::pair<std::string, std::string>> sm86_default_env(int major, int minor) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (major != 8 || minor != 6) return t;
+    const char* perf = std::getenv("STRATA_SM86_PERF");
+    if (perf != nullptr && perf[0] == '0') return t;
+    // Each one is off when unset (STRATA_ADAPT_LAG: unset is 1, its off value), so this table changes nothing else.
+    // STRATA_ATTN_DAILY=1 also makes STRATA_ATTN_MERGE_V2 default to 1 (qsa_decode_attn.cu), and STRATA_LFUSE turns on
+    // its gate and pair sub-switches unless they are set to 0; that is the configuration the sm_86 numbers were measured in.
+    t = {
+        {"STRATA_ADAPT_LAG", "2"},           // the card cache's copies get one more window to land before a token waits
+        {"STRATA_CPU_IQ_ALL_EXACT1", "1"},   // single-token CPU expert rows, bit for bit ggml's AVX2 dot (AVX2 CPUs without AVX-512)
+        {"STRATA_LFUSE", "1"},               // fewer launches around the shared expert and the KV append
+        {"STRATA_SIDE_MIXER", "2"},          // the GDN gate projection and the indexer's query chain on side branches
+        {"STRATA_ATTN_DAILY", "1"},          // decode attention: the Daily's chunk kernel and merge (CUDA)
+    };
+    return t;
+}
+
+std::vector<std::string> apply_sm86_defaults(int major, int minor) {
+    std::vector<std::string> set;
+    for (const auto& kv : sm86_default_env(major, minor)) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
+#if defined(_WIN32)
+        _putenv_s(kv.first.c_str(), kv.second.c_str());
+#else
+        setenv(kv.first.c_str(), kv.second.c_str(), 0);
+#endif
+        set.push_back(kv.first);
+    }
+    if (!set.empty()) {
+        std::fprintf(stderr, "strata: sm_86 (Ampere): %zu speed switches on by default (STRATA_SM86_PERF=0 turns them off; "
+                             "a switch you set is kept): ", set.size());
+        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+    return set;
+}
+
 }  // namespace strata::core

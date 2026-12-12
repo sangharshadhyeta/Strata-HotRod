@@ -2245,6 +2245,30 @@ signal, early cleanup and `--errors` error-propagation checks. Its `--synchronou
 mode is the negative control under memcheck: an eight-second watchdog releases
 the original launch/service deadlock and the test fails.
 
+## What is on by default on NVIDIA sm_86 (RTX 30 series, A-series)
+
+At start the engine looks at GPU 0; on an NVIDIA card of compute capability 8.6 it sets the five switches below unless you
+set them yourself (a switch you set, to any value, is kept). `STRATA_SM86_PERF=0` turns the whole table off. The start-up line
+names what was set: `strata: sm_86 (Ampere): N speed switches on by default ...`. Other NVIDIA cards, AMD and Metal get nothing from
+this table. Like the gfx1151 table, the switches are read at first use, so the table is applied before the engine starts.
+This section supersedes "all off unless you set them" for these five on sm_86 (the 0.1.45 table below still says it for them).
+
+| Switch | What it does |
+|---|---|
+| `STRATA_ADAPT_LAG=2` | the card cache's copies get one more window to land before a token waits for them (1 is the old wait) |
+| `STRATA_CPU_IQ_ALL_EXACT1=1` | a single token's expert rows on the CPU are bit for bit ggml's AVX2 dot product (needs AVX2 and no AVX-512) |
+| `STRATA_LFUSE=1` | fewer GPU launches around the shared expert and the KV append; its gate and pair sub-switches (`STRATA_LFUSE_GATE`, `STRATA_LFUSE_PAIR`) are on with it unless set to 0 |
+| `STRATA_SIDE_MIXER=2` | the GDN gate projection and the indexer's query chain run on side branches beside the main work (same outputs as 0) |
+| `STRATA_ATTN_DAILY=1` | decode attention uses the Daily build's chunk kernel and merge; with it `STRATA_ATTN_MERGE_V2` defaults to 1 unless you set it (bit for bit the default kernel's partials) |
+
+Each one is off when unset (`STRATA_ADAPT_LAG` unset is 1, its off value), so the table changes nothing else. The two implicit
+sub-switches above are part of the configuration measured.
+
+Measured on an RTX 3060 (sm_86): Qwen4 decode 55 to 70 tok/s with the five switches and the placement change
+(the placement change is not in this table; the five alone were not measured separately here). Qwen3.8 (QFN): 17.5 against
+17.6 tok/s, no change; answers read clean on both. Not in the table, and left off on Qwen4 because they broke or did nothing there:
+`STRATA_QFUSE`, `STRATA_B6_MMVQ_ROWS`, `STRATA_EXP_MODE`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`, `STRATA_HC_UPMIX`, `HC_Q8`.
+
 ## CUDA opt-in switches measured for 0.1.45 (RTX 3060 and RTX A4000, sm_86; all off unless you set them)
 
 Ported from open pull requests and A/B'd as whole engine runs against the default (a fresh engine per side, IQ3_XXS, 5 pairs, medians;

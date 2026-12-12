@@ -35,6 +35,27 @@ ROWS = [
     # speed
     ("--prefill", "Prompt chunk", "words", "off", "How the prompt is read in chunks; auto picks the size.",
      words("auto", "auto:16384", "auto:32768")),
+    # NVIDIA sm_86 (RTX 30 series, A-series): these five are set by the engine on that card (default None: chosen by the machine)
+    ("STRATA_SM86_PERF", "sm_86 speed switches", "toggle", None,
+     "On NVIDIA sm_86 cards (RTX 30 series, A-series) the five speed switches below are on by default; a switch you set yourself "
+     "is kept. 0 turns all five off. Other cards: nothing is set.",
+     env_on_off()),
+    ("STRATA_ADAPT_LAG", "Card copies wait (windows)", "number", None,
+     "How many windows the card cache's copies get to land before a token waits for them. On sm_86 it is 2; 1 is the old wait "
+     "and turns it off.", num(1, True)),
+    ("STRATA_CPU_IQ_ALL_EXACT1", "Exact CPU expert rows", "toggle", None,
+     "A single token's expert rows on the CPU are computed bit for bit as ggml's AVX2 dot product. Needs a CPU with AVX2 and "
+     "without AVX-512. On sm_86 it is on; 0 turns it off.", env_on_off()),
+    ("STRATA_LFUSE", "Fused shared-expert launches", "toggle", None,
+     "Fewer GPU launches around the shared expert and the KV append: the gate and scale steps ride in the kernels beside them. "
+     "On sm_86 it is on; 0 turns it off.", env_on_off()),
+    ("STRATA_SIDE_MIXER", "Mixer side branches", "words", None,
+     "The attention mixer's input-only work (the GDN gate projection and the indexer's query chain) runs on side branches beside the "
+     "main work; the outputs are the same as with 0 (in line). 1 is the first branch version, 2 the second. On sm_86 it is 2.",
+     words("0", "1", "2")),
+    ("STRATA_ATTN_DAILY", "Daily decode attention", "toggle", None,
+     "Decode attention uses the Daily build's chunk kernel (two cells a step, a merge that skips empty chunks) on CUDA; its "
+     "partials are bit for bit the default kernel's. On sm_86 it is on; 0 turns it off.", env_on_off()),
     ("STRATA_MMQ_KQ", "K-quant prompt kernels", "toggle", True,
      "The prompt's products of K-quant experts (Q4_K, Q5_K, Q5_1, Q6_K) run through the MMQ kernels in libstrata_kq next to the "
      "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "

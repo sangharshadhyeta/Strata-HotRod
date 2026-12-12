@@ -3577,6 +3577,14 @@ int main(int argc, char** argv) {
         else (void) cudaGetLastError();
     }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {   // NVIDIA sm_86 (Ampere: RTX 30 series, A-series): the five speed switches of the sm_86 table are on by default unless the
+        // user set them or STRATA_SM86_PERF=0 (strata/core/arch_defaults.hpp).  GPU 0 decides; before any engine code reads them.
+        cudaDeviceProp sp{};
+        if (cudaGetDeviceProperties(&sp, 0) == cudaSuccess) strata::core::apply_sm86_defaults(sp.major, sp.minor);
+        else (void) cudaGetLastError();
+    }
+#endif
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // gfx1200 / gfx1201 (RDNA4, Linux): a bare `--prefill auto` may reach 16384 instead of 8192 (R9700, IQ3_S / Q2_0, 16K / 32K /
