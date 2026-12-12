@@ -623,7 +623,13 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     return true;
 }
 
-void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
+void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream, int64_t n_embd, int64_t n_ff) {
+    // strata_q2_kernel's offsets are compiled for the canonical pack's shape (Qwen3.8: 2560 x 640): refuse any other
+    if (n_embd != 2560 || n_ff != 640) {
+        std::fprintf(stderr, "prefill mmq: the canonical Q2_0 expert pack is 2560 x 640 (n_embd x n_ff); this model is "
+                             "%lld x %lld: its experts take a native pack's path\n", (long long) n_embd, (long long) n_ff);
+        std::exit(1);
+    }
     strata_q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
                                                                                          (uint16_t*) d_dst);
     ck(cudaGetLastError(), "gather_strata_q2");

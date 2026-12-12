@@ -1423,6 +1423,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
+    // The kernels' Qwen3.8 constants (n_embd 2560, n_ff 640: GU_ROWS_K / D_ROWS_K, the 1280 / 2560 strides, the 640-wide H,
+    // and on gfx11 moe_f16_kq.cu's and moe_f16_common.cuh's NS / NFB) are compiled in: a pack of another shape is refused
+    // here, before any launch.  The row bytes say the shape: a gate/up row is 2560 values, a down row 640.
+    if (g.gu_row != ggml_row_size((ggml_type) g.gu_type, 2560) || g.d_row != ggml_row_size((ggml_type) g.d_type, 640)) {
+        std::fprintf(stderr, "prefill fused experts (native): the kernels are compiled for n_embd 2560 / n_ff 640 (Qwen3.8); "
+                             "this layer's rows are %zu / %zu bytes (types %d / %d)\n", g.gu_row, g.d_row, g.gu_type, g.d_type);
+        std::exit(1);
+    }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
 #if defined(__HIPCC__)
