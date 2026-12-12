@@ -156,7 +156,9 @@ ROWS = [
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
     ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
+     "EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
+     "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
+     "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
      "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
      "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
      "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
@@ -183,13 +185,14 @@ ROWS = [
      "when a loop adapter is loaded.",
      words("measure", "on", "token")),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
-     "The MORE button of the per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
+     "EXPERIMENTAL, off by default (the same findings as the skip button; with it on, some runs ended an answer early). The MORE button of the "
+     "per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
      "is still unconfident after the pass before it, up to the pass count the loop was loaded with (--loop-passes N, or the measured cap with "
      "--loop-passes auto). Confident is the re-check gate's word: every draft row's drafter probability is at or above its P_HI "
      "(0.9 at the start, static when the gate is off, live when it is on). A cut stops windows only after it is validated: until shadow windows show, on "
      "the held-out confident samples, that a confident window's real stop path after that pass (coda and head included) emits the full window's ROW 0 in at "
      "least 1 - the risk of the cases, every confident window is a shadow and runs every pass. A validated cut is withdrawn when that stops holding. A pass whose cut is not validated always runs; windows with no drafter confidence and the re-check's "
-     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto turns it on unless this is set. Same single-stage conditions as the "
+     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto does not turn it on. Same single-stage conditions as the "
      "skip. Applies only when a loop adapter of more than two passes is loaded. Decode only: the prompt read keeps its fixed pass count "
      "(one log line per read: prompt segments have no confidence signal to decide extra passes from).", env_on_off()),
     ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,

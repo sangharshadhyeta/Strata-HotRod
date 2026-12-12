@@ -4585,13 +4585,9 @@ int main(int argc, char** argv) {
         // refuses a slot whose visit state differs from the stage's own, and capture_commit_batch commits each visit).  The refusal that
         // was here is lifted; it is unproven on a GPU until the batch-vs-solo test (docs/LOOP_EXCEPTIONS.md, E6) has run.
         int passes = o.loop_passes > 0 ? o.loop_passes : 2;
-        // --loop-auto: each window picks k passes, 1..cap.  Both buttons of the pick are switched on here unless the user set them
-        // (STRATA_LOOP_SKIP=on: stop after one pass when the drafter confidence is high; STRATA_LOOP_MORE=on: a pass beyond the second only while the window is still unconfident); the
-        // verifier reads them at its own start, after this point.  Without --loop-auto the buttons are the user's own variables.
-        if (o.loop_auto) {
-            strata_set_env_default("STRATA_LOOP_SKIP", "on");
-            strata_set_env_default("STRATA_LOOP_MORE", "on");
-        }
+        // --loop-auto sets only the pass cap (below).  The two buttons of the per-window pass choice (STRATA_LOOP_SKIP=on: stop after one pass
+        // when the drafter confidence is high; STRATA_LOOP_MORE=on: a pass beyond the second only while unconfident) are experimental and stay
+        // the user's own variables, off unless set (measured: a stop saves 1-7 ms of ~200 ms on the 12 GB card, see docs/LOOP_EXCEPTIONS.md E22).
         if (passes < 2 || passes > 8) {
             std::fprintf(stderr, "strata generate: --loop-passes %d: the recurrent core runs 2..8 passes\n", passes);
             return 2;
