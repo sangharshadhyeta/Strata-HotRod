@@ -11478,7 +11478,13 @@ int main(int argc, char** argv) {
             const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
                                            decode_defaults_arch_ok() &&
                                            o.peer_device < 0;
-            const bool tail_default_ok = tail_default_path && !nvfp4_experts;
+            // The rank 7 was measured on top-10 models (it drops the 8th-10th expert of ten).  At top-8 rank 7 is the LAST of eight, a far larger
+            // share of the output, and it showed up on Qwen4 as stray tokens and broken words: no default for any other top-k; =7 still turns it on.
+            const bool tail_k_measured = g.n_expert_used == 10;
+            if (tail_default_path && !nvfp4_experts && !tail_k_measured)
+                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with top-%lld routing (the default rank 7 was "
+                                     "measured on top-10 models); STRATA_ROUTE_TAIL_SKIP=<rank> turns it on\n", (long long) g.n_expert_used);
+            const bool tail_default_ok = tail_default_path && !nvfp4_experts && tail_k_measured;
             if (tail_default_path && nvfp4_experts)
                 std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with NVFP4 experts (it moved an NVFP4 "
                                      "pack's answers by about as much as its quantization does); STRATA_ROUTE_TAIL_SKIP=7 turns it on\n");
