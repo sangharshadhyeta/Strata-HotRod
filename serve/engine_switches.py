@@ -212,8 +212,8 @@ ROWS = [
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
     ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "A confident decode window can stop after one pass instead of running every pass of the loop. "
-     "Off (the default) runs every pass; measure only records how big the later passes' change is and changes no output; "
+     "Experimental: a confident decode window can stop after one pass instead of running every pass of the loop (on the 12 GB "
+     "test card a stop saved only 1-7 ms of a ~200 ms window). Off (the default) runs every pass; measure only records how big the later passes' change is and changes no output; "
      "on skips passes, but only after shadow windows have validated the rule.",
      words("measure", "on", "token")),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
