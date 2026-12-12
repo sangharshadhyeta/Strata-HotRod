@@ -1824,6 +1824,27 @@ void loop_skip_measure(const float* x, const float* y, int64_t n_el, int n_rows,
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on (loop_adapter.hpp): the per-window pass decision.  The signal and the threshold are read here, on
+// the device, so the graph that follows is chosen by what this window measured.  The signal is written first and fenced, then the word the
+// host spins on (both are mapped host memory), so a host that sees the word sees the signal.
+__global__ void loop_seg_decide_k(const double* __restrict__ acc, const float* __restrict__ thr, int strict, int32_t* __restrict__ word,
+                                  const int32_t* __restrict__ tag, double* __restrict__ sigout) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const double e = acc[1];
+    const double sig = e > 0.0 ? sqrt(acc[0] / e) : (double) NAN;
+    const double th = (double) thr[0];
+    const bool stop = strict ? (sig < th) : (sig <= th);   // false for a NaN on either side
+    sigout[0] = sig;
+    __threadfence_system();
+    *(volatile int32_t*) word = tag[0] + (stop ? 1 : 0);
+    __threadfence_system();
+}
+void loop_seg_decide(const double* acc, const float* thr, int strict, int32_t* word, const int32_t* tag, double* sigout, void* stream) {
+    if (!acc || !thr || !word || !tag || !sigout) throw std::invalid_argument("loop_seg_decide: bad arguments");
+    loop_seg_decide_k<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(acc, thr, strict, word, tag, sigout);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 void native_route_post(const RoutePostArgs& r, void* stream) {
     if (!stream || r.n_tok < 1) throw std::invalid_argument("native_route_post: a stream and at least one row");
     const bool mask_on = r.mask != nullptr && r.logits != nullptr && r.ids != nullptr && r.weights != nullptr && g_mask_stats != nullptr;
@@ -2803,6 +2824,7 @@ struct LaLearn {
     int last_launch = -1;                  // the window of the last batch launched (-1: none)
     bool cad_on = true;                    // STRATA_LA_CADENCE (default on): the due-based cadence and the batch gate; 0 = as before
     unsigned long long skipped = 0;        // windows whose batch was not launched (no set trained in them)
+    unsigned long long stopped = 0;        // windows the per-window pass choice stopped early (verify.cpp seg_*): they ran only some visits, so their batch is not launched and they are not in `win`
     // host: the real main-stream waits (the batch not done when a window's launch came): windows that found it pending, and the timed ones
     unsigned long long win_pending = 0, win_waited = 0;
     double wait_ms_total = 0.0;   // the timed waits so far (ms)
@@ -2963,6 +2985,9 @@ bool la_learn_alloc(int64_t n_layers, int64_t n_embd, int lo, bool timing, std::
     return true;
 }
 bool la_learn_active() { return g_la != nullptr && scratch_here(); }
+// the learner's VRAM per visit (every array of it is a multiple of the visit count V, see la_new), 0 when it is not allocated: what one more
+// pass of the loop costs the learner is this times the core's layers (--loop-passes auto's cap check, generate.cpp)
+uint64_t la_learn_bytes_per_visit() { return g_la != nullptr && g_la->V > 0 ? (uint64_t) (g_la->bytes / (size_t) g_la->V) : 0ull; }
 
 // the forward, on cs (in the window's graph)
 void la_learn_forward(int64_t visit, int dist, const float* x, int n, void* stream) {
@@ -3099,6 +3124,13 @@ void la_learn_pre_launch(void* stream) {
     cudaStreamWaitEvent(cs, s.ev_done, 0);
 }
 
+// A window the pass choice stopped before its last pass: the visits it did not run left their forward/label buffers as the last full window
+// wrote them, so a batch over all visits would train on stale rows.  The window trains nothing and is not counted in `win` (the cadence's
+// window index and the decide/reinit counters only advance on windows that ran every visit); it is counted here and reported.
+void la_learn_stopped_window() {
+    if (!la_learn_active()) return;
+    g_la->stopped += 1;
+}
 // after a learning window's graph is launched on cs: the batch on the side stream, which waits for the window's end and records done
 static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train);
 void la_learn_post_launch(void* stream, const int* res, int n) {
@@ -3256,7 +3288,11 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
             const int med = per.empty() ? 0 : per[per.size() / 2];
             out += pre + ": trained in " + std::to_string(nt) + " of " + std::to_string(s.win) + " windows";
             if (s.cad_on) out += " (cadence median " + std::to_string(med) + ")";
-            out += ", " + std::to_string(s.skipped) + " windows whose training launch was skipped (no set due)\n";
+            out += ", " + std::to_string(s.skipped) + " windows whose training launch was skipped (no set due)";
+            if (s.stopped > 0)   // the per-window pass choice's stopped windows: outside the count above (they ran only some visits)
+                out += "; " + std::to_string(s.stopped) + " more windows were stopped early by the pass choice and did not train (" +
+                       std::to_string(s.win + s.stopped > 0 ? (int) (100 * s.stopped / (s.win + s.stopped)) : 0) + "% of all windows)";
+            out += "\n";
         }
     }
     // the resets: each (s,d)'s last one, logged when its count has grown (the recent picks, the plain router's hits, the old leader's)

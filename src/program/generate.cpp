@@ -1037,7 +1037,7 @@ struct Options {
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given); the cap when loop_auto is set
-    bool loop_auto = false;                ///< --loop-auto (or --loop-passes auto): each window may pick its pass count up to the cap (not built yet: see below)
+    bool loop_auto = false;                ///< --loop-auto (or --loop-passes auto): each window picks its pass count, 1 up to the cap (verify.cpp seg_*; the cap is --loop-passes N or, for auto, measured from the free memory)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
@@ -1198,8 +1198,8 @@ void usage() {
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json); 'own' = no file (zero-start low-rank entry/mixer and scalars; rank and chunk sized from the free VRAM, overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
-                 "  --loop-passes N|auto recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8); auto = the cap 2 with the per-window pick (--loop-auto)\n"
-                 "  --loop-auto          each window may pick its pass count up to the --loop-passes cap (the pick is not built yet: every window runs the cap)\n"
+                 "  --loop-passes N|auto recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8); auto = the per-window pick (--loop-auto) with the cap measured from the free memory\n"
+                 "  --loop-auto          each window picks its own pass count k, from 1 up to the cap: --loop-passes N sets the cap, 'auto' measures it (half of the free VRAM plus RAM against the extra passes' K/V and GDN state, at most 8, for a file adapter at most its trained T_max). Two independent buttons: STRATA_LOOP_SKIP=on (stop after one pass when the window is confident: every draft row at or above the re-check gate's P_HI) and STRATA_LOOP_MORE=on (a pass beyond the second only while the window is not confident after the pass before it; a cut is armed only when shadow windows showed that a confident window's real stop path (coda and head included) emits what the full window emits, held-out checked at STRATA_LOOP_SKIP_RISK); --loop-auto turns both on unless the variable is set. The first windows with a drafter confidence are shadows (they run the stop path for real at each cut, then every pass) while the rule is validated; a window with no drafter confidence (one token, suffix or chain draft) runs every pass\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -1942,8 +1942,10 @@ static void chunk_learn_sample_wait(ChunkLearn& L, int64_t tokens, double wait_m
     chunk_learn_store(L);
 }
 
-/// GPU name, total VRAM, context, K/V mode and format, batch and whether a draft is loaded: a short string
-static std::string vram_reserve_key(const Options& o) {
+/// GPU name, total VRAM, context, K/V mode and format, batch and whether a draft is loaded: a short string.  `batch` is the --batch
+/// the key is for (the start's own, or the one asked for before the slots were carved); `with_cells` = false leaves out the
+/// --batch-context part (the saved slot choice is keyed that way, so a plain start finds it).
+static std::string vram_reserve_key_for(const Options& o, int batch, bool with_cells) {
     cudaDeviceProp p{};
     std::string name = "unknown";
     unsigned long long total_mib = 0;
@@ -1954,9 +1956,9 @@ static std::string vram_reserve_key(const Options& o) {
     for (char& c : name)
         if (c == '"' || c == '\\') c = '_';   // the file is read back by its quotes: a key keeps none
     return name + " " + std::to_string(total_mib) + "MiB ctx" + std::to_string((long long) o.max_context) + " kv" +
-           std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(o.batch) +
+           std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(batch) +
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
-           (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
+           (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? " nodraft" : " draft") +
            // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
            [] {
@@ -1966,6 +1968,10 @@ static std::string vram_reserve_key(const Options& o) {
                return n > 0 ? " fs" + std::to_string(std::min(64, n)) : std::string();
            }();
 }
+static std::string vram_reserve_key(const Options& o) { return vram_reserve_key_for(o, o.batch, true); }
+/// The key of the saved --batch slot size (vram-reserve.json, same file and format as the reserve): the VRAM key of the --batch in force
+/// without the c<cells> part, so a later plain start finds the cells the last start needed, plus " slots" (its own entry, not the reserve's).
+static std::string batch_slots_key(const Options& o, int batch) { return vram_reserve_key_for(o, batch, false) + " slots"; }
 /// The key of the RAM entries (ram-reserve.json): the VRAM key, the vision path (--vision: its embeddings and image buffers
 /// are RAM the gap and margin measure), and the memory floor the tier is sized above.  --vision is o.vision.
 static std::string ram_reserve_key(const Options& o) {
@@ -2867,7 +2873,157 @@ static void recheck_prefetch(strata::core::ExpertSource* src, const std::vector<
     }
 }
 
+// ---- --batch start fallback ----------------------------------------------------------------------------------------------
+// A start that fails today is retried; a start that works is never touched.  The first attempt runs the existing sizing and
+// allocations exactly as before.  Only where it would end in an error - the prompt path's buffers do not fit beside the expert
+// cache, or the cache holds no slot at all (the verify windows need one) - the engine execs itself with the same arguments and
+// a larger --vram-reserve-mib (the cache gives back the MiB the failing allocation lacked, plus the batch windows' arena), and
+// from the second retry --prefill 256.  Each retry prints one line saying what it reduced.  STRATA_START_FALLBACK counts the
+// retries (at most kStartFallbackMax).  Linux only: on Windows exec would start a new process under the launcher, so there the
+// failure stays as it was.
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+static std::vector<std::string> g_start_argv;   ///< the command line as the engine was started (for the fallback's exec)
+static constexpr int kStartFallbackMax = 3;
+static int start_fallback_attempt() {
+    const char* v = std::getenv("STRATA_START_FALLBACK");
+    return v != nullptr ? std::atoi(v) : 0;
+}
+// The batch windows' device arena after the expert cache (Verifier::batch_tail_layout, with the window size the verifier is
+// initialised with: kVerifyMaxT with --batch-mtp, else max(spec, min(slots, kVerifyMaxT)) - the same rule as the verifier's init).
+static int64_t batch_tail_device_bytes(const strata::core::ModelGeometry& g, int slots, int spec, bool batch_mtp) {
+    if (slots <= 0) return 0;
+    const int max_t = batch_mtp ? (int) strata::kernels::kVerifyMaxT
+                                : std::max(spec, std::min(slots, (int) strata::kernels::kVerifyMaxT));
+    return (int64_t) strata::core::Verifier::batch_tail_layout(g, slots, max_t).total;
+}
+// The smallest slot a --batch slot can serve: one prompt chunk, the speculative window and one chunk of safety.  --prefill 0 reads the
+// prompt in verify windows, so the window stands for the chunk then.
+static int64_t batch_slot_floor_cells(const Options& o) {
+    const int64_t chunk = o.prefill_chunk > 0 ? o.prefill_chunk : (int64_t) strata::kernels::kVerifyMaxT;
+    return 2 * chunk + std::max<int64_t>(o.spec, 0);
+}
+// The cells a slot's session holds now: the same rule as the carve (--batch-context below --max-context, else --max-context).
+static int64_t batch_slot_cells_now(const Options& o) {
+    return o.batch_context > 0 && o.batch_context < o.max_context ? o.batch_context : o.max_context;
+}
+// The start fallback's slot halving.  Each step is max(cells / 2, floor) and the search ends at the first step that frees `need_b` bytes over
+// all the slots (device 0's share, priced by session_bytes, the arithmetic the carve uses) or at the floor.  One restart takes every step.
+// A need of zero or less, or a slot already at the floor, takes none.
+struct BatchShrink { int64_t from = 0, cells = 0, freed_b = 0; int halvings = 0; };
+static BatchShrink batch_slot_shrink(const Options& o, const strata::core::ModelGeometry& g, int64_t K, int64_t hi0, int64_t need_b) {
+    BatchShrink r;
+    r.from = r.cells = batch_slot_cells_now(o);
+    const int64_t floor_c = batch_slot_floor_cells(o);
+    if (o.batch <= 0 || need_b <= 0 || r.cells <= floor_c) return r;
+    const int64_t full = (int64_t) strata::core::session_bytes(g, r.cells, K, 0, hi0);
+    for (;;) {
+        r.cells = std::max<int64_t>(r.cells / 2, floor_c);
+        r.halvings++;
+        r.freed_b = (int64_t) o.batch * (full - (int64_t) strata::core::session_bytes(g, r.cells, K, 0, hi0));
+        if (r.freed_b >= need_b || r.cells == floor_c) return r;
+    }
+}
+// The saved slot choice (vram-reserve.json, batch_slots_key).  g_slots_batch is the --batch the key is made from (set before the carve, when
+// the slots are sized: the carve may give back slots, the key must not change with it); g_slots_from_saved says the cells in force came from
+// that choice.  STRATA_START_SLOTS is set (to the cells) only by a restart that shrank the slots: the engine that starts under it saves the
+// cells that worked once it serves.  A user's own --batch-context is never saved, so the marker is the only way to tell the two apart.
+static int g_slots_batch = 0;
+static bool g_slots_from_saved = false;
+static const char* const kStartSlotsEnv = "STRATA_START_SLOTS";
+static bool start_slots_restart() { return std::getenv(kStartSlotsEnv) != nullptr; }
+// The slot step's words in the start fallback line.
+static std::string batch_shrink_what(const Options& o, const BatchShrink& sh) {
+    return "slots of " + std::to_string(sh.from) + " cells" +
+           (o.batch_context > 0 ? (g_slots_from_saved ? " (the saved choice, a starting point)" : " (your --batch-context, a starting point)")
+                                : std::string()) +
+           " shrunk to " + std::to_string(sh.cells) + " (frees " + std::to_string(sh.freed_b >> 20) + " MiB; conversations longer than " +
+           std::to_string(sh.cells) + " cells run alone)";
+}
+// Re-executes this engine with the same arguments.  `reserve_mib` >= 0 sets --vram-reserve-mib (an explicit reserve, so no learned one is read),
+// `batch_context` > 0 sets --batch-context, and `smaller_chunk` sets --prefill 256.  Returns only when the retry cannot be made; the caller then
+// fails as it did before.
+static bool start_fallback_restart(const std::string& what, int64_t reserve_mib, bool smaller_chunk, int64_t batch_context, int loop_cap = 0) {
+#if defined(_WIN32)
+    (void) what; (void) reserve_mib; (void) smaller_chunk; (void) batch_context; (void) loop_cap;
+    return false;
+#else
+    const int attempt = start_fallback_attempt();
+    if (attempt >= kStartFallbackMax || g_start_argv.empty()) return false;
+    std::vector<std::string> av;
+    for (size_t i = 0; i < g_start_argv.size(); ++i) {
+        const std::string& a = g_start_argv[i];
+        const bool replaced = (reserve_mib >= 0 && a == "--vram-reserve-mib") || (batch_context > 0 && a == "--batch-context") ||
+                              (smaller_chunk && a == "--prefill") || (loop_cap > 0 && a == "--loop-passes");
+        if (replaced && i + 1 < g_start_argv.size()) { ++i; continue; }   // the value after it is replaced below
+        av.push_back(a);
+    }
+    std::string how;   // what the restart sets, for the line
+    if (batch_context > 0) {
+        av.push_back("--batch-context"); av.push_back(std::to_string(batch_context));
+        how += "--batch-context " + std::to_string(batch_context);
+    }
+    if (reserve_mib >= 0) {
+        av.push_back("--vram-reserve-mib"); av.push_back(std::to_string(reserve_mib));
+        how += std::string(how.empty() ? "" : " and ") + "--vram-reserve-mib " + std::to_string(reserve_mib);
+    }
+    if (smaller_chunk) {
+        av.push_back("--prefill"); av.push_back("256");
+        how += std::string(how.empty() ? "" : " and ") + "--prefill 256";
+    }
+    if (loop_cap > 0) {   // --loop-passes auto's cap as a number (the per-window pick stays on through --loop-auto; STRATA_LOOP_CAP_AUTO marks the number as the engine's own)
+        av.push_back("--loop-passes"); av.push_back(std::to_string(loop_cap));
+        av.push_back("--loop-auto");
+        how += std::string(how.empty() ? "" : " and ") + "--loop-passes " + std::to_string(loop_cap);
+        setenv("STRATA_LOOP_CAP_AUTO", "1", 1);
+    }
+    std::fprintf(stderr, "strata serve: --batch start fallback %d of %d: %s, restarting with %s\n",
+                 attempt + 1, kStartFallbackMax, what.c_str(), how.c_str());
+    std::fflush(nullptr);
+    setenv("STRATA_START_FALLBACK", std::to_string(attempt + 1).c_str(), 1);
+    // the slot marker: set only when this restart shrinks the slots, cleared otherwise, so no later restart inherits it
+    if (batch_context > 0) setenv(kStartSlotsEnv, std::to_string((long long) batch_context).c_str(), 1);
+    else unsetenv(kStartSlotsEnv);
+    std::vector<char*> cav;
+    for (auto& s : av) cav.push_back(const_cast<char*>(s.c_str()));
+    cav.push_back(nullptr);
+    execv("/proc/self/exe", cav.data());
+    std::fprintf(stderr, "strata serve: the restart could not be started (exec failed)\n");
+    unsetenv(kStartSlotsEnv);
+    return false;
+#endif
+}
+
+// --loop-passes auto's cap, once it is a number the engine chose (not the user's --loop-passes N): the passes in force, the learned-cap entry
+// (vram-reserve.json beside the profile, key "<vram key> loopcap": the largest cap that has worked on this machine and setup), and what one extra
+// pass costs in VRAM at the end of the start.  A start that ends short of VRAM, or a window graph that finds none, shrinks the cap and restarts
+// (start_fallback_restart) instead of failing every request: the VRAM reserve stays as it is, the passes give the room back.
+static int g_loop_cap = 0;
+static int64_t g_loop_pass_bytes = 0;
+static std::string g_loop_cap_file, g_loop_cap_key;
+static void loop_cap_shrink(const std::string& what, int64_t deficit_b) {
+    if (g_loop_cap <= 2) {
+        std::fprintf(stderr, "strata serve: --loop-passes auto: %s, and the cap is already 2 passes: this card has no room for more\n", what.c_str());
+        return;
+    }
+    const int64_t per = std::max<int64_t>(g_loop_pass_bytes, 1ll << 20);
+    const int drop = (int) std::max<int64_t>(1, (deficit_b + per - 1) / per);
+    const int cap = std::max(2, g_loop_cap - drop);
+    if (cap >= g_loop_cap) return;
+    if (!g_loop_cap_file.empty()) {
+        auto learned = vram_reserve_read(g_loop_cap_file);
+        const auto it = learned.find(g_loop_cap_key);
+        learned[g_loop_cap_key] = it != learned.end() ? std::min<int64_t>(it->second, cap) : cap;
+        vram_reserve_write(g_loop_cap_file, learned);
+    }
+    std::fprintf(stderr, "strata serve: --loop-passes auto: %s (%lld MiB short; one extra pass costs about %lld MiB): the cap goes from %d to %d passes\n",
+                 what.c_str(), (long long) (deficit_b >> 20), (long long) (per >> 20), g_loop_cap, cap);
+    (void) start_fallback_restart("the loop's cap is too high for this card", -1, false, -1, cap);   // returns only when no restart can be made
+}
+
 int main(int argc, char** argv) {
+    g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -4428,10 +4584,14 @@ int main(int argc, char** argv) {
         // --batch with a loop runs: the batch windows walk the loop's schedule and every per-visit state is per slot (verify.cpp init_slots
         // refuses a slot whose visit state differs from the stage's own, and capture_commit_batch commits each visit).  The refusal that
         // was here is lifted; it is unproven on a GPU until the batch-vs-solo test (docs/LOOP_EXCEPTIONS.md, E6) has run.
-        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
-        if (o.loop_auto)   // the per-window pick is not built: until it is, every window runs the cap, as --loop-passes N does
-            std::fprintf(stderr, "strata generate: --loop-auto: every window runs the cap of %d passes; the per-window pick waits for the pass-2 skip "
-                                 "(STRATA_LOOP_SKIP=on or token logs the rule's decisions)\n", passes);
+        int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        // --loop-auto: each window picks k passes, 1..cap.  Both buttons of the pick are switched on here unless the user set them
+        // (STRATA_LOOP_SKIP=on: stop after one pass when the drafter confidence is high; STRATA_LOOP_MORE=on: a pass beyond the second only while the window is still unconfident); the
+        // verifier reads them at its own start, after this point.  Without --loop-auto the buttons are the user's own variables.
+        if (o.loop_auto) {
+            strata_set_env_default("STRATA_LOOP_SKIP", "on");
+            strata_set_env_default("STRATA_LOOP_MORE", "on");
+        }
         if (passes < 2 || passes > 8) {
             std::fprintf(stderr, "strata generate: --loop-passes %d: the recurrent core runs 2..8 passes\n", passes);
             return 2;
@@ -4444,8 +4604,82 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
         }
+        // --loop-passes auto (--loop-auto without a number): the cap is measured, not set.  The state a pass beyond the first adds is the K/V of
+        // the core's QSA layers (the whole context, in the cache's format) and the recurrent state of its GDN layers; the cap is the most passes
+        // whose extra state stays within HALF of the free VRAM plus the available RAM (the other half stays for the experts, the prompt and the
+        // rest), at most the schedule's 8, and for a file adapter at most its trained T_max (passes past it reuse the last trained pass's LoRA,
+        // which was never trained).  The start's own sizing still checks the real fit afterwards.  The adapter is loaded again with the cap.
+        if (o.loop_auto && o.loop_passes == 0) {
+            const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            const int64_t core_q = la.core_end / I - la.core_start / I, core_g = (la.core_end - la.core_start) - core_q;
+            const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
+            const int fmt = strata::core::qsa_kv_hybrid() ? strata::kernels::kKvHybrid
+                          : strata::core::qsa_kv_q4()     ? strata::kernels::kKvQ4
+                          : strata::core::qsa_kv_int8()   ? strata::kernels::kKvInt8
+                                                          : strata::kernels::kKvF16;
+            const uint64_t pages = (uint64_t) ((o.max_context + qs.page_size - 1) / qs.page_size);
+            const double kv_pass = (double) pages * (double) strata::kernels::kv_block_bytes(qs, fmt) * (double) core_q;
+            const double gdn_floats = (double) g.ssm_state_size * (double) g.ssm_v_heads * (double) g.ssm_state_size +
+                                      (double) g.ssm_conv_channels * (double) (g.ssm_d_conv - 1);
+            const double per_pass = kv_pass + gdn_floats * 4.0 * (double) core_g;
+            size_t vfree = 0, vtotal = 0;
+            const bool vram_known = cudaMemGetInfo(&vfree, &vtotal) == cudaSuccess;
+            if (!vram_known) (void) cudaGetLastError();
+            const auto host_mem = strata::core::sample_host_memory();   // no reading: the RAM counts as 0, the cap stays conservative
+            // VRAM and RAM are two budgets, not one pool: a pass's state must fit half of each on its own (the old rule added them, so a card
+            // with 11.7 GiB free and 26 GiB of RAM read as "20 GiB of room" and the cap came out 8 on a card that had room for 4).  This is
+            // the estimate BEFORE the engine sizes its weights, the expert cache, the look-ahead learner (visits x its per-visit arrays) and the
+            // window graphs, none of which exist yet; it is therefore an upper bound.  The real fit is checked at the end of the start (the
+            // "free VRAM with everything loaded" check, loop_cap_shrink) and by the first window graph that finds no VRAM (the graph OOM hook):
+            // each shrinks the cap, keeps the VRAM reserve as it is, restarts once and remembers the cap that worked (vram-reserve.json, "loopcap").
+            const double room_v = 0.5 * (double) (vram_known ? vfree : 0), room_r = 0.5 * (double) (host_mem ? host_mem->available : 0);
+            const double room = std::min(room_v, room_r);
+            int cap = per_pass > 0.0 ? 1 + (int) std::min<double>(7.0, std::floor(room / per_pass)) : 8;
+            const bool file_adapter = o.loop_adapter != "own";
+            if (file_adapter) cap = std::min(cap, std::max(2, la.t_max));
+            cap = std::max(2, std::min(8, cap));
+            int learned_cap = 0;   // the cap that worked (or the shrunk one) on this machine and setup, from an earlier start
+            {
+                const std::string lfile = vram_reserve_path(o), lkey = vram_reserve_key(o) + " loopcap";
+                const auto learned = vram_reserve_read(lfile);
+                const auto it = learned.find(lkey);
+                if (it != learned.end() && it->second >= 2 && it->second < cap) {
+                    learned_cap = (int) it->second;
+                    cap = learned_cap;
+                }
+            }
+            std::fprintf(stderr, "strata generate: --loop-passes auto: each extra pass adds up to %.0f MiB of state (K/V %.0f MiB for %lld QSA layers, GDN %lld layers); "
+                                 "room %.0f MiB (the smaller of half the free VRAM %.0f MiB and half the available RAM %.0f MiB)%s%s; the cap is %d passes "
+                                 "(the start checks the real fit once everything is loaded)\n",
+                         per_pass / 1048576.0, kv_pass / 1048576.0, (long long) core_q, (long long) core_g, room / 1048576.0,
+                         room_v / 1048576.0, room_r / 1048576.0, file_adapter ? ", limited by the adapter's trained T_max" : "",
+                         learned_cap > 0 ? ", lowered to the cap an earlier start on this setup needed (vram-reserve.json)" : "", cap);
+            if (cap != passes) {
+                passes = cap;
+                loop_sum.clear();
+                loop_err.clear();
+                // (loop_adapter_load frees the first load before it takes the new one; the free-memory delta below is then the new count's)
+                if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, loop_sum, loop_err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+                    return 2;
+                }
+            }
+        }
         if (loop_measured && cudaMemGetInfo(&loop_fb1, &loop_tb) == cudaSuccess && loop_fb0 > loop_fb1)
             loop_vram_bytes = (int64_t) (loop_fb0 - loop_fb1);
+        // the cap is the engine's own (--loop-passes auto, or the number its own restart gave: STRATA_LOOP_CAP_AUTO): remembered for the end of the
+        // start and the graph OOM hook, which shrink it when the card has no room (loop_cap_shrink).  A user's --loop-passes N is never changed.
+        if (o.loop_auto && passes > 2 && (o.loop_passes == 0 || std::getenv("STRATA_LOOP_CAP_AUTO") != nullptr)) {
+            g_loop_cap = passes;
+            g_loop_cap_file = vram_reserve_path(o);
+            g_loop_cap_key = vram_reserve_key(o) + " loopcap";
+        }
+        if (o.loop_auto)
+            std::fprintf(stderr, "strata generate: --loop-auto: each window runs 1 to %d passes (skip %s, more %s); every window runs all %d until the thresholds are "
+                                 "learned (STRATA_LOOP_SKIP / STRATA_LOOP_MORE; docs/OWN_MODE_LEARNER.md 9.12)\n",
+                         passes, std::getenv("STRATA_LOOP_SKIP") ? std::getenv("STRATA_LOOP_SKIP") : "off",
+                         std::getenv("STRATA_LOOP_MORE") ? std::getenv("STRATA_LOOP_MORE") : "off", passes);
         int loop_dev = 0;
         (void) cudaGetDevice(&loop_dev);
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s, %.0f MiB on CUDA%d) from %s\n", loop_sum.c_str(),
@@ -6286,6 +6520,23 @@ int main(int argc, char** argv) {
         o.batch_groups = 1;
     }
     if (o.batch > 0) {
+        g_slots_batch = o.batch;
+        // the cells the last start needed (saved by the serve path after a slot-shrink fallback, batch_slots_key): a start with no
+        // --batch-context of its own uses them as its starting point, so its first attempt fits and no restart is needed.  An explicit
+        // --batch-context always wins; a saved value at or above --max-context is not a shrink and is ignored.  No --batch: never read.
+        if (o.batch_context <= 0) {
+            const std::string sfile = vram_reserve_path(o);
+            const std::string skey = batch_slots_key(o, o.batch);
+            const auto saved = vram_reserve_read(sfile);
+            const auto it = saved.find(skey);
+            if (it != saved.end() && it->second > 0 && it->second < o.max_context) {
+                o.batch_context = it->second;
+                g_slots_from_saved = true;
+                std::fprintf(stderr, "strata serve: --batch: slots of %lld cells from the saved choice (the last start needed them "
+                                     "smaller than --max-context; delete \"%s\" from %s or pass --batch-context to change)\n",
+                             (long long) o.batch_context, skey.c_str(), sfile.c_str());
+            }
+        }
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
         // --batch-context: the slot sessions hold fewer cells than the main one (a conversation that would outgrow one runs solo)
@@ -7101,6 +7352,26 @@ int main(int argc, char** argv) {
             }
         }
         if (o.expert_cache == 0) {
+            // --batch: the verify windows need the expert tier, at least one slot, and the slots' sessions and this reserve left none.
+            // The retry comes first from the slots: halving them (one restart, the fewest halvings that free what one slot and the
+            // batch windows' arena lack) leaves the reserve as asked.  Only when the slots reach their floor short of it does the reserve
+            // come down to what leaves one slot (the old retry), with the MiB the halved slots freed counted.
+            if (o.batch > 0) {
+                const int64_t tail_b = batch_tail_device_bytes(g, o.batch, o.spec, batch_mtp);
+                const int64_t room_b = (int64_t) free_b - mtp_bind - pipe_first - fs_bytes - blob - tail_b - (prefill_mib << 20);
+                if (room_b < ((int64_t) o.vram_reserve_mib << 20)) {
+                    const int64_t lack_b = ((int64_t) o.vram_reserve_mib << 20) - room_b;
+                    const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+                    const BatchShrink sh = batch_slot_shrink(o, g, K, hi0, lack_b);
+                    const int64_t reserve_after = std::min<int64_t>(o.vram_reserve_mib, (room_b + sh.freed_b) / (1ll << 20));
+                    if (sh.halvings > 0 && (sh.freed_b >= lack_b || reserve_after >= kSmallReserveMib))
+                        start_fallback_restart(batch_shrink_what(o, sh), sh.freed_b >= lack_b ? -1 : reserve_after, false, sh.cells);
+                    else if (reserve_after >= kSmallReserveMib)
+                        start_fallback_restart("the expert cache holds no slot at a " + std::to_string(o.vram_reserve_mib) +
+                                               " MiB reserve (one slot is " + std::to_string(blob >> 20) + " MiB, the batch windows' arena " +
+                                               std::to_string(tail_b >> 20) + " MiB)", reserve_after, false, -1);
+                }
+            }
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
                                                             : std::min(o.vram_reserve_mib, kSmallReserveMib);
@@ -9830,6 +10101,41 @@ int main(int argc, char** argv) {
                 }
                 err.clear();
                 continue;
+            }
+            // --batch: the prompt path's own buffers (no loan: the cache had too few slots to lend) and the batch windows' arena do not
+            // fit beside the expert cache.  The start is retried with the MiB they lack added to the reserve (the cache, sized first,
+            // gives them back), and from the second retry with a 256-token chunk.  The MiB come from the real counts: the owned
+            // buffers of the chunk that failed (Prefill::bytes_needed_owned), the headroom own_fits keeps (512 MiB), and the arena.
+            if (o.batch > 0 && err.find("do not fit") != std::string::npos) {
+                size_t fb_now = 0, tb_now = 0;
+                cudaMemGetInfo(&fb_now, &tb_now);
+                (void) cudaGetLastError();
+                const int64_t own_b = (int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr);
+                const int64_t tail_b = batch_tail_device_bytes(g, o.batch, o.spec, batch_mtp);
+                const int64_t short_b = own_b + (512ll << 20) + tail_b - (int64_t) fb_now;
+                const int64_t more_mib = (short_b + (1ll << 20) - 1) >> 20;
+                if (more_mib > 0) {
+                    const bool smaller = start_fallback_attempt() >= 1 && o.prefill_chunk > 256;
+                    // The slots are halved first, and the reserve rises by the MiB the prompt path lacks in the same restart.  The cache is sized
+                    // from whatever is free above the reserve, so MiB the slots give back alone would only grow the cache; the reserve is what
+                    // keeps them for the prompt path.  The freed MiB cover the rise, so the cache keeps its slots, and it gives up MiB only
+                    // when the slots reach their floor first.
+                    const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+                    const BatchShrink sh = batch_slot_shrink(o, g, K, hi0, (int64_t) more_mib << 20);
+                    if (sh.halvings > 0)
+                        start_fallback_restart(batch_shrink_what(o, sh), o.vram_reserve_mib + more_mib, smaller, sh.cells);
+                    else
+                        start_fallback_restart("the " + std::to_string(o.prefill_chunk) + "-token prompt buffers (" +
+                                               std::to_string(own_b >> 20) + " MiB) and the batch windows' arena (" +
+                                               std::to_string(tail_b >> 20) + " MiB) lack " + std::to_string(more_mib) +
+                                               " MiB beside the expert cache", o.vram_reserve_mib + more_mib, smaller, -1);
+                    std::fprintf(stderr, "strata serve: --batch: no restart is left: the prompt path's %lld-token buffers and the "
+                                         "batch windows need %lld MiB more than the %lld MiB free beside the expert cache "
+                                         "(restart attempts used: %d of %d); a smaller --max-context, --kv q4_0, a smaller "
+                                         "--prefill, or --batch 2 would make room\n",
+                                 (long long) o.prefill_chunk, (long long) (more_mib), (long long) (fb_now >> 20),
+                                 start_fallback_attempt(), kStartFallbackMax);
+                }
             }
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
@@ -12818,6 +13124,37 @@ int main(int argc, char** argv) {
             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
+            // a start that went through a slot-shrink fallback has served: the cells it runs with worked, so they are the saved choice
+            // (batch_slots_key) for the next start, and a plain start begins there instead of failing and restarting.  The saved value only
+            // moves here, on a start that served; a start that needs them smaller again is shrunk again by the fallback and saves that.
+            if (start_slots_restart() && g_slots_batch > 0 && o.batch > 0 && o.batch_context > 0 && o.batch_context < o.max_context) {
+                const std::string sfile = vram_reserve_path(o);
+                const std::string skey = batch_slots_key(o, g_slots_batch);
+                auto saved = vram_reserve_read(sfile);
+                saved[skey] = o.batch_context;
+                vram_reserve_write(sfile, saved);
+                std::fprintf(stderr, "strata serve: --batch: slots of %lld cells saved for the next start (this start needed them "
+                                     "smaller than --max-context)\n", (long long) o.batch_context);
+            }
+            // --loop-passes auto's cap against what is really free now (the session, the expert cache, the learner and the draft head are all
+            // allocated): a start that ends below the safe line gives passes back instead of serving on a full card (requests then fail or
+            // stall: N6 of 12 Dec ended at 142 MiB with 8 passes and its first window graph found no VRAM).  What one pass costs is read off what
+            // is allocated: the K/V (the resident cells only when it streams) and the recurrent state of the core's layers, and the learner's
+            // arrays of the core's visits; the window graphs are not in it (they are captured on the first request, the graph OOM hook below
+            // covers them), so the drop is a lower bound on what is needed and the restart may need to be repeated (at most the start fallback's 3).
+            if (g_loop_cap > 2 && free_b != 0) {
+                const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+                const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+                const int64_t core_q = la.core_end / I - la.core_start / I, core_g = (la.core_end - la.core_start) - core_q;
+                const uint64_t gdn_b = ((uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size +
+                                        (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1)) * 4ull;
+                g_loop_pass_bytes = (int64_t) ((uint64_t) core_q * strata::core::qsa_state_bytes(g, o.max_context, false) + (uint64_t) core_g * gdn_b) +
+                                    (int64_t) (strata::kernels::la_learn_bytes_per_visit() * (uint64_t) (la.core_end - la.core_start));
+                if (free_mib < kVramSafeMib)
+                    loop_cap_shrink("this start ended at " + std::to_string((long long) free_mib) + " MiB of VRAM free, below the " +
+                                        std::to_string((long long) kVramSafeMib) + " MiB line",
+                                    (kVramSafeMib - free_mib) << 20);
+            }
             // the reserve for the next start (vram-reserve.json): a start that ends below the safe line records the
             // reserve the warning below suggests; one that ends well above it lowers a learned value again (not below
             // the default), so the learned value can come down as well as go up
@@ -12840,6 +13177,10 @@ int main(int argc, char** argv) {
                         vram_reserve_write(rfile, learned);
                         std::fprintf(stderr, "strata serve: a window graph found no VRAM: VRAM reserve %lld MiB learned for the "
                                              "next start (this one ran with %lld MiB)\n", (long long) next, (long long) used);
+                        // --loop-passes auto: the loop's passes are what made the graphs big (every pass adds its visits' nodes to every window
+                        // size's graph), so the passes give the room back too: the cap shrinks by what the 256 MiB step above is worth in passes
+                        // and the engine restarts with it (the reserve above stays as learned).  Returns only when no restart can be made.
+                        loop_cap_shrink("a window graph found no VRAM", 256ll << 20);
                     });
                 }
                 if (free_mib < kVramSafeMib) {
@@ -18166,6 +18507,17 @@ int main(int argc, char** argv) {
                 ver.route_budget_window(true, !merged);   // STRATA_ROUTE_BUDGET_DYN: the decode budget of this window (no-op when off); AUTO: not a merged window
                 // SPEC-recheck-gated step F/G: the rows' shift caps, after the window's arm is known (a cap test's arm 1 uses its candidate)
                 if (g_on) ver.route_shift_cap_window(g_bk.data(), g_pv.data(), T, g_audit);
+                // THE PER-WINDOW PASS CHOICE (STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on): the window's confidence is the smallest drafter probability over
+                // the rows that have one, the SAME values the re-check by draft confidence reads (g_bk / g_pv above: bucket 10 = no drafter
+                // probability for that row).  No row with one (a window of one token, a suffix or chain draft, the first window): NaN, the window runs
+                // every pass.  The verifier drops it for the re-check's own windows (control, exact successor, audit, held rows).
+                {
+                    double pass_c = std::numeric_limits<double>::quiet_NaN();
+                    for (int r = 0; r < T; ++r)
+                        if (g_bk[(size_t) r] != strata::core::gate::kNone)
+                            pass_c = pass_c == pass_c ? std::min(pass_c, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
+                    ver.set_pass_confidence(pass_c);
+                }
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;

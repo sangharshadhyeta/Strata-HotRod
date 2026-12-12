@@ -1755,9 +1755,15 @@ bool loop_own_load(const std::string& path, std::string& msg) {
         return false;
     }
     const LoopAdapter& cfg = g_pub;
-    if (h.n_embd != (int64_t) cfg.n_embd || h.num_passes != (int64_t) cfg.num_passes || h.core_start != (int64_t) cfg.core_start ||
-        h.core_end != (int64_t) cfg.core_end || h.entry_rank != (int64_t) cfg.entry_rank || h.hc != (int64_t) cfg.hc ||
-        h.n_floats != (int64_t) g_own_host.size()) {
+    // Each extra pass owns one independent block of own_stride floats (own_param_count), so a file written for another pass count is
+    // usable block by block: the passes it holds are taken, passes it lacks keep the start values already in g_own_host (the learner's
+    // default), and passes the engine does not run are dropped.  Every other dimension must match, and the file's float count must be
+    // exactly its own pass count's.  A loop-auto run with a cap above 2 reads a file saved by a fixed 2-pass run this way.
+    const int64_t stride_f = own_stride(cfg.n_embd, cfg.entry_rank);
+    const bool same_dims = h.n_embd == (int64_t) cfg.n_embd && h.core_start == (int64_t) cfg.core_start &&
+                           h.core_end == (int64_t) cfg.core_end && h.entry_rank == (int64_t) cfg.entry_rank && h.hc == (int64_t) cfg.hc;
+    if (!same_dims || h.num_passes < 2 || h.n_floats != (h.num_passes - 1) * stride_f ||
+        (int64_t) g_own_host.size() != (int64_t) (cfg.num_passes - 1) * stride_f) {
         msg = "saved for another loop shape (ignored)";
         return false;
     }
@@ -1770,12 +1776,15 @@ bool loop_own_load(const std::string& path, std::string& msg) {
         return false;
     }
     f.seekg((std::streamoff) sizeof h, std::ios::beg);
-    std::vector<float> vals((size_t) h.n_floats);
-    f.read(reinterpret_cast<char*>(vals.data()), (std::streamsize) (vals.size() * sizeof(float)));
+    std::vector<float> file_vals((size_t) h.n_floats);
+    f.read(reinterpret_cast<char*>(file_vals.data()), (std::streamsize) (file_vals.size() * sizeof(float)));
     if (!f) {
         msg = "read failed (ignored)";
         return false;
     }
+    std::vector<float> vals = g_own_host;   // the start values of every pass; the file's passes replace their blocks
+    const size_t take = std::min(vals.size(), file_vals.size());
+    std::copy(file_vals.begin(), file_vals.begin() + (std::ptrdiff_t) take, vals.begin());
     // commit: the host copy and every device, or the previous values back on both
     const std::vector<float> old = g_own_host;
     g_own_host = std::move(vals);

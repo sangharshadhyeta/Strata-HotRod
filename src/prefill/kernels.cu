@@ -2896,4 +2896,39 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     check("gate_attn");
 }
 
+// ---- STRATA_LOOP_SKIP / STRATA_LOOP_MORE on the prompt read (docs/OWN_MODE_LEARNER.md 9.14): the change of each row ----
+namespace {
+// One block per row, 256 threads, a shared-memory tree (no warp-size assumption).  Doubles for the two sums: a row is 10240 floats and the
+// quantity is a ratio of squared norms that the decision compares with a bound of the order 1e-2.
+__global__ void rows_rel_change_kernel(const float* __restrict__ x, const float* __restrict__ y, int64_t dim, float* __restrict__ out) {
+    const float* xr = x + (int64_t) blockIdx.x * dim;
+    const float* yr = y + (int64_t) blockIdx.x * dim;
+    double d = 0.0, e = 0.0;
+    for (int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
+        const double a = (double) xr[i], b = (double) yr[i];
+        d += (a - b) * (a - b);
+        e += a * a;
+    }
+    __shared__ double sd[256], se[256];
+    sd[threadIdx.x] = d;
+    se[threadIdx.x] = e;
+    __syncthreads();
+    for (unsigned o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) {
+            sd[threadIdx.x] += sd[threadIdx.x + o];
+            se[threadIdx.x] += se[threadIdx.x + o];
+        }
+        __syncthreads();
+    }
+    // the decode measure's definition (loop_skip_measure): sqrt(sum (x - y)^2 / sum x^2).  A row with no energy has no change to speak of: NaN,
+    // which the host counts as "not settled" (the pass runs)
+    if (threadIdx.x == 0) out[blockIdx.x] = se[0] > 0.0 ? (float) sqrt(sd[0] / se[0]) : __int_as_float(0x7fc00000);
+}
+}  // namespace
+void rows_rel_change(const float* x, const float* y, int64_t dim, int64_t rows, float* out, void* stream) {
+    if (rows <= 0 || dim <= 0) return;
+    rows_rel_change_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, y, dim, out);
+    check("rows_rel_change");
+}
+
 }  // namespace strata::prefill

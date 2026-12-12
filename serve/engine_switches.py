@@ -130,9 +130,13 @@ ROWS = [
      "How many times the middle layers run. Applies only when a loop adapter is configured; valid values are 1 (off) or 2 to 8.",
      {**num(1, True), "off_value": 1, "max": 8}),
     ("--loop-auto", "Pass count per window", "toggle", False,
-     "Each window may pick its own pass count, up to the Loop passes setting (the same as --loop-passes auto). Not built yet: every "
-     "window runs the cap today, as without this. Applies only when a loop adapter is configured.",
+     "Each window may pick its own pass count, up to the Loop passes setting (the same as --loop-passes auto). Applies only when a "
+     "loop adapter is configured.",
      flags("--loop-auto")),
+    ("STRATA_LOOP_CAP_AUTO", "Loop pass cap is the engine's own", "toggle", False,
+     "Set by the engine itself when it restarts with a smaller pass cap (--loop-passes auto found the card too full): it marks the "
+     "number after --loop-passes as the engine's choice, which it may lower again, and not as a count you asked for. Leave it off; "
+     "a --loop-passes N you set is never changed. Applies only with --loop-auto and a loop adapter.", env_on_off()),
     ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
      "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
      "the loop type's own rule. Applies only when a loop adapter is loaded.", {"ranks": True}),
@@ -151,18 +155,57 @@ ROWS = [
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
-    ("STRATA_LOOP_SKIP", "Pass 2 skip", "words", "off",
+    ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
      "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
-     "pass's change is. on learns live from the windows whether a rule holds (a router margin threshold, and the own-delta bound) and "
-     "logs what it would skip: learns and logs; skipping arrives in a later version, so no pass 2 is skipped yet. token learns and logs "
-     "the same rule per row; it is measure-only, since a skipped row cannot leave the GDN recurrence. "
-     "Applies only when a loop adapter is loaded.",
+     "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
+     "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
+     "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
+     "when the re-check gate is off, moved live by the gate's rule 5 when it is on; STRATA_RECHECK_P_HI sets the start). The rule is armed from "
+     "the start by that threshold, but it stops nothing until shadow windows validate it: until then every confident window is a shadow, which runs the stop path "
+     "for real (the same window stopped after pass 1, coda and head included), keeps the tokens that window emitted, rewinds the probe's indexer state, then runs "
+     "every pass, and every other window runs every pass. A cut validates when its held-out confident shadow samples show that the stop's ROW 0 is the full "
+     "window's ROW 0 in at least 1 - the risk of the cases (the same one-sided 90% bound as the other learners); a validated cut is withdrawn (every window runs "
+     "every pass, one log line) when that stops holding, and validated again when it recovers. A window with no drafter probability (one "
+     "token, a suffix or chain draft, the first window) and the re-check's own windows (control, exact successor, audit, held rows) always run "
+     "every pass. Until every cut is validated each confident window is a shadow; afterwards one window in 1 / risk or fewer when the probes are dear, the exit "
+     "report prints the probe cost against the saving, and the best learned threshold for comparison; neither decides anything. It is "
+     "used with the single stage only (not with a layer split, a batch, LoopCD, the PCIe balance or the later-pass "
+     "device plan: one log line names the blocker and every window then runs every pass). It works with the look-ahead learner: a "
+     "window that stops early trains the learner nothing (its later visits did not run), and the learner's report counts those "
+     "windows apart. The log reports the fire rate. "
+     "token only learns and logs the same rule per row: a row cannot skip a pass inside a window because the GDN recurrence of the later "
+     "rows reads it (docs/OWN_MODE_LEARNER.md 9.13). It applies to the prompt read as well as to decode: measure prints, per prompt read, the "
+     "per-row change deciles of each pass (labelled prefill); on makes one decision per segment of a layer-major read (per chunk of a "
+     "chunk-major one) from the (1 - risk) quantile of the segment's row changes, against a threshold learned from the prompt reads' own "
+     "samples (never decode's), with the same held-out check, 16 units before it arms and shadow segments that run pass 2 anyway. A segment "
+     "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
+     "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
+     "when a loop adapter is loaded.",
      words("measure", "on", "token")),
+    ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
+     "The MORE button of the per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
+     "is still unconfident after the pass before it, up to the pass count the loop was loaded with (--loop-passes N, or the measured cap with "
+     "--loop-passes auto). Confident is the re-check gate's word: every draft row's drafter probability is at or above its P_HI "
+     "(0.9 at the start, static when the gate is off, live when it is on). A cut stops windows only after it is validated: until shadow windows show, on "
+     "the held-out confident samples, that a confident window's real stop path after that pass (coda and head included) emits the full window's ROW 0 in at "
+     "least 1 - the risk of the cases, every confident window is a shadow and runs every pass. A validated cut is withdrawn when that stops holding. A pass whose cut is not validated always runs; windows with no drafter confidence and the re-check's "
+     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto turns it on unless this is set. Same single-stage conditions as the "
+     "skip. Applies only when a loop adapter of more than two passes is loaded. Decode only: the prompt read keeps its fixed pass count "
+     "(one log line per read: prompt segments have no confidence signal to decide extra passes from).", env_on_off()),
     ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,
-     "The share of the measured pass 2 changes that a skipped change may be larger than: the skip bound is that quantile of them. "
-     "A fraction from 0 to 1; it sets the bound in the measure, on and token reports. Applies only with the pass 2 skip set to "
-     "measure, on or token.",
+     "The share of windows a pass-choice stop may get wrong: a cut stops windows only when the held-out ROW 0 of the confident windows' stops "
+     "(drafter probability at or above the confidence threshold) agrees with the full window's row 0 in at least 1 - risk of the shadow windows "
+     "(mean miss plus 1.28 standard errors, the one-sided 90% normal quantile, must stay at or below the risk; the validation also needs at least 22 held-out samples at risk 0.1, derived from the risk), and is withdrawn when that stops holding. A fraction from 0 to 1; it also sets the bound in the measure and token reports, and how often a shadow window "
+     "calibrates the rule once every cut is validated (one window in 1 / risk, fewer when the probes cost more than risk times the best saving; until then every confident window is a shadow). Applies only with "
+     "the pass 2 skip set to measure, on or token, or with the more button on.",
      num(0.0)),
+    ("STRATA_RECHECK_P_HI", "Confidence threshold (re-check gate and pass choice)", "number", 0.9,
+     "The drafter probability at or above which a draft row counts as confident (clamped to 0.6-0.95). One threshold, two users: the re-check "
+     "gate (a confident row is not held for an exact re-run) and the SKIP / MORE pass choice (a decode window whose every draft row is "
+     "confident stops after the pass the rule allows). It applies with or without the re-check: with the re-check gate off it is the fixed "
+     "value you set; with the gate on its rule 5 may move it from measured flip rates (the saved gate state then wins over this start value). "
+     "The pass choice never learns its own threshold: shadow windows only measure whether the confident windows' real stop path agrees with the "
+     "full window, and withdraw a cut when that is proven worse than the pass 2 skip risk allows.", num(0.6)),
     ("STRATA_LOOP_OWN_GATE", "Own entry learner", "toggle", False,
      "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
      "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),

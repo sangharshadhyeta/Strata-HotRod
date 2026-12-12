@@ -402,6 +402,14 @@ void loop_stopp_rows(const float* logits, int n_vocab, int T, const int32_t* ids
 // acc[1] += sum x^2, acc[2] += n_rows (double).  Accumulates across calls; the host reads acc after the window's sync.
 void loop_skip_measure(const float* x, const float* y, int64_t n_el, int n_rows, double* acc, void* stream);
 
+// ---- STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on: the per-window pass decision (a device word the host reads between two graphs) ----
+// One thread.  acc: a (sum (x-y)^2, sum x^2, rows) triple of loop_skip_measure for THIS window (zeroed with the window).  sig = sqrt(acc[0] / acc[1])
+// (NaN when acc[1] is not positive).  stop = sig < thr[0] (strict: the skip rule on the entry change) or sig <= thr[0] (not strict: the pass
+// has settled against the bound); a NaN signal or a NaN threshold never stops (the next pass runs).  The host spins on word[0] (mapped host
+// memory) until it equals tag[0] or tag[0] + 1 (tag[0] is a fresh even number per window and decision, written by the host before the
+// launch; +1 = stop).  sigout[0] = sig (mapped, for the log and the learner).
+void loop_seg_decide(const double* acc, const float* thr, int strict, int32_t* word, const int32_t* tag, double* sigout, void* stream);
+
 // ---- own-mode learner measurements (loop_adapter.cu): 9 doubles per extra pass q, each a (d, e, count) triple of loop_skip_measure ----
 // entry (anchor vs m_prev) at 9q; the mixer's boundary step b (0 first core step, 1 last) at 9q + 3 + 3b.  Allocated only by the learner; zeroed
 // before each decode window; null (nothing launched) otherwise.

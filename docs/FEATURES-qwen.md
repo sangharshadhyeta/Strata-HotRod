@@ -351,7 +351,8 @@ Arguments (`args`):
 | `STRATA_LOOP_P2_OPEN` | unset | HotRod |  | (no comment) | src/core/verify.cpp:9825 |
 | `STRATA_LOOP_P2_RECOMPUTE` | see code | HotRod |  | only its stand-ins are computed again) \| all (its real picks are computed again too);  STRATA_LOOP_P2_NEW = normal (default: a pick pass 1 did not make follows the configured rules) \| standin (it takes a stand-in: no exact work in pass 2) \| none (pass 2 takes exactly pass 1's picks: no new pick, so no stand-in decision for one; type 8) | src/core/verify.cpp:9797, src/core/verify.cpp:9868 |
 | `STRATA_LOOP_P2_STANDIN_RANKS` | see code | HotRod |  | (no comment) | src/core/verify.cpp:9834 |
-| `STRATA_LOOP_SKIP` | see code | HotRod |  | (no comment) | src/core/verify.cpp:1249 |
+| `STRATA_LOOP_MORE` | unset | HotRod |  | the MORE button of the per-window pass choice: a pass beyond the second runs only while the pass before it has not settled (docs/OWN_MODE_LEARNER.md 9.12); --loop-auto turns it on | src/core/verify.cpp:1254 |
+| `STRATA_LOOP_SKIP` | see code | HotRod |  | on = the SKIP button of the per-window pass choice: a window may stop after one pass (9.12); token stays log-only (9.13) | src/core/verify.cpp:1264 |
 | `STRATA_LOOP_SLOTS` | unset | HotRod |  | (no comment) | src/core/verify.cpp:3363 |
 | `STRATA_LOOP_STOPP` | see code | HotRod |  | (no comment) | src/core/verify.cpp:1340 |
 | `STRATA_LOOP_SUBERR` | see code | HotRod |  | (no comment) | src/core/verify.cpp:1197 |

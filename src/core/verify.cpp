@@ -79,6 +79,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <optional>
 #include <thread>
@@ -258,7 +259,13 @@ struct RouteResidentCfg {
     long long gate_win = 0;                   ///< decode windows counted for the audit cadence (process-wide)
     uint32_t gate_bits = 0;                   ///< this window's uncertain-row hold bits (route_gate_rows; consumed by route_budget_window)
     bool gate_bits_set = false;               ///< route_gate_rows was called for this window
-    gate::State gs;                           ///< the learner's state: totals (eligible rows), P_HI, rank table (in-process for now)
+    bool gate_audit_win = false;              ///< route_gate_rows said this window is an audit window (consumed by route_budget_window)
+    // THE PER-WINDOW PASS CHOICE meets the re-check: this window must run every pass and feeds the pass-choice learner nothing (set by
+    // route_budget_window, consumed by seg_plan_window).  True for a control window (win_kind 1 fragile, 2 mask), a cut's exact successor
+    // (win_kind 3: they compare exact with exact or measure the noise, which a stopped window would corrupt), an audit window, and a window
+    // the gate holds rows of (the drafter is unsure of a row: it keeps every pass).
+    bool win_pass_all = false;
+    gate::State gs;                          ///< the learner's state: totals (eligible rows), P_HI, rank table (in-process for now)
     struct GateReq {                          ///< this request's gate counts (route_gate_take takes and resets them)
         long long held = 0, skipped = 0, audit_wins = 0, cuts = 0;
         long long au_moved[gate::kNone + 1] = {}, au_cut[gate::kNone + 1] = {}, au_flip[gate::kNone + 1] = {};
@@ -1246,15 +1253,33 @@ static void loop_suberr_register(int dev, double* sums, int steps, int per) {
 // (the signals, no decision); on (the window-level rule is learned live and each window's decision is logged; nothing is skipped yet);
 // token (the same rule per row of a window).  Any other value prints one line and is off.
 enum class SkipMode { kOff, kMeasure, kOn, kToken };
+// STRATA_LOOP_MORE (read once): the second button of the per-window pass choice.  on: a pass beyond the second runs only while the window is
+// still unconfident after the pass before it.  The window is CONFIDENT when every draft row classifies Confident under the re-check gate's P_HI
+// (recheck_gate.hpp classify: drafter probability >= P_HI; the live value when the gate is on, else the static 0.9 or STRATA_RECHECK_P_HI), and the
+// rule is armed at cut j only when shadow windows have shown that the confident windows' stop after pass j emits what the full window emits in at
+// least 1 - STRATA_LOOP_SKIP_RISK of the cases (held-out checked).  off (the default): every window runs the loaded pass count.  --loop-auto turns it on
+// (generate.cpp) unless the variable is set.  STRATA_LOOP_SKIP=on is the other button (the same rule at cut 0: stop after one pass); the two
+// are independent and one shadow window measures both.  The old change-between-passes signal is still measured (STRATA_LOOP_SKIP=measure's
+// lines), so MORE alone switches that measurement on too (loop_skip_mode returns kMeasure then).
+static bool loop_more_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LOOP_MORE");
+        if (v == nullptr || std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) return false;
+        if (std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0) return true;
+        std::fprintf(stderr, "STRATA_LOOP_MORE=%s: only off and on are built; off used\n", v);
+        return false;
+    }();
+    return on;
+}
 static SkipMode loop_skip_mode() {
     static const SkipMode m = [] {
         const char* v = std::getenv("STRATA_LOOP_SKIP");
-        if (v == nullptr || std::strcmp(v, "off") == 0) return SkipMode::kOff;
+        if (v == nullptr || std::strcmp(v, "off") == 0) return loop_more_on() ? SkipMode::kMeasure : SkipMode::kOff;
         if (std::strcmp(v, "measure") == 0) return SkipMode::kMeasure;
         if (std::strcmp(v, "on") == 0) return SkipMode::kOn;
         if (std::strcmp(v, "token") == 0) return SkipMode::kToken;
         std::fprintf(stderr, "STRATA_LOOP_SKIP=%s: only off, measure, on and token are built; off used\n", v);
-        return SkipMode::kOff;
+        return loop_more_on() ? SkipMode::kMeasure : SkipMode::kOff;
     }();
     return m;
 }
@@ -1324,7 +1349,7 @@ struct LiveLearner {
             const char* what = st == 0 ? "no margin threshold clears the training samples"
                                : st == 1 ? "a margin threshold clears the training samples, the held-out check is not met"
                                          : "the held-out check is met: this rule would skip";
-            std::fprintf(stderr, "STRATA_LOOP_SKIP %s: %s (%zu samples, bound %.4g, theta %.4g, share %.4g); not applied, no skip is built\n",
+            std::fprintf(stderr, "STRATA_LOOP_SKIP %s: %s (%zu samples, bound %.4g, theta %.4g, share %.4g); logged only: the window skip runs on the drafter confidence\n",
                          name, what, s.size(), bound, v.theta, v.share);
         }
     }
@@ -1332,6 +1357,72 @@ struct LiveLearner {
 // The windows measured before the own step max follows their median (STRATA_LOOP_OWN_STEP_MAX unset).  16: the median of fewer values moves
 // with a single window, so a run's first windows do not set the step.  A stated count, not tuned.
 constexpr size_t kStepMinWindows = 16;
+// The learner of the per-window pass choice (STRATA_LOOP_SKIP=on = skip, STRATA_LOOP_MORE=on = more; verify.hpp seg_*): THE CONFIDENCE RULE.
+// The signal is the drafter's own confidence, known BEFORE the window launches: c = the smallest drafter probability over the window's draft
+// rows (generate.cpp: dprob[r], the probability the MTP drafter gave the token row r must output; the same value the re-check by draft
+// confidence buckets).  A window with no drafter signal (one token, a suffix or chain draft, the first window, a path that does not hand one in)
+// has c = NaN and runs every pass.  The window stops after pass j when c is at or above tau_j; the host knows it at launch, so the chain's graphs
+// are launched back to back with no decision round trip (verify.cpp seg_plan_window).
+//  skip (cut 0): stop after one pass.   more (cuts 1 .. N-2): stop after pass j, i.e. a pass beyond the second runs only while the window is
+//  still unconfident after the pass before it.  One shadow window measures both buttons.
+// Ground truth: a SHADOW window never stops itself.  Before it runs every pass it runs the STOP PATH for real at every owned cut j (verify.cpp
+// seg_probe_shadow: the same window as a genuine stop after pass j - the pass graphs up to j, the fill, the CODA and the head), measures the
+// tokens that window emitted, rewinds the indexer tails, and then runs the full window.  The comparison is what a stop changes: the tokens the
+// window emits (its first row, then each next row while the draft was confirmed) with the stop against without it.  There is no logit lens: the
+// coda is always run, as in a real stop (a first version compared the coda-less early-exit head with the final token: agreement was 0 of 16-60
+// samples in every leg, because that comparison measures what no stop does).  A sample is (c, whether the stop's emitted tokens equal the full window's).
+// The decision is the USER's confidence threshold, not a learned one (the old ladder, own_learn::conf_verdict, is printed for comparison only): the
+// window stops after cut j when it is confident, i.e. every draft row classifies Confident under the re-check gate's P_HI (c >= P_HI), and only
+// once the cut is VALIDATED: the held-out confident shadow samples, judged on ROW 0 (the stop's row 0 against the full window's row 0), clear the risk
+// (conf_verdict_fixed.found and held_ok).  Until then the user's threshold selects the shadows only: every confident window is a shadow and runs
+// every pass, so no stop is taken on the drafter's confidence alone.  A validated cut is WITHDRAWN (not validated any more) only when the held-out
+// samples prove the stop worse than STRATA_LOOP_SKIP_RISK allows (conf_verdict_fixed.worse), and it is validated again when they recover.  The pays-check
+// (share of windows stopped x the pass time a stop saves, against the probe time a window carries on average) is a log line and the cadence's input,
+// not a veto.  Once every owned cut is validated, one confident window in `every` is a shadow, every = ceil(1 / risk) (the share the risk allows),
+// stretched when a shadow window's probes cost more than risk x the best saving (seg_learn).
+struct SegLearn {
+    bool skip_on = false, more_on = false;
+    int N = 0;
+    double p_hi = 0.9;                             // the re-check gate's P_HI now (route_resident_cfg().gs.p_hi; set by loop_skip_window before each step)
+    bool gate_live = false;                        // the gate is on (P_HI moves with its rule 5); false: P_HI is the static start value (or STRATA_RECHECK_P_HI)
+    unsigned long long every = 0;                  // a shadow every `every` windows; 0 until seg_learn's first step sets it to ceil(1 / risk), then the measured costs move it
+    unsigned long long every_logged = 0;
+    struct Cut {
+        std::vector<strata::core::own_learn::SkipSample> s;   // the shadow samples of this cut: c (margin), miss (change)
+        size_t cached = 0;                          // samples at the last verdict (it refreshes when they have grown by an eighth)
+        strata::core::own_learn::SkipLive v;        // the LEARNED LADDER's verdict: logged for comparison, never decides
+        strata::core::own_learn::SkipLive fx;       // the decision: the fixed rule c >= P_HI of the re-check gate (conf_verdict_fixed)
+        size_t fx_n = 0;                            // samples at the last fixed verdict
+        double fx_p = NAN;                          // the P_HI of the last fixed verdict
+        int state = -1;                             // the logged state: 0 no threshold, 1 clears training only, 2 clears both but does not pay, 3 armed
+        double tau = NAN;                           // the armed threshold
+        double csum = 0.0;                          // sum of the samples' c
+        unsigned long long agree = 0;               // samples whose every row agreed with the final token (log only)
+        unsigned long long agree0 = 0;              // samples whose row 0 agreed with the full window's row 0 (the validated quantity)
+        double ro_ms = 0.0, p_ms = 0.0, fin_ms = 0.0;           // summed times: the probe at this cut (wall ms), the pass graph j, the fin graph of this cut (GPU event intervals)
+        unsigned long long ro_n = 0, p_n = 0, fin_n = 0;
+    };
+    std::vector<Cut> cut;                          // [j], j = 0 .. N - 1 (the probe and fin sums exist for j <= N - 2, the pass sums for j >= 1)
+    bool shadow_cur = false;                       // the window now running (or just run) is a shadow
+    bool shadow_pending = false;                   // a shadow is due and has not run yet (a window with no signal cannot be one)
+    unsigned long long windows = 0, c_windows = 0, chain_windows = 0, shadows = 0;
+    double total_ms = 0.0;                         // the chain windows' GPU time (events: every graph they launched)
+    double shadow_ro_ms = 0.0;                     // the probe wall time of the shadow windows that ran every pass
+    unsigned long long shadow_full = 0;
+    unsigned long long chain_by_t[9] = {};          // [T]: windows of T tokens (1..8) that took the chain (the exit line shows which sizes it ran)
+    std::vector<unsigned long long> k_hist;        // [k]: windows that ran k passes
+};
+// What one chain window measured (loop_skip_window fills it after the window's sync; NaN / -1 = not measured).
+struct SegWin {
+    bool chain = false, shadow = false;
+    bool probe = false;             // the window was a stop-path probe of a shadow: only its graph times count (seg_learn)
+    int krun = 0, T = 0;
+    double conf = NAN;              // the window's c (the drafter signal handed in before the launch; NaN: none)
+    std::vector<signed char> agree; // [j]: 1 a stop after pass j emits what the full window emitted (every row), 0 not, -1 unknown
+    std::vector<signed char> agree0;   // [j]: 1 the stop after pass j emits the full window's ROW 0, 0 not, -1 unknown (the validated quantity)
+    std::vector<double> ro_ms, p_ms, fin_ms;   // [j]: the stop-path probe at cut j (wall ms), the pass graph j, the fin graph of cut j
+    double total_ms = 0.0;
+};
 struct LoopSkipBlock {
     double* sums = nullptr;          // the device sums (verify.hpp lp_skip_): 3 x passes
     int passes = 0;                  // T: index 0 is the first later pass's entry, index 3p the core end of later pass p (p = 1 .. T-1)
@@ -1357,12 +1448,181 @@ struct LoopSkipBlock {
     SkipMode mode = SkipMode::kOff;
     LiveLearner win{"on (window)"};
     LiveLearner rw{"token (row)"};
+    SegLearn sg;                     // the per-window pass choice (STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on)
 };
 static std::vector<LoopSkipBlock> g_lp_skip_blocks;
 static LoopSkipBlock* loop_skip_find(const double* sums) {
     for (auto& b : g_lp_skip_blocks)
         if (b.sums == sums) return &b;
     return nullptr;
+}
+// One window's step of the pass-choice learner (after the window's sync, from loop_skip_window): the window's measurements in (SegWin), the next
+// window's thresholds out (thr: the verifier's host words, NaN = never stop) and whether the next window is a shadow.
+static void seg_learn(SegLearn& sg, const SegWin& w, float* thr, bool& shadow_next) {
+    if (!sg.skip_on && !sg.more_on) return;
+    namespace ol = strata::core::own_learn;
+    const int N = sg.N;
+    const double risk = skip_risk();
+    if (sg.every == 0) {   // the first step: the cadence the risk allows (ceil(1 / risk)), which the measured costs then stretch
+        sg.every = std::max<unsigned long long>(1ull, (unsigned long long) std::ceil(1.0 / risk));
+        sg.every_logged = sg.every;
+    }
+    if (w.probe) {   // a probe is a genuine stop run only to be measured: its graph times are measurements, it is no window of the cadence
+        for (int j = 0; j < N && (size_t) j < w.p_ms.size(); ++j) {
+            SegLearn::Cut& c = sg.cut[(size_t) j];
+            if (j >= 1 && w.p_ms[(size_t) j] == w.p_ms[(size_t) j]) { c.p_ms += w.p_ms[(size_t) j]; ++c.p_n; }
+            if (w.fin_ms[(size_t) j] == w.fin_ms[(size_t) j]) { c.fin_ms += w.fin_ms[(size_t) j]; ++c.fin_n; }
+        }
+        return;
+    }
+    // a cut is owned by a button: SKIP the first (stop after one pass), MORE the cuts before a pass beyond the second
+    auto active = [&](int j) { return j == 0 ? sg.skip_on : (sg.more_on && j >= 1 && j <= N - 2); };
+    auto mean = [](double sum, unsigned long long n) { return n != 0 ? sum / (double) n : (double) NAN; };
+    const int krun = std::max(1, std::min(w.krun > 0 ? w.krun : N, N));
+    ++sg.windows;
+    if (w.conf == w.conf) ++sg.c_windows;
+    sg.k_hist[(size_t) krun] += 1;
+    if (w.chain) sg.total_ms += w.total_ms;
+    for (int j = 0; j < N && (size_t) j < w.ro_ms.size(); ++j) {   // the event times of the graphs this window launched
+        SegLearn::Cut& c = sg.cut[(size_t) j];
+        if (w.ro_ms[(size_t) j] == w.ro_ms[(size_t) j]) { c.ro_ms += w.ro_ms[(size_t) j]; ++c.ro_n; }   // (the probe at this cut, wall ms)
+        if (j >= 1 && w.p_ms[(size_t) j] == w.p_ms[(size_t) j]) { c.p_ms += w.p_ms[(size_t) j]; ++c.p_n; }
+        if (w.fin_ms[(size_t) j] == w.fin_ms[(size_t) j]) { c.fin_ms += w.fin_ms[(size_t) j]; ++c.fin_n; }
+    }
+    if (w.chain && w.shadow) sg.shadow_pending = false;   // (this window was the due shadow)
+    // the ground truth: a shadow window that ran every pass gives one sample per cut it read out
+    if (w.chain && w.shadow) {
+        ++sg.shadows;
+        if (krun == N) {
+            ++sg.shadow_full;
+            for (int j = 0; j < N - 1; ++j)
+                if ((size_t) j < w.ro_ms.size() && w.ro_ms[(size_t) j] == w.ro_ms[(size_t) j]) sg.shadow_ro_ms += w.ro_ms[(size_t) j];
+            for (int j = 0; j < N - 1; ++j) {
+                // THE SAMPLE IS ROW 0: the change is whether the stop's row 0 differs from the full window's row 0.  That is what the stop is
+                // validated on (the held-out check and the withdrawal both read it); the every-row agreement is counted for the log only
+                if (!active(j) || !(w.conf == w.conf) || (size_t) j >= w.agree0.size() || w.agree0[(size_t) j] < 0) continue;
+                SegLearn::Cut& c = sg.cut[(size_t) j];
+                ol::SkipSample x;
+                x.margin = w.conf;
+                x.ratio = 0.0;
+                x.change = w.agree0[(size_t) j] != 0 ? 0.0 : 1.0;
+                c.s.push_back(x);
+                c.csum += x.margin;
+                if (w.agree0[(size_t) j] != 0) ++c.agree0;
+                if ((size_t) j < w.agree.size() && w.agree[(size_t) j] == 1) ++c.agree;
+            }
+        }
+    }
+    // The pass time a stop at cut j saves: the passes after j, each at its measured graph time (the last one includes the coda and the head, as
+    // the fin graph does too), minus the fin graph's own time.  The fin graph's time comes from the probes (each is a genuine stop), so it is measured
+    // before the first sample.  NaN while any of it is unmeasured (the cut then does not pay).
+    auto saved = [&](int j) {
+        double s = 0.0;
+        for (int i = j + 1; i < N; ++i) {
+            const double p = mean(sg.cut[(size_t) i].p_ms, sg.cut[(size_t) i].p_n);
+            if (!(p == p)) return (double) NAN;
+            s += p;
+        }
+        const SegLearn::Cut& c = sg.cut[(size_t) j];
+        const double fin = mean(c.fin_ms, c.fin_n);
+        return fin == fin ? s - fin : (double) NAN;
+    };
+    // the probes' time per window on average: only shadow windows probe, one in `every`
+    double r_tot = 0.0;
+    for (int j = 0; j < N - 1; ++j)
+        if (active(j)) {
+            const double r = mean(sg.cut[(size_t) j].ro_ms, sg.cut[(size_t) j].ro_n);
+            if (r == r) r_tot += r;
+        }
+    // the verdict of each owned cut: refreshed when its samples have grown by an eighth (the live learners' schedule: the total cost stays linear)
+    // and judged against its measured costs every window (the costs move without new samples)
+    for (int j = 0; j < N - 1; ++j) {
+        if (!active(j)) continue;
+        SegLearn::Cut& c = sg.cut[(size_t) j];
+        if (c.s.size() >= kStepMinWindows && c.s.size() >= c.cached + std::max<size_t>(1, c.cached / 8)) {
+            c.cached = c.s.size();
+            c.v = ol::conf_verdict(c.s, risk);   // (the learned ladder: only for the log line's comparison)
+        }
+        // THE DECISION RULE is the USER'S threshold: a window is confident when every draft row classifies Confident under the re-check gate's
+        // current P_HI (gate::classify: p >= p_hi), i.e. when c, the smallest draft-row probability, is at or above P_HI; P_HI is the gate's start
+        // value 0.9 or STRATA_RECHECK_P_HI, static when the gate is off, moved by its rule 5 when it is on (read live).  Nothing learned decides.
+        // The shadows are a GUARD and a measurement: per cut, the confident windows' true stop-path tokens against the full window's.  The cut is
+        // WITHDRAWN (windows run every pass, one log line) only when the held-out confident samples prove the stop worse than the risk (mean miss -
+        // kZ90 se > risk, i.e. the upper bound of their agreement is below 1 - risk), and is armed again when that stops being true.  Until
+        // the derived validation minimum of held-out confident samples exists the user's threshold acts, unvalidated.  Refreshed when the samples or P_HI changed.
+        if (c.fx_n != c.s.size() || !(c.fx_p == sg.p_hi)) {
+            c.fx_n = c.s.size();
+            c.fx_p = sg.p_hi;
+            c.fx = ol::conf_verdict_fixed(c.s, risk, sg.p_hi);
+        }
+        // the pays-check is a log line and the cadence's input only, never a veto of the user's threshold
+        const double r = mean(c.ro_ms, c.ro_n), sv = saved(j);
+        const double signal_share = sg.windows > 0 ? (double) sg.c_windows / (double) sg.windows : 0.0;   // (a window with no signal never stops)
+        const double stop_share = c.fx.share * signal_share;
+        const bool validated = c.fx.found && c.fx.held_ok;
+        const bool unvalidated = c.fx.n_held < ol::validation_min_n(risk);
+        {
+            static bool said_min = false;   // once per process: the derived validation floor (held-out confident samples)
+            if (!said_min) {
+                said_min = true;
+                std::fprintf(stderr, "strata loop confidence: validation needs %lld held-out confident row-0 samples (derived: zero disagreements bound the disagreement rate at the risk %.4g)\n",
+                             ol::validation_min_n(risk), risk);
+            }
+        }
+        const bool pays = r == r && sv == sv && stop_share * sv > r_tot / (double) sg.every;
+        // 0 withdrawn (proven worse), 1 armed by the user's threshold and not yet validated, 2 armed, samples inconclusive, 3 armed and validated
+        // A cut is ARMED (a stop may be taken at it) only when it is VALIDATED: a row-0 held-out check that clears the risk.  Until then every
+        // confident window is a shadow (seg_plan_window) and runs every pass, so no stop is taken on the drafter's confidence alone.  A withdrawn
+        // cut is simply not validated any more.
+        const int st = c.fx.worse ? 0 : validated ? 3 : unvalidated ? 1 : 2;
+        c.tau = st == 3 ? sg.p_hi : (double) NAN;
+        if (st == c.state) continue;
+        c.state = st;
+        const double n = (double) c.s.size();
+        const double cn = (double) c.fx.n_train + (double) c.fx.n_held;   // confident samples at the verdict
+        std::fprintf(stderr,
+                     "STRATA_LOOP_%s on: cut %d (after pass %d): %s (rule: every draft row at or above the re-check gate's P_HI = %.4g, %s; %zu shadow samples, "
+                     "%.0f confident (share %.4g); ROW 0 agreement of the stop with the full window: confident held-out %.4g (+-%.3g) over %lld windows, "
+                     "all samples %.4g; every row (log only) %.4g; for comparison the learned ladder would use c >= %.4g (%s, held-out agreement %.4g); stops %.4g of windows, "
+                     "shadow stop-path probes %.3f ms per window of %.3f ms, a stop saves %.3f ms, %s)\n",
+                     j == 0 ? "SKIP" : "MORE", j, j + 1,
+                     st == 0 ? "WITHDRAWN (not validated): the confident windows' stops are proven worse than the risk allows; until they validate again every confident window is a shadow and runs every pass"
+                     : st == 1 ? "armed by the user's threshold, not yet validated: windows run every pass (shadows only; fewer than the derived validation minimum of held-out confident shadow samples)"
+                     : st == 2 ? "armed by the user's threshold, not yet validated: the shadow samples neither validate nor prove it worse yet: windows run every pass (shadows only)"
+                               : "armed by the user's threshold and validated by the held-out row-0 check: confident windows stop here, one confident window in `every` is a shadow",
+                     sg.p_hi, sg.gate_live ? "live: the gate is on and moves it" : "static: the gate is off (the start value, or STRATA_RECHECK_P_HI)",
+                     c.s.size(), cn, c.fx.share,
+                     1.0 - c.fx.mean_held, c.fx.se_held, c.fx.n_held, n > 0.0 ? (double) c.agree0 / n : (double) NAN,
+                     n > 0.0 ? (double) c.agree / n : (double) NAN, c.v.theta,
+                     c.v.found ? (c.v.held_ok ? "clears both" : "clears training only") : "clears nothing", 1.0 - c.v.mean_held, stop_share,
+                     r_tot / (double) sg.every, r_tot, sv, pays ? "the stops would pay for the probes" : "the stops would not pay for the probes at this measure");
+    }
+    // the cadence: a shadow every ceil(1 / risk) windows, stretched so that the probes of one shadow window cost at most the risk share of the best
+    // saving a stop can make (the learning must not cost what the rule is meant to save)
+    double best = NAN;
+    bool any = false;
+    for (int j = 0; j < N - 1; ++j) {
+        if (!active(j)) continue;
+        any = true;
+        const double sv = saved(j);
+        if (sv == sv && !(best >= sv)) best = sv;
+    }
+    unsigned long long every = std::max<unsigned long long>(1ull, (unsigned long long) std::ceil(1.0 / risk));
+    if (r_tot > 0.0 && best == best && best > 0.0) every = std::max(every, (unsigned long long) std::ceil(r_tot / (risk * best)));
+    sg.every = every;
+    if (every >= 2 * sg.every_logged || 2 * every <= sg.every_logged) {   // (only a change of the order, not a tick of the estimate)
+        sg.every_logged = every;
+        std::fprintf(stderr,
+                     "strata loop confidence: shadow cadence one window in %llu (the stop-path probes of a shadow window cost %.3f ms against up to %.3f ms saved by a stop; risk %.4g)\n",
+                     every, r_tot, best, risk);
+    }
+    if (any && (sg.windows % sg.every) == sg.every - 1) sg.shadow_pending = true;   // due; it stays due until a window with a signal has run it
+    shadow_next = any && sg.shadow_pending;   // (the first shadow is the verifier's start value; none is a warm-up: the user's threshold acts from the start)
+    if (thr != nullptr) {
+        for (int j = 0; j < 8; ++j) thr[j] = NAN;
+        for (int j = 0; j < N - 1 && j < 8; ++j)
+            if (active(j)) thr[j] = (float) sg.cut[(size_t) j].tau;   // (NaN unless validated: a cut that is not validated never stops; seg_plan_window tests c >= the live P_HI)
+    }
 }
 // The deciles 10% .. 90% of v (sorted here; v is the caller's copy).  An empty list says so.
 static void loop_skip_deciles(std::vector<double>& v, const char* label) {
@@ -1383,11 +1643,48 @@ static void live_print(const LiveLearner& l) {
     const double n = (double) l.samples, e = (double) l.eligible, w = (double) l.would;
     std::fprintf(stderr,
                  "STRATA_LOOP_SKIP %s: samples %llu, the rule would skip %llu (share %.4g), of them %llu once the held-out check was met, "
-                 "and %llu of those kept the change at or below the bound (%.4g); not applied\n",
+                 "and %llu of those kept the change at or below the bound (%.4g); logged only\n",
                  l.name, l.samples, l.eligible, n > 0.0 ? e / n : NAN, l.would, l.would_matched,
                  w > 0.0 ? (double) l.would_matched / w : NAN);
 }
 static void loop_skip_print(const LoopSkipBlock& b) {
+    if (b.sg.skip_on || b.sg.more_on) {   // the per-window pass choice (the confidence rule): how often it fired, what it cost, honestly
+        const SegLearn& g = b.sg;
+        std::fprintf(stderr, "strata loop pass choice: %llu windows (%llu had a drafter confidence, %llu took the chain, %llu of them shadows, %llu of those ran every pass)",
+                     g.windows, g.c_windows, g.chain_windows, g.shadows, g.shadow_full);
+        std::fprintf(stderr, "; windows by passes run:");
+        for (size_t k = 1; k < g.k_hist.size(); ++k) std::fprintf(stderr, " %zu:%llu", k, g.k_hist[k]);
+        std::fprintf(stderr, "; chain windows by window size (tokens):");
+        for (int t = 1; t <= 8; ++t)
+            if (g.chain_by_t[t] != 0) std::fprintf(stderr, " %d:%llu", t, g.chain_by_t[t]);
+        if (g.chain_windows == 0) std::fprintf(stderr, " none");
+        std::fprintf(stderr, "\n");
+        // per cut j (a stop after pass j + 1, counting from 1): the shadow samples, the verdict, the share of windows that stopped here
+        for (int j = 0; j + 1 < g.N && (size_t) j < g.cut.size(); ++j) {
+            const bool owned = j == 0 ? g.skip_on : (g.more_on && j >= 1);
+            const SegLearn::Cut& c = g.cut[(size_t) j];
+            if (!owned) continue;
+            const double n = (double) c.s.size();
+            const double stopped = (size_t) (j + 1) < g.k_hist.size() ? (double) g.k_hist[(size_t) (j + 1)] : 0.0;
+            std::fprintf(stderr,
+                         "strata loop confidence cut %d (%s, after pass %d): shadow samples %zu, mean c %.4g, agreement of the stop with the full window %.4g, P_HI %.4g (%s), "
+                         "confident held-out agreement %.4g over %lld windows (learned ladder: c >= %.4g, held-out agreement %.4g), state %s, windows stopped here %.0f (share %.4g), stop-path probe %.3f ms wall (n %llu), "
+                         "pass graph %.3f ms, fin graph %.3f ms (n %llu)\n",
+                         j, j == 0 ? "SKIP" : "MORE", j + 1, c.s.size(), n > 0.0 ? c.csum / n : NAN, n > 0.0 ? (double) c.agree / n : NAN,
+                         g.p_hi, g.gate_live ? "live" : "static", 1.0 - c.fx.mean_held, c.fx.n_held, c.v.theta, 1.0 - c.v.mean_held,
+                         c.state == 3 ? "armed, validated" : c.state == 2 ? "armed, samples inconclusive" : c.state == 1 ? "armed by the user's threshold, not yet validated" : c.state == 0 ? "withdrawn (proven worse)" : "no verdict yet",
+                         stopped, g.windows > 0 ? stopped / (double) g.windows : NAN, c.ro_n ? c.ro_ms / (double) c.ro_n : NAN, c.ro_n,
+                         c.p_n ? c.p_ms / (double) c.p_n : NAN, c.fin_n ? c.fin_ms / (double) c.fin_n : NAN, c.fin_n);
+        }
+        // what the confidence rule costs: the stop-path probes run in shadow windows only
+        double ro_all = 0.0;
+        for (const auto& c : g.cut) ro_all += c.ro_ms;
+        std::fprintf(stderr,
+                     "strata loop confidence cost: a shadow window's stop-path probes take %.3f ms wall (%llu shadows that ran every pass), the probes total %.3f ms = %.4g of the "
+                     "chain windows' GPU time (%.3f ms); cadence one window in %llu\n",
+                     g.shadow_full > 0 ? g.shadow_ro_ms / (double) g.shadow_full : NAN, g.shadow_full, ro_all, g.total_ms > 0.0 ? ro_all / g.total_ms : NAN,
+                     g.total_ms, g.every);
+    }
     const double n1 = (double) b.n1, n2 = (double) b.n2, np = (double) b.np;
     std::fprintf(stderr,
                  "STRATA_LOOP_SKIP measure: later pass entry windows %llu rows %.0f mean_s1 %.6g; last pass core end windows %llu rows %.0f "
@@ -1472,11 +1769,34 @@ static void loop_skip_register(double* sums, int passes) {
     b.dist.assign(4 * P, std::vector<double>());
     b.corr.assign(P, std::vector<std::pair<double, double>>());
     b.mode = loop_skip_mode();
+    // the per-window pass choice's two buttons (verify.hpp seg_*): skip = STRATA_LOOP_SKIP=on, more = STRATA_LOOP_MORE=on, independent
+    b.sg.skip_on = b.mode == SkipMode::kOn;
+    b.sg.more_on = loop_more_on() && passes > 2;
+    b.sg.N = passes;
+    b.sg.every = std::max<unsigned long long>(1ull, (unsigned long long) std::ceil(1.0 / skip_risk()));   // (risk is in (0, 1]: never 0, never a modulo by 0)
+    b.sg.every_logged = b.sg.every;
+    b.sg.cut.assign((size_t) passes, SegLearn::Cut{});
+    b.sg.k_hist.assign((size_t) passes + 1, 0);
+    if (loop_more_on() && passes <= 2)
+        std::fprintf(stderr, "STRATA_LOOP_MORE on: the loop has %d passes, so there is no pass beyond the second to add (load more with --loop-passes N or --loop-auto)\n", passes);
+    if (b.sg.skip_on || b.sg.more_on) {
+        std::fprintf(stderr,
+                     "strata loop: the per-window pass choice is on (skip %s, more %s, up to %d passes): the rule is the re-check gate's confidence P_HI = %.4g (%s): "
+                     "a window whose every draft row has a drafter probability at or above it stops (skip: after one pass; more: a pass beyond the second only while it is "
+                     "not confident); a window with no drafter probability runs every pass.  Every cut is armed by that threshold from the start, not yet validated; "
+                     "one confident window in %llu or fewer is a SHADOW (it first runs the stop path for real at every owned cut, a genuine stop whose emitted tokens "
+                     "are compared with the full window's, then runs every pass), and a cut is withdrawn only when the held-out confident samples prove its agreement "
+                     "below 1 - %.4g (STRATA_LOOP_SKIP_RISK)\n",
+                     b.sg.skip_on ? "on" : "off", b.sg.more_on ? "on" : "off", passes, (double) route_resident_cfg().gs.p_hi,
+                     route_resident_cfg().gate_on ? "the gate is on and moves it" : "static: the gate is off", b.sg.every, skip_risk());
+    }
     if (b.mode == SkipMode::kOn || b.mode == SkipMode::kToken) {
         b.win.name = b.mode == SkipMode::kOn ? "on (window)" : "token (window)";
-        // what runs: the rule is learned and logged; no window or row is skipped (the window split that would skip pass 2 is not built)
-        std::fprintf(stderr, "STRATA_LOOP_SKIP %s: learns and logs; skipping arrives in a later version (no pass 2 is skipped)\n",
-                     b.mode == SkipMode::kOn ? "on" : "token");
+        // what runs: the window rule on the own-delta ratio and router margin is learned and logged only (the window skip itself runs on the entry
+        // change: seg_learn).  token is log-only: a skipped row cannot leave the sequence (docs/OWN_MODE_LEARNER.md 9.13)
+        std::fprintf(stderr, "STRATA_LOOP_SKIP %s: %s\n", b.mode == SkipMode::kOn ? "on" : "token",
+                     b.mode == SkipMode::kOn ? "the margin and ratio rule below learns and logs only; the window skip runs on the drafter confidence (see the pass-choice lines)"
+                                             : "learns and logs only: a row cannot skip a pass inside a window (the recurrence of the later rows reads it); see docs/OWN_MODE_LEARNER.md 9.13");
         if (!strata::kernels::loop_own())   // the own-delta signal is written by the own mode's launches only: the file adapter has no ratio to judge by
             std::fprintf(stderr, "STRATA_LOOP_SKIP %s: the own-delta signal exists only with --loop-adapter own; the rule has no samples\n",
                          b.mode == SkipMode::kOn ? "on" : "token");
@@ -1560,6 +1880,20 @@ void Verifier::stopp_window(int T, const int32_t* tokens, const int32_t* out) {
 
 // STRATA_LOOP_SKIP=measure: this window's step sizes, from the device sums' difference to the last window.  After the window's sync; two
 // small copies, no kernel and no sync of its own.
+// The own step max's move (the STEP MOVE line in loop_skip_window): the median of the clean windows' pass-2 changes is the new clamp.  The
+// clamp is the largest added change of an own step as a fraction of the residual's RMS (loop_adapter.cu own_step_max); loop_own_step_update
+// writes it between windows and changes nothing when STRATA_LOOP_OWN_STEP_MAX fixes it.  Logged when it moves.
+static void own_step_move(const std::vector<std::pair<double, double>>& pairs) {
+    std::vector<double> later;
+    later.reserve(pairs.size());
+    for (const auto& p : pairs) later.push_back(p.second);
+    std::sort(later.begin(), later.end());
+    const size_t n = later.size();
+    const double med = n % 2 == 1 ? later[n / 2] : 0.5 * (later[n / 2 - 1] + later[n / 2]);   // the median (the mean of the two middle values when n is even)
+    const double before = (double) strata::kernels::loop_own_step_bound();
+    if (strata::kernels::loop_own_step_update((float) med))
+        std::fprintf(stderr, "strata loop own: step max %.4g -> %.4g (median of %zu clean full-window later-pass changes)\n", before, med, n);
+}
 void Verifier::loop_skip_window() {
     if (lp_skip_ == nullptr) return;
     LoopSkipBlock* b = loop_skip_find(lp_skip_);
@@ -1576,7 +1910,12 @@ void Verifier::loop_skip_window() {
     // the same rule for every index: the window's own sums are the difference to the last window (the snapshot)
     auto diff = [&](size_t i) { return cur[i] - b->snap[i]; };
     const double d1 = diff(0), e1 = diff(1), r1 = diff(2);
-    b->rows1 += r1;
+    // A PROBE (seg_probing_) is a stopped run, not a window of the measure: its sums are no measurement of the passes a window runs, so no statistic
+    // takes them (n1, n2, depth, pairs, rows).  The snapshot still moves to the probe's end below, so the next run's difference starts there; and
+    // la_learn_before_launch zeroes these sums at the start of every run, so a probe is never counted twice.
+    const bool measure = !seg_probing_;
+    // A FULL run (every pass ran) is the only kind whose change is the window's own: only those pairs drive the own step bound (see below)
+    const bool full_run = seg_passes_run_ == 0 || seg_passes_run_ >= b->passes;
     const bool has1 = r1 > 0.0 && e1 > 0.0;
     const double s1 = has1 ? std::sqrt(d1 / e1) : 0.0;   // the relative step of the first later pass's entry: ||m1 - m0|| / ||m1||
     // each later pass p's core end: ||m_p - m_(p-1)|| / ||m_p||, from the sums at index 3p
@@ -1588,6 +1927,7 @@ void Verifier::loop_skip_window() {
         const double dp = diff(o), ep = diff(o + 1), rp = diff(o + 2);
         has[(size_t) p] = rp > 0.0 && ep > 0.0;
         s[(size_t) p] = has[(size_t) p] ? std::sqrt(dp / ep) : 0.0;
+        if (!measure) continue;
         LoopSkipBlock::Depth& dd = b->depth[(size_t) p];
         dd.rows += rp;
         if (has[(size_t) p]) {
@@ -1598,45 +1938,96 @@ void Verifier::loop_skip_window() {
                 if (s[(size_t) p] < cut_d[k]) ++dd.below[k];
         }
     }
-    b->rows2 += diff(3 * (size_t) last + 2);
-    for (size_t i = 0; i < K; ++i) b->snap[i] = cur[i];
+    const double rows2_now = diff(3 * (size_t) last + 2);
     const bool has2 = has[(size_t) last] != 0;
     const double s2 = s[(size_t) last];   // the last pass's core change, as before: ||m_last - m_(last-1)|| / ||m_last||
-    if (has1) {
-        static const double cut[4] = {0.01, 0.02, 0.05, 0.1};
-        ++b->n1;
-        b->sum1 += s1;
-        for (int k = 0; k < 4; ++k)
-            if (s1 < cut[k]) ++b->below[k];
+    for (size_t i = 0; i < K; ++i) b->snap[i] = cur[i];
+    if (measure) {
+        b->rows1 += r1;
+        b->rows2 += rows2_now;
+        if (has1) {
+            static const double cut[4] = {0.01, 0.02, 0.05, 0.1};
+            ++b->n1;
+            b->sum1 += s1;
+            for (int k = 0; k < 4; ++k)
+                if (s1 < cut[k]) ++b->below[k];
+        }
+        if (has2) {
+            ++b->n2;
+            b->sum2 += s2;
+        }
+        if (has1 && has2) {
+            ++b->np;
+            b->p1 += s1;
+            b->p2 += s2;
+            b->q1 += s1 * s1;
+            b->q2 += s2 * s2;
+            b->c12 += s1 * s2;
+        }
+        // the skip skeleton's pair: the entry against the first later pass's own core change (the change a skip of that pass would leave).
+        // The own step bound is the median of these, so only a CLEAN window's pair counts: a full run (a stopped window's later passes did not run),
+        // not a probe (its tokens are discarded), and not a shadow (a shadow's full run follows its probes, whose cache and indexer effects it
+        // inherits).  So the step can move only after kStepMinWindows clean windows.
+        if (full_run && !seg_shadow_now_ && has1 && b->passes > 1 && has[1] != 0) b->pairs.push_back({s1, s[1]});
     }
-    if (has2) {
-        ++b->n2;
-        b->sum2 += s2;
+    // the per-window pass choice (STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on): this window's samples in, the next window's thresholds out
+    {
+        const bool chain_win = seg_passes_run_ != 0;
+        const int krun = chain_win ? seg_passes_run_ : b->passes;
+        if (chain_win && !seg_probing_) {
+            ++b->sg.chain_windows;
+            if (last_t_ >= 1 && last_t_ <= 8) ++b->sg.chain_by_t[last_t_];
+        }
+        SegWin sw;
+        sw.chain = chain_win;
+        sw.probe = seg_probing_;   // a probe is a genuine stop run to be measured: seg_learn takes its graph times only
+        sw.shadow = chain_win && seg_shadow_now_ && seg_probes_ran_;   // (a shadow whose probes did not all run is no sample: it ran every pass, nothing more)
+        sw.krun = krun;
+        sw.T = last_t_;
+        sw.conf = seg_conf_win_;
+        const int Np = b->passes;
+        sw.agree.assign((size_t) Np, (signed char) -1);
+        sw.agree0.assign((size_t) Np, (signed char) -1);
+        sw.ro_ms.assign((size_t) Np, (double) NAN);
+        sw.p_ms.assign((size_t) Np, (double) NAN);
+        sw.fin_ms.assign((size_t) Np, (double) NAN);
+        if (chain_win) {
+            const OnDevice on_device(device_);
+            for (int k = 1; k < 3; ++k)
+                for (int j = 0; j < Np && j < kSegMax; ++j) {
+                    if (!seg_ev_used_[k][j]) continue;
+                    // the interval from the end of the graph before to the end of this one (seg_ev_from_; the first graph's starts at the window's start event)
+                    cudaEvent_t from = seg_ev_from_[k][j];
+                    if (from == nullptr || seg_ev_[k][j][1] == nullptr) continue;
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, from, seg_ev_[k][j][1]) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    (k == 1 ? sw.p_ms : sw.fin_ms)[(size_t) j] = (double) ms;
+                    sw.total_ms += (double) ms;
+                }
+            // a shadow window's ground truth: the stop path's probe at each cut (seg_probe_shadow ran them before this window) against what this window emitted
+            if (sw.shadow && !seg_probing_)
+                for (int j = 0; j + 1 < Np && j < kSegMax; ++j) {
+                    sw.agree[(size_t) j] = seg_probe_agree_[j];
+                    sw.agree0[(size_t) j] = seg_probe_agree0_[j];
+                    sw.ro_ms[(size_t) j] = seg_probe_have_[j] ? seg_probe_ms_[j] : (double) NAN;
+                }
+        }
+        for (int k = 0; k < 3; ++k)
+            for (int j = 0; j < kSegMax; ++j) seg_ev_used_[k][j] = false;
+        bool shadow_next = seg_shadow_next_;
+        {   // the decision rule's threshold: the re-check gate's current P_HI (verify.hpp seg_*; the live value when the gate is on, else the static start / env value)
+            const RouteResidentCfg& rcg = route_resident_cfg();
+            b->sg.p_hi = (double) rcg.gs.p_hi;
+            b->sg.gate_live = rcg.gate_on;
+        }
+        seg_learn(b->sg, sw, seg_thr_h_, shadow_next);
+        seg_shadow_next_ = shadow_next;
     }
-    if (has1 && has2) {
-        ++b->np;
-        b->p1 += s1;
-        b->p2 += s2;
-        b->q1 += s1 * s1;
-        b->q2 += s2 * s2;
-        b->c12 += s1 * s2;
-    }
-    // the skip skeleton's pair: the entry against the first later pass's own core change (the change a skip of that pass would leave)
-    if (has1 && b->passes > 1 && has[1] != 0) b->pairs.push_back({s1, s[1]});
-    // The own step max, when STRATA_LOOP_OWN_STEP_MAX is not set: the median of the measured pass-2 change, the same quantity the skip
-    // bound reads.  Only once kStepMinWindows windows are measured (before that the value in force stays), and only in own mode.
-    if (strata::kernels::loop_own() && b->pairs.size() >= kStepMinWindows) {
-        std::vector<double> later;
-        for (const auto& p : b->pairs) later.push_back(p.second);
-        std::sort(later.begin(), later.end());
-        const size_t n = later.size();
-        const double med = n % 2 == 1 ? later[n / 2] : 0.5 * (later[n / 2 - 1] + later[n / 2]);   // the median (the mean of the two middle values when n is even)
-        const double before = (double) strata::kernels::loop_own_step_bound();
-        if (strata::kernels::loop_own_step_update((float) med))
-            std::fprintf(stderr, "strata loop own: step max %.4g -> %.4g (median of %zu measured later-pass changes)\n", before, med, n);
-    }
+    // STEP MOVE: the own step max follows the median of the clean windows' pass-2 changes.  DELETE THIS ONE LINE to switch the move off in measure
+    // runs (the coordinator decides after the S0 / S4 legs).  STRATA_LOOP_OWN_STEP_MAX, when set, wins: loop_own_step_update then changes nothing.
+    if (strata::kernels::loop_own() && measure && b->pairs.size() >= kStepMinWindows) own_step_move(b->pairs);
     // per-row signals: this window's rows (a row with a count of 0 was not measured; the buffer was zeroed before the window)
-    if (lp_row_ != nullptr && b->dist.size() == 4 * (size_t) (b->passes - 1)) {
+    if (lp_row_ != nullptr && measure && b->dist.size() == 4 * (size_t) (b->passes - 1)) {
         const int P = b->passes - 1;
         const int R = lp_rows_;
         const size_t n = (size_t) 4 * (size_t) P * (size_t) R * 3;
@@ -1830,6 +2221,22 @@ void Verifier::own_learn_init(bool keeps_real) {
 
 void Verifier::own_learn_window() {
     if (!own_learn_on_) return;
+    // a window of the pass-choice chain that stopped early measured only the passes it ran: its error and step sums are partial, so it teaches
+    // nothing (the learner's snapshots stay at the last full window; the next full window's difference then spans the stopped ones as zeros)
+    if (seg_passes_run_ != 0 && seg_passes_run_ < strata::kernels::loop_adapter().num_passes) {
+        // the stopped run's sums are cumulative in lp_sube_ (never zeroed per window): absorb them into the snapshot, so the next full window's
+        // difference does not count the stopped run's stand-in error.  Without this the difference spanned the stopped run (the comment below
+        // said "as zeros": it was not)
+        if (lp_sube_ != nullptr) {
+            const int64_t cl0 = strata::kernels::loop_adapter().core_len();
+            const size_t n0 = (size_t) cl0 * (size_t) own_learn_passes_ * 3;
+            std::vector<double> cur0(n0, 0.0);
+            const OnDevice on0(device_);
+            if (cudaMemcpy(cur0.data(), lp_sube_, n0 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess) sube_snap_ = cur0;
+            else (void) cudaGetLastError();
+        }
+        return;
+    }
     const int P = own_learn_passes_;
     const int64_t cl = strata::kernels::loop_adapter().core_len();
     // the objective: each extra pass's relative stand-in error over this window (the difference to the last window's sums)
@@ -2029,6 +2436,23 @@ Verifier::~Verifier() {
                 if (e) cudaGraphExecDestroy(e);
     }
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    for (auto& tab : seg_p_)   // the per-window pass choice's chain (verify.hpp seg_*)
+        for (auto& row : tab)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
+    for (auto& tab : seg_fin_)
+        for (auto& row : tab)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
+    for (auto& k : seg_ev_)
+        for (auto& j : k)
+            for (auto& e : j)
+                if (e) cudaEventDestroy(e);
+    if (seg_acc_) cudaFree(seg_acc_);
+    if (seg_kv_) cudaFree(seg_kv_);
+    if (seg_thr_h_) cudaFreeHost(seg_thr_h_);   // (the one mapped block holding the thresholds; its margin and argmax rows are unused since the readout was dropped)
+    for (auto& e : seg_graphs_)
+        if (e) cudaGraphDestroy(e);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -3074,6 +3498,47 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 if (strata::kernels::loop_own()) strata::kernels::loop_own_row_attach(lp_row_, (int) max_t, P);
             }
         }
+        // STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on: the buffers of the per-window pass choice (verify.hpp seg_*).  One mapped block (the thresholds
+        // [kSegMax] floats, the readouts' row margins [kSegMax][8] floats and argmax ids [kSegMax][8] ints), the window's change triples (logged
+        // for comparison with the old rule), and the K/V rows each core QSA layer's last run pass leaves for the fill of the passes not run.  A
+        // failed allocation leaves the choice off (every window runs every pass, as before).
+        if (lp_skip_ != nullptr && (loop_skip_mode() == SkipMode::kOn || loop_more_on())) {
+            const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            const int64_t core_q = la.core_end / I - la.core_start / I;   // QSA layers (l % I == I - 1) inside [core_start, core_end)
+            const size_t kv_floats = (size_t) std::max<int64_t>(core_q, 1) * 2 * (size_t) max_t * (size_t) g.n_head_kv * (size_t) g.head_dim;
+            void* hm = nullptr;
+            void* dm = nullptr;
+            bool ok = mapped((size_t) kSegMax * 4 + 2 * (size_t) kSegMax * 8 * 4 + 64, &hm, &dm) &&
+                      cudaMalloc((void**) &seg_acc_, 3 * (size_t) kSegMax * sizeof(double)) == cudaSuccess &&
+                      cudaMalloc((void**) &seg_kv_, kv_floats * sizeof(float)) == cudaSuccess;
+            for (int k = 0; ok && k < 3; ++k)   // (the timing events of the chain's graphs: pass graph, fin graph, each start and stop)
+                for (int j = 0; ok && j < kSegMax; ++j)
+                    for (int e = 0; ok && e < 2; ++e) ok = cudaEventCreate(&seg_ev_[k][j][e]) == cudaSuccess;
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (hm != nullptr) cudaFreeHost(hm);
+                if (seg_acc_ != nullptr) cudaFree(seg_acc_);
+                if (seg_kv_ != nullptr) cudaFree(seg_kv_);
+                for (auto& k : seg_ev_)
+                    for (auto& j : k)
+                        for (auto& e : j)
+                            if (e) { cudaEventDestroy(e); e = nullptr; }
+                seg_acc_ = nullptr;
+                seg_kv_ = nullptr;
+                std::fprintf(stderr, "strata loop: the per-window pass choice's buffers could not be allocated (every window runs every pass)\n");
+            } else {
+                (void) cudaMemset(seg_acc_, 0, 3 * (size_t) kSegMax * sizeof(double));
+                (void) cudaMemset(seg_kv_, 0, kv_floats * sizeof(float));
+                auto* h = (uint8_t*) hm;
+                auto* d = (uint8_t*) dm;
+                seg_thr_h_ = (float*) h;
+                seg_gap_h_ = (float*) (h + 4 * kSegMax);       seg_gap_d_ = (float*) (d + 4 * kSegMax);
+                seg_top1_h_ = (int32_t*) (h + 36 * kSegMax);   seg_top1_d_ = (int32_t*) (d + 36 * kSegMax);
+                for (int j = 0; j < kSegMax; ++j) seg_thr_h_[j] = NAN;   // never stop until the learner has a threshold
+                for (int i = 0; i < kSegMax * 8; ++i) { seg_gap_h_[i] = NAN; seg_top1_h_[i] = -2; }
+            }
+        }
     }
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
@@ -3764,6 +4229,15 @@ void Verifier::la_learn_before_launch() {
     if (lp_row_ != nullptr)   // STRATA_LOOP_SKIP=measure: this window's per-row sums start at zero (whether or not own mode attached them)
         cudaMemsetAsync(lp_row_, 0, (size_t) 4 * (size_t) strata::kernels::loop_adapter().extra_passes() * (size_t) lp_rows_ * 3 * sizeof(double),
                         cs_);
+    // STRATA_LOOP_SKIP / MORE: the pass-change sums of this RUN start at zero, as the per-row sums do.  Every run launches through here, a probe's
+    // stop path included, so a probe's sums never sit in the next window's difference; the snapshot that loop_skip_window differences against is
+    // zeroed with them (the difference of a run is then the run's own sums).
+    if (lp_skip_ != nullptr) {
+        if (LoopSkipBlock* b = loop_skip_find(lp_skip_); b != nullptr) {
+            cudaMemsetAsync(lp_skip_, 0, b->snap.size() * sizeof(double), cs_);
+            std::fill(b->snap.begin(), b->snap.end(), 0.0);
+        }
+    }
     if (la_learn_env_on()) strata::kernels::la_learn_pre_launch(cs_);
     if (strata::kernels::la_mtp_active()) strata::kernels::la_mtp_pre_launch(cs_);   // STRATA_MTP_LA: the drafter's batch and copies first
 }
@@ -3828,7 +4302,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
         ~PdlScope() { pdl_scope() = prev; }
-    } pdl_window(G == 1 && pdl_supported());
+    } pdl_window(G == 1 && pdl_supported() && seg_rec_ == 0);   // (a chain graph starts mid-window: a programmatic edge needs a kernel before it)
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
@@ -3854,6 +4328,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    if (seg_rec_ == 1) cudaMemsetAsync(seg_acc_, 0, 3 * (size_t) kSegMax * sizeof(double), cs);   // this window's change triples start at zero
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (br) {
@@ -4551,6 +5026,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
+                // the pass-choice chain (seg_rec_ != 0): a core layer's stored K and V rows are kept, so the fill of the passes not run can
+                // append the same rows to their slots (seg_fill).  Each pass of the layer overwrites the copy: it holds the last run pass's.
+                if (seg_rec_ != 0 && lp_core) {
+                    const strata::kernels::LoopAdapter& lpk = strata::kernels::loop_adapter();
+                    const int64_t Ik = std::max<int64_t>(g.qsa_interval, 1);
+                    float* kk = seg_kv_ + (size_t) (l / Ik - lpk.core_start / Ik) * 2 * (size_t) MT * NKV * HD;
+                    cudaMemcpyAsync(kk + (size_t) tb * NKV * HD, kcur_ + (size_t) tb * NKV * HD, (size_t) n * NKV * HD * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                    cudaMemcpyAsync(kk + (size_t) MT * NKV * HD + (size_t) tb * NKV * HD, vcur_ + (size_t) tb * NKV * HD,
+                                    (size_t) n * NKV * HD * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                }
                 if (!sidem) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
@@ -5555,6 +6041,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (lp_skip_ != nullptr && pass > 0)
                     strata::kernels::loop_skip_measure(Rt(tb), R_mprev_ + (size_t) tb * HC * N, (int64_t) n * HC * N, n,
                                                        lp_skip_ + 3 * (size_t) pass, cs);
+                // the pass-choice chain (pass graphs only): the same change into this window's own triple, which the decision at this cut reads
+                if (seg_rec_ == 1 && pass > 0)
+                    strata::kernels::loop_skip_measure(Rt(tb), R_mprev_ + (size_t) tb * HC * N, (int64_t) n * HC * N, n,
+                                                       seg_acc_ + 3 * (size_t) pass, cs);
                 if (pass == 0 && loop_adapter().cd_omega != 0.0f) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
@@ -5585,6 +6075,156 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
+    // ---- THE PER-WINDOW PASS CHOICE (seg_rec_ != 0; verify.hpp seg_*): the passes a window does not run still owe the state the next window
+    // expects.  Every core layer's visit of pass p has its own state slot (K/V cells of a QSA layer, the conv history and the recurrent state of a
+    // GDN layer, the indexer's tail), and the next window's pass p reads it as the history of the tokens up to now.  seg_fill gives the slot of
+    // each pass NOT run the SAME update the run pass `jrun` (the last pass that ran) gave its own slot, from that pass's own inputs:
+    //  - a QSA layer: the K and V rows the layer just stored for pass jrun (kept in seg_kv_ by the record below) are appended to the slot of
+    //    every later pass with the same append kernels at the same cells, and the indexer's key row is copied to the slot's staging row and
+    //    appended after the tail snapshot, as the window does for a visit it runs.
+    //  - a GDN layer: the staging rows (q|k|v input, conv output, gate, beta) of pass jrun's visit are copied to the slot's rows.  A window of
+    //    one token that commits itself (window_self_commits) also advances the slot's conv history and recurrent state here with the window's
+    //    own two kernels; a longer window leaves that to the commit graph, which replays the staging rows of every visit.
+    // The slot of a pass not run therefore continues from its own earlier history with the inputs of the pass that ran: a defined state, the
+    // same shape of update a run pass gives it.  It is an approximation of what the pass would have stored (that is what skipping a pass
+    // means); docs/OWN_MODE_LEARNER.md 9.12 states it.  Nothing else of a pass outlives its window (the pass-1 record is rewritten by pass 0).
+    auto seg_fill = [&](int jrun) -> bool {
+        const strata::kernels::LoopAdapter& lpad = strata::kernels::loop_adapter();
+        const int Np = lpad.num_passes;
+        auto slot_of = [&](int64_t layer, int p, bool qsa) -> int64_t {
+            for (const LoopStep& q : loop_plan)
+                if (q.layer == layer && q.pass == p) return qsa ? q.qsa_slot : q.gdn_slot;
+            return -1;
+        };
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        for (int64_t l = lpad.core_start; l < lpad.core_end; ++l) {
+            const bool isq = is_qsa_layer(g, l);
+            const LayerView v(wt, l);
+            const int64_t src = slot_of(l, jrun, isq);
+            if (src < 0) { err = "verify loop: the pass-choice fill found no slot of layer " + std::to_string((long long) l); return false; }
+            for (int p = jrun + 1; p < Np; ++p) {
+                const int64_t dst = slot_of(l, p, isq);
+                if (dst < 0) { err = "verify loop: the pass-choice fill found no slot of layer " + std::to_string((long long) l); return false; }
+                try {
+                    if (!isq) {
+                        const WeightRef* wc = need(v, "ssm_conv1d.weight", err);
+                        const WeightRef* wnm = need(v, "ssm_norm.weight", err);
+                        if (!wc || !wnm) return false;
+                        const size_t ca = (size_t) T * C * sizeof(float), ga = (size_t) T * HV * sizeof(float);
+                        cudaMemcpyAsync(qkv_L_ + (size_t) dst * MT * C, qkv_L_ + (size_t) src * MT * C, ca, cudaMemcpyDeviceToDevice, cs);
+                        cudaMemcpyAsync(h_L_ + (size_t) dst * MT * C, h_L_ + (size_t) src * MT * C, ca, cudaMemcpyDeviceToDevice, cs);
+                        cudaMemcpyAsync(gate_L_ + (size_t) dst * MT * HV, gate_L_ + (size_t) src * MT * HV, ga, cudaMemcpyDeviceToDevice, cs);
+                        cudaMemcpyAsync(beta_L_ + (size_t) dst * MT * HV, beta_L_ + (size_t) src * MT * HV, ga, cudaMemcpyDeviceToDevice, cs);
+                        if (self_commit) {
+                            float* state = ss.gdn_state + (size_t) (dst - ss.gdn_ord0) * gdn_floats;
+                            float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            float* hb = h_L_ + (size_t) dst * MT * C;
+                            gdn_conv_l2_multi(conv, qkv_L_ + (size_t) dst * MT * C, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, T, cs, 0, true);
+                            gdn_step_norm_multi(state, hb, (int) C, gate_L_ + (size_t) dst * MT * HV, beta_L_ + (size_t) dst * MT * HV, z_,
+                                                (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, T, one_, cs, 0, nullptr);
+                        }
+                    } else {
+                        const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+                        if (!wikn) return false;
+                        const QsaState& st = ss.qsa_states[dst];
+                        const int64_t qrank = l / I - lpad.core_start / I;
+                        const float* kc = seg_kv_ + (size_t) qrank * 2 * (size_t) MT * NKV * HD;
+                        const float* vc = kc + (size_t) MT * NKV * HD;
+                        if (dec_batch && !g_no_batch_kv) {   // the window's own append forms, over the T rows
+                            if (st.kv_hybrid) {
+                                const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
+                                const bool mirror = st.host.present();
+                                kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_, kStepCount, kc, kc,
+                                                   (int) (NKV * HD), T, s, cs, mirror ? &hk : nullptr);
+                                kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_, kStepCount, T, vc, vc, s, cs, mirror ? &hv : nullptr);
+                            } else if (st.kv_q4)
+                                kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_, kStepCount, T, kc, vc, s, cs, &st.host);
+                            else if (st.kv_int8)
+                                kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_, kStepCount, kc, vc,
+                                                   (int) (NKV * HD), T, s, cs, &st.host);
+                            else
+                                for (int t = 0; t < T; ++t)
+                                    kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount, kc + (size_t) t * NKV * HD,
+                                                   vc + (size_t) t * NKV * HD, s, cs, &st.host);
+                        } else {
+                            for (int t = 0; t < T; ++t) {
+                                const int32_t* step_t = step_ + t * kStepCount;
+                                const float* kt = kc + (size_t) t * NKV * HD;
+                                const float* vt = vc + (size_t) t * NKV * HD;
+                                if (st.kv_hybrid) {
+                                    const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
+                                    const bool mirror = st.host.present();
+                                    kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t, kt, kt, s, cs, mirror ? &hk : nullptr);
+                                    kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vt, vt, s, cs, mirror ? &hv : nullptr);
+                                } else if (st.kv_q4)
+                                    kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kt, vt, s, cs, &st.host);
+                                else if (st.kv_int8)
+                                    kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t, kt, vt, s, cs, &st.host);
+                                else
+                                    kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kt, vt, s, cs, &st.host);
+                            }
+                        }
+                        // the indexer: the visit's key rows (staging), the tail snapshot the commit restores, then the append
+                        float* idx_d = idx_raw_L_ + (size_t) dst * MT * ID;
+                        cudaMemcpyAsync(idx_d, idx_raw_L_ + (size_t) src * MT * ID, (size_t) T * ID * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                        copy_from_mapped(tail_snap_ + (size_t) dst * TS, st.idx_tail, TS, cs);
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        if (dec_batch && !g_no_batch_kv)
+                            native_qsa_indexer_append_steps(idx_d, step_ + kStepPos, kStepCount, T, 0, (const float*) wikn->data, EPS, ib, s,
+                                                            st.max_cells, rope_scaling(), cs);
+                        else
+                            for (int t = 0; t < T; ++t)
+                                native_qsa_indexer_append(idx_d + (size_t) t * ID, step_ + t * kStepCount + kStepPos, 0, (const float*) wikn->data,
+                                                          EPS, ib, s, st.max_cells, rope_scaling(), cs);
+                    }
+                } catch (const std::exception& e) {
+                    err = std::string("verify loop pass-choice fill: ") + e.what();
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    // The cut points of a chain recording.  After the step that ends pass j's core (save_mprev_after, materialized: R and R_mprev_ hold the core's
+    // output, nothing pending), and before the next step's pre():
+    //  mode 1 (the pass graphs), j below the last pass: join the look-ahead stream, end the pass graph and begin the next one;
+    //  mode 2 (the fin graph that stops after pass seg_fin_j_), at the last pass's end: everything recorded so far was only walked for the host
+    //    state the later steps read (locals such as the pending flags), so it is dropped, a new graph begins, and the fill of the passes not run
+    //    is recorded first.  The coda and the head that follow are then the same code as a full window's.
+    auto seg_at = [&](size_t sidx, int grp) -> bool {
+        const LoopStep& stp = loop_plan[sidx];
+        if (seg_rec_ == 0 || grp != 0 || !stp.save_mprev_after) return true;
+        const int j = stp.pass, Np = strata::kernels::loop_adapter().num_passes;
+        auto join_la = [&] {
+            if (la_stream_used) {   // the look-ahead stream joins into cs here, and its per-layer wait is not carried into the next graph
+                cudaEventRecord(ev_la_done_, la_cs_);
+                cudaStreamWaitEvent(cs, ev_la_done_, 0);
+                la_stream_used = false;
+            }
+        };
+        if (seg_rec_ == 1 && j < Np - 1) {
+            join_la();
+            cudaGraph_t gx = nullptr;
+            if (cudaStreamEndCapture(cs, &gx) != cudaSuccess) { err = "verify loop: the pass-choice cut could not end the capture"; return false; }
+            seg_graphs_.push_back(gx);
+            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                err = "verify loop: the pass-choice cut could not begin the next pass graph";
+                return false;
+            }
+        } else if (seg_rec_ == 2 && j == Np - 1) {
+            join_la();
+            cudaGraph_t junk = nullptr;
+            if (cudaStreamEndCapture(cs, &junk) != cudaSuccess) { err = "verify loop: the fin graph could not end the walked prefix"; return false; }
+            if (junk != nullptr) cudaGraphDestroy(junk);
+            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                err = "verify loop: the fin graph could not begin";
+                return false;
+            }
+            if (!seg_fill(seg_fin_j_)) return false;
+        }
+        return true;
+    };
+
     stage_later_ = false;
     if (!stage_mark(cs, kStOther, err)) return false;   // the window's start (marks[0]: no time of its own)
     for (int grp = 0; grp < G; ++grp)
@@ -5602,6 +6242,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the draft trace's copy failed";
                     return false;
                 }
+            if (!seg_at(sidx, grp)) return false;   // (a chain recording's cut or resume point; nothing for the single graph)
             if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
         }
     // STRATA_LOOKAHEAD_GPU_STREAM: the look-ahead stream joins back into cs once per window, after the last layer's node.
@@ -5793,9 +6434,489 @@ void Verifier::refresh_ar() {
     }
 }
 
+// ---- THE PER-WINDOW PASS CHOICE (verify.hpp seg_*): which windows may take the chain, its capture, and its host walk ----
+
+// Whether the chain may be built at all for window size T; `why` names the first thing that forbids it.  Every item is a path whose graph or host
+// protocol cannot be cut at a pass boundary, or whose state the fill below does not cover.  A refusal leaves the single graph (every pass, as
+// before) and is logged once.  Checked here: the loop's shape (a coda follows the core, no LoopCD that reads m_prev after the last pass), the stage
+// (one stage, no layer split, no cyclic visit, no overlapped hand-off), the host serving paths whose per-step doorbell numbers cannot skip a range
+// (remote helpers only: the later-pass device plan, the PCIe balance and the latent branch coexist with a stopped window, see the end of this
+// function and the stop branch of run()), the measurements that read every step (profiler, stage
+// timers, draft trace, the look-ahead learner), and the buffers.  Record types 4, 6 and 8 are fine: the pass-1 record is written by pass 0 of the
+// same window and read only by that window's later passes.
+// Set once by any host wait of the pass-choice code that ran out of time (run(): the doorbell wait of a chain or probe window, the window's sync):
+// from then on no window of this process is a shadow or a stop, every window runs plain (one log line said why).  Process-wide, never cleared.
+static std::atomic<bool> g_seg_off{false};
+
+bool Verifier::seg_eligible(int T, std::string& why) const {
+    if (g_seg_off.load()) { why = "disabled after a wait timed out"; return false; }
+    if (T >= 1 && T <= 8 && groups_[T] > 1) { why = "the window runs in two token groups (a cut would fall between the groups)"; return false; }
+    const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+    if (!la.loaded() || la.num_passes < 2 || la.num_passes > kSegMax) { why = "no loop of 2 to 8 passes"; return false; }
+    if (seg_acc_ == nullptr || seg_kv_ == nullptr || seg_thr_h_ == nullptr || seg_top1_d_ == nullptr || lp_skip_ == nullptr) { why = "the buffers are not allocated"; return false; }
+    if (T < 1 || T > max_t_ || T > 8) { why = "window size"; return false; }
+    if (g_ == nullptr || ss_ == nullptr) { why = "not initialised"; return false; }
+    if (cyclic() || split_ || lb_ != 0 || le_ < g_->n_layers || next_ != nullptr) { why = "a layer split or a cyclic stage"; return false; }
+    if (batch_rec_) { why = "a batch window"; return false; }
+    if (la.core_end >= g_->n_layers) { why = "the core reaches the last layer (no coda: the head folds the last write)"; return false; }
+    if (la.cd_omega != 0.0f) { why = "LoopCD reads the first pass's output after the last pass (--loop-cd-omega)"; return false; }
+    if (prof_on_ || g_stage_timers() || dtr_ != nullptr || trace_m_ != nullptr) { why = "a profiler, stage timers or a trace reads every step"; return false; }
+    // (STRATA_LA_LEARN is no reason to refuse: its forward/label nodes are plain nodes of the visits that run, and its batch is launched by
+    // run() after the window's LAST graph, only for a window that ran every pass; a window the chain stopped trains nothing: see
+    // la_learn_stopped_window, native_router.cu)
+    // The PCIe balance is NOT a reason: its device words are timestamps the graph writes (wait_flag_ge_stamped) and the host reads after the window
+    // (pcie_balance_window); a step that did not run leaves its four stamps at the zero the launch wrote, which the sampler skips ("not stamped in
+    // this window"), and run() clears the per-step host arrays of the skipped range at a stop.  The latent branch is not either: its D-rows doorbell
+    // (m_xlseq_) is an "at least" word counting visits, the coda's value is higher than the skipped visits', and it restarts with every window.
+    // The later-pass device plan is not: its one wait on a skipped step (the previous step's CPU flag) is raised by run() at a stop (see there).
+    // A remote helper stays a reason: its per-layer launches on the helper's own stream and pinned buffers are consumed by device events that
+    // are not "at least" words, and no run has shown that a skipped range leaves them consistent.
+    if (remote_opt_ != nullptr) { why = "a remote helper (--remote-expert-opt) launches on its own device per served step"; return false; }
+    return true;
+}
+
+// Whether a button owns cut j (after pass j): SKIP the first cut (stop after one pass), MORE the cuts before a pass beyond the second.
+bool Verifier::seg_cut_on(int j) const {
+    const int Np = strata::kernels::loop_adapter().num_passes;
+    if (j < 0 || j > Np - 2) return false;
+    return j == 0 ? loop_skip_mode() == SkipMode::kOn : (loop_more_on() && Np > 2);
+}
+
+// At launch (run(), after the graphs exist, before anything is staged): this window's confidence c (set_pass_confidence; consumed here, so a window
+// the decode loop did not hand one to has none) decides the plan, with no device round trip and no host wait at the cuts.
+//  - no signal (NaN: one token, a suffix or chain draft, the first window, a caller that hands none) or no armed button: every pass, no probe.
+//  - a SHADOW window: the stop-path probes at every owned cut, then every pass: the validation of the rule.  Until every owned cut is validated every
+//    confident window is one; afterwards the learner's cadence (seg_shadow_next_) picks them.
+//  - otherwise the window stops after the first owned cut that is ARMED (seg_thr_h_ holds a number: a cut is armed only once the held-out row-0 check
+//    validates it, and is not armed while it is withdrawn or unvalidated) when the
+//    window is CONFIDENT under the re-check gate's current P_HI: c, the smallest draft-row probability, is at or above it, i.e. every draft row
+//    classifies Confident (gate::classify: p >= p_hi).  P_HI is read live (the gate's rule 5 moves it when the gate is on; else it is the static
+//    start value or STRATA_RECHECK_P_HI), so the rule follows the gate between the learner's windows.
+void Verifier::seg_plan_window() {
+    RouteResidentCfg& rc = route_resident_cfg();
+    if (seg_probing_) {   // a probe is a genuine stop at seg_probe_cut_ for the window seg_probe_shadow is probing: the plan is its own
+        seg_conf_win_ = seg_probe_conf_;
+        seg_shadow_now_ = false;
+        seg_stop_cut_ = seg_probe_cut_;
+        return;
+    }
+    // The re-check's windows (route_budget_window: a control window, a cut's exact successor, an audit window, a window the gate holds rows
+    // of) always run every pass and are no sample of the pass choice: c is dropped for them, so they are no shadow and no stop.  An audit
+    // window is therefore NOT a shadow window either (its noise measurement must be a plain window); a shadow that falls on one waits for the next.
+    const bool protect = rc.win_pass_all;
+    rc.win_pass_all = false;
+    const double c = (protect || g_seg_off.load()) ? (double) NAN : seg_conf_in_;
+    seg_conf_in_ = NAN;
+    seg_conf_win_ = c;
+    seg_shadow_now_ = false;
+    seg_stop_cut_ = -1;
+    if (seg_thr_h_ == nullptr || !(c == c) || (loop_skip_mode() != SkipMode::kOn && !loop_more_on())) return;
+    const int Np = strata::kernels::loop_adapter().num_passes;
+    bool any = false;
+    for (int j = 0; j + 1 < Np; ++j) any |= seg_cut_on(j);
+    if (!any) return;
+    // only a CONFIDENT window can stop, so only a confident window is a useful shadow (the guard judges the confident windows' stops): a due shadow
+    // waits for the next confident one
+    if (!(c >= (double) rc.gs.p_hi)) return;
+    // UNTIL VALIDATED, every confident window is a shadow: the held-out row-0 samples arrive at the rate the drafter is confident, not at the
+    // cadence, and no owned cut stops before it is validated (seg_thr_h_ is NaN for it).  Once every owned cut is validated the cadence (one in
+    // `every`) decides which confident windows are shadows, as before.
+    bool all_validated = true;
+    for (int j = 0; j + 1 < Np; ++j)
+        if (seg_cut_on(j) && !(seg_thr_h_[j] == seg_thr_h_[j])) all_validated = false;
+    if (seg_shadow_next_ || !all_validated) { seg_shadow_now_ = true; return; }
+    for (int j = 0; j + 1 < Np; ++j)
+        if (seg_cut_on(j) && seg_thr_h_[j] == seg_thr_h_[j]) { seg_stop_cut_ = j; return; }
+}
+
+// The indexer tail of every QSA visit back to the snapshot the window took at its start (tail_snap_, one per visit slot).  A stop-path probe
+// is a window that ran the coda and the fill: each QSA visit snapshotted the tail and then appended the window's key rows to it.  The window
+// that follows would snapshot the APPENDED tail as its own start (and the commit would restore that), so the tails go back first.  Everything
+// else a window leaves in the persistent slots is overwritten by the next window of the same positions (K/V cells, indexer pooled blocks by
+// position, the GDN staging rows; a window of 2 or more tokens does not advance the GDN state or conv history until the commit graph).
+// THE INDEXER STATE A PROBE LEAVES.  A stop-path run writes, for each QSA visit, its tail (the raw block being filled), the dead key, the pooled rows
+// and the block position.  The full window that follows reads the tail before it writes it (restored from the window's own snapshot, tail_snap_), and
+// the other three are the same state the probe's own stop path wrote: restored from seg_tail_save_ (taken by seg_save_tails before the probe's run, so
+// it is the state before the probe), which makes the probe leave the indexer exactly as it found it, whichever of them the full window reads first.
+size_t Verifier::seg_save_stride() const {
+    const ModelGeometry& g = *g_;
+    const SessionState& ss = *ss_;
+    const strata::kernels::QsaShapes sh = shapes_of(g);
+    const size_t TS = (size_t) ((sh.idx_block - 1) * g.idx_key_dim);
+    const size_t D = (size_t) g.idx_key_dim;
+    size_t rows = 0;
+    for (const strata::kernels::LoopStep& stp : sched_)
+        if (is_qsa_layer(g, stp.layer)) rows = std::max(rows, (size_t) ss.qsa_states[(size_t) stp.qsa_slot].idx_pooled_rows);
+    return TS + D + rows * D + 1;   // (tail | dead key | pooled rows | block position: one float's worth, the int32 copied bit for bit)
+}
+
+// One QSA visit's dead key, pooled rows and block position: to seg_tail_save_ (save) or back into the slot.  The layout is the one seg_save_stride sizes.
+bool Verifier::seg_copy_indexer(int qi, bool save, cudaStream_t s) {
+    if (seg_tail_save_ == nullptr) return false;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const strata::kernels::QsaShapes sh = shapes_of(g);
+    const int64_t TS = (sh.idx_block - 1) * g.idx_key_dim;
+    const int64_t D = g.idx_key_dim;
+    auto& st = ss.qsa_states[(size_t) qi];
+    const int64_t rows = st.idx_pooled_rows;
+    float* const base = seg_tail_save_ + (size_t) qi * seg_save_stride();
+    float* const sv_dead = base + TS;
+    float* const sv_pool = sv_dead + D;
+    float* const sv_pos = sv_pool + rows * D;
+    if (save) {
+        strata::kernels::copy_from_mapped(sv_dead, st.idx_dead, D, s);
+        strata::kernels::copy_from_mapped(sv_pool, st.idx_pooled, rows * D, s);
+        strata::kernels::copy_from_mapped(sv_pos, reinterpret_cast<float*>(st.idx_block_pos), 1, s);
+    } else {
+        strata::kernels::copy_from_mapped(st.idx_dead, sv_dead, D, s);
+        strata::kernels::copy_from_mapped(st.idx_pooled, sv_pool, rows * D, s);
+        strata::kernels::copy_from_mapped(reinterpret_cast<float*>(st.idx_block_pos), sv_pos, 1, s);
+    }
+    return true;
+}
+
+void Verifier::seg_restore_tails() {
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const strata::kernels::QsaShapes sh = shapes_of(g);
+    const int64_t TS = (sh.idx_block - 1) * g.idx_key_dim;
+    for (const strata::kernels::LoopStep& stp : sched_)
+        if (is_qsa_layer(g, stp.layer)) {
+            const int64_t qi = stp.qsa_slot;
+            strata::kernels::copy_from_mapped(ss.qsa_states[(size_t) qi].idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
+            if (seg_tail_saved_) seg_copy_indexer((int) qi, false, cs_);
+        }
+}
+
+// The start state of a pass-choice window, saved on the device before its first graph launches (seg_fail rewinds to it).  Only the indexer tails
+// need it: they are the one state a window reads before it writes (the rest is rewritten by the window that runs again, see the probe's notes
+// below), and a window that stops mid-way has appended to some of them.  Each visit's tail goes to its own slot of seg_tail_save_ (the same
+// indexing as seg_restore_tails).  The buffer is allocated on first use, so a process that never runs the pass choice never has it.
+bool Verifier::seg_save_tails(std::string& err) {
+    seg_tail_saved_ = false;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const strata::kernels::QsaShapes sh = shapes_of(g);
+    const int64_t TS = (sh.idx_block - 1) * g.idx_key_dim;
+    const size_t stride = seg_save_stride();
+    if (seg_tail_save_ == nullptr) {
+        const uint64_t nQ = (uint64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
+        if (cudaMalloc((void**) &seg_tail_save_, (size_t) nQ * stride * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            seg_tail_save_ = nullptr;
+            return true;   // (no save: seg_fail then refuses to rewind and the error stands, as it did before the pass choice had a rewind)
+        }
+    }
+    for (const strata::kernels::LoopStep& stp : sched_)
+        if (is_qsa_layer(g, stp.layer)) {
+            const int64_t qi = stp.qsa_slot;
+            strata::kernels::copy_from_mapped(seg_tail_save_ + (size_t) qi * stride, ss.qsa_states[(size_t) qi].idx_tail, TS, cs_);
+            seg_copy_indexer((int) qi, true, cs_);
+        }
+    seg_tail_saved_ = true;
+    (void) err;
+    return true;
+}
+
+// The end of a pass-choice window, bounded.  cudaStreamSynchronize has no timeout, and a spin kernel that waits on a word nobody raises would hold
+// the host there for ever with no message (the step loop's own 20 s wait names its layer; this one did not).  The event is recorded after the
+// stream's last work and polled; the poll sleeps after the first few thousand spins so it does not load a core beside the expert workers.
+cudaError_t Verifier::seg_sync_bounded(cudaStream_t s) {
+    if (seg_end_ev_ == nullptr && cudaEventCreateWithFlags(&seg_end_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        seg_end_ev_ = nullptr;
+        return cudaErrorMemoryAllocation;   // (no event: the caller reports the error; an unbounded sync here would be the silent hang again)
+    }
+    if (cudaEventRecord(seg_end_ev_, s) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return cudaErrorLaunchFailure;
+    }
+    const Clock::time_point t0 = Clock::now();
+    uint32_t spins = 0;
+    for (;;) {
+        const cudaError_t q = cudaEventQuery(seg_end_ev_);
+        if (q != cudaErrorNotReady) return q;
+        if (Clock::now() - t0 > std::chrono::seconds(20)) return cudaErrorNotReady;
+        if ((++spins & 1023u) != 0) _mm_pause();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
+// A pass-choice window (or probe) that cannot finish.  The one log line names the wait, the window size, the cut and whether it is a probe; then the
+// GPU is released and drained, the tails are rewound to the start state saved by seg_save_tails, the flags of the window are cleared, and the window
+// runs again as a plain window (g_seg_off: seg_chain_wanted and seg_plan_window answer no from now on).  A probe does not run again: it returns
+// with seg_passes_run_ 0, and seg_probe_shadow stops probing and runs the window plain.  Without a save (the allocation failed) the rewind is not
+// possible, so the error is returned as before the pass choice existed.  A GPU that does not drain after the release is an error (restart).
+bool Verifier::seg_fail(int T, const std::string& where, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                        std::string& err) {
+    const bool probe = seg_probing_;
+    const int cut = probe ? seg_probe_cut_ : seg_stop_cut_;
+    const char* kind = probe ? "probe" : (seg_shadow_now_ ? "shadow" : "chain");
+    std::fprintf(stderr,
+                 "strata loop: the pass choice's %s window timed out waiting for %s (%d tokens, cut %d, probe %s, passes run %d): the pass choice is OFF "
+                 "for this process; the engine keeps serving and this window runs again plain\n",
+                 kind, where.c_str(), T, cut, probe ? "yes" : "no", seg_passes_run_);
+    g_seg_off.store(true);
+    if (g_trace) diag(stderr);
+    const bool drained = release_gpu_waits(5000);
+    seg_probing_ = false;
+    seg_shadow_now_ = false;
+    seg_stop_cut_ = -1;
+    seg_passes_run_ = 0;
+    if (!drained) {
+        err = "verify: the pass choice's window never finished after its release (restart the engine)";
+        return false;
+    }
+    if (!seg_tail_saved_) {
+        err = "verify: the pass choice's window timed out and its start state was not saved (restart the engine)" + std::string(" (") + where + ")";
+        return false;
+    }
+    // the GPU is drained: no spin kernel of the window is left, every flag is restaged by the window that follows, and the copy stream's host
+    // functions have run (its queue is empty)
+    released_.store(false);
+    copy_used_ = false;
+    {
+        const ModelGeometry& g = *g_;
+        SessionState& ss = *ss_;
+        const strata::kernels::QsaShapes sh = shapes_of(g);
+        const int64_t TS = (sh.idx_block - 1) * g.idx_key_dim;
+        const size_t stride = seg_save_stride();
+        for (const strata::kernels::LoopStep& stp : sched_)
+            if (is_qsa_layer(g, stp.layer)) {
+                const int64_t qi = stp.qsa_slot;
+                strata::kernels::copy_from_mapped(ss.qsa_states[(size_t) qi].idx_tail, seg_tail_save_ + (size_t) qi * stride, TS, cs_);
+                seg_copy_indexer((int) qi, false, cs_);
+            }
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) {
+            err = std::string("verify: the rewind of the pass choice's window failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    if (probe) return true;   // seg_probe_shadow: no sample from this probe, and no further probes (g_seg_off)
+    return run(T, tokens, pos0, pool, user, out, err);
+}
+
+// A SHADOW window's ground truth.  For every owned cut j this runs the stop path for real: run() itself on the same tokens and positions as a
+// genuine stop after pass j (seg_probing_: seg_plan_window gives it stop cut j), i.e. the pass graphs up to j, the fill, the CODA and the head, the
+// graphs and the host walk a stopped window uses - through the doorbell path and the all-resident path alike, because it IS a stopped window.  The
+// tokens it put out are kept (seg_probe_tok_), the indexer tails go back (seg_restore_tails), and the caller then runs the window with every pass.
+// What a probe leaves behind, and why the window after it is unaffected (T >= 2, no self-committing window; the caller checks):
+//  - GDN: the base and visit slots' conv history and recurrent state are advanced only by the commit graph (or by a one-token self-committing window,
+//    excluded here); the probe wrote staging rows (qkv, conv output, gate, beta) of the visits it ran and the fill copied them to later passes' slots;
+//    the full window writes every visit's staging rows again before anything reads them.
+//  - QSA: K/V rows at the window's cells of every visit slot (the fill included), the indexer's raw rows, pooled blocks (addressed by position)
+//    and the tail: the full window rewrites the same cells and blocks; the tail is the one state it READS before writing, restored here.
+//  - residual, R_mprev_, anchors, scratch, the head's logits and tokens (m_out_): rewritten by the full window; the probe's tokens were copied out.
+//  - host: the doorbell/flag/ticket words restart with every window (as after any stopped window); expert reads, the cache and the look-ahead
+//    take the probe's picks as touches (statistics); the learners that read a window after its sync (the pass choice's, the own learner's) count the
+//    probe as a stopped window (see loop_skip_window, own_learn_window); spec_q_/spec_nq_ (consumed by the head's sampling) and the window count are
+//    put back.
+bool Verifier::seg_probe_shadow(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, std::string& err) {
+    const int Np = strata::kernels::loop_adapter().num_passes;
+    const double c = seg_conf_win_;
+    const int32_t* const sq = spec_q_;
+    const int snq = spec_nq_;
+    const int64_t swin = spec_windows;
+    const auto wn = windows;
+    for (int j = 0; j < kSegMax; ++j) { seg_probe_have_[j] = false; seg_probe_agree_[j] = -1; seg_probe_agree0_[j] = -1; seg_probe_ms_[j] = NAN; }
+    bool all = true;
+    int owned = 0;
+    std::vector<int32_t> o((size_t) std::max(T, 8), -2);
+    // the first probe of the process is said twice (when it starts, and when it ends with its time), so the next GPU test shows how far it gets
+    static bool first_probe_said = false;
+    for (int j = 0; j + 1 < Np; ++j) {
+        if (!seg_cut_on(j)) continue;
+        ++owned;
+        seg_probing_ = true;
+        seg_probe_cut_ = j;
+        seg_probe_conf_ = c;
+        spec_q_ = nullptr;   // (the probe's own head sampling is the plain one; the judged one belongs to the real window)
+        spec_nq_ = 0;
+        const bool say = !first_probe_said;
+        if (say) {
+            first_probe_said = true;
+            std::fprintf(stderr, "strata loop: the first shadow probe starts: cut %d, %d tokens\n", j, T);
+        }
+        // the indexer state before this probe (its own run's stop path writes it; seg_restore_tails puts it back): saved here, not left to the
+        // probe's run, so the rewind never depends on whether that run took the chain
+        if (!seg_save_tails(err)) {
+            seg_probing_ = false;
+            return false;
+        }
+        const Clock::time_point t0 = Clock::now();
+        const bool ok = run(T, tokens, pos0, pool, user, o.data(), err);
+        seg_probing_ = false;
+        if (!ok) {   // the probe's window failed: the request fails; the tails and the state the probe touched go back as far as they can
+            seg_restore_tails();
+            seg_conf_win_ = c;
+            seg_shadow_now_ = false;
+            seg_stop_cut_ = -1;
+            seg_passes_run_ = 0;
+            spec_q_ = sq;
+            spec_nq_ = snq;
+            spec_windows = swin;
+            windows = wn;
+            return false;
+        }
+        const double ms = ms_since(t0);
+        if (seg_passes_run_ == j + 1) {   // it stopped where it should have (a window that ran the single graph would agree with itself trivially)
+            for (int t = 0; t < T && t < 8; ++t) seg_probe_tok_[j][t] = o[(size_t) t];
+            seg_probe_have_[j] = true;
+            seg_probe_ms_[j] = ms;
+            if (say) std::fprintf(stderr, "strata loop: the first shadow probe ran: cut %d, %d tokens, %.1f ms\n", j, T, ms);
+        } else {
+            all = false;
+        }
+        seg_restore_tails();
+        if (g_seg_off.load()) {   // the probe's window timed out (seg_fail): the pass choice is off now, so no further probes and no shadow
+            all = false;
+            break;
+        }
+    }
+    seg_conf_win_ = c;
+    seg_shadow_now_ = !g_seg_off.load();
+    seg_stop_cut_ = -1;
+    seg_passes_run_ = 0;
+    spec_q_ = sq;
+    spec_nq_ = snq;
+    spec_windows = swin;
+    windows = wn;
+    seg_probes_ran_ = all && owned > 0;
+    return true;
+}
+
+bool Verifier::seg_chain_wanted(int T) const {
+    if (g_seg_off.load()) return false;   // a timed-out pass-choice window switched the pass choice off for the process: every window runs plain
+    if (T < 1 || T > 8 || !seg_state_[ar_off_ ? 1 : 0][T] || seg_thr_h_ == nullptr || cyclic() || next_ != nullptr) return false;
+    return seg_shadow_now_ || seg_stop_cut_ >= 0;   // (seg_plan_window ran at the start of this window)
+}
+
+bool Verifier::capture_seg(int T, std::string& err) {
+    const int ai = ar_off_ ? 1 : 0;
+    if (T < 1 || T > 8) return false;
+    if (seg_tried_[ai][T]) return seg_state_[ai][T];
+    if (loop_skip_mode() != SkipMode::kOn && !loop_more_on()) return false;   // both buttons off: nothing to build, nothing to say
+    seg_tried_[ai][T] = true;
+    std::string why;
+    // one line per cause per start, not one per window size or per graph variant: the causes do not depend on T (the window size one cannot
+    // reach here: capture_seg returns for T outside 1..8 above), so the first window size to ask says it for all
+    static std::set<std::string> said_causes;
+    if (!seg_eligible(T, why)) {
+        if (said_causes.insert(why).second)
+            std::fprintf(stderr, "strata loop: the per-window pass choice is off for every window size: %s (every window runs every pass)\n",
+                         why.c_str());
+        return false;
+    }
+    const int Np = strata::kernels::loop_adapter().num_passes;
+    auto stop_capture = [&] {   // a failed recording must not leave the stream capturing
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cs_, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+            cudaGraph_t gx = nullptr;
+            (void) cudaStreamEndCapture(cs_, &gx);
+            if (gx != nullptr) cudaGraphDestroy(gx);
+        }
+        (void) cudaGetLastError();
+    };
+    auto drop_graphs = [&] {
+        for (auto& gx : seg_graphs_)
+            if (gx != nullptr) cudaGraphDestroy(gx);
+        seg_graphs_.clear();
+    };
+    auto fail = [&](const std::string& m) {
+        seg_rec_ = 0;
+        stop_capture();
+        drop_graphs();
+        for (int j = 0; j < kSegMax; ++j) {
+            if (seg_p_[ai][T][j]) { cudaGraphExecDestroy(seg_p_[ai][T][j]); seg_p_[ai][T][j] = nullptr; }
+            if (seg_fin_[ai][T][j]) { cudaGraphExecDestroy(seg_fin_[ai][T][j]); seg_fin_[ai][T][j] = nullptr; }
+        }
+        seg_state_[ai][T] = false;
+        if (said_causes.insert("build: " + m).second)
+            std::fprintf(stderr, "strata loop: the per-window pass choice could not be built for the %d-token window (%s); every window runs every pass\n", T,
+                         m.c_str());
+        err = m;
+        return false;
+    };
+    // the pass graphs: one capture, cut at every pass boundary below the last (seg_at)
+    seg_graphs_.clear();
+    seg_rec_ = 1;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return fail("begin capture failed");
+    std::string rerr;
+    const bool ok1 = record_window(T, cs_, rerr);
+    cudaGraph_t last = nullptr;
+    const cudaError_t ce1 = cudaStreamEndCapture(cs_, &last);
+    seg_rec_ = 0;
+    if (!ok1 || ce1 != cudaSuccess || last == nullptr) {
+        if (last != nullptr) cudaGraphDestroy(last);
+        return fail(!ok1 ? rerr : std::string("end capture: ") + cudaGetErrorString(ce1));
+    }
+    seg_graphs_.push_back(last);
+    // the graphs come in order: pass graph 0, pass graph 1, ..., the last pass graph
+    if ((int) seg_graphs_.size() != Np) return fail("the pass graphs number " + std::to_string(seg_graphs_.size()) + ", not " + std::to_string(Np));
+    for (int j = 0; j < Np; ++j) {
+        std::string ierr;
+        if (!instantiate_evicting(seg_p_[ai][T][j], seg_graphs_[(size_t) j], {}, "verify: instantiate: ", ierr)) return fail(ierr);
+    }
+    drop_graphs();
+    // the fin graphs: stop after pass j (j = 0 .. passes - 2): the fill of the passes not run, the coda, the head
+    for (int j = 0; j + 1 < Np; ++j) {
+        seg_rec_ = 2;
+        seg_fin_j_ = j;
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return fail("begin capture failed (fin)");
+        std::string ferr;
+        const bool okf = record_window(T, cs_, ferr);
+        cudaGraph_t gf = nullptr;
+        const cudaError_t cef = cudaStreamEndCapture(cs_, &gf);
+        seg_rec_ = 0;
+        if (!okf || cef != cudaSuccess || gf == nullptr) {
+            if (gf != nullptr) cudaGraphDestroy(gf);
+            return fail(!okf ? ferr : std::string("end capture (fin): ") + cudaGetErrorString(cef));
+        }
+        std::string ierr;
+        const bool made = instantiate_evicting(seg_fin_[ai][T][j], gf, {}, "verify: instantiate: ", ierr);
+        cudaGraphDestroy(gf);
+        if (!made) return fail(ierr);
+    }
+    seg_state_[ai][T] = true;
+    std::fprintf(stderr, "strata verify: captured the pass-choice chain of the %d-token window (%d pass graphs, %d fin graphs)\n", T, Np, Np - 1);
+    return true;
+}
+
+// Host: the step at cut j.  The plan of the window was made at launch (seg_plan_window), so nothing is waited for here: the graph that follows
+// goes out on the window's stream at once: the fin graph of cut j when the window stops here (a real stop or a shadow's probe), else the next pass
+// graph.  Each launch is followed by ONE event; a graph's time is the interval from the end event of the graph launched before it (the window's start
+// event for the first) to its own, read after the window's sync (verify.hpp seg_ev_): the GPU's span from the end of the graph before to the end of
+// this one.  The old bracket (an event before the launch, one after) started its clock when the HOST enqueued, so a late or slow cudaGraphLaunch
+// (a doorbell round trip, a host thread beside the expert workers) was counted as graph time: the same readout read 0.235, 1.153 and 2.346 ms in identical
+// legs.  A gap the host leaves between two graphs is still in the interval, and should be: it is what continuing the window costs.
+bool Verifier::seg_decide(int T, int j, bool& stop, std::string& err) {
+    const int ai = ar_off_ ? 1 : 0;
+    stop = seg_stop_cut_ == j;
+    auto launch = [&](cudaGraphExec_t gx, int kind, int idx) -> bool {
+        if (gx == nullptr) { err = "verify loop: the pass choice's next graph is missing"; return false; }
+        const bool timed = seg_ev_[kind][idx][1] != nullptr && seg_ev_last_ != nullptr;
+        const cudaError_t le = cudaGraphLaunch(gx, cs_);
+        if (le != cudaSuccess) { err = std::string("verify loop: the pass choice's launch: ") + cudaGetErrorString(le); return false; }
+        if (timed) {
+            cudaEventRecord(seg_ev_[kind][idx][1], cs_);
+            seg_ev_from_[kind][idx] = seg_ev_last_;
+            seg_ev_last_ = seg_ev_[kind][idx][1];
+            seg_ev_used_[kind][idx] = true;
+        }
+        return true;
+    };
+    return stop ? launch(seg_fin_[ai][T][j], 2, j) : launch(seg_p_[ai][T][j + 1], 1, j + 1);
+}
+
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    if (exec_t != nullptr) return true;
+    if (exec_t != nullptr) {
+        std::string ignore;
+        (void) capture_seg(T, ignore);   // (a no-op once tried; the single graph above is the fallback either way)
+        return true;
+    }
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -5930,6 +7051,10 @@ bool Verifier::capture(int T, std::string& err) {
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s)\n", T,
                  cudaGetErrorString(ue), cudaGetErrorString(us));
+    {
+        std::string ignore;
+        (void) capture_seg(T, ignore);   // the per-window pass choice's chain, beside the single graph (a refusal or a failure leaves the single graph)
+    }
     return true;
 }
 
@@ -6275,6 +7400,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
     }
     VDBG("captured; staging\n");
+    // THE PER-WINDOW PASS CHOICE, the plan: the window's confidence (set_pass_confidence) against the re-check gate's P_HI and the armed cuts gives its
+    // shadow flag and its stop cut, known now.  It is made BEFORE anything is staged because a shadow window first runs its stop-path probes
+    // (seg_probe_shadow: run() again, a genuine stop per owned cut, on the same tokens and positions) and then goes on as an ordinary full window.
+    seg_passes_run_ = 0;
+    seg_plan_window();
+    seg_probes_ran_ = false;
+    if (seg_shadow_now_ && !seg_probing_) {
+        // a probe needs a plain, self-contained launch: not a prelaunched or pre-staged window, no split, no overlapped hand-off, a window of two or
+        // more tokens (a one-token window advances the GDN state in place: a stop run would not be undone; it has no draft rows, so it has no
+        // confidence and is no shadow anyway), the chain built, and no judged sampling (its rejection test is the real window's own)
+        const bool can = !pre && !staged_ && cvis == nullptr && next_ == nullptr && !chain && !pre_launch_ && lb_ == 0 && T >= 2 &&
+                         !window_self_commits(T) && spec_q_ == nullptr && seg_chain_wanted(T) && tail_snap_ != nullptr;
+        if (!can) seg_shadow_now_ = false;   // (a window the shadow cannot probe runs plain; the shadow stays due for the next one)
+        else if (!seg_probe_shadow(T, tokens, pos0, pool, user, err)) return false;
+    }
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
@@ -6292,6 +7432,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
 #endif
+    // THE PER-WINDOW PASS CHOICE: a window launches as a chain when a threshold is armed (seg_chain_wanted) and nothing else owns the launch (not
+    // a prelaunched window, not a cyclic visit, no next stage).  seg_cut_step[j] is the schedule index of pass j's core exit, seg_coda0 the first
+    // coda step; seg_cut counts the decisions taken.  Every other window runs the single graph, which runs every pass.
+    const int seg_np = strata::kernels::loop_adapter().num_passes;
+    bool chain_w =!pre && cvis == nullptr && next_ == nullptr && seg_chain_wanted(T);
+    std::vector<size_t> seg_cut_step;
+    size_t seg_coda0 = 0;
+    int seg_cut = 0;
+    if (chain_w) {
+        for (size_t i = 0; i < sched_.size(); ++i)
+            if (sched_[i].save_mprev_after) seg_cut_step.push_back(i);
+        if ((int) seg_cut_step.size() == strata::kernels::loop_adapter().num_passes && seg_cut_step.back() + 1 < sched_.size())
+            seg_coda0 = seg_cut_step.back() + 1;
+        else
+            chain_w = false;   // (the schedule is not the one the chain was cut from: the single graph)
+    }
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -6304,27 +7460,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
         la_learn_before_launch();   // STRATA_LA_LEARN: the last batch's weights are done before this window reads them
+        // THE PER-WINDOW PASS CHOICE: when this window is a shadow or stops early (seg_plan_window) it launches as a chain (the first pass graph now,
+        // the rest at each cut below, back to back: the plan is known).  A shadow window's probes (stop paths) already ran at the start of this run().
+        // The tails at the window's start are saved first (queued before the first graph): seg_fail rewinds to them if this window cannot finish.
+        if (chain_w && !seg_save_tails(err)) return false;
+        if (chain_w) {
+            for (auto& k : seg_ev_used_)
+                for (int j = 0; j < kSegMax; ++j) k[j] = false;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
         }();
-        launch_o.emplace(ar_off_ ? exec_nr_[T] : exec_[T], cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
+        // (a chain's graphs are launched on this thread, one after the other on the window's stream: no helper thread launches the first)
+        if (!chain_w)
+            launch_o.emplace(ar_off_ ? exec_nr_[T] : exec_[T], cs_, device_, threaded_launch,
+                             [this] { (void) release_gpu_waits(5000); });
+        if (chain_w && seg_ev_[1][0][0] != nullptr) cudaEventRecord(seg_ev_[1][0][0], cs_);   // (the first pass graph's time: the chain's total)
+        const cudaError_t le = chain_w ? cudaGraphLaunch(seg_p_[ar_off_ ? 1 : 0][T][0], cs_) : launch_o->status();
 #else
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+        if (chain_w && seg_ev_[1][0][0] != nullptr) cudaEventRecord(seg_ev_[1][0][0], cs_);
+        const cudaError_t le = cudaGraphLaunch(chain_w ? seg_p_[ar_off_ ? 1 : 0][T][0] : (ar_off_ ? exec_nr_[T] : exec_[T]), cs_);
 #endif
+        if (chain_w && le == cudaSuccess && seg_ev_[1][0][1] != nullptr && seg_ev_[1][0][0] != nullptr) {
+            cudaEventRecord(seg_ev_[1][0][1], cs_);
+            seg_ev_from_[1][0] = seg_ev_[1][0][0];   // (the first graph's interval starts at the window's start event; each later graph's at the one before it)
+            seg_ev_last_ = seg_ev_[1][0][1];
+            seg_ev_used_[1][0] = true;
+        }
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        (void) launch_o->query();
+        if (launch_o) (void) launch_o->query();
+        else (void) cudaStreamQuery(cs_);
 #else
         (void) cudaStreamQuery(cs_);
 #endif
         VDBG("launched\n");
-        if (!la_learn_after_launch(T, err)) return false;   // STRATA_LA_LEARN: this window's batch, on the side stream
+        // STRATA_LA_LEARN: this window's batch, on the side stream.  A chain window launches it below, after its last graph (the batch's start
+        // event must follow every graph the window runs, and only a window that ran every pass has all its visits' rows fresh)
+        if (!chain_w && !la_learn_after_launch(T, err)) return false;
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
     // serves this stage's layers; its graph waits on the GPU for this stage's hand-off flag.  The guard joins the
@@ -6357,6 +7535,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const std::vector<LoopStep>& run_plan = cvis != nullptr ? cvis->steps : sched_;
     const int64_t steps = (int64_t) run_plan.size() * G;
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
+    // THE DOORBELL COUNTER AFTER A STOP.  m_seq_ is INCREMENTED by each step's ring (doorbell_publish_res: *seq = *seq + 1; only the HIP A/B
+    // STRATA_DOORBELL_STORE stores the step number), while this loop waits for the step's absolute number k + 1.  A window that stops after pass j
+    // never rings the steps it skips, so its coda's first ring leaves seq (skipped steps) short of k + 1: the host would spin on a ring that cannot
+    // come (20 s, then "timed out at layer").  The flags (flag, flag A, flag B) are absolute numbers baked into the graph's waits and stay
+    // absolute; only the wait on seq is lowered by the number of steps skipped (seq_skip, set at the stop).  The first version of the stop path
+    // missed this and hung every probe.
+    int64_t seq_skip = 0;
+#if defined(STRATA_USE_HIP)
+    const bool seq_counts = !g_doorbell_store;
+#else
+    const bool seq_counts = true;
+#endif
     if (ar_on() && !test_stall) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
@@ -6371,6 +7561,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             *flag = 1;
         }
+        // the zero-doorbell graph rings nothing: the chain's decisions are the only host steps (each cut waits for its word and launches on)
+        while (chain_w && seg_cut < seg_np - 1) {
+            bool stop = false;
+            if (!seg_decide(T, seg_cut, stop, err)) { (void) release_gpu_waits(5000); return false; }
+            ++seg_cut;
+            if (stop) { seg_passes_run_ = seg_cut; break; }
+        }
+        if (chain_w && seg_passes_run_ == 0) seg_passes_run_ = seg_np;
     } else
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = run_plan[(size_t) (k / G)].layer;
@@ -6380,7 +7578,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        const uint32_t want_seq = (uint32_t) ((int64_t) want - seq_skip);   // (the ring this step makes: its number less the steps a stop skipped)
+        while (*seq < want_seq) {
             _mm_pause();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
@@ -6391,7 +7590,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
                 const cudaError_t q = cudaStreamQuery(cs_);
 #endif
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && *seq < want_seq) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
@@ -6410,6 +7609,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             constexpr int wait_s = 20;
 #endif
             if (now - a > std::chrono::seconds(wait_s)) {
+                if (chain_w || seg_probing_) {   // the pass choice's own window: seg_fail names the wait in its one line, switches the pass choice off,
+                                                 // releases and drains the GPU, rewinds the tails, and runs the window again plain (a probe returns)
+                    const std::string where = "the doorbell of layer " + std::to_string((long long) l) + " (step " + std::to_string((long long) k) +
+                                              " of " + std::to_string((long long) steps) + ", seq " + std::to_string((unsigned) *seq) + ", waited for " +
+                                              std::to_string((unsigned) want_seq) + ", seq_skip " + std::to_string((long long) seq_skip) + ", flag " +
+                                              std::to_string((unsigned) *flag) + ", flag A " +
+                                              std::to_string((unsigned) *(volatile uint32_t*) h_flagA_) + ")";
+                    return seg_fail(T, where, tokens, pos0, pool, user, out, err);
+                }
                 // #267: the caller ends the engine; no spin kernel may outlive it
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
@@ -6493,6 +7701,46 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+        // THE PER-WINDOW PASS CHOICE: this step ended a pass (its core exit).  The plan was made at launch (seg_plan_window): the host
+        // launches the next pass graph or the fin graph.  A stop jumps the loop to the coda: the steps of the passes not run ring nothing, and the
+        // flags and tickets are "at least" words, so the coda's higher numbers release it.
+        if (chain_w && seg_cut < seg_np - 1 && (size_t) (k / G) == seg_cut_step[(size_t) seg_cut]) {
+            bool stop = false;
+            if (!seg_decide(T, seg_cut, stop, err)) { (void) release_gpu_waits(5000); return false; }
+            ++seg_cut;
+            if (stop) {
+                seg_passes_run_ = seg_cut;
+                seg_cut = seg_np;
+                // The state of the skipped range, so the window ends consistent:
+                //  - the later-pass device plan (dpl) makes a step wait for the PREVIOUS step's CPU flag (m_flag_ >= (sidx - 1) * G + grp + 1)
+                //    to keep the doorbell from overwriting the group's ids before the host read them.  The coda's first step would wait for
+                //    a skipped step's flag, which nobody raises: raise it to the last skipped step's value (an "at least" word, raised only;
+                //    no recorded step of this window waits for less than that, and the steps it could release are not in the fin graph).
+                //  - the PCIe balance's per-step host arrays (bal_ok_) of the skipped steps are cleared: their device stamps are zero (the
+                //    launch wrote zeros and the fin graph never ran those steps), the sampler skips them, and a stale ok flag from an
+                //    earlier window must not pair a zero stamp with old host numbers.
+                //  - no flag A/B, ticket or doorbell of a skipped step is waited for by anything that runs: every wait of the fin graph is
+                //    for its own (higher) number, which the host raises when it serves the coda.
+                if (seq_counts) seq_skip = ((int64_t) seg_coda0 - (int64_t) (k / G) - 1) * G;   // the steps between this cut and the coda ring nothing
+                const uint32_t upto = (uint32_t) ((int64_t) seg_coda0 * G);
+                if (*flag < upto) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    _mm_sfence();
+                    *flag = upto;
+                }
+                if (h_bal_ != nullptr)
+                    for (size_t st = (size_t) (k / G) + 1; st < seg_coda0 && st * 2 + 1 < bal_ok_.size(); ++st) bal_ok_[st * 2] = bal_ok_[st * 2 + 1] = 0;
+                k = (int64_t) seg_coda0 * G - 1;
+            }
+        }
+    }
+    if (chain_w && seg_passes_run_ == 0) seg_passes_run_ = seg_np;
+    if (chain_w) {   // STRATA_LA_LEARN with the pass choice: the batch of a window that ran every pass; a stopped window trains nothing
+        if (seg_passes_run_ >= seg_np) {
+            if (!la_learn_after_launch(T, err)) return false;
+        } else if (T >= 0 && T < 9 && la_win_[T]) {
+            strata::kernels::la_learn_stopped_window();
+        }
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
@@ -6534,8 +7782,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // The pass choice's own windows (a chain, a probe) end on a BOUNDED wait: a device wait that nobody raises (a spin in a pass or fin graph) would
+    // otherwise hold the host in cudaStreamSynchronize for ever, with no message and no CUDA error (the symptom of the first hang).
+    const bool seg_own = chain_w || seg_probing_;
+    const cudaError_t se = seg_own ? seg_sync_bounded(cs_) : cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
+    if (seg_own && se == cudaErrorNotReady)
+        return seg_fail(T, "the window's last work (the GPU never finished it: a wait nobody raised)", tokens, pos0, pool, user, out, err);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (g_stage_timers()) stage_harvest(T * 2 + (ar_off_ ? 1 : 0));   // after the window's own sync: no new one
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -6547,7 +7800,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
-        cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+        // no host function of this window may raise flag B in the next one (bounded for the pass choice's own windows, as above)
+        const cudaError_t ce = seg_own ? seg_sync_bounded(copy_) : cudaStreamSynchronize(copy_);
+        if (seg_own && ce == cudaErrorNotReady)
+            return seg_fail(T, "the expert copies (the copy stream never finished: a flag B nobody raised)", tokens, pos0, pool, user, out, err);
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
@@ -6596,13 +7852,38 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         spec_nq_ = 0;
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
+        const cudaError_t sse = seg_own ? seg_sync_bounded(cs_) : cudaStreamSynchronize(cs_);   // m_out_ is the mapped h_out_: synced, it is readable
+        if (seg_own && sse == cudaErrorNotReady)
+            return seg_fail(T, "the head sampling (the sampler never finished)", tokens, pos0, pool, user, out, err);
+        if (sse != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
         }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    stopp_window(T, tokens, out);   // STRATA_LOOP_STOPP (no-op when off)
+    if (!seg_probing_) stopp_window(T, tokens, out);   // STRATA_LOOP_STOPP (no-op when off; a probe is no emitted window)
+    // A shadow window's samples: what each probed stop emitted against what this full window emitted.  A window emits row 0, and each next row
+    // while the draft that row was run on was confirmed by the row before it (tokens[t] == the previous row's pick); a stop CHANGES the window
+    // when its emitted tokens differ from the full window's in number or value.  (Rows past the first unconfirmed draft are never emitted,
+    // so they must not count against a stop.)
+    if (seg_probes_ran_ && !seg_probing_ && seg_passes_run_ >= seg_np) {
+        auto emitted = [&](const int32_t* o) {
+            int last = T - 1;
+            for (int t = 1; t < T; ++t)
+                if (tokens[t] != o[t - 1]) { last = t - 1; break; }
+            return last + 1;
+        };
+        const int ne = emitted(out);
+        for (int j = 0; j + 1 < seg_np && j < kSegMax; ++j) {
+            if (!seg_probe_have_[j]) continue;
+            bool same = emitted(seg_probe_tok_[j]) == ne;
+            for (int t = 0; same && t < ne; ++t) same = seg_probe_tok_[j][t] == out[t];
+            seg_probe_agree_[j] = same ? 1 : 0;
+            // the validated quantity: ROW 0 alone (the token the window emits first, which every stop emits too).  The all-rows number above is
+            // kept for the log; a later row can differ after a row 0 that agrees, and that is not what the stop is validated on
+            seg_probe_agree0_[j] = seg_probe_tok_[j][0] == out[0] ? 1 : 0;
+        }
+    }
     loop_skip_window();             // STRATA_LOOP_SKIP=measure (no-op when off): the window has synced
     own_learn_window();             // the own learner (no-op when off): this window's error and step bounds, then the next window's values
     note_nonfinite(T, nullptr);
@@ -6624,7 +7905,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     VDBG("window done\n");
-    ++windows;
+    if (!seg_probing_) ++windows;
     progress_at("decode");
     progress_beat();
     return true;
@@ -7164,6 +8445,7 @@ void Verifier::route_gate_rows(uint32_t bits, bool audit) {
     if (!c.gate_on) return;
     c.gate_bits = audit ? 0u : bits;
     c.gate_bits_set = true;
+    c.gate_audit_win = audit;
     for (uint32_t b = c.gate_bits; b != 0; b &= b - 1) ++c.gq.held;
 }
 
@@ -7368,6 +8650,7 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
     if (wc.mask) ++g_mask_ctrl_win;
     strata::kernels::route_mask_control(wc.mask);
     c.win_kind = decode && c.fragile_exact ? 3 : fctl ? 1 : wc.mask ? 2 : 0;
+    c.win_pass_all = c.win_kind != 0;   // (the pass choice: a control window or an exact successor runs every pass; the gate's rows add below)
     if (!c.dyn_on && !c.fragile_on) {
         // 9 Nov: with the re-check off no tuner runs, so nothing sets the decode budget: ranks lo-9 take ANY resident stand-in (the
         // margin test; 1e30 in the Qwen config) - the open tail (it broke JSON and code on 24 Oct with an older engine; clean on 9 Nov).
@@ -7438,6 +8721,8 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
             if (c.gate_bits_set) bits |= c.gate_bits;
         }
         strata::kernels::route_fragile_hold(bits);
+        c.win_pass_all |= bits != 0u || c.gate_audit_win;   // (held rows or an audit window: every pass, no sample for the pass choice)
+        c.gate_audit_win = false;
         c.gate_bits = 0;
         c.gate_bits_set = false;
     }
@@ -8284,6 +9569,18 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
+Verifier::BatchTailLayout Verifier::batch_tail_layout(const ModelGeometry& g, int64_t slots, int max_t) {
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    const int64_t S = slots, CB = 2 + max_t;
+    // the tail snapshot holds one indexer tail per QSA visit (a loop's later passes take their own): the visit count, the layer count unloaded
+    const int64_t TS = (s.idx_block - 1) * g.idx_key_dim,
+                  nQ = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
+    BatchTailLayout l;
+    l.tail_off = ((uint64_t) S * CB * 4 + 255) & ~255ull;
+    l.total = l.tail_off + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4;
+    return l;
+}
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
@@ -8312,24 +9609,20 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
-    const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    // the tail snapshot holds one indexer tail per QSA visit (a loop's later passes take their own): the visit count, the layer count unloaded
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim,
-                  nQ = (int64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g_->qsa_interval, 0, g_->n_layers);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
         return false;
     }
-    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    const BatchTailLayout lay = batch_tail_layout(*g_, S, max_t_);
+    if (cudaMalloc(&d, lay.total) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
     commitb_ = (int32_t*) d;
-    tail_snap_b_ = (float*) ((uint8_t*) d + a);
+    tail_snap_b_ = (float*) ((uint8_t*) d + lay.tail_off);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_q_.assign(slots.size(), nullptr);
@@ -9205,6 +10498,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     la_learn_before_launch();
+    seg_passes_run_ = 0;   // the pipelined path runs the single graph: every pass
+    seg_conf_in_ = NAN; seg_conf_win_ = NAN; seg_shadow_now_ = false; seg_stop_cut_ = -1;   // (and no confidence: a stale one must not reach the next window)
     const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);
     if (le == cudaSuccess && !la_learn_after_launch(T, err)) return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);

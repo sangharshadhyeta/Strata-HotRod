@@ -172,4 +172,8 @@ void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 
+/// STRATA_LOOP_SKIP / STRATA_LOOP_MORE on the prompt read: out[r] = sqrt(sum_d (x[r,d] - y[r,d])^2 / sum_d x[r,d]^2) for each of `rows` rows of
+/// `dim` floats (the decode measure's relative change, one value per row; NaN for a row whose x has no energy).
+void rows_rel_change(const float* x, const float* y, int64_t dim, int64_t rows, float* out, void* stream);
+
 }  // namespace strata::prefill

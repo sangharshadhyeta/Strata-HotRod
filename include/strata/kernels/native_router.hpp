@@ -260,6 +260,7 @@ void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stre
 /// visit == layer.  n_visits: the schedule's visit count (0: n_layers); with more visits than layers la_learn_set_pairs must follow.
 bool la_learn_alloc(int64_t n_layers, int64_t n_embd, int lo, bool timing, std::string& msg, int64_t n_visits = 0);
 bool la_learn_active();                                              ///< allocated, on the scratch GPU
+uint64_t la_learn_bytes_per_visit();                                 ///< the learner's VRAM divided by its visits (0: not allocated)
 void la_learn_forward(int64_t visit, int dist, const float* x, int n, void* stream);
 /// SPEC-router-fuse step 1: la_learn_forward with the dist's route scratch (route_pred_logits_at(route_pred_slot(dist)) on entry: the
 /// plain logits; the leader's on exit).  la_learn_forward is this with route_pred_logits().
@@ -280,6 +281,8 @@ float* la_learn_label_dev(int64_t visit, int n);
 void la_learn_window_end(void* stream);
 void la_learn_pre_launch(void* stream);
 void la_learn_post_launch(void* stream, const int* resident, int n);
+/// a window the per-window pass choice stopped early: no batch (its later visits' rows are stale); counted for the report
+void la_learn_stopped_window();
 std::string la_learn_report();                                       ///< the stats line(s) since the start; "" when off
 bool la_learn_save(const char* path, std::string& msg);              ///< the leaders (fp16) and their ranks
 bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model shape

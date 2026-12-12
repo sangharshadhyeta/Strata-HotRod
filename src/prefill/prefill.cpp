@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/verify.hpp"   // loop_visit_policy (E10): the pick policy of a visit, the table the decode path reads too
+#include "strata/core/loop_own_learn.hpp"   // skip_verdict, held_index, kZ90 (the pass choice of the prompt read: its own learner over the same rules)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/dma_batch.hpp"   // h2d_split (the expert copies)
@@ -1213,7 +1214,251 @@ struct LoopRec {
     }
 };
 
+// ================================================================================================================================
+// THE PASS CHOICE OF THE PROMPT READ (STRATA_LOOP_SKIP=measure|on, STRATA_LOOP_MORE=on; docs/OWN_MODE_LEARNER.md 9.14).
+// The two buttons built for the decode windows (verify.cpp seg_*; 9.12) applied to the prompt read.  The unit of a decision is a SEGMENT of a
+// layer-major read (the walk is pass 1 over every chunk of the segment, then pass 2 over them: the pass boundary is where the host decides, between
+// two walks, so no captured graph is involved) or a CHUNK of a chunk-major read.  SKIP stops after the first pass when the segment's entry change is
+// below a learned threshold; MORE runs a pass beyond the second only while the pass before it has not settled.  The signals are the decode ones
+// (entry change |m_0 - anchor| / |m_0|; pass j's change |m_j - m_(j-1)| / |m_j|), measured per ROW on the device, summarised per unit on the host.
+// The learner is this file's own (its own sample sets and thresholds, never decode's): the same rules (the STRATA_LOOP_SKIP_RISK quantile bound,
+// own_learn::skip_verdict with its held-out check at one-sided 90%, 16 units before anything arms, a shadow unit every ceil(1 / risk) units that always
+// runs pass 2 and tightens the threshold when the skips it would have taken were wrong) over prompt-read units.
+// ================================================================================================================================
+enum class PfSkip { kOff, kMeasure, kOn };
+// MORE on the prompt read is OFF.  Decode's MORE is decided from a token-confidence signal (calibrated in shadow windows against the final token); a
+// prompt segment produces no token except the last row, so it has no such signal, and a change-based rule (the pass before changed little) was found to
+// run nearly every pass.  The prompt keeps its fixed pass count under STRATA_LOOP_MORE=on and says so once per read.  PfLearn still carries the more
+// fields (more_on is always false here), so the code stays removable or revivable in one place.
+static bool pf_more_env() {   // STRATA_LOOP_MORE (read here once: decode's reader is static in verify.cpp, its message is printed there)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LOOP_MORE");
+        return v != nullptr && (std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0);
+    }();
+    return on;
+}
+static PfSkip pf_skip_env() {   // STRATA_LOOP_SKIP: off, measure, on; token (a per-row decode rule) reads as measure on the prompt, and the read says so
+    static const PfSkip m = [] {
+        const char* v = std::getenv("STRATA_LOOP_SKIP");
+        // STRATA_LOOP_MORE does not switch the prompt's measurement on: more passes on the prompt are not built (see pf_more_env's note)
+        if (v == nullptr || std::strcmp(v, "off") == 0) return PfSkip::kOff;
+        if (std::strcmp(v, "on") == 0) return PfSkip::kOn;
+        if (std::strcmp(v, "measure") == 0 || std::strcmp(v, "token") == 0) return PfSkip::kMeasure;
+        return PfSkip::kOff;   // (an unknown value: verify.cpp's reader has already said so)
+    }();
+    return m;
+}
+static bool pf_skip_token() { const char* v = std::getenv("STRATA_LOOP_SKIP"); return v != nullptr && std::strcmp(v, "token") == 0; }
+// STRATA_LOOP_SKIP_RISK, the one risk appetite (verify.cpp skip_risk: the same variable, the same default 0.1, valid 0 < r <= 1)
+static double pf_risk() {
+    static const double r = [] {
+        const char* e = std::getenv("STRATA_LOOP_SKIP_RISK");
+        if (e == nullptr || e[0] == '\0') return 0.1;
+        char* end = nullptr;
+        const double d = std::strtod(e, &end);
+        return end == e || *end != '\0' || !(d > 0.0 && d <= 1.0) ? 0.1 : d;   // (verify.cpp's reader names an invalid value in the log)
+    }();
+    return r;
+}
+// The bound from measured changes: the risk share's quantile (verify.cpp skip_bound_of).  Taken by value: sorted here.
+static double pf_bound_of(std::vector<double> v) {
+    if (v.empty()) return NAN;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, (size_t) ((double) v.size() * pf_risk()))];
+}
+// A unit's summary of its rows' changes: the (1 - risk) quantile, so at most the risk share of the rows may lie above the threshold the unit is
+// compared with, and a unit of fewer than 1 / risk rows is summarised by its largest row (one uncertain token keeps the pass).  A single uncertain
+// token of a long segment does not decide it: the maximum of 100000 rows is set by the attention-sink token and the like, which would keep every
+// segment on every pass.  A row with no energy (NaN) counts as infinitely changed: it keeps the pass.  NaN when no row was measured.
+static double pf_summary(const float* v, int64_t n) {
+    if (n <= 0) return NAN;
+    std::vector<float> a((size_t) n);
+    bool any = false;
+    for (int64_t i = 0; i < n; ++i) {
+        const float x = v[i];
+        any = any || x == x;
+        a[(size_t) i] = x == x ? x : INFINITY;
+    }
+    if (!any) return NAN;   // nothing measured (every row still holds the "not measured" NaN)
+    const size_t k = std::min((size_t) n - 1, (size_t) ((double) n * (1.0 - pf_risk())));
+    std::nth_element(a.begin(), a.begin() + (std::ptrdiff_t) k, a.end());
+    return (double) a[k];
+}
+// The units measured before anything arms (verify.cpp kStepMinWindows: the median of fewer values moves with one unit).  A stated count, not tuned.
+constexpr size_t kPfMinUnits = 16;
+// The learner of the prompt read's pass choice.  One per Prefill (Impl): it persists over the reads of a serve, as decode's persists over windows.
+struct PfLearn {
+    bool inited = false, skip_on = false, more_on = false;
+    int N = 0;
+    unsigned long long every = 10;               // a shadow unit every `every` units: the share STRATA_LOOP_SKIP_RISK of them (ceil(1 / risk))
+    std::vector<std::pair<double, double>> pairs;   // (entry change, pass-2 change) of each unit that ran pass 2: the skip's input
+    std::vector<std::vector<double>> chg;        // [p]: pass p's change over the units that ran pass p (p >= 1)
+    std::vector<size_t> chg_cached;
+    std::vector<double> bound;                   // [p], p >= 1: pass p has settled when its change is at or below this (NaN: never)
+    double theta0 = NAN, theta_cap = INFINITY, eps = NAN;
+    size_t pairs_cached = 0;
+    int vstate = -1;
+    unsigned long long units = 0, below_theta = 0, shadows = 0, shadow_would = 0, shadow_viol = 0, tightened = 0, reads = 0;
+    double viol_min = INFINITY;
+    std::vector<unsigned long long> k_hist;      // [k]: units that ran k passes
+    void init(bool skip, bool more, int passes) {
+        if (inited) return;
+        inited = true;
+        skip_on = skip;
+        more_on = more;
+        N = passes;
+        every = (unsigned long long) std::max(1.0, std::ceil(1.0 / pf_risk()));
+        chg.assign((size_t) N, {});
+        chg_cached.assign((size_t) N, 0);
+        bound.assign((size_t) N, (double) NAN);
+        k_hist.assign((size_t) N + 1, 0);
+    }
+    bool armed_skip() const { return skip_on && theta0 == theta0; }
+    bool armed_more() const {
+        if (!more_on) return false;
+        for (int p = 1; p < N - 1; ++p) if (bound[(size_t) p] == bound[(size_t) p]) return true;
+        return false;
+    }
+    bool shadow_next() const { return skip_on && every > 0 && (units % every) == every - 1; }
+    // The cut before pass p (0-based, p >= 1) of a unit whose rows' summary of the previous pass's change is `sm`: stop (the passes p.. do not run)?
+    // p == 1 is the skip button (the entry change below the threshold; never on a shadow unit), p >= 2 the more button (the pass before it settled).
+    bool stop_at(int p, double sm, bool shadow) const {
+        if (!(sm == sm)) return false;
+        if (p == 1) return skip_on && !shadow && theta0 == theta0 && sm < theta0;
+        return more_on && p - 1 < N - 1 && bound[(size_t) (p - 1)] == bound[(size_t) (p - 1)] && sm <= bound[(size_t) (p - 1)];
+    }
+    // One unit's step of the learner (verify.cpp seg_learn, over units).  krun: the passes the unit ran.  s1 / has1: the entry change summary.
+    // s[p] / has[p]: pass p's change summary.  shadow: the unit was a shadow.
+    void end_unit(int krun, bool shadow, bool has1, double s1, const std::vector<double>& s, const std::vector<char>& has) {
+        namespace ol = strata::core::own_learn;
+        if (!skip_on && !more_on) return;
+        krun = std::max(1, std::min(krun, N));
+        ++units;
+        k_hist[(size_t) krun] += 1;
+        if (skip_on && has1 && theta0 == theta0 && s1 < theta0) ++below_theta;   // what the rule would have skipped
+        if (shadow) ++shadows;
+        // the safety net: a shadow unit that the rule would have skipped, judged by the pass-2 change it really made
+        if (skip_on && shadow && has1 && has.size() > 1 && has[1] != 0 && theta0 == theta0 && eps == eps && s1 < theta0) {
+            ++shadow_would;
+            if (s[1] > eps) {
+                ++shadow_viol;
+                viol_min = std::min(viol_min, s1);
+            }
+            const double r = pf_risk(), n = (double) shadow_would;
+            const double limit = n * r + ol::kZ90 * std::sqrt(n * r * (1.0 - r));   // the most failures the risk allows, one-sided 90%
+            if (shadow_would >= (unsigned long long) ol::kSampleMin && (double) shadow_viol > limit) {
+                const double before = theta0;
+                theta_cap = std::min(theta_cap, viol_min);
+                theta0 = std::min(theta0, theta_cap);
+                ++tightened;
+                std::fprintf(stderr,
+                             "STRATA_LOOP_SKIP on (prefill): skip bound tightened: of %llu shadow units the rule would have skipped, %llu left a pass-2 change above "
+                             "the bound %.4g (more than the risk share %.4g allows); the entry threshold goes from %.4g to %.4g\n",
+                             shadow_would, shadow_viol, eps, r, before, theta0);
+                shadow_would = 0;
+                shadow_viol = 0;
+                viol_min = INFINITY;
+            }
+        }
+        if (has1 && has.size() > 1 && has[1] != 0) pairs.push_back({s1, s[1]});
+        for (int p = 1; p < N && (size_t) p < has.size(); ++p)
+            if (has[(size_t) p] != 0 && s[(size_t) p] == s[(size_t) p]) chg[(size_t) p].push_back(s[(size_t) p]);
+        if (skip_on && pairs.size() >= kPfMinUnits && pairs.size() >= pairs_cached + std::max<size_t>(1, pairs_cached / 8)) {
+            pairs_cached = pairs.size();
+            std::vector<double> later;
+            for (const auto& q : pairs) later.push_back(q.second);
+            eps = pf_bound_of(std::move(later));
+            const ol::SkipVerdict v = ol::skip_verdict(pairs, eps);
+            const int st = !v.found ? 0 : v.held_ok ? 2 : 1;
+            theta0 = v.found && v.held_ok ? std::min(v.theta, theta_cap) : (double) NAN;
+            if (st != vstate) {
+                vstate = st;
+                std::fprintf(stderr,
+                             "STRATA_LOOP_SKIP on (prefill): %s (%zu units with a pass-2 change, bound %.4g, entry threshold %.4g, share of those below it %.4g)\n",
+                             st == 0 ? "no entry threshold clears the training units: every unit runs pass 2"
+                             : st == 1 ? "a threshold clears the training units, the held-out check is not met: every unit runs pass 2"
+                                       : "the held-out check is met: units below the entry threshold skip pass 2",
+                             pairs.size(), eps, v.theta, v.share);
+            }
+        }
+        if (more_on)
+            for (int p = 1; p < N - 1; ++p) {
+                const std::vector<double>& c = chg[(size_t) p];
+                if (c.size() < kPfMinUnits || c.size() < chg_cached[(size_t) p] + std::max<size_t>(1, chg_cached[(size_t) p] / 8)) continue;
+                const bool first = chg_cached[(size_t) p] == 0;
+                chg_cached[(size_t) p] = c.size();
+                bound[(size_t) p] = pf_bound_of(c);
+                if (first)
+                    std::fprintf(stderr,
+                                 "STRATA_LOOP_MORE on (prefill): pass %d settles at a change of %.4g or less (the %.4g quantile of %zu measured changes); pass %d "
+                                 "runs only above it\n", p + 1, bound[(size_t) p], pf_risk(), c.size(), p + 2);
+            }
+    }
+};
+// The deciles 10% .. 90% of the rows measured (the decode report's style), and the share below the four cuts
+static void pf_print_rows(const char* what, const float* v, int64_t n) {
+    std::vector<double> a;
+    a.reserve((size_t) n);
+    for (int64_t i = 0; i < n; ++i) if (v[i] == v[i]) a.push_back((double) v[i]);
+    if (a.empty()) {
+        std::fprintf(stderr, "STRATA_LOOP_SKIP measure (prefill): %s: no rows measured\n", what);
+        return;
+    }
+    std::sort(a.begin(), a.end());
+    std::fprintf(stderr, "STRATA_LOOP_SKIP measure (prefill): %s, %zu rows, deciles", what, a.size());
+    for (int d = 1; d <= 9; ++d) std::fprintf(stderr, " %.4g", a[std::min(a.size() - 1, a.size() * (size_t) d / 10)]);
+    static const double cuts[4] = {0.01, 0.02, 0.05, 0.1};
+    std::fprintf(stderr, "; share of rows below 0.01 %.4g, 0.02 %.4g, 0.05 %.4g, 0.1 %.4g\n",
+                 (double) (std::lower_bound(a.begin(), a.end(), cuts[0]) - a.begin()) / (double) a.size(),
+                 (double) (std::lower_bound(a.begin(), a.end(), cuts[1]) - a.begin()) / (double) a.size(),
+                 (double) (std::lower_bound(a.begin(), a.end(), cuts[2]) - a.begin()) / (double) a.size(),
+                 (double) (std::lower_bound(a.begin(), a.end(), cuts[3]) - a.begin()) / (double) a.size());
+}
+// One read's pass-choice state (run_impl): what is measured, retained and decided.  Declared at the top of run_impl, configured once the read's path
+// (layer-major or chunk-major) and its admission are known, freed with the read.
+struct PfRun {
+    bool on = false;          // rows are measured (STRATA_LOOP_SKIP measure/on, or STRATA_LOOP_MORE on)
+    bool decide = false;      // units may stop passes (skip or more on)
+    bool want_retain = false; // layer-major: the read could stop a unit, so the last run pass's K/V rows are kept for the fill (admission below)
+    bool retain = false;      // the rows are kept (a stop may be taken)
+    bool lm = false;          // layer-major read: the unit is the whole read; chunk-major: one chunk
+    int N = 0;
+    int64_t rows = 0;         // tokens of this read
+    float* chg = nullptr;     // pinned [N][rows]: the row's change at the end of pass j (NaN: not measured)
+    float* ret = nullptr;     // pinned [nq][ret_rows][kKvW + kKvW + idx]: the last run pass's K, V (as the append consumed them) and indexer key rows
+    int64_t ret_rows = 0, idx_w = 0;
+    std::vector<int64_t> core_q;                     // the core's QSA layers, in order
+    std::vector<std::vector<int64_t>> qslot;         // [core QSA index][pass]: the K/V state slot of that layer's visit in that pass
+    std::vector<int64_t> core_g;                     // the core's GDN layers, in order
+    std::vector<std::vector<int64_t>> gslot;         // [core GDN index][pass]: the GDN state slot
+    bool shadow = false;
+    int krun = 0;             // passes the unit ran (N unless it stopped)
+    unsigned long long units_read = 0;               // units decided in this read, and how many stopped at each cut (log)
+    std::vector<unsigned long long> k_read;
+    bool approx_said = false;
+    int64_t qrank(int64_t layer) const {
+        for (size_t i = 0; i < core_q.size(); ++i) if (core_q[i] == layer) return (int64_t) i;
+        return -1;
+    }
+    ~PfRun() {
+        if (chg) cudaFreeHost(chg);
+        if (ret) cudaFreeHost(ret);
+    }
+};
+// the approximation a stopped unit leaves, printed once per process the first time one stops (docs 9.14)
+static void pf_say_approximation() {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    std::fprintf(stderr, "strata loop pass choice (prefill): a unit that stops after k passes gives the passes it did not run the state they would have "
+                         "stored, approximately: a QSA layer's K and V rows (and the indexer's key rows) are the last run pass's, appended to the later "
+                         "passes' slots through the same kernels at the same cells (exact for those rows); a GDN layer's conv history and recurrent state in "
+                         "the later passes' slots are COPIES of the last run pass's state after the unit (the slot's own earlier history is replaced: the "
+                         "recurrence cannot be advanced without that pass's inputs, which are too large to keep for a prompt)\n");
+}
+
 struct Prefill::Impl {
+    PfLearn pf_learn;   // the prompt read's pass choice (own sample sets and thresholds: never decode's)
     // a looped layer-major read in segments (Prefill::run): while set, run_impl returns at the pinned-RAM admission instead of falling back to the
     // chunk-major loop, and says so in lm_ram_short (nothing has run at that point, so the caller retries a shorter segment)
     bool lm_seg_probe = false;
@@ -3406,6 +3651,101 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return true;
     };
     bool lm_skip_cpu_share = false;   // set once the layer-major path is taken: its chunks do not hold the CPU pool
+    // ---- THE PASS CHOICE of this read (PfRun; docs/OWN_MODE_LEARNER.md 9.14).  Configured below, once the read's path is known; every function here
+    // does nothing unless pfr.on / pfr.decide say so, so a read without STRATA_LOOP_SKIP / STRATA_LOOP_MORE runs the code it always ran.
+    PfRun pfr;
+    // The host decision at the boundary before pass p (0-based, p >= 1) over the rows [r0, r1) of this read: 1 = stop (pass p and the later ones do
+    // not run), 0 = run, -1 = error (err set).  One host wait on the compute stream (the per-row changes of the pass before are copied to pinned
+    // memory on it): once per segment of a layer-major read, once per chunk of a chunk-major one.
+    auto pf_cut = [&](int p, int64_t r0, int64_t r1) -> int {
+        PfLearn& L = m.pf_learn;
+        if (!pfr.lm && p == 1) pfr.shadow = L.shadow_next();   // chunk-major: a new unit starts here (layer-major: set once at the read's start)
+        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = std::string("prefill: the pass choice's wait: ") + cudaGetErrorString(cudaGetLastError());
+            return -1;
+        }
+        const double sm = pf_summary(pfr.chg + (size_t) (p - 1) * (size_t) pfr.rows + (size_t) r0, r1 - r0);
+        return pfr.decide && pfr.retain && L.stop_at(p, sm, pfr.shadow) ? 1 : 0;
+    };
+    // The unit's end (r0..r1: its rows; krun: the passes it ran): the learner takes its summaries.  Measure-only reads have no learner.
+    auto pf_unit_done = [&](int64_t r0, int64_t r1, int krun) {
+        if (!pfr.on || !pfr.decide) return;
+        (void) cudaStreamSynchronize(cs);   // the last pass's row changes are copies in flight (one wait per unit; a layer-major read waited already)
+        std::vector<double> sums((size_t) pfr.N, (double) NAN);
+        std::vector<char> has((size_t) pfr.N, 0);
+        for (int j = 0; j < pfr.N; ++j) {
+            sums[(size_t) j] = pf_summary(pfr.chg + (size_t) j * (size_t) pfr.rows + (size_t) r0, r1 - r0);
+            has[(size_t) j] = sums[(size_t) j] == sums[(size_t) j] ? 1 : 0;
+        }
+        m.pf_learn.end_unit(krun, pfr.shadow, has[0] != 0, sums[0], sums, has);
+        ++pfr.units_read;
+        pfr.k_read[(size_t) std::max(1, std::min(krun, pfr.N))] += 1;
+    };
+    // The GDN state of a unit that stopped after pass jrun: every core GDN layer's conv history and recurrent state in the slots of the passes
+    // pfrom.. are copied from the slot of pass jrun, which holds the state after this unit's tokens (the read walks the tokens in order, per layer
+    // in a layer-major read).  An approximation (docs 9.14): the later pass's own earlier history in the slot is replaced.
+    auto pf_fill_gdn = [&](int jrun, int pfrom) -> bool {
+        pf_say_approximation();
+        for (size_t gi = 0; gi < pfr.core_g.size(); ++gi) {
+            const int64_t src = pfr.gslot[gi][(size_t) jrun];
+            for (int q = pfrom; q < pfr.N; ++q) {
+                const int64_t dst = pfr.gslot[gi][(size_t) q];
+                if (cudaMemcpyAsync(ss_main.gdn_state + (size_t) (dst - ss_main.gdn_ord0) * gdn_floats,
+                                    ss_main.gdn_state + (size_t) (src - ss_main.gdn_ord0) * gdn_floats, (size_t) gdn_floats * 4,
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = std::string("prefill: the pass choice's GDN state copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    // The K/V of a unit that stopped after pass jrun, one chunk [c0, c0 + T): the rows the last run pass stored (kept by the visit: pfr.ret) are
+    // appended to the slot of each pass pfrom.. with the visit's own append calls at the same cells (no staging pool: nothing attends here), then
+    // the indexer's key rows go through the same batch append.  The chunks of a unit come in order, so the slot's indexer tail and pooled blocks
+    // advance as they would have.  The scratch is the visit's (m.Kc, m.Vc, m.idx_raw), idle between two steps on the one stream.
+    auto pf_fill_chunk = [&](int64_t c0, int jrun, int pfrom) -> bool {
+        (void) jrun;   // (the rows kept are the last run pass's, that is pass jrun's: each visit overwrote the copy)
+        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t rr = pfr.lm ? c0 : 0;   // the first retained row of this chunk
+        const size_t per_layer = (size_t) pfr.ret_rows * (size_t) (2 * kKvW + pfr.idx_w);
+        for (size_t qi = 0; qi < pfr.core_q.size(); ++qi) {
+            const int64_t l = pfr.core_q[qi];
+            const core::LayerView v(*m.wt, l);
+            const core::WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+            if (!wikn) return false;
+            const float* kr = pfr.ret + qi * per_layer + (size_t) rr * kKvW;
+            const float* vr = pfr.ret + qi * per_layer + (size_t) pfr.ret_rows * kKvW + (size_t) rr * kKvW;
+            const float* ir = pfr.ret + qi * per_layer + (size_t) pfr.ret_rows * 2 * kKvW + (size_t) rr * pfr.idx_w;
+            if (cudaMemcpyAsync(m.Kc, kr, (size_t) T * kKvW * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(m.Vc, vr, (size_t) T * kKvW * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(m.idx_raw, ir, (size_t) T * pfr.idx_w * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                err = std::string("prefill: the pass choice's K/V rows could not be uploaded: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            for (int q = pfrom; q < pfr.N; ++q) {
+                const core::QsaState& st = ss_main.qsa_states[(size_t) pfr.qslot[qi][(size_t) q]];
+                const bool mirror = st.host.present();
+                if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (the rows kept are already rotated where the visit rotates them)
+                    const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host), hv = strata::kernels::kv_hybrid_v_half(st.host);
+                    kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, st.k_q, st.k_scale, st.k_scale, cs,
+                              mirror ? &hk : nullptr, nullptr);
+                    strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, cs, mirror ? &hv : nullptr, nullptr);
+                } else if (st.kv_q4) {
+                    strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, cs, &st.host, nullptr);
+                } else {
+                    kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
+                              st.k_q, st.v_q, st.k_scale, st.v_scale, cs, &st.host, nullptr);
+                }
+                try {
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                                     strata::kernels::rope_scaling(), cs);
+                } catch (const std::exception& e) { err = std::string("prefill pass choice (indexer): ") + e.what(); return false; }
+            }
+        }
+        return true;
+    };
     auto run_chunk = [&](int64_t c0, int phase, int64_t lay) -> bool {
         const int64_t ci = c0 / C;
         const bool mj = multi_ != nullptr;   // co-prefill: this chunk is a whole prompt of its own session
@@ -3889,10 +4229,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
         };
+        bool pf_stopped = false;   // the pass choice stopped this chunk's later passes (chunk-major)
         for (size_t sidx = sfrom; sidx < sto; ++sidx) {
             const strata::kernels::LoopStep& stp = loop_plan[sidx];
             const int64_t l = stp.layer;
             const int pass = stp.pass;
+            // the pass choice, chunk-major (PfRun): at the first step of a later pass the host decides from the rows' changes of the pass before whether
+            // this chunk runs it; a stop fills the state of the passes not run and jumps to the first step after them (the coda).  A layer-major read
+            // decides in its driver (the walk is pass by pass over every chunk).
+            if (pfr.on && pfr.decide && !pfr.lm && phase == PH_FULL && pass >= 1 && stp.run_workspace_entry) {
+                const int cut = pf_cut(pass, c0, c0 + T);
+                if (cut < 0) return false;
+                if (cut == 1) {
+                    if (!pf_fill_chunk(c0, pass - 1, pass) || !pf_fill_gdn(pass - 1, pass)) return false;
+                    pfr.krun = pass;
+                    size_t j = sidx;
+                    while (j < loop_plan.size() && loop_plan[j].pass >= 1) ++j;
+                    pf_unit_done(c0, c0 + T, pass);
+                    pf_stopped = true;
+                    sidx = j - 1;
+                    continue;
+                }
+            }
             ph(PT_OTHER);
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             if (sidx > 0) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", loop_plan[sidx - 1].layer);
@@ -4177,6 +4535,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+                    // the pass choice (PfRun): a core QSA layer's K and V rows as the append just consumed them (rotated where the cache rotates) and
+                    // the indexer's key rows go to pinned RAM; every visit of the layer overwrites the copy, so it holds the last run pass's rows,
+                    // which a unit that stops fills into the later passes' slots (pf_fill_chunk)
+                    if (pfr.retain) {
+                        if (const int64_t rq = pfr.qrank(l); rq >= 0) {
+                            const size_t per_layer = (size_t) pfr.ret_rows * (size_t) (2 * kKvW + pfr.idx_w);
+                            const int64_t rr = pfr.lm ? c0 : 0;
+                            float* const kr = pfr.ret + (size_t) rq * per_layer + (size_t) rr * kKvW;
+                            float* const vr = pfr.ret + (size_t) rq * per_layer + (size_t) pfr.ret_rows * kKvW + (size_t) rr * kKvW;
+                            float* const ir = pfr.ret + (size_t) rq * per_layer + (size_t) pfr.ret_rows * 2 * kKvW + (size_t) rr * pfr.idx_w;
+                            if (cudaMemcpyAsync(kr, m.Kc, (size_t) T * kKvW * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                cudaMemcpyAsync(vr, m.Vc, (size_t) T * kKvW * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                cudaMemcpyAsync(ir, m.idx_raw, (size_t) T * pfr.idx_w * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                                err = std::string("prefill: the pass choice's K/V rows could not be kept: ") + cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                        }
+                    }
                     split_q(m.Qf, m.q, T, m.cs);
                     rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
                     rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
@@ -5986,11 +6362,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::loop_cd_hidden(m.R, m.R_m0, m.R, strata::kernels::loop_adapter().cd_omega,
                                                             (int) T, m.cs);
                         }
+                        if (pfr.on) {   // the pass choice's signal, per row: this pass's exit m_j against its reference (decode's definitions: j = 0 the
+                            // entry change |m_0 - anchor| / |m_0|, j >= 1 the pass's change |m_j - m_(j-1)| / |m_j|), before R_mprev takes m_j
+                            const float* ref = pass == 0 ? m.R_anchor : m.R_mprev;
+                            if (phase == PH_LAYER) {
+                                // layer-major: the reference is on the host (under the checkpoint alias R_mprev was the FFN scratch since the visit's
+                                // start, and R_anchor was overwritten by the other chunks' passes).  It goes up into R_anchor's place - idle here, the
+                                // same window save_anchor_after writes it in (the region's attention half is done) - and R_anchor is not read again
+                                // before the next visit that needs it uploads it
+                                if (cudaMemcpyAsync(m.R_anchor, (pass == 0 ? lmh.anchor : lmh.mprev) + (size_t) c0 * D, (size_t) T * D * 4,
+                                                    cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                                    err = "prefill: the pass choice's reference upload failed";
+                                    return false;
+                                }
+                                ref = m.R_anchor;
+                            }
+                            strata::prefill::rows_rel_change(m.R, ref, D, T, m.lo, m.cs);   // (m.lo: the hyper-connection scratch, idle after the write)
+                            if (cudaMemcpyAsync(pfr.chg + (size_t) pass * (size_t) pfr.rows + (size_t) c0, m.lo, (size_t) T * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                                err = "prefill: the pass choice's row changes could not be copied";
+                                return false;
+                            }
+                        }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                 }
             }
         }
+        if (pfr.on && pfr.decide && !pfr.lm && phase == PH_FULL && !pf_stopped) pf_unit_done(c0, c0 + T, pfr.N);   // a chunk that ran every pass
         if (phase == PH_LAYER) {   // the layer-major pass: the residual goes back (step 1: the norm is recomputed from it, not copied)
             ph(PT_END);
             lm_mark(true);
@@ -6257,6 +6655,73 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (lm_gpu_bytes(t) <= room) { n_dev = t; break; }
         }
     }
+    // ---- THE PASS CHOICE of this read (PfRun; docs/OWN_MODE_LEARNER.md 9.14): which conditions refuse it (ONE log line per cause per read; the read
+    // then runs every pass, as it always did), the core's state slots, and whether the last run pass's K/V rows are to be kept.
+    uint64_t pf_ret_bytes = 0;
+    if (strata::kernels::loop_adapter().loaded() && pf_more_env() && pf_skip_env() == PfSkip::kOff)
+        std::fprintf(stderr, "prefill: more passes need a confidence signal that prompt segments do not have (STRATA_LOOP_MORE applies to decode; the prompt read keeps its fixed pass count)\n");
+    if (strata::kernels::loop_adapter().loaded() && pf_skip_env() != PfSkip::kOff) {
+        const auto& la = strata::kernels::loop_adapter();
+        if (pf_more_env() && pf_skip_env() == PfSkip::kOn)
+            std::fprintf(stderr, "prefill: more passes need a confidence signal that prompt segments do not have (the prompt read takes the skip button only)\n");
+        if (pf_skip_token())
+            std::fprintf(stderr, "STRATA_LOOP_SKIP=token is a per-row decode rule; the prompt read measures per row and (with on) decides per segment: measure used\n");
+        const char* why = nullptr;
+        if (multi_ != nullptr) why = "co-prefill (every chunk is a session of its own)";
+        else if (cyc_vis_ != nullptr) why = "a cyclic layer split";
+        else if (LB != 0 || LE != g.n_layers || hand_in_ != nullptr || next_ != nullptr) why = "a layer split or a pipeline stage";
+        else if (m.pp != nullptr) why = "a peer or helper GPU";
+        else if (la.cd_omega != 0.0f) why = "LoopCD (its last pass reads the first pass's output)";
+        else if (walk_all) why = "the routed-stream walk (STRATA_PREFILL_STREAM_MIN): its expert ring is consumed step by step";
+        else if (kv_prefetch) why = "STRATA_KV_PREFETCH (a staged prefetch of a later pass's layer would be left pending)";
+        const int NP = la.num_passes;
+        if (why == nullptr) {
+            const auto plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+            for (int64_t l = la.core_start; l < la.core_end && why == nullptr; ++l) {
+                const bool isq = core::is_qsa_layer(g, l);
+                std::vector<int64_t> sl((size_t) NP, -1);
+                for (const strata::kernels::LoopStep& st : plan)
+                    if (st.layer == l && st.pass < NP && (st.pass == 0 || st.core_step >= 0)) sl[(size_t) st.pass] = isq ? st.qsa_slot : st.gdn_slot;
+                for (int p = 0; p < NP && why == nullptr; ++p) {
+                    const int64_t v = sl[(size_t) p];
+                    if (v < 0 || (isq ? (v < ss_main.qsa_ord0 || v - ss_main.qsa_ord0 >= ss_main.qsa_alloc)
+                                      : (v < ss_main.gdn_ord0 || v - ss_main.gdn_ord0 >= ss_main.gdn_alloc)))
+                        why = "a later pass's state slot is not allocated";
+                }
+                if (why != nullptr) break;
+                if (isq) {
+                    const core::QsaState& a = ss_main.qsa_states[(size_t) sl[0]];
+                    for (int p = 1; p < NP; ++p) {
+                        const core::QsaState& b = ss_main.qsa_states[(size_t) sl[(size_t) p]];
+                        if (a.kv_hybrid != b.kv_hybrid || a.kv_q4 != b.kv_q4 || a.kv_int8 != b.kv_int8 || a.kv_rot != b.kv_rot || b.kv_mode == 2)
+                            why = "the K/V formats of a layer's passes differ";
+                    }
+                    pfr.core_q.push_back(l);
+                    pfr.qslot.push_back(sl);
+                } else {
+                    pfr.core_g.push_back(l);
+                    pfr.gslot.push_back(sl);
+                }
+            }
+        }
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata loop pass choice (prefill): not used for this read of %lld tokens: %s; every pass runs\n", (long long) n, why);
+            pfr = PfRun();
+        } else {
+            pfr.on = true;
+            pfr.N = NP;
+            pfr.lm = lm;
+            pfr.idx_w = s.idx_dim;
+            pfr.decide = pf_skip_env() == PfSkip::kOn;
+            m.pf_learn.init(pfr.decide, false, NP);
+            // layer-major: the rows are kept only when a stop could be taken in this read (the learner is armed and this is not a shadow segment); a
+            // chunk-major read keeps one chunk's rows (small), so a decision there is always possible
+            pfr.shadow = m.pf_learn.shadow_next();
+            pfr.want_retain = pfr.decide && lm && m.pf_learn.armed_skip() && !pfr.shadow;
+            pf_ret_bytes = (uint64_t) n * (uint64_t) pfr.core_q.size() * (uint64_t) (2 * kKvW + pfr.idx_w) * 4;
+            ++m.pf_learn.reads;
+        }
+    }
     if (lm) {   // the residuals are pinned (they cannot be paged out): refused when they would not leave the memory floor free
         // The pass-1 record of a keeping type (loop_keeps: 4, 6, 7) is not part of the need the tier is asked to give back for (20 GB for a
         // 24k prompt on 12 Dec emptied the expert tier).  It is kept for the first lmh.nrec tokens only, sized from the RAM that is free above
@@ -6285,6 +6750,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const uint64_t room_start = g_ram_give_back_room && loop_lm_rec_bytes_per_token() != 0 ? g_ram_give_back_room() : UINT64_MAX;
         uint64_t room_left = room_start;
         bool room_short = false;   // the first ask was not made: the tier cannot cover the need even with everything it has
+        double ask_scale = 1.0;    // asked / became available, from the previous ask (1 until one is measured)
+        uint64_t last_ask = 0, last_got = 0;
+        int asks = 0;
         for (int attempt = 0; attempt < 6 && need > 0 && mem && g_ram_give_back &&
                               !core::conversation_memory_admit(mem->available, need, floor_bytes); ++attempt) {
             const uint64_t above = above_floor(mem->available);
@@ -6298,13 +6766,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // not a fixed 1 GiB; 20 Oct: a fixed 256 MiB left a 45k prompt 0.1 GiB short when another program took part of
             // what was freed, which is why the margin is measured and learned rather than guessed.  Added on the first
             // attempt only: a retry asks for what is still short, the margin is not added again on every try.  Never past the room
-            const uint64_t ask = std::min(room_left, short_by + (attempt == 0 ? ram_margin_bytes() : 0));
+            // 12 Dec: a 13.6k-token prompt was 0.02 GiB short after the tier gave back 0.76 GiB, of which only half showed as available
+            // (whole huge pages, cgroup accounting).  What the last ask returned against what became available is the loss of this box
+            // right now; the retry asks for the shortfall scaled by it, so a rounding loss is asked for, not left short.
+            const uint64_t ask = std::min(room_left, (uint64_t) ((double) short_by * ask_scale) + (attempt == 0 ? ram_margin_bytes() : 0));
+            const uint64_t avail_pre = mem->available;
             const uint64_t got = g_ram_give_back(ask);
+            last_ask = ask; last_got = got; ++asks;
             if (got == 0) break;
             given += got;
             room_left = got < room_left ? room_left - got : 0;
             mem = core::sample_host_memory();
+            const uint64_t freed = mem && mem->available > avail_pre ? mem->available - avail_pre : 0;
+            if (freed == 0) break;   // what the tier returns does not show as available: more asks would only empty it
+            if (got > freed) ask_scale = (double) got / (double) freed;
         }
+        if (asks > 0 && need > 0 && mem && !core::conversation_memory_admit(mem->available, need, floor_bytes))   // the tier is the reason when it had no more to give
+            std::fprintf(stderr, "strata prefill: the RAM tier could not cover the layer-major state: %d ask(s), the last asked %.3f GiB and got %.3f GiB "
+                                 "(gave back %.3f GiB in all, %.3f GiB of room left, available %.3f GiB, need %.3f GiB above the floor)\n",
+                         asks, last_ask / 1073741824.0, last_got / 1073741824.0, given / 1073741824.0, room_start == UINT64_MAX ? -1.0 : room_left / 1073741824.0,
+                         mem->available / 1073741824.0, need / 1073741824.0);
         if (room_short)   // said once: the admission below refuses the read (the segment or chunk-major path), and the tier keeps its experts
             std::fprintf(stderr, "strata prefill: the RAM tier is not asked to give back for this prompt (%lld tokens, chunk %lld): its "
                                  "layer-major state needs %.1f GiB beyond what is free, and the tier can give back at most %.1f GiB\n",
@@ -6313,6 +6794,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fprintf(stderr, "strata prefill: the RAM tier gave back %.2f GiB to the prompt's layer-major state (available %.2f -> "
                                  "%.2f GiB, %s)\n", given / 1073741824.0, avail_before / 1073741824.0,
                          mem ? mem->available / 1073741824.0 : 0.0, mem ? core::memory_source_name(mem->source) : "?");
+        // the pass choice's kept K/V rows (pfr.want_retain): counted in the need only when they fit with it; otherwise this read runs every pass
+        // (never a shorter segment or a refused read because of them: the read is as it was without the pass choice)
+        if (pfr.want_retain) {
+            if (!mem || core::conversation_memory_admit(mem->available, need + pf_ret_bytes, floor_bytes)) {
+                need += pf_ret_bytes;
+                pfr.retain = true;
+            } else {
+                std::fprintf(stderr, "strata loop pass choice (prefill): not used for this read of %lld tokens: its kept K/V rows need %.2f GiB of pinned RAM "
+                                     "beyond the layer-major state and %.2f GiB are free above the floor; every pass runs\n", (long long) n,
+                             pf_ret_bytes / 1073741824.0, above_floor(mem->available) / 1073741824.0 - need / 1073741824.0);
+            }
+        }
         if (need > 0 && mem && !core::conversation_memory_admit(mem->available, need, floor_bytes)) {
             std::fprintf(stderr, "strata prefill: layer-major not taken for this prompt (%lld tokens, chunk %lld): its residuals need "
                                  "%.1f GiB of pinned RAM, %.1f GiB available above the %.1f GiB floor\n", (long long) n, (long long) C,
@@ -6439,6 +6932,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  "without %.2f over %lld)\n", lm_map_use ? "on" : "off", (long long) n, t_lm_choice.bucket,
                          t_lm_choice.mean[0], (long long) t_lm_choice.cnt[0], t_lm_choice.mean[1], (long long) t_lm_choice.cnt[1]);
     }
+    if (pfr.on) {   // the pass choice's buffers, now that the read's path is final (layer-major, or chunk-major after an admission that fell back)
+        pfr.lm = lm;
+        pfr.rows = n;
+        pfr.krun = pfr.N;
+        pfr.k_read.assign((size_t) pfr.N + 1, 0);
+        const size_t chg_bytes = (size_t) pfr.N * (size_t) n * sizeof(float);
+        bool ok = cudaHostAlloc((void**) &pfr.chg, chg_bytes, cudaHostAllocDefault) == cudaSuccess;
+        if (ok) std::memset(pfr.chg, 0xFF, chg_bytes);   // all NaN: "not measured"
+        if (ok && pfr.decide) {
+            if (!lm) pfr.retain = true;   // chunk-major: one chunk's rows, a decision is always possible
+            if (pfr.retain) {
+                pfr.ret_rows = lm ? n : C;
+                const size_t bytes = (size_t) pfr.core_q.size() * (size_t) pfr.ret_rows * (size_t) (2 * kKvW + pfr.idx_w) * sizeof(float);
+                if (bytes > 0 && cudaHostAlloc((void**) &pfr.ret, bytes, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    pfr.ret = nullptr;
+                    pfr.retain = false;
+                    std::fprintf(stderr, "strata loop pass choice (prefill): the kept K/V rows of this read (%.2f GiB) could not be pinned; every pass runs\n",
+                                 bytes / 1073741824.0);
+                }
+            }
+        }
+        if (!ok) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata loop pass choice (prefill): the row-change buffer could not be pinned; every pass runs and nothing is measured\n");
+            const bool keep_q = false; (void) keep_q;
+            if (pfr.chg) { cudaFreeHost(pfr.chg); pfr.chg = nullptr; }
+            pfr = PfRun();
+        } else {
+            std::fprintf(stderr, "strata loop pass choice (prefill): %s read of %lld tokens, %d passes: %s; entry threshold %s (%zu of %zu units measured), "
+                                 "this unit is %sa shadow, K/V rows kept for a stop: %s\n",
+                         lm ? "layer-major (one decision per segment)" : "chunk-major (one decision per chunk)", (long long) n, pfr.N,
+                         pfr.decide ? "skip on" : "measure only", m.pf_learn.armed_skip() ? "armed" : "not armed", m.pf_learn.pairs.size(), kPfMinUnits,
+                         pfr.shadow ? "" : "not ", pfr.retain ? "yes" : "no");
+        }
+    }
     const int64_t streamed0 = stats_.experts_streamed;
     if (!lm) {
         for (int64_t c0 = 0; c0 < n; c0 += C) {
@@ -6469,9 +6998,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         lm_on = true;
         // the plan's steps: one per layer, or under a loop adapter the core's extra passes and the coda (the same plan run_chunk builds)
-        const int64_t lm_nsteps = (int64_t) strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE).size();
+        const auto lm_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        const int64_t lm_nsteps = (int64_t) lm_plan.size();
+        bool pf_lm_stopped = false;
         for (int64_t l = 0; l < lm_nsteps; ++l) {
             if (should_stop && should_stop()) { err = "cancelled"; return false; }
+            // the pass choice, layer-major (PfRun): the walk is pass p over every chunk of the segment, then pass p + 1; between the two walks the
+            // host decides, once per segment, from the segment's rows' changes whether the later passes run.  A stop fills the state of the passes
+            // not run (K/V rows and indexer per chunk in order, GDN state per layer) and continues at the first step after them.
+            if (pfr.on && pfr.decide && pfr.lm && lm_plan[(size_t) l].pass >= 1 && lm_plan[(size_t) l].run_workspace_entry) {
+                const int p = lm_plan[(size_t) l].pass;
+                const int cut = pf_cut(p, 0, n);
+                if (cut < 0) return false;
+                if (cut == 1) {
+                    for (int64_t ci = 0; ci < nch; ++ci)
+                        if (!pf_fill_chunk(ci * C, p - 1, p)) return false;
+                    if (!pf_fill_gdn(p - 1, p)) return false;
+                    pfr.krun = p;
+                    pf_lm_stopped = true;
+                    int64_t j = l;
+                    while (j < lm_nsteps && lm_plan[(size_t) j].pass >= 1) ++j;
+                    l = j - 1;
+                    continue;
+                }
+            }
             // the previous layer's last reads of the map are done before this layer's first writes into it
             cudaStreamWaitEvent(m.copy, lmh.ev, 0);
             std::fill(lm_off.begin(), lm_off.end(), (int64_t) -1);
@@ -6495,6 +7045,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         lm_on = false;
+        if (pfr.on && pfr.decide && pfr.lm) {   // the segment is one unit: the learner takes its summaries (the row changes are on the host after this wait)
+            if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                err = std::string("prefill: the pass choice's wait: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            pf_unit_done(0, n, pf_lm_stopped ? pfr.krun : pfr.N);
+        }
         {
             // the chunks report now, after every layer read every chunk: the caller's mid-run checkpoints would save the state
             // of the whole run under a chunk's tokens (reporting_after_layers tells it; reset however the loop ends)
@@ -6660,6 +7217,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             line += h;
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
+    }
+    if (pfr.on && pfr.chg != nullptr) {   // the pass choice's report (the device is synchronised above): the rows' changes, and what was decided
+        for (int j = 0; j < pfr.N; ++j) {
+            char what[96];
+            if (j == 0) std::snprintf(what, sizeof what, "pass 1 exit against the loop's entry |m0 - anchor| / |m0|");
+            else std::snprintf(what, sizeof what, "pass %d exit against pass %d |m%d - m%d| / |m%d|", j + 1, j, j, j - 1, j);
+            pf_print_rows(what, pfr.chg + (size_t) j * (size_t) pfr.rows, pfr.rows);
+        }
+        if (pfr.decide) {
+            const PfLearn& L = m.pf_learn;
+            std::fprintf(stderr, "strata loop pass choice (prefill): this read %llu unit(s) (%s); units by passes run:", pfr.units_read, pfr.lm ? "segments" : "chunks");
+            for (size_t k = 1; k < pfr.k_read.size(); ++k) std::fprintf(stderr, " %zu:%llu", k, pfr.k_read[k]);
+            std::fprintf(stderr, "; since the start: %llu units, by passes run:", L.units);
+            for (size_t k = 1; k < L.k_hist.size(); ++k) std::fprintf(stderr, " %zu:%llu", k, L.k_hist[k]);
+            std::fprintf(stderr, "; the entry rule would have skipped %llu, shadow checks %llu (%llu above the bound), bound tightened %llu times\n",
+                         L.below_theta, L.shadow_would, L.shadow_viol, L.tightened);
+        }
     }
     sa.report();   // STRATA_PREFILL_STANDIN only
     m.lrec.report();   // --loop-adapter: the loop types' pass-1 counters (cumulative; nothing when the adapter is off)
@@ -6909,11 +7483,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // the pass-1 record (up to 819 KB per token): a long prompt's does not fit the pinned RAM at once.  It is read in segments - each one a whole layer-major pass over its tokens (every layer's experts once per segment), the K/V and the
     // recurrent state carrying across them as they carry across chunks - the longest that the admission accepts, halved while it does not
     // (nothing has run when it refuses), and the chunk-major loop only for what is left when a segment would be under two chunks.
+    // A run without a loop takes the same segmented read: its state (R alone, 40 KB a token) is smaller but a long prompt's does not fit the
+    // pinned RAM above the floor either, and the whole prompt used to drop to the chunk-major loop (the layer-major decision is for every prompt).
+    // With the RAM free for the first segment the call is the one run_impl it always was, so a run that fits is unchanged.
     static const bool lm_env_run = [] { const char* v = std::getenv("STRATA_PREFILL_LAYER_MAJOR"); return v == nullptr || std::atoi(v) != 0; }();
     // With the checkpoint alias every prompt goes through this loop (a single-chunk prompt too: its layer-major read is the only read the
     // loan can hold), and a refused segment halves down to 256 tokens, then errors: the chunk-major read is never taken under the alias.
     const bool alias = checkpoint_alias_on();
-    if (cyc_ == nullptr && lm_env_run && strata::kernels::loop_adapter().loaded() && hand_in_ == nullptr && next_ == nullptr &&
+    if (cyc_ == nullptr && lm_env_run && hand_in_ == nullptr && next_ == nullptr &&
         (n > 2 * impl_->T || alias)) {
         segmented = n > 2 * impl_->T;
         const int64_t Cc = impl_->T;

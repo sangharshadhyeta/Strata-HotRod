@@ -29,6 +29,16 @@ namespace strata::core::own_learn {
 // and the noise floor are computed from the run's own pairs (held_index, pairs_needed, Learner::noise_).
 constexpr double kZ90 = 1.2816;            ///< normal quantile: one-sided 90%, for the held-out agreement, the decision and the skip's bound
 constexpr long long kSampleMin = 2;        ///< the fewest values a sample variance (and so a standard error) exists for
+/// The fewest HELD-OUT confident samples a validation needs, derived (not typed): the smallest n at which ZERO disagreements already bound the
+/// disagreement rate at or below `risk`, at the confidence kZ90 stands for.  With n samples and no disagreement the exact one-sided upper bound on
+/// the rate is 1 - alpha^(1/n), alpha = 1 - confidence = P(Z > kZ90) = 0.5 erfc(kZ90 / sqrt 2) (about 0.1), so the bound is at or below `risk` when
+/// n >= ln(alpha) / ln(1 - risk).  At risk 0.1 that is 22 samples (not 2: two zero samples say nothing).  kSampleMin stays the floor of the variance.
+inline long long validation_min_n(double risk) {
+    if (!(risk > 0.0 && risk < 1.0)) return kSampleMin;
+    const double alpha = 0.5 * std::erfc(kZ90 / std::sqrt(2.0));
+    const double n = std::ceil(std::log(alpha) / std::log1p(-risk));
+    return std::max<long long>(kSampleMin, (long long) n);
+}
 constexpr long long kNoDataReport = 256;   ///< windows in a row without a stand-in error before the learner says so once (log cadence)
 
 /// One learnable parameter of own mode: the extra pass it belongs to (1..T-1; its error scores it), its own_params slot, and its kept value.
@@ -334,6 +344,8 @@ struct SkipLive {
     double share = 0.0;          ///< share of all samples the rule would skip
     long long n_train = 0, n_held = 0;
     double mean_held = 0.0;
+    double se_held = 0.0;        ///< conf_verdict_fixed: the held-out confident samples' standard error of the miss rate
+    bool worse = false;          ///< conf_verdict_fixed: the held-out confident samples PROVE the stop worse than the risk (miss - kZ90 se > risk)
 };
 
 /// Whether the rule (theta, bound) skips a sample.  A NaN theta or bound skips nothing.
@@ -376,6 +388,42 @@ inline SkipLive skip_decide(const std::vector<SkipSample>& s, double bound) {
     v.n_held = held.n;
     v.mean_held = held.mean;
     v.held_ok = held.n >= kSampleMin && held.mean + kZ90 * held.se() <= bound;
+    return v;
+}
+
+/// THE CONFIDENCE RULE of the per-window pass choice (verify.cpp seg_*; docs/OWN_MODE_LEARNER.md 9.12).  One sample per shadow window and cut j:
+/// margin = the window's smallest row margin (top-1 minus top-2 logit) of the readout after pass j, change = 0 when every row's argmax there
+/// equals its argmax after the last pass (the early exit would have emitted the same tokens), else 1; ratio 0 (within every bound).  The rule
+/// stops at cut j when the margin is at or above theta; theta is the lowest margin quantile whose stopped samples have a mean miss rate + kZ90 se
+/// at or below `risk` (STRATA_LOOP_SKIP_RISK: an agreement of at least 1 - risk), and the held-out samples (held_index) must clear it too.  It
+/// is skip_decide with the miss as the change and the risk as the bound: one ladder, one held-out check, one z.  mean_held is the held-out miss rate.
+inline SkipLive conf_verdict(const std::vector<SkipSample>& samples, double risk) { return skip_decide(samples, risk); }
+
+/// The same verdict for a FIXED threshold (the pass choice's rule since the re-check gate's P_HI replaced the learned ladder: a window is
+/// confident when every draft row's drafter probability is at or above P_HI, which for c = the smallest of them is c >= theta).  No scan: the
+/// stopped samples (margin >= theta) of the training set must have a mean miss + kZ90 se at or below `risk`, and so must the held-out ones
+/// (held_index).  found = the training samples clear it, held_ok = the held-out ones too, share = the share of all samples that are confident,
+/// mean_held = the held-out miss rate of the confident samples.  The ladder's conf_verdict stays for a comparison in the log only.
+inline SkipLive conf_verdict_fixed(const std::vector<SkipSample>& s, double risk, double theta) {
+    SkipLive v;
+    v.theta = theta;
+    if (!(risk == risk) || !(theta == theta) || s.empty()) return v;
+    paired::PairStats train, held;
+    long long conf = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (!(s[i].margin >= theta)) continue;
+        ++conf;
+        if (held_index(i)) held.add(s[i].change);
+        else train.add(s[i].change);
+    }
+    v.n_train = train.n;
+    v.n_held = held.n;
+    v.mean_held = held.mean;
+    v.se_held = held.se();
+    v.worse = held.n >= kSampleMin && held.mean - kZ90 * held.se() > risk;   // (the upper bound of the agreement is below 1 - risk)
+    v.share = (double) conf / (double) s.size();
+    v.found = train.n >= kSampleMin && train.mean + kZ90 * train.se() <= risk;
+    v.held_ok = v.found && held.n >= validation_min_n(risk) && held.mean + kZ90 * held.se() <= risk;   // validated: enough held-out samples AND the bound
     return v;
 }
 

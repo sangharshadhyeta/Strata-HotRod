@@ -204,6 +204,10 @@ public:
         spec_nq_ = n_q;
         if (next_) next_->set_spec_q(q, n_q);
     }
+    /// THE PER-WINDOW PASS CHOICE (STRATA_LOOP_SKIP=on / STRATA_LOOP_MORE=on): for the NEXT run() only, the window's confidence c = the smallest
+    /// drafter probability over its draft rows (the dprob the decode loop already holds before it launches the window; the value the re-check by
+    /// draft confidence buckets).  NaN (the default, and what run() leaves behind) = no drafter signal: the window runs every pass.  Cleared by run().
+    void set_pass_confidence(double c) { seg_conf_in_ = c; }
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
@@ -243,6 +247,12 @@ public:
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// floats per token in a cyclic split's hand-off: the residual hand-off, then a relayed m_prev (hc x n_embd)
     static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
+    /// The batch windows' device arena that init_slots takes AFTER the expert cache is sized: the commit rows (slots x (2 + max_t)
+    /// ints, 256-byte aligned), then the tail snapshot (per slot, per QSA visit of the loop's schedule, TS floats each).  `tail_off`
+    /// is where the snapshot starts, `total` the arena's size.  init_slots allocates with it and the start's fallback sizing
+    /// (generate.cpp) reads the same number, so the two cannot disagree.
+    struct BatchTailLayout { uint64_t tail_off = 0, total = 0; };
+    static BatchTailLayout batch_tail_layout(const ModelGeometry& g, int64_t slots, int max_t);
 
     /// CYCLIC LAYER SPLIT (looped adapter, a stage boundary inside the recurrent core): the window visits the
     /// physical stages in the order of `hops` (shared by every stage; each entry is a stage's verifier and its
@@ -731,6 +741,77 @@ private:
     // (kind 3).  Zeroed before each decode window; read after its sync (loop_skip_window).  Null when off.
     double* lp_row_ = nullptr;
     void loop_skip_window();   ///< host: after a window's sync, this window's step sizes (no-op when lp_skip_ is null)
+
+    // ---- THE PER-WINDOW PASS CHOICE (STRATA_LOOP_SKIP=on = skip, STRATA_LOOP_MORE=on = more; docs/OWN_MODE_LEARNER.md 9.11 / 9.12) ----
+    // A window is recorded as a CHAIN of graphs cut at each pass boundary: P[0] = the prelude and pass 0 (up to the core's exit), P[j] = pass j,
+    // the last P = the last pass, the coda, the head.  The host launches either the next P or Fin[j] = the state of the passes not run (seg
+    // fill) + the coda + the head.  Which one is known AT LAUNCH (seg_plan_window: the drafter's confidence against the learned thresholds), so
+    // the graphs go out back to back with no decision round trip.  The full single graph (exec_) is kept: every path that cannot take the chain
+    // (pre-launch, the pipelined path, a layer split, a batch) runs it, and it runs every pass.
+    static constexpr int kSegMax = 8;   ///< the schedule's pass limit (loop_adapter_load: 2..8)
+    cudaGraphExec_t seg_p_[2][9][kSegMax] = {};     ///< [ar_off_][T][j]: the pass graphs
+    cudaGraphExec_t seg_fin_[2][9][kSegMax] = {};   ///< [ar_off_][T][j]: stop after pass j (j <= passes - 2)
+    bool seg_state_[2][9] = {};                     ///< the chain of [ar_off_][T] is captured (and usable)
+    bool seg_tried_[2][9] = {};                     ///< the chain of [ar_off_][T] was attempted (once: a refusal or a failure is logged once)
+    int seg_rec_ = 0;                  ///< recording: 0 the single graph, 1 the pass graphs (cuts end captures), 2 the fin graph of seg_fin_j_
+    int seg_fin_j_ = 0;
+    std::vector<cudaGraph_t> seg_graphs_;   ///< mode 1: the graphs ended at each cut, in order (pass graph j at each cut)
+    bool seg_refused_logged_ = false;
+    double* seg_acc_ = nullptr;        ///< device double [3 * kSegMax]: this window's change triples (index 3j: pass j's change; entry change at 0; logged for comparison)
+    float* seg_thr_h_ = nullptr;       ///< host float [kSegMax]: tau_j, the confidence at or above which a window stops after pass j (NaN = never)
+    float* seg_gap_h_ = nullptr;       float* seg_gap_d_ = nullptr;      ///< mapped float [kSegMax][8]: unused since the readout was dropped (allocated; the eligibility check names the block)
+    int32_t* seg_top1_h_ = nullptr;    int32_t* seg_top1_d_ = nullptr;   ///< mapped int [kSegMax][8]: unused likewise
+    float* seg_kv_ = nullptr;          ///< device: the K and V rows of each core QSA layer's last run pass (the fill reads them)
+    int seg_passes_run_ = 0;           ///< the passes the last window ran (0: not a chain window)
+    // THE CONFIDENCE RULE: the signal is the drafter's probability (set_pass_confidence), free and known before the launch.  Its meaning is
+    // calibrated in SHADOW windows only.  A shadow window first runs the STOP PATH for real, once per owned cut j: the same window (same tokens,
+    // same positions) as a genuine stop after pass j (P[0..j], the fill, the coda, the head; the very graphs a stopped window launches), through
+    // run() itself (seg_probing_), then rewinds the one piece of state such a run leaves behind that the real window would read (the indexer
+    // tails: seg_restore_tails) and runs the window with every pass.  The tokens the stop path emitted are compared with the full window's
+    // (seg_probe_tok_ against out): a sample is "stopping here changed what the window emits".  Nothing here compares a logit lens: the coda is
+    // always run, as in a real stop.  An ordinary window carries no probe.
+    double seg_conf_in_ = NAN;         ///< set_pass_confidence: the next window's c (NaN: none); cleared by run()
+    double seg_conf_win_ = NAN;        ///< the c of the window that ran last (what its sample is filed under)
+    bool seg_shadow_now_ = false;      ///< this window is a shadow (it runs every pass after its probes; the samples of the learner)
+    bool seg_shadow_next_ = true;      ///< the next window is a shadow (the learner sets it after each window; true until the first samples are in)
+    int seg_stop_cut_ = -1;            ///< this window stops after pass seg_stop_cut_ (-1: runs every pass); decided at launch from c and the thresholds
+    bool seg_probing_ = false;         ///< run() is executing a probe: a genuine stop at seg_probe_cut_ whose tokens are only measured
+    int seg_probe_cut_ = -1;
+    double seg_probe_conf_ = NAN;      ///< the probed window's c (seg_plan_window hands it back to the probe's own run)
+    bool seg_probes_ran_ = false;      ///< this window's probes ran (all of them valid): its shadow samples count
+    double seg_probe_ms_[kSegMax] = {};            ///< [j]: the wall ms of the probe at cut j (host start to host end, the sync included): the true price of a sample
+    int32_t seg_probe_tok_[kSegMax][8] = {};       ///< [j][t]: the tokens the stop path at cut j put out (valid when seg_probe_have_[j])
+    bool seg_probe_have_[kSegMax] = {};
+    signed char seg_probe_agree_[kSegMax] = {};    ///< [j]: 1 the stop at j emits what the full window emits, 0 not, -1 not measured (every emitted row)
+    signed char seg_probe_agree0_[kSegMax] = {};   ///< [j]: 1 the stop at j emits the same ROW 0 as the full window, 0 not, -1 not measured (the validated quantity)
+    // timing of the chain's graphs: kind 1 = pass graph j (j = 0 the first), 2 = fin graph j.  Each launch records ONE event after it; a graph's
+    // time is the interval from the previous graph's event (the window's start event for the first) to its own: the GPU's time from the end of
+    // the graph before to the end of this one, which includes any idle gap the host left (a launch that came late, a doorbell round trip) -
+    // that gap is a real cost of continuing, and an event recorded BEFORE the launch (the old bracket) measured the host's enqueue latency
+    // as if it were GPU time (docs/OWN_MODE_LEARNER.md 9.12).  seg_ev_[kind][j][0] is the window's start event (kind 1, j 0 only), [1] the end event.
+    cudaEvent_t seg_ev_[3][kSegMax][2] = {};
+    cudaEvent_t seg_ev_from_[3][kSegMax] = {};   ///< the event each graph's interval starts at (set at launch; not owned)
+    cudaEvent_t seg_ev_last_ = nullptr;          ///< the end event of the last graph launched in this window (not owned)
+    bool seg_ev_used_[3][kSegMax] = {};
+    void seg_restore_tails();         ///< rewind the indexer state of every QSA visit after a probe: the tails to the window's own snapshot, the dead key, pooled rows and block position to seg_save_tails' copy (see run())
+    size_t seg_save_stride() const;   ///< floats per QSA visit in seg_tail_save_: the tail, the dead key, the pooled rows and the block position (largest visit)
+    bool seg_copy_indexer(int qi, bool save, cudaStream_t s);   ///< one visit's dead key, pooled rows and block position: to seg_tail_save_ (save) or back to the slot
+    bool seg_cut_on(int j) const;     ///< whether a button owns cut j (SKIP: cut 0; MORE: cuts 1 .. passes - 2)
+    bool seg_probe_shadow(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, std::string& err);   ///< host, start of run(): a shadow window's stop-path probes
+    void seg_plan_window();           ///< host, at launch: this window's shadow flag and stop cut, from c and the learned thresholds
+    bool seg_chain_wanted(int T) const;                       ///< host: whether this window takes the chain (a shadow window or a stop is planned, and the chain is captured)
+    bool seg_eligible(int T, std::string& why) const;         ///< host: whether the chain may be built at all for window size T
+    bool capture_seg(int T, std::string& err);                ///< the chain's graphs (after the single graph)
+    bool seg_decide(int T, int j, bool& stop, std::string& err);   ///< host: at cut j, launch the next graph or the fin graph
+    float* seg_tail_save_ = nullptr;   ///< device [nQ * seg_save_stride()]: the QSA indexer state at the start of the last pass-choice window (what seg_fail and a probe's rewind go back to)
+    bool seg_tail_saved_ = false;      ///< seg_tail_save_ holds the start state of the pass-choice window that is running
+    cudaEvent_t seg_end_ev_ = nullptr; ///< the event seg_sync_bounded polls (created on first use, destroyed with the verifier)
+    bool seg_save_tails(std::string& err);                    ///< host, before a pass-choice window launches: the QSA indexer state (tails, dead key, pooled rows, block position) to seg_tail_save_ (queued on cs_)
+    cudaError_t seg_sync_bounded(cudaStream_t s);            ///< host: a stream's end for a pass-choice window, polled up to 20 s (cudaErrorNotReady: it never came)
+    /// host: a pass-choice window (or probe) that cannot finish: names the wait in ONE log line, switches the pass choice off for the process, drains the
+    /// GPU (release_gpu_waits), rewinds the indexer tails to the window's start, and runs the window again as a plain window (a probe returns with
+    /// seg_passes_run_ 0: its caller takes it as no sample).  Returns run()'s result.
+    bool seg_fail(int T, const std::string& where, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     // Own-mode learner (STRATA_LOOP_OWN_GATE / STRATA_LOOP_OWN_MIXER, include/strata/core/loop_own_learn.hpp): on only in own mode with a flag
     // set.  Its objective is the stand-in error per extra pass (lp_sube_, measured while on); its step bounds are the own measurements
     // (loop_own_acc_*, zeroed before each decode window).  sube_snap_ is lp_sube_ at the last window (the per-window difference).
