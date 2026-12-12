@@ -34,9 +34,9 @@ SHA-256), so a PC that has one of them can link those two shards instead of down
 
 | Format (role) | CUDA decode (grouped experts) | CUDA prompt | CPU pool | AMD (HIP) decode | AMD prompt | Intel (SYCL) decode | Intel prompt |
 |---|---|---|---|---|---|---|---|
-| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
+| Q4_K (gate/up) | yes | MMQ by default (`STRATA_MMQ_KQ=0`: FP16 path) | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
 | Q5_K (gate/up) | yes | as Q4_K | ggml AVX2 dot | as Q4_K | as Q4_K | kernels built, not run with these files | FP16 path |
-| Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
+| Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | MMQ by default (`STRATA_MMQ_KQ=0`: FP16 path) | ggml AVX2 dot | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
 | Q5_1 (down) | yes | as Q4_K | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; V2K) | as Q4_K | kernels built, not run with these files | FP16 path |
 | Q8_0 (gate/up, down) | yes | MMQ | ggml AVX2 dot; multi-token AVX2 down (`STRATA_KQ256=1`) | yes (CUDA layout; V2K down) | MMQ | kernels built, not run with these files | FP16 path |
 
@@ -48,10 +48,12 @@ SHA-256), so a PC that has one of them can link those two shards instead of down
   +19 KB of sm_60 code, and the expert-cache slot counts measured unchanged (IQ3_XXS: 6,028 slots on a P100, 15,878
   and 1,980 on an R9700). The K-quant MMQ prompt kernels (Q4_K, Q5_K, Q5_1, Q6_K: ~3.8 MB of sm_60 code, 3 IQ3_XXS
   slots on the P100 when they were in the engine) are on CUDA a library of their own next to the engine
-  (`libstrata_kq.so` / `strata_kq.dll`), opened only for a model with these experts and `STRATA_MMQ_KQ=1`; without the
-  file those experts take the FP16 prompt path. On AMD a code object loads on first use, so they stay in the engine.
-- `STRATA_MMQ_KQ=1` is opt-in because MMQ rounds the prompt's products differently from the FP16 path (the output
-  differs at the rounding level); its speed and KL are measured before it becomes a default.
+  (`libstrata_kq.so` / `strata_kq.dll`), opened only for a model with these experts; on CUDA it is on by default
+  (unset; `STRATA_MMQ_KQ=0` turns it off), and without the file those experts take the FP16 prompt path. On AMD a code
+  object loads on first use, so they stay in the engine, and there the switch stays opt-in (`STRATA_MMQ_KQ=1`).
+- MMQ rounds the prompt's products differently from the FP16 path (the output differs at the rounding level). On CUDA
+  it is on by default since its speed was measured on Qwen4 (prompt read +18% at 3k tokens, +11% at 11k; answers read
+  clean); the KL figures below are the AMD (R9700) ones.
 
 ## Quality: the yardstick
 
@@ -88,7 +90,7 @@ of 256-1,000 tokens of the set, the full vocabulary's KL of the next token's dis
 quant above picks Q8_0's top token after all 20 prompts. The K-quants' MMQ kernels (`STRATA_MMQ_KQ=1`) against the FP16
 path on the R9700: UD-Q4_K_XL mean KL 0.095 / median 0.0027 (FP16: 0.081 / 0.0047), UD-Q5_K_XL 0.038 / 0.00055 (FP16:
 0.025 / 0.0016), UD-Q6_K_XL 0.028 / 0.00029 (FP16: 0.029 / 0.00069) - a better median everywhere, a worse mean on Q4/Q5
-(a few prompts), so it stays opt-in.
+(a few prompts); on AMD it therefore stays opt-in.
 
 ## Speed, and the bound
 

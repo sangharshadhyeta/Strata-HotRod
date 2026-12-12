@@ -35,6 +35,11 @@ ROWS = [
     # speed
     ("--prefill", "Prompt chunk", "words", "off", "How the prompt is read in chunks; auto picks the size.",
      words("auto", "auto:16384", "auto:32768")),
+    ("STRATA_MMQ_KQ", "K-quant prompt kernels", "toggle", True,
+     "The prompt's products of K-quant experts (Q4_K, Q5_K, Q5_1, Q6_K) run through the MMQ kernels in libstrata_kq next to the "
+     "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "
+     "before. Applies only to models with K-quant experts; without the library the FP16 path is used.",
+     env_on_off()),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",

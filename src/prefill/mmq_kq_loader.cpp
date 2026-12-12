@@ -55,7 +55,9 @@ void* sym(void* h, const char* name) {
 #endif
 }
 
-Lib open_lib() {
+// explicit_set: STRATA_MMQ_KQ is in the environment. Unset, the library is on by default, and a missing file is silent:
+// those experts take the FP16 prompt path, as before the default.
+Lib open_lib(bool explicit_set) {
     Lib L;
     const std::string path = own_folder() + STRATA_KQ_LIB_NAME;
 #if defined(_WIN32)
@@ -64,8 +66,10 @@ Lib open_lib() {
     void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
     if (h == nullptr) {
-        std::fprintf(stderr, "strata: K-quant prompt kernels (STRATA_MMQ_KQ=1): %s not found next to the engine - "
-                             "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);
+        if (explicit_set) {
+            std::fprintf(stderr, "strata: K-quant prompt kernels (STRATA_MMQ_KQ=1): %s not found next to the engine - "
+                                 "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);
+        }
         return L;
     }
     const auto abi = (strata_kq_abi_fn) sym(h, "strata_kq_abi");
@@ -93,22 +97,25 @@ Lib open_lib() {
         }
     }
     cudaSetDevice(cur);
-    std::fprintf(stderr, "strata: K-quant prompt kernels from %s (STRATA_MMQ_KQ=1)\n", path.c_str());
+    if (explicit_set) std::fprintf(stderr, "strata: K-quant prompt kernels from %s (STRATA_MMQ_KQ=1)\n", path.c_str());
+    else std::fprintf(stderr, "strata: K-quant prompt kernels from %s (on by default; STRATA_MMQ_KQ=0 turns them off)\n",
+                      path.c_str());
     L.ok = true;
     return L;
 }
 
 const Lib& lib() {
-    static const Lib L = open_lib();
+    static const Lib L = open_lib(std::getenv("STRATA_MMQ_KQ") != nullptr);
     return L;
 }
 
 }  // namespace
 
+// unset: on (whether the library is there decides, in lib()); STRATA_MMQ_KQ=1: on; any other value (0): off
 bool wanted() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MMQ_KQ");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] == '1';
     }();
     return on;
 }

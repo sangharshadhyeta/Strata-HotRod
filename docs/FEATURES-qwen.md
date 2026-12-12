@@ -368,7 +368,7 @@ Arguments (`args`):
 | `STRATA_MMQ_DIRECT` | see code | upstream |  | (no comment) | src/prefill/moe_mmq.cu:543 |
 | `STRATA_MMQ_DIRECT_LOG` | unset | upstream |  | (no comment) | src/prefill/prefill.cpp:6891 |
 | `STRATA_MMQ_GROUP_SORT` | see code | upstream |  | (no comment) | src/prefill/mmq_resident_sort.hpp:28 |
-| `STRATA_MMQ_KQ` | unset | upstream |  | (no comment) | src/prefill/mmq_kq_loader.cpp:110, src/prefill/moe_mmq.cu:35, src/qwen35/q36_engine.cu:3800 |
+| `STRATA_MMQ_KQ` | on (unset; `0` = off) | upstream |  | CUDA: K-quant prompt MMQ kernels from libstrata_kq next to the engine, on when the file is there; `1` is the explicit form, and a missing file is reported only then. About-page row: serve/engine_switches.py | src/prefill/mmq_kq_loader.cpp:110, src/prefill/moe_mmq.cu:35, src/qwen35/q36_engine.cu:3800 |
 | `STRATA_MMQ_RESIDENT_SORT_NE` | see code | upstream |  | (no comment) | src/prefill/mmq_resident_sort.hpp:18 |
 | `STRATA_MMVF_ROWS` | unset | upstream |  | (no comment) | src/kernels/cuda/native_bf16.cu:272, src/kernels/cuda/native_bf16.cu:302, src/kernels/cuda/native_bf16.cu:390, src/kernels/mmvf_rows_parity.cpp:20 |
 | `STRATA_MMVQ_IL` | unset | upstream |  | S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels | src/core/verify.cpp:585 |

@@ -25,8 +25,9 @@ int abi_args_size() { return (int) sizeof(mmq_args); }
 #endif
 namespace {
 #if defined(STRATA_MMQ_KQUANTS)
-// MODEL-UPDATE Phase 1: the K-quant products through MMQ are opt-in at run time (STRATA_MMQ_KQ=1); on CUDA their
-// kernels are the strata_kq library (mmq_kq_loader.cpp), opened only then
+// MODEL-UPDATE Phase 1: the K-quant products through MMQ are on by default at run time on CUDA (unset, or
+// STRATA_MMQ_KQ=1; STRATA_MMQ_KQ=0 turns them off); their kernels are the strata_kq library (mmq_kq_loader.cpp),
+// which is opened only for a K-quant tensor and falls back to the FP16 path when the file is not next to the engine
 bool kq_ok() {
 #if defined(STRATA_KQ_DSO)
     return kq::available();
