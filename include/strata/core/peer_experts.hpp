@@ -86,6 +86,7 @@ private:
     int device_ = -1;
     bool p2p_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
+    int64_t hid_ = 0;                                 ///< the model's n_embd (the expert input and output width), set by open
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1

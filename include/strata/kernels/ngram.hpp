@@ -212,6 +212,11 @@ public:
     /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
+    /// Values per row of the table (its ne0): 160 for Qwen3.8, 128 for Qwen4-35B-A3B. Read from the file in `open`.
+    /// The gather writes 16 * dim() floats; the PLE block consumes n_embd floats, so the two must match.
+    /// (Definition: src/kernels/ngram.cpp, `return impl_->dim;`.)
+    uint32_t dim() const;
+
     /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
     uint64_t bytes_read() const;
 

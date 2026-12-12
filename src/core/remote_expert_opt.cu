@@ -54,6 +54,12 @@ void RemoteExpertOpt::attach(RemoteExperts& remote) {
 }
 
 bool RemoteExpertOpt::init(std::string& err) {
+    // H (n_embd) and K (top-k) are compiled for the Qwen3.8 shape; a Qwen4 model (n_embd 2048, top-8) is refused here by name
+    // rather than reduced with the wrong row width.  Making this parametric is open (the buffers are sized per H and K).
+    if (strata::kernels::cpu::expert_model_embd() != H) {
+        err = "remote expert decode optimization: compiled for n_embd 2560 and top-10 (Qwen3.8); this model is not";
+        return false;
+    }
     void* mapped = nullptr;
     if (!check(cudaHostAlloc((void**) &h_sum_, MAXT * (H + K) * sizeof(float),
                              cudaHostAllocPortable | cudaHostAllocMapped), err) ||

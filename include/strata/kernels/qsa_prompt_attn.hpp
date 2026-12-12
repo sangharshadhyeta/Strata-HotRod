@@ -24,8 +24,9 @@
 
 namespace strata::kernels {
 
-/// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. The query heads per KV head (G) is taken from
+/// the shape: 12 (Qwen3.8, 24 heads / 2 KV heads) or 8 (Qwen4-35B-A3B, 16 / 2), head dim 256. Returns false (nothing
+/// launched) for any other geometry: the caller then uses the old kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 

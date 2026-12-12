@@ -90,9 +90,11 @@ public:
     /// The pinned host memory a layer-major prompt of `n_tokens` allocates (its residual, row scales and xn16 images, the
     /// bf16x2 low part counted): what the page-cache warm must leave free for the longest prompt --max-context allows.
     static uint64_t layer_major_host_bytes(int64_t n_tokens);
+    static uint64_t layer_major_host_bytes(const core::ModelGeometry& g, int64_t n_tokens);
     /// The residual state a layer-major prompt keeps per token of `n_tokens` (R, and the loop's checkpoints), without the loop's pass-1
     /// record: the part layer_major_host_bytes counts that the device-side sizing uses (generate's loan tail of extra slots).
     static uint64_t layer_major_state_bytes(int64_t n_tokens);
+    static uint64_t layer_major_state_bytes(const core::ModelGeometry& g, int64_t n_tokens);
     /// The RAM the layer-major residuals must leave free (generate sets --conversation-cache-min-free-mib; default 2560 MiB).
     static void set_host_floor_bytes(uint64_t bytes);
     static uint64_t host_floor_bytes();

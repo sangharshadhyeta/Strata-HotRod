@@ -123,6 +123,7 @@ int main() {
         if (ctl) strata::kernels::route_fragile_control(true);
         else strata::kernels::route_fragile_rows(n);
         strata::kernels::route_cfg_init(0, kTop - 1, 1e30f, -1.0f);   // every non-resident pick would move if the flag were clear
+        strata::kernels::route_cfg_set_experts(kExperts, kTop);
         ck(cudaMemcpy(d_ids, ids_in.data(), ids_in.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up ids");
         ck(cudaMemcpy(d_w, w_in.data(), w_in.size() * sizeof(float), cudaMemcpyHostToDevice), "up w");
         ck(cudaMemcpy(d_rs, rs0.data(), rs0.size() * sizeof(float), cudaMemcpyHostToDevice), "up rs");

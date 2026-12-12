@@ -101,10 +101,15 @@ struct RankTable {
 };
 /// The rank's slot (ranks 3-9 -> 0-6), or -1.
 inline int rank_slot(int rank) { return rank >= 3 && rank <= 9 ? rank - 3 : -1; }
-/// The layer band (layers 0-11 -> 0, 12-23 -> 1, 24-35 -> 2, 36-47 -> 3; past 47 -> 3, below 0 -> 0).
-inline int band_of(int layer) {
-    const int b = layer < 0 ? 0 : layer / 12;
-    return b > 3 ? 3 : b;
+/// The layer band: the trunk is cut into kBands equal parts by depth.  With n_layers = 48 this is layer / 12 (0-11 ->
+/// 0, 12-23 -> 1, 24-35 -> 2, 36-47 -> 3), which is what the 48-layer runs measured; a 40-layer model (Qwen4-35B-A3B)
+/// gets 0-9, 10-19, 20-29, 30-39.  Past the last layer -> the last band; below 0 -> 0.  `n_layers` defaults to 48 so
+/// existing callers keep their numbers.
+inline int band_of(int layer, int n_layers = 48) {
+    if (layer < 0) return 0;
+    if (n_layers <= 0) return kBands - 1;
+    const int b = (int) ((int64_t) layer * kBands / n_layers);
+    return b > kBands - 1 ? kBands - 1 : b;
 }
 
 // ---- SPEC-recheck-gated step F: the per-row shift cap.  The caps are multiples of a running median of the moved rows' final row_shift.

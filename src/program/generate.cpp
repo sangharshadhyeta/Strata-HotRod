@@ -1,3 +1,4 @@
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -2699,12 +2700,16 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     }
     std::vector<uint8_t> nact((size_t) nl * kTok * cpu::kNativeActBytes);
     std::vector<cpu::ActQ> qact((size_t) nl * kTok);
-    std::vector<float> x((size_t) cpu::H), out((size_t) kExperts * kTok * cpu::H);
+    // the widest layer's n_embd sizes the buffers; each layer's activation is its own n_embd (a Qwen4 pack is 2048 wide)
+    int64_t hmax = 1;
+    for (const auto& f : lay.fmt) hmax = std::max<int64_t>(hmax, f.n_embd);
+    std::vector<float> x((size_t) hmax), out((size_t) kExperts * kTok * (size_t) hmax);
     for (int64_t l = 0; l < nl; ++l)
         for (int t = 0; t < kTok; ++t) {
-            for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
+            const int hd = (int) lay.fmt[(size_t) l].n_embd;
+            for (int i = 0; i < hd; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
             const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
+            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), hd, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
     int n_workers[2] = {0, 0};
@@ -2725,7 +2730,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                         const size_t at = (size_t) l * kTok + (size_t) t;
                         jobs[j].act[t] = &qact[at];
                         jobs[j].nact[t] = nact.data() + at * cpu::kNativeActBytes;
-                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * cpu::H;
+                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * (size_t) hmax;
                     }
                 }
                 const Clock::time_point t0 = Clock::now();
@@ -2806,7 +2811,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
     std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<float> out(kTok * 16 * (size_t) t.dim());   // 16 rows of dim() floats per token (2560 for Qwen3.8, 2048 for Qwen4)
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -4222,8 +4227,16 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        strata::core::ModelGeometry g0;   // the compiled Qwen3.8 shape, replaced by the model file's own when --native names one
+        if (!o.native_shards.empty()) {
+            try {
+                strata::GgufFile gg0(o.native_shards.front());
+                int64_t k0 = g0.n_expert_used;
+                std::string ge0;
+                if (!strata::core::geometry_from_gguf(gg0, g0, k0, ge0)) g0 = strata::core::ModelGeometry();   // refused later, with its message
+            } catch (const std::exception&) { g0 = strata::core::ModelGeometry(); }
+        }
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -4486,6 +4499,29 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                // The guard accepts a supported geometry; the compiled kernels (static_asserts against
+                // kCompiledGeometry) still take the Qwen3.8 shape only, so a Qwen4 file is refused HERE, by name,
+                // rather than run on kernels built for another shape.  Remove this when the kernels take their
+                // shape at run time (the kernels' agent's list); until then Qwen4 is guard-only.
+                const strata::core::GeometryMatch gm = strata::core::match_supported_geometry(g);
+                const char* q4x_env = std::getenv("STRATA_QWEN4_EXPERIMENTAL");   // =1: run the Qwen4 shape anyway (experimental)
+                if (gm.ok && gm.id != strata::core::GeometryId::Qwen38FlashNext && !(q4x_env && q4x_env[0] == '1')) {
+                    std::fprintf(stderr,
+                                 "strata generate: %s is %s; this build's kernels run the compiled shape (%s) only.\n"
+                                 "  Still Qwen3.8-only (not parametric yet, see the kernel and layout reports):\n"
+                                 "    - attention: qsa_decode_attn / qsa_prompt_attn (G = heads per KV pair: 12 vs 8)\n"
+                                 "    - fused GR residual: fused_gr.cu (N 2560 vs 2048, LR 320 vs 256, Q8_KC 640, NB 80)\n"
+                                 "    - PLE kernels: ple.cu / native_ple_postops.cu (the 2560 pins; the table reader takes 128)\n"
+                                 "    - MoE and router: native_moe.cu K loop of 10, native_router.cu 512-expert scan\n"
+                                 "    - GDN fused tensors (attn_qkv_gate, ssm_beta_alpha) and hc_*_inject layout\n"
+                                 "    - the nextn/MTP block is skipped; the trunk is %lld layers\n",
+                                 o.native_preset.c_str(), strata::core::supported_geometry_name(gm.id),
+                                 strata::core::supported_geometry_name(strata::core::GeometryId::Qwen38FlashNext),
+                                 (long long) g.n_layers);
+                    return 1;
+                }
+                // a Qwen4 file carries its nextn (MTP) block as blk.<n_layers>; the pack leaves it out, so the dense walk stops at the trunk
+                if (g.family == strata::ModelFamily::Qwen4Exp) strata::core::NativeDense::set_trunk_layers((int) g.n_layers);
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
@@ -5006,6 +5042,10 @@ int main(int argc, char** argv) {
         ss.block.dump = half_stage;
     }
 
+    // The fused hyper-connection read's compiled instance for this model's shape, before any Verifier::init runs
+    // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
+    strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc_lr);
+    strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "strata generate: doorbell_init failed\n");
@@ -5020,7 +5060,7 @@ int main(int argc, char** argv) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host;   // sized after open: 16 * table width floats (the gather's output)
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5046,6 +5086,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // The gather writes 16 rows of the table's width; the PLE block consumes n_embd floats. Qwen3.8: 16 x 160 = 2560;
+        // Qwen4-35B-A3B: 16 x 128 = 2048. A table whose width does not fill n_embd is refused before anything runs.
+        if (16ull * ple_table.dim() != (uint64_t) g.n_embd) {
+            std::fprintf(stderr, "strata generate: the PLE table is %u values wide; 16 heads of it give %llu, not n_embd %lld\n",
+                         (unsigned) ple_table.dim(), (unsigned long long) (16ull * ple_table.dim()), (long long) g.n_embd);
+            return 1;
+        }
+        ple_emb_host.assign((size_t) 16 * ple_table.dim(), 0.0f);
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
@@ -5152,7 +5200,31 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = strata::kernels::ple_artifact_consts();   // Qwen3.8's, the default
+        // The n-gram hash's multipliers and the 16 heads' vocab sizes and row offsets are the model file's own (Qwen4's heads are
+        // ~10M entries, Qwen3.8's ~20M): take them from its metadata when it carries all three arrays at the expected counts.
+        if (!o.native_shards.empty()) {
+            try {
+                const strata::GgufFile pg(o.native_shards.front());
+                const std::string pp = std::string(strata::model_family_arch(g.family)) + ".ple.";
+                const strata::MetaValue* vm = pg.get(pp + "layer_multipliers");
+                const strata::MetaValue* vv = pg.get(pp + "head_vocab_sizes");
+                const strata::MetaValue* vo = pg.get(pp + "head_offsets");
+                if (vm && vv && vo && vm->count == (uint64_t) strata::kernels::NGRAM_SIZE && vv->count == (uint64_t) strata::kernels::PLE_N_HEADS &&
+                    vo->count == (uint64_t) strata::kernels::PLE_N_HEADS && vm->items.size() == vm->count && vv->items.size() == vv->count &&
+                    vo->items.size() == vo->count) {
+                    strata::kernels::PleConsts fc{};
+                    for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) fc.mult[i] = vm->items[(size_t) i].u;
+                    for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
+                        fc.vocab[i] = vv->items[(size_t) i].u;
+                        fc.offset[i] = vo->items[(size_t) i].u;
+                    }
+                    ss.ple.consts = fc;
+                    std::fprintf(stderr, "strata generate: PLE hash constants from the model file (head 0 vocab %llu)\n",
+                                 (unsigned long long) fc.vocab[0]);
+                }
+            } catch (const std::exception&) {}   // keep the built-in constants
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -5160,8 +5232,9 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+        ss.ple.n_embd = g.n_embd;
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes(g.n_embd)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -5473,6 +5546,9 @@ int main(int argc, char** argv) {
                     std::snprintf(mfdesc, sizeof mfdesc, "mask floor: %d (ranks below %d exact, STRATA_MASK_FLOOR=%d)", mfn, std::max(0, mfn - 1), mfn);
                 else
                     std::snprintf(mfdesc, sizeof mfdesc, "mask floor: the stand-ins' (ranks below %d exact)", std::max(0, mlo - 1));
+                // The router's shape must be set before route_mask_set checks its count. route_cfg_init (Verifier::init)
+                // resets the shape to 512 x 10, and Verifier::init sets it again after that, so both calls stay.
+                strata::kernels::route_cfg_set_experts((int) g.n_expert, (int) g.n_expert_used);
                 std::string merr;
                 if (strata::kernels::route_mask_set(host.data(), nl, ne, mfloor, medge, merr, mlo))
                     std::fprintf(stderr, "strata: STRATA_MASK=%.2f: %lld of %lld experts per layer masked (%s, edge %g; profile %s)\n",
@@ -7290,7 +7366,7 @@ int main(int argc, char** argv) {
             const int fs_n = std::min(64, fv != nullptr ? std::atoi(fv) : rv != nullptr && std::atoi(rv) != 0 ? 8 : 0);
             if (fs_n > 0) {
                 const auto& lay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < (int64_t) strata::core::kCompiledGeometry.n_layers; ++l) fs_bytes += (int64_t) fs_n * (int64_t) lay.blob_bytes(l);
+                for (int64_t l = 0; l < g.n_layers; ++l) fs_bytes += (int64_t) fs_n * (int64_t) lay.blob_bytes(l);
                 std::fprintf(stderr, "strata generate: expert cache auto: %lld MiB set aside for the swap space (%d slots a layer; STRATA_RING / "
                                      "STRATA_FS_SLOTS)\n", (long long) (fs_bytes >> 20), fs_n);
             }
@@ -7988,6 +8064,7 @@ int main(int argc, char** argv) {
     // STRATA_MASK: the masked experts leave the RAM tier first (empty mask: nothing changes)
     if (auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp)) fsrc->set_mask_low(strata::kernels::route_mask_host());
     drive.d.n_expert = g.n_expert;
+    drive.d.n_embd = g.n_embd;
     drive.d.n_layers = g.n_layers;
     drive.d.jobs.resize((size_t) K);
     // CS-T: routing-aware prefetch of the file tier (the GGUF in place): the next layer's router on this layer's MoE
@@ -8081,7 +8158,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -19268,7 +19345,7 @@ int main(int argc, char** argv) {
                     if (!cap_line.empty()) std::fprintf(stderr, "strata serve: %s\n", cap_line.c_str());
                     if (!cal_line.empty()) std::fprintf(stderr, "strata serve: %s\n", cal_line.c_str());
                 }
-                if (strata::core::Verifier::route_gate_take(gate_line, rank_line)) {
+                if (strata::core::Verifier::route_gate_take(gate_line, rank_line, g.n_layers)) {
                     if (!gate_line.empty()) std::fprintf(stderr, "strata serve: recheck gate: %s\n", gate_line.c_str());
                     if (!rank_line.empty()) std::fprintf(stderr, "strata serve: %s\n", rank_line.c_str());
                 }
@@ -20631,7 +20708,7 @@ int main(int argc, char** argv) {
         std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
                     o.dump_routing.c_str(), (long long) drive.calls);
     }
-    if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
+    if (o.stage_timing) strata::core::stage_timing_report(g);
 
     const int64_t decoded = (int64_t) produced.size();
     std::printf("prompt  :");

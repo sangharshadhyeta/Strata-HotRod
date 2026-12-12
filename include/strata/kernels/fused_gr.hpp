@@ -52,6 +52,9 @@ struct FusedGrArgs {
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
+/// Selects the instance the read functions below run: (2560, 320) Qwen3.8 (the default) or (2048, 256) Qwen4-35B-A3B.
+/// Called once at load, before any read; any other geometry exits.  The selection is process-wide.
+void fused_gr_select(int n_embd, int hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);

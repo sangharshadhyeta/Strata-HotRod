@@ -356,7 +356,7 @@ public:
     void route_gate_window(int a0, const int* bucket, const float* shift, const uint8_t* eligible, bool audit);
     void route_gate_cut(int row, int bucket, bool audit, bool control, const std::vector<strata::core::recheck::Pick>& picks, float shift);
     void route_gate_settled(bool exact_ok, bool flipped);
-    static bool route_gate_take(std::string& gate_line, std::string& rank_line);
+    static bool route_gate_take(std::string& gate_line, std::string& rank_line, int64_t n_layers);   // n_layers: the active model's, for the band labels
     /// SPEC-recheck-gated step F: route_shift_cap_window(bucket, p, T, audit): before the window, the device caps of its rows (the class's
     /// multiplier times the running median of the moved rows' final shifts; an audit window caps nothing).  route_shift_take: this request's
     /// refused moves and their row launches (device counters), the current caps, and the calibration decile line (false when nothing ran).

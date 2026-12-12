@@ -82,12 +82,18 @@ struct RouteCfg {
     float budget; ///< STRATA_ROUTE_BUDGET=<b>: ranks below `lo` take the budget test w * gap <= b instead of the margin / edge (0 = off)
     float budget_tail; ///< STRATA_ROUTE_BUDGET_TAIL=<b>: ranks at or above `lo` take a resident stand-in only when w * max(gap, 0) <= b (0 = off: any, as the margin says)
     int32_t ne;        ///< routed experts per layer (default 512; route_cfg_set_experts, at most 512): the stand-in stage's logits row stride, its loop bound and its pair-table stride
+    int32_t k;         ///< experts each token uses (default 10; route_cfg_set_experts: 10 with 512, 8 with 256): the kernels' compile-time K
     float bmult[256];  ///< STRATA_LAYER_SUB=1: a per-layer multiplier of both budgets (1 = the shared value); route_cfg_set_layer_budget_mult
 };
 void route_cfg_init(int lo, int hi, float margin, float edge, float bias = 0.f, int maxrank = 0, float want_lo = 1.f, float repl_gap = 0.f, float wmax = 0.f, float budget = 0.f, float budget_tail = 0.f);   ///< before graph capture
 void route_cfg_set_floor(int lo);                                ///< between windows
 int route_cfg_floor();                                           ///< the stand-in floor (the first rank a stand-in may replace) set by route_cfg_init; -1 when the stand-ins are off
-void route_cfg_set_experts(int n_expert);                        ///< the model's routed experts per layer (1..512), once after route_cfg_init and before graph capture; 512 until then
+/// The model's routed experts per layer (1..512) and its top-k (10 or 8); once after route_cfg_init and before any route launch (the
+/// launchers throw until it is called, and route_mask_set with another count is refused). Throws for any other value.
+void route_cfg_set_experts(int n_expert, int top_k);
+/// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
+/// Throws until route_cfg_set_experts has been called. The look-ahead and the learner accept only 512 x 10 (they refuse otherwise).
+int route_cfg_k();
 /// latent-experts branch (latent packs): the device table of group labels [n_layers][512] and the stand-in rule (mode 0: counted only, 1: a stand-in
 /// must be of the missing expert's group).  Before graph capture.  route_group_stats: [0] stand-ins taken, [1] in another group (labels set).
 void route_group_set(const int32_t* labels_dev, int mode, float bonus = 0.0f);   ///< mode 2: a same-group resident candidate gets `bonus` logits (soft preference)

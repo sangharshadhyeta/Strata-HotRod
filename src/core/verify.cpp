@@ -3394,7 +3394,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                                         route_resident_cfg().margin,
                                         route_resident_cfg().edge, route_resident_cfg().bias, route_resident_cfg().maxrank, route_resident_cfg().want_lo, route_resident_cfg().repl_gap, route_resident_cfg().wmax,
                                         route_resident_cfg().budget, route_resident_cfg().budget_tail);
-        strata::kernels::route_cfg_set_experts((int) g.n_expert);   // the stand-in stage reads the logits rows at this stride (512 for Flash-Next; REAP25: 130)
+        // The router's shape: (512, 10) for Qwen3.8, (256, 8) for Qwen4-35B-A3B; anything else throws. The launchers
+        // refuse to run until this is set, so it precedes every route launch and route_mask_set.
+        strata::kernels::route_cfg_set_experts((int) g.n_expert, (int) g.n_expert_used);
     }
     if (route_resident_cfg().margin > 0.0f)
         std::fprintf(stderr, "strata verify: residency-biased routing ON (margin %g, ranks %d-%d, edge %g, router bias ln(1+beta) %g, stand-in within the router's first %d places, decode windows %s)\n",
@@ -3563,7 +3565,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used || (ss.k != 10 && ss.k != 8) || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -3600,7 +3602,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // the state rows of each kind: one per visit of that kind (no loop: the plain layer count)
     const uint64_t nG = (uint64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kGdn, g.qsa_interval, 0, g.n_layers);
     const uint64_t nQ = (uint64_t) strata::kernels::loop_visit_count(strata::kernels::LoopStateKind::kQsa, g.qsa_interval, 0, g.n_layers);
-    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+    const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * HC * N;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
@@ -4261,7 +4263,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * HC * N;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
@@ -4506,7 +4508,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
-            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
+            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes((int) N));
             static const bool ple_batch_env = [] {
                 const char* e = std::getenv("STRATA_PLE_BATCH");
                 return !e || e[0] != '0';
@@ -4534,12 +4536,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (batched) {
                 try {
                     if (pw.key_bf16 != nullptr)
-                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                                  NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * (HC * N),
+                                                  (HC * N), N, (HC * N), n, cs);
                     else {
                         native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
-                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                    (int) N, NG_HC_DIM, n, cs);
+                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * (HC * N),
+                                    (int) N, (HC * N), n, cs);
                     }
                     bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
@@ -4569,7 +4571,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                              N, HC, cs);
                     else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                    native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
+                    native_ple_postops_batch_snap((int) N, xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
                                                   ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
@@ -4577,7 +4579,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             } else
             for (int t = tb; t < te; ++t) {
-                if (batched) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }
+                if (batched) { pw.pre_key = ple_key_ + (size_t) t * (HC * N); pw.pre_value = ple_val_ + t * N; }
                 if (!multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 PleOut po;
                 po.normalized = normalized;
@@ -4585,12 +4587,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
                 try {
                     if (ple_batch_kv) {
-                        ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, Rt(t), hist,
+                        ple_block_projected((int) N, xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, Rt(t), hist,
                                             ss.ple.w, po, ss.ple.scratch, cs);
                     } else {
-                        ple_block(ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
+                        ple_block((int) N, ple_ + t * N, Rt(t), hist, pw, po, ss.ple.scratch, cs);
                     }
-                    ple_history_advance(hist, normalized, cs);
+                    ple_history_advance((int) N, hist, normalized, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
@@ -7068,7 +7070,7 @@ bool Verifier::capture_commit(std::string& err) {
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc * g.n_embd;   // the model's own hc_dim (8192 on Qwen4, 10240 on Qwen3.8)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -8480,7 +8482,7 @@ void Verifier::route_gate_cut(int row, int bucket, bool audit, bool control, con
         for (int b = 0; b < strata::core::gate::kBands; ++b) c.gate_pend_rank[s][b] = 0;
     for (const strata::core::recheck::Pick& p : picks) {   // the cut row's swaps, by rank and layer band (a mask move counts as a swap too)
         const int s = strata::core::gate::rank_slot(p.rank);
-        if (s >= 0) ++c.gate_pend_rank[s][strata::core::gate::band_of(p.layer)];
+        if (s >= 0) ++c.gate_pend_rank[s][strata::core::gate::band_of(p.layer, (int) g_->n_layers)];
     }
     strata::core::gate::add_cut(c.gs, bucket);
     ++c.gq.cuts;
@@ -8520,7 +8522,7 @@ void Verifier::route_gate_settled(bool exact_ok, bool flipped) {
                      c.gs.moves);
 }
 
-bool Verifier::route_gate_take(std::string& gate_line, std::string& rank_line) {
+bool Verifier::route_gate_take(std::string& gate_line, std::string& rank_line, int64_t n_layers) {
     RouteResidentCfg& c = route_resident_cfg();
     RouteResidentCfg::GateReq& q = c.gq;
     gate_line.clear();
@@ -8552,11 +8554,12 @@ bool Verifier::route_gate_take(std::string& gate_line, std::string& rank_line) {
             s += buf;
         }
         s += "; layer bands";
-        static const char* band_name[4] = {"0-11", "12-23", "24-35", "36-47"};
+        const int64_t nl = n_layers;   // band b spans layers [b*nl/4, (b+1)*nl/4 - 1]: 0-11 .. 36-47 at 48 layers
         for (int b = 0; b < strata::core::gate::kBands; ++b) {
             long long fl = 0, nf = 0;
             for (int r = 0; r < strata::core::gate::kRankSlots; ++r) { fl += q.rk.n[r][b][1]; nf += q.rk.n[r][b][0]; }
-            std::snprintf(buf, sizeof buf, " %s %lld/%lld", band_name[b], fl, nf);
+            const int64_t lo = nl * b / strata::core::gate::kBands, hi = nl * (b + 1) / strata::core::gate::kBands - 1;
+            std::snprintf(buf, sizeof buf, " %lld-%lld %lld/%lld", (long long) lo, (long long) hi, fl, nf);
             s += buf;
         }
         rank_line = s;
@@ -9702,7 +9705,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc * g.n_embd;   // the model's own hc_dim (8192 on Qwen4, 10240 on Qwen3.8)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch commit capture failed";
         return false;

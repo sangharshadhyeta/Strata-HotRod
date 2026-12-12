@@ -21,7 +21,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 /// 143-amdk: native_moe_combine_multi with moe_hit_add folded in: for the rows listed in dst[0, *count) (entry index = token * k + expert,
 /// relative to `parts` and `hits`) the expert's part is parts + hits (the add moe_hit_add made in place), then the combine as before.
 /// Only the k = 10 vec4 case; `native_moe_combine_hits_supported` says whether a call may use it.
-/// --loop-adapter (E3): reuse_map [n_tok][10] (the row's reused pass-1 rank of each expert, or -1) with reuse_rec [n_tok][10][N] fp16 (the pass-1
+/// --loop-adapter (E3): reuse_map [n_tok][k] (k = 10: the row's reused pass-1 rank of each expert, or -1) with reuse_rec [n_tok][k][N] fp16 (the pass-1
 /// outputs of the core layer): a reused expert's part is its record row, the hit rows not added (the separate path's restore, folded in).
 /// Both null (every call but a later loop pass's): the plain sum as before.
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok);

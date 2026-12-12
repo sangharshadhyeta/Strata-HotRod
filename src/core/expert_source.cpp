@@ -5711,16 +5711,17 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
     // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
-    if (n_embd != H) {
-        d.failed = true;
-        d.fail = "the expert kernel is compiled for a 2560-wide activation";
-        d.fail_layer = d.layers;
-        return;
-    }
     if (expert_layout().native) {
         // plan v0.3 P6: a native pack runs its experts in verify windows only (the driver guarantees it)
         d.failed = true;
         d.fail = "the single-token expert path does not take a native (IQ) pack";
+        d.fail_layer = d.layers;
+        return;
+    }
+    // The canonical Q2_0 kernels are compiled for the Qwen3.8 shape (expert_layout_load refuses any other canonical pack).
+    if (n_embd != H) {
+        d.failed = true;
+        d.fail = "the expert kernel is compiled for a 2560-wide activation";
         d.fail_layer = d.layers;
         return;
     }
@@ -5946,6 +5947,9 @@ struct LowrankCopy { int rank = 0; std::vector<float> bg, ag, bu, au, bd, ad; };
 std::mutex g_lr_mu;
 std::unordered_map<uint32_t, LowrankCopy> g_lr;
 uint64_t g_lr_off = 8;            // how far into lowrank.bin has been read
+// The copies are fitted for the Qwen3.8 shape (hidden 2560, expert FFN 640: the literals below). The reader and the
+// apply take no geometry, so lowrank_set_shape turns the feature off for any other shape instead of misreading records.
+std::atomic<bool> g_lr_shape_ok{true};
 std::atomic<uint32_t> g_lr_calls{0};
 std::atomic<uint32_t> g_lr_next_check{0};
 std::atomic<uint64_t> g_lr_served{0};
@@ -6485,12 +6489,16 @@ bool layer_earned() { return !g_earn.load(std::memory_order_relaxed) || g_earned
 // The multipliers' shape alone, mean 1 over the layers: what the per-layer stand-in budget uses (its overall level is the user's budget, not the skip threshold's).
 
 /// A skipped missed expert's output from its low-rank copy (row = Hout floats, the raw expert output the router weight is applied to later); false when there is no copy (the row stays zero).
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff) {
+    g_lr_shape_ok.store(n_embd == 2560 && n_ff == 640, std::memory_order_relaxed);
+}
+
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout) {
     if (g_lr_on.load(std::memory_order_relaxed) < 0) {
         const char* e = std::getenv("STRATA_LOWRANK");
         g_lr_on.store(e != nullptr && e[0] == '1' && !g_live_path.empty() ? 1 : 0, std::memory_order_relaxed);
     }
-    if (g_lr_on.load(std::memory_order_relaxed) != 1 || hout != 2560) return false;
+    if (g_lr_on.load(std::memory_order_relaxed) != 1 || hout != 2560 || !g_lr_shape_ok.load(std::memory_order_relaxed)) return false;
     const uint32_t calls = g_lr_calls.fetch_add(1, std::memory_order_relaxed);
     const LowrankCopy* lc = nullptr;
     {
@@ -6728,8 +6736,7 @@ inline uint16_t trace_f32_to_bf16(float v) {
     b += 0x7fffu + ((b >> 16) & 1u);                                              // round to nearest even
     return (uint16_t) (b >> 16);
 }
-void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k) {
-    constexpr int64_t kH = strata::kernels::cpu::H;
+void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, int64_t kH) {
     RouterTrace& t = router_trace();
     std::lock_guard<std::mutex> lk(t.mu);
     if (t.f == nullptr) return;
@@ -6810,12 +6817,12 @@ void layer_capture_configure(const std::string& dir, uint32_t every) {
     c.on = true;
 }
 
-void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k) {
+void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, int64_t n_embd) {
     LayerCap& c = layer_cap();
     if (!c.on) return;
     if (layer == 0) c.sampled.store((c.win.fetch_add(1, std::memory_order_relaxed) + 1) % c.every == 0, std::memory_order_relaxed);
     if (!c.sampled.load(std::memory_order_relaxed)) return;
-    constexpr int64_t kH = strata::kernels::cpu::H;
+    const int64_t kH = n_embd;
     std::lock_guard<std::mutex> lk(c.mu);
     if (c.f != nullptr && layer == 0 && c.written >= kLayerCapSegBytes) layer_cap_close_segment(c, true);   // a segment ends at a window boundary
     if (c.f == nullptr) {
@@ -6896,9 +6903,9 @@ void router_trace_request(int64_t n_prompt) {
 }
 
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
-                          int64_t k) {
+                          int64_t k, int64_t n_embd) {
     if (!router_trace_prefill_on() || n_tok < 1 || n_tok > 65535 || k < 1 || k > 16) return;
-    constexpr int64_t kH = strata::kernels::cpu::H;
+    const int64_t kH = n_embd;
     RouterTrace& t = router_trace();
     std::lock_guard<std::mutex> lk(t.mu);
     if (t.f == nullptr) return;
@@ -7000,9 +7007,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         ids = ids_dec.data();
         reuse = reuse_dec.data();
     }
-    if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k);
+    if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k, d.n_embd);
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
-    if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k);   // the live capture: a few decode windows, bounded
+    if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
     if (d.fs != nullptr) d.fs->at_layer.store(d.layers, std::memory_order_release);   // STRATA_RING's refill guard
     if (d.gpu_pred != nullptr && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
@@ -7768,7 +7775,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales (R4.2h)";
             return;
         }
-        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, strata::kernels::cpu::H,
+        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, d.n_embd,
                                               cs);
         if (d.hit_cpu_order)
             strata::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,

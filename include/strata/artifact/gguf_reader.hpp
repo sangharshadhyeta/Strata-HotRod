@@ -21,6 +21,7 @@
 // Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -683,6 +684,24 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // The in-file MTP (nextn) block is the last of block_count's layers: the trunk is block_count minus it.  This
+    // is the same count family_layout.hpp's geometry_from_gguf takes, so there is one reader of the layer count.
+    // Absent = 0 (Qwen3.8 carries no nextn block; Qwen4-35B-A3B carries one, block_count 41 = 40 + 1).
+    {
+        const int64_t block = g.n_layers;
+        int64_t nextn = 0;
+        if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+            if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+                return p + "nextn_predict_layers is not an integer";
+            nextn = (int64_t) v->u;
+        }
+        if (nextn < 0 || nextn >= block)
+            return p + "nextn_predict_layers = " + std::to_string(nextn) + " is not smaller than block_count = " +
+                   std::to_string(block);
+        g.n_mtp_layers = nextn;
+        g.n_layers = block - nextn;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -694,6 +713,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
+    g.n_ff_shexp = ff_shexp;   // checked equal to n_ff above; stored so a 512-wide file does not keep the 640 default
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
@@ -720,8 +740,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+        // one entry per block of the file (the trunk, and the nextn block after it when the file has one)
+        const int64_t blocks = g.n_layers + g.n_mtp_layers;
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) blocks || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(blocks) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
@@ -757,44 +779,21 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 /// compiled for.  Only the expert count and the experts per token are free (the router and the expert paths
 /// take them at run time); the vocabulary is free because the head and the embedding take their tensors' shapes.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
-    const core::ModelGeometry& c = core::kCompiledGeometry;
-    struct Pin {
-        const char* key;
-        int64_t core::ModelGeometry::*field;
-    };
-    const Pin pins[] = {
-        {"block_count", &core::ModelGeometry::n_layers},
-        {"embedding_length", &core::ModelGeometry::n_embd},
-        {"full_attention_interval", &core::ModelGeometry::qsa_interval},
-        {"ssm.state_size", &core::ModelGeometry::ssm_state_size},
-        {"ssm.group_count", &core::ModelGeometry::ssm_k_heads},
-        {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads},
-        {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv},
-        {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim},
-        {"attention.head_count", &core::ModelGeometry::n_head},
-        {"attention.head_count_kv", &core::ModelGeometry::n_head_kv},
-        {"attention.key_length", &core::ModelGeometry::head_dim},
-        {"rope.dimension_count", &core::ModelGeometry::n_rot},
-        {"attention.indexer.head_count", &core::ModelGeometry::idx_q_heads},
-        {"attention.indexer.key_length", &core::ModelGeometry::idx_key_dim},
-        {"attention.compress_ratios", &core::ModelGeometry::idx_block},
-        {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k},
-        {"hyper_connection.count", &core::ModelGeometry::hc},
-        {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
-        {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
-    };
-    for (const Pin& pin : pins)
-        if (g.*pin.field != c.*pin.field)
-            return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
-                   ", the kernels are compiled for " + std::to_string(c.*pin.field);
-    // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
-    if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
-        char buf[160];
-        std::snprintf(buf, sizeof buf, "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g",
-                      g.rms_eps, c.rms_eps);
-        return buf;
-    }
-    return {};
+    // The table is core/geometry.hpp's (kSupportedGeometries); a file passes when its shape equals one entry.
+    const core::GeometryMatch m = core::match_supported_geometry(g);
+    if (m.ok) return {};
+    char buf[320];
+    if (m.eps)
+        std::snprintf(buf, sizeof buf,
+                      "qwen4exp.%s = %g, the kernels are built for %s (%g); the supported geometries are "
+                      "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
+                      m.key, m.got_eps, core::supported_geometry_name(m.id), m.want_eps);
+    else
+        std::snprintf(buf, sizeof buf,
+                      "qwen4exp.%s = %lld, the kernels are built for %s (%lld); the supported geometries are "
+                      "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
+                      m.key, (long long) m.got, core::supported_geometry_name(m.id), (long long) m.want);
+    return buf;
 }
 
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
@@ -816,6 +815,21 @@ inline std::string check_architecture(const GgufFile& f) {
 inline std::string check_engine_architecture(const GgufFile& g) {
     std::string err = check_architecture(g);
     if (!err.empty()) return err;
+    // The guard accepts every supported geometry, but the compiled kernels take the Qwen3.8 shape only (their
+    // static_asserts are against kCompiledGeometry).  A file of another supported shape is refused here by name until
+    // the kernels take their shape at run time; this is the one place the engine's loaders ask, so it covers them all.
+    if (model_family(g) == ModelFamily::Qwen4Exp) {
+        core::ModelGeometry sg;
+        const std::string gerr = read_geometry(g, sg);
+        if (!gerr.empty()) return gerr;
+        const core::GeometryMatch gm = core::match_supported_geometry(sg);
+        // STRATA_QWEN4_EXPERIMENTAL=1 loads the Qwen4 shape anyway (kernels are made parametric piece by piece; not a supported mode)
+        const char* q4x = std::getenv("STRATA_QWEN4_EXPERIMENTAL");
+        if (gm.ok && gm.id != core::GeometryId::Qwen38FlashNext && !(q4x && q4x[0] == '1'))
+            return std::string(core::supported_geometry_name(gm.id)) + " is supported by the guard, but this build's "
+                   "kernels run the compiled shape (" + core::supported_geometry_name(core::GeometryId::Qwen38FlashNext) +
+                   ") only: they are not parametric yet";
+    }
     return model_family_not_supported(model_family(g));
 }
 

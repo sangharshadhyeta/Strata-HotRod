@@ -67,6 +67,7 @@ private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     int device_ = -1;
     int64_t n_expert_ = 0;
+    int64_t hid_ = 0, ff_ = 0;   ///< the model's n_embd and the widest expert FFN of this pack, set by open
     int32_t groups_ = 0;
     int64_t computed_ = 0;
     int64_t launched_layers_ = 0;

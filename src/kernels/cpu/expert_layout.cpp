@@ -385,12 +385,23 @@ void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int,
 void native_expert_forward(const NativeFmt&, const uint8_t*, const float*, float*, float*) { std::abort(); }
 #endif
 
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t model_embd, int64_t model_ff) {
+    const int64_t m_embd = model_embd > 0 ? model_embd : (int64_t) H, m_ff = model_ff > 0 ? model_ff : (int64_t) FF;
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
+    L.model_embd = m_embd;
+    L.model_ff = m_ff;
     std::ifstream in(pack_dir + "/native_experts.txt");
     if (!in) {
+        // The canonical Q2_0 kernels (expert.cpp, pool.cpp's canonical rows) are compiled for the Qwen3.8 shape: a
+        // model of another shape needs a native pack, which takes its widths from the file's per-layer formats.
+        if (m_embd != (int64_t) H || m_ff != (int64_t) FF) {
+            err = "this model is " + std::to_string(m_embd) + "/" + std::to_string(m_ff) + " (n_embd/expert FFN) and its pack has no "
+                  "native_experts.txt: the canonical Q2_0 expert kernels are compiled for 2560/640";
+            return false;
+        }
         L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
         g_layout = L;
         return true;
@@ -400,7 +411,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     return false;
 #else
     L.native = true;
-    int64_t expert_embd = H, expert_ff = FF;   // v6 (latent A-only) says its own widths in the header
+    int64_t expert_embd = m_embd, expert_ff = m_ff;   // v6 (latent A-only) says its own widths in the header
     bool header_widths = false;
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
@@ -517,11 +528,20 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     if (header_widths) {
         L.expert_embd = expert_embd;
         L.expert_ff = expert_ff;
-        L.latent = expert_embd != H || expert_ff != FF;
+        L.latent = expert_embd != m_embd || expert_ff != m_ff;
     }
     g_layout = L;
     return true;
 #endif
+}
+
+int64_t expert_model_embd() {
+    const int64_t v = expert_layout().model_embd;
+    return v > 0 ? v : (int64_t) H;
+}
+int64_t expert_model_ff() {
+    const int64_t v = expert_layout().model_ff;
+    return v > 0 ? v : (int64_t) FF;
 }
 
 }  // namespace strata::kernels::cpu

@@ -179,6 +179,8 @@ int main() {
     if (!K::route_mask_set(mask.data(), kL, kNE, kLo, 1.0f, msg, kLo)) { std::fprintf(stderr, "route_mask_set: %s\n", msg.c_str()); return 2; }
     // SPEC-recheck-gated: the hold bitmask and the per-row shift caps the post-routing comparison runs with (their third pass, below)
     if (!K::route_fragile_control_alloc() || !K::route_shift_cap_alloc()) { std::fprintf(stderr, "hold / cap flags: no host-mapped memory\n"); return 2; }
+    K::route_cfg_init(kLo, kHi, 0.f, 0.f, 0.f, 0, 1.f, 0.f, 0.f, 0.f, 0.f);   // the look-ahead and learner allocs read the shape: set it first
+    K::route_cfg_set_experts(kNE, kK);
     K::route_pred_alloc(kL);
     K::route_pred_edge_skip_alloc();
     K::route_pred_tail_read_alloc();
@@ -202,6 +204,7 @@ int main() {
     for (const Config& cfg : cfgs) {
         if (cfg.learn && !learner_ok) continue;
         K::route_cfg_init(kLo, kHi, cfg.margin, cfg.edge, 0.f, 0, 1.f, 0.f, 0.f, 0.f, 0.f);
+        K::route_cfg_set_experts(kNE, kK);
         for (int n : ns) {
             // ---- today's chain (dists sequential, the one route scratch) ----
             std::vector<float> ref_logits(3 * (size_t) kMaxN * kNE), ref_w(3 * (size_t) kMaxN * kK);

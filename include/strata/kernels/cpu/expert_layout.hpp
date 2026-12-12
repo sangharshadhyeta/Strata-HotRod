@@ -34,6 +34,9 @@ struct ExpertLayout {
     /// (every other pack).  `latent` is true when the pack says its experts are not n_embd wide: such a pack also needs the
     /// per-layer D/U projections and the expert group labels, which the layer table does not carry.
     int64_t expert_embd = 0, expert_ff = 0;
+    /// The MODEL's own n_embd and expert FFN width as expert_layout_load was given them (0 before a load: the Qwen3.8 values
+    /// are then used by expert_model_embd / expert_model_ff).  Set for every pack, native or canonical.
+    int64_t model_embd = 0, model_ff = 0;
     bool latent = false;
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
@@ -97,9 +100,16 @@ void q2_rows_any_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const A
 
 /// The process-wide layout (canonical Q2_0 until `expert_layout_load` finds a native pack).
 const ExpertLayout& expert_layout();
+/// The model's residual width and expert FFN width for the kernels that take a geometry argument: the loaded layout's
+/// model_embd / model_ff, or the Qwen3.8 values (cpu::H, cpu::FF) before any load.
+int64_t expert_model_embd();
+int64_t expert_model_ff();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
 /// Versions up to kExpertLayoutVersion are read; a newer one is refused (a newer packer wrote it).
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+/// model_embd / model_ff: the model's own n_embd and expert FFN width (0 = the compiled Qwen3.8 2560 / 640); a pack whose
+/// widths equal them is not latent.
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t model_embd = 0, int64_t model_ff = 0);
 /// The newest native_experts.txt this engine reads.  v4 = v3 plus the per-role shard column `gate,up,down`,
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 is Hadamard-folded experts (another engine's format; this one has no kernels for it and refuses it by name).

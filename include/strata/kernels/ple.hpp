@@ -30,6 +30,15 @@
 
 namespace strata::kernels {
 
+/// The PLE geometries this build runs, by n_embd (the residual width).  hc is 4 for both, so hc_dim = 4 * n_embd:
+/// 2560 (Qwen3.8, hc_dim 10240) and 2048 (Qwen4-35B-A3B, hc_dim 8192).  Every PLE entry point takes n_embd and
+/// refuses any other value before launching, so one geometry's kernels never run on the other's buffers.
+inline constexpr int kPleEmbdQwen38 = 2560;
+inline constexpr int kPleEmbdQwen4 = 2048;
+inline bool ple_geometry_supported(int n_embd) {
+    return n_embd == kPleEmbdQwen38 || n_embd == kPleEmbdQwen4;
+}
+
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
 /// Configure before session capture; captured graphs retain their selected projection kernels.
 void ple_set_native_bf16(bool enabled);
@@ -108,19 +117,19 @@ struct PleOut {
 /// `cudaMalloc` three times and `cudaStreamSynchronize` once per call, and inside a graph both are errors -
 /// `ple_block: scratch: operation not permitted when stream is capturing`.  Same defect, same fix as
 /// `shared_expert`.
-uint64_t ple_block_scratch_bytes();
+uint64_t ple_block_scratch_bytes(int n_embd);
 
-void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
+void ple_block(int n_embd, const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
                PleOut& out, void* scratch, void* stream);
 
-void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
+void ple_block_projected(int n_embd, const float* projected_key, const float* projected_value, const float* hidden,
                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(int n_embd, float* hist, const float* normalized, void* stream);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();

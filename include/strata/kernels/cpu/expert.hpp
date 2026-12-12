@@ -36,8 +36,8 @@ namespace strata::kernels::cpu {
 inline constexpr int H = 2560;      // n_embd
 inline constexpr int FF = 640;      // expert intermediate width
 inline constexpr int NE = 512;      // routed experts per layer
-static_assert(H == strata::core::kCompiledGeometry.n_embd && FF == strata::core::kCompiledGeometry.n_ff,
-              "the CPU expert path is compiled for core/geometry.hpp");
+// These are the CANONICAL Q2_0 pack's shape only (expert_layout_load refuses a canonical pack of another shape at run
+// time).  Native packs take their widths from the layout (expert_model_embd / expert_model_ff, NativeFmt n_embd / n_ff).
 inline constexpr int QK = 64;       // QK2_0: weights per fp16 scale
 inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scale
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes

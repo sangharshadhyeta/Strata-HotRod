@@ -531,6 +531,7 @@ struct ExpertDispatch {
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
+    int64_t n_embd = strata::kernels::cpu::H;   ///< the model's residual width (the hit path's activation; set by the driver)
     int64_t n_layers = 0;          ///< the model's layers (the GPU look-ahead's table bound; set by the driver)
 
     /// Counters, for the driver to report rather than for control flow.
@@ -735,6 +736,9 @@ bool layer_sens_load(const char* path, int n_layers, std::string& err);
 // Safe to call again while decoding: the table is atomic per layer, so a table refreshed on disk (tools/layer_table.py) takes effect at the next window.
 /// The multiplier of STRATA_TAIL_WEIGHT for `layer` (1 when no sensitivity file was loaded).
 float tail_weight_layer_mult(int64_t layer);
+/// The active model's shape (n_embd, expert n_ff). The low-rank copies are Qwen3.8's (2560 x 640): any other shape turns
+/// lowrank_apply off (false), so no record is read at the wrong size. Default: Qwen3.8.
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff);
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout);   ///< opt-in STRATA_LOWRANK=1: a skipped pick's output from its low-rank copy (false: none, the row stays zero)
 float layer_budget_shape(int64_t layer);   ///< per-layer stand-in budget multiplier from the measured cost of a drop in each settled layer (the weight shape where not settled)
 void slot_share_apply(float* usage, const float* before, int n_layers, int n_expert);   ///< STRATA_SLOT_SHARE=1: scale a swap round's newly drained usage per layer by its share of non-skippable misses (ratios)
@@ -775,15 +779,17 @@ inline int64_t& latent_visit_current() {
 void router_trace_tokens(const int32_t* tokens, int64_t n_tok);
 /// The live layer capture (see expert_source.cpp): `dir` holds the small segment files tools/layer_table.py consumes; every `every`-th decode window is written.  Not configured: off.
 void layer_capture_configure(const std::string& dir, uint32_t every);
-void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k);
+/// n_embd: the model's residual width (the router input is n_embd floats per token); the default is the Qwen3.8 value.
+void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                         int64_t n_embd = strata::kernels::cpu::H);
 /// STRATA_ROUTER_TRACE_PREFILL=1 (with STRATA_ROUTER_TRACE): the prompt's routing in the same file (format RTR2, see expert_source.cpp).
 /// router_trace_prefill_on() is false otherwise and the other calls are no-ops.  router_trace_request starts a request (its prefill records carry its number).
-/// router_trace_prefill writes one MoE layer's sampled prompt tokens: pos and tok (n_tok each), x_bf16 (n_tok x 2560 bf16, the router input), ids (n_tok x k).
+/// router_trace_prefill writes one MoE layer's sampled prompt tokens: pos and tok (n_tok each), x_bf16 (n_tok x n_embd bf16, the router input), ids (n_tok x k).
 bool router_trace_prefill_on();
 int64_t router_trace_prefill_every();
 void router_trace_request(int64_t n_prompt);
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
-                          int64_t k);
+                          int64_t k, int64_t n_embd = strata::kernels::cpu::H);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);

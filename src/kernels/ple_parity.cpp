@@ -206,7 +206,7 @@ int history_advance_regression() {
     cudaGraphExec_t executable;
     ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "history regression stream");
     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "history regression capture");
-    k::ple_history_advance(history, norm, stream);
+    k::ple_history_advance(k::NG_N_EMBD, history, norm, stream);
     ck(cudaStreamEndCapture(stream, &graph), "history regression capture end");
     ck(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "history regression instantiate");
     int bad = 0;
@@ -226,9 +226,9 @@ int history_advance_regression() {
         }
     }
     bool overlap_refused = false, null_refused = false;
-    try { k::ple_history_advance(history, history + 1, stream); }
+    try { k::ple_history_advance(k::NG_N_EMBD, history, history + 1, stream); }
     catch (const std::invalid_argument&) { overlap_refused = true; }
-    try { k::ple_history_advance(history, nullptr, stream); }
+    try { k::ple_history_advance(k::NG_N_EMBD, history, nullptr, stream); }
     catch (const std::invalid_argument&) { null_refused = true; }
     if (!overlap_refused || !null_refused) ++bad;
     auto guard_ok = [&](float* storage, size_t payload) {
@@ -725,9 +725,9 @@ int main(int argc, char** argv) {
         out.normalized = d_nm; out.conv = d_co; out.result = d_cr;
         // the workspace is the caller's, and the sync the block used to do is now the caller's too
     void* ple_ws = nullptr;
-    ck(cudaMalloc(&ple_ws, k::ple_block_scratch_bytes()), "ple_block scratch");
+    ck(cudaMalloc(&ple_ws, k::ple_block_scratch_bytes(k::NG_N_EMBD)), "ple_block scratch");
     if (t == 0) {
-        const size_t bytes = (size_t) k::ple_block_scratch_bytes();
+        const size_t bytes = (size_t) k::ple_block_scratch_bytes(k::NG_N_EMBD);
         ck(cudaMemset(ple_ws, 0xa5, bytes), "PLE prelaunch guard sentinel");
         const struct AliasCase { float* k::PleOut::* field; size_t offset; } cases[] = {
             {&k::PleOut::key, 0}, {&k::PleOut::value, hcd}, {&k::PleOut::gate, hcd + nd},
@@ -739,7 +739,7 @@ int main(int argc, char** argv) {
         for (const auto& item : cases) {
             k::PleOut invalid = out;
             invalid.*(item.field) = static_cast<float*>(ple_ws) + item.offset;
-            try { k::ple_block(d_emb, d_hid, d_hist, w, invalid, ple_ws, nullptr); }
+            try { k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, invalid, ple_ws, nullptr); }
             catch (const std::invalid_argument&) { ++refused; }
         }
         ck(cudaDeviceSynchronize(), "PLE guard no-launch sync");
@@ -751,7 +751,7 @@ int main(int argc, char** argv) {
                     rejected ? "pass" : "FAIL", refused, unchanged ? "unchanged" : "CORRUPTED");
         if (!rejected) ++bad;
     }
-    k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
+    k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
     ck(cudaDeviceSynchronize(), "ple_block sync");
         ck(cudaMemcpy(dev_key.data(), d_ck, hcd * 4, cudaMemcpyDeviceToHost), "rck");
         ck(cudaMemcpy(dev_value.data(), d_cv, nd * 4, cudaMemcpyDeviceToHost), "rcv");
@@ -812,14 +812,14 @@ int main(int argc, char** argv) {
                 reference_value[row] = float(sum);
             }
             ck(cudaMemcpy(d_emb, witness.data(), nd * sizeof(float), cudaMemcpyHostToDevice), "native PLE witness");
-            k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
             ck(cudaDeviceSynchronize(), "legacy PLE witness sync");
             std::vector<float> legacy_value(nd);
             ck(cudaMemcpy(legacy_value.data(), d_cv, nd * sizeof(float), cudaMemcpyDeviceToHost), "legacy PLE witness value");
             cudaStream_t stream;
             ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "native PLE stream");
             k::ple_set_native_bf16(true);
-            k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, stream);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, stream);
             ck(cudaStreamSynchronize(stream), "native PLE sync");
             ck(cudaMemcpy(native_value.data(), d_cv, nd * sizeof(float), cudaMemcpyDeviceToHost), "native PLE value");
             ck(cudaMemcpy(native_result.data(), d_cr, hcd * sizeof(float), cudaMemcpyDeviceToHost), "native PLE result");
@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
             cudaGraph_t graph;
             cudaGraphExec_t executable;
             ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "native PLE capture");
-            k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, stream);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, stream);
             ck(cudaStreamEndCapture(stream, &graph), "native PLE capture end");
             ck(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "native PLE instantiate");
             k::ple_set_native_bf16(false);
@@ -847,7 +847,7 @@ int main(int argc, char** argv) {
             ck(cudaGraphDestroy(graph), "native PLE graph destroy");
             ck(cudaStreamDestroy(stream), "native PLE stream destroy");
             ck(cudaMemcpy(d_emb, cap.emb.data(), nd * sizeof(float), cudaMemcpyHostToDevice), "restore PLE embedding");
-            k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
             ck(cudaDeviceSynchronize(), "restored PLE sync");
             ck(cudaMemcpy(replay.data(), d_cr, hcd * sizeof(float), cudaMemcpyDeviceToHost), "restored PLE result");
             const bool restored = std::memcmp(dev_res.data(), replay.data(), hcd * sizeof(float)) == 0;
@@ -880,7 +880,7 @@ int main(int argc, char** argv) {
             nw.key_native_data = native_data; nw.key_native_type = 42; nw.key_native_q8_1 = native_q;
             cudaStream_t stream;
             ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "native PLE key stream");
-            const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes();
+            const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes(k::NG_N_EMBD);
             ck(cudaMemset(ple_ws, 0xa5, workspace_bytes), "native PLE no-launch sentinel");
             // the guards, the weight upload and the sentinel run on the legacy stream, which the non-blocking
             // `stream` does not wait for
@@ -896,7 +896,7 @@ int main(int argc, char** argv) {
                 if (c == 6) invalid.key_native_q8_1 = static_cast<uint8_t*>(native_q) + 1;
                 if (c == 7) invalid.key_native_data = static_cast<uint8_t*>(native_data) + 1;
                 if (c == 8) invalid.key_native_q8_1 = native_data;
-                try { k::ple_block(d_emb, d_hid, d_hist, invalid, out, ple_ws, c == 2 ? nullptr : stream); }
+                try { k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, invalid, out, ple_ws, c == 2 ? nullptr : stream); }
                 catch (const std::invalid_argument&) { ++refused; }
             }
             ck(cudaStreamSynchronize(stream), "native PLE refusal sync");
@@ -920,7 +920,7 @@ int main(int argc, char** argv) {
                     const float scale = 1.0f / std::sqrt(float(sum / double(nd)) + k::NG_RMS_EPS);
                     for (size_t j = 0; j < nd; ++j) { const size_t i = (size_t) c * nd + j; normalized[i] = projected[i] * scale * cap.w_nk[i]; }
                 }
-                k::ple_block(d_emb, d_hid, d_hist, nw, out, ple_ws, stream);
+                k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, nw, out, ple_ws, stream);
                 ck(cudaStreamSynchronize(stream), "native PLE key direct sync");
                 ck(cudaMemcpy(actual_key.data(), d_ck, hcd * 4, cudaMemcpyDeviceToHost), "native PLE key read");
                 ck(cudaMemcpy(actual_result.data(), d_cr, hcd * 4, cudaMemcpyDeviceToHost), "native PLE result read");
@@ -930,7 +930,7 @@ int main(int argc, char** argv) {
                 if (!wired) ++bad;
                 if (p == 0) {
                     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "native PLE key capture");
-                    k::ple_block(d_emb, d_hid, d_hist, nw, out, ple_ws, stream);
+                    k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, nw, out, ple_ws, stream);
                     ck(cudaStreamEndCapture(stream, &graph), "native PLE key capture end");
                     ck(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "native PLE key instantiate");
                 }
@@ -956,7 +956,7 @@ int main(int argc, char** argv) {
             ck(cudaStreamDestroy(stream), "native PLE key stream destroy");
             cudaFree(raw_projection); cudaFree(q_storage); cudaFree(native_storage);
             ck(cudaMemcpy(d_emb, cap.emb.data(), nd * 4, cudaMemcpyHostToDevice), "native PLE restore input");
-            k::ple_block(d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, out, ple_ws, nullptr);
             ck(cudaDeviceSynchronize(), "native PLE default restore sync");
             ck(cudaMemcpy(replay.data(), d_cr, hcd * 4, cudaMemcpyDeviceToHost), "native PLE default restore read");
             const bool restored = std::memcmp(dev_res.data(), replay.data(), hcd * 4) == 0;
@@ -967,13 +967,13 @@ int main(int argc, char** argv) {
         if (t == 0) {
             // The engine only needs result and normalized. Export normalized after the complete private
             // workspace; result may overwrite hidden once its original values are no longer needed.
-            const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes();
+            const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes(k::NG_N_EMBD);
             void* compact_workspace = nullptr;
             ck(cudaMalloc(&compact_workspace, workspace_bytes + hcd * sizeof(float)), "compact PLE workspace");
             k::PleOut compact{};
             compact.normalized = reinterpret_cast<float*>(static_cast<uint8_t*>(compact_workspace) + workspace_bytes);
             compact.result = d_hid;
-            k::ple_block(d_emb, d_hid, d_hist, w, compact, compact_workspace, nullptr);
+            k::ple_block(k::NG_N_EMBD, d_emb, d_hid, d_hist, w, compact, compact_workspace, nullptr);
             ck(cudaDeviceSynchronize(), "compact PLE sync");
             std::vector<float> compact_norm(hcd), compact_result(hcd);
             ck(cudaMemcpy(compact_norm.data(), compact.normalized, hcd * sizeof(float), cudaMemcpyDeviceToHost), "compact PLE normalized");

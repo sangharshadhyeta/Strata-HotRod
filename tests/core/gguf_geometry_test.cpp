@@ -245,8 +245,35 @@ int main(int argc, char** argv) {
         const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
         const Result r = run(d.path, with(with(full_keys(), bc.key, &bc), cr.key, &cr));
         check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_qsa_layers() == 10, "40 layers read: 10 QSA, 30 GDN");
-        check(r.unsupported == "qwen4exp.block_count = 40, the kernels are compiled for 48" && r.guard == r.unsupported,
+        // 40 trunk layers with Qwen3.8's other keys matches neither table entry: refused, naming block_count against
+        // the closer entry (Qwen3.8, which agrees on the embedding width)
+        check(has(r.unsupported, "qwen4exp.block_count = 40") && has(r.unsupported, "Qwen3.8-Flash-Next (48)") &&
+                  r.guard == r.unsupported,
               "  and refused: " + r.unsupported);
+        {
+            // Qwen4-35B-A3B: 41 blocks with one nextn block is 40 trunk layers, and it matches the second entry
+            std::vector<fixture::Kv> q4 = full_keys();
+            const fixture::Kv q4kv[] = {
+                fixture::u32(p + "block_count", 41),           fixture::u32(p + "nextn_predict_layers", 1),
+                fixture::u32(p + "embedding_length", 2048),    fixture::u32(p + "attention.head_count", 16),
+                fixture::u32(p + "expert_count", 256),         fixture::u32(p + "expert_used_count", 8),
+                fixture::u32(p + "expert_feed_forward_length", 512),
+                fixture::u32(p + "expert_shared_feed_forward_length", 512),
+                fixture::u32(p + "ssm.time_step_rank", 32),    fixture::u32(p + "ssm.inner_size", 4096),
+                fixture::u32(p + "hyper_connection.low_rank", 256),
+                fixture::u32s(p + "attention.compress_ratios", ratios(41, 4, 4))};
+            for (const fixture::Kv& kv : q4kv) q4 = with(q4, kv.key, &kv);
+            const Result q = run(d.path, q4);
+            check(q.read_err.empty() && q.g.n_layers == 40 && q.g.n_mtp_layers == 1 && q.g.n_embd == 2048,
+                  "Qwen4-35B-A3B: 41 blocks read as 40 trunk layers and 1 nextn block");
+            check(q.unsupported.empty() && q.guard.empty(), "  and the table accepts it: " + q.unsupported + q.guard);
+            const strata::core::GeometryMatch mm = strata::core::match_supported_geometry(q.g);
+            check(mm.ok && mm.id == strata::core::GeometryId::Qwen4_35BA3B, "  as the Qwen4-35B-A3B entry");
+            const fixture::Kv nx = fixture::u32(p + "nextn_predict_layers", 41);
+            const Result bad = run(d.path, with(q4, nx.key, &nx));
+            check(has(bad.read_err, "nextn_predict_layers = 41 is not smaller than block_count = 41"),
+                  "a nextn count not below block_count is refused: " + bad.read_err);
+        }
         const fixture::Kv hd = fixture::u32(p + "attention.key_length", 128), vd = fixture::u32(p + "attention.value_length", 128);
         const Result h = run(d.path, with(with(full_keys(), hd.key, &hd), vd.key, &vd));
         check(h.read_err.empty() && h.g.head_dim == 128 && has(h.guard, "attention.key_length = 128"),

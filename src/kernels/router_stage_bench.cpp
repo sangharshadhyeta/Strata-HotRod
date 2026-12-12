@@ -117,6 +117,7 @@ int main(int argc, char** argv) {
     std::string msg;
     if (!K::route_mask_set(mask.data(), L, NE, 3, 1.0f, msg, 3)) { std::fprintf(stderr, "route_mask_set: %s\n", msg.c_str()); return 1; }
     K::route_cfg_init(3, 9, 1e30f, 1.0f, 0.f, 0, 1.f, 0.f, 0.f, 0.f, 0.f);
+    K::route_cfg_set_experts(NE, KK);
     K::route_pred_alloc(L);
     K::route_pred_edge_skip_alloc();
     K::route_pred_tail_read_alloc();

@@ -4,6 +4,7 @@
 // a checksum per layer).  The size is a FLAG rather than hard-coded because the honest way to measure a 34 GB
 // load is to measure a smaller one first and project - and because pinning 34 GB evicts every page of page
 // cache on the machine, which is not something a test should do while other work is running.
+#include "strata/core/geometry.hpp"
 #include "strata/core/pinned.hpp"
 
 #include <cstdio>
@@ -16,8 +17,19 @@ int main(int argc, char** argv) {
     uint64_t layers = 2;
     int threads = 8;
     uint64_t chunk = 16ull << 20;
-    uint64_t blob_bytes = 1382400;      // architecture §3.2, asserted by tools/pack_layer.py
-    uint64_t blobs_per_layer = 512;
+    // The blob size and the experts per layer come from the named geometry: the blob is the sum of its three
+    // matrices at their quant types (ggml_block_geometry), and the count is the geometry's expert count.
+    // Default: Qwen3.8's canonical pack (Q2_0), 512 experts, 1,382,400 B (architecture 3.2).
+    struct Choice {
+        const char* flag;
+        strata::core::GeometryId id;
+        uint32_t gate, up, down;   // ggml types of the three expert matrices
+    };
+    const Choice choices[] = {
+        {"qwen38", strata::core::GeometryId::Qwen38FlashNext, 42, 42, 42},
+        {"qwen4", strata::core::GeometryId::Qwen4_35BA3B, 12, 12, 13},   // Q4_K gate/up, Q5_K down
+    };
+    const Choice* geom = &choices[0];
     bool pin = true;
     bool stream = false;
 
@@ -33,9 +45,16 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-mb") chunk = std::strtoull(val(), nullptr, 10) << 20;
         else if (a == "--no-pin") pin = false;
         else if (a == "--stream") stream = true;
+        else if (a == "--geometry") {
+            const char* name = val();
+            geom = nullptr;
+            for (const Choice& c : choices)
+                if (std::strcmp(name, c.flag) == 0) geom = &c;
+            if (!geom) { std::fprintf(stderr, "--geometry must be qwen38 or qwen4\n"); return 2; }
+        }
         else if (a == "--help" || a == "-h") {
             std::printf("usage: strata-load --file experts.bin [--layers N] [--threads N] [--chunk-mb N]\n"
-                        "                   [--no-pin]\n");
+                        "                   [--geometry qwen38|qwen4] [--no-pin]\n");
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
@@ -43,6 +62,19 @@ int main(int argc, char** argv) {
         }
     }
     if (path.empty()) { std::fprintf(stderr, "--file is required\n"); return 2; }
+
+    const strata::core::ModelGeometry& g = strata::core::supported_geometry(geom->id);
+    const uint64_t blobs_per_layer = (uint64_t) g.n_expert;
+    uint64_t blob_bytes = 0;
+    if (!strata::core::expert_blob_bytes(g.n_embd, g.n_ff, geom->gate, geom->up, geom->down, blob_bytes)) {
+        std::fprintf(stderr, "%s: an expert matrix type is not in the block table\n", geom->flag);
+        return 2;
+    }
+    if (geom->id == strata::core::GeometryId::Qwen38FlashNext && blob_bytes != strata::core::kCanonicalExpertBlockBytes) {
+        std::fprintf(stderr, "qwen38: the blob is %llu B, the canonical pack is %llu B\n",
+                     (unsigned long long) blob_bytes, (unsigned long long) strata::core::kCanonicalExpertBlockBytes);
+        return 2;
+    }
 
     const uint64_t bytes = layers * blobs_per_layer * blob_bytes;
     std::printf("expert arena: %llu layers x %llu blobs x %llu B = %.3f GiB\n", (unsigned long long) layers,
@@ -115,7 +147,8 @@ int main(int argc, char** argv) {
 
     // The projection is the number the phase's <= 60 s target is about, and it is printed as a projection
     // rather than as the result, because at --layers 2 this program has NOT loaded 33.97 GB.
-    const double full = 33973862400.0;
+    // the whole experts.bin of this geometry: every layer's blobs (33,973,862,400 B for the Qwen3.8 canonical pack)
+    const double full = (double) ((uint64_t) g.n_layers * blobs_per_layer * blob_bytes);
     std::printf("projection for the full %.2f GiB at this rate: %.1f s\n", full / (1024.0 * 1024 * 1024),
                 full / (1024.0 * 1024 * 1024) / (st.gib_per_second() > 0 ? st.gib_per_second() : 1e-9));
     return 0;
