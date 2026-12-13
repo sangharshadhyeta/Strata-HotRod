@@ -55,7 +55,13 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; prompt_captured_ = 0; debug_rounds_ = 0; }
+    /// STRATA_DF2_DEBUG=1 (opt-in): per request, the prompt rows captured and ingested, the first context and draft positions, and the
+    /// accepted count of the first kDebugRounds rounds (debug_accept).  Off: nothing is printed.
+    static bool debug_on();
+    static constexpr int kDebugRounds = 4;   ///< the rounds per request the debug line reports
+    /// One round's accepted rows: `pos` is the window's first position, `accepted` the rows kept of `drafts` drafted rows.
+    void debug_accept(int64_t pos, int accepted, int drafts);
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// The prompt's context (upstream: the prompt's taps feed the ring before the first draft).  The prefill copies the block input of
@@ -164,6 +170,10 @@ private:
     float* prompt_taps_ = nullptr;  ///< the prefill's prompt taps: [window][taps][n_embd] (owned), row p - prompt_base_ = position p
     int64_t prompt_base_ = 0;       ///< the first position of the prompt window (max(0, n - window))
     int64_t prompt_lo_ = 0, prompt_hi_ = 0;   ///< the recorded run of prompt rows [lo, hi) not yet ingested
+    int64_t prompt_captured_ = 0;   ///< debug: the prompt rows prefill recorded this request (prompt_note)
+    int64_t prompt_ingested_ = 0;   ///< debug: the prompt rows ingested this request (ingest_prompt)
+    int debug_rounds_ = 0;          ///< debug: rounds reported this request (debug_accept)
+    int64_t debug_draft_pos_ = -1;  ///< debug: the first draft's position this request
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
 };

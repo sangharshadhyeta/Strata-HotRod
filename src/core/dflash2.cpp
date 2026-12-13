@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -543,6 +544,20 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 void Dflash2Drafter::prompt_begin(int64_t n) {
     prompt_base_ = std::max<int64_t>(0, n - window_);
     prompt_lo_ = prompt_hi_ = prompt_base_;
+    prompt_captured_ = prompt_ingested_ = 0;
+    debug_draft_pos_ = -1;
+}
+
+bool Dflash2Drafter::debug_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_DEBUG"); return e && e[0] == '1'; }();
+    return on;
+}
+
+void Dflash2Drafter::debug_accept(int64_t pos, int accepted, int drafts) {
+    if (!debug_on() || debug_rounds_ >= kDebugRounds) return;
+    std::fprintf(stderr, "strata dflash2 debug: round %d window at %lld: accepted %d of %d drafts (prompt rows %lld, ingested %lld)\n",
+                 debug_rounds_, (long long) pos, accepted, drafts, (long long) prompt_captured_, (long long) prompt_ingested_);
+    ++debug_rounds_;
 }
 
 bool Dflash2Drafter::prompt_context_on() {
@@ -557,6 +572,7 @@ void Dflash2Drafter::prompt_note(int64_t pos0, int64_t count) {
     if (b <= a) return;
     if (prompt_hi_ != a) prompt_lo_ = a;   // a run that does not continue the recorded rows starts a new one (the gap is never fed)
     prompt_hi_ = b;
+    prompt_captured_ += b - a;
 }
 
 std::vector<int> Dflash2Drafter::block_input_layers() const {
@@ -571,6 +587,10 @@ bool Dflash2Drafter::ingest_prompt(int64_t pos0, std::string& err) {
     prompt_lo_ = prompt_hi_ = pos0;   // consumed
     const size_t tap_n = taps_.size() * (size_t) N_;
     if (!context(prompt_taps_ + (size_t) (lo - prompt_base_) * tap_n, hi - lo, lo, err)) return false;
+    prompt_ingested_ += hi - lo;
+    if (debug_on())
+        std::fprintf(stderr, "strata dflash2 debug: ingested the prompt's rows %lld..%lld (%lld rows) before the draft at %lld\n", (long long) lo,
+                     (long long) (hi - 1), (long long) (hi - lo), (long long) pos0);
     if (lo > std::max<int64_t>(0, pos0 - window_))   // the window's earlier rows were not read with taps (a cached prefix, or a verify-window read)
         std::fprintf(stderr, "strata dflash2: the prompt's context is positions %lld..%lld before the first draft at %lld; the rows before %lld have no taps\n",
                      (long long) lo, (long long) (hi - 1), (long long) pos0, (long long) lo);
@@ -581,7 +601,36 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
+    const bool first_draft = debug_draft_pos_ < 0;
+    const int64_t ingested_before = prompt_ingested_;
     if (!ingest_prompt(pos0, err)) return false;   // the prompt's rows first: the ring is in position order
+    if (first_draft) {
+        debug_draft_pos_ = pos0;
+        if (debug_on()) {
+            std::fprintf(stderr, "strata dflash2 debug: request: prompt window from %lld, rows captured %lld, rows ingested %lld, "
+                                 "first context position %lld, first draft position %lld\n",
+                         (long long) prompt_base_, (long long) prompt_captured_, (long long) (prompt_ingested_ - ingested_before),
+                         (long long) (have_ctx_ == 0 ? pos0 : first_pos_), (long long) pos0);
+            // scale check: the RMS of each tap of the last prompt row (prefill's copy) and of the first draft's window row 0 (the verifier's)
+            const size_t tap_n = taps_.size() * (size_t) N_;
+            if (prompt_ingested_ > 0 && prompt_taps_ != nullptr && pos0 - 1 >= prompt_base_) {
+                std::vector<float> pr(tap_n), vr(tap_n);
+                const float* prow = prompt_taps_ + (size_t) (pos0 - 1 - prompt_base_) * tap_n;
+                if (cudaMemcpy(pr.data(), prow, tap_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(vr.data(), taps, tap_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    for (size_t t = 0; t < taps_.size(); ++t) {
+                        double sp = 0, sv = 0;
+                        for (int i = 0; i < N_; ++i) {
+                            sp += (double) pr[t * N_ + i] * pr[t * N_ + i];
+                            sv += (double) vr[t * N_ + i] * vr[t * N_ + i];
+                        }
+                        std::fprintf(stderr, "strata dflash2 debug: tap %d (layer %d): RMS prompt row %lld %.4g, verifier row %lld %.4g\n", (int) t,
+                                     taps_[t] + 1, (long long) (pos0 - 1), std::sqrt(sp / N_), (long long) pos0, std::sqrt(sv / N_));
+                    }
+                }
+            }
+        }
+    }
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
     if (!prof_ && !exec_[n_new]) {

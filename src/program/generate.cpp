@@ -18346,8 +18346,8 @@ int main(int argc, char** argv) {
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
             bool first_window = true;
-            // --draft dflash2: the drafter's ring holds this request's committed decode rows only (the prompt is not ingested), so it starts
-            // empty; df2_warm says whether it has a row yet.  Every request, prompt-cache reuse and conversation restore starts here.
+            // --draft dflash2: the drafter's ring starts empty at this request; the prompt's recorded taps are ingested by the first draft
+            // (Dflash2Drafter::ingest_prompt), and df2_warm says whether the ring has a row yet.  Every request, prompt-cache reuse and conversation restore starts here.
             bool df2_warm = false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) df2.reset();
@@ -19497,6 +19497,9 @@ int main(int argc, char** argv) {
                     a = std::max(0, strata::core::serve_stop_bound(a + 1, max_new - produced_n, outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2 && !merged) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
+#endif
                 // STRATA_STANDIN_BALANCE: the committed decode tokens count toward the round (every 256; one round per count)
                 if (!merged && strata::core::Verifier::standin_balance_on())
                     ver.standin_balance_commit(a + 1, drive.d.usage, drive.d.miss, drive.d.keep_bias);
@@ -21607,6 +21610,9 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
+#endif
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
