@@ -1,6 +1,7 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/dma_batch.hpp"   // h2d_split: a blob at a STRATA_PIN_SEGS segment's edge
+#include "strata/core/learned_identity.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -304,6 +305,18 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         std::filesystem::remove(tmp, ec);
         err = "write_expert_profile: cannot write " + path;
         return false;
+    }
+    // the keyed sidecar (<profile>.key): the identity and shape of the model this ranking belongs to, checked before a learned profile is used.
+    // Written with the identity in force; without one the old sidecar is removed, so it cannot vouch for this file.
+    const std::string key_path = path + ".key";
+    if (strata::core::learned_identity().known) {
+        const std::string line = strata::core::learned_key_line("profile-learned 1");
+        if (std::FILE* k = std::fopen(key_path.c_str(), "wb")) {
+            std::fwrite(line.data(), 1, line.size(), k);
+            std::fclose(k);
+        }
+    } else {
+        std::filesystem::remove(key_path, ec);
     }
     return true;
 }
