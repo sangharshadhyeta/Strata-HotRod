@@ -74,6 +74,10 @@ ROWS = [
     ("STRATA_PCIE_BALANCE", "PCIe balancing", "toggle", True, "Share the PCIe link between prompt and expert copies.",
      env_on_off()),
     ("--pcie-frac", "PCIe share for copies", "number", None, "Fraction of the PCIe link expert copies may use.", num()),
+    ("--vram-safe-mib", "VRAM safety line (MiB)", "number", None,
+     "How much GPU memory the engine leaves free for everything else on the card (other programs, the driver). Raise it if "
+     "you run other GPU programs beside the engine; the automatic reserve then keeps more VRAM free. Default: 512 MiB "
+     "(1024 on Windows).", num(0, True)),
     ("STRATA_LOOKAHEAD", "Look-ahead", "toggle", True, "Fetch the experts of coming layers before they are needed.",
      env_on_off()),
     ("STRATA_LOOKAHEAD_PROMOTE", "Look-ahead promotion", "toggle", True,

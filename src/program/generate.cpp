@@ -1670,12 +1670,20 @@ std::atomic<int64_t> g_vram_min_free_mib{INT64_MAX};
 static int64_t g_vram_base_mib = 0;
 static int64_t g_vram_min_persisted = INT64_MAX;   ///< the lowest free last written to vram-reserve.json (a write needs 16 MiB lower)
 static uint64_t g_vram_captures_persisted = 0;     ///< the window captures last written
-constexpr int64_t kVramSafeMib =
+constexpr int64_t kVramSafeDefaultMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
 #else
     512;
 #endif
+/// The free-VRAM safety line: what the engine leaves free on the card for everything else (other programs on the PC, the
+/// driver).  The reserve's closed loop keeps a request's lowest free VRAM above it, the LOW warnings fire below it.  The
+/// default above; --vram-safe-mib N or STRATA_VRAM_SAFE_MIB=N (the Settings' "VRAM safety line") raises it for a user who
+/// runs other GPU programs beside the engine.
+static int64_t g_vram_safe_mib = [] {
+    const char* v = std::getenv("STRATA_VRAM_SAFE_MIB");
+    return v != nullptr && std::atoll(v) >= 0 ? (int64_t) std::atoll(v) : kVramSafeDefaultMib;
+}();
 
 /// The VRAM reserve this machine and setup learned: `vram-reserve.json` beside the expert profile (or the profile
 /// this run saves), `{ "<key>": reserve_mib, ... }`.  A missing file is nothing learned; a file error is said once and
@@ -2095,7 +2103,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
                  (unsigned long long) layers_during);
     if (const int64_t vf = g_req_vram_free_mib.load(); vf >= 0) {
         std::fprintf(f, "  VRAM free when this request began: %lld MiB%s\n", (long long) vf,
-                     vf >= kVramSafeMib ? "" : " - LOW: a card this full can page GPU memory to system RAM (decode "
+                     vf >= g_vram_safe_mib ? "" : " - LOW: a card this full can page GPU memory to system RAM (decode "
                      "falls to a few tok/s, then a window never finishes, #2065); a larger --vram-reserve-mib, a "
                      "smaller --max-context, or 'Prefer No Sysmem Fallback' for the engine in the NVIDIA control panel "
                      "(docs/DETAILS.md) leaves room");
@@ -3347,6 +3355,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-safe-mib") g_vram_safe_mib = std::max<int64_t>(0, std::atoll(next("--vram-safe-mib")));
         else if (a == "--vram-reserve-later-mib")
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
         else if (a == "--prefill") {
@@ -7431,7 +7440,7 @@ int main(int argc, char** argv) {
                     o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
                     std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
                                          "start ended below the %lld MiB line; --vram-reserve-mib N sets it)\n",
-                                 o.vram_reserve_mib, (long long) kVramSafeMib);
+                                 o.vram_reserve_mib, (long long) g_vram_safe_mib);
                 } else if (const int64_t seed = vram_seed_for(vram_file, o); seed >= 0) {
                     o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, seed);
                     std::fprintf(stderr, "strata generate: VRAM reserve base %d MiB (a new context size on this GPU: the nearest one "
@@ -7479,13 +7488,13 @@ int main(int argc, char** argv) {
             if (const auto it = vram_file.find(key + " windows"); it != vram_file.end()) rt.windows_prev = it->second;
             const bool closed = vr::closed_loop(rt);
             const int64_t extra_windows = closed ? std::max<int64_t>(0, rt.windows - rt.windows_prev) : rt.windows;
-            const int64_t reserve = vr::reserve_mib(rt, kVramSafeMib);
-            g_vram_base_mib = vr::seed_base_mib(rt, kVramSafeMib);   // what a new key seeds from: the base without the window graphs held
+            const int64_t reserve = vr::reserve_mib(rt, g_vram_safe_mib);
+            g_vram_base_mib = vr::seed_base_mib(rt, g_vram_safe_mib);   // what a new key seeds from: the base without the window graphs held
             o.vram_reserve_mib = (int) reserve;
             if (closed)
                 std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = max(floor %lld, used %lld - lowest free %lld + safe line %lld) "
                                      "+ %lld extra window graph(s) x %.1f MiB (%s)\n", o.vram_reserve_mib, (long long) rt.default_mib,
-                             (long long) rt.used_mib, (long long) rt.min_free_mib, (long long) kVramSafeMib, (long long) extra_windows,
+                             (long long) rt.used_mib, (long long) rt.min_free_mib, (long long) g_vram_safe_mib, (long long) extra_windows,
                              (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured");
             else
                 std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = base %lld + %lld window graph(s) x %.1f MiB (%s)\n",
@@ -13365,10 +13374,10 @@ int main(int argc, char** argv) {
                                         (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1)) * 4ull;
                 g_loop_pass_bytes = (int64_t) ((uint64_t) core_q * strata::core::qsa_state_bytes(g, o.max_context, false) + (uint64_t) core_g * gdn_b) +
                                     (int64_t) (strata::kernels::la_learn_bytes_per_visit() * (uint64_t) (la.core_end - la.core_start));
-                if (free_mib < kVramSafeMib)
+                if (free_mib < g_vram_safe_mib)
                     loop_cap_shrink("this start ended at " + std::to_string((long long) free_mib) + " MiB of VRAM free, below the " +
-                                        std::to_string((long long) kVramSafeMib) + " MiB line",
-                                    (kVramSafeMib - free_mib) << 20);
+                                        std::to_string((long long) g_vram_safe_mib) + " MiB line",
+                                    (g_vram_safe_mib - free_mib) << 20);
             }
             // the reserve for the next start (vram-reserve.json): a start that ends below the safe line records the
             // reserve the warning below suggests; one that ends well above it lowers a learned value again (not below
@@ -13398,18 +13407,18 @@ int main(int argc, char** argv) {
                         loop_cap_shrink("a window graph found no VRAM", 256ll << 20);
                     });
                 }
-                if (free_mib < kVramSafeMib) {
-                    const int64_t suggest = (g_vram_base_mib + (kVramSafeMib - free_mib) + 63) / 64 * 64;
+                if (free_mib < g_vram_safe_mib) {
+                    const int64_t suggest = (g_vram_base_mib + (g_vram_safe_mib - free_mib) + 63) / 64 * 64;
                     auto learned = vram_reserve_read(rfile);
                     learned[key] = suggest;
                     vram_reserve_write(rfile, learned);
                     std::fprintf(stderr, "strata serve: VRAM reserve %lld MiB learned for the next start (this one ended "
                                          "at %lld MiB free)\n", (long long) suggest, (long long) free_mib);
-                } else if (free_mib >= kVramSafeMib + 256) {
+                } else if (free_mib >= g_vram_safe_mib + 256) {
                     auto learned = vram_reserve_read(rfile);
                     const auto it = learned.find(key);
                     if (it != learned.end() && it->second > kVramReserveFloorMib) {
-                        const int64_t lower = (free_mib - kVramSafeMib - 128) / 64 * 64;
+                        const int64_t lower = (free_mib - g_vram_safe_mib - 128) / 64 * 64;
                         const int64_t next = std::max<int64_t>(kVramReserveFloorMib, it->second - lower);
                         if (next < it->second) {
                             it->second = next;
@@ -14934,19 +14943,19 @@ int main(int argc, char** argv) {
                     if (vf < g_vram_min_free_mib.load()) g_vram_min_free_mib.store(vf);
                     if (!o.vram_reserve_given) vram_run_persist(o);
                     static int64_t low_said_at = INT64_MAX;
-                    if (vf < kVramSafeMib && vf + 128 <= low_said_at) {
+                    if (vf < g_vram_safe_mib && vf + 128 <= low_said_at) {
                         low_said_at = vf;
                         if (o.vram_reserve_given) {
                             std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
                                                  "(below %lld MiB): when the card is this full the driver can page GPU memory "
                                                  "to system RAM, decode falls to a few tok/s and a window may never finish "
                                                  "(#2065). --vram-reserve-mib is set by hand here: raise it, or lower "
-                                                 "--max-context / --batch\n", (long long) vf, (long long) kVramSafeMib);
+                                                 "--max-context / --batch\n", (long long) vf, (long long) g_vram_safe_mib);
                         } else {
                             // the computed figure: the base this run needed (what it was short, rounded up to 64 MiB) is learned for the
                             // next start, which adds its computed terms on top; the figure printed is that base plus the terms this start has
                             const std::string rf = vram_reserve_path(o);
-                            const int64_t base_next = (g_vram_base_mib + (kVramSafeMib - vf) + 63) / 64 * 64;
+                            const int64_t base_next = (g_vram_base_mib + (g_vram_safe_mib - vf) + 63) / 64 * 64;
                             const int64_t reserve_next = base_next + (o.vram_reserve_mib - g_vram_base_mib);
                             if (!rf.empty()) {
                                 auto m = vram_reserve_read(rf);
@@ -14961,7 +14970,7 @@ int main(int argc, char** argv) {
                                                  "(below %lld MiB): when the card is this full the driver can page GPU memory "
                                                  "to system RAM, decode falls to a few tok/s and a window may never finish "
                                                  "(#2065). The next start reserves %lld MiB for this (computed from this run and "
-                                                 "saved in vram-reserve.json)\n", (long long) vf, (long long) kVramSafeMib,
+                                                 "saved in vram-reserve.json)\n", (long long) vf, (long long) g_vram_safe_mib,
                                          (long long) reserve_next);
                         }
                     }
