@@ -11794,9 +11794,9 @@ int main(int argc, char** argv) {
             // routes at or above the floor: neither copied nor computed, its weight dropped), with the rank taken from the floor instead of the fixed 7.
             // Needs the stand-ins (STRATA_ROUTE_RESIDENT): without them there is no floor and nothing changes.
             if (strata::core::rank_cutoff() > 0)
-                std::fprintf(stderr, "strata serve: STRATA_RANK_CUTOFF=%d: ranks %d-9 are not computed at all (resident or not): an expert every token of a window routes at rank %d or "
+                std::fprintf(stderr, "strata serve: STRATA_RANK_CUTOFF=%d: ranks %d-%d are not computed at all (resident or not): an expert every token of a window routes at rank %d or "
                                      "lower is skipped and its weight dropped (answers differ; the setting trades quality for speed)\n",
-                             strata::core::rank_cutoff(), strata::core::rank_cutoff(), strata::core::rank_cutoff());
+                             strata::core::rank_cutoff(), strata::core::rank_cutoff(), strata::core::model_last_rank(9), strata::core::rank_cutoff());
             if (strata::core::tail_weight() > 0.0f)
                 std::fprintf(stderr, "strata serve: STRATA_TAIL_WEIGHT=%.3f: a missed expert that every token of a window routes at the stand-ins' floor rank or lower with a router weight below %.3f is "
                                      "skipped (its weight dropped, no renormalisation; answers differ; the stand-ins come first; use with STRATA_TAIL_CPU=1 STRATA_ROUTE_TAIL_SKIP=0 to test it alone)\n",
@@ -11843,18 +11843,18 @@ int main(int argc, char** argv) {
                              g_layer_sens_path.empty() ? " (no table path: flat)" : "");
             }
             // the weight rule skips from the stand-ins' floor (STRATA_ROUTE_RESIDENT_RANKS), not from a fixed rank: the ranks below it - the edge rank included - are always computed
-            if (const int fr = strata::kernels::route_cfg_floor(); fr > 0 && fr < 10) strata::core::set_tail_weight_from(fr);
+            if (const int fr = strata::kernels::route_cfg_floor(); strata::core::rank_threshold(fr) > 0) strata::core::set_tail_weight_from(fr);
             const char* tc = std::getenv("STRATA_TAIL_CPU");
             if (tc != nullptr ? tc[0] == '0' : !all_experts_resident) {
                 const int floor_rank = strata::kernels::route_cfg_floor();
                 const bool tw_env = std::getenv("STRATA_TAIL_WEIGHT") != nullptr;   // the user named a value (0 = the weight rule off: the rank rule stays)
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env) strata::core::set_tail_weight(0.02f);   // the default: tau 0.02
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env) strata::core::set_tail_weight(0.02f);   // the default: tau 0.02
 
-                    if (const char* ea = std::getenv("STRATA_LAYER_EARN"); floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env && !g_layer_sens_path.empty() && ea != nullptr && ea[0] == '1') {
+                    if (const char* ea = std::getenv("STRATA_LAYER_EARN"); strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env && !g_layer_sens_path.empty() && ea != nullptr && ea[0] == '1') {
                         strata::core::layer_earn_set(true);   // start exact; the first table earns the skipping
                         std::fprintf(stderr, "strata serve: layer earn mode: every layer starts at threshold 0 (exact); the first table (%s) switches the thresholds on (opt-in STRATA_LAYER_EARN=1; the default starts flat at %.3f)\n", g_layer_sens_path.c_str(), (double) strata::core::tail_weight());
                     }
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env) {
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env) {
                     // SYSTEM-DRIVEN (the default): the engine decides which missed tail picks to skip.  It skips STRATA_LAYER_SHARE (default 0.5) of them, the lowest-weight ones, and spreads
                     // them over the layers by what the router's own weights say each layer can spare; the 0.02 setting plays no part.  STRATA_LAYER_LIVE=0 turns it off, and then
                     // STRATA_TAIL_WEIGHT (0.02) is a plain threshold on every layer.
@@ -11869,7 +11869,7 @@ int main(int argc, char** argv) {
                                      100.0 * share, (double) strata::core::tail_weight(), g_layer_sens_path.empty() ? "; no profile directory: not kept across restarts" : "; kept across restarts in layer-live.bin");
                     }
                 }
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && strata::core::tail_weight() > 0.0f) {
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && strata::core::tail_weight() > 0.0f) {
                     // The user chose the weight rule (STRATA_TAIL_WEIGHT=<tau>, e.g. 0.02, 0.05 or 0.10) and left STRATA_TAIL_CPU alone: the weight rule replaces the rank rule below.  A
                     // missed expert that no stand-in took is skipped only when every pick of the window weighs under tau; heavier ones are computed.  (The 23 Nov measurements of this rule were of the rank behaviour: the routing weights were not yet copied to the host, so every weight read 0; fixed 24 Nov, see docs/HOTROD-DETAILS.md.)
                     // so 0.02, the mildest, is the default and the user edits it.  STRATA_TAIL_WEIGHT=0 or STRATA_TAIL_CPU=0 asks for the rank rule, STRATA_TAIL_CPU=1 for neither.
@@ -11877,16 +11877,16 @@ int main(int argc, char** argv) {
                     if (const char* tr = std::getenv("STRATA_TAIL_READ"); tr != nullptr && tr[0] == '0') strata::core::set_tail_read_skip(true);
                     std::fprintf(stderr, "strata serve: STRATA_TAIL_WEIGHT=%.3f replaces the rank rule: a missed expert that no stand-in took is skipped only when every token of a window "
                                          "routes it at rank %d or lower (the stand-ins' floor) with a router weight below %.3f (its weight dropped, answers differ slightly); STRATA_TAIL_CPU=0 uses the rank rule "
-                                         "(ranks %d-9) instead, STRATA_TAIL_CPU=1 neither\n", (double) strata::core::tail_weight(), floor_rank, (double) strata::core::tail_weight(), floor_rank);
-                } else if (floor_rank > 0 && floor_rank < 10) {
+                                         "(ranks %d-%d) instead, STRATA_TAIL_CPU=1 neither\n", (double) strata::core::tail_weight(), floor_rank, (double) strata::core::tail_weight(), floor_rank, strata::core::model_last_rank(9));
+                } else if (strata::core::rank_threshold(floor_rank) > 0) {
                     strata::core::set_tail_skip_rank(floor_rank);
                     if (const char* tr = std::getenv("STRATA_TAIL_READ"); tr != nullptr && tr[0] == '0') {
                         strata::core::set_tail_read_skip(true);   // the read-ahead leaves the tail guesses unread
-                        std::fprintf(stderr, "strata serve: STRATA_TAIL_READ=0: the read-ahead does not pull rank %d-9 guesses into RAM\n", floor_rank);
+                        std::fprintf(stderr, "strata serve: STRATA_TAIL_READ=0: the read-ahead does not pull rank %d-%d guesses into RAM\n", floor_rank, strata::core::model_last_rank(9));
                     }
-                    std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0%s: ranks %d-9 are never computed by the CPU or read over PCIe - a missed expert that every "
+                    std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0%s: ranks %d-%d are never computed by the CPU or read over PCIe - a missed expert that every "
                                          "token of a window routes at rank %d or lower is skipped (the stand-ins' floor; answers differ slightly); STRATA_TAIL_CPU=1 turns it off\n",
-                                 tc == nullptr ? " (default)" : "", floor_rank, floor_rank);
+                                 tc == nullptr ? " (default)" : "", floor_rank, strata::core::model_last_rank(9), floor_rank);
                 } else if (tc != nullptr)
                     std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0 has no effect: it needs the stand-ins (STRATA_ROUTE_RESIDENT), whose floor it takes\n");
             }
@@ -15530,7 +15530,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "tail_weight") req_tail_weight = std::clamp((double) fv, 0.0, 0.99);
-                    else if (key == "tail_skip") req_tail_skip = std::clamp((int) std::lround(fv), 0, 9);
+                    else if (key == "tail_skip") req_tail_skip = std::clamp((int) std::lround(fv), 0, strata::core::model_last_rank(9));
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
