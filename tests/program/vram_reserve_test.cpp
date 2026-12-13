@@ -44,7 +44,7 @@ int main() {
         CHECK(reserve_mib(t, kSafe) == 700);
     }
 
-    // the example of the bug: the last run used 700 MiB, its lowest free was 208 MiB, the safe line is 512 MiB -> 1004 MiB
+    // the example of the bug: the last run used 700 MiB, its lowest free was 208 MiB, the safe line is 512 MiB -> 1004 MiB, rounded up to the 64 MiB step: 1024 MiB
     // (no separate overhead or margin: the measurement already holds every allocation made after the cache)
     {
         Terms t;
@@ -54,9 +54,9 @@ int main() {
         t.windows_prev = 6;
         t.window_bytes = 16 * kMiB;
         CHECK(closed_loop(t));
-        CHECK(loop_base_mib(t, kSafe) == 1004);
+        CHECK(loop_base_mib(t, kSafe) == 1024);
         CHECK(window_mib(t) == 0);   // the same windows as the last run: already in its reserve
-        CHECK(reserve_mib(t, kSafe) == 1004);
+        CHECK(reserve_mib(t, kSafe) == 1024);
     }
 
     // the closed loop's floor: a lowest free far above the safe line cannot take the reserve below the default
@@ -87,7 +87,7 @@ int main() {
         t.windows_prev = 4;
         t.window_bytes = 10 * kMiB;
         CHECK(window_mib(t) == 20);
-        CHECK(reserve_mib(t, kSafe) == 1004 + 20);
+        CHECK(reserve_mib(t, kSafe) == 1024 + 20);
     }
 
     // fewer window graphs than the last run captured add nothing (the reserve it ended with already holds them)
@@ -99,7 +99,7 @@ int main() {
         t.windows_prev = 4;
         t.window_bytes = 10 * kMiB;
         CHECK(window_mib(t) == 0);
-        CHECK(reserve_mib(t, kSafe) == 1004);
+        CHECK(reserve_mib(t, kSafe) == 1024);
     }
 
     // the window cost is in bytes: a capture of one MiB + 1 KiB prices 2 MiB for one window (rounded up to whole MiB)
@@ -111,24 +111,24 @@ int main() {
         t.windows_prev = 0;
         t.window_bytes = kMiB + 1024;
         CHECK(window_mib(t) == 2);
-        CHECK(reserve_mib(t, kSafe) == 1004 + 2);
+        CHECK(reserve_mib(t, kSafe) == 1024 + 2);
     }
 
     // a new context seeded from a closed-loop run: the seed holds the base without the window graphs that run captured
-    // (4 x 14 MiB = 56): 1004 - 56 = 948, and never below the default
+    // (4 x 14 MiB = 56): 1024 (1004 rounded up to the step) - 56 = 968, and never below the default
     {
         Terms t;
         t.used_mib = 700;
         t.min_free_mib = 208;
         t.windows = 4;
         t.windows_prev = 4;
-        CHECK(seed_base_mib(t, kSafe) == 948);
+        CHECK(seed_base_mib(t, kSafe) == 968);
         Terms low;
         low.default_mib = kFloorMib;
         low.used_mib = 700;
-        low.min_free_mib = 500;   // loop base 712, less 56 -> 656, never below 700
+        low.min_free_mib = 500;   // loop base 712 rounded up to 768, less 56 -> 712, above the 700 floor
         low.windows_prev = 4;
-        CHECK(seed_base_mib(low, kSafe) == 700);
+        CHECK(seed_base_mib(low, kSafe) == 712);
     }
 
     // the base: the learned value wins but never goes below the default (a Windows floor of 2560 stays)
