@@ -70,6 +70,11 @@ ROWS = [
     ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
+    ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "toggle", False,
+     "The prompt's DeltaNet (GDN) recurrence runs as a chunked scan, in FP32, for prompts of 128 tokens and more. It covers "
+     "Qwen3.8-Flash-Next and Qwen4-35B-A3B; another model's shape, and a card the scan does not fit, take the generic kernels. "
+     "Same math as the generic kernels, another order of the sums (last bits differ). Off (default): the generic kernels.",
+     env_on_off()),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
