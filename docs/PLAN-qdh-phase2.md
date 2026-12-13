@@ -72,6 +72,10 @@ Nothing here runs on 8095 without the owner's go.*
    predicted a few layers ahead and read ahead - a read that has not landed gets weight 0, a window never waits; no host call
    inside a window; ~70% of the path reuses existing code, ~1,500 new lines.
 
+> **How each step is done, the inventory of existing code, what is weak in it, the first results and the agents' briefs:**
+> [METHOD-qdh-phase2.md](METHOD-qdh-phase2.md). The pair 35B + QFN is the practice run; the target host is Qwen4 Air.
+> The stand-in machinery is the framework: every Phase 2 part is a new use of one of its parts (METHOD §0c).
+
 ## 3a. What the engine already has (code review, 14 Dec)
 
 Read in `src/core/expert_source.cpp`, `src/kernels/cuda/native_router.cu`, `src/core/verify.cpp`,

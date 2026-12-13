@@ -71,6 +71,9 @@ Consequence for the code: the donor row of M4/M5 is a **new outcome of the stand
 recorded (the per-row replaced-pick list, the sample taps, the counters), so every learner above sees it without a
 second set of learners. The same parts are what a later host (Air) and any other source of substitutes will reuse.
 
+The one part of this table that is new code and not reuse: the pair fit works today only between two experts of the
+same width (a stand-in and the expert it replaces, both the host's). A map between two widths is the extension.
+
 ## 0b. "Mostly there" is not "good": what is weak in the existing pieces (owner, 14 Dec)
 
 Existing is the starting point, not the standard. Each weakness below is work on the existing piece (same file, same
@@ -78,9 +81,9 @@ switch, same saved format), never a parallel mechanism. Order = how much Phase 2
 
 | # | Existing piece | What is not ideal | Fix on the piece itself | Step |
 | --- | --- | --- | --- | --- |
-| W1 | Harm learners (budget search, mask learner, pair fit) | all three learn only through the flip re-check, which costs 10-15% of decode, so in serving they are off: today nothing measures real harm | feed them from windows that cost nothing: the shadow queue's idle-time evaluation (exists for the pair fit) extended to the mask learner's harm, and recorded windows replayed while idle | M7 |
+| W1 | Harm learners (budget search, mask learner, pair fit) | all three learn only through the flip re-check, so in serving they are off: today nothing measures real harm. The cost is disputed in the docs: this plan said 10-15% (small setup), FEATURES-qwen.md measured re-check on 31-34 vs off 42-44 tok/s (22-27%); the dominant term is the exact successor's expert reads | no CPU-only signal exists (the exact answer needs a full-model pass). Design from the code (`docs/qdh-proposals/harm_idle_notes.md`, branch `qdh-harm-idle`): one teacher-forced exact pass of a finished request while no request is in flight, feeding the existing settle functions and tables; if the GPU is never idle, only the gated re-check gives the signal | M7 |
 | W2 | Live layer thresholds | the total is solved exactly, but what is allocated is a proxy (the weakest picks' router weight), not the measured cost | the measured table (M3) as the shape, kept fresh by the idle job that already exists | M3 |
-| W3 | The fixed 5% mask in the Qwen4 serving config | it masks "the least-used" experts of a profile that is the empty one, so the masked 12 per layer are not chosen by use (to verify: which experts it masks) | seed the mask from the learned scores (`profile-learned.bin.scores`), or switch it off until W1 gives it harm | before M7 |
+| W3 | The fixed 5% mask in the Qwen4 serving config | **confirmed 14 Dec:** the mask is built from the order of the profile file before the learned scores are read; with the fixed-order profile it masks experts 244-255 in every one of the 40 layers. Installs made by setup use profiles ranked by use and were not hit | written on branch `mask-by-use` (off `qwen4-load`, 213977d5d, not built yet): rank by the learned scores, else the saved learned profile, else the profile in use if it carries use, else mask nothing and say so in the log | before M7 |
 | W4 | Stand-in budget | fixed at the last learned value (0.100); the search that set it is off for the same reason as W1 | as W1 | M7 |
 | W5 | Tools locked to QFN sizes (`subfit_fit.cpp`, `make_profile*.py`, `layer_budget_profile.py`, `trace_reader.py`'s default width) | they do not run on the 35B at all | sizes from the file header or the GGUF, as `layer_table.py` now does | with the step that needs each |
 | W6 | The per-pick rule | two outcomes only (stand-in or exact); the early margin is computed in the kernel and thrown away | the third outcome and a filled margin array are M6 itself | M6 |
@@ -153,6 +156,12 @@ W = np.linalg.solve(G + lam * (np.trace(G) / d) * np.eye(d), C)      # predict: 
 ```
 
 Rows are paired by token content (the two chat templates shift positions), per request, by longest common runs of ids.
+
+*First real run (14 Dec, 8 prompts, 17,339 paired tokens, every token id equal on both sides):* best pair host
+layer 0 <-> donor layer 0, held-out R² 0.49 / 0.47 (cosine 0.86), null below zero; the other refined pairs 0.23-0.35.
+The 128-dimension coarse fit of the same pair scored 0.74: the full-width ridge overfits 8,300 training rows. Next on
+this step (agent, branch `qdh-probe`): a reduced-rank fit chosen on the validation rows, one refined pair for every host
+layer, and a measurement of what limits the fit (rows, rank or the pairing).
 
 *Bar:* held-out R² in both directions ≥ 0.5 on a clear best partner per host layer, null (shuffled targets) < 0.05.
 *If it fails:* fit on the 4-stream input instead of the mixed row, or pair by expert output instead of expert input
@@ -290,6 +299,19 @@ runner; the 80-question discovery set (built, answers computed by program, not y
    the setting. Long thinking is reported as a red flag; degeneration and degradation are reported apart.
 3. Speed on the usual four prompts against the measured defaults; one leg per setting.
 
+*First runs (14 Dec, answers read by hand).*
+- **Host alone (35B, serving config), 80 questions, 8 minutes:** 78 right; 1 ran out of tokens while thinking (the 100th
+  decimal digit of 355/113, about 8,000 characters of thinking); 1 is a faulty question (the bakery item reads two ways,
+  34 or 100) and is dropped. All 14 long-passage items (to about 20K tokens) right. The set is too easy to separate the
+  two models: harder items are needed before it can score a hybrid.
+- **Donor alone (QFN, serving config), stopped at 17 of 80:** 14 right, the faulty item, and two damaged answers - a
+  loop (d013: 6,000 tokens, 4,472 of 4,539 drafts accepted, no answer; the 35B answered it with 424 characters of
+  thinking) and a dropped letter (d008: `ANSER: 120`). A four-answer check leg had passed this build: four short
+  prompts do not catch a fault of about one in ten. Being tested: the stand-in weight limit 0.099 on QFN (switched off
+  on 13 Dec for speed), against the same questions as served, on the same binary.
+- Lesson for this step: the check leg for any change is the panel (or a fixed slice of it), read by hand, not four
+  prompts.
+
 ---
 
 ## 3. Agents
@@ -305,6 +327,11 @@ Each runs on the small model at medium effort, in its own worktree off `living-m
 | trigger | M6 | `Strata-qdh-trig` / `qdh-trigger` | the per-row weight written on the device from the existing risk; counters in the request line | share within budget; fires more on QFN-win items |
 | gain | M7 | `Strata-qdh-gain` / `qdh-gain` | the offline gain table from the subfit sample file and `row_ref` | agreement with M8 on which layers help |
 | panel | M8 | job temp `qdh_panel/` | the two runs' results and the first-pass comparison for the owner to read | read by hand |
+
+State on 14 Dec: layer-table done and merged (tables for both models written); row-prompt written, reviewed by
+reading, not built; probe and row-decode (with the trigger) running; the tools locked to QFN's sizes are unlocked on
+`qdh-unlock-tools` (41 tests pass, one C++ tool not yet compiled); the mask fix is on `mask-by-use`, waiting for its
+build and leg.
 
 Order and dependencies: M1 → M2 → M4 → M5 → M6, with M3 and the panel's two single-model runs in parallel; M7 needs
 M4's reference arithmetic and a sample file; M8's hybrid run needs M5.
