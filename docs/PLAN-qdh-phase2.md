@@ -203,6 +203,44 @@ the same experts back. Giving the router a memory of where it has been breaks th
 itself, needs no donor, and holds for a host that fits in memory and uses no stand-ins. The other three rows make use of
 it. All four are learned parts in the end (§3c level 3); a hand-set version of each is how it is tested first.
 
+## 3e. What the router must know (owner, 14 Dec) and the record of what was tried
+
+**The requirement, in the owner's words.** Tokens may repeat; an idea that has already been thought should not. The router
+should know that *this direction or thought has already been taken*, and should have *a record of progress*. How is
+open. Two things are ruled out as the mechanism: a mechanical controller with thresholds and hand-set actions, and a
+reference table compared by likeness (the n-gram table of the owner's notes is a reference, not a history of the reply).
+The understanding has to come from the model's own state.
+
+**Record of what was measured, in order (every recording is under `/mnt/nvme/strata-data/qdh/loop/`).**
+
+| # | Question | Result | Kept? |
+| --- | --- | --- | --- |
+| 1 | Does the route (expert picks) repeat in a loop? | only at the first and last layers; the full route never repeats (§3c note) | as a fact; not a signal |
+| 2 | Does the route turn periodic before the text? | no, together with it (200-row resolution) | no early warning |
+| 3 | Is a loop tied to the question? | no: 3 runs of 6 on identical settings; the engine is not repeatable run to run at temperature 0 | a fact about the engine |
+| 4 | Does a learned state help the router predict its own picks? | already known (`docs/PREDICTOR-EXPERIMENTS.md`): the look-ahead learner is self-prediction; history adds 0-5 points. Re-measured on the 35B: the pick record adds about +0.01 over the hidden state | self-prediction alone gives the router no reason to act |
+| 5 | Likeness of the current state to earlier states (cosine, middle layers) | QFN loop: 0.65-0.72 before, 0.84-0.99 inside. But on the 35B's long division (honest step-by-step work, no loop) it is highest during the real work (up to 62% of tokens have a near twin) and lower in the true re-check (18-30%) | **rejected as a mechanism**: it sees the shape of a step, not whether its content was done before |
+| 6 | Direction, first tries: straightness of the state's path; movement of block averages (layer inputs only) | no clean separation in the loop | rejected in this form; the layer input changes too much token to token |
+
+**The two test cases.** (a) QFN, panel question d013 without the weight limit: a token loop (`t=-0?` repeated) - `qfn_d013_try3.rtr`.
+(b) The 35B, question d018 (the 100th decimal digit of 355/113): long division step by step, a change of approach, then a
+re-check of steps already done, cut off at 6,000 tokens with no answer and no token loop - `q4_longthink.rtr`. Case (b)
+holds real progress and a true revisit side by side, so it is the test for any candidate.
+
+**Candidates still open, in the order they are tested.**
+1. *Where attention looks.* To redo a thought the model has to look back at where it was written; advancing, it looks at
+   what it just wrote and at the prompt. Its attention layers (one in four) do that lookup into the K/V cache by
+   content. A small summary per token - how far back, how sharply - would be the model's own knowledge that a thought
+   was taken, with no table of ours. Not recorded by anything today: a measuring tap is being written (opt-in).
+2. *The recurrent layers' own update* (three layers in four carry a running state; its change per token is the model's
+   own movement). Needs a tap too.
+3. *A record of progress:* what in the state advances monotonically while real work is done (in case (b): the step
+   number and the remainder move on in the division and go back in the re-check). Whether such a quantity can be read
+   without knowing the task is not known.
+
+**What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
+outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
+
 ## 4. Steps, each with a stop/go bar
 
 | # | Step | Needs | Go when |
