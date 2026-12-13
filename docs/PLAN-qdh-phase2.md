@@ -104,6 +104,22 @@ Three consequences for Phase 2:
   objective and has never been built for Qwen4. Making the table for both models from the recordings already taken is
   cheap, may improve today's serving on its own, and gives the per-layer numbers the escalation budget needs.
 
+## 3b. The recordings the engine already makes (owner, 14 Dec: nothing here is written again)
+
+| Need | Already in the engine | Note |
+| --- | --- | --- |
+| Router input and picks per layer | `STRATA_ROUTER_TRACE` (+ `_PREFILL=1`): rows of the model's own width; `STRATA_LAYER_CAPTURE=1`: the same as small bounded segments while serving | the scores of every expert are x times the router matrix, so "top-32 scores" need no record of their own |
+| The layer table kept fresh | `serve/layer_maint.py`: while the server is idle, a low-priority job turns the live capture into `layer-sens.txt`, which the engine reloads | `tools/layer_table.py` assumed QFN's width; fixed for Qwen4 on `qdh-layer-table` |
+| A cold pick's input, true output and stand-in output | `STRATA_SUBFIT_LOG=1`: (x, y_s, y_e) per stand-in, keyed to the model; `STRATA_SUBFIT_SHADOW`: the stand-in on the exact input, computed in idle time | more than capture E recorded (it had no stand-in output) |
+| Harm per (layer, expert) | `STRATA_MASK=learn`: mask-learn-<model>.bin | rides on the flip re-check |
+| Use counts | the expert profile and its scores (`profile-learned.bin`) | on |
+| Conversation and kept-answer record | `serve/capture.py` (A, B), in this branch | the only part that was missing |
+
+So the capture D and E engine branches are **not merged**: `capture-d` duplicates the router trace, `capture-e` duplicates the
+subfit sample log. Both branches were removed from hotrod on 14 Dec (owner); the code remains in local worktrees. No offline harm-table tool is written either: the mask learner's own table is the
+harm table. What Phase 2 adds to these recordings is only what they cannot hold today: the QFN side (the mapped QFN expert's
+output on the same x, beside y_e and y_s in the subfit sample).
+
 ## 4. Steps, each with a stop/go bar
 
 | # | Step | Needs | Go when |
@@ -111,9 +127,9 @@ Three consequences for Phase 2:
 | 1 | **Correspondence:** record both models' MoE inputs on the same ~16K tokens (`STRATA_ROUTER_TRACE` + prefill records, our engine, one run per model), fit the maps (`tools/qdh/align.py`) | 2 engine runs (~4 GB + ~2.6 GB) | held-out R² both ways above the bar on enough layer pairs (proposed 0.5; null < 0.05) |
 | 2 | **Offline expert probe** (`tools/qdh/expert_probe.py`): mapped host input → QFN expert(s) → mapped back, vs the host's own MoE output; also with QFN's real input, to measure what the input map loses | step 1 | cosine and relative error clearly better than "no expert" (proposed top-1 cos ≥ 0.8) |
 | 3 | **Expert registry** (schema of QDH_COMPONENTS §4.1): both models' experts, roles host/donor, lifecycle states, deltas, stand-in pairs | — | self-tests pass |
-| 4a | **Layer table for both models** (`tools/layer_table.py` on the two recordings; row 3 of §3a) | recordings (done) | tables written; the per-layer order agrees with the live thresholds' at least at the extremes |
-| 4b | **Harm table offline:** per (layer, expert) harm from the recordings and cold-expert samples (capture E), in the mask learner's own format, so `STRATA_MASK=learn` starts from it without the re-check | capture E run | masked set from the table: answers exact on the check prompts, speed not lower |
-| 4c | **QFN rows in the table:** gain of each mapped QFN expert against the QFN reference, on one layer pair; greedy fill under one budget, checked against whole-model divergence | steps 1-2 | the escalation set lowers divergence from QFN on held-out tokens at equal cost |
+| 4a | **Layer table on Qwen4** with the existing tool and idle job (`tools/layer_table.py`, `serve/layer_maint.py`); the tool fixed to read the model's width | recordings (done) | a table for each model; the per-layer order agrees with the live thresholds' at least at the extremes |
+| 4b | **Harm from the existing learners at no serving cost:** the mask learner and the subfit sample log run on recorded or idle-time windows (the shadow queue's way), not on the serving path | step 5's build | the mask learner's table fills without the 10-15% re-check cost; masked set: answers exact, speed not lower |
+| 4c | **QFN rows:** the subfit sample gains the mapped QFN expert's output; gain of each QFN expert against the QFN reference on one layer pair; greedy fill under one budget, checked against whole-model divergence | steps 1-2, 5 | the escalation set lowers divergence from QFN on held-out tokens at equal cost |
 | 5 | **Engine milestone:** one layer pair, one fixed QFN expert, fixed map | build | weight 0 = bit-identical to the host alone; matches the offline reference; graphs replay; answers exact |
 | 6 | **Trigger** (per pick) on the milestone path | step 5 | escalation share and speed within budget; flips caught |
 | 7 | **Evaluation:** a panel where QFN beats the 35B (found by running both, kept on a held-out half); host alone vs QFN alone vs hybrid; drift probe vs the host; canary | steps 5-6 | answers changed wrong→right, none right→wrong; speed within the agreed loss |
@@ -126,8 +142,8 @@ Numeric bars marked "proposed" are set with the owner before the first run.
 - `qdh-phase2-q4` (today's code, pushed as `living-model`) — SPEC-qdh-phase2.md, align.py, expert_probe.py (self-tests pass).
 - Step 1 recordings (done 14 Dec, our engine, both models): `/mnt/nvme/strata-data/qdh/rec/qfn_prompts.rtr2` (17,619
   prompt tokens, rows 2560 wide) and `q4_prompts.rtr2` (17,384 tokens, rows 2048 wide); stand-ins, mask and learners off.
-- `capture-e` — cold-expert samples (input, output; stand-in id being added): feeds step 4. Engine test leg pending.
-- `capture-d` — router samples (top-32 scores): parked for the trigger and later phases.
+- `capture-e`, `capture-d` — removed from hotrod, not merged: they repeat what the subfit sample log and the router trace already record (§3b).
+- `qdh-layer-table` — the layer-table tool on Qwen4 (step 4a). `qdh-engine-m1` — the engine milestone (step 5).
 
 ## 6. Open decisions
 
