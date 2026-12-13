@@ -5396,7 +5396,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // STRATA_MTP_LA: in a learning window, the drafter's plain router on the source layer's input, then the learner's forward (once
                 // per window: this layer only, before the dists)
                 if (la_learn_win && (!loop_on || pass == 0) && l == mtp_src_ && mtp_gate_ != nullptr && strata::kernels::la_mtp_active()) {
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, mtp_gate_, strata::kernels::la_mtp_route(), 512, N, 512, n, s);
+                    // NE, the drafter's own expert count (512 on Qwen3.8; the look-ahead itself is refused for any other shape: la_mtp_load)
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, mtp_gate_, strata::kernels::la_mtp_route(), NE, N, NE, n, s);
                     strata::kernels::la_mtp_forward(mixed_ + tb * N, n, s);
                 }
                 // dist 4 (STRATA_LA_LEARN=1 only, after dists 1 and 2: the nearest deadline first in the warm loop); without the learner, dists 1 and 2

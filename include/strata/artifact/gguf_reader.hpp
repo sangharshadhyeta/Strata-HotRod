@@ -815,21 +815,10 @@ inline std::string check_architecture(const GgufFile& f) {
 inline std::string check_engine_architecture(const GgufFile& g) {
     std::string err = check_architecture(g);
     if (!err.empty()) return err;
-    // The guard accepts every supported geometry, but the compiled kernels take the Qwen3.8 shape only (their
-    // static_asserts are against kCompiledGeometry).  A file of another supported shape is refused here by name until
-    // the kernels take their shape at run time; this is the one place the engine's loaders ask, so it covers them all.
-    if (model_family(g) == ModelFamily::Qwen4Exp) {
-        core::ModelGeometry sg;
-        const std::string gerr = read_geometry(g, sg);
-        if (!gerr.empty()) return gerr;
-        const core::GeometryMatch gm = core::match_supported_geometry(sg);
-        // STRATA_QWEN4_EXPERIMENTAL=1 loads the Qwen4 shape anyway (kernels are made parametric piece by piece; not a supported mode)
-        const char* q4x = std::getenv("STRATA_QWEN4_EXPERIMENTAL");
-        if (gm.ok && gm.id != core::GeometryId::Qwen38FlashNext && !(q4x && q4x[0] == '1'))
-            return std::string(core::supported_geometry_name(gm.id)) + " is supported by the guard, but this build's "
-                   "kernels run the compiled shape (" + core::supported_geometry_name(core::GeometryId::Qwen38FlashNext) +
-                   ") only: they are not parametric yet";
-    }
+    // The geometry is read and checked against the supported shapes (geometry_unsupported, above).  Whether the kernels
+    // reached by a run support that shape is decided at start-up by the engine's shape check (generate.cpp,
+    // kernel_shape_refusal), which names the kernel; no family or model name is refused here.
+    if (model_family(g) == ModelFamily::Qwen4Exp) return {};   // read and checked by check_architecture above
     return model_family_not_supported(model_family(g));
 }
 

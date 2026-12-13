@@ -326,6 +326,9 @@ STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
 
 /// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset, or the About-page settings).  Any value other than 1..8 is refused by loop_type_check.
 int loop_type();
+/// True when the loop's pick records (verify.cpp's lp_orig_ / lp_reuse_ tables, prefill's standin_route records) are laid out
+/// for this top-k: ten picks a token.  The loop refuses any other k at start-up.
+inline bool loop_records_k_supported(int64_t k) { return k == 10; }
 /// The loop type the prompt path runs: STRATA_PREFILL_LOOP_TYPE (read once), else loop_type().  Decode always uses loop_type().
 int prefill_loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).

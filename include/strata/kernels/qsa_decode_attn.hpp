@@ -42,6 +42,11 @@ struct QsaAttnPoolsRows {
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
+/// True when the QSA attention kernels (decode and prompt) have an instance for this shape: head_dim 256 and 8 or 12
+/// query heads per KV head (Qwen4-35B-A3B, Qwen3.8).  The entry points pick the same instance from QsaShapes and refuse
+/// any other shape.
+bool qsa_attn_shape_supported(int64_t head_dim, int64_t n_head, int64_t n_head_kv);
+
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 

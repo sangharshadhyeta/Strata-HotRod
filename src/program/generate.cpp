@@ -60,6 +60,10 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/prefill/kernels.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -3097,6 +3101,42 @@ static void loop_cap_shrink(const std::string& what, int64_t deficit_b) {
     (void) start_fallback_restart("the loop's cap is too high for this card", -1, false, -1, cap);   // returns only when no restart can be made
 }
 
+// The start-up shape check.  Every shape-dependent kernel this run can reach must have an instance for the model's geometry;
+// each one answers from its own compiled instances (the *_shape_supported predicates, or fused_gr_supported / route_k_supported
+// / ple_shape_supported), so support is decided by the shape alone.  Returns "" when all of them support it, else the first
+// that does not, named, and the run is refused before anything is loaded.  Kernels that a switch reaches and that fall back to
+// the generic path for another shape are not refusals (their notes are printed where the switch is read).
+static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, int64_t k, bool remote_expert_opt, bool loop_on) {
+    using namespace strata::kernels;
+    const auto refuse = [](const std::string& kernel, const std::string& shape) {
+        return kernel + " has no instance for " + shape;
+    };
+    const std::string attn = "head_dim " + std::to_string(g.head_dim) + " and " + std::to_string(g.n_head) + " query / " +
+                             std::to_string(g.n_head_kv) + " KV heads";
+    if (!qsa_attn_shape_supported(g.head_dim, g.n_head, g.n_head_kv))
+        return refuse("the QSA attention kernels (qsa_decode_attn.cu, qsa_prompt_attn.cu)", attn);
+    const std::string idx = "an indexer of key width " + std::to_string(g.idx_key_dim) + ", " + std::to_string(g.idx_q_heads) +
+                            " heads, pooling block " + std::to_string(g.idx_block) + " and rotary " + std::to_string(g.n_rot);
+    if (!qsa_select_shape_supported(g.idx_key_dim, g.idx_q_heads, g.idx_block)) return refuse("qsa_select.cu", idx);
+    if (!native_qsa_score_shape_supported(g.idx_key_dim, g.idx_q_heads, g.idx_block)) return refuse("native_qsa_score.cu", idx);
+    if (!native_qsa_indexer_shape_supported(g.idx_key_dim, g.idx_block, g.n_rot)) return refuse("native_qsa_indexer.cu", idx);
+    const std::string res = "a residual of " + std::to_string(g.n_embd) + " with " + std::to_string(g.hc) + " streams and hc_lr " +
+                            std::to_string(g.hc_lr);
+    if (!fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) return refuse("the fused residual read (fused_gr.cu)", res);
+    if (!ple_shape_supported((int) g.n_embd, (int) g.hc)) return refuse("the PLE kernels (ple.cu, native_ple_postops.cu)", res);
+    const std::string moe = std::to_string(g.n_expert) + " experts and top-" + std::to_string(k);
+    if (!route_k_supported((int) k) || g.n_expert < 1 || g.n_expert > strata::core::kBuildMaxExperts)
+        return refuse("the route kernels (native_router.cu)", moe);
+    if (!gdn_state_shape_supported(g.ssm_state_size))
+        return refuse("the GDN kernels (native_gdn.cu, fused_gdn.cu, verify_kernels.cu)",
+                      "a state size of " + std::to_string(g.ssm_state_size));
+    if (remote_expert_opt && !strata::core::remote_expert_opt_shape_supported(g.n_embd, k))
+        return refuse("--remote-expert-opt (remote_expert_opt.cu)", res + " and top-" + std::to_string(k));
+    if (loop_on && !loop_records_k_supported(k))
+        return refuse("--loop-adapter (the loop's pick records, ten a token in verify.cpp)", "top-" + std::to_string(k));
+    return {};
+}
+
 int main(int argc, char** argv) {
     g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
@@ -4612,27 +4652,27 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
-                // The guard accepts a supported geometry; the compiled kernels (static_asserts against
-                // kCompiledGeometry) still take the Qwen3.8 shape only, so a Qwen4 file is refused HERE, by name,
-                // rather than run on kernels built for another shape.  Remove this when the kernels take their
-                // shape at run time (the kernels' agent's list); until then Qwen4 is guard-only.
-                const strata::core::GeometryMatch gm = strata::core::match_supported_geometry(g);
-                const char* q4x_env = std::getenv("STRATA_QWEN4_EXPERIMENTAL");   // =1: run the Qwen4 shape anyway (experimental)
-                if (gm.ok && gm.id != strata::core::GeometryId::Qwen38FlashNext && !(q4x_env && q4x_env[0] == '1')) {
-                    std::fprintf(stderr,
-                                 "strata generate: %s is %s; this build's kernels run the compiled shape (%s) only.\n"
-                                 "  Still Qwen3.8-only (not parametric yet, see the kernel and layout reports):\n"
-                                 "    - attention: qsa_decode_attn / qsa_prompt_attn (G = heads per KV pair: 12 vs 8)\n"
-                                 "    - fused GR residual: fused_gr.cu (N 2560 vs 2048, LR 320 vs 256, Q8_KC 640, NB 80)\n"
-                                 "    - PLE kernels: ple.cu / native_ple_postops.cu (the 2560 pins; the table reader takes 128)\n"
-                                 "    - MoE and router: native_moe.cu K loop of 10, native_router.cu 512-expert scan\n"
-                                 "    - GDN fused tensors (attn_qkv_gate, ssm_beta_alpha) and hc_*_inject layout\n"
-                                 "    - the nextn/MTP block is skipped; the trunk is %lld layers\n",
-                                 o.native_preset.c_str(), strata::core::supported_geometry_name(gm.id),
-                                 strata::core::supported_geometry_name(strata::core::GeometryId::Qwen38FlashNext),
-                                 (long long) g.n_layers);
-                    return 1;
+                // The start-up shape check: no model-name or arch-name test.  The kernels this run reaches decide by the
+                // shape (kernel_shape_refusal); a refusal names the kernel.  The switches that fall back to the generic
+                // path for another shape are noted here, once, before the run starts.
+                if (std::getenv("STRATA_QWEN4_EXPERIMENTAL") != nullptr)
+                    std::fprintf(stderr, "strata generate: STRATA_QWEN4_EXPERIMENTAL is ignored: the kernels' shape check decides\n");
+                {
+                    const std::string refusal = kernel_shape_refusal(g, K, o.remote_expert_opt, !o.loop_adapter.empty());
+                    if (!refusal.empty()) {
+                        std::fprintf(stderr, "strata generate: %s: %s; this build cannot run this model's shape with it\n",
+                                     o.native_preset.c_str(), refusal.c_str());
+                        return 1;
+                    }
                 }
+                if (const char* u = std::getenv("STRATA_HC_UPMIX"); u != nullptr && u[0] == '1' &&
+                                                                    !strata::prefill::gr_upmix_shape_supported(g.n_embd, g.hc_lr))
+                    std::fprintf(stderr, "strata generate: STRATA_HC_UPMIX=1 is for the Qwen3.8 residual shape: this model's "
+                                         "up projection runs unfused\n");
+                if (const char* c = std::getenv("STRATA_GDN_CHUNKED"); c != nullptr && std::atoi(c) != 0 &&
+                                                                       !strata::prefill::gdn_chunked_shape_supported(g.ssm_v_heads, g.ssm_conv_channels))
+                    std::fprintf(stderr, "strata generate: STRATA_GDN_CHUNKED is for the Qwen3.8 GDN shape: this model's "
+                                         "recurrence runs the generic kernels\n");
                 // a Qwen4 file carries its nextn (MTP) block as blk.<n_layers>; the pack leaves it out, so the dense walk stops at the trunk
                 if (g.family == strata::ModelFamily::Qwen4Exp) strata::core::NativeDense::set_trunk_layers((int) g.n_layers);
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";

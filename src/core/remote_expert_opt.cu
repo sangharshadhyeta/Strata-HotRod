@@ -204,4 +204,5 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     }
     return true;
 }
+bool remote_expert_opt_shape_supported(int64_t n_embd, int64_t k) { return n_embd == H && k == K; }
 } // namespace strata::core

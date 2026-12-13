@@ -38,6 +38,12 @@ inline constexpr int kPleEmbdQwen4 = 2048;
 inline bool ple_geometry_supported(int n_embd) {
     return n_embd == kPleEmbdQwen38 || n_embd == kPleEmbdQwen4;
 }
+/// The hyper-connection count the PLE kernels are built for: four streams (ngram.hpp's NG_HC; native_ple_postops.cu's H).
+inline constexpr int kPleHc = 4;
+/// True when the PLE block runs at this (n_embd, hc): both supported widths with the four streams.
+inline bool ple_shape_supported(int n_embd, int hc) {
+    return ple_geometry_supported(n_embd) && hc == kPleHc;
+}
 
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
 /// Configure before session capture; captured graphs retain their selected projection kernels.

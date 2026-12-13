@@ -213,4 +213,8 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
     const auto error=cudaGetLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
 }
+// The score kernel's pins: key width, query heads and pooling block (D, HEADS, R above).
+bool native_qsa_score_shape_supported(int64_t idx_key_dim, int64_t idx_q_heads, int64_t idx_block) {
+    return idx_key_dim == D && idx_q_heads == HEADS && idx_block == R;
+}
 } // namespace strata::kernels

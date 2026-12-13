@@ -2524,6 +2524,8 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
                                                                             mixed_h, mixed16_lo, (int) n_e);
     check("gr_mix_r");
 }
+// The residual width and hc_lr the fused up projection's tiles are compiled for (gr_upmix refuses any other pair).
+bool gr_upmix_shape_supported(int64_t n_e, int64_t lr) { return n_e == N && lr == LR; }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, int64_t n_e) {
     // the up projection's shared tiles are sized for Qwen3.8's residual width (2560) and hc_lr (320): other geometries refuse
@@ -2594,6 +2596,8 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream, int64_t n_e
     check("gr_broadcast");
 }
 static bool gdn_is_qwen38(int64_t hv, int64_t conv_ch) { return hv == HV && conv_ch == C; }
+// The shapes the chunked GDN recurrence (STRATA_GDN_CHUNKED) is compiled for: the value heads and the conv channels.
+bool gdn_chunked_shape_supported(int64_t hv, int64_t conv_ch) { return gdn_is_qwen38(hv, conv_ch); }
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream,
                int64_t hv) {
     gdn_gates_kernel<<<blocks_for(T * hv), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T, (int) hv);
@@ -2633,8 +2637,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
         // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
         // a shorter chunk or another part takes the kernels below)
         static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        if (chunked && !serial) {
-            if (!q38) refuse_qwen38("gdn_rec_wmma", hv, HV);
+        // Qwen3.8's shape only: another shape takes the generic recurrence below (no exit mid-request; the start-up gate names it)
+        if (chunked && !serial && q38) {
             if (gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t) stream, ld16)) {
                 check("gdn_recurrence (chunked, WMMA)");
                 return;
@@ -2697,8 +2701,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
         // STRATA_GDN_CHUNKED=1 (opt-in): the recurrence in chunks for prompt chunks of kGdnChunkedMin+ tokens (other
         // bits; a shorter chunk, a card it does not fit or a failed scratch allocation takes the kernels below)
         static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        if (chunked && T >= kGdnChunkedMin && !q38) refuse_qwen38("gdn_rec_chunked", hv, HV);
-        if (chunked && T >= kGdnChunkedMin && gdn_rec_chunked(state, h, gate, beta, y, T, (cudaStream_t) stream) == cudaSuccess) {
+        // Qwen3.8's shape only (the chunked kernel's strides are compiled in): another shape takes the kernels below
+        if (chunked && T >= kGdnChunkedMin && q38 && gdn_rec_chunked(state, h, gate, beta, y, T, (cudaStream_t) stream) == cudaSuccess) {
         } else if (pipe && kh_geom && gdn_keyhead_ok(vpk)) {   // the value heads of a key head in one thread (same bits)
             if (vpk == 2)
                 gdn_rec_kh_kernel<2><<<HK * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T,
@@ -2727,7 +2731,14 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_variant(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, hv,
+    // the AMD quad recurrence is written for Qwen3.8's shape: another shape takes the generic recurrence (variant 0), with a note once
+    static bool said = false;
+    const bool quad_ok = gdn_is_qwen38(hv, conv_ch);
+    if (head && !serial && !quad_ok && !said) {
+        said = true;
+        std::fprintf(stderr, "prefill: STRATA_GDN_HEAD is for the Qwen3.8 GDN shape; this model's recurrence runs the generic kernels\n");
+    }
+    gdn_recurrence_variant(head && !serial && quad_ok ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, hv,
                            conv_ch);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t k) {
@@ -2744,8 +2755,10 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
                    int32_t* pre, void* stream, const StandinRule& rule, const StandinRule& rule_norec,
                    const strata::kernels::LoopPick* lp, const strata::kernels::LoopPick* lp_norec, int64_t k) {
     if (k < 1 || k > kStandinKMax) refuse_qwen38("standin_route (experts a token: 1..32)", k, 10);
-    // the loop tables (LoopPick::orig, sub) are laid out ten a token: a loop on another K is refused
-    if ((lp != nullptr || lp_norec != nullptr) && k != 10) refuse_qwen38("standin_route with a loop table", k, 10);
+    // the loop tables (LoopPick::orig, sub) are laid out ten a token: a loop on another K is refused.  A call without a
+    // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
+    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && k != 10)
+        refuse_qwen38("standin_route with a loop table", k, 10);
     const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
     // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read
     const strata::kernels::LoopPick twin = lp_norec != nullptr ? *lp_norec : strata::kernels::LoopPick{};

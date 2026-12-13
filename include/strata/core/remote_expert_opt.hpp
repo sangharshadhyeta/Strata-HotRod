@@ -50,4 +50,7 @@ private:
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
 };
+/// True when the reduce kernels are compiled for this model (the residual width and the experts a token takes).
+/// RemoteExpertOpt::init refuses any other n_embd; the start-up gate asks this before the run starts.
+bool remote_expert_opt_shape_supported(int64_t n_embd, int64_t k);
 } // namespace strata::core

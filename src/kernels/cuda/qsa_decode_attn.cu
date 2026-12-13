@@ -1324,6 +1324,10 @@ void qsa_decode_attn_merge_only_g(const int32_t* steps, int64_t cap, const QsaSh
 // Entry points.  The group size of the QsaShapes picks the build: 8 for n_head == 8 * n_head_kv (Qwen4-35B-A3B), 12
 // otherwise (Qwen3.8's 24 / 2, and anything else, which the build's own geometry check refuses as before).
 static int group_of(const QsaShapes& s) { return s.n_head_kv > 0 && s.n_head == 8 * s.n_head_kv ? 8 : 12; }
+// The instances: G = 8 and G = 12 (the template instances above), at HD = 256 (the kernels' compiled head width).
+bool qsa_attn_shape_supported(int64_t head_dim, int64_t n_head, int64_t n_head_kv) {
+    return head_dim == HD && n_head_kv > 0 && (n_head == 8 * n_head_kv || n_head == 12 * n_head_kv);
+}
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {

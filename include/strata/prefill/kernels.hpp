@@ -28,6 +28,10 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
+/// True when gr_upmix is compiled for this residual width and hc_lr (it refuses any other pair).
+bool gr_upmix_shape_supported(int64_t n_e, int64_t lr);
+/// True when the chunked GDN recurrence (STRATA_GDN_CHUNKED) is compiled for these value heads and conv channels.
+bool gdn_chunked_shape_supported(int64_t hv, int64_t conv_ch);
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, int64_t n_e = 2560);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,

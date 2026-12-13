@@ -2584,4 +2584,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+// The indexer's pins: key width, query heads and pooling block (IDX_DIM, IDX_HEADS, R above).
+bool qsa_select_shape_supported(int64_t idx_key_dim, int64_t idx_q_heads, int64_t idx_block) {
+    return idx_key_dim == IDX_DIM && idx_q_heads == IDX_HEADS && idx_block == R;
+}
+
 }  // namespace strata::kernels
