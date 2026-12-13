@@ -124,6 +124,54 @@ subfit sample log. Both branches were removed from hotrod on 14 Dec (owner); the
 harm table. What Phase 2 adds to these recordings is only what they cannot hold today: the QFN side (the mapped QFN expert's
 output on the same x, beside y_e and y_s in the subfit sample).
 
+## 3c. Regression without a cause to blame: loops, and what cures them (owner's question, 14 Dec)
+
+**The question.** A model can fall into a loop with exact experts too. Guards on the engine's approximations (the stand-in
+weight limit) remove one trigger; detecting a loop and rolling back is patchwork. What cures it, for any model, and what
+does that mean for QDH?
+
+**Why any model can loop.** Each token is written from everything written so far, the model's own output included: a
+feedback system. Once a pattern stands twice in the context, repeating it is the most likely continuation; each
+repetition makes the next more likely; nothing inside the model says "no progress is being made", and its training text
+almost never held a loop, so it learned no way out. A stand-in, a low-bit quant, greedy decoding or a hard question only
+push the model near the trap.
+
+**What was measured (QFN, one question, three runs, answers and thinking read).** Without the weight limit the thinking
+ended in `t=-0? t=-0? ...` for 6,000 tokens, twice of twice; with the limit the question was answered in 748 characters.
+In the loop the engine's own numbers changed with no text being read: drafts accepted 4,477 of 4,555 (normal 65-78%),
+expert cache hits 98.9% (normal 95.8%), 3.9 tokens a window (normal 2.9), 65 ms a window (normal 114) - 60.7 tok/s where
+the model normally gives 20-27. The hit rate says the same experts were being picked again and again: **a loop is the
+routing going round in a circle.**
+
+**The cure has three levels. The first two are bounded; only the third changes the model.**
+
+1. *A sense of progress from the system's own internals* - the route becoming periodic, the output becoming almost
+   perfectly predictable. Both are computed per window already. This is the "mistake signal from the weights, not from a
+   harness" of the owner's QDH notes. Decided by id equality on routes and tokens only, no text patterns.
+2. *A response in the computation, not in the text.* A loop persists because the same experts fire on the same input;
+   changing the expert set at that moment changes the dynamics. In order of what is always available:
+   a. the host's own other experts - more experts for that token, the mask lifted, stand-ins off, the picks that were
+      skipped computed;
+   b. a donor's experts, when there is a donor and where they were measured to help.
+   This is the trigger of step 6 redefined: it fires on "no progress", not only on "this pick is risky".
+   **Its limit (owner):** a response at run time can only reach for computation that exists - the host's own experts and
+   the donor's. Where neither holds the way out, it does not help. So (b) is one source, never the cure, and the design
+   must work with no donor at all.
+3. *Learning, so the trap gets shallower.* Every stretch where the signal fired, with what got out of it, is a training
+   example nobody had to label. It is what the living part learns from: first the routing (which experts to add when
+   progress stops), then the small learned adapters that are the end goal (6 Dec). This is the only level that changes
+   what the model does next time, and it does not depend on a donor.
+
+**What is not known.** Whether the route turns periodic before the text visibly repeats (how early the signal is);
+whether a different expert set breaks a loop; how much of the QFN loop is greedy decoding (the panel runs at temperature
+0; not re-run at the serving temperature); how often an exact model loops on this panel (the 35B: 0 of 80, with 1 item
+out of tokens while thinking).
+
+**What is measured next, in this order.** (i) The looping question with the route recorded (`STRATA_ROUTER_TRACE`):
+when does the cycle show? (ii) The same question at the serving temperature. (iii) With level 2a at the point the signal
+fires (stand-ins off and the mask lifted for the rest of the request - existing switches, no new code): does the loop
+break? (iv) Only then the donor row as response 2b.
+
 ## 4. Steps, each with a stop/go bar
 
 | # | Step | Needs | Go when |
@@ -135,7 +183,8 @@ output on the same x, beside y_e and y_s in the subfit sample).
 | 4b | **Harm from the existing learners at no serving cost:** the mask learner and the subfit sample log run on recorded or idle-time windows (the shadow queue's way), not on the serving path | step 5's build | the mask learner's table fills without the 10-15% re-check cost; masked set: answers exact, speed not lower |
 | 4c | **QFN rows:** the subfit sample gains the mapped QFN expert's output; gain of each QFN expert against the QFN reference on one layer pair; greedy fill under one budget, checked against whole-model divergence | steps 1-2, 5 | the escalation set lowers divergence from QFN on held-out tokens at equal cost |
 | 5 | **Engine milestone:** one layer pair, one fixed QFN expert, fixed map | build | weight 0 = bit-identical to the host alone; matches the offline reference; graphs replay; answers exact |
-| 6 | **Trigger** (per pick) on the milestone path | step 5 | escalation share and speed within budget; flips caught |
+| 6 | **Trigger:** fires on "no progress" (periodic route, near-total predictability; §3c) and on per-pick risk; the response is the host's own experts first, the donor second | step 5 | the looping question is answered; share used and speed within budget |
+| 6b | **Learning from the signal** (§3c level 3): the stretches where it fired, and what got out, feed the routing learner and later the adapters | step 6 | a question that looped no longer does after the learner has seen it, with the response switched off |
 | 7 | **Evaluation:** a panel where QFN beats the 35B (found by running both, kept on a held-out half); host alone vs QFN alone vs hybrid; drift probe vs the host; canary | steps 5-6 | answers changed wrong→right, none right→wrong; speed within the agreed loss |
 
 Numeric bars marked "proposed" are set with the owner before the first run.

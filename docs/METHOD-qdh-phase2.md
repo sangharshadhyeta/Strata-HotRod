@@ -269,6 +269,14 @@ row 6) once the row exists; until then it is a setting.
 *Bar:* the share of rows with `g > 0` stays inside the speed budget; on the panel's QFN-win items the trigger fires
 more often than on the control items.
 
+**Redefined 14 Dec (plan §3c).** The trigger's first signal is "no progress": the route of recent windows is periodic
+and the output is almost perfectly predictable (both already computed per window; id equality only). Per-pick risk stays
+as the second signal. The response is ordered: the host's own computation first (stand-ins off, mask lifted, skipped
+picks computed, more experts for the token), the donor row second - a run-time response can only reach computation that
+exists, so the design must work with no donor. What the signal marks is also the training data of the learning step
+(plan step 6b). Measurements before any code: the route trace of the looping question; the same question at the serving
+temperature; the loop with the host-only response switched on by existing switches.
+
 ### M7 — Which layers and experts are allowed (selection)
 
 *Exists to reuse:* the mask learner's table (harm per exposure per layer and expert), the subfit sample file
