@@ -14449,6 +14449,7 @@ int main(int argc, char** argv) {
             else if (session_identity(lid, le, {})) {
                 char hex[17];
                 std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) lid.model);
+                strata::kernels::la_learn_set_model(lid.model);   // every LAL1 file is keyed to this model (v5/v6; v1-4 imported for the 512 x 10 learner)
                 la_learn_path = (std::filesystem::path(tune).parent_path() / ("predictor-" + std::string(hex) + ".bin")).string();
                 std::string lm;
                 if (strata::core::Verifier::la_learn_open(la_learn_path, lm))
