@@ -11362,7 +11362,9 @@ int main(int argc, char** argv) {
             // The GPU look-ahead runs only when something reads its picks: the ring, the file tier it warms (the look-ahead started because
             // some experts are read from the file), or its learner.  With every expert in VRAM or RAM nothing does, so it is parked: no
             // prediction launches in the decode windows.  Decided from what this start set up, no threshold.
-            if (strata::kernels::route_pred_active() && drive.d.gpu_pred == nullptr && !strata::core::Verifier::la_learn_on()) {
+            // (the learner counts only when it was allocated - la_learn_active - not its setting: "auto" is on, yet a shape it has no
+            // tables for refuses it, and then nothing reads the picks)
+            if (strata::kernels::route_pred_active() && drive.d.gpu_pred == nullptr && !strata::kernels::la_learn_active()) {
                 strata::kernels::route_pred_park(true);
                 std::fprintf(stderr, "strata serve: look-ahead parked: nothing reads its picks (no file tier to warm, no ring, no learner)\n");
             }
