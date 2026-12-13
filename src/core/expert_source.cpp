@@ -2938,17 +2938,22 @@ void FileExpertSource::la_claim_note(int64_t layer, int64_t expert, int cell) {
 }
 
 // The claim of one candidate (see the header).  Racy reads of the counters (heuristic, as the rest of the rule).
-float FileExpertSource::la_vram_claim(int64_t layer, int64_t expert, double copy_us, float decay, VramClaim* why) const {
+float FileExpertSource::la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, VramClaim* why) const {
     if (why != nullptr) *why = VramClaim::none;
     if (!la_claim_cell_ || !la_conf_ready() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return 0.0f;
     const int cell = (int) la_claim_cell_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].load(std::memory_order_relaxed) - 1;
     if (cell < 0 || cell >= la_conf_cells_) return 0.0f;
     if (!in_ram_tier(layer, expert)) { if (why != nullptr) *why = VramClaim::not_in_ram; return 0.0f; }
     const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
-    const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
-    if (s == 0 || ran == 0 || dn == 0 || !(copy_us > 0.0)) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+    if (s == 0 || !(copy_us > 0.0)) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+    // a used one saves its decode cost: the host compute of a RAM-tier expert when measured (the expert is in RAM, so no read stalls it), else the demand stall per blob
+    double D = cpu_us;
+    if (!(D > 0.0)) {
+        const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+        if (ran == 0 || dn == 0) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+        D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;   // the demand stall per blob (us)
+    }
     const double p = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed) / (double) s;   // the cell's use rate
-    const double D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;             // a used one: the demand stall it saves (us)
     if (!(p * D >= (1.0 - p) * copy_us)) { if (why != nullptr) *why = VramClaim::not_paid; return 0.0f; }
     if (why != nullptr) *why = VramClaim::claimed;
     const double keep = 1.0 - (double) decay;   // the usage of an expert used with probability p, at the round's decay: p / (1 - decay)

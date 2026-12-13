@@ -1292,12 +1292,13 @@ public:
     /// STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in, see lookahead_promote_vram_on): the look-ahead's claim on a candidate for the VRAM swap round.
     /// la_claim_note keeps the (distance, rank) cell of the last guess made for (layer, expert) (the guess was not in VRAM; la_conf_note tags it).
     /// la_vram_claim: the claim of one candidate in the RAM tier, in usage units (p / (1 - decay): the steady usage of an expert used with
-    /// probability p), 0 when there is none.  p is the cell's measured use rate; the claim pays when p * D >= (1 - p) * C, D the measured demand
-    /// stall per demanded blob (us) and C the measured copy time per expert (us, the caller's).  `why` says what decided it.
+    /// probability p), 0 when there is none.  p is the cell's measured use rate; the claim pays when p * D >= (1 - p) * C.  D is the decode cost
+    /// of a missed expert that the RAM tier serves: cpu_us, the measured host compute per CPU-computed expert (us, the caller's; 0 until
+    /// measured), else the measured demand stall per demanded blob (us).  C is the measured copy time per expert (us, the caller's).  `why` says what decided it.
     enum class VramClaim : uint8_t { none, claimed, not_in_ram, not_paid, unmeasured };
     static constexpr int kVramClaimKinds = static_cast<int>(VramClaim::unmeasured) + 1;   ///< the outcomes above, for per-outcome counters
     void la_claim_note(int64_t layer, int64_t expert, int cell);
-    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, float decay, VramClaim* why) const;
+    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, VramClaim* why) const;
     /// Forgets every claim (the swap round has read them).
     void la_claim_clear();
     /// STRATA_LA_STANDIN_READ (la_sr_*): a stand-in-rank guess queued from spare capacity is tagged for its (layer, expert) until that layer
