@@ -2027,6 +2027,8 @@ static std::string vram_reserve_key_for(const Options& o, int batch, bool with_c
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
            (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? " nodraft" : " draft") +
+           // --draft dflash2 (the gate's: a pack on the command line and a drafter that is on): its pack, ring and head take VRAM of their own
+           (o.draft == "dflash2" && !o.draft_model.empty() ? " df2" : std::string()) +
            // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
            [] {
                const char* fv = std::getenv("STRATA_FS_SLOTS");
