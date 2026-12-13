@@ -17353,6 +17353,11 @@ int main(int argc, char** argv) {
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+#if defined(STRATA_HAVE_DFLASH2)
+    // DFlash2's context is the prompt's taps, and only the batched path captures them: without --prefill the prompt would run
+    // token by token and the drafter would start empty.  Such a run reads the prompt in chunks the size of the drafter's window.
+    if (use_df2 && o.prefill_chunk <= 0 && n_prompt > 1) o.prefill_chunk = df2.window();
+#endif
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -17451,10 +17456,15 @@ int main(int argc, char** argv) {
             };
         }
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
+        if (use_df2) {   // the drafter's context: the taps of the last window prompt positions (upstream's rule), before its first draft
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            const int64_t win = df2.window();
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - win), win);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+            if (n_batched < n_prompt - 1)   // --prefill-until: the rows after it are read token by token and carry no taps
+                std::fprintf(stderr, "strata generate: DFlash2 context partial: prompt taps for [%lld, %lld) of the last %lld positions; "
+                                     "the rest of the prompt was read without taps\n", (long long) std::min(std::max<int64_t>(0, n_prompt - win), n_batched),
+                             (long long) n_batched, (long long) win);
         }
 #endif
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)

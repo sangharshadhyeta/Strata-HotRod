@@ -65,6 +65,8 @@ public:
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
     const std::vector<int>& tap_layers() const { return taps_; }
+    /// The context window in rows (cfg window of the pack): the drafter reads this many prompt positions' taps before its first draft.
+    int window() const { return window_; }
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
