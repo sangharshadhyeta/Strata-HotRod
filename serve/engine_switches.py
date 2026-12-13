@@ -166,6 +166,8 @@ ROWS = [
      "Read ahead some guesses a stand-in would replace, from idle drive time, so they can be computed exactly.", env_on_off()),
     ("STRATA_LA_TIMING", "Look-ahead cost timing", "toggle", False,
      "Time what the GPU look-ahead and its learner cost per decode window (one line per request, and its parts: gemv per distance, learner, top-k, mask and tail).", env_on_off()),
+    ("STRATA_LA_GEMV_Q8", "Look-ahead router at 8 bits", "toggle", False,
+     "Rank the experts the look-ahead guesses with an 8-bit copy of each router (half the bytes of the bf16 rows; the copies take VRAM; speed not yet measured).", env_on_off()),
     ("STRATA_LA_SCORE_ON_TRAIN", "Look-ahead learner on training windows", "toggle", False,
      "Run the look-ahead learner's forward and scoring only in the windows it trains, so a window no reader needs skips the GEMV.", env_on_off()),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,

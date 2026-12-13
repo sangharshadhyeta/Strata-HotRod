@@ -157,6 +157,12 @@ static bool la_timing_env() {
     static const bool on = [] { const char* e = std::getenv("STRATA_LA_TIMING"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
+// STRATA_LA_GEMV_Q8=1 (opt-in): the look-ahead's router GEMVs read an 8-bit copy of each layer's router (made at init, route_pred_q8_*).
+// Off: the bf16 routers, as before.  Read once.
+static bool la_gemv_q8_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_LA_GEMV_Q8"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 // the stage marks run when the stage timers or the look-ahead timing are on (the same window events, the same harvest after the sync)
 inline bool stage_timing_on() { return g_stage_timers() || la_timing_env(); }
 static bool la_learn_timing_on() {
@@ -3397,6 +3403,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!strata::kernels::route_pred_alloc(g.n_layers, (int) g.n_expert, (int) ss.k))
             std::fprintf(stderr, "strata verify: the look-ahead is off: no router instance for %lld experts, top-%lld\n", (long long) g.n_expert, (long long) ss.k);
     }
+    // STRATA_LA_GEMV_Q8=1 (opt-in): every layer's router at 8 bits (n_layers x n_expert x n_embd bytes + n_layers x n_expert x 4 scale bytes of
+    // VRAM), made here before any capture.  A layer without a bf16 router keeps no copy; the GEMV then runs bf16 for the dists that need it.
+    if (la_gemv_q8_env() && strata::kernels::route_pred_active()) {
+        bool ok = strata::kernels::route_pred_q8_alloc(g.n_layers, g.n_embd);
+        int64_t made = 0;
+        for (int64_t l = 0; ok && l < g.n_layers; ++l) {
+            const LayerView vl(wt, l);
+            const WeightRef* wr = vl.get("ffn_gate_inp.weight");
+            if (wr == nullptr || wr->kind != WeightKind::Bf16InF32) continue;
+            ok = strata::kernels::router_q8_quantize((const uint16_t*) wr->data, strata::kernels::route_pred_q8_w(l),
+                                                     strata::kernels::route_pred_q8_s(l), g.n_embd, (int64_t) g.n_expert, nullptr);
+            ++made;
+        }
+        if (ok && made > 0) cudaStreamSynchronize(nullptr);   // the copies are whole before any window reads them
+        strata::kernels::route_pred_q8_set_ready(ok && made > 0);
+        if (ok && made > 0)
+            std::fprintf(stderr, "strata verify: STRATA_LA_GEMV_Q8: %lld layers' routers at 8 bits, %.1f MiB of VRAM\n", (long long) made,
+                         (double) strata::kernels::route_pred_q8_bytes() / (1024.0 * 1024.0));
+        else
+            std::fprintf(stderr, "strata verify: STRATA_LA_GEMV_Q8 not on: no bf16 router to copy (or the copy was refused): the bf16 GEMV runs\n");
+    }
     // STRATA_LA_MODEL=<file> (opt-in): the next-layer guess from the published linear predictors instead of the next layer's router
     // (tools/predictor: rank 0-1 found in the top 2 on 71.7% of tokens against 55.3%, in the top 4 on 89.4% against 74.4%)
     if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0' && strata::kernels::route_pred_active()) {
@@ -5508,18 +5535,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // STRATA_LA_TIMING under the stage marks (la_parts): one GEMV launch per dist, each stage-marked.  The dists are independent
                     // and each output is the fused launch's own, so only the launch count changes.  Off: the one fused launch, as before.
                     const bool la_parts = la_timing_env() && stage_cur_ != nullptr;
+                    // STRATA_LA_GEMV_Q8 (opt-in; route_pred_q8_ready): the GEMV reads the 8-bit copies of the live dists' target routers when each
+                    // has one; otherwise the bf16 routers, as before.  The outputs are the same kind (fp32 logits in the same rows).
+                    const int8_t* wq[3] = {nullptr, nullptr, nullptr};
+                    const float* ws[3] = {nullptr, nullptr, nullptr};
+                    bool q8 = la_gemv_q8_env() && strata::kernels::route_pred_q8_ready() && live != 0u;
+                    for (int di = 0; q8 && di < n_look; ++di) {
+                        if (((live >> di) & 1u) == 0u) continue;
+                        wq[di] = strata::kernels::route_pred_q8_w(tgt[di]);
+                        ws[di] = strata::kernels::route_pred_q8_s(tgt[di]);
+                        q8 = wq[di] != nullptr && ws[di] != nullptr;
+                    }
+                    // the GEMV of the dists in `bits` (need: the device word of the dists computed, or nullptr)
+                    auto gemv_bits = [&](uint32_t bits, const uint32_t* need) -> bool {
+                        if (q8)
+                            return strata::kernels::bf16_gemv_fp32_mmvf_multi3_q8_need(mixed_ + tb * N, N, wq, ws, bits, need,
+                                                                                       strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                        return strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, bits, need,
+                                                                                strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                    };
                     bool gemv_ok = false;
                     if (la_parts) {
                         gemv_ok = live != 0u;
                         for (int di = 0; gemv_ok && di < n_look; ++di) {
-                            if (((live >> di) & 1u) != 0u)
-                                gemv_ok = strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, 1u << di, gemv_dev,
-                                                                                           strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                            if (((live >> di) & 1u) != 0u) gemv_ok = gemv_bits(1u << di, gemv_dev);
                             if (!stage_mark(s, kStLaGemv + di, err)) return false;
                         }
                     } else {
-                        gemv_ok = live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, gemv_dev,
-                                                                                                 strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                        gemv_ok = live != 0u && gemv_bits(live, gemv_dev);
                     }
                     if (gemv_ok) {
                         for (int di = 0; di < n_look; ++di) {

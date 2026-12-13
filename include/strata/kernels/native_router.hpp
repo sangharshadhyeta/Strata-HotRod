@@ -164,6 +164,14 @@ float* route_pred_logits();                                          ///< scratc
 float* route_pred_weights();                                         ///< scratch, 8 x 10 floats (slot 0)
 float* route_pred_logits_at(int slot);                               ///< SPEC-router-fuse: the slot's 8 x 512 logits (3 slots)
 float* route_pred_weights_at(int slot);                              ///< SPEC-router-fuse: the slot's 8 x 10 weights
+/// STRATA_LA_GEMV_Q8 (opt-in): the 8-bit router copies, [n_layers][n_expert][n_embd] int8 + [n_layers][n_expert] fp32 scales.  Allocated
+/// before the capture (false: not allocated); made per layer with router_q8_quantize; read by the GEMV only when route_pred_q8_ready().
+bool route_pred_q8_alloc(int64_t n_layers, int64_t n_embd);
+void route_pred_q8_set_ready(bool ready);
+bool route_pred_q8_ready();
+int64_t route_pred_q8_bytes();                                        ///< the copies' VRAM (int8 rows and fp32 scales), 0 when not allocated
+int8_t* route_pred_q8_w(int64_t layer);                               ///< the layer's int8 rows (n_expert x n_embd); null: none
+float* route_pred_q8_s(int64_t layer);                                ///< the layer's per-row scales (n_expert); null: none
 /// SPEC-router-fuse step 1: one dist of the look-ahead for the fused selection: its logits (8 x 512, the GEMV's), ids (the target
 /// layer's slab), weights (8 x 10), the target layer's mask / mask-resident / ring / cheap slices, the residency slice `res` for the
 /// edge skip and tail read (nullptr: none), and whether those two are on.  nullptr logits: the dist is not computed this window.

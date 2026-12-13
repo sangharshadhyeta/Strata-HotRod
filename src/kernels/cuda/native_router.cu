@@ -2180,6 +2180,38 @@ float* route_pred_logits_at(int slot) {
 float* route_pred_weights_at(int slot) {
     return g_pred_w != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_w + (size_t) slot * 8 * (size_t) g_pred_k : nullptr;
 }
+// STRATA_LA_GEMV_Q8 (opt-in; VRAM only when on): an 8-bit copy of every layer's router, [n_layers][n_expert][n_embd] int8 and
+// [n_layers][n_expert] fp32 scales, made once at load (router_q8_quantize).  The look-ahead ranks the experts, so the copy serves its GEMV.
+static int8_t* g_q8_w = nullptr;
+static float* g_q8_s = nullptr;
+static int64_t g_q8_layers = 0, g_q8_embd = 0;
+static bool g_q8_ready = false;   // every layer's copy is made (a partial copy is never read)
+bool route_pred_q8_alloc(int64_t n_layers, int64_t n_embd) {
+    if (g_q8_w != nullptr) return n_layers == g_q8_layers && n_embd == g_q8_embd;
+    if (g_pred_host == nullptr || n_layers <= 0 || n_embd <= 0 || !scratch_here()) return false;
+    const size_t rows = (size_t) n_layers * (size_t) g_pred_ne;
+    if (cudaMalloc((void**) &g_q8_w, rows * (size_t) n_embd) != cudaSuccess) { cudaGetLastError(); g_q8_w = nullptr; return false; }
+    if (cudaMalloc((void**) &g_q8_s, rows * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(g_q8_w);
+        g_q8_w = nullptr;
+        g_q8_s = nullptr;
+        return false;
+    }
+    g_q8_layers = n_layers;
+    g_q8_embd = n_embd;
+    return true;
+}
+void route_pred_q8_set_ready(bool ready) { g_q8_ready = ready; }
+int64_t route_pred_q8_bytes() { return g_q8_w != nullptr ? g_q8_layers * g_pred_ne * (g_q8_embd + (int64_t) sizeof(float)) : 0; }
+bool route_pred_q8_ready() { return g_q8_ready && scratch_here(); }
+// the layer's copy (the loader writes it through these; the GEMV reads it only once route_pred_q8_ready())
+int8_t* route_pred_q8_w(int64_t layer) {
+    return g_q8_w != nullptr && scratch_here() && layer >= 0 && layer < g_q8_layers ? g_q8_w + (size_t) layer * (size_t) g_pred_ne * (size_t) g_q8_embd : nullptr;
+}
+float* route_pred_q8_s(int64_t layer) {
+    return g_q8_s != nullptr && scratch_here() && layer >= 0 && layer < g_q8_layers ? g_q8_s + (size_t) layer * (size_t) g_pred_ne : nullptr;
+}
 // STRATA_LA_MODEL=<file> (opt-in): the published per-layer d=1 linear predictors (tools/predictor/export_la_model.py folds their
 // standardisation in): for each target layer a bf16 [n_expert x H] matrix and a float bias, applied to the previous layer's router input.
 static uint16_t* g_lam_w = nullptr;

@@ -68,5 +68,13 @@ bool bf16_gemv_fp32_mmvf_multi3(const float* x, int64_t ldx, const uint16_t* con
 /// nullptr: `live` alone).  A graph captured with it runs whichever dists the word holds at each launch.
 bool bf16_gemv_fp32_mmvf_multi3_need(const float* x, int64_t ldx, const uint16_t* const w[3], uint32_t live, const uint32_t* live_dev,
                                      float* y, int64_t ldy, int64_t ldy_d, int64_t n_in, int64_t n_out, int n_tok, void* stream);
+/// STRATA_LA_GEMV_Q8 (opt-in): the 8-bit router copy.  router_q8_quantize makes one layer's copy from a bf16 router [n_out x n_in]: int8
+/// rows q and one fp32 scale per row (scale = max|w| / 127; q = round(w / scale)).  n_in must be a multiple of 4; false: nothing launched.
+bool router_q8_quantize(const uint16_t* w, int8_t* q, float* scale, int64_t n_in, int64_t n_out, void* stream);
+/// The multi3 GEMV of the same outputs (y[d][t][row] = scale_d[row] * sum_i q_d[row][i] * x[t][i]) with the int8 rows of up to three dists;
+/// the arguments, the live masks and the result layout are bf16_gemv_fp32_mmvf_multi3_need's.  n_in must be a multiple of 4.
+bool bf16_gemv_fp32_mmvf_multi3_q8_need(const float* x, int64_t ldx, const int8_t* const wq[3], const float* const ws[3], uint32_t live,
+                                        const uint32_t* live_dev, float* y, int64_t ldy, int64_t ldy_d, int64_t n_in, int64_t n_out,
+                                        int n_tok, void* stream);
 
 }  // namespace strata::kernels

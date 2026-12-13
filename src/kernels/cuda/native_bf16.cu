@@ -4,6 +4,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -422,6 +423,128 @@ bool bf16_gemv_fp32_mmvf_multi3_need(const float* x, int64_t ldx, const uint16_t
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi3 launch: ") + cudaGetErrorString(result));
+    return true;
+}
+
+// STRATA_LA_GEMV_Q8 (opt-in): the router GEMV on an 8-bit copy of the router.  router_q8_quant_k: one block per output row, the row's
+// scale = max|w| / kQ8Max, q = round(w / scale) clamped to +-kQ8Max (the symmetric int8 range; -128 is unused).  The GEMV reads four
+// int8 per 32-bit word and sums q * x in fp32, then multiplies the row's sum by its scale (the scale is per row, so it factors out).
+constexpr int kQ8Max = 127;      // the largest magnitude of a signed 8-bit value
+constexpr int kQ8Block = 256;    // the quantizer's threads per row (a power of two: the reduction halves it)
+constexpr int kQ8Word = (int) sizeof(uint32_t) / (int) sizeof(int8_t);   // int8 values per 32-bit word read by the GEMV
+__global__ void router_q8_quant_k(const uint16_t* __restrict__ w, int8_t* __restrict__ q, float* __restrict__ scale, int n_in) {
+    extern __shared__ float s_amax[];   // kQ8Block floats
+    const int row = (int) blockIdx.x;
+    const uint16_t* wr = w + (size_t) row * n_in;
+    float m = 0.0f;
+    for (int i = (int) threadIdx.x; i < n_in; i += kQ8Block) m = fmaxf(m, fabsf(f32_from_bf16(wr[i])));
+    s_amax[threadIdx.x] = m;
+    __syncthreads();
+    for (int s = kQ8Block / 2; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) s_amax[threadIdx.x] = fmaxf(s_amax[threadIdx.x], s_amax[threadIdx.x + s]);
+        __syncthreads();
+    }
+    const float sc = s_amax[0] / (float) kQ8Max;
+    if (threadIdx.x == 0) scale[row] = sc;
+    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    int8_t* qr = q + (size_t) row * n_in;
+    for (int i = (int) threadIdx.x; i < n_in; i += kQ8Block) {
+        const float v = fminf(fmaxf(rintf(f32_from_bf16(wr[i]) * inv), (float) -kQ8Max), (float) kQ8Max);
+        qr[i] = (int8_t) (int) v;
+    }
+}
+bool router_q8_quantize(const uint16_t* w, int8_t* q, float* scale, int64_t n_in, int64_t n_out, void* stream) {
+    if (w == nullptr || q == nullptr || scale == nullptr || n_in <= 0 || n_out <= 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out > std::numeric_limits<int>::max() || n_in % kQ8Word != 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    router_q8_quant_k<<<(unsigned) n_out, kQ8Block, kQ8Block * sizeof(float), st>>>(w, q, scale, (int) n_in);
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("router_q8_quantize launch: ") + cudaGetErrorString(result));
+    return true;
+}
+// the int8 multi3 GEMV: the bf16 multi3 kernel's grid, live masks, reduction and output layout, on the int8 rows
+template <int BLOCK_SIZE, int NT>
+__global__ void q8_f32_mmvf_multi3_kernel(const float* __restrict__ x, int64_t ldx, const int8_t* __restrict__ w0, const int8_t* __restrict__ w1,
+                                          const int8_t* __restrict__ w2, const float* __restrict__ s0, const float* __restrict__ s1,
+                                          const float* __restrict__ s2, uint32_t live, const uint32_t* live_dev, float* __restrict__ y,
+                                          int64_t ldy, int64_t ldy_d, int n_in, int n_out, int n_tok) {
+    const int d = (int) blockIdx.x / n_out;
+    const int row = (int) blockIdx.x - d * n_out;
+    const uint32_t live_now = live_dev != nullptr ? (live & *live_dev) : live;
+    if (((live_now >> d) & 1u) == 0u) return;   // uniform across the block
+    const int8_t* wd = d == 0 ? w0 : (d == 1 ? w1 : w2);
+    const float sc = d == 0 ? s0[row] : (d == 1 ? s1[row] : s2[row]);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(wd + (size_t) row * n_in);
+    const int t = threadIdx.x;
+    __shared__ float partials[NT][32];
+    if (t < 32) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    const int n_words = n_in / kQ8Word;
+    for (int wi = t; wi < n_words; wi += BLOCK_SIZE) {
+        const uint32_t word = __ldg(words + wi);
+#pragma unroll
+        for (int j = 0; j < kQ8Word; ++j) {
+            const float v = (float) (int8_t) (word >> (j * CHAR_BIT));
+            const int i = kQ8Word * wi + j;
+#pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = __fmaf_rn(v, __ldg(x + (size_t) k * ldx + i), acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(acc[k]);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int k = 0; k < NT; ++k) partials[k][t / 32] = acc[k];
+        __syncthreads();
+        if (t < 32)
+#pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
+    }
+    if (t == 0)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) y[(size_t) d * ldy_d + (size_t) k * ldy + row] = sc * acc[k];
+}
+
+bool bf16_gemv_fp32_mmvf_multi3_q8_need(const float* x, int64_t ldx, const int8_t* const wq[3], const float* const ws[3], uint32_t live,
+                                        const uint32_t* live_dev, float* y, int64_t ldy, int64_t ldy_d, int64_t n_in, int64_t n_out,
+                                        int n_tok, void* stream) {
+    if (live == 0u || n_tok < 1 || n_tok > 8 || n_in <= 0 || n_in % kQ8Word != 0 || n_out <= 0 || x == nullptr || y == nullptr ||
+        n_in > std::numeric_limits<int>::max() || n_out > std::numeric_limits<int>::max())
+        return false;
+    for (int d = 0; d < 3; ++d)
+        if (((live >> d) & 1u) != 0u && (wq[d] == nullptr || ws[d] == nullptr)) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned nb = (unsigned) (3 * n_out);
+    const int8_t* q0 = wq[0] != nullptr ? wq[0] : (wq[1] != nullptr ? wq[1] : wq[2]);   // (a dead dist's pointer is never read)
+    const int8_t* q1 = wq[1] != nullptr ? wq[1] : q0;
+    const int8_t* q2 = wq[2] != nullptr ? wq[2] : q0;
+    const float* s0 = ws[0] != nullptr ? ws[0] : (ws[1] != nullptr ? ws[1] : ws[2]);
+    const float* s1 = ws[1] != nullptr ? ws[1] : s0;
+    const float* s2 = ws[2] != nullptr ? ws[2] : s0;
+    const int ni = (int) n_in, no = (int) n_out;
+#define STRATA_Q8MMVF3_NT(B, NTV) \
+    case NTV: q8_f32_mmvf_multi3_kernel<B, NTV><<<nb, B, 0, st>>>(x, ldx, q0, q1, q2, s0, s1, s2, live, live_dev, y, ldy, ldy_d, ni, no, n_tok); break
+#define STRATA_Q8MMVF3_B(B) \
+    case B: switch (n_tok) { STRATA_Q8MMVF3_NT(B, 1); STRATA_Q8MMVF3_NT(B, 2); STRATA_Q8MMVF3_NT(B, 3); STRATA_Q8MMVF3_NT(B, 4); \
+                             STRATA_Q8MMVF3_NT(B, 5); STRATA_Q8MMVF3_NT(B, 6); STRATA_Q8MMVF3_NT(B, 7); STRATA_Q8MMVF3_NT(B, 8); } break
+    switch (mmvf_block_size(n_in)) {
+        STRATA_Q8MMVF3_B(32); STRATA_Q8MMVF3_B(64); STRATA_Q8MMVF3_B(96); STRATA_Q8MMVF3_B(128);
+        STRATA_Q8MMVF3_B(160); STRATA_Q8MMVF3_B(192); STRATA_Q8MMVF3_B(224); STRATA_Q8MMVF3_B(256);
+    }
+#undef STRATA_Q8MMVF3_B
+#undef STRATA_Q8MMVF3_NT
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi3_q8 launch: ") + cudaGetErrorString(result));
     return true;
 }
 
