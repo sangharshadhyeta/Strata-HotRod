@@ -722,6 +722,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
         g.n_vocab = (int64_t) v->count;
     }
+    // The <|image_pad|> id of this file's tokenizer (the picture path's placeholder).  Optional: a file without it
+    // keeps -1, and the engine refuses pictures for it.  Both published qwen4exp files carry it.
+    if (const MetaValue* v = f.get(p + "ple.image_token_id")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return p + "ple.image_token_id is not an integer";
+        if ((int64_t) v->u < 0 || (int64_t) v->u >= g.n_vocab)
+            return p + "ple.image_token_id = " + std::to_string((int64_t) v->u) + " is not a token of this vocabulary";
+        g.image_token_id = (int64_t) v->u;
+    }
 
     if (g.n_head % g.n_head_kv != 0)
         return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
