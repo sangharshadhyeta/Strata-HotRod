@@ -8265,18 +8265,22 @@ int main(int argc, char** argv) {
                 routers[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
             }
-            // STRATA_LOOKAHEAD_K=<n>: experts predicted per token (default 10); =floor: the first rank the stand-in floor replaces
+            // STRATA_LOOKAHEAD_K=<n>: experts predicted per token (default: the model's top-k); =floor: the first rank the stand-in floor replaces
             // (STRATA_ROUTE_RESIDENT_RANKS lo): a stand-in covers every pick from there on, so only the picks above it are read ahead
             const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
             // default (SPEC 20 9j: 55.0 against 44.8 tok/s, drive 9 against 64 MB a token): "floor" whenever the stand-in floor is on, so only the picks it cannot
             // replace are read ahead; STRATA_LOOKAHEAD_K=10 restores the earlier breadth.  The look-ahead only moves pages: no output changes.
-            int la_k = 10;
+            // the model's own top-k is the breadth by default (not a fixed 10: the look-ahead runs any (experts, k) the route kernels have)
+            const int model_k = (int) g.n_expert_used;
+            int la_k = model_k;
             if (kv == nullptr) kv = "floor";
             if (kv != nullptr && std::strcmp(kv, "floor") == 0) {
-                int lo = 6, hi = 9;
+                // lo: the stand-in floor's first rank.  6 is the Qwen3.8 tuned default, kept as is (a measured default, not derived from the
+                // shape: re-measure it per model); hi: the last rank a stand-in covers, the model's top-k less one (9 on the top-10 models)
+                int lo = 6, hi = model_k - 1;
                 if (const char* rr = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rr, "%d-%d", &lo, &hi);
                 const char* rm = std::getenv("STRATA_ROUTE_RESIDENT");
-                la_k = rm != nullptr && std::atof(rm) > 0.0 ? std::max(1, lo) : 10;
+                la_k = rm != nullptr && std::atof(rm) > 0.0 ? std::min(model_k, std::max(1, lo)) : model_k;
             } else if (kv != nullptr) {
                 la_k = std::atoi(kv);
             }
@@ -8284,7 +8288,8 @@ int main(int argc, char** argv) {
             // (default 2, ranks 0-1) predicted per token, whatever the floor says (with the ring the floor is 0-9)
             if (ring_on && (std::getenv("STRATA_LOOKAHEAD_K") == nullptr || std::strcmp(std::getenv("STRATA_LOOKAHEAD_K"), "floor") == 0)) {
                 const char* rr = std::getenv("STRATA_RING_RANKS");
-                la_k = std::max(1, std::min(10, rr != nullptr ? std::atoi(rr) : 2));
+                // (2: a shape-independent knob, the ranks the ring serves; tuned on Qwen3.8, not re-tuned per model)
+                la_k = std::max(1, std::min(model_k, rr != nullptr ? std::atoi(rr) : 2));
             }
             // STRATA_LA_MODEL (opt-in) on this look-ahead too: the prompt path's guesses (and the CPU decode path's) come from the same
             // trained next-layer predictors as the GPU look-ahead's; STRATA_LA_MODEL_CPU=0 keeps the routers here (the A/B arm)
@@ -14654,6 +14659,7 @@ int main(int argc, char** argv) {
             else if (session_identity(lid, le, {})) {
                 char hex[17];
                 std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) lid.model);
+                strata::kernels::la_learn_set_model(lid.model);   // every LAL1 file (and the drafter's) is keyed to this model
                 la_learn_path = (std::filesystem::path(tune).parent_path() / ("predictor-" + std::string(hex) + ".bin")).string();
                 std::string lm;
                 if (strata::core::Verifier::la_learn_open(la_learn_path, lm))

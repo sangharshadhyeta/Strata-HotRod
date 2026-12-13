@@ -3383,10 +3383,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         strata::kernels::route_pred_edge_skip_alloc();
     // STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned correction, its buffers allocated before any graph capture
     // the learner's tables are 512 x 10 (kLaE, native_router.cu): another shape is refused here, said once, not silently skipped
-    if (la_learn_env_on() && (g.n_expert != 512 || ss.k != 10))
-        std::fprintf(stderr, "strata verify: STRATA_LA_LEARN off: the learner needs 512 experts and top-10 (this model: %lld, top-%lld)\n",
-                     (long long) g.n_expert, (long long) ss.k);
-    if (la_learn_env_on() && g.n_expert == 512 && ss.k == 10 && strata::kernels::route_pred_active()) {
+    // (the learner's (experts, k) shapes are the kernels' instances: la_learn_alloc refuses any other, with the reason below)
+    if (la_learn_env_on() && strata::kernels::route_pred_active()) {
         std::string lm;
         // the learner's visits: every step of the full schedule (no loop: one per layer, visit == layer)
         const auto full = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, 0, g.n_layers);
@@ -4453,7 +4451,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
     // (under the loop adapter every visit learns its own pairs: la_loop_set_pairs and la_visit)
     const bool la_learn_win = la_learn_env_on() && la_all_gates && strata::kernels::la_learn_active() && G == 1 && !batch_rec_ &&
-                              T <= 8 && lb_ == 0 && le_ == g.n_layers && NE == 512 && K == 10 && hits_.d_res != nullptr &&
+                              T <= 8 && lb_ == 0 && le_ == g.n_layers && strata::kernels::la_learn_shape_ok(NE, K) && hits_.d_res != nullptr &&
                               native_router_enabled() && strata::kernels::route_pred_active() &&
                               strata::kernels::route_pred_logits() != nullptr;
     // the launches of this window size run the batch after them (a --batch-mtp capture of the same size must not clear the flag

@@ -298,7 +298,11 @@ void la_learn_post_launch(void* stream, const int* resident, int n);
 void la_learn_stopped_window();
 std::string la_learn_report();                                       ///< the stats line(s) since the start; "" when off
 bool la_learn_save(const char* path, std::string& msg);              ///< the leaders (fp16) and their ranks
-bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model shape
+bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model (identity, shape)
+/// The model's identity (the session fingerprint): every LAL1 file carries it, and save / load refuse without it.  Set before la_learn_open.
+void la_learn_set_model(uint64_t fp);
+/// The allocated learner runs this (experts, top-k) shape: the window's learning gate (false when off or another shape).
+bool la_learn_shape_ok(int64_t ne, int64_t k);
 /// STRATA_MTP_LA=1 (opt-in, with STRATA_MTP_SLOTS and the main learner): the drafter's look-ahead, a second instance (L = 2: layer 0 the
 /// main model's input, layer 1 the drafter; dist 1, lo 2).  la_mtp_alloc once before graph capture (needs the main learner on).  Per window
 /// (decode, in the window's graph): la_mtp_route() takes the drafter's plain logits, then la_mtp_forward(x, n) runs the forward and writes the
