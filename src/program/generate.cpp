@@ -75,6 +75,9 @@
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
 #include "strata/core/mtp.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/dflash2.hpp"
+#endif
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -6904,7 +6907,11 @@ int main(int argc, char** argv) {
 
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+    // --draft dflash2: the block drafter (src/core/dflash2.cpp); use_df2 is set when its pack loads (the rule below), and it stays
+    // on only if its verifier taps, head and round graphs come up with the verify window
+    bool use_df2 = false;
 #if defined(STRATA_HAVE_DFLASH2)
+    strata::core::Dflash2Drafter df2;
     if (o.draft == "dflash2") {
         // the rule of the Flash-Next build: the DFlash2 drafter drafts and the MTP is its fallback, so it needs --mtp with --spec 2 or more and a
         // pack; otherwise it is off and the MTP drafts as before
@@ -6916,11 +6923,16 @@ int main(int argc, char** argv) {
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
             o.draft = "mtp";
+        } else if (df2.load(o.draft_model, 0, err)) {
+            // the drafter reads its pack now (before the host arena is registered); the verifier's taps, the head and the round graphs are
+            // set up with the verify window below, and any of them that fails turns the drafter off there
+            use_df2 = true;
+            if (o.draft_cap > 0 && o.spec > o.draft_cap) {
+                std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (--draft-cap)\n", o.draft_cap);
+                o.spec = o.draft_cap;
+            }
         } else {
-            // the drafter's decode-loop integration (the context ingest, the draft round and the verify window's taps) is not in this build yet:
-            // the request is parsed and checked, and the MTP drafts
-            std::fprintf(stderr, "strata generate: --draft dflash2: the drafter's decode loop is not wired in this build yet (pack %s); the MTP drafts\n",
-                         o.draft_model.c_str());
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
             o.draft = "mtp";
         }
     }
@@ -20795,6 +20807,9 @@ int main(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) ver.set_taps(df2.tap_layers());   // the block-input taps of the drafter's layers, before init allocates them
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -20804,6 +20819,28 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        // the drafter's binding: the taps must be on this card (one stage, the verifier's block-input taps), and its head is the target's
+        // native head (--native-head-gguf), which the draft round reads as its output projection
+        if (use_df2 && !ver.tapping()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here (one GPU, all layers); the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !native_head.loaded()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs the native output head (--native-head-gguf); the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms); the MTP does not draft while it is on\n",
+                                  o.draft_model.c_str(), df2.ms_capture);
+#endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -21093,7 +21130,7 @@ int main(int argc, char** argv) {
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
-        if (use_mtp && !first_window &&
+        if (use_mtp && !use_df2 && !first_window &&
             !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -21108,7 +21145,14 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        // the DFlash2 round drafts at most kDrafts (7) tokens: the window is at most 8 rows
+        if (use_df2) df2.reset();   // a new request: the ring starts empty at its first committed row
+        const int S_mtp = use_df2 ? std::min(o.spec, strata::core::Dflash2Drafter::kDrafts + 1)
+                          : o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#else
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#endif
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
@@ -21161,6 +21205,13 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && o.draft_conf > 0.0) {   // --draft-conf: the window ends where the chance that every draft so far holds falls below P
+                T = 1;
+                double chain = 1.0;
+                while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+            }
+#endif
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
@@ -21216,7 +21267,7 @@ int main(int argc, char** argv) {
             // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
-            if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+            if (use_mtp && !use_df2 && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             ver.route_budget_window(false);   // STRATA_ROUTE_BUDGET_DYN: the one-shot generate path is not the serve decode loop
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -21292,8 +21343,23 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            bool drafted = !use_mtp || (int64_t) produced.size() >= max_new;
+            if (!drafted) {
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) {
+                    // the DFlash2 block: the committed window rows 0..a (their taps, at positions p .. p + a) and the anchor outv[a] (at p + a + 1);
+                    // its seven picks become the next window's drafts, read by the same window fill and accept loop as the MTP's
+                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                    float pp[strata::core::Dflash2Drafter::kDrafts];
+                    drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                    for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                        drafts[i] = dd[i];
+                        dprob[i] = pp[i];
+                    }
+                } else
+#endif
+                drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -21320,6 +21386,11 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && df2.rounds > 0)
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
+                        (long long) df2.rounds, (double) df2.vram_bytes() / 1048576.0);
+#endif
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
