@@ -108,10 +108,10 @@ void check(const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "prefill %s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
-// Kernels still written for Qwen3.8's compiled-in geometry refuse any other one (loudly, as check() does) rather than run
-// with the wrong strides: `got` is the caller's value, `want` the value the kernel is built for.
-void refuse_qwen38(const char* what, int64_t got, int64_t want) {
-    std::fprintf(stderr, "prefill %s: written for the Qwen3.8 geometry only (got %lld, built for %lld)\n", what,
+// Kernels compiled for one fixed shape (a width, a top-k, a bound) refuse any other value (loudly, as check() does) rather than run
+// with the wrong strides: `what` names the shape, `got` is the caller's value, `want` the value the kernel is built for.
+void refuse_shape(const char* what, int64_t got, int64_t want) {
+    std::fprintf(stderr, "prefill %s: refused (got %lld; the kernel is built for %lld)\n", what,
                  (long long) got, (long long) want);
     std::exit(1);
 }
@@ -3115,7 +3115,7 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 }
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
               int64_t conv_ch) {
-    if (conv_ch <= 0 || conv_ch % 128 != 0) refuse_qwen38("gdn_conv (conv channels must be a multiple of 128)", conv_ch, C);
+    if (conv_ch <= 0 || conv_ch % 128 != 0) refuse_shape("gdn_conv (conv channels must be a multiple of 128)", conv_ch, C);
     const unsigned cb = (unsigned) (conv_ch / 128);
     static const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
     if (serial || T <= CONV_TILE) {
@@ -3260,7 +3260,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
                            conv_ch);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t k) {
-    if (k < 1 || k > kStandinKMax) refuse_qwen38("route (experts a token: 1..32)", k, 10);
+    if (k < 1 || k > kStandinKMax) refuse_shape("route (experts a token: 1..32)", k, kStandinKMax);
     if (n_expert == 512)
         route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k);
     else if (n_expert == 256)
@@ -3272,11 +3272,11 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, float margin,
                    int32_t* pre, void* stream, const StandinRule& rule, const StandinRule& rule_norec,
                    const strata::kernels::LoopPick* lp, const strata::kernels::LoopPick* lp_norec, int64_t k) {
-    if (k < 1 || k > kStandinKMax) refuse_qwen38("standin_route (experts a token: 1..32)", k, 10);
+    if (k < 1 || k > kStandinKMax) refuse_shape("standin_route (experts a token: 1..32)", k, kStandinKMax);
     // the loop tables (LoopPick::orig, sub) are laid out K a token: a loop on a K it does not support is refused.  A call without a
     // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
     if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k))
-        refuse_qwen38("standin_route with a loop table", k, 10);
+        refuse_shape("standin_route with a loop table", k, 10);
     const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
     // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read
     const strata::kernels::LoopPick twin = lp_norec != nullptr ? *lp_norec : strata::kernels::LoopPick{};
@@ -3285,7 +3285,7 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
     check("standin_route");
 }
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream, int64_t k) {
-    if (k < 1 || k > kStandinKMax) refuse_qwen38("standin_agree (experts a token: 1..32)", k, 10);
+    if (k < 1 || k > kStandinKMax) refuse_shape("standin_agree (experts a token: 1..32)", k, kStandinKMax);
     cudaMemsetAsync(needed, 0, (size_t) n_expert * sizeof(int32_t), (cudaStream_t) stream);
     standin_agree_mark_k<<<blocks_for(T * k), 256, 0, (cudaStream_t) stream>>>(ids, res, T * k, needed);
     standin_agree_restore_k<<<(unsigned) ((T + 127) / 128), 128, 0, (cudaStream_t) stream>>>(logits, ids, weights, pre, res, needed, (int) n_expert, T, (int) k);
@@ -3294,14 +3294,14 @@ void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T,
 // The canonical Q2_0 blob (blob_dequant*) exists for Qwen3.8's dims only (1280 x 640 gate/up codes, 2560 x 160 down codes): other
 // dims refuse here, before the launch.  The native packs never reach it (they dequantize through the iq_ kernels).
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream, int64_t n_e, int64_t n_ff) {
-    if (n_e != 2560) refuse_qwen38("blob_dequant (n_embd)", n_e, 2560);
-    if (n_ff != 640) refuse_qwen38("blob_dequant (expert FFN width)", n_ff, 640);
+    if (n_e != 2560) refuse_shape("blob_dequant (n_embd)", n_e, 2560);
+    if (n_ff != 640) refuse_shape("blob_dequant (expert FFN width)", n_ff, 640);
     blob_dequant_kernel<false><<<blocks_for(1280LL * 640 + 2560LL * 160), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
     check("blob_dequant");
 }
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream, int64_t n_e, int64_t n_ff) {
-    if (n_e != 2560) refuse_qwen38("blob_dequant_f16 (n_embd)", n_e, 2560);
-    if (n_ff != 640) refuse_qwen38("blob_dequant_f16 (expert FFN width)", n_ff, 640);
+    if (n_e != 2560) refuse_shape("blob_dequant_f16 (n_embd)", n_e, 2560);
+    if (n_ff != 640) refuse_shape("blob_dequant_f16 (expert FFN width)", n_ff, 640);
     blob_dequant_kernel<true><<<blocks_for(1280LL * 640 + 2560LL * 160), 256, 0, (cudaStream_t) stream>>>(blob, gu16, down16);
     check("blob_dequant_f16");
 }
@@ -3450,7 +3450,7 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd, int64_t k, int64_t n_e) {
-    if (k < 1 || k > 32) refuse_qwen38("moe_combine (experts a token: 1..32)", k, 10);
+    if (k < 1 || k > 32) refuse_shape("moe_combine (experts a token: 1..32)", k, 32);
 #ifndef STRATA_W_NO_COMB
     if (n_e % 4 == 0 && ((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         const float4* sh4 = reinterpret_cast<const float4*>(shared);

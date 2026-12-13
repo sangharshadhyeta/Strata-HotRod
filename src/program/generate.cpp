@@ -12075,7 +12075,7 @@ int main(int argc, char** argv) {
                                            o.peer_device < 0;
             // The rank 7 was measured on top-10 models (it drops the 8th-10th expert of ten).  At top-8 rank 7 is the LAST of eight, a far larger
             // share of the output, and it showed up on Qwen4 as stray tokens and broken words: no default for any other top-k; =7 still turns it on.
-            const bool tail_k_measured = g.n_expert_used == 10;
+            const bool tail_k_measured = g.n_expert_used == strata::kernels::kMeasuredTopK;
             if (tail_default_path && !nvfp4_experts && !tail_k_measured)
                 std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with top-%lld routing (the default rank 7 was "
                                      "measured on top-10 models); STRATA_ROUTE_TAIL_SKIP=<rank> turns it on\n", (long long) g.n_expert_used);

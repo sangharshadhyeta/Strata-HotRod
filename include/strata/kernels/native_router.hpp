@@ -83,7 +83,11 @@ void native_router_gemv_topk_fused(const float* x, int64_t ldx, const uint16_t* 
 /// tail pick weighs ~1.4x a top-10 one), off with top-10 (Qwen3.8 reads clean without it).  STRATA_ROUTE_WMAX=<w> sets it for
 /// any model.  Decode (verify.cpp) and the prompt path (prefill.cpp) both take it from standin_wmax_default().
 inline constexpr float kStandinWmaxDefault = 0.099f;
-inline constexpr int kStandinWmaxOffTopK = 10;   ///< the top-k measured clean and faster without the limit (Qwen3.8)
+/// The top-k the router's default-on rules were measured on: Qwen3.8's 512 x 10 router.  STRATA_ROUTE_TAIL_SKIP's default rank 7 (it drops
+/// the 8th-10th expert of ten) is on only at this top-k, and the stand-ins' weight limit is off from it up (the top-k measured clean and
+/// faster without the limit).  Any other top-k (Qwen4's 8) takes the measured-elsewhere defaults: no tail skip, the weight limit on.
+inline constexpr int kMeasuredTopK = 10;
+inline constexpr int kStandinWmaxOffTopK = kMeasuredTopK;   ///< the top-k measured clean and faster without the limit (Qwen3.8)
 inline float standin_wmax_default(int top_k) { return top_k >= kStandinWmaxOffTopK ? 0.0f : kStandinWmaxDefault; }
 struct RouteCfg {
     int32_t lo;

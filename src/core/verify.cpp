@@ -3664,7 +3664,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used || (ss.k != 10 && ss.k != 8) || g.ssm_state_size != 128 ||
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used || !strata::kernels::route_k_supported((int) ss.k) || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -4604,14 +4604,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     // (E13, --loop-adapter) step i's residual write stays pending for its successor's cross-pass mixer, which folds it (the fused write
-    // is bitwise the separate one at hc 4 only, so the width is 4).  The audit: nothing reads R between the step's end and the mixer, because
+    // is bitwise the separate one only at a compiled hyper-connection instance (fused_gr_supported: the measured hc 4 geometries of
+    // Qwen3.8 and Qwen4), so a fold needs one).  The audit: nothing reads R between the step's end and the mixer, because
     // a checkpoint (save_anchor / save_mprev) reads R at the step's end (so such a step writes), LoopCD is a checkpoint, the cvec and the
     // cyclic / split paths read R at the step's end (so they are excluded), and the look-ahead, the learner and the drafter read mixed_ and
     // not R before the head.  Both the successor's pending flag and the predecessor's write skip use this one predicate.
     auto defers_at = [&](size_t i) -> bool {
         if (!loop_on || cyc || split_ || i >= loop_plan.size() || i + 1 >= loop_plan.size()) return false;
         const LoopStep& s = loop_plan[i];
-        return s.defer_write_after && loop_plan[i + 1].fold_pending_write && HC == 4 && !s.save_anchor_after && !s.save_mprev_after &&
+        return s.defer_write_after && loop_plan[i + 1].fold_pending_write && fused_gr_supported(g.n_embd, HC, g.hc_lr) && !s.save_anchor_after && !s.save_mprev_after &&
                !cvec().covers(s.layer);
     };
     auto pre = [&](size_t sidx, int grp) -> bool {
