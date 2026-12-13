@@ -132,7 +132,7 @@ def expert_used(r) -> int:
     return int(hits[0].parts[hits[0].data[0]][0])
 
 
-def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool) -> None:
+def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool, prefc_plus_one: bool = False) -> None:
     import gguf   # the llama.cpp gguf-py (tools/_paths.py)
     T = {t.name: t for t in r.tensors}
 
@@ -178,9 +178,13 @@ def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool) -> None:
     q8 = gguf.GGMLQuantizationType.Q8_0
     dense.add("fc_embedding.weight", "q8_0", N, N, gguf.quants.quantize(np.ascontiguousarray(eh[:, :N], dtype=np.float32), q8).tobytes())
     dense.add("fc_hidden.weight", "q8_0", N, N, gguf.quants.quantize(np.ascontiguousarray(eh[:, N:], dtype=np.float32), q8).tobytes())
-    en = norm("blk.40.nextn.enorm.weight")
+    # the pre-fc norms (enorm, hnorm) take +1.0 with --prefc-norm-plus-one, and only these two (a test variant)
+    def prefc(name: str) -> np.ndarray:
+        g = norm(name)
+        return g + 1.0 if prefc_plus_one else g   # not "+ 0.0" when off: the default output stays byte-identical
+    en = prefc("blk.40.nextn.enorm.weight")
     dense.add("pre_fc_norm_embedding.weight", "f32", 1, en.size, f32(en))
-    hn = norm("blk.40.nextn.hnorm.weight")
+    hn = prefc("blk.40.nextn.hnorm.weight")
     dense.add("pre_fc_norm_hidden.weight", "f32", 1, hn.size, f32(hn))
     # the final mixer (the MTP block's hc head)
     hm, hu = mat("blk.40.nextn.hc_head_down.weight"), mat("blk.40.nextn.hc_head_up.weight")   # [hc_lr, hc_dim], [hc_dim, hc_lr]
@@ -270,6 +274,9 @@ def main() -> int:
                          "(as tools/mtp_qwen4_rt.py)")
     ap.add_argument("--keep-embd", action="store_true",
                     help="qwen4: also write token_embd and output.weight into dense.bin (default: left out; the engine never reads them)")
+    ap.add_argument("--prefc-norm-plus-one", action="store_true",
+                    help="qwen4: add 1.0 to the pre-fc norms enorm and hnorm only (not the q/k norms or any other norm). "
+                         "Default off: the GGUF gammas as they are. tools/mtp_rt_patch_prefc.py makes the same change on an existing dir")
     a = ap.parse_args()
     from _paths import add_gguf_py   # the llama.cpp gguf-py (tools/_paths.py), imported after --help
     add_gguf_py()
@@ -281,7 +288,7 @@ def main() -> int:
     if a.layout == "qfn":
         convert_qfn(r, out, plus_one)
     else:
-        convert_qwen4(r, out, plus_one, not a.keep_embd)
+        convert_qwen4(r, out, plus_one, not a.keep_embd, a.prefc_norm_plus_one)
     return 0
 
 
