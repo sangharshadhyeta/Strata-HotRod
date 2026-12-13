@@ -458,7 +458,10 @@ public:
                     double launch_ms = 0.0, wait_ms = 0.0;
                     /// STRATA_LA_NEED: the decode windows the look-ahead node ran in, and how many computed each dist (by route_pred_slot: 1, 2, 4)
                     int64_t need_windows = 0; int64_t gemv_windows[kPredNeedSlots] = {}, sel_windows[kPredNeedSlots] = {};
-                    int64_t why_windows[kPredNeedSlots][kNeedReasons] = {}; };
+                    int64_t why_windows[kPredNeedSlots][kNeedReasons] = {};
+                    /// STRATA_LA_TIMING: the look-ahead node's parts (cumulative ms; all zero unless the node was split for timing):
+                    /// the router GEMV per dist (gemv_ms_dist, by route_pred_slot), the learner's forward, the top-k (select), the mask/edge/tail (tail)
+                    double gemv_ms_dist[kPredNeedSlots] = {}, learner_ms = 0.0, select_ms = 0.0, tail_ms = 0.0; };
     LaCost la_cost() const;
     static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
@@ -985,8 +988,8 @@ private:
     // stream as event-record nodes inside each decode window graph, read back after the window's own sync in run().
     // Keyed by the window size and the graph variant (T * 2 + ar_off_).  The times of one window are the intervals
     // between consecutive boundaries in the stream's order; the forked shared-expert stream is a separate pair.
-    static constexpr int kStageN = 16;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write, look-ahead node
-    static constexpr int kStagePerLayer = 18;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post, the look-ahead node's 2)
+    static constexpr int kStageN = 22;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write, look-ahead node, then (STRATA_LA_TIMING) the look-ahead's parts: gemv per dist (3), learner, select, tail
+    static constexpr int kStagePerLayer = 24;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post, the look-ahead node's 2, its 6 parts under STRATA_LA_TIMING)
     struct StageMark { cudaEvent_t ev; int stage; };
     struct StageChain {
         std::vector<cudaEvent_t> owned;   // created before the capture, destroyed with the verifier

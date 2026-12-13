@@ -20324,6 +20324,20 @@ int main(int argc, char** argv) {
                     else
                         len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, lc.learner ? ", learner: no learning window" : ", learner off");
                     std::fprintf(stderr, "%s\n", la_txt);
+                    // STRATA_LA_TIMING: the node's parts (gemv per dist, learner forward, top-k, mask/edge/tail), per decode window of the request
+                    double gsum = 0.0;
+                    char gd_txt[160];
+                    int gl = 0;
+                    for (int s = 0; s < strata::core::kPredNeedSlots; ++s) {
+                        const double gd = lc.gemv_ms_dist[s] - lc_prev.gemv_ms_dist[s];
+                        gsum += gd;
+                        gl += std::snprintf(gd_txt + gl, sizeof gd_txt - (size_t) gl, "%sd%d %.3f", s > 0 ? ", " : "",
+                                            strata::kernels::route_pred_dist(s), gd / nw);
+                    }
+                    if (gsum + (lc.learner_ms - lc_prev.learner_ms) + (lc.select_ms - lc_prev.select_ms) + (lc.tail_ms - lc_prev.tail_ms) > 0.0)
+                        std::fprintf(stderr, "strata serve: look-ahead parts: gemv %.3f (%s), select %.3f, learner %.3f, tail %.3f ms/window (%.0f windows)\n",
+                                     gsum / nw, gd_txt, (lc.select_ms - lc_prev.select_ms) / nw, (lc.learner_ms - lc_prev.learner_ms) / nw,
+                                     (lc.tail_ms - lc_prev.tail_ms) / nw, nw);
                     // STRATA_LA_NEED: per dist, the decode windows whose router GEMV ran (gemv) and whose picks ran (picks), and which readers asked
                     // for the dist (a reader's reason counts the windows it asked; learner: the GEMV kept for the learner alone; unset: no dispatch wired)
                     const double nn = (double) (lc.need_windows - lc_prev.need_windows);

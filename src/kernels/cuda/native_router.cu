@@ -2488,6 +2488,7 @@ struct PredSelArgs {
     unsigned long long* tskip;
     int tail_all;
     const uint32_t* need;   // STRATA_LA_NEED: the device word of the dists this launch computes (nullptr: all)
+    int phase;              // 0: the fused chain; 1: the top-k only; 2: the post steps only (route_pred_select's phase)
 };
 template <int NE, int K>
 __global__ void route_pred_sel_k(PredSelArgs a) {
@@ -2498,8 +2499,9 @@ __global__ void route_pred_sel_k(PredSelArgs a) {
     int32_t* id = a.ids[d];
     float* w = a.w[d];
     // the look-ahead's logits are its own [8][NE] slot rows (route_pred_logits), its picks and weights [8][K]: the model's shape
-    route_warp_topk<NE, K>(lg + (size_t) t * NE, id + (size_t) t * K, w + (size_t) t * K, (int) threadIdx.x);
+    if (a.phase != 2) route_warp_topk<NE, K>(lg + (size_t) t * NE, id + (size_t) t * K, w + (size_t) t * K, (int) threadIdx.x);
     __syncwarp();
+    if (a.phase == 1) return;   // uniform across the block
     if (a.flags[d] & 1u) {
         route_mask_warp<K>(lg, id, w, a.mask[d], t, a.lo_mask, a.edge_mask, nullptr, a.mstats, nullptr, a.layer[d], 0, a.layer[d] == 0,
                         a.mres[d], a.ring[d], a.cheap[d], nullptr, a.ctrl, a.cost_lo, a.fctrl, NE);
@@ -2509,7 +2511,7 @@ __global__ void route_pred_sel_k(PredSelArgs a) {
     __syncwarp();
     if (a.flags[d] & 4u) pred_tail_read_warp(lg, id, w, a.res[d], a.cfg, a.tskip, t, a.tail_all);
 }
-void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need) {
+void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need, int phase) {
     if (!pred_shape_ok()) throw std::invalid_argument(pred_shape_msg);
     if (!stream || n_tok < 1 || n_tok > 8) throw std::invalid_argument("route_pred_select: a stream and 1..8 rows");
     PredSelArgs a{};
@@ -2530,6 +2532,7 @@ void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, in
     a.n_tok = n_tok; a.lo_mask = g_mask_lo; a.edge_mask = g_mask_edge; a.cost_lo = g_mask_cost_lo; a.ctrl = g_mask_ctrl_dev;
     a.fctrl = g_frag_ctrl_dev; a.mstats = g_mask_stats; a.cfg = cfg; a.eskip = g_pred_skip; a.tskip = g_pred_tail; a.tail_all = tail_all;
     a.need = need;
+    a.phase = phase;
     // the instance of the look-ahead's shape (the compiled (experts, k) pairs of native_router_topk_supported; pred_shape_ok checked it)
     const dim3 grid((unsigned) n_tok, kRoutePredDists);
     if (g_pred_ne == 512 && g_pred_k == 10)

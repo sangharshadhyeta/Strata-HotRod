@@ -132,7 +132,9 @@ inline bool pcie_early_env() {
     return on;
 }
 enum StageId : int { kStOther = 0, kStHc, kStAttn, kStGdn, kStFfn, kStRouter, kStDoor, kStShared,
-                     kStPlan, kStVram, kStPcieWait, kStPcieExp, kStCpuWait, kStRows, kStHcWrite, kStLa };
+                     kStPlan, kStVram, kStPcieWait, kStPcieExp, kStCpuWait, kStRows, kStHcWrite, kStLa,
+                     // STRATA_LA_TIMING's split of the look-ahead node (lookahead_node, the fused path): the GEMV of dist slot s is kStLaGemv + s
+                     kStLaGemv, kStLaGemv2, kStLaGemv4, kStLaLearn, kStLaSel, kStLaTail };
 constexpr int kStLater = 0x100;   // --loop-adapter: a stage mark recorded by a later pass (pass > 0) is charged to stage_ms2_
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
@@ -4327,6 +4329,14 @@ Verifier::LaCost Verifier::la_cost() const {
     c.windows = stage_windows_;
     c.pred_ms = stage_ms_[kStLa] + stage_ms2_[kStLa];
     c.need_windows = la_need_wins_;
+    // the split parts (zero unless STRATA_LA_TIMING split the node): they are the node's time, so pred_ms counts them too
+    auto part = [this](int id) { return stage_ms_[id] + stage_ms2_[id]; };
+    for (int s = 0; s < kPredNeedSlots; ++s) c.gemv_ms_dist[s] = part(kStLaGemv + s);
+    c.learner_ms = part(kStLaLearn);
+    c.select_ms = part(kStLaSel);
+    c.tail_ms = part(kStLaTail);
+    c.pred_ms += c.learner_ms + c.select_ms + c.tail_ms;
+    for (int s = 0; s < kPredNeedSlots; ++s) c.pred_ms += c.gemv_ms_dist[s];
     for (int s = 0; s < kPredNeedSlots; ++s) {
         c.gemv_windows[s] = (int64_t) la_dist_win_[s];
         c.sel_windows[s] = (int64_t) la_sel_win_[s];
@@ -5495,8 +5505,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // STRATA_LA_NEED: the dists this window computes are read from the device word (null: all of `live`, as before)
                     const uint32_t* need_dev = strata::kernels::route_pred_need_dev();              // the picks (route_pred_select)
                     const uint32_t* gemv_dev = strata::kernels::route_pred_need_gemv_dev();         // the GEMV (learner dists stay on)
-                    if (live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, gemv_dev,
-                                                                                       strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s)) {
+                    // STRATA_LA_TIMING under the stage marks (la_parts): one GEMV launch per dist, each stage-marked.  The dists are independent
+                    // and each output is the fused launch's own, so only the launch count changes.  Off: the one fused launch, as before.
+                    const bool la_parts = la_timing_env() && stage_cur_ != nullptr;
+                    bool gemv_ok = false;
+                    if (la_parts) {
+                        gemv_ok = live != 0u;
+                        for (int di = 0; gemv_ok && di < n_look; ++di) {
+                            if (((live >> di) & 1u) != 0u)
+                                gemv_ok = strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, 1u << di, gemv_dev,
+                                                                                           strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                            if (!stage_mark(s, kStLaGemv + di, err)) return false;
+                        }
+                    } else {
+                        gemv_ok = live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, gemv_dev,
+                                                                                                 strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s);
+                    }
+                    if (gemv_ok) {
                         for (int di = 0; di < n_look; ++di) {
                             if (((live >> di) & 1u) == 0u) continue;
                             if (la_learn_win) {   // the visit's own buffers: every pass forwards the same way
@@ -5504,6 +5529,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 strata::kernels::la_learn_forward_at(la_visit(l, pass), kLookDist[di], mixed_ + tb * N, n, s, route_di);
                             }
                         }
+                        if (la_parts && !stage_mark(s, kStLaLearn, err)) return false;   // the learner's forwards (~0 when it does not learn)
                         strata::kernels::RoutePredDist pd[3];
                         for (int di = 0; di < 3; ++di) {
                             strata::kernels::RoutePredDist& p = pd[di];
@@ -5525,7 +5551,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             p.edge_on = la_edge_skip;
                             p.tail_on = la_tail_read;
                         }
-                        strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s, need_dev);
+                        if (la_parts) {   // the top-k, then the mask / edge / tail steps: two launches, each stage-marked
+                            strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s, need_dev, 1);
+                            if (!stage_mark(s, kStLaSel, err)) return false;
+                            strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s, need_dev, 2);
+                            if (!stage_mark(s, kStLaTail, err)) return false;
+                        } else {
+                            strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s, need_dev);
+                        }
                         la_done = true;
                     }
                 }

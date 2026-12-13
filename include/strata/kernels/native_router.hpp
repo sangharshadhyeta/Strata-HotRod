@@ -184,7 +184,10 @@ struct RoutePredDist {
 /// dist exactly as the one-kernel launches run it.  n_tok 1..8, tail_all as route_pred_tail_read's.  Needs the same setup as those.
 /// STRATA_LA_NEED: `need` (device word, bit = route_pred_slot) names the dists this launch computes; a dist whose bit is 0 is skipped on the
 /// device (nullptr: every dist, as before).
-void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need = nullptr);
+/// phase (STRATA_LA_TIMING's split only; 0, the default, is the fused launch): 1 = the top-k of every dist alone, 2 = the mask / edge /
+/// tail steps alone (they read the ids of the phase 1 launch before them on the same stream).  Both phases give the fused launch's values.
+void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need = nullptr,
+                       int phase = 0);
 /// STRATA_LA_NEED: the dists the next window computes (bit = route_pred_slot): `picks` the top-10 / mask / edge / tail chain, `gemv` the
 /// router GEMV (picks is a subset of gemv).  Written stream-ordered on `stream`.
 void route_pred_need_set(uint32_t picks, uint32_t gemv, void* stream);
