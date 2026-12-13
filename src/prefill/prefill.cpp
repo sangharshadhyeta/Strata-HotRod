@@ -3277,6 +3277,7 @@ struct PrefillStandin {
     PrefillStandin(int64_t n_layers, int64_t ne, int64_t T, bool residency, int64_t K) {
         // default on since 21 Oct (=0 off): short prompts read 35-45% faster (81-118 tokens: 2.3-2.8 s -> 1.3-1.8 s), answers read
         // clean (code, maths, prose, an 8.5k summary).  Unset, it follows decode: on exactly when decode's stand-ins are on.
+        hi = (int) K - 1;   // the last rank a stand-in may replace: the top-k's last (Qwen3.8 10 -> 9; Qwen4 8 -> 7). The kernels stop at r < K anyway
         const char* si = std::getenv("STRATA_PREFILL_STANDIN");
         if (si != nullptr && std::atoi(si) == 0) return;
         if (si == nullptr) {
