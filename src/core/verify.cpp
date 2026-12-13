@@ -5481,9 +5481,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool la_gpu = strata::kernels::route_pred_active() && strata::kernels::route_pred_logits() != nullptr && n <= 8 &&
                             native_router_topk_supported((int) NE, (int) K) && native_router_enabled();
         const bool la_on_sh = la_gpu && sh_fork && la_gpu_fork_env && !la_learn_win;
+        // STRATA_LA_LEARN_NEXT=1 (opt-in, default off): a learning window's look-ahead node (the learner's forward, the GEMVs, the select and
+        // the tail) runs on la_cs_ like any other window's node, not on cs.  The window joins la_cs_ before its end (ev_la_done_), so the
+        // batch (which waits for the window's end) reads the forward's output as before.  Not with the MTP drafter (its forward shares the node).
+        static const bool la_learn_next_env = [] { const char* e = std::getenv("STRATA_LA_LEARN_NEXT"); return e != nullptr && e[0] == '1'; }();
+        const bool la_learn_next = la_learn_next_env && la_learn_win && !strata::kernels::la_mtp_active();
 #if !defined(STRATA_USE_HIP)
-        const bool la_on_stream = la_gpu && !la_gpu_fork_env && la_gpu_stream_env && la_cs_ != nullptr && ev_la_fork_ != nullptr &&
-                                  ev_la_read_done_ != nullptr && ev_la_done_ != nullptr && !la_learn_win;
+        const bool la_on_stream = la_gpu && !la_gpu_fork_env && (la_gpu_stream_env || la_learn_next) && la_cs_ != nullptr && ev_la_fork_ != nullptr &&
+                                  ev_la_read_done_ != nullptr && ev_la_done_ != nullptr && (!la_learn_win || la_learn_next);
 #else
         const bool la_on_stream = false;   // HIP: the node stays on cs (the shared stream's cross-stream cost, as sh_stream_on)
 #endif

@@ -192,6 +192,8 @@ ROWS = [
      "Rank the experts the look-ahead guesses with an 8-bit copy of each router (half the bytes of the bf16 rows; the copies take VRAM; speed not yet measured).", env_on_off()),
     ("STRATA_LA_SCORE_ON_TRAIN", "Look-ahead learner on training windows", "toggle", False,
      "Run the look-ahead learner's forward and scoring only in the windows it trains, so a window no reader needs skips the GEMV.", env_on_off()),
+    ("STRATA_LA_LEARN_NEXT", "Look-ahead learner beside the window", "toggle", False,
+     "Run the look-ahead learner's forward on the look-ahead's own stream during learning windows, not on the decode stream (the window still waits for it before it ends).", env_on_off()),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
      "How much the look-ahead values exactly right guesses.", num()),
     ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",
