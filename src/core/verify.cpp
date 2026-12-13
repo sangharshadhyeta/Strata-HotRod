@@ -4293,7 +4293,11 @@ Verifier::LaCost Verifier::la_cost() const {
     c.windows = stage_windows_;
     c.pred_ms = stage_ms_[kStLa] + stage_ms2_[kStLa];
     c.need_windows = la_need_wins_;
-    for (int s = 0; s < strata::kernels::kRoutePredDists; ++s) c.dist_windows[s] = (int64_t) la_dist_win_[s];
+    for (int s = 0; s < kPredNeedSlots; ++s) {
+        c.gemv_windows[s] = (int64_t) la_dist_win_[s];
+        c.sel_windows[s] = (int64_t) la_sel_win_[s];
+        for (int r = 0; r < kNeedReasons; ++r) c.why_windows[s][r] = (int64_t) la_why_win_[s][r];
+    }
     strata::kernels::LaLearnCost lc;
     strata::kernels::la_learn_cost(lc);
     c.learner = lc.on;
@@ -4305,18 +4309,29 @@ Verifier::LaCost Verifier::la_cost() const {
     c.wait_ms = lc.wait_ms;
     return c;
 }
-// STRATA_LA_NEED: the look-ahead dists this window computes (bit = route_pred_slot).  The readers decide (expert_pred_need_bits, from their own
-// state, before the launch); a learning window computes every dist it learns.  The bits go to the device word on cs_, so the window's graph
-// (captured once) runs exactly those dists.  Counted per decode window for the timing line.
-static_assert(strata::kernels::kRoutePredDists == 3, "la_dist_win_ and LaCost::dist_windows hold the look-ahead's three dist slots");
+// STRATA_LA_NEED: which look-ahead dists this window computes (bit = route_pred_slot).  The readers decide the picks (expert_pred_need_bits, from
+// their own state, before the launch).  A graph with the learner (la_win_[T]) runs its forward in EVERY window of that size, and the forward's
+// prediction is p0 (the router GEMV's logits) + correction, so the GEMV is on for every dist the learner learns; the picks stay on the readers'
+// bits.  Both words go to the device on cs_ before the graph, so the captured kernels run exactly these dists.  Counted per decode window.
+static_assert(kPredNeedSlots == strata::kernels::kRoutePredDists, "the reason table's slots are the look-ahead's dist slots");
 void Verifier::la_need_before_launch(int T) {
     if (!strata::kernels::route_pred_active() || strata::kernels::route_pred_need_dev() == nullptr) return;
-    uint32_t bits = pred_need_d_ != nullptr ? strata::core::expert_pred_need_bits(*pred_need_d_) : ~0u;
-    if (T >= 0 && T < 9 && la_win_[T]) bits = ~0u;   // (the learner's dists: every one the node computes is masked by its own live mask)
-    strata::kernels::route_pred_need_set(bits, cs_);
+    const bool unset = pred_need_d_ == nullptr;   // no dispatch wired: every dist on (the reason line says so)
+    const uint32_t picks = unset ? ~0u : strata::core::expert_pred_need_bits(*pred_need_d_);
+    const bool learn = T >= 0 && T < 9 && la_win_[T];
+    const uint32_t gemv = learn ? ~0u : picks;   // (a learner dist's GEMV: the node's live mask keeps only the dists it learns)
+    strata::kernels::route_pred_need_set(picks, gemv, cs_);
     ++la_need_wins_;
-    for (int s = 0; s < strata::kernels::kRoutePredDists; ++s)
-        if (((bits >> s) & 1u) != 0u) ++la_dist_win_[s];
+    for (int s = 0; s < kPredNeedSlots; ++s) {
+        const bool pick_on = ((picks >> s) & 1u) != 0u, gemv_on = ((gemv >> s) & 1u) != 0u;
+        if (gemv_on) ++la_dist_win_[s];
+        if (pick_on) ++la_sel_win_[s];
+        if (unset) ++la_why_win_[s][strata::core::kNeedUnset];
+        else
+            for (int r = 0; r < kNeedReasons; ++r)
+                if (((strata::core::expert_pred_why_load(s) >> r) & 1u) != 0u) ++la_why_win_[s][r];
+        if (learn && !pick_on) ++la_why_win_[s][strata::core::kNeedLearner];   // computed for the learner alone
+    }
 }
 
 void Verifier::la_learn_before_launch(int T) {
@@ -5432,8 +5447,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         live |= 1u << di;
                     }
                     // STRATA_LA_NEED: the dists this window computes are read from the device word (null: all of `live`, as before)
-                    const uint32_t* need_dev = strata::kernels::route_pred_need_dev();
-                    if (live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, need_dev,
+                    const uint32_t* need_dev = strata::kernels::route_pred_need_dev();              // the picks (route_pred_select)
+                    const uint32_t* gemv_dev = strata::kernels::route_pred_need_gemv_dev();         // the GEMV (learner dists stay on)
+                    if (live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, gemv_dev,
                                                                                        strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s)) {
                         for (int di = 0; di < n_look; ++di) {
                             if (((live >> di) & 1u) == 0u) continue;

@@ -321,6 +321,19 @@ uint32_t expert_pred_need_load();
 /// The bits for the window that is about to launch, from the readers' own state (the dispatch's tables and the confident rule's cells).
 struct ExpertDispatch;
 uint32_t expert_pred_need_bits(const ExpertDispatch& d);
+/// STRATA_LA_NEED reasons, one bit each (the value is the bit's index): which reader asked for a slot in the last decision.
+enum PredNeedReason : int {
+    kNeedRing = 0,         ///< the ring feeds the slot's targets (dists 1 and 2)
+    kNeedWarmUngated,      ///< the warm reads the slot with no confident rule (every candidate is read)
+    kNeedWarmCell,         ///< the confident rule has an open cell in the slot
+    kNeedStandin,          ///< the stand-in-rank read is on with an idle I/O worker: its candidates come from the closed cells
+    kNeedLearner,          ///< (verifier) a learning graph computes the slot's GEMV for the learner's forward
+    kNeedUnset,            ///< (verifier) no dispatch is wired: every slot is on by default
+    kNeedReasons
+};
+inline constexpr int kPredNeedSlots = 3;   ///< the look-ahead's dist slots (route_pred_slot: 1, 2, 4); route_pred_select's kRoutePredDists
+/// the reason bits of the slot's last decision (1 << PredNeedReason)
+uint32_t expert_pred_why_load(int slot);
 /// SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time (steady clock, ns, summed; the request's stats line takes it),
 /// the decode windows it ran in, the guesses it considered and queued, and (STRATA_TAIL_ADAPT=1) the windows the tail was restricted
 inline std::atomic<long long> la_ra_ns{0}, la_ra_windows{0}, la_ra_considered{0}, la_ra_queued{0}, la_tail_restrict_windows{0};

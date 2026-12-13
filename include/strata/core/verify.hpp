@@ -455,7 +455,8 @@ public:
     struct LaCost { int64_t windows = 0; double pred_ms = 0.0; bool learner = false, timed = false; int64_t learn_windows = 0, trained = 0, waited = 0;
                     double launch_ms = 0.0, wait_ms = 0.0;
                     /// STRATA_LA_NEED: the decode windows the look-ahead node ran in, and how many computed each dist (by route_pred_slot: 1, 2, 4)
-                    int64_t need_windows = 0; int64_t dist_windows[3] = {}; };
+                    int64_t need_windows = 0; int64_t gemv_windows[kPredNeedSlots] = {}, sel_windows[kPredNeedSlots] = {};
+                    int64_t why_windows[kPredNeedSlots][kNeedReasons] = {}; };
     LaCost la_cost() const;
     static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
@@ -1048,8 +1049,10 @@ private:
     // STRATA_LA_NEED: the look-ahead dists each decode window computes, decided from the readers' state before its launch (la_need_before_launch)
     void la_need_before_launch(int T);
     const struct ExpertDispatch* pred_need_d_ = nullptr;   // the dispatch whose readers decide the dists (set_pred_need_dispatch)
-    uint64_t la_dist_win_[3] = {};   // decode windows that computed each look-ahead dist (by route_pred_slot), since the request's line
-    int64_t la_need_wins_ = 0;       // decode windows the look-ahead node ran in (with its dist bits)
+    uint64_t la_dist_win_[kPredNeedSlots] = {};   // decode windows whose GEMV computed each dist slot (route_pred_slot), cumulative
+    uint64_t la_sel_win_[kPredNeedSlots] = {};    // ... whose picks (top-10, mask, tail) were computed for each slot
+    uint64_t la_why_win_[kPredNeedSlots][kNeedReasons] = {};   // ... per reason (PredNeedReason) that asked for the slot
+    int64_t la_need_wins_ = 0;                    // decode windows the look-ahead node ran in (with its dist bits)
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

@@ -19884,16 +19884,26 @@ int main(int argc, char** argv) {
                                              (lc.wait_ms - lc_prev.wait_ms) / mw);
                     else
                         len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, lc.learner ? ", learner: no learning window" : ", learner off");
-                    // STRATA_LA_NEED: the windows that computed each dist (the readers' decision; every dist when the decision is off)
+                    std::fprintf(stderr, "%s\n", la_txt);
+                    // STRATA_LA_NEED: per dist, the decode windows whose router GEMV ran (gemv) and whose picks ran (picks), and which readers asked
+                    // for the dist (a reader's reason counts the windows it asked; learner: the GEMV kept for the learner alone; unset: no dispatch wired)
                     const double nn = (double) (lc.need_windows - lc_prev.need_windows);
                     if (nn > 0) {
-                        len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, ", dists computed in %.0f windows:", nn);
-                        for (int s = 0; s < strata::kernels::kRoutePredDists; ++s)
-                            len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, " d%d %lld%s", strata::kernels::route_pred_dist(s),
-                                                 (long long) (lc.dist_windows[s] - lc_prev.dist_windows[s]),
-                                                 s + 1 < strata::kernels::kRoutePredDists ? "," : "");
+                        static const char* const kReasonName[strata::core::kNeedReasons] = {"ring", "warm-ungated", "warm-cell", "standin", "learner", "unset"};
+                        char need_txt[512];
+                        int nl = std::snprintf(need_txt, sizeof need_txt, "strata serve: look-ahead dists over %.0f decode windows:", nn);
+                        for (int s = 0; s < strata::core::kPredNeedSlots; ++s) {
+                            nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, " d%d gemv %lld picks %lld [",
+                                                strata::kernels::route_pred_dist(s), (long long) (lc.gemv_windows[s] - lc_prev.gemv_windows[s]),
+                                                (long long) (lc.sel_windows[s] - lc_prev.sel_windows[s]));
+                            for (int r = 0; r < strata::core::kNeedReasons; ++r)
+                                nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, "%s%s %lld", r > 0 ? ", " : "", kReasonName[r],
+                                                    (long long) (lc.why_windows[s][r] - lc_prev.why_windows[s][r]));
+                            nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, "]%s",
+                                                s + 1 < strata::core::kPredNeedSlots ? ";" : "");
+                        }
+                        std::fprintf(stderr, "%s\n", need_txt);
                     }
-                    std::fprintf(stderr, "%s\n", la_txt);
                 }
                 lc_prev = lc;
             }

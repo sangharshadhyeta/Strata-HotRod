@@ -2094,6 +2094,9 @@ static int g_pred_ne = 0;
 static int g_pred_k = 0;
 // STRATA_LA_NEED: the dists this window's look-ahead computes, one bit per slot (route_pred_slot).  A device word (cudaMalloc, stream-ordered
 // writes from route_pred_need_set): the graph's look-ahead kernels read it at each launch, so a dist whose bit is 0 costs no more than its exit.
+// two words: [0] the dists whose picks (top-10, mask, edge skip, tail read) this window computes; [1] the dists whose GEMV it computes
+// (a learning graph's learner needs its base logits for every dist it learns, so [1] can be wider than [0]; [0] is a subset of [1])
+static constexpr int kNeedWords = 2;
 static uint32_t* g_need_dev = nullptr;
 bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
     if (g_pred_host != nullptr) return n_expert == g_pred_ne && k == g_pred_k;   // allocated once: the same shape again is fine
@@ -2112,8 +2115,8 @@ bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
     g_pred_k = k;
     for (size_t i = 0; i < n; ++i) g_pred_host[i] = -1;
     // every dist on until a window says otherwise (the first launch sets the word anyway); no word: the kernels run every dist as before
-    uint32_t all_dists = ~0u;
-    if (cudaMalloc((void**) &g_need_dev, sizeof all_dists) != cudaSuccess || cudaMemcpy(g_need_dev, &all_dists, sizeof all_dists, cudaMemcpyHostToDevice) != cudaSuccess) {
+    const uint32_t all_dists[kNeedWords] = {~0u, ~0u};
+    if (cudaMalloc((void**) &g_need_dev, sizeof all_dists) != cudaSuccess || cudaMemcpy(g_need_dev, all_dists, sizeof all_dists, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaGetLastError();
         if (g_need_dev != nullptr) cudaFree(g_need_dev);
         g_need_dev = nullptr;
@@ -2131,12 +2134,14 @@ void route_pred_park(bool parked) { g_pred_parked = parked; }
 bool route_pred_active() { return g_pred_host != nullptr && !g_pred_parked && scratch_here(); }
 // STRATA_LA_NEED: the dists this window computes (bit = route_pred_slot).  Stream-ordered: the copy runs on `stream` after the work already
 // queued there, so the window's graph reads the word the host chose for it.  No word (or another GPU's scratch): nothing is written.
-void route_pred_need_set(uint32_t bits, void* stream) {
+void route_pred_need_set(uint32_t picks, uint32_t gemv, void* stream) {
     if (g_need_dev == nullptr || stream == nullptr || !scratch_here()) return;
-    cudaMemcpyAsync(g_need_dev, &bits, sizeof bits, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+    const uint32_t words[kNeedWords] = {picks, gemv};
+    cudaMemcpyAsync(g_need_dev, words, sizeof words, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
     cudaGetLastError();
 }
 const uint32_t* route_pred_need_dev() { return g_need_dev != nullptr && scratch_here() ? g_need_dev : nullptr; }
+const uint32_t* route_pred_need_gemv_dev() { return g_need_dev != nullptr && scratch_here() ? g_need_dev + 1 : nullptr; }
 const int32_t* route_pred_host() { return g_pred_host; }
 int route_pred_k() { return g_pred_host != nullptr ? g_pred_k : 0; }
 int32_t* route_pred_dev(int64_t target_layer, int dist) {

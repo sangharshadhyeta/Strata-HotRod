@@ -7169,30 +7169,42 @@ static constexpr int kWarmCount = (int) (sizeof kWarmDist / sizeof kWarmDist[0])
 static constexpr int kRingLastDist = 2;          // the ring feeds the targets of dists 1 and 2 (expert_pool_dispatch_multi)
 static bool pred_need_has(uint32_t bits, int dist) { return ((bits >> route_pred_slot(dist)) & 1u) != 0u; }
 static std::atomic<uint32_t> g_pred_need{~0u};   // every dist until a window's decision says otherwise
+static std::atomic<uint32_t> g_pred_why[kPredNeedSlots] = {};   // per slot: the reasons (1 << PredNeedReason) of the last decision
 void expert_pred_need_store(uint32_t bits) { g_pred_need.store(bits, std::memory_order_relaxed); }
 uint32_t expert_pred_need_load() { return g_pred_need.load(std::memory_order_relaxed); }
+uint32_t expert_pred_why_load(int slot) {
+    return slot >= 0 && slot < kPredNeedSlots ? g_pred_why[slot].load(std::memory_order_relaxed) : 0u;
+}
 uint32_t expert_pred_need_bits(const ExpertDispatch& d) {
-    if (d.gpu_pred == nullptr || d.gpu_pred_k <= 0) {   // no table: nothing reads the look-ahead's picks
-        expert_pred_need_store(0u);
-        return 0u;
-    }
-    FileExpertSource* fs = dynamic_cast<FileExpertSource*>(d.src);
-    const bool ring = d.fs != nullptr && d.fs->ring && d.host_res != nullptr;
-    const bool warm = d.gpu_pred_warm && d.src != nullptr && !d.src->all_in_ram();
-    const bool conf = la_conf_on() && fs != nullptr && fs->la_conf_ready();
-    const bool spare = fs != nullptr && fs->io_workers() > (int) fs->io_queue_depth();
-    const bool sr_read = standin_read_on() && spare && la_tail_read_mode.load(std::memory_order_relaxed) == 2;
-    const int n_warm = d.gpu_pred_d4 ? kWarmCount : kWarmCount - 1;   // dist 4 (the last entry) only with the learner's head
+    // each reader that asks for a slot records its reason (no short-circuit: the log shows every reader that wanted it)
+    uint32_t why[kPredNeedSlots] = {};
     uint32_t bits = 0;
-    for (int di = 0; di < n_warm; ++di) {
-        const int dist = kWarmDist[di];
-        bool need = ring && dist <= kRingLastDist;
-        if (warm && !need) {
-            if (!conf || sr_read) need = true;
-            else
-                for (int r = 0; r < d.gpu_pred_k && !need; ++r) need = fs->la_conf_would_open(di * d.gpu_pred_k + r);
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0) {   // (no table: nothing reads the look-ahead's picks)
+        FileExpertSource* fs = dynamic_cast<FileExpertSource*>(d.src);
+        const bool ring = d.fs != nullptr && d.fs->ring && d.host_res != nullptr;
+        const bool warm = d.gpu_pred_warm && d.src != nullptr && !d.src->all_in_ram();
+        const bool conf = la_conf_on() && fs != nullptr && fs->la_conf_ready();
+        const bool spare = fs != nullptr && fs->io_workers() > (int) fs->io_queue_depth();
+        const bool sr_read = standin_read_on() && spare && la_tail_read_mode.load(std::memory_order_relaxed) == 2;
+        const int n_warm = d.gpu_pred_d4 ? kWarmCount : kWarmCount - 1;   // dist 4 (the last entry) only with the learner's head
+        for (int di = 0; di < n_warm; ++di) {
+            const int slot = route_pred_slot(kWarmDist[di]);
+            if (ring && kWarmDist[di] <= kRingLastDist) why[slot] |= 1u << kNeedRing;
+            if (warm) {
+                if (!conf) why[slot] |= 1u << kNeedWarmUngated;
+                if (sr_read) why[slot] |= 1u << kNeedStandin;
+                if (conf && !sr_read)
+                    for (int r = 0; r < d.gpu_pred_k; ++r)
+                        if (fs->la_conf_would_open(di * d.gpu_pred_k + r)) {
+                            why[slot] |= 1u << kNeedWarmCell;
+                            break;
+                        }
+            }
         }
-        if (need) bits |= 1u << route_pred_slot(dist);
+    }
+    for (int s = 0; s < kPredNeedSlots; ++s) {
+        if (why[s] != 0u) bits |= 1u << s;
+        g_pred_why[s].store(why[s], std::memory_order_relaxed);
     }
     expert_pred_need_store(bits);
     return bits;

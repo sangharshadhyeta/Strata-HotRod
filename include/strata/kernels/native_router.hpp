@@ -174,9 +174,11 @@ struct RoutePredDist {
 /// STRATA_LA_NEED: `need` (device word, bit = route_pred_slot) names the dists this launch computes; a dist whose bit is 0 is skipped on the
 /// device (nullptr: every dist, as before).
 void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need = nullptr);
-/// STRATA_LA_NEED: the dists the next window's look-ahead computes (bit = route_pred_slot), written stream-ordered on `stream`.
-void route_pred_need_set(uint32_t bits, void* stream);
-const uint32_t* route_pred_need_dev();   ///< the device word route_pred_need_set writes (nullptr: none, all dists run)
+/// STRATA_LA_NEED: the dists the next window computes (bit = route_pred_slot): `picks` the top-10 / mask / edge / tail chain, `gemv` the
+/// router GEMV (picks is a subset of gemv).  Written stream-ordered on `stream`.
+void route_pred_need_set(uint32_t picks, uint32_t gemv, void* stream);
+const uint32_t* route_pred_need_dev();        ///< the picks word route_pred_need_set writes (nullptr: none, all dists run)
+const uint32_t* route_pred_need_gemv_dev();   ///< the GEMV word (nullptr: as route_pred_need_dev)
 /// STRATA_MASK (opt-in, changes the output): the per-layer mask of the least-used experts, device [layers][n_expert] (1 = masked),
 /// set once at start on the current GPU; lo / edge are the mask's floor (RANKS lo, or STRATA_MASK_FLOOR), EDGE.  cost_lo (< 0: lo) is the
 /// stand-ins' first rank: the SSD-demand counters count only the router's picks below it.  false: `msg` says why.
