@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/latent_share.hpp"   // latent-experts branch: the D rows and the group labels the CPU pool reads
@@ -6383,13 +6384,19 @@ bool write_file_atomic(const std::string& path, Fill fill) {
     return true;
 }
 std::string shadow_path() { return (std::filesystem::path(g_live_path).parent_path() / "layer-shadow.bin").string(); }
+// "SLH4": u32 magic, u32 layers (the model's, clamped to the table), u64 model identity (learned_identity), then one record per layer.
+// The older "SLH3" (no layer count, no identity) is not read: its layers are unknown, so it cannot be checked against this model.
+constexpr uint32_t kShadowMagic = 0x34484c53u;          // "SLH4"
+constexpr uint32_t kShadowLegacyMagic = 0x33484c53u;    // "SLH3"
 // callers hold g_sh_mu
 void shadow_save_locked() {
-    if (g_live_path.empty()) return;
-    const uint32_t mg = 0x33484c53u, nl = (uint32_t) kLayerMultCap;   // "SLH3"
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const uint32_t mg = kShadowMagic, nl = (uint32_t) std::min<int64_t>(id.n_layers, kLayerMultCap);
+    const uint64_t fp = id.fp;
     const bool ok = write_file_atomic(shadow_path(), [&](FILE* f) {
-        if (!put_bytes(f, &mg, 4, 1) || !put_bytes(f, &nl, 4, 1)) return false;
-        for (int l = 0; l < kLayerMultCap; ++l) {
+        if (!put_bytes(f, &mg, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &fp, sizeof fp, 1)) return false;
+        for (int l = 0; l < (int) nl; ++l) {
             const LearnLayer& L = g_sh[l];
             const uint8_t fl[2] = {(uint8_t) L.settled, (uint8_t) L.fast_done};
             if (!put_bytes(f, fl, 1, 2) || !put_bytes(f, &L.n, 4, 1) || !put_bytes(f, &L.sk, 8, 1) || !put_bytes(f, &L.us, 8, 1) ||
@@ -6401,20 +6408,34 @@ void shadow_save_locked() {
 }
 void shadow_load_locked() {
     g_sh_loaded = true;
-    if (g_live_path.empty()) return;
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const int n_sh = (int) std::min<int64_t>(id.n_layers, kLayerMultCap);
     FILE* f = std::fopen(shadow_path().c_str(), "rb");
     if (f == nullptr) return;
     uint32_t mg = 0, nl = 0;
-    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1;
-    if (!got_head || mg != 0x33484c53u || nl != (uint32_t) kLayerMultCap) {
+    uint64_t fp = 0;
+    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&fp, sizeof fp, 1, f) == 1;
+    if (mg == kShadowLegacyMagic) {
         std::fclose(f);
-        if (!got_head) std::fprintf(stderr, "strata serve: layer learn: %s is incomplete (shorter than its header says): rejected, starting fresh\n", shadow_path().c_str());
+        std::fprintf(stderr, "strata serve: layer learn: %s is the old format (no layer count, no model identity): not loaded, starting fresh\n", shadow_path().c_str());
+        return;
+    }
+    if (!got_head && mg == kShadowMagic) {
+        std::fclose(f);
+        std::fprintf(stderr, "strata serve: layer learn: %s is incomplete (shorter than its header says): rejected, starting fresh\n", shadow_path().c_str());
+        return;
+    }
+    if (!got_head || mg != kShadowMagic) { std::fclose(f); return; }
+    if (fp != id.fp || (int) nl != n_sh) {
+        std::fclose(f);
+        std::fprintf(stderr, "strata serve: layer learn: %s is for another model or shape: ignored, starting fresh\n", shadow_path().c_str());
         return;
     }
     // read everything first: a short file is rejected as a whole, the learner keeps its fresh state
     LearnLayer in[kLayerMultCap];
     bool full = true;
-    for (int l = 0; l < kLayerMultCap && full; ++l) {
+    for (int l = 0; l < n_sh && full; ++l) {
         LearnLayer& L = in[l];
         uint8_t fl[2] = {0, 0};
         full = std::fread(fl, 1, 2, f) == 2 && std::fread(&L.n, 4, 1, f) == 1 && std::fread(&L.sk, 8, 1, f) == 1 && std::fread(&L.us, 8, 1, f) == 1 &&
@@ -6427,7 +6448,7 @@ void shadow_load_locked() {
         return;
     }
     int settled = 0;
-    for (int l = 0; l < kLayerMultCap; ++l) { settled += in[l].settled ? 1 : 0; g_sh[l] = in[l]; }
+    for (int l = 0; l < n_sh; ++l) { settled += in[l].settled ? 1 : 0; g_sh[l] = in[l]; }
     std::fprintf(stderr, "strata serve: layer learn: state loaded from %s (%d layers settled: they skip from the start)\n", shadow_path().c_str(), settled);
 }
 int learn_mode() {   // 0 off, 1 sample, 2 full (the default mode)
@@ -6576,38 +6597,56 @@ void slot_share_compute(int n_layers, float* f, double* nsm) {
     for (int l = 0; l < n_layers && l < kLayerMultCap; ++l)
         f[l] = (nsm[l] < 0 || mean <= 0.0) ? 1.0f : (float) std::min(2.0, std::max(0.5, nsm[l] / mean));
 }
-void slot_save_locked() {   // "SSH1", layers, settled, factors, shares
-    if (g_live_path.empty()) return;
-    const uint32_t mg = 0x31485353u, nl = (uint32_t) kLayerMultCap;
+// "SSH2": u32 magic, u32 layers (clamped to the table), u64 model identity, u8 settled, factors, shares.  "SSH1" (no layer count, no identity) is not read.
+constexpr uint32_t kSlotMagic = 0x32485353u;          // "SSH2"
+constexpr uint32_t kSlotLegacyMagic = 0x31485353u;    // "SSH1"
+void slot_save_locked() {
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const uint32_t mg = kSlotMagic, nl = (uint32_t) std::min<int64_t>(id.n_layers, kLayerMultCap);
+    const uint64_t fp = id.fp;
     const uint8_t st = g_slot_settled ? 1 : 0;
     const bool ok = write_file_atomic(slot_path(), [&](FILE* f) {
-        return put_bytes(f, &mg, 4, 1) && put_bytes(f, &nl, 4, 1) && put_bytes(f, &st, 1, 1) &&
-               put_bytes(f, g_slot_f, sizeof(float), kLayerMultCap) && put_bytes(f, g_slot_nsm_settle, sizeof(double), kLayerMultCap);
+        return put_bytes(f, &mg, 4, 1) && put_bytes(f, &nl, 4, 1) && put_bytes(f, &fp, sizeof fp, 1) && put_bytes(f, &st, 1, 1) &&
+               put_bytes(f, g_slot_f, sizeof(float), nl) && put_bytes(f, g_slot_nsm_settle, sizeof(double), nl);
     });
     if (!ok) std::fprintf(stderr, "strata serve: slot share: could not write %s (the file is unchanged)\n", slot_path().c_str());
 }
 void slot_load_locked() {
     g_slot_loaded = true;
     for (int l = 0; l < kLayerMultCap; ++l) { g_slot_f[l] = 1.0f; g_slot_prev[l] = 1.0f; g_slot_nsm_settle[l] = -1.0; }
-    if (g_live_path.empty()) return;
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const int n_sh = (int) std::min<int64_t>(id.n_layers, kLayerMultCap);
     FILE* f = std::fopen(slot_path().c_str(), "rb");
     if (f == nullptr) return;
     uint32_t mg = 0, nl = 0; uint8_t st = 0;
+    uint64_t fp = 0;
     float ff[kLayerMultCap]; double nn[kLayerMultCap];
-    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&st, 1, 1, f) == 1;
+    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&fp, sizeof fp, 1, f) == 1 && std::fread(&st, 1, 1, f) == 1;
+    if (mg == kSlotLegacyMagic) {
+        std::fclose(f);
+        std::fprintf(stderr, "strata serve: slot share: %s is the old format (no layer count, no model identity): not loaded, starting fresh\n", slot_path().c_str());
+        return;
+    }
     if (!got_head) {
         std::fclose(f);
         std::fprintf(stderr, "strata serve: slot share: %s is incomplete (shorter than its header says): rejected, starting fresh\n", slot_path().c_str());
         return;
     }
-    if (mg != 0x31485353u || nl != (uint32_t) kLayerMultCap) { std::fclose(f); return; }
-    const bool ok = std::fread(ff, sizeof(float), kLayerMultCap, f) == (size_t) kLayerMultCap && std::fread(nn, sizeof(double), kLayerMultCap, f) == (size_t) kLayerMultCap;
+    if (mg != kSlotMagic) { std::fclose(f); return; }
+    if (fp != id.fp || (int) nl != n_sh) {
+        std::fclose(f);
+        std::fprintf(stderr, "strata serve: slot share: %s is for another model or shape: ignored, starting fresh\n", slot_path().c_str());
+        return;
+    }
+    const bool ok = std::fread(ff, sizeof(float), (size_t) n_sh, f) == (size_t) n_sh && std::fread(nn, sizeof(double), (size_t) n_sh, f) == (size_t) n_sh;
     std::fclose(f);
     if (!ok) {
         std::fprintf(stderr, "strata serve: slot share: %s is incomplete (shorter than its header says): rejected, starting fresh\n", slot_path().c_str());
         return;
     }
-    for (int l = 0; l < kLayerMultCap; ++l) { g_slot_f[l] = ff[l]; g_slot_prev[l] = ff[l]; g_slot_nsm_settle[l] = nn[l]; }
+    for (int l = 0; l < n_sh; ++l) { g_slot_f[l] = ff[l]; g_slot_prev[l] = ff[l]; g_slot_nsm_settle[l] = nn[l]; }
     g_slot_settled = st != 0;
     std::fprintf(stderr, "strata serve: slot share: state loaded from %s (%s)\n", slot_path().c_str(), g_slot_settled ? "settled: the shares are applied, nothing is recomputed" : "still learning");
 }
@@ -6623,12 +6662,17 @@ void layer_live_note(int64_t layer, float w) {
     g_lhist[layer][b].fetch_add(1, std::memory_order_relaxed);
     g_lwsum[layer][b].fetch_add((uint64_t) ((double) w * 1e6), std::memory_order_relaxed);
 }
+// "LLH2": u32 magic, u32 layers, u32 bins, u64 model identity, then per layer the counts and the weight sums.  "LLH1" (no identity) is read only
+// for this model's layers and bins, and is saved as LLH2 at the next save.
+constexpr uint32_t kLiveMagic = 0x32484c4cu;         // "LLH2"
+constexpr uint32_t kLiveLegacyMagic = 0x31484c4cu;   // "LLH1"
 bool layer_live_save() {
-    if (g_live_path.empty() || g_live_layers < 1) return false;
-    const uint32_t magic = 0x31484c4cu, nl = (uint32_t) g_live_layers, nb = (uint32_t) kBins;   // "LLH1"
+    if (g_live_path.empty() || g_live_layers < 1 || !learned_identity().known) return false;
+    const uint32_t magic = kLiveMagic, nl = (uint32_t) g_live_layers, nb = (uint32_t) kBins;
+    const uint64_t fp = learned_identity().fp;
     std::vector<uint32_t> cnt((size_t) kBins); std::vector<uint64_t> ws((size_t) kBins);
     const bool ok = write_file_atomic(g_live_path, [&](FILE* f) {
-        if (!put_bytes(f, &magic, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &nb, 4, 1)) return false;
+        if (!put_bytes(f, &magic, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &nb, 4, 1) || !put_bytes(f, &fp, sizeof fp, 1)) return false;
         for (int l = 0; l < g_live_layers; ++l) {
             for (int b = 0; b < kBins; ++b) { cnt[(size_t) b] = g_lhist[l][b].load(std::memory_order_relaxed); ws[(size_t) b] = g_lwsum[l][b].load(std::memory_order_relaxed); }
             if (!put_bytes(f, cnt.data(), 4, (size_t) kBins) || !put_bytes(f, ws.data(), 8, (size_t) kBins)) return false;
@@ -6657,25 +6701,47 @@ bool layer_live_save() {
 void layer_live_persist(const std::string& path, int n_layers) {
     g_live_path = path;
     g_live_layers = std::min(n_layers, kLayerMultCap);
+    const LearnedIdentity& id = learned_identity();
+    if (!id.known) std::fprintf(stderr, "strata serve: layer live: the model identity is unknown: %s is neither loaded nor saved\n", path.c_str());
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (f != nullptr) {
+    if (f != nullptr && id.known) {
         uint32_t magic = 0, nl = 0, nb = 0;
-        const bool got_head = std::fread(&magic, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&nb, 4, 1, f) == 1;
-        const bool head = got_head && magic == 0x31484c4cu && (int) nl == g_live_layers && (int) nb == kBins;
-        bool ok = head;
-        // read everything first: a short file is rejected as a whole (the histogram stays empty)
-        std::vector<uint32_t> hc((size_t) kBins * (size_t) g_live_layers); std::vector<uint64_t> hw((size_t) kBins * (size_t) g_live_layers);
-        for (int l = 0; l < g_live_layers && ok; ++l) {
-            ok = std::fread(&hc[(size_t) l * kBins], 4, (size_t) kBins, f) == (size_t) kBins && std::fread(&hw[(size_t) l * kBins], 8, (size_t) kBins, f) == (size_t) kBins;
+        uint64_t fp = 0;
+        const bool got_head = std::fread(&magic, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&nb, 4, 1, f) == 1 &&
+                              (magic != kLiveMagic || std::fread(&fp, sizeof fp, 1, f) == 1);
+        const bool v2 = got_head && magic == kLiveMagic, legacy = got_head && magic == kLiveLegacyMagic;
+        const bool shape = (int) nl == g_live_layers && (int) nb == kBins;
+        if (!got_head) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
+        } else if (!v2 && !legacy) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is not a layer histogram: starting fresh\n", path.c_str());
+        } else if (v2 && fp != id.fp) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is for another model: ignored, starting fresh\n", path.c_str());
+        } else if (!shape) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is for another shape (layers or bins): ignored, starting fresh\n", path.c_str());
+        } else {
+            if (legacy) std::fprintf(stderr, "strata serve: layer live: %s is the old format (no model identity): loaded for this shape, re-saved keyed at the next save\n", path.c_str());
+            // read everything first: a short file is rejected as a whole (the histogram stays empty)
+            std::vector<uint32_t> hc((size_t) kBins * (size_t) g_live_layers); std::vector<uint64_t> hw((size_t) kBins * (size_t) g_live_layers);
+            bool ok = true;
+            for (int l = 0; l < g_live_layers && ok; ++l) {
+                ok = std::fread(&hc[(size_t) l * kBins], 4, (size_t) kBins, f) == (size_t) kBins && std::fread(&hw[(size_t) l * kBins], 8, (size_t) kBins, f) == (size_t) kBins;
+            }
+            std::fclose(f);
+            if (ok) {
+                for (int l = 0; l < g_live_layers; ++l)
+                    for (int b = 0; b < kBins; ++b) { g_lhist[l][b].store(hc[(size_t) l * kBins + b], std::memory_order_relaxed); g_lwsum[l][b].store(hw[(size_t) l * kBins + b], std::memory_order_relaxed); }
+                std::fprintf(stderr, "strata serve: layer live: %s loaded: the thresholds start from where the last run left off\n", path.c_str());
+            } else {
+                std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
+            }
         }
+    } else if (f != nullptr) {
         std::fclose(f);
-        if (ok) {
-            for (int l = 0; l < g_live_layers; ++l)
-                for (int b = 0; b < kBins; ++b) { g_lhist[l][b].store(hc[(size_t) l * kBins + b], std::memory_order_relaxed); g_lwsum[l][b].store(hw[(size_t) l * kBins + b], std::memory_order_relaxed); }
-        }
-        if (ok) std::fprintf(stderr, "strata serve: layer live: %s loaded: the thresholds start from where the last run left off\n", path.c_str());
-        else if (!got_head || (head && !ok)) std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
-        else std::fprintf(stderr, "strata serve: layer live: %s does not match this model, starting fresh\n", path.c_str());
     }
     static bool registered = false;
     if (!registered) { registered = true; std::atexit([] { layer_live_save(); }); }
