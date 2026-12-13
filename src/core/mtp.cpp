@@ -178,6 +178,7 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 // width must be the target's.
 struct ExpertIndex {
     int64_t ne = 512;
+    int64_t k = 10;     ///< the drafter's experts per token: experts.txt "top_k" (0 when a native dir does not record it); QFN's pack is top-10
     uint64_t blob = strata::kernels::cpu::BLOB;
     int native = -1;    ///< the ggml type of a native blob's gate/up (experts.txt "format native"); -1: the Q2_0 pack
     int native_d = -1;  ///< and of its down
@@ -187,6 +188,7 @@ bool read_expert_index(const std::string& rt_dir, const ModelGeometry& g, Expert
     ix = ExpertIndex{};
     std::ifstream f(rt_dir + "/experts.txt");
     if (!f) return true;
+    ix.k = 0;   // a native dir's top_k is read below
     std::map<std::string, std::string> kv;
     for (std::string line; std::getline(f, line);) {
         std::istringstream is(line);
@@ -215,6 +217,11 @@ bool read_expert_index(const std::string& rt_dir, const ModelGeometry& g, Expert
         ix.native = (int) gu;
         ix.native_d = (int) dt;
     }
+    if (const auto it = kv.find("top_k"); it != kv.end()) {
+        const long long k = std::atoll(it->second.c_str());
+        if (k < 1 || k > ne) { err = "mtp: " + rt_dir + "/experts.txt top_k " + it->second + " is not in 1.." + std::to_string(ne); return false; }
+        ix.k = k;
+    }
     ix.ne = ne;
     ix.blob = (uint64_t) blob;
     return true;
@@ -224,10 +231,12 @@ bool read_expert_index(const std::string& rt_dir, const ModelGeometry& g, Expert
 
 namespace {
 // STRATA_MTP_TALLY=<file> (measurement only, off by default): the drafter's router weight per rank and expert (native_route_tally),
-// written to <file> as 11 * 512 + 1 little-endian floats every 64 draft rounds and when the drafter ends.
+// written to <file> as 11 * ne + 1 little-endian floats every 64 draft rounds and when the drafter ends.
 struct MtpTally {
     const char* path = std::getenv("STRATA_MTP_TALLY");
     float* dev = nullptr;
+    int64_t ne = 0;   ///< the drafter's experts (set with dev)
+    int k = 0;        ///< the drafter's experts per token (set with dev)
     static constexpr unsigned int kSeqCap = 1u << 20;   // routed tokens kept in order (<file>.seq): 80 MiB
     int32_t* seq_ids = nullptr;
     float* seq_w = nullptr;
@@ -236,7 +245,7 @@ struct MtpTally {
     void tick() { if (dev != nullptr && (++rounds & 63u) == 0) dump(); }   // each draft entry point: the tally so far, every 64 calls
     void dump() {
         if (dev == nullptr) return;
-        std::vector<float> h(11 * 512 + 1);
+        std::vector<float> h(11 * (size_t) ne + 1);
         if (cudaMemcpy(h.data(), dev, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
         const std::string tmp = std::string(path) + ".tmp";
         if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
@@ -246,11 +255,11 @@ struct MtpTally {
             std::filesystem::rename(tmp, path, ec);
             if (ec) std::filesystem::remove(tmp, ec2);
         }
-        unsigned int n = 0;   // <file>.seq: u32 tokens, then their ids (int32 x 10 each), then their weights (float x 10 each)
+        unsigned int n = 0;   // <file>.seq: u32 tokens, then their ids (int32 x k each), then their weights (float x k each)
         if (seq_n == nullptr || cudaMemcpy(&n, seq_n, sizeof(n), cudaMemcpyDeviceToHost) != cudaSuccess) return;
         n = std::min(n, kSeqCap);
-        std::vector<int32_t> si((size_t) n * 10);
-        std::vector<float> sw((size_t) n * 10);
+        std::vector<int32_t> si((size_t) n * k);
+        std::vector<float> sw((size_t) n * k);
         if (n > 0 && (cudaMemcpy(si.data(), seq_ids, si.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
                       cudaMemcpy(sw.data(), seq_w, sw.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess)) return;
         const std::string sp = std::string(path) + ".seq", st = sp + ".tmp";
@@ -355,13 +364,13 @@ void slot_loader_main(MtpSlotLoader* L) {
     }
 }
 
-void print_slot_stats(const unsigned long long* st, uint64_t rounds, uint64_t loads) {
-    const volatile unsigned long long* v = st;   // [r] picks of rank r, [10 + r] hits of rank r (written by the kernel)
+void print_slot_stats(const unsigned long long* st, uint64_t rounds, uint64_t loads, int k) {
+    const volatile unsigned long long* v = st;   // [r] picks of rank r, [10 + r] hits of rank r (written by the kernel); r < k
     auto pct = [](unsigned long long hit, unsigned long long pick) { return pick ? 100.0 * (double) hit / (double) pick : 0.0; };
     unsigned long long h3 = 0, p3 = 0;
-    for (int r = 3; r < 10; ++r) { h3 += v[10 + r]; p3 += v[r]; }
-    std::fprintf(stderr, "strata mtp slots: %llu rounds, hits r0 %.1f%% r1 %.1f%% r2 %.1f%% r3-9 %.1f%%, %llu loads\n",
-                 (unsigned long long) rounds, pct(v[10], v[0]), pct(v[11], v[1]), pct(v[12], v[2]), pct(h3, p3),
+    for (int r = 3; r < k; ++r) { h3 += v[10 + r]; p3 += v[r]; }
+    std::fprintf(stderr, "strata mtp slots: %llu rounds, hits r0 %.1f%% r1 %.1f%% r2 %.1f%% r3-%d %.1f%%, %llu loads\n",
+                 (unsigned long long) rounds, pct(v[10], v[0]), pct(v[11], v[1]), pct(v[12], v[2]), k - 1, pct(h3, p3),
                  (unsigned long long) loads);
 }
 #endif
@@ -492,7 +501,7 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         uint8_t* zh = nullptr;
         uint8_t* zd = nullptr;
         const off_t size = ::lseek(fd, 0, SEEK_END);
-        if (size < 0 || (size_t) size < total) why = "experts.bin is shorter than 512 blobs";
+        if (size < 0 || (size_t) size < total) why = "experts.bin is shorter than " + std::to_string(ne_) + " blobs";
         else if (cudaHostAlloc((void**) &zh, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) why = "the pinned RAM copy (cudaHostAlloc) failed";
         else {
             for (size_t got = 0; got < total && why.empty();) {
@@ -517,14 +526,14 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
             zc_on_ = true;
             ::close(fd);
             std::fprintf(stderr, "strata mtp: STRATA_MTP_ZC: the drafter's %d non-resident experts are read from %.0f MiB of pinned RAM (exact, no stand-ins); a rank 0-1 miss is promoted into a slot from RAM\n",
-                         512 - n, (double) total / 1048576.0);
+                         (int) (ne_ - n), (double) total / 1048576.0);
         } else {
             if (zh) cudaFreeHost(zh);
             if (h_ptr_) { cudaFreeHost(h_ptr_); h_ptr_ = nullptr; }
             if (d_ptr_) { cudaFree(d_ptr_); d_ptr_ = nullptr; }
             (void) cudaGetLastError();
             if (slots_default_) {   // the default never takes stand-ins: without the RAM copy the whole drafter goes on the GPU
-                std::fprintf(stderr, "strata mtp: the drafter's RAM copy failed (%s): all 512 experts on the GPU\n", why.c_str());
+                std::fprintf(stderr, "strata mtp: the drafter's RAM copy failed (%s): all %lld experts on the GPU\n", why.c_str(), (long long) ne_);
                 ::close(fd);
                 cudaFree(experts_);
                 experts_ = nullptr;
@@ -538,12 +547,14 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         if (const char* iv = std::getenv("STRATA_MTP_ZC_INSTALLS"); iv != nullptr) zc_installs_ = std::max(0, std::min(64, std::atoi(iv)));
     }
     if (zc_on_) {   // the zero-copy mode: no loader (its line above says what the non-resident experts are)
-        std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of 512 drafter experts on the GPU (%.0f MiB, %.0f MiB freed)\n",
-                     n, n, (double) n * (double) blob / 1048576.0, (double) (512 - n) * (double) blob / 1048576.0);
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of %d drafter experts on the GPU (%.0f MiB, %.0f MiB freed)\n",
+                     n, n, (int) ne_, (double) n * (double) blob / 1048576.0, (double) (ne_ - n) * (double) blob / 1048576.0);
         return true;
     }
     slot_ld_ = new MtpSlotLoader();   // owns fd from here (slot_stop closes it)
     slot_ld_->fd = fd;
+    slot_ld_->blob = blob;   // the loader's read size and offsets (it read 0 bytes before this was set)
+    slot_ld_->ne = ne_;
     slot_ld_->h_slot = h_slot_;
     slot_ld_->pending = &pending_;
     slot_ld_->loads = la_loads();
@@ -551,8 +562,8 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         if (cudaHostAlloc((void**) &b, blob, cudaHostAllocDefault) != cudaSuccess) { err = "mtp: the loader's buffers"; return false; }
     }
     slot_ld_->th = std::thread(slot_loader_main, slot_ld_);
-    std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of 512 drafter experts on the GPU (%.0f MiB, %.0f MiB freed), a rank 0-1 miss loads its expert, other misses take a stand-in\n",
-                 n, n, (double) n * (double) blob / 1048576.0, (double) (512 - n) * (double) blob / 1048576.0);
+    std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of %d drafter experts on the GPU (%.0f MiB, %.0f MiB freed), a rank 0-1 miss loads its expert, other misses take a stand-in\n",
+                 n, n, (int) ne_, (double) n * (double) blob / 1048576.0, (double) (ne_ - n) * (double) blob / 1048576.0);
     return true;
 #endif
 }
@@ -621,7 +632,7 @@ void MtpDrafter::slot_service() {
     *(volatile unsigned int*) want_n_h_ = 0;
     want_read_ = 0;
     ++slot_rounds_;
-    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
 #endif
 }
 
@@ -674,13 +685,13 @@ void MtpDrafter::slot_service_zc() {
     *(volatile unsigned int*) want_n_h_ = 0;
     want_read_ = 0;
     ++slot_rounds_;
-    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
 #endif
 }
 
 void MtpDrafter::slot_stop() {
 #if !defined(_WIN32) && !defined(STRATA_GPU_METAL)
-    if (slots_n_ > 0 && st_h_ != nullptr) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slots_n_ > 0 && st_h_ != nullptr) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
     if (slot_ld_ == nullptr) return;
     {
         std::lock_guard<std::mutex> lk(slot_ld_->mu);
@@ -707,6 +718,12 @@ bool MtpDrafter::set_la_mtp(bool on) {
             slot_ld_->pred_h = nullptr;
         }
         return true;
+    }
+    // the look-ahead's record (slot_pred_poll, the learner's kernels) is 512 experts by 10 picks: other drafter shapes are refused here
+    if (ne_ != 512 || k_ != 10) {
+        std::fprintf(stderr, "strata mtp: the look-ahead learner (STRATA_MTP_LA) is refused: the drafter is %lld experts, top %lld (512 x 10 only for now)\n",
+                     (long long) ne_, (long long) k_);
+        return false;
     }
     if (zc_on_) { std::fprintf(stderr, "strata mtp: the look-ahead learner needs the loader thread: STRATA_MTP_ZC has none\n"); return false; }
     if (slots_n_ <= 0 || slot_ld_ == nullptr || !strata::kernels::la_mtp_active()) return false;
@@ -859,6 +876,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (!read_expert_index(rt_dir, g, ix, err)) return false;
     ne_ = ix.ne;
     blob_ = ix.blob;
+    k_ = ix.k > 0 ? ix.k : ss.k;   // a native dir without top_k keeps the session's k (as before; its slots refuse below)
+    k_recorded_ = ix.k > 0;
     if (ix.native >= 0) {
         // a native blob (experts.txt): the trunk's own grouped kernel runs it (native_expert_grouped, as verify.cpp's grouped()),
         // when that kernel takes these types at this width; the blob's size must be the layout's.  Refused before any allocation.
@@ -889,7 +908,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
-    // STRATA_MTP_SLOTS=<n> (opt-in): n drafter experts on the GPU, 32..511, the rest exact from pinned RAM (STRATA_MTP_ZC, on with the
+    // STRATA_MTP_SLOTS=<n> (opt-in): n drafter experts on the GPU, 32..(its experts - 1), the rest exact from pinned RAM (STRATA_MTP_ZC, on with the
     // slots); unset or 0: all 512 on the GPU.  (A default of 256 was tried on 31 Oct and switched back off for Qwen: speed within the
     // A/B's noise; it is kept for the DeepSeek drafter's port.)  Anything else leaves that path (said once).
     {
@@ -902,10 +921,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (n == 0) {
         } else if (shared != nullptr) {
             if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored for a shared drafter\n");
-        } else if (n < 32 || n > 511) {
-            std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%s ignored: want 32..511 (0: all 512 on the GPU)\n", sv);
-        } else if (ne_ != 512 || ss.k != 10) {
-            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: the drafter is not 512 experts, top 10\n");
+        } else if (n < 32 || n >= ne_) {
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%s ignored: want 32..%lld (0: all %lld on the GPU)\n", sv, (long long) (ne_ - 1), (long long) ne_);
+        } else if (!k_recorded_) {
+            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: %s/experts.txt does not record the drafter's top_k (rerun tools/mtp_rt_any.py)\n", rt_dir.c_str());
+        } else if (!strata::kernels::native_router_topk_supported((int) ne_, (int) k_)) {
+            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: the drafter is %lld experts, top %lld (compiled: 512 x 10, 256 x 8)\n", (long long) ne_, (long long) k_);
         } else {
             slots_n_ = n;
             slots_default_ = dflt;
@@ -967,11 +988,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         vram_ += bytes;
     }
-    // (the tally is QFN's shape only: its arrays are 512 experts by 10 ranks)
-    if (g_tally.path != nullptr && ne_ == 512 && ss.k == 10 && g_tally.dev == nullptr && cudaMalloc((void**) &g_tally.dev, (11 * 512 + 1) * sizeof(float)) == cudaSuccess) {
-        cudaMemset(g_tally.dev, 0, (11 * 512 + 1) * sizeof(float));
-        if (cudaMalloc((void**) &g_tally.seq_ids, (size_t) MtpTally::kSeqCap * 10 * 4) != cudaSuccess ||
-            cudaMalloc((void**) &g_tally.seq_w, (size_t) MtpTally::kSeqCap * 10 * 4) != cudaSuccess ||
+    // (the tally's arrays are the drafter's experts by its k ranks: only the compiled route shapes, native_router_topk_supported)
+    if (g_tally.path != nullptr && strata::kernels::native_router_topk_supported((int) ne_, (int) k_) && g_tally.dev == nullptr &&
+        cudaMalloc((void**) &g_tally.dev, (11 * (size_t) ne_ + 1) * sizeof(float)) == cudaSuccess) {
+        g_tally.ne = ne_;
+        g_tally.k = (int) k_;
+        cudaMemset(g_tally.dev, 0, (11 * (size_t) ne_ + 1) * sizeof(float));
+        if (cudaMalloc((void**) &g_tally.seq_ids, (size_t) MtpTally::kSeqCap * (size_t) k_ * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &g_tally.seq_w, (size_t) MtpTally::kSeqCap * (size_t) k_ * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &g_tally.seq_n, sizeof(unsigned int)) != cudaSuccess) {
             g_tally.seq_n = nullptr;
             std::fprintf(stderr, "strata: STRATA_MTP_TALLY: no room for the ordered trace; totals only\n");
@@ -1025,7 +1049,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k_;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
     isolate_ = mtp_debug_isolate();   // STRATA_MTP_ISOLATE=1: the window's own rows in the arena (carve below)
@@ -1659,7 +1683,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const int T = 1;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = k_, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + step_row * 4;
@@ -1781,8 +1805,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             else router_top10(logits_ + t * ne_, 1, (int) ne_, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
-        if (g_tally.dev != nullptr && ne_ == 512 && K == 10) native_route_tally(logits_, ids_, w_, (int) T, g_tally.dev, cs,
-                                                                                        g_tally.seq_ids, g_tally.seq_w, g_tally.seq_n, MtpTally::kSeqCap);
+        if (g_tally.dev != nullptr) native_route_tally(logits_, ids_, w_, (int) T, (int) ne_, (int) K, g_tally.dev, cs,
+                                                       g_tally.seq_ids, g_tally.seq_w, g_tally.seq_n, MtpTally::kSeqCap);
         if (rr_res_ != nullptr && rr_margin_ > 0.0f && native_router_topk_supported((int) ne_, (int) K) && slots_n_ == 0) {
             try {
                 // solid-wins: the floor (lo, hi, margin, edge) is the verifier's one shared RouteCfg, read by the kernel at every launch, so the
@@ -1797,8 +1821,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
         // STRATA_MTP_SLOTS: the picks become slots (after the tally, which still sees the expert ids)
         // STRATA_MTP_ZC: the picks stay expert ids; a miss is read from its pinned RAM copy by the grouping (d_ptr_)
-        if (zc_on_) mtp_zc_mark(ids_, d_slot_, (int) T, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
-        else if (slots_n_ > 0) mtp_slot_remap(logits_, ids_, d_slot_, (int) T, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
+        if (zc_on_) mtp_zc_mark(ids_, d_slot_, (int) T, (int) ne_, (int) K, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
+        else if (slots_n_ > 0) mtp_slot_remap(logits_, ids_, d_slot_, (int) T, (int) ne_, (int) K, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
 #endif
         g_mp.stamp(9, cs);
         if (zc_on_) moe_group_ptr(ids_, (int) (T * K), (int) K, d_ptr_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);

@@ -406,22 +406,24 @@ void route_want_drain(float* usage, size_t n);
 /// STRATA_TRACE_ADAPT: cumulative counters of the decode rows' router picks (16 uint64): [0..9] picks of rank r that were not
 /// resident, [10] router weight on them (x1e6), [11] rows, [12] rows with the top-1 not resident, [13] rows with a
 /// non-resident pick among the top 5. Allocated outside graph capture; read on the host between windows.
-/// STRATA_MTP_TALLY (measurement only): adds each token's top-10 router weights into acc[rank * 512 + expert] (11 * 512 + 1 floats,
-/// zeroed by the caller; row 10: rank-2 picks within one logit of rank 1; the last float: tokens).  Capturable.
-/// seq_*: nullptr, or the routed tokens in order (token k at [k*10 .. k*10+9], ids by rank and their weights) up to seq_cap tokens.
-void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, float* acc, void* stream,
+/// STRATA_MTP_TALLY (measurement only): adds each token's top-k router weights into acc[rank * n_expert + expert] (11 * n_expert + 1
+/// floats, zeroed by the caller; row 10: rank-2 picks within one logit of rank 1; the last float: tokens).  (n_expert, k) is the drafter's
+/// own shape (native_router_topk_supported: 512 x 10, 256 x 8).  Capturable.
+/// seq_*: nullptr, or the routed tokens in order (token j at [j*k .. j*k+k-1], ids by rank and their weights) up to seq_cap tokens.
+void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, int n_expert, int k, float* acc, void* stream,
                         int32_t* seq_ids = nullptr, float* seq_w = nullptr, unsigned int* seq_n = nullptr, unsigned int seq_cap = 0);
-/// STRATA_MTP_SLOTS (opt-in, the drafter): ids [n_tok][10] hold expert ids (the router's picks by rank); d_slot[e] is expert e's slot or
-/// -1.  One warp per token: a resident pick becomes its slot (ref[slot] = 1, a hit); a miss becomes the slot of the resident expert with the
-/// highest logit that is not one of the token's ten picks nor an earlier stand-in of the token (ties: lower id), and a rank 0-1 miss is
+/// STRATA_MTP_SLOTS (opt-in, the drafter): ids [n_tok][k] hold expert ids (the router's picks by rank); d_slot[e] is expert e's slot or
+/// -1, for e in [0, n_expert).  (n_expert, k) is the drafter's own shape (native_router_topk_supported: 512 x 10, 256 x 8).
+/// One warp per token: a resident pick becomes its slot (ref[slot] = 1, a hit); a miss becomes the slot of the resident expert with the
+/// highest logit that is not one of the token's k picks nor an earlier stand-in of the token (ties: lower id), and a rank 0-1 miss is
 /// also appended to `want` (want_n counts every one, want_cap entries are kept).  stats: [r] picks of rank r, [10 + r] hits of rank r.
-/// The ids are written as slots after all ten ranks are decided.  Weights are not touched.  Capturable; CUDA.
-void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
-                    unsigned int want_cap, unsigned long long* stats, void* stream);
-/// STRATA_MTP_ZC (opt-in, with STRATA_MTP_SLOTS): one thread per (token, rank).  ids [n_tok][10] are NOT changed: a resident pick
+/// The ids are written as slots after all k ranks are decided.  Weights are not touched.  Capturable; CUDA.
+void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want,
+                    unsigned int* want_n, unsigned int want_cap, unsigned long long* stats, void* stream);
+/// STRATA_MTP_ZC (opt-in, with STRATA_MTP_SLOTS): one thread per (token, rank).  ids [n_tok][k] are NOT changed: a resident pick
 /// marks its slot (ref[slot] = 1, a hit); a miss is counted, and a rank 0-1 miss is appended to `want` (want_n counts every one).
-/// stats as mtp_slot_remap.  Capturable; CUDA.
-void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
+/// stats as mtp_slot_remap; (n_expert, k) as mtp_slot_remap.  Capturable; CUDA.
+void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want, unsigned int* want_n,
                  unsigned int want_cap, unsigned long long* stats, void* stream);
 void route_detail_alloc();
 void route_detail_read(unsigned long long* out16);   // 48 entries: [16..21] replaced-pick weight buckets (<1%,<2,<5,<10,<20,>=20), [22..26] substitute rank in the router ranking (<20,<40,<80,<160,>=160), [27..32] score gap (<0.5,<1,<2,<4,<8,>=8), [33..42] summed weight per rank x1e6

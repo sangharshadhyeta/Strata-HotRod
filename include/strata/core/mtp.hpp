@@ -234,6 +234,8 @@ private:
     bool stage_private_R(int T, std::string& err);   ///< isolate: this round's rows into win_priv_
     int max_t_ = 0;
     int64_t ne_ = 512;   ///< the drafter's routed experts (its experts.txt; 512 for QFN's Q2_0 pack)
+    int64_t k_ = 0;      ///< the drafter's experts per token (experts.txt "top_k"; the session's k for a dir that does not record it)
+    bool k_recorded_ = false;   ///< k_ is the drafter's own (recorded, or QFN's pinned top-10); slots need it
     uint64_t blob_ = 0;  ///< bytes of one routed expert in experts.bin (set by load)
     bool native_ = false;                             ///< the experts are a native ggml-type blob (experts.txt): the trunk's grouped kernel
     strata::kernels::NativeExpertLayout native_L_{};  ///< that blob's layout (native_expert_layout), when native_

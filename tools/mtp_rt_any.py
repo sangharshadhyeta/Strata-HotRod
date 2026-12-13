@@ -124,6 +124,14 @@ def convert_qfn(r, out: Path, plus_one: bool) -> None:
     print(f"experts.bin {NE * blob} B (Q2_0, {NE} experts of {H} x {FF}); dense.bin {total} B -> {out}")
 
 
+def expert_used(r) -> int:
+    # the drafter's experts per token: the GGUF's <arch>.expert_used_count (the engine reads it from experts.txt "top_k")
+    hits = [f for k, f in r.fields.items() if k.endswith(".expert_used_count")]
+    if not hits:
+        sys.exit("mtp_rt_any: the GGUF has no .expert_used_count: the drafter's top-k cannot be recorded")
+    return int(hits[0].parts[hits[0].data[0]][0])
+
+
 def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool) -> None:
     import gguf   # the llama.cpp gguf-py (tools/_paths.py)
     T = {t.name: t for t in r.tensors}
@@ -228,6 +236,7 @@ def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool) -> None:
         if int(t.tensor_type) != GGML_Q8_0:
             sys.exit(f"mtp_rt_any: the {name} experts are type {int(t.tensor_type)}, not Q8_0 (this layout passes Q8_0 through)")
     h, ff, ne = int(gt.shape[0]), int(gt.shape[1]), int(gt.shape[2])   # GGUF's ne: input width, expert FFN width, experts
+    top_k = expert_used(r)
     gu_row, d_row = (h // 32) * 34, (ff // 32) * 34
     gb = np.ascontiguousarray(gt.data).reshape(ne, ff, gu_row)
     ub = np.ascontiguousarray(ut.data).reshape(ne, ff, gu_row)
@@ -243,6 +252,7 @@ def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool) -> None:
         f"gu_type {GGML_Q8_0}\n"
         f"d_type {GGML_Q8_0}\n"
         f"n_expert {ne}\n"
+        f"top_k {top_k}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"
         f"blob_bytes {blob}\n",

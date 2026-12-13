@@ -953,7 +953,7 @@ bool route_cfg_tail_open() { return g_cfg_host != nullptr && g_cfg_host->margin 
 namespace {
 // STRATA_MTP_TALLY (measurement only): per (rank, expert) the router weight the drafter gave it; row 10 the rank-2 picks within one
 // logit of rank 1; [11*512] the routed tokens.  One warp per token.
-template<int K>
+template<int NE, int K>
 __global__ void route_tally_k(const float* __restrict__ logits, const int32_t* __restrict__ ids, const float* __restrict__ w,
                               float* __restrict__ acc, int32_t* __restrict__ seq_ids, float* __restrict__ seq_w,
                               unsigned int* __restrict__ seq_n, unsigned int seq_cap) {
@@ -965,20 +965,20 @@ __global__ void route_tally_k(const float* __restrict__ logits, const int32_t* _
     const int e = ids[t * K + lane];
     const float v = w[t * K + lane];
     if (seq_n != nullptr && slot < seq_cap) { seq_ids[(size_t) slot * K + lane] = e; seq_w[(size_t) slot * K + lane] = v; }
-    atomicAdd(&acc[lane * 512 + e], v);
-    if (lane == 2 && logits[(size_t) t * 512 + e] >= logits[(size_t) t * 512 + ids[t * K + 1]] - 1.0f) atomicAdd(&acc[10 * 512 + e], v);
-    if (lane == 0) atomicAdd(&acc[11 * 512], 1.0f);
+    atomicAdd(&acc[lane * NE + e], v);
+    if (lane == 2 && logits[(size_t) t * NE + e] >= logits[(size_t) t * NE + ids[t * K + 1]] - 1.0f) atomicAdd(&acc[10 * NE + e], v);
+    if (lane == 0) atomicAdd(&acc[11 * NE], 1.0f);
 }
 }
-template<int K>
+template<int NE, int K>
 static void native_route_tally_t(const float* logits, const int32_t* ids, const float* weights, int n_tok, float* acc, void* stream,
                         int32_t* seq_ids, float* seq_w, unsigned int* seq_n, unsigned int seq_cap) {
-    route_tally_k<K><<<n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, acc, seq_ids, seq_w, seq_n, seq_cap);
+    route_tally_k<NE, K><<<n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, acc, seq_ids, seq_w, seq_n, seq_cap);
 }
 namespace {
 // STRATA_MTP_SLOTS: one warp per token (see mtp_slot_remap).  Every lane runs the same decisions (the argmax is a butterfly, so all
 // lanes hold the winner); lane 0 does the atomics and the final writes, after all ten picks were read into registers.
-template<int K>
+template<int NE, int K>
 __global__ void mtp_slot_remap_k(const float* __restrict__ logits, int32_t* __restrict__ ids, const int32_t* __restrict__ d_slot,
                                  uint8_t* __restrict__ ref, int32_t* __restrict__ want, unsigned int* __restrict__ want_n,
                                  unsigned int want_cap, unsigned long long* __restrict__ stats) {
@@ -987,7 +987,7 @@ __global__ void mtp_slot_remap_k(const float* __restrict__ logits, int32_t* __re
     for (int r = 0; r < K; ++r) { orig[r] = ids[t * K + r]; chosen[r] = -1; }
     for (int r = 0; r < K; ++r) {
         const int e = orig[r];
-        const int s = (e >= 0 && e < 512) ? d_slot[e] : -1;
+        const int s = (e >= 0 && e < NE) ? d_slot[e] : -1;
         if (lane == 0) atomicAdd(&stats[r], 1ull);
         if (s >= 0) {
             fin[r] = s;
@@ -1000,12 +1000,12 @@ __global__ void mtp_slot_remap_k(const float* __restrict__ logits, int32_t* __re
         }
         float bv = -FLT_MAX;
         int bi = -1;
-        for (int x = lane; x < 512; x += 32) {
+        for (int x = lane; x < NE; x += 32) {
             if (d_slot[x] < 0) continue;
             bool used = false;
             for (int q = 0; q < K; ++q) if (orig[q] == x || chosen[q] == x) { used = true; break; }
             if (used) continue;
-            const float v = logits[(size_t) t * 512 + x];
+            const float v = logits[(size_t) t * NE + x];
             if (bi < 0 || v > bv) { bv = v; bi = x; }   // this lane's x ascend: the first (lowest id) of equal values stays
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -1020,14 +1020,14 @@ __global__ void mtp_slot_remap_k(const float* __restrict__ logits, int32_t* __re
     if (lane == 0) for (int r = 0; r < K; ++r) ids[t * K + r] = fin[r];
 }
 }  // namespace
-template<int K>
+template<int NE, int K>
 static void mtp_slot_remap_t(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
                     unsigned int want_cap, unsigned long long* stats, void* stream) {
-    mtp_slot_remap_k<K><<<n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, d_slot, ref, want, want_n, want_cap, stats);
+    mtp_slot_remap_k<NE, K><<<n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, d_slot, ref, want, want_n, want_cap, stats);
 }
 // STRATA_MTP_ZC (opt-in, with STRATA_MTP_SLOTS): one thread per (token, rank).  Marks the slot of a resident pick (ref = 1, a hit) and
 // writes the rank 0-1 misses to `want`; the ids are NOT changed (a miss is computed from its pinned RAM copy, see moe_group_ptr).
-template<int K>
+template<int NE, int K>
 __global__ void mtp_zc_mark_k(const int32_t* __restrict__ ids, const int32_t* __restrict__ d_slot, int n_thr,
                               uint8_t* __restrict__ ref, int32_t* __restrict__ want, unsigned int* __restrict__ want_n,
                               unsigned int want_cap, unsigned long long* __restrict__ stats) {
@@ -1036,7 +1036,7 @@ __global__ void mtp_zc_mark_k(const int32_t* __restrict__ ids, const int32_t* __
     const int r = idx % K;
     const int e = ids[idx];
     atomicAdd(&stats[r], 1ull);
-    const int s = (e >= 0 && e < 512) ? d_slot[e] : -1;
+    const int s = (e >= 0 && e < NE) ? d_slot[e] : -1;
     if (s >= 0) {
         ref[s] = 1;
         atomicAdd(&stats[10 + r], 1ull);
@@ -1045,26 +1045,42 @@ __global__ void mtp_zc_mark_k(const int32_t* __restrict__ ids, const int32_t* __
         if (i < want_cap) want[i] = e;
     }
 }
-template<int K>
+template<int NE, int K>
 static void mtp_zc_mark_t(const int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
                  unsigned int want_cap, unsigned long long* stats, void* stream) {
     const int n_thr = n_tok * K;
     const int block = 128;
-    mtp_zc_mark_k<K><<<(n_thr + block - 1) / block, block, 0, static_cast<cudaStream_t>(stream)>>>(ids, d_slot, n_thr, ref, want, want_n,
+    mtp_zc_mark_k<NE, K><<<(n_thr + block - 1) / block, block, 0, static_cast<cudaStream_t>(stream)>>>(ids, d_slot, n_thr, ref, want, want_n,
                                                                                               want_cap, stats);
 }
-// The public MTP entry points: each runs its _t body at the route config's k (K = 10 is the 512 x 10 code these were before).
-void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, float* acc, void* stream, int32_t* seq_ids,
-                        float* seq_w, unsigned int* seq_n, unsigned int seq_cap) {
-    with_route_k([&](auto kc) { native_route_tally_t<decltype(kc)::value>(logits, ids, weights, n_tok, acc, stream, seq_ids, seq_w, seq_n, seq_cap); });
+// The public MTP entry points: each runs its _t body at the drafter's own (n_expert, k), not the trunk's route config (a drafter's
+// shape can differ from the trunk's).  The pairs are the compiled ones of native_router_topk_supported (512 x 10, 256 x 8).
+namespace {
+template<class F>
+void with_mtp_shape(int n_expert, int k, F&& f) {
+    if (n_expert == 512 && k == 10) f(std::integral_constant<int, 512>{}, std::integral_constant<int, 10>{});
+    else if (n_expert == 256 && k == 8) f(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{});
+    else throw std::invalid_argument("the drafter's route kernels have no instance for " + std::to_string(n_expert) + " experts, top-" +
+                                     std::to_string(k) + " (compiled: 512 x 10, 256 x 8)");
 }
-void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
-                    unsigned int want_cap, unsigned long long* stats, void* stream) {
-    with_route_k([&](auto kc) { mtp_slot_remap_t<decltype(kc)::value>(logits, ids, d_slot, n_tok, ref, want, want_n, want_cap, stats, stream); });
+}  // namespace
+void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, int n_expert, int k, float* acc, void* stream,
+                        int32_t* seq_ids, float* seq_w, unsigned int* seq_n, unsigned int seq_cap) {
+    with_mtp_shape(n_expert, k, [&](auto nc, auto kc) {
+        native_route_tally_t<decltype(nc)::value, decltype(kc)::value>(logits, ids, weights, n_tok, acc, stream, seq_ids, seq_w, seq_n, seq_cap);
+    });
 }
-void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
+void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want,
+                    unsigned int* want_n, unsigned int want_cap, unsigned long long* stats, void* stream) {
+    with_mtp_shape(n_expert, k, [&](auto nc, auto kc) {
+        mtp_slot_remap_t<decltype(nc)::value, decltype(kc)::value>(logits, ids, d_slot, n_tok, ref, want, want_n, want_cap, stats, stream);
+    });
+}
+void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want, unsigned int* want_n,
                  unsigned int want_cap, unsigned long long* stats, void* stream) {
-    with_route_k([&](auto kc) { mtp_zc_mark_t<decltype(kc)::value>(ids, d_slot, n_tok, ref, want, want_n, want_cap, stats, stream); });
+    with_mtp_shape(n_expert, k, [&](auto nc, auto kc) {
+        mtp_zc_mark_t<decltype(nc)::value, decltype(kc)::value>(ids, d_slot, n_tok, ref, want, want_n, want_cap, stats, stream);
+    });
 }
 // STRATA_FRAGILE_CTRL_EVERY: the fragile control flag, a host-mapped int (1 = this window is a control: no stand-in or mask move), written
 // between windows by route_fragile_control.  Its device alias is read by route_resident_k and route_mask_k at each launch, as the mask's
