@@ -11611,15 +11611,6 @@ int main(int argc, char** argv) {
                                  drive.d.gpu_pred_ranks - 1);
                 }
             }
-            // The GPU look-ahead runs only when something reads its picks: the ring, the file tier it warms (the look-ahead started because
-            // some experts are read from the file), or its learner.  With every expert in VRAM or RAM nothing does, so it is parked: no
-            // prediction launches in the decode windows.  Decided from what this start set up, no threshold.
-            // (the learner counts only when it was allocated - la_learn_active - not its setting: "auto" is on, yet a shape it has no
-            // tables for refuses it, and then nothing reads the picks)
-            if (strata::kernels::route_pred_active() && drive.d.gpu_pred == nullptr && !strata::kernels::la_learn_active()) {
-                strata::kernels::route_pred_park(true);
-                std::fprintf(stderr, "strata serve: look-ahead parked: nothing reads its picks (no file tier to warm, no ring, no learner)\n");
-            }
             drive.d.fs = fs_swap.get();
             if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
             src.set_foresight_swap(fs_swap.get());   // #2134: the exchanges hold the experts whose bytes they move
@@ -11634,6 +11625,20 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        // The GPU look-ahead runs only when something reads its picks: the ring, the warm of the file tier (a guess is queued only for an
+        // expert the files hold: none when every expert is in VRAM, none when every expert is in VRAM or RAM - all_in_ram), or the learner
+        // (counted only when allocated: la_learn_active, not its setting).  Otherwise it is parked: no prediction launches in the decode
+        // windows and the warm's dispatch does not run.  gpu_pred stays set, so the CPU look-ahead (which needs gpu_pred null) stays off.
+        // Decided from what this start set up, no threshold.  (Qwen4 with every expert in RAM: about 6% of decode, 13 Dec.)
+        {
+            const bool ring_reads = fs_swap != nullptr && fs_swap->ring;
+            const bool warm_reads = drive.d.gpu_pred_warm && !all_experts_resident && !src.all_in_ram();
+            if (strata::kernels::route_pred_active() && !ring_reads && !warm_reads && !strata::kernels::la_learn_active()) {
+                strata::kernels::route_pred_park(true);
+                drive.d.gpu_pred_warm = false;
+                std::fprintf(stderr, "strata serve: look-ahead parked: nothing reads its picks (no expert is read from the files to warm, no ring, no learner)\n");
+            }
+        }
         // STRATA_ROUTE_TAIL_SKIP: ON BY DEFAULT on CUDA builds (owner decision, 0.1.42) and on HIP gfx1200/gfx1201 (0.1.43): a missed expert that every token of
         // a verify window routes at rank 7 or lower is neither copied nor computed (answers differ slightly from 0.1.41,
         // KL ~0.003-0.006; docs/DETAILS.md).  =0 restores 0.1.41's bytes.  Nothing to do, so no default and no line, when every
@@ -18719,7 +18724,8 @@ int main(int argc, char** argv) {
                     else ++rs_busy;
                     if (astate != AState::Idle && src.promotions_pending()) ++rs_pub_wait;   // the publish below is held by the round
                 }
-                if (src.promotions_pending() && pending.empty() && (!ajob || astate == AState::Idle) && !multi_gpu && !peer.valid() &&
+                // (no promotion can be queued when no expert is read from the files: all_in_ram or every expert in VRAM - the check is skipped then)
+                if (!all_experts_resident && !src.all_in_ram() && src.promotions_pending() && pending.empty() && (!ajob || astate == AState::Idle) && !multi_gpu && !peer.valid() &&
                     !remote_opt && (o.batch == 0 || !batch_on())) {   // (batch_on: only while slots decode; a batch-capable engine's solo decode keeps this)
                     std::vector<char> gpu_busy(host_res.size());
                     for (size_t k = 0; k < gpu_busy.size(); ++k) gpu_busy[k] = host_res[k] >= 0;
