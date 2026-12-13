@@ -47,8 +47,15 @@ Nothing here runs on 8095 without the owner's go.*
    get worse than the 35B alone); the escalation set is fitted against QFN's full output on the cases where QFN is right
    and the 35B is not (measured against the 35B alone, a QFN expert could never score as an improvement). Today's engine
    already ranks experts by measured harm (`STRATA_MASK=learn`: KL from flip re-checks per use, mask-learn-<model>.bin);
-   RCO adds the joint budget solve, GSQ only if the greedy solve misses its bar. The engine cites "RCO-GSQ, arXiv
-   2604.18556" (expert_source.hpp ~777) - to be read before step 4.
+   RCO adds the joint budget solve, GSQ only if the greedy solve misses its bar.
+   *The two papers (read 14 Dec; [qdh-proposals/rco_gsq_paper.md](qdh-proposals/rco_gsq_paper.md)):* **RCO** = Helcig &
+   Alistarh, "Model Compression with Exact Budget Constraints via Riemannian Manifolds", arXiv 2605.00649 - minimises the
+   model's own loss with the cost budget met exactly; expert selection is one of its uses; it warns that per-group proxy
+   objectives fail when groups interact, so the layer-local error must be checked against the whole model's loss before
+   it is trusted. **GSQ** = Dadgarnia et al., "GSQ: Highly-Accurate Low-Precision Scalar Quantization for LLMs via
+   Gumbel-Softmax Sampling", arXiv 2604.18556 - low-bit weight values (Kimi-K2.5 experts at 2 bits); it fits expert
+   precision (fewer bits for rarely used experts, the repack) more than expert choice. The engine comment at
+   expert_source.hpp ~777 that calls 2604.18556 "RCO-GSQ" mislabels it.
 3. **When QFN is used (the trigger).** First trigger: per pick, from the engine's existing risk score (router weight ×
    score gap), computed on the GPU inside the decode window; the threshold learned from held-out flips (90% bounds). Later:
    per token (uncertain next token) and per request (requested depth - not yet wired to the engine).
