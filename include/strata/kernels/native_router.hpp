@@ -139,6 +139,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
 /// logits are [8][n_expert] per slot and the picks [8][k]; false (no compiled instance for that shape, or no room) leaves it off.
 bool route_pred_alloc(int64_t n_layers, int n_expert, int k);
 bool route_pred_active();
+/// Parks the look-ahead (route_pred_active() answers false) while nothing consumes its picks; the buffers stay.
+void route_pred_park(bool parked);
 const int32_t* route_pred_host();                                   ///< the table the host reads
 int route_pred_k();                                                 ///< the table's picks per token (the model's k; 0 when not allocated): its row stride
 /// The table is [target layer][slot][8 tokens][k ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
