@@ -54,9 +54,9 @@ int main() {
         t.windows_prev = 6;
         t.window_bytes = 16 * kMiB;
         CHECK(closed_loop(t));
-        CHECK(loop_base_mib(t, kSafe) == 1024);
+        CHECK(loop_base_mib(t, kSafe) == 1088);
         CHECK(window_mib(t) == 0);   // the same windows as the last run: already in its reserve
-        CHECK(reserve_mib(t, kSafe) == 1024);
+        CHECK(reserve_mib(t, kSafe) == 1088);
     }
 
     // the closed loop's floor: a lowest free far above the safe line cannot take the reserve below the default
@@ -87,7 +87,7 @@ int main() {
         t.windows_prev = 4;
         t.window_bytes = 10 * kMiB;
         CHECK(window_mib(t) == 20);
-        CHECK(reserve_mib(t, kSafe) == 1024 + 20);
+        CHECK(reserve_mib(t, kSafe) == 1088 + 20);
     }
 
     // fewer window graphs than the last run captured add nothing (the reserve it ended with already holds them)
@@ -99,7 +99,7 @@ int main() {
         t.windows_prev = 4;
         t.window_bytes = 10 * kMiB;
         CHECK(window_mib(t) == 0);
-        CHECK(reserve_mib(t, kSafe) == 1024);
+        CHECK(reserve_mib(t, kSafe) == 1088);
     }
 
     // the window cost is in bytes: a capture of one MiB + 1 KiB prices 2 MiB for one window (rounded up to whole MiB)
@@ -111,22 +111,22 @@ int main() {
         t.windows_prev = 0;
         t.window_bytes = kMiB + 1024;
         CHECK(window_mib(t) == 2);
-        CHECK(reserve_mib(t, kSafe) == 1024 + 2);
+        CHECK(reserve_mib(t, kSafe) == 1088 + 2);
     }
 
     // a new context seeded from a closed-loop run: the seed holds the base without the window graphs that run captured
-    // (4 x 14 MiB = 56): 1024 (1004 rounded up to the step) - 56 = 968, and never below the default
+    // (4 x 14 MiB = 56): 1088 (1004 + 32 rounded up to the step) - 56 = 1032, and never below the default
     {
         Terms t;
         t.used_mib = 700;
         t.min_free_mib = 208;
         t.windows = 4;
         t.windows_prev = 4;
-        CHECK(seed_base_mib(t, kSafe) == 968);
+        CHECK(seed_base_mib(t, kSafe) == 1032);
         Terms low;
         low.default_mib = kFloorMib;
         low.used_mib = 700;
-        low.min_free_mib = 500;   // loop base 712 rounded up to 768, less 56 -> 712, above the 700 floor
+        low.min_free_mib = 500;   // loop base 712 + 32 rounded up to 768, less 56 -> 712, above the 700 floor
         low.windows_prev = 4;
         CHECK(seed_base_mib(low, kSafe) == 712);
     }

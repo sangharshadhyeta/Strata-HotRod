@@ -19,7 +19,7 @@ namespace strata::program::vram_reserve_rules {
 constexpr int64_t kMiB = 1ll << 20;
 constexpr int64_t kFloorMib = 700;          ///< the default --vram-reserve-mib: a computed reserve never goes below it
 constexpr int64_t kStepMib = 64;            ///< the closed loop rounds its reserve up to this step (as the serve path's
-                                            ///< corrections do): a run then dips a little above the safe line, not on it
+                                            ///< corrections do), after half a step of headroom: a run stays above the safe line
 /// Per CUDA-graph window capture (the free VRAM the capture takes): a measured seed from an RTX 3060, used until this run
 /// or an earlier one has measured the captures (vram-reserve.json, "<key> wincost").
 constexpr int64_t kWindowSeedBytes = 14 * kMiB;
@@ -45,7 +45,9 @@ inline int64_t to_mib_ceil(int64_t bytes) { return (std::max<int64_t>(0, bytes) 
 /// free it saw, plus the safe line, never below the default.  safe_free_mib is the line the serve path calls LOW (kVramSafeMib).
 inline int64_t loop_base_mib(const Terms& t, int64_t safe_free_mib) {
     const int64_t need = std::max<int64_t>(0, t.used_mib - t.min_free_mib + safe_free_mib);
-    return std::max<int64_t>(t.default_mib, (need + kStepMib - 1) / kStepMib * kStepMib);
+    // half a step of headroom before rounding up: the lowest free then lands at least kStepMib / 2 above the safe line (a run's
+    // dip varies by a few MiB; rounding alone gives none when the need is already a multiple of the step)
+    return std::max<int64_t>(t.default_mib, (need + kStepMib / 2 + kStepMib - 1) / kStepMib * kStepMib);
 }
 
 /// The window graphs priced on top of the base, in MiB.  A first start prices all of them; the closed loop prices only the ones
