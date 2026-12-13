@@ -1,6 +1,6 @@
 # QDH Phase 2 — the 35B host with QFN experts on demand
 
-*Plan, 14 Dec 2026. Revises Phase 2 of the README (QDH v0.5 → v0.6). Built from the correspondence study
+*Plan, 14 Dec 2026. Revises Phase 2 of the README (QDH v0.5 → v0.6). Built from the correspondence study (and the five proposals in [qdh-proposals/](qdh-proposals/))
 ([SPEC-qdh-phase2.md](SPEC-qdh-phase2.md)) and five proposals (mapping, trigger, engine, evaluation, selection).
 Nothing here runs on 8095 without the owner's go.*
 
@@ -43,6 +43,12 @@ Nothing here runs on 8095 without the owner's go.*
    (input, router scores, output) and hardened into the mask. The engine's per-layer stand-in budgets (already a
    "pseudo-RCO") become the constraint side. Output: the mask in the engine's own format plus an escalation set (the QFN
    experts allowed per layer).
+   *Two references, not one:* the mask over the host's own experts is fitted against the host's exact output (no answer may
+   get worse than the 35B alone); the escalation set is fitted against QFN's full output on the cases where QFN is right
+   and the 35B is not (measured against the 35B alone, a QFN expert could never score as an improvement). Today's engine
+   already ranks experts by measured harm (`STRATA_MASK=learn`: KL from flip re-checks per use, mask-learn-<model>.bin);
+   RCO adds the joint budget solve, GSQ only if the greedy solve misses its bar. The engine cites "RCO-GSQ, arXiv
+   2604.18556" (expert_source.hpp ~777) - to be read before step 4.
 3. **When QFN is used (the trigger).** First trigger: per pick, from the engine's existing risk score (router weight ×
    score gap), computed on the GPU inside the decode window; the threshold learned from held-out flips (90% bounds). Later:
    per token (uncertain next token) and per request (requested depth - not yet wired to the engine).
