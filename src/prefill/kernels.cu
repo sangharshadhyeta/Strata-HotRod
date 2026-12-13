@@ -1931,7 +1931,7 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
     // A row with its pass-1 record takes the visit's policy and rule (lp, ra).  A row past the kept record (the admission's spill, prefill.cpp)
     // has no pass-1 picks (-1 in the table): it takes the non-keeping twin's policy and rule (lpn, rb), which is what that type does on this
     // visit, so the spilled token is routed as type 2 routes it.  A call without a loop table (orig null) is always a record row.  Uniform per row.
-    const bool rec = lp.orig == nullptr || lp.orig[(int64_t) t * 10] >= 0;
+    const bool rec = lp.orig == nullptr || lp.orig[(int64_t) t * K] >= 0;   // the record's stride is the route's K
     const strata::kernels::LoopPick& P = rec ? lp : lpn;
     const StandinRule& R = rec ? ra : rb;
     const int lo = R.lo, hi = R.hi;
@@ -1946,7 +1946,7 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         const int e = my[r];
         if (res[e] >= 0) continue;   // resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp): a pick that pass 1 served with a substitute is served real on this pass
-        const int lps = strata::kernels::loop_pick_status(P, t, e);
+        const int lps = strata::kernels::loop_pick_status(P, t, e, K);
         if ((lps == 1 && !P.sub_stay) || (lps == 2 && P.reuse)) continue;   // (type 4: a reused real pick stays real)
         if (P.sub_stay && r < first && lps != 1) continue;   // type 6: below the floor only a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;   // uniform across the warp
@@ -2791,7 +2791,7 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
     if (k < 1 || k > kStandinKMax) refuse_qwen38("standin_route (experts a token: 1..32)", k, 10);
     // the loop tables (LoopPick::orig, sub) are laid out ten a token: a loop on another K is refused.  A call without a
     // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
-    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && k != 10)
+    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k))
         refuse_qwen38("standin_route with a loop table", k, 10);
     const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
     // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read

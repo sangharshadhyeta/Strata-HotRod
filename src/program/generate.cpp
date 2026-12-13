@@ -3184,7 +3184,7 @@ static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, in
     if (remote_expert_opt && !strata::core::remote_expert_opt_shape_supported(g.n_embd, k))
         return refuse("--remote-expert-opt (remote_expert_opt.cu)", res + " and top-" + std::to_string(k));
     if (loop_on && !loop_records_k_supported(k))
-        return refuse("--loop-adapter (the loop's pick records, ten a token in verify.cpp)", "top-" + std::to_string(k));
+        return refuse("--loop-adapter (the loop's pick records, k a token: verify.cpp, prefill.cpp)", "top-" + std::to_string(k));
     return {};
 }
 
@@ -4864,7 +4864,7 @@ int main(int argc, char** argv) {
         std::string loop_sum, loop_err;
         size_t loop_fb0 = 0, loop_fb1 = 0, loop_tb = 0;
         const bool loop_measured = cudaMemGetInfo(&loop_fb0, &loop_tb) == cudaSuccess;
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, g.n_expert_used,
                                                 loop_sum, loop_err)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
@@ -4925,7 +4925,8 @@ int main(int argc, char** argv) {
                 loop_sum.clear();
                 loop_err.clear();
                 // (loop_adapter_load frees the first load before it takes the new one; the free-memory delta below is then the new count's)
-                if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, loop_sum, loop_err)) {
+                if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, g.n_expert_used, loop_sum,
+                                                loop_err)) {
                     std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
                     return 2;
                 }

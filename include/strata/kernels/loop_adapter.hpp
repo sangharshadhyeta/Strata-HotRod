@@ -66,16 +66,17 @@ struct LoopStep {
 struct LoopAdapter {
     bool is_loaded = false;
     int num_passes = 1;            ///< T (1 = off, 2+ = looped)
-    int core_start = 16;           ///< inclusive
-    int core_end = 32;             ///< exclusive
+    int core_start = 0;            ///< inclusive; set by loop_adapter_load from the model's layer count (or the file's sidecar)
+    int core_end = 0;              ///< exclusive; set by loop_adapter_load
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
-    int64_t n_layers = 48;
-    int64_t n_embd = 2560;
-    int64_t hc = 4;
-    int64_t hc_dim = 10240;
+    int64_t n_layers = 0;          ///< the model's layer count (loop_adapter_load)
+    int64_t n_embd = 0;            ///< the model's residual width (loop_adapter_load)
+    int64_t hc = 0;                ///< the model's hyper-connection streams (loop_adapter_load)
+    int64_t hc_dim = 0;            ///< hc * n_embd
+    int64_t k = 0;                 ///< the model's experts a token: the stride of every pick record (loop_adapter_load)
     int entry_rank = 128;
     int mixer_rank = 128;
     int own_chunk = 256;           ///< own mode only: scratch chunk in rows (STRATA_LOOP_OWN_CHUNK, else sized from the free VRAM at load)
@@ -117,7 +118,7 @@ const LoopAdapter& loop_adapter();
 /// the free VRAM of the current device, measured here (1% of it; see loop_adapter.cu), with STRATA_LOOP_OWN_RANK and
 /// STRATA_LOOP_OWN_CHUNK as overrides.  Own mode is CUDA-only and needs a 32-thread warp device; otherwise it is refused with `err`.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+                       int64_t n_embd, int64_t hc, int64_t k, std::string& summary, std::string& err);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -294,49 +295,47 @@ struct LoopPick {
     bool pin = false;    ///< type 8, a later pass: the row's ten picks are pass 1's (`orig`), not the router's own; see loop_pin_row
 };
 
-/// Type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's ten picks are pass 1's, in pass 1's rank order.  `pin` is the record's [10] of
+/// Type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's k picks are pass 1's, in pass 1's rank order.  `pin` is the record's [k] of
 /// this row, written by pass 1 of the same rows, so every id is a valid expert.  Nothing is chosen anew: `id` takes the pinned picks and `w`
 /// the softmax of their logits `l` (this pass's [ne] logits of the row), the rule the router applies over its own ten.  Every caller runs it
 /// before the row's counts (`want`, `rows`, the detail counters), so the counts see the picks that are served.
-STRATA_LOOP_DEV void loop_pin_row(const float* l, const int32_t* pin, int32_t* id, float* w) {
+STRATA_LOOP_DEV void loop_pin_row(const float* l, const int32_t* pin, int32_t* id, float* w, int k) {
     float m = -INFINITY;
-    for (int r = 0; r < 10; ++r) {
+    for (int r = 0; r < k; ++r) {
         const float v = l[pin[r]];
         m = v > m ? v : m;
     }
-    float ex[10], sum = 0.f;
-    for (int r = 0; r < 10; ++r) {
-        ex[r] = expf(l[pin[r]] - m);
-        sum += ex[r];
-    }
-    for (int r = 0; r < 10; ++r) {
+    float sum = 0.f;
+    for (int r = 0; r < k; ++r) sum += expf(l[pin[r]] - m);
+    for (int r = 0; r < k; ++r) {
         id[r] = pin[r];
-        w[r] = ex[r] / sum;
+        w[r] = expf(l[pin[r]] - m) / sum;
     }
 }
 
 /// Type 3, a pick `e` of row `row` on a later pass: 0 = not one of pass 1's picks (the normal rule), 1 = a pass-1 pick that a substitute
-/// served (it is served real now), 2 = a pass-1 pick served real (it takes a stand-in when the rule has one).
-STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e) {
+/// served (it is served real now), 2 = a pass-1 pick served real (it takes a stand-in when the rule has one).  `k` = the record's top-k.
+STRATA_LOOP_DEV int loop_pick_status(const LoopPick& lp, int row, int e, int k) {
     if (!lp.on || lp.orig == nullptr || lp.sub == nullptr) return 0;
-    for (int q = 0; q < 10; ++q)
-        if (lp.orig[(int64_t) row * 10 + q] == e) return ((lp.sub[row] >> q) & 1) != 0 ? 1 : 2;
+    for (int q = 0; q < k; ++q)
+        if (lp.orig[(int64_t) row * k + q] == e) return ((lp.sub[row] >> q) & 1) != 0 ? 1 : 2;
     return 0;
 }
 
 /// The loop type in force (STRATA_LOOP_TYPE, read once; 6 when unset, or the About-page settings).  Any value other than 1..8 is refused by loop_type_check.
 int loop_type();
-/// True when the loop's pick records (verify.cpp's lp_orig_ / lp_reuse_ tables, prefill's standin_route records) are laid out
-/// for this top-k: ten picks a token.  The loop refuses any other k at start-up.
-inline bool loop_records_k_supported(int64_t k) { return k == 10; }
+/// True when the loop's pick records (verify.cpp's lp_orig_ / lp_reuse_ tables, prefill's standin_route records) can be laid out for this
+/// top-k: k picks a token, the stride of every record.  The record kernels are the route kernels' instances (native_router.cu), so the
+/// answer is the route's own: the loop refuses a k that has no instance at start-up.
+bool loop_records_k_supported(int64_t k);
 /// The loop type the prompt path runs: STRATA_PREFILL_LOOP_TYPE (read once), else loop_type().  Decode always uses loop_type().
 int prefill_loop_type();
 /// Types that keep pass 1's real outputs and reuse them in a later pass (4: pass-1 stand-ins become real; 6: they stay stand-ins).
 /// STRATA_LOOP_ABLATE (ablation test only; read once): comma list of lora, entry, mixer - the named adapter parts are bypassed (LoRAs read as absent; the workspace entry / cross-pass mixer are skipped, so R passes through unchanged).
 bool loop_ablate(const char* part);
 inline bool loop_keeps(int t) { return t == 4 || t == 6 || t == 7 || t == 8; }
-/// Bytes of the pass-1 record a prompt chunk of one token takes (the real picks' outputs, fp16): core_len x 10 x n_embd x 2.
-inline int64_t loop_record_per_token(int64_t core_len, int64_t n_embd) { return core_len * 10 * n_embd * 2; }
+/// Bytes of the pass-1 record a prompt chunk of one token takes (the real picks' outputs, fp16): core_len x k x n_embd x 2.
+inline int64_t loop_record_per_token(int64_t core_len, int64_t k, int64_t n_embd) { return core_len * k * n_embd * 2; }
 /// STRATA_LOOP_P2_OPEN=1 (read once, default off): a later pass runs the stand-in rule with the budget switched off (STRATA_ROUTE_BUDGET_FIXED=0 for the later passes only).
 bool loop_p2_open();
 /// STRATA_LOOP_P2_STANDIN_RANKS="lo-hi" (read once, default off): in a later pass the ranks lo..hi may be served by a stand-in; ranks below lo are
@@ -348,7 +347,7 @@ bool loop_type_check(std::string& err);
 /// Loop type 8 for a prompt chunk: pins the ten picks of each of the `T` rows to `orig` ([T][10], the pass-1 record of those rows) and
 /// recomputes the weights from `logits` ([T][ne]) with the decode kernel's rule (loop_pin_row).  Run before any stand-in decision of the
 /// later pass, so the prompt serves the same picks as decode.
-void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, void* stream);
+void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, int k, void* stream);
 
 /// The pass-1 record kernels, one core layer's slice: `orig` [rows][10] (row index = the window's row), `sub` [rows], `cnt` [3]
 /// (unsigned 64-bit device counters: [0] pass-1 picks served by a substitute, [1] later-pass picks that are such an expert, [2] later-pass

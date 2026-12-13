@@ -643,15 +643,15 @@ struct Bump {
 struct LoopRecordSizes {
     uint64_t orig = 0, sub = 0, cnt = 0, rec = 0, reuse = 0, enc = 0;
 };
-static LoopRecordSizes loop_record_sizes(uint64_t core, uint64_t rows, uint64_t n_embd, bool keeps) {
+static LoopRecordSizes loop_record_sizes(uint64_t core, uint64_t rows, uint64_t k, uint64_t n_embd, bool keeps) {
     LoopRecordSizes s;
-    s.orig = core * rows * 10;
+    s.orig = core * rows * k;
     s.sub = core * rows;
     s.cnt = 8;
     if (keeps) {
-        s.rec = core * rows * 10 * n_embd;
-        s.reuse = core * rows * 10;
-        s.enc = rows * 10;
+        s.rec = core * rows * k * n_embd;
+        s.reuse = core * rows * k;
+        s.enc = rows * k;
     }
     return s;
 }
@@ -3497,13 +3497,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int64_t cl = strata::kernels::loop_adapter().core_len();
         const OnDevice on_device(device_);
         lp_rows_ = max_t;
-        // type 4 keeps each real pick's output (fp16, K x n_embd per row and core layer): core_len x rows x 10 x n_embd x 2 bytes
+        // type 4 keeps each real pick's output (fp16, K x n_embd per row and core layer): core_len x rows x K x n_embd x 2 bytes
         const bool lp4 = strata::kernels::loop_keeps(strata::kernels::loop_type());
         own_learn_init(lp4);   // own-mode learner (opt-in): before the error sums below, which it needs as its objective
         // STRATA_LOOP_SUBERR (types 4 and 6, opt-in; also while the own learner runs): the stand-in shadow of the reused picks and the error
         // sums, per extra pass.  A failed allocation leaves the measurement off (the loop itself is unchanged).
         if (lp4 && (loop_suberr_env() || own_learn_on_)) {
-            const size_t capw = (size_t) max_t * 10;
+            const size_t capw = (size_t) max_t * (size_t) ss.k;
             const size_t plan_words = (size_t) (((4 + (capw + 1) + 2 * capw + 1) & ~1ull) + 4 * capw + 16);
             const size_t sum_n = (size_t) cl * 3 * (size_t) strata::kernels::loop_adapter().extra_passes();
             lp_shid_ = nullptr;
@@ -3825,7 +3825,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             // E8, C6: the pass-1 record (the loop types; a keep type adds the real outputs and the reuse map) is placed here with the rest
             // of the window, so its sizes come from loop_record_sizes and its free is the arena's.  No loop: none of it is taken.
             const bool lp_keeps = strata::kernels::loop_keeps(strata::kernels::loop_type());
-            const LoopRecordSizes rs = loop_record_sizes((uint64_t) strata::kernels::loop_adapter().core_len(), T, N, lp_keeps);
+            const LoopRecordSizes rs = loop_record_sizes((uint64_t) strata::kernels::loop_adapter().core_len(), T, (uint64_t) ss.k, N, lp_keeps);
             lp_orig_ = b.take<int32_t>(rs.orig);
             lp_sub_ = b.take<uint16_t>(rs.sub);
             lp_cnt_ = b.take<unsigned long long>(rs.cnt);
@@ -4012,7 +4012,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (lp_cnt_ != nullptr) {   // E8/C6: the record's counters (zeroed with the arena) are registered for the exit report
         loop_pick_register(device_, lp_cnt_);
         // -1 (0xff): no entry is reused until a later pass marks it (the arena is zeroed, so this is the only fill the record needs)
-        const uint64_t reuse_n = loop_record_sizes((uint64_t) strata::kernels::loop_adapter().core_len(), T, N, true).reuse;
+        const uint64_t reuse_n = loop_record_sizes((uint64_t) strata::kernels::loop_adapter().core_len(), T, (uint64_t) ss.k, N, true).reuse;
         if (lp_reuse_ != nullptr && cudaMemset(lp_reuse_, 0xff, reuse_n * sizeof(int32_t)) != cudaSuccess) (void) cudaGetLastError();
     }
     {
@@ -4530,15 +4530,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // state ordinals (gdn_slot / qsa_slot) are the layer's own, as the old per-layer index tables were
     const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
     const bool loop_on = loop_adapter().loaded();
-    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE, read once): the pass-1 record is top-10 picks per window row (max_t rows)
+    // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE, read once): the pass-1 record is the route's K picks per window row (max_t rows)
     const int lp_type = strata::kernels::loop_type();
     // Later-pass device plan (loop_dplan_, see init) for this window.  Off where the host must see each step: the adaptive gate (it holds a
     // layer's plan for the adaptive copies), a chain or a cyclic split, the remote helpers, the PCIe balance, the spec split, the layer-major
     // latent branch and the profiler.  Off, a later pass waits on the host as before.
     const bool dpl = loop_dplan_ && loop_on && adapt_gate_ == nullptr && next_ == nullptr && !cyc && !split_ && remote_opt_ == nullptr &&
                      m_bal_ == nullptr && !ar_on() && !latent_ && !prof_on_ && skip_ != nullptr;
-    if (loop_on && (K != 10 || lp_orig_ == nullptr || (int64_t) T > lp_rows_)) {
-        err = "verify: --loop-adapter's pass-1 record needs top-10 routing and a window within max_t";
+    if (loop_on && (!strata::kernels::loop_records_k_supported(K) || lp_orig_ == nullptr || (int64_t) T > lp_rows_)) {
+        err = "verify: --loop-adapter's pass-1 record needs a top-k the route kernels have an instance for and a window within max_t";
         return false;
     }
 
@@ -4584,14 +4584,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const auto& lpad = strata::kernels::loop_adapter();
         const bool lp_core = loop_on && l >= lpad.core_start && l < lpad.core_end;
         const int64_t lp_lr = lp_core ? l - lpad.core_start : 0;
-        int32_t* const lp_or = lp_core ? lp_orig_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
+        int32_t* const lp_or = lp_core ? lp_orig_ + lp_lr * lp_rows_ * K : nullptr;   // [rows][K]
         uint16_t* const lp_sb = lp_core ? lp_sub_ + lp_lr * lp_rows_ : nullptr;        // [rows]
         const bool lp_first = lp_core && pass == 0;
         const bool lp_later = lp_core && pass > 0;
         const bool lp_exact = lp_later && lp_type == 1;    // type 1: every pick of a later pass is real (no stand-in, mask or prefetch skip)
         // type 4: pass 1 keeps its real outputs (rec) and a later pass's reused entries (reuse: the pass-1 rank, or -1) take them at the combine
-        int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? lp_reuse_ + lp_lr * lp_rows_ * 10 : nullptr;   // [rows][10]
-        uint16_t* const lp_rc = lp_core && strata::kernels::loop_keeps(lp_type) ? lp_rec_ + lp_lr * lp_rows_ * 10 * N : nullptr;   // [rows][10][N]
+        int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? lp_reuse_ + lp_lr * lp_rows_ * K : nullptr;   // [rows][K]
+        uint16_t* const lp_rc = lp_core && strata::kernels::loop_keeps(lp_type) ? lp_rec_ + lp_lr * lp_rows_ * K * N : nullptr;   // [rows][K][N]
         // E10: the pick policy of this visit, from the table both paths read (loop_visit_policy)
         strata::kernels::LoopPick lp_pick = loop_visit_policy(lp_type, pass, lp_core, lp_or, lp_sb);
         if (stp.save_anchor_before) {
@@ -6070,8 +6070,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // rows after the restore, so with it the later pass keeps the separate restore.)
             const bool lp_keep_core = loop_on && strata::kernels::loop_keeps(lp_type) && l >= loop_adapter().core_start && l < loop_adapter().core_end;
             const bool lp_save_pass = lp_keep_core && pass == 0;
-            // (the loop's pick maps and records are [rows][10] (see the loop's buffer sizes): a keep-type loop stays on the separate path for k != 10)
-            hits_in_combine = !lp_save_pass && !(lp_keep_core && (lp_sube_ != nullptr || K != 10)) && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] &&
+            // (the loop's pick maps and records are [rows][K]: the combine reads them with the route's K, native_moe.cu)
+            hits_in_combine = !lp_save_pass && !(lp_keep_core && lp_sube_ != nullptr) && fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] &&
                               dec_batch && n > 1 && !sub_on_ && !shd_on_ && native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             lp_reuse_fused = hits_in_combine && lp_keep_core;   // (lp_save_pass is excluded above, so this is a later pass)
@@ -6082,26 +6082,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // host skipped it, and its row is overwritten here either way)
         if (loop_on && strata::kernels::loop_keeps(lp_type) && l >= loop_adapter().core_start && l < loop_adapter().core_end) {
             const int64_t lr4 = l - loop_adapter().core_start;
-            uint16_t* const rc4 = lp_rec_ + lr4 * lp_rows_ * 10 * N;
+            uint16_t* const rc4 = lp_rec_ + lr4 * lp_rows_ * K * N;
             if (pass == 0)
                 strata::kernels::loop_reuse_save(parts_out, nullptr, nullptr, lp_sub_ + lr4 * lp_rows_, rc4, (int) n, (int) tb, (int) N, cs);
             else if (!lp_reuse_fused)   // (the fused combine below writes the reused picks from the record itself)
-                strata::kernels::loop_reuse_restore(parts_out, nullptr, lp_reuse_ + lr4 * lp_rows_ * 10, rc4, (int) n, (int) tb, (int) N, nullptr,
+                strata::kernels::loop_reuse_restore(parts_out, nullptr, lp_reuse_ + lr4 * lp_rows_ * K, rc4, (int) n, (int) tb, (int) N, nullptr,
                                                     cs);
         }
         // STRATA_LOOP_SUBERR (measurement only; off = lp_sube_ null): a reused real pick's stand-in, the resident expert the rule would take
         // for it, run on this group's activations (its own plan, one group per entry) and compared with the pass-1 output that the restore
         // above wrote.  Both are weighted by the combine's routing weight.  The stand-in experts are resident, so no PCIe or host work.
         if (lp_sube_ != nullptr && loop_on && pass > 0 && strata::kernels::loop_keeps(lp_type) && l >= loop_adapter().core_start &&
-            l < loop_adapter().core_end && K == 10 && n * 10 <= 128 && hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+            l < loop_adapter().core_end && strata::kernels::loop_records_k_supported(K) && n * K <= 128 && hits_.d_res != nullptr && hits_.cache_base != nullptr &&
             hits_.n_slots > 0 && (hits_.slot_off == nullptr || lp_slot_off_d_ != nullptr) &&   // sized arena: its offsets on the device, or not measured
             !latent_ && strata::kernels::cpu::expert_layout().native) {   // (latent experts run at the latent width: not measured)
             const int64_t lrs = l - loop_adapter().core_start;
             const int32_t* lres = hits_.d_res + l * g.n_expert;
-            const int n_el = (int) n * 10;
+            const int n_el = (int) n * (int) K;
             const int64_t capx = (int64_t) max_t_ * K;
             // the stand-ins' slots index the arena through the table the host plan uses (lp_slot_off_d_; null: slot * blob)
-            strata::kernels::loop_suberr_pick(ids_ + (size_t) tb * K, lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * 10,
+            strata::kernels::loop_suberr_pick(ids_ + (size_t) tb * K, lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * K,
                                               logits_ + (size_t) tb * g.n_expert, lres, (int) g.n_expert, (int) hits_.n_slots, n_el, lp_shid_,
                                               cs);
             strata::kernels::loop_suberr_plan(lp_shid_, lres, hits_.cache_base, lp_slot_off_d_, (long long) hits_.blob, (int) hits_.n_slots, n_el,
@@ -6116,8 +6116,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const unsigned long long* s_ptr = (const unsigned long long*) (sp + ptr_off);
             native_expert_grouped(Ls, s_ptr, s_start, sp, s_dst, s_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
                                   lp_shout_ + (size_t) tb * K * N, cs, 0);
-            strata::kernels::loop_suberr(lp_shout_ + (size_t) tb * K * N, lp_rec_ + (size_t) lrs * lp_rows_ * 10 * N,
-                                         lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * 10, w_ + (size_t) tb * K, lp_shid_, n_el, (int) tb,
+            strata::kernels::loop_suberr(lp_shout_ + (size_t) tb * K * N, lp_rec_ + (size_t) lrs * lp_rows_ * K * N,
+                                         lp_reuse_ + (size_t) (lrs * lp_rows_ + tb) * K, w_ + (size_t) tb * K, lp_shid_, n_el, (int) tb,
                                          (int) N, lp_sube_ + ((size_t) (pass - 1) * (size_t) loop_adapter().core_len() + (size_t) lrs) * 3, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
@@ -6176,8 +6176,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const uint16_t* fuse_rec = nullptr;
             if (lp_reuse_fused) {
                 const int64_t lrf = l - loop_adapter().core_start;
-                fuse_map = lp_reuse_ + lrf * lp_rows_ * 10 + (size_t) tb * 10;
-                fuse_rec = lp_rec_ + lrf * lp_rows_ * 10 * N + (size_t) tb * 10 * N;
+                fuse_map = lp_reuse_ + lrf * lp_rows_ * K + (size_t) tb * K;
+                fuse_rec = lp_rec_ + lrf * lp_rows_ * K * N + (size_t) tb * K * N;
             }
             try {
                 native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,

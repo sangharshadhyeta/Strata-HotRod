@@ -1073,14 +1073,14 @@ static int loop_ckpt_loan() { return loop_ckpt_dev() - (checkpoint_alias_on() ? 
 static uint64_t loop_lm_rec_bytes_per_token() {
     const auto& la = strata::kernels::loop_adapter();
     if (!la.loaded()) return 0;
-    uint64_t b = (uint64_t) la.core_len() * (10 * sizeof(int32_t) + sizeof(uint16_t));
+    uint64_t b = (uint64_t) la.core_len() * ((uint64_t) la.k * sizeof(int32_t) + sizeof(uint16_t));
     if (strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()))
-        b += (uint64_t) strata::kernels::loop_record_per_token(la.core_len(), la.n_embd);
+        b += (uint64_t) strata::kernels::loop_record_per_token(la.core_len(), la.k, la.n_embd);
     return b;
 }
-// the pass-1 record of `rows` tokens, fp16 elements: one slice per core layer (loop_record_per_token is bytes: core_len x 10 x n_embd x 2)
+// the pass-1 record of `rows` tokens, fp16 elements: one slice per core layer (loop_record_per_token is bytes: core_len x k x n_embd x 2)
 static uint64_t loop_rec_elems(int64_t core_len, int64_t n_embd, int64_t rows) {
-    return (uint64_t) (strata::kernels::loop_record_per_token(core_len, n_embd) / 2) * (uint64_t) rows;
+    return (uint64_t) (strata::kernels::loop_record_per_token(core_len, strata::kernels::loop_adapter().k, n_embd) / 2) * (uint64_t) rows;
 }
 // The device record's slices: one per core layer, or ONE slot under the checkpoint alias.  Under the alias every prompt is layer-major
 // (run_impl refuses the rest), and a layer-major visit is one (plan step, chunk) call: its pass-0 save is downloaded to the host right
@@ -1092,18 +1092,19 @@ static int64_t loop_rec_slots(int64_t core_len) { return checkpoint_alias_on() ?
 static bool loop_rec_loaned() {
     return strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type());
 }
-// The pass-1 record's small parts of `rows` tokens, in bytes: orig [core][rows][10] int32 (40 B a row and core layer), sub [core][rows] u16
-// (2 B) and, for the keeping types, reuse [core][rows][10] int32 (40 B).  They are taken from the chunk loan like the real outputs
+// The pass-1 record's small parts of `rows` tokens, in bytes: orig [core][rows][k] int32 (4k B a row and core layer), sub [core][rows] u16
+// (2 B) and, for the keeping types, reuse [core][rows][k] int32 (4k B).  k = the model's top-k (LoopAdapter::k).  They are taken from the chunk loan like the real outputs
 // (take_loop_rec), so the chunk's budget counts them; a later pass reads them within the same chunk.
 static uint64_t loop_rec_small_bytes(int64_t core_len, int64_t rows, bool keeps) {
-    return (uint64_t) core_len * (uint64_t) rows * (10 * sizeof(int32_t) + sizeof(uint16_t) + (keeps ? 10 * sizeof(int32_t) : 0));
+    const uint64_t k = (uint64_t) strata::kernels::loop_adapter().k;
+    return (uint64_t) core_len * (uint64_t) rows * (k * sizeof(int32_t) + sizeof(uint16_t) + (keeps ? k * sizeof(int32_t) : 0));
 }
 // The record's slices of the chunk loan (carve), for `rows` carved rows: the stride of orig, sub and reuse is `rows`, as is rec's.
 struct LoopRecLoan {
-    int32_t* orig = nullptr;     // [core][rows][10]
+    int32_t* orig = nullptr;     // [core][rows][k]
     uint16_t* sub = nullptr;     // [core][rows]
-    int32_t* reuse = nullptr;    // [core][rows][10], the keeping types only
-    uint16_t* rec = nullptr;     // [core][rows][10][n_embd] fp16, the keeping types only; [1][rows][10][n_embd] under the checkpoint alias (loop_rec_slots)
+    int32_t* reuse = nullptr;    // [core][rows][k], the keeping types only
+    uint16_t* rec = nullptr;     // [core][rows][k][n_embd] fp16, the keeping types only; [1][rows][k][n_embd] under the checkpoint alias (loop_rec_slots)
     int64_t rows = 0;
 };
 // The loop's takes from the chunk loan, one list for carve (out set) and bytes_needed_impl (out null, counting): the small parts in one take,
@@ -1118,24 +1119,25 @@ static void take_loop_rec(Alloc& o, bool& ok, int64_t rows, int64_t n_embd, Loop
     *out = LoopRecLoan{};
     if (small != nullptr) {
         const size_t cr = (size_t) core * (size_t) rows;   // the element count of one [core][rows] table
+        const size_t kb = (size_t) strata::kernels::loop_adapter().k * sizeof(int32_t);   // one [core][rows][k] table, in bytes per entry
         out->orig = (int32_t*) small;
-        out->reuse = keeps ? (int32_t*) (small + cr * 10 * sizeof(int32_t)) : nullptr;
-        out->sub = (uint16_t*) (small + cr * 10 * sizeof(int32_t) * (keeps ? 2 : 1));
+        out->reuse = keeps ? (int32_t*) (small + cr * kb) : nullptr;
+        out->sub = (uint16_t*) (small + cr * kb * (keeps ? 2 : 1));
     }
     out->rec = rec;
     out->rows = rows;
 }
 
 // --loop-adapter (loop types 1-4): a prompt chunk's pass-1 record of the core layers, in decode's layout (verify.cpp): per core layer a slice
-// of [rows][10] router picks and [rows] substituted-rank bits, rows = the chunk's tokens.  Sized for the largest chunk so far.
+// of [rows][k] router picks and [rows] substituted-rank bits, rows = the chunk's tokens.  Sized for the largest chunk so far.
 struct LoopRec {
-    int32_t* orig = nullptr;             // device [core_len][cap][10]
+    int32_t* orig = nullptr;             // device [core_len][cap][k]
     uint16_t* sub = nullptr;             // device [core_len][cap]
     unsigned long long* cnt = nullptr;   // device [4]: pass-1 substituted picks, later-pass picks of such experts, later-pass picks, reused (run totals)
-    uint16_t* rec = nullptr;             // type 4 only: device [core_len][cap][10][ncols] fp16, the pass-1 combine inputs of the real picks
+    uint16_t* rec = nullptr;             // type 4 only: device [core_len][cap][k][ncols] fp16, the pass-1 combine inputs of the real picks
     bool rec_borrowed = false;           // rec is a slice of the prompt path's loan (carve): not ours to free, and it goes back with the loan
     int64_t rec_cap = 0;                 // rec's token stride: the rows its layout was carved for (a borrowed slice) or `cap` (own allocation); orig/sub/reuse stride by `cap`
-    int32_t* reuse = nullptr;            // type 4 only: device [core_len][cap][10], the pass-1 rank a later entry reuses, or -1
+    int32_t* reuse = nullptr;            // type 4 only: device [core_len][cap][k], the pass-1 rank a later entry reuses, or -1
     bool small_borrowed = false;         // orig, sub and reuse are slices of the chunk loan (take_loop_rec): not ours to free
     int64_t cap = 0, cores = 0, ncols = 0;
     void release() {
@@ -1195,11 +1197,12 @@ struct LoopRec {
         }
         if (cnt != nullptr && !small_borrowed && rows <= cap && core_len == cores && ncol == ncols) return true;   // (a loan's slices are never kept past its chunk)
         release();
-        if (cudaMalloc((void**) &orig, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess ||
+        const int64_t kk = strata::kernels::loop_adapter().k;
+        if (cudaMalloc((void**) &orig, (size_t) core_len * (size_t) rows * (size_t) kk * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &sub, (size_t) core_len * (size_t) rows * sizeof(uint16_t)) != cudaSuccess ||
             cudaMalloc((void**) &cnt, 4 * sizeof(unsigned long long)) != cudaSuccess ||
             (type4 && (cudaMalloc((void**) &rec, (size_t) loop_rec_elems(core_len, ncol, rows) * sizeof(uint16_t)) != cudaSuccess ||
-                       cudaMalloc((void**) &reuse, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t)) != cudaSuccess))) {
+                       cudaMalloc((void**) &reuse, (size_t) core_len * (size_t) rows * (size_t) kk * sizeof(int32_t)) != cudaSuccess))) {
             (void) cudaGetLastError();
             release();
             err = "prefill: --loop-adapter: the pass-1 record (the loop types) could not be allocated on the GPU";
@@ -1208,7 +1211,7 @@ struct LoopRec {
         rec_cap = rows;
         (void) cudaMemset(sub, 0, (size_t) core_len * (size_t) rows * sizeof(uint16_t));
         (void) cudaMemset(cnt, 0, 4 * sizeof(unsigned long long));
-        if (reuse != nullptr) (void) cudaMemset(reuse, 0xff, (size_t) core_len * (size_t) rows * 10 * sizeof(int32_t));
+        if (reuse != nullptr) (void) cudaMemset(reuse, 0xff, (size_t) core_len * (size_t) rows * (size_t) kk * sizeof(int32_t));
         (void) cudaGetLastError();
         cap = rows;
         cores = core_len;
@@ -4042,9 +4045,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps
                                                    : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
-        // the loop tables (the pass-1 record, LoopPick orig / sub, the loop rows of the combine) are laid out ten experts a token
-        if (loop_on && K != 10) {
-            err = "prefill: the loop adapter needs ten experts a token (model: " + std::to_string((long long) K) + ")";
+        // the loop tables (the pass-1 record, LoopPick orig / sub, the loop rows of the combine) are laid out k experts a token (k = the route's)
+        if (loop_on && !strata::kernels::loop_records_k_supported(K)) {
+            err = "prefill: the loop adapter has no record layout for top-" + std::to_string((long long) K) + " routing";
             return false;
         }
         // --loop-adapter (loop types 1-4): the pass-1 record for this chunk's rows (re-sized only when a larger chunk comes)
@@ -4894,7 +4897,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // the device record's slot of this visit: its own core layer, or slot 0 under the checkpoint alias (loop_rec_slots: one
                     // layer's slice is live at a time there, the host copy carries the rest).  orig and sub keep one slice per core layer
                     const int64_t rec_slot = checkpoint_alias_on() ? 0 : lp_lr;
-                    int32_t* const lp_or = lp_core ? m.lrec.orig + lp_lr * m.lrec.cap * 10 : nullptr;
+                    int32_t* const lp_or = lp_core ? m.lrec.orig + lp_lr * m.lrec.cap * K : nullptr;
                     uint16_t* const lp_sb = lp_core ? m.lrec.sub + lp_lr * m.lrec.cap : nullptr;
                     const bool lp_first = lp_core && pass == 0;
                     const bool lp_later = lp_core && pass > 0;
@@ -4905,7 +4908,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // decode's route kernel does (native_router.cu), so the prompt and the decode run one policy
                     const strata::kernels::LoopPick lp_pick = strata::core::loop_visit_policy(lp_type, pass, lp_core, lp_or, lp_sb);
                     // type 4: the reuse map of this layer (the pass-1 rank a later entry reuses, or -1); the rec and the combine are below
-                    int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? m.lrec.reuse + lp_lr * m.lrec.cap * 10 : nullptr;
+                    int32_t* const lp_ru = lp_core && strata::kernels::loop_keeps(lp_type) ? m.lrec.reuse + lp_lr * m.lrec.cap * K : nullptr;
                     // layer-major (the host copies of the pass-1 record, see LmHost): a later visit of this core layer loads its chunk's rows
                     // of the record from the host before it reads them - the device slices hold the last chunk's rows of each layer only
                     const bool lm_rec = phase == PH_LAYER && lmh.loop_rec && lp_core;
@@ -4915,17 +4918,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (lm_rec && lp_later) {
                         bool up = true;
                         if (lm_h > 0)
-                            up = cudaMemcpyAsync(lp_or, lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * 10, (size_t) lm_h * 10 * sizeof(int32_t),
+                            up = cudaMemcpyAsync(lp_or, lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * K, (size_t) lm_h * K * sizeof(int32_t),
                                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                                  cudaMemcpyAsync(lp_sb, lmh.sub_h + (size_t) lp_lr * lmh.nrec + c0, (size_t) lm_h * sizeof(uint16_t),
                                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                                  (lmh.rec_h == nullptr ||
-                                  cudaMemcpyAsync(m.lrec.rec + rec_slot * m.lrec.rec_cap * 10 * N,
-                                                  lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * 10 * N, (size_t) lm_h * 10 * N * sizeof(uint16_t),
+                                  cudaMemcpyAsync(m.lrec.rec + rec_slot * m.lrec.rec_cap * K * N,
+                                                  lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * K * N, (size_t) lm_h * K * N * sizeof(uint16_t),
                                                   cudaMemcpyHostToDevice, cs) == cudaSuccess);
                         // -1 matches no expert: a token without a record has no reuse and no substitute in this pass (loop_pick_status is 0)
                         if (up && lm_h < T)
-                            up = cudaMemsetAsync(lp_or + lm_h * 10, 0xFF, (size_t) (T - lm_h) * 10 * sizeof(int32_t), cs) == cudaSuccess &&
+                            up = cudaMemsetAsync(lp_or + lm_h * K, 0xFF, (size_t) (T - lm_h) * K * sizeof(int32_t), cs) == cudaSuccess &&
                                  cudaMemsetAsync(lp_sb + lm_h, 0, (size_t) (T - lm_h) * sizeof(uint16_t), cs) == cudaSuccess;
                         if (!up) {
                             err = "prefill: the layer-major pass-1 record upload failed";
@@ -4938,7 +4941,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // pinned: the admission's spilled rows (past lmh.nrec, lp_or = -1) keep the router's picks and take the type-2 twin's rule.
                     if (lp_later && lp_pick.pin) {
                         const int64_t pin_rows = lm_rec ? lm_h : (int64_t) T;
-                        if (pin_rows > 0) strata::kernels::loop_pin_picks(m.logits, g.n_expert, m.ids, m.w, lp_or, pin_rows, cs);
+                        if (pin_rows > 0) strata::kernels::loop_pin_picks(m.logits, g.n_expert, m.ids, m.w, lp_or, pin_rows, (int) K, cs);
                     }
                     if (lp_first) strata::kernels::loop_pick_save(m.ids, lp_or, (int) T, 0, cs);
                     if (lp_later) strata::kernels::loop_pick_count(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
@@ -4968,7 +4971,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // --loop-adapter: pass 1 marks the ranks whose served pick is not the router's (after the stand-ins and their agree)
                     if (lp_first) strata::kernels::loop_pick_mark(m.ids, lp_or, lp_sb, (int) T, 0, m.lrec.cnt, cs);
                     if (lm_rec && lp_first && lm_h > 0) {   // layer-major: this chunk's rows (those with a record) of the pass-1 picks and substitute bits go to the host
-                        const bool down = cudaMemcpyAsync(lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * 10, lp_or, (size_t) lm_h * 10 * sizeof(int32_t),
+                        const bool down = cudaMemcpyAsync(lmh.orig_h + ((size_t) lp_lr * lmh.nrec + c0) * K, lp_or, (size_t) lm_h * K * sizeof(int32_t),
                                                           cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                                           cudaMemcpyAsync(lmh.sub_h + (size_t) lp_lr * lmh.nrec + c0, lp_sb, (size_t) lm_h * sizeof(uint16_t),
                                                           cudaMemcpyDeviceToHost, cs) == cudaSuccess;
@@ -6299,13 +6302,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         float* const rsd4 = use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
-                        uint16_t* const rc4 = m.lrec.rec + rec_slot * m.lrec.rec_cap * 10 * N;
+                        uint16_t* const rc4 = m.lrec.rec + rec_slot * m.lrec.rec_cap * K * N;
                         if (lp_first)
                             strata::kernels::loop_reuse_save(m.Dm, m.slot_dev, rsd4, lp_sb, rc4, (int) T, 0, (int) N, m.cs);
                         else
                             strata::kernels::loop_reuse_restore(m.Dm, m.slot_dev, lp_ru, rc4, (int) T, 0, (int) N, rsd4, m.cs);
                         if (lm_rec && lp_first && lm_h > 0 && lmh.rec_h != nullptr &&
-                            cudaMemcpyAsync(lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * 10 * N, rc4, (size_t) lm_h * 10 * N * sizeof(uint16_t),
+                            cudaMemcpyAsync(lmh.rec_h + ((size_t) lp_lr * lmh.nrec + c0) * K * N, rc4, (size_t) lm_h * K * N * sizeof(uint16_t),
                                             cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {   // layer-major: the pass-1 real outputs, after their save
                             err = "prefill: the layer-major pass-1 record download failed";
                             return false;
@@ -6946,11 +6949,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the pass-1 record: [core layer][nrec] picks and substitute bits, and [core layer][nrec][10][N] real outputs for the keeping types
         // (nrec = n unless the admission kept fewer tokens' record; a zero-size array is not allocated, so lmh.loop_rec is the flag)
         if (ok && lmh.loop_rec) {
-            const size_t cores = (size_t) strata::kernels::loop_adapter().core_len(), nn = (size_t) lmh.nrec;
-            ok = host_arr((void**) &lmh.orig_h, cores * nn * 10 * sizeof(int32_t)) &&
+            const size_t cores = (size_t) strata::kernels::loop_adapter().core_len(), nn = (size_t) lmh.nrec, kk = (size_t) strata::kernels::loop_adapter().k;
+            ok = host_arr((void**) &lmh.orig_h, cores * nn * kk * sizeof(int32_t)) &&
                  host_arr((void**) &lmh.sub_h, cores * nn * sizeof(uint16_t)) &&
                  (!strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()) ||
-                  host_arr((void**) &lmh.rec_h, cores * nn * 10 * (size_t) N * sizeof(uint16_t)));
+                  host_arr((void**) &lmh.rec_h, cores * nn * kk * (size_t) N * sizeof(uint16_t)));
         }
         ok = ok && cudaEventCreateWithFlags(&lmh.ev, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {   // no pinned RAM for the residuals: the default path (nothing has run yet)

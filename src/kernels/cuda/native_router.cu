@@ -558,7 +558,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     // --loop-adapter type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's ten picks are pass 1's, so the router's own top-ten is replaced
     // here, before any count below (want, rows, detail) reads the picks.  The row's logits are this pass's; the pinned ids come from the record
     // (lp.orig, indexed by the window row).  Lane 0 writes the row's ids and weights, as the bias path below does.
-    if (lane == 0 && lp.pin && lp.orig != nullptr) loop_pin_row(l, lp.orig + (size_t) (row_base + t) * K, id, weights + (size_t) t * K);
+    if (lane == 0 && lp.pin && lp.orig != nullptr) loop_pin_row(l, lp.orig + (size_t) (row_base + t) * K, id, weights + (size_t) t * K, K);
     if (lane == 0) {
         // detail (decode rows, cumulative, STRATA_TRACE_ADAPT): [r] picks of rank r not resident, [10] the router weight on them
         // (x1e6), [11] rows, [12] rows whose top-1 is not resident, [13] rows with a non-resident pick among the top 5
@@ -649,7 +649,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
         const int e = my[r];
         if (have(e)) continue;                          // already resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp: e is): a pick that pass 1 served with a stand-in is served real on this pass
-        const int lps = loop_pick_status(lp, row_base + t, e);
+        const int lps = loop_pick_status(lp, row_base + t, e, K);
         if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real; its output is restored; type 6: a pass-1 stand-in pick is not skipped)
         if (lp.sub_stay && r < first && lps != 1) continue;   // type 6 visits ranks below the floor only for a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;               // STRATA_ROUTE_BUDGET: this rank takes the budget test (uniform across the warp)
@@ -1227,7 +1227,7 @@ __device__ __forceinline__ void route_mask_warp(float* __restrict__ logits, int3
         ++seen;
         // --loop-adapter type 3: a pick that pass 1 served with a stand-in is served real on this pass (not moved by the mask either)
         {
-            const int lps = loop_pick_status(lp, row, e);   // (uniform across the warp)
+            const int lps = loop_pick_status(lp, row, e, K);   // (uniform across the warp)
             if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick is not moved either)
         }
         // --loop-adapter type 8: a later pass takes pass 1's picks as they are; the mask moves nothing on it (a move would be a new pick)
@@ -1943,6 +1943,8 @@ static void loop_suberr_t(const float* shadow, const uint16_t* rec, const int32_
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// The loop's record width is the route's k (the instances of with_route_k: 10 and 8).  loop_adapter.hpp declares the gate.
+bool loop_records_k_supported(int64_t k) { return route_k_supported((int) k); }
 // The public loop entry points (loop_adapter.hpp): each runs its _t body at the route config's k (10 or 8; K = 10 is the code these were before).
 void loop_pick_save(const int32_t* ids, int32_t* orig, int n_tok, int row_base, void* stream) {
     with_route_k([&](auto kc) { loop_pick_save_t<decltype(kc)::value>(ids, orig, n_tok, row_base, stream); });
