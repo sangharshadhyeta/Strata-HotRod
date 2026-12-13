@@ -2968,6 +2968,18 @@ bool FileExpertSource::la_conf_open(int cell) {
     return open;
 }
 
+// STRATA_LA_NEED: la_conf_open's answer, the same arithmetic, without the gated counter (the window's decision asks before the reads do)
+bool FileExpertSource::la_conf_would_open(int cell) {
+    if (!la_conf_ready() || cell < 0 || cell >= la_conf_cells_) return true;
+    const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+    if (s == 0 || ran == 0 || dn == 0) return true;
+    const double u = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed), w = (double) s - u;
+    const double W = (double) la_conf_ra_us_.load(std::memory_order_relaxed) / (double) ran;
+    const double D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;
+    return u * D >= w * W;
+}
+
 std::string FileExpertSource::la_conf_state() const {
     if (!la_conf_ready()) return "off";
     static const int kDistOf[3] = {1, 2, 4};   // the warm dispatch's distances (cell = distance index x rank)
@@ -7130,12 +7142,14 @@ static void tail_adapt_window_start() {
 static void tail_adapt_observe(const ExpertDispatch& d, const int32_t* ids, int64_t n_tok, int64_t k, int64_t lo) {
     if (k < 1 || lo <= 0 || d.gpu_pred_k <= 0 || g_ta_restricted.load(std::memory_order_relaxed) == 0) return;
     static const int kDists[3] = {1, 2, 4};
+    const uint32_t need = expert_pred_need_load();   // STRATA_LA_NEED: a dist this window does not compute has no picks to compare
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int32_t e = ids[i];
         const int64_t t = i / k;
         if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
         for (int di = 0; di < 3; ++di) {
             const size_t slot = (size_t) route_pred_slot(kDists[di]);
+            if (((need >> slot) & 1u) == 0u) continue;
             for (int64_t r = lo; r < d.gpu_pred_k; ++r)   // the table's row stride: its picks per token (route_pred_k)
                 if (d.gpu_pred[(((size_t) d.layers * kRoutePredDists + slot) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r] == e) {
                     g_ta_restricted.store(0, std::memory_order_relaxed);
@@ -7144,6 +7158,44 @@ static void tail_adapt_observe(const ExpertDispatch& d, const int32_t* ids, int6
                 }
         }
     }
+}
+
+// STRATA_LA_NEED: which look-ahead dists a window computes, decided from the readers' own state before the window launches.  A dist is
+// needed when a reader consumes it: the ring (dists 1 and 2, its targets' picks), the warm of the file tier (every dist, or without the
+// confident rule's gate only the dists with a cell open; a stand-in-rank read takes its candidates from the closed cells, so while it has an
+// idle I/O worker every dist is needed).  The learner's dist-4 head and its training windows are the verifier's (it needs every dist it learns).
+static constexpr int kWarmDist[3] = {1, 2, 4};   // the warm dispatch's distances, in slot order (route_pred_slot)
+static constexpr int kWarmCount = (int) (sizeof kWarmDist / sizeof kWarmDist[0]);
+static constexpr int kRingLastDist = 2;          // the ring feeds the targets of dists 1 and 2 (expert_pool_dispatch_multi)
+static bool pred_need_has(uint32_t bits, int dist) { return ((bits >> route_pred_slot(dist)) & 1u) != 0u; }
+static std::atomic<uint32_t> g_pred_need{~0u};   // every dist until a window's decision says otherwise
+void expert_pred_need_store(uint32_t bits) { g_pred_need.store(bits, std::memory_order_relaxed); }
+uint32_t expert_pred_need_load() { return g_pred_need.load(std::memory_order_relaxed); }
+uint32_t expert_pred_need_bits(const ExpertDispatch& d) {
+    if (d.gpu_pred == nullptr || d.gpu_pred_k <= 0) {   // no table: nothing reads the look-ahead's picks
+        expert_pred_need_store(0u);
+        return 0u;
+    }
+    FileExpertSource* fs = dynamic_cast<FileExpertSource*>(d.src);
+    const bool ring = d.fs != nullptr && d.fs->ring && d.host_res != nullptr;
+    const bool warm = d.gpu_pred_warm && d.src != nullptr && !d.src->all_in_ram();
+    const bool conf = la_conf_on() && fs != nullptr && fs->la_conf_ready();
+    const bool spare = fs != nullptr && fs->io_workers() > (int) fs->io_queue_depth();
+    const bool sr_read = standin_read_on() && spare && la_tail_read_mode.load(std::memory_order_relaxed) == 2;
+    const int n_warm = d.gpu_pred_d4 ? kWarmCount : kWarmCount - 1;   // dist 4 (the last entry) only with the learner's head
+    uint32_t bits = 0;
+    for (int di = 0; di < n_warm; ++di) {
+        const int dist = kWarmDist[di];
+        bool need = ring && dist <= kRingLastDist;
+        if (warm && !need) {
+            if (!conf || sr_read) need = true;
+            else
+                for (int r = 0; r < d.gpu_pred_k && !need; ++r) need = fs->la_conf_would_open(di * d.gpu_pred_k + r);
+        }
+        if (need) bits |= 1u << route_pred_slot(dist);
+    }
+    expert_pred_need_store(bits);
+    return bits;
 }
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
@@ -7204,7 +7256,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // stable); off, the order and the depth are the ones of the loop this replaces.
         static thread_local std::vector<std::pair<int64_t, int32_t>> guesses;
         guesses.clear();
-        for (int dist = 1; dist <= 2; ++dist) {
+        const uint32_t need = expert_pred_need_load();   // STRATA_LA_NEED: the dists this window computes
+        for (int dist = 1; dist <= kRingLastDist; ++dist) {
+            if (!pred_need_has(need, dist)) continue;
             const int64_t target = d.layers + dist;
             if (target >= d.fs->n_layers) break;
             const int ranks = d.fs->ring_depth(target, d.gpu_pred_ranks);
@@ -7237,7 +7291,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_LOOKAHEAD_GPU: the GPU look-ahead's picks for the next two layers (computed on this layer's input before the doorbell),
         // warmed on the file tier as the CPU look-ahead's are - without recomputing the routers on the CPU
         // dists 1 and 2, then (STRATA_LA_LEARN: gpu_pred_d4) dist 4: queued after the nearer targets' guesses of this dispatch
-        static constexpr int kWarmDist[3] = {1, 2, 4};
+        // (kWarmDist, file scope; a dist this window does not compute (expert_pred_need_bits) has no picks and is skipped)
+        const uint32_t need = expert_pred_need_load();
         if (d.layers == 0) ++g_warm4_pass;   // a new window: the dist-4 marks of the last one are stale
         // STRATA_LA_CONFIDENT: each candidate is tagged in its (distance, rank) cell; a cell that has not paid is not read ahead
         FileExpertSource* conf_src = la_conf_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
@@ -7249,6 +7304,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (d.gpu_pred_d4 && g_warm4_mark.size() != (size_t) d.n_layers * (size_t) d.n_expert) g_warm4_mark.assign((size_t) d.n_layers * (size_t) d.n_expert, 0);
         for (int di = 0; di < (d.gpu_pred_d4 ? 3 : 2); ++di) {
             const int dist = kWarmDist[di];
+            if (!pred_need_has(need, dist)) continue;
             const int64_t target = d.layers + dist;
             if (target >= d.n_layers) break;
             int64_t want[8 * 10];

@@ -343,10 +343,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 template <int BLOCK_SIZE, int NT>
 __global__ void bf16_f32_mmvf_multi3_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                             const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, uint32_t live,
-                                            float* __restrict__ y, int64_t ldy, int64_t ldy_d, int n_in, int n_out, int n_tok) {
+                                            const uint32_t* live_dev, float* __restrict__ y, int64_t ldy, int64_t ldy_d, int n_in,
+                                            int n_out, int n_tok) {
     const int d = (int) blockIdx.x / n_out;
     const int row = (int) blockIdx.x - d * n_out;
-    if (((live >> d) & 1u) == 0u) return;   // uniform across the block
+    // live_dev (STRATA_LA_NEED: a device word the host sets before each window): the dists this window needs, ANDed with the
+    // capture-time mask.  A dist whose bit is 0 exits here at once, so its rows cost no more than the launch.
+    const uint32_t live_now = live_dev != nullptr ? (live & *live_dev) : live;
+    if (((live_now >> d) & 1u) == 0u) return;   // uniform across the block
     const uint16_t* wd = d == 0 ? w0 : (d == 1 ? w1 : w2);
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(wd + (size_t) row * n_in);
     const int t = threadIdx.x;
@@ -387,6 +391,11 @@ __global__ void bf16_f32_mmvf_multi3_kernel(const float* __restrict__ x, int64_t
 
 bool bf16_gemv_fp32_mmvf_multi3(const float* x, int64_t ldx, const uint16_t* const w[3], uint32_t live, float* y, int64_t ldy,
                                 int64_t ldy_d, int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    return bf16_gemv_fp32_mmvf_multi3_need(x, ldx, w, live, nullptr, y, ldy, ldy_d, n_in, n_out, n_tok, stream);
+}
+
+bool bf16_gemv_fp32_mmvf_multi3_need(const float* x, int64_t ldx, const uint16_t* const w[3], uint32_t live, const uint32_t* live_dev,
+                                     float* y, int64_t ldy, int64_t ldy_d, int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows || live == 0u || n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || n_in > 0x7fffffff)
@@ -400,7 +409,7 @@ bool bf16_gemv_fp32_mmvf_multi3(const float* x, int64_t ldx, const uint16_t* con
     const uint16_t* w2 = w[2] != nullptr ? w[2] : w0;
     const int ni = (int) n_in, no = (int) n_out;
 #define STRATA_MMVF3_NT(B, NTV) \
-    case NTV: bf16_f32_mmvf_multi3_kernel<B, NTV><<<nb, B, 0, st>>>(x, ldx, w0, w1, w2, live, y, ldy, ldy_d, ni, no, n_tok); break
+    case NTV: bf16_f32_mmvf_multi3_kernel<B, NTV><<<nb, B, 0, st>>>(x, ldx, w0, w1, w2, live, live_dev, y, ldy, ldy_d, ni, no, n_tok); break
 #define STRATA_MMVF3_B(B) \
     case B: switch (n_tok) { STRATA_MMVF3_NT(B, 1); STRATA_MMVF3_NT(B, 2); STRATA_MMVF3_NT(B, 3); STRATA_MMVF3_NT(B, 4); \
                              STRATA_MMVF3_NT(B, 5); STRATA_MMVF3_NT(B, 6); STRATA_MMVF3_NT(B, 7); STRATA_MMVF3_NT(B, 8); } break

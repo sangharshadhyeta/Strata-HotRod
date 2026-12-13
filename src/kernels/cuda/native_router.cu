@@ -2076,6 +2076,9 @@ static float* g_pred_w = nullptr;
 // Every reader and writer takes its stride from these, never from a compiled width.
 static int g_pred_ne = 0;
 static int g_pred_k = 0;
+// STRATA_LA_NEED: the dists this window's look-ahead computes, one bit per slot (route_pred_slot).  A device word (cudaMalloc, stream-ordered
+// writes from route_pred_need_set): the graph's look-ahead kernels read it at each launch, so a dist whose bit is 0 costs no more than its exit.
+static uint32_t* g_need_dev = nullptr;
 bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
     if (g_pred_host != nullptr) return n_expert == g_pred_ne && k == g_pred_k;   // allocated once: the same shape again is fine
     if (n_layers <= 0 || !native_router_topk_supported(n_expert, k)) return false;   // no compiled instance for this shape: the look-ahead stays off
@@ -2092,6 +2095,13 @@ bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
     g_pred_ne = n_expert;
     g_pred_k = k;
     for (size_t i = 0; i < n; ++i) g_pred_host[i] = -1;
+    // every dist on until a window says otherwise (the first launch sets the word anyway); no word: the kernels run every dist as before
+    uint32_t all_dists = ~0u;
+    if (cudaMalloc((void**) &g_need_dev, sizeof all_dists) != cudaSuccess || cudaMemcpy(g_need_dev, &all_dists, sizeof all_dists, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        if (g_need_dev != nullptr) cudaFree(g_need_dev);
+        g_need_dev = nullptr;
+    }
     note_scratch_dev();
     return true;
 }
@@ -2103,6 +2113,14 @@ bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
 static bool g_pred_parked = false;
 void route_pred_park(bool parked) { g_pred_parked = parked; }
 bool route_pred_active() { return g_pred_host != nullptr && !g_pred_parked && scratch_here(); }
+// STRATA_LA_NEED: the dists this window computes (bit = route_pred_slot).  Stream-ordered: the copy runs on `stream` after the work already
+// queued there, so the window's graph reads the word the host chose for it.  No word (or another GPU's scratch): nothing is written.
+void route_pred_need_set(uint32_t bits, void* stream) {
+    if (g_need_dev == nullptr || stream == nullptr || !scratch_here()) return;
+    cudaMemcpyAsync(g_need_dev, &bits, sizeof bits, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+    cudaGetLastError();
+}
+const uint32_t* route_pred_need_dev() { return g_need_dev != nullptr && scratch_here() ? g_need_dev : nullptr; }
 const int32_t* route_pred_host() { return g_pred_host; }
 int route_pred_k() { return g_pred_host != nullptr ? g_pred_k : 0; }
 int32_t* route_pred_dev(int64_t target_layer, int dist) {
@@ -2398,11 +2416,13 @@ struct PredSelArgs {
     unsigned long long* eskip;
     unsigned long long* tskip;
     int tail_all;
+    const uint32_t* need;   // STRATA_LA_NEED: the device word of the dists this launch computes (nullptr: all)
 };
 template <int NE, int K>
 __global__ void route_pred_sel_k(PredSelArgs a) {
     const int t = (int) blockIdx.x, d = (int) blockIdx.y;   // (one warp per block)
     if (t >= a.n_tok || a.logits[d] == nullptr) return;   // uniform across the block
+    if (a.need != nullptr && ((*a.need >> d) & 1u) == 0u) return;   // this dist is not needed in this window: no top-k, mask or tail work
     float* lg = a.logits[d];
     int32_t* id = a.ids[d];
     float* w = a.w[d];
@@ -2418,7 +2438,7 @@ __global__ void route_pred_sel_k(PredSelArgs a) {
     __syncwarp();
     if (a.flags[d] & 4u) pred_tail_read_warp(lg, id, w, a.res[d], a.cfg, a.tskip, t, a.tail_all);
 }
-void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, int tail_all, void* stream) {
+void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need) {
     if (!pred_shape_ok()) throw std::invalid_argument(pred_shape_msg);
     if (!stream || n_tok < 1 || n_tok > 8) throw std::invalid_argument("route_pred_select: a stream and 1..8 rows");
     PredSelArgs a{};
@@ -2438,6 +2458,7 @@ void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, in
     if (!any) return;
     a.n_tok = n_tok; a.lo_mask = g_mask_lo; a.edge_mask = g_mask_edge; a.cost_lo = g_mask_cost_lo; a.ctrl = g_mask_ctrl_dev;
     a.fctrl = g_frag_ctrl_dev; a.mstats = g_mask_stats; a.cfg = cfg; a.eskip = g_pred_skip; a.tskip = g_pred_tail; a.tail_all = tail_all;
+    a.need = need;
     // the instance of the look-ahead's shape (the compiled (experts, k) pairs of native_router_topk_supported; pred_shape_ok checked it)
     const dim3 grid((unsigned) n_tok, kRoutePredDists);
     if (g_pred_ne == 512 && g_pred_k == 10)

@@ -314,6 +314,13 @@ inline std::atomic<long long> la_tail_read_queued{0}, la_tail_read_held{0}, la_t
 /// them, route_landed_kept_take).  la_sr_queued counts the guesses read since the request's stats line took it.
 bool standin_read_on();
 inline std::atomic<long long> la_sr_queued{0};
+/// STRATA_LA_NEED: the look-ahead dists (bit = route_pred_slot) that this window's readers consume.  Set before each window's launch by
+/// expert_pred_need_bits; the readers skip a dist whose bit is 0, and the GPU node computes only those dists.  All bits (the default): as before.
+void expert_pred_need_store(uint32_t bits);
+uint32_t expert_pred_need_load();
+/// The bits for the window that is about to launch, from the readers' own state (the dispatch's tables and the confident rule's cells).
+struct ExpertDispatch;
+uint32_t expert_pred_need_bits(const ExpertDispatch& d);
 /// SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time (steady clock, ns, summed; the request's stats line takes it),
 /// the decode windows it ran in, the guesses it considered and queued, and (STRATA_TAIL_ADAPT=1) the windows the tail was restricted
 inline std::atomic<long long> la_ra_ns{0}, la_ra_windows{0}, la_ra_considered{0}, la_ra_queued{0}, la_tail_restrict_windows{0};
@@ -1243,6 +1250,8 @@ public:
     void la_conf_note(int64_t layer, int64_t expert, int cell);
     void la_conf_resolve(int64_t layer, const int32_t* ids, int64_t n);
     bool la_conf_open(int cell);
+    /// STRATA_LA_NEED: la_conf_open's answer without its counters (the window's decision asks; the reads still call la_conf_open).
+    bool la_conf_would_open(int cell);
     /// One line of the rule's state: per (distance, rank) cell, the measured use rate, its sample count and whether it reads ahead.
     std::string la_conf_state() const;
     uint64_t la_conf_gated() const { return la_conf_gated_.load(std::memory_order_relaxed); }

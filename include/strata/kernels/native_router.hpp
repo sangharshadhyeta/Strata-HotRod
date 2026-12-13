@@ -147,6 +147,7 @@ int route_pred_k();                                                 ///< the tab
 /// (dist 4 is computed only with STRATA_LA_LEARN=1).  Every reader and writer takes its slot from route_pred_slot.
 constexpr int kRoutePredDists = 3;
 inline int route_pred_slot(int dist) { return dist == 1 ? 0 : dist == 2 ? 1 : dist == 4 ? 2 : -1; }
+inline int route_pred_dist(int slot) { return slot == 0 ? 1 : slot == 1 ? 2 : slot == 2 ? 4 : -1; }   ///< the inverse of route_pred_slot
 int32_t* route_pred_dev(int64_t target_layer, int dist);            ///< dist 1, 2 or 4: the slab of 8 x 10 ids, device alias
 float* route_pred_logits();                                          ///< scratch, 8 x 512 floats (slot 0)
 float* route_pred_weights();                                         ///< scratch, 8 x 10 floats (slot 0)
@@ -170,7 +171,12 @@ struct RoutePredDist {
 };
 /// The look-ahead's post-GEMV chain for all dists in one launch (top-10, the mask, route_pred_edge_skip, route_pred_tail_read), each
 /// dist exactly as the one-kernel launches run it.  n_tok 1..8, tail_all as route_pred_tail_read's.  Needs the same setup as those.
-void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream);
+/// STRATA_LA_NEED: `need` (device word, bit = route_pred_slot) names the dists this launch computes; a dist whose bit is 0 is skipped on the
+/// device (nullptr: every dist, as before).
+void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need = nullptr);
+/// STRATA_LA_NEED: the dists the next window's look-ahead computes (bit = route_pred_slot), written stream-ordered on `stream`.
+void route_pred_need_set(uint32_t bits, void* stream);
+const uint32_t* route_pred_need_dev();   ///< the device word route_pred_need_set writes (nullptr: none, all dists run)
 /// STRATA_MASK (opt-in, changes the output): the per-layer mask of the least-used experts, device [layers][n_expert] (1 = masked),
 /// set once at start on the current GPU; lo / edge are the mask's floor (RANKS lo, or STRATA_MASK_FLOOR), EDGE.  cost_lo (< 0: lo) is the
 /// stand-ins' first rank: the SSD-demand counters count only the router's picks below it.  false: `msg` says why.

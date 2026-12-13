@@ -453,7 +453,9 @@ public:
     /// pred_ms: the look-ahead node's time on the capturing stream, summed over the decode windows (its learner forward included);
     /// learner: the learner's windows, the batches that trained, the host time of the training launches and the main stream's timed waits.
     struct LaCost { int64_t windows = 0; double pred_ms = 0.0; bool learner = false, timed = false; int64_t learn_windows = 0, trained = 0, waited = 0;
-                    double launch_ms = 0.0, wait_ms = 0.0; };
+                    double launch_ms = 0.0, wait_ms = 0.0;
+                    /// STRATA_LA_NEED: the decode windows the look-ahead node ran in, and how many computed each dist (by route_pred_slot: 1, 2, 4)
+                    int64_t need_windows = 0; int64_t dist_windows[3] = {}; };
     LaCost la_cost() const;
     static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
@@ -625,6 +627,8 @@ public:
     /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
     /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
     void set_pcie_balance(PcieModel* model) { bal_ = model; }
+    /// STRATA_LA_NEED: the dispatch whose readers say which look-ahead dists each decode window computes (null: all dists, as before).
+    void set_pred_need_dispatch(const ExpertDispatch* d) { pred_need_d_ = d; }
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
@@ -1039,8 +1043,13 @@ private:
     std::vector<int> la_visit_of_;
     int64_t la_visit_L_ = 0;
     int la_visit(int64_t layer, int pass) const;
-    void la_learn_before_launch();      // before a window's graph launch: the last batch's weights are done
+    void la_learn_before_launch(int T);   // before a window's graph launch: the last batch's weights are done (and la_need_before_launch)
     bool la_learn_after_launch(int T, std::string& err);   // after a learning window's launch: its batch, on the side stream
+    // STRATA_LA_NEED: the look-ahead dists each decode window computes, decided from the readers' state before its launch (la_need_before_launch)
+    void la_need_before_launch(int T);
+    const struct ExpertDispatch* pred_need_d_ = nullptr;   // the dispatch whose readers decide the dists (set_pred_need_dispatch)
+    uint64_t la_dist_win_[3] = {};   // decode windows that computed each look-ahead dist (by route_pred_slot), since the request's line
+    int64_t la_need_wins_ = 0;       // decode windows the look-ahead node ran in (with its dist bits)
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

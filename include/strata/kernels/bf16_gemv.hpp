@@ -64,5 +64,9 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 /// (STRATA_MMVF_ROWS=1, n_tok outside 1..8, bad shapes); the caller then makes the single calls.
 bool bf16_gemv_fp32_mmvf_multi3(const float* x, int64_t ldx, const uint16_t* const w[3], uint32_t live, float* y, int64_t ldy,
                                 int64_t ldy_d, int64_t n_in, int64_t n_out, int n_tok, void* stream);
+/// STRATA_LA_NEED: the same, with the dists this launch computes read from a device word at run time (live_dev, ANDed with `live`;
+/// nullptr: `live` alone).  A graph captured with it runs whichever dists the word holds at each launch.
+bool bf16_gemv_fp32_mmvf_multi3_need(const float* x, int64_t ldx, const uint16_t* const w[3], uint32_t live, const uint32_t* live_dev,
+                                     float* y, int64_t ldy, int64_t ldy_d, int64_t n_in, int64_t n_out, int n_tok, void* stream);
 
 }  // namespace strata::kernels

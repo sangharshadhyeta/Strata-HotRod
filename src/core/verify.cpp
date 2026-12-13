@@ -4292,6 +4292,8 @@ Verifier::LaCost Verifier::la_cost() const {
     LaCost c;
     c.windows = stage_windows_;
     c.pred_ms = stage_ms_[kStLa] + stage_ms2_[kStLa];
+    c.need_windows = la_need_wins_;
+    for (int s = 0; s < strata::kernels::kRoutePredDists; ++s) c.dist_windows[s] = (int64_t) la_dist_win_[s];
     strata::kernels::LaLearnCost lc;
     strata::kernels::la_learn_cost(lc);
     c.learner = lc.on;
@@ -4303,9 +4305,24 @@ Verifier::LaCost Verifier::la_cost() const {
     c.wait_ms = lc.wait_ms;
     return c;
 }
-void Verifier::la_learn_before_launch() {
+// STRATA_LA_NEED: the look-ahead dists this window computes (bit = route_pred_slot).  The readers decide (expert_pred_need_bits, from their own
+// state, before the launch); a learning window computes every dist it learns.  The bits go to the device word on cs_, so the window's graph
+// (captured once) runs exactly those dists.  Counted per decode window for the timing line.
+static_assert(strata::kernels::kRoutePredDists == 3, "la_dist_win_ and LaCost::dist_windows hold the look-ahead's three dist slots");
+void Verifier::la_need_before_launch(int T) {
+    if (!strata::kernels::route_pred_active() || strata::kernels::route_pred_need_dev() == nullptr) return;
+    uint32_t bits = pred_need_d_ != nullptr ? strata::core::expert_pred_need_bits(*pred_need_d_) : ~0u;
+    if (T >= 0 && T < 9 && la_win_[T]) bits = ~0u;   // (the learner's dists: every one the node computes is masked by its own live mask)
+    strata::kernels::route_pred_need_set(bits, cs_);
+    ++la_need_wins_;
+    for (int s = 0; s < strata::kernels::kRoutePredDists; ++s)
+        if (((bits >> s) & 1u) != 0u) ++la_dist_win_[s];
+}
+
+void Verifier::la_learn_before_launch(int T) {
     // every decode window launches through here (prelaunch, run, pl_launch): the own learner's sums start at zero for this window
     if (own_learn_on_) strata::kernels::loop_own_acc_reset(cs_);
+    if (T >= 1 && T <= 8) la_need_before_launch(T);   // STRATA_LA_NEED: this window's dists (before the launch that reads them)
     if (lp_row_ != nullptr)   // STRATA_LOOP_SKIP=measure: this window's per-row sums start at zero (whether or not own mode attached them)
         cudaMemsetAsync(lp_row_, 0, (size_t) 4 * (size_t) strata::kernels::loop_adapter().extra_passes() * (size_t) lp_rows_ * 3 * sizeof(double),
                         cs_);
@@ -5413,8 +5430,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         wgt[di] = (const uint16_t*) w_next->data;
                         live |= 1u << di;
                     }
-                    if (live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3(mixed_ + tb * N, N, wgt, live, strata::kernels::route_pred_logits(),
-                                                                                  NE, (int64_t) 8 * NE, N, NE, n, s)) {
+                    // STRATA_LA_NEED: the dists this window computes are read from the device word (null: all of `live`, as before)
+                    const uint32_t* need_dev = strata::kernels::route_pred_need_dev();
+                    if (live != 0u && strata::kernels::bf16_gemv_fp32_mmvf_multi3_need(mixed_ + tb * N, N, wgt, live, need_dev,
+                                                                                       strata::kernels::route_pred_logits(), NE, (int64_t) 8 * NE, N, NE, n, s)) {
                         for (int di = 0; di < n_look; ++di) {
                             if (((live >> di) & 1u) == 0u) continue;
                             if (la_learn_win) {   // the visit's own buffers: every pass forwards the same way
@@ -5443,7 +5462,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             p.edge_on = la_edge_skip;
                             p.tail_on = la_tail_read;
                         }
-                        strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s);
+                        strata::kernels::route_pred_select(pd, n, la_tail_read_v == 2 ? 1 : 0, s, need_dev);
                         la_done = true;
                     }
                 }
@@ -7468,7 +7487,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
-    la_learn_before_launch();
+    la_learn_before_launch(T);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     if (le == cudaSuccess && !la_learn_after_launch(T, err)) return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -7582,7 +7601,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-        la_learn_before_launch();   // STRATA_LA_LEARN: the last batch's weights are done before this window reads them
+        la_learn_before_launch(T);   // STRATA_LA_LEARN: the last batch's weights are done before this window reads them
         // THE PER-WINDOW PASS CHOICE: when this window is a shadow or stops early (seg_plan_window) it launches as a chain (the first pass graph now,
         // the rest at each cut below, back to back: the plan is known).  A shadow window's probes (stop paths) already ran at the start of this run().
         // The tails at the window's start are saved first (queued before the first graph): seg_fail rewinds to them if this window cannot finish.
@@ -10651,7 +10670,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    la_learn_before_launch();
+    la_learn_before_launch(T);
     seg_passes_run_ = 0;   // the pipelined path runs the single graph: every pass
     seg_conf_in_ = NAN; seg_conf_win_ = NAN; seg_shadow_now_ = false; seg_stop_cut_ = -1;   // (and no confidence: a stale one must not reach the next window)
     const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);

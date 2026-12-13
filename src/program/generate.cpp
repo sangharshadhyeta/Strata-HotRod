@@ -11644,6 +11644,7 @@ int main(int argc, char** argv) {
                 }
             }
             drive.d.fs = fs_swap.get();
+            ver.set_pred_need_dispatch(&drive.d);   // STRATA_LA_NEED: the readers decide which look-ahead dists each window computes
             if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
             src.set_foresight_swap(fs_swap.get());   // #2134: the exchanges hold the experts whose bytes they move
         }
@@ -19843,6 +19844,15 @@ int main(int argc, char** argv) {
                                              (lc.wait_ms - lc_prev.wait_ms) / mw);
                     else
                         len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, lc.learner ? ", learner: no learning window" : ", learner off");
+                    // STRATA_LA_NEED: the windows that computed each dist (the readers' decision; every dist when the decision is off)
+                    const double nn = (double) (lc.need_windows - lc_prev.need_windows);
+                    if (nn > 0) {
+                        len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, ", dists computed in %.0f windows:", nn);
+                        for (int s = 0; s < strata::kernels::kRoutePredDists; ++s)
+                            len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, " d%d %lld%s", strata::kernels::route_pred_dist(s),
+                                                 (long long) (lc.dist_windows[s] - lc_prev.dist_windows[s]),
+                                                 s + 1 < strata::kernels::kRoutePredDists ? "," : "");
+                    }
                     std::fprintf(stderr, "%s\n", la_txt);
                 }
                 lc_prev = lc;
