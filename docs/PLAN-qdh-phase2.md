@@ -172,6 +172,20 @@ when does the cycle show? (ii) The same question at the serving temperature. (ii
 fires (stand-ins off and the mask lifted for the rest of the request - existing switches, no new code): does the loop
 break? (iv) Only then the donor row as response 2b.
 
+**Measured 14 Dec, after this section was written (one looping reply of QFN, route recorded at every layer;
+`/mnt/nvme/strata-data/qdh/loop/qfn_d013_try3.rtr`).** Without the weight limit the question looped in 3 runs of 6 on
+identical settings (the engine is not repeatable run to run, even at temperature 0). In the loop the tokens repeat with
+period 4 from about row 400 on (100%). The route does **not** go round as a whole: the share of rows whose pick set
+equals the one 4 rows earlier is 100% at layer 0, 70-95% at layer 12, 25-58% at layer 24, 12-42% at layer 36, and
+53-98% at the last layer (rising with time); the pick sets of all 48 layers together never repeat (0%). So the sentence
+above, "a loop is the routing going round in a circle", holds only at the two ends. In the middle of the stack the
+model's state keeps moving while the output stays the same: many different inner states are mapped to the same token.
+The route turns periodic together with the text, not before it (at 200-row resolution). Consequences: a memory of the
+route at a middle layer would not see "the same thing again"; the place where the trap closes is the last layers, where
+moving states are folded onto one output; and the cheap sign of a loop is the ends repeating while the middle does not.
+Also already in the tree (`docs/PREDICTOR-EXPERIMENTS.md`): the look-ahead learner is self-prediction across layers,
+and history inputs added 0-5 points to it - the picks are almost entirely a function of the current hidden state.
+
 ## 3d. The architectural answer to looping (owner's question, 14 Dec; design reasoning, not yet measured)
 
 A loop is not a fault in one component: it follows from four properties of the architecture, and each has an
