@@ -1040,7 +1040,7 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 // STRATA_MASK=<share> (opt-in, changes the output): the least-used experts of each layer (the tail of the expert profile) are masked.
-// After the router's top-10, a masked pick of rank >= lo moves to the best unmasked expert the token did not pick; rank lo-1 moves only
+// After the router's top-k, a masked pick of rank >= lo moves to the best unmasked expert the token did not pick; rank lo-1 moves only
 // when that expert is within `edge` logits (edge > 0); ranks below lo-1 stay.  The rule and the settings are route-resident's.  A move is
 // a substitution: its w x gap (w the router's weight on the pick, gap the pick's logit minus the substitute's, >= 0) joins the row's
 // row_shift, so the flip re-check sees the close calls the mask makes.  The flip re-check's exact re-run is launched without the mask by
@@ -1049,7 +1049,7 @@ static uint8_t* g_mask_dev = nullptr;                // device [layers][n_expert
 static unsigned long long* g_mask_stats = nullptr;  // device [2]: masked picks seen, picks moved
 static int* g_mask_ctrl_host = nullptr;             // host-mapped int: 1 = a control window (no mask moves); g_mask_ctrl_dev is its device alias (STRATA_MASK_RESIDENT)
 static int* g_mask_ctrl_dev = nullptr;
-static uint32_t* g_mask_cost = nullptr;             // device [layers][512]: the router's picks that are not cheap (the SSD demand; STRATA_MASK_RESIDENT)
+static uint32_t* g_mask_cost = nullptr;             // device [layers][ne]: the router's picks that are not cheap (the SSD demand; STRATA_MASK_RESIDENT)
 static size_t g_mask_cost_n = 0;
 static int g_mask_dev_id = -1;
 static int64_t g_mask_layers = 0, g_mask_ne = 0;
@@ -1236,7 +1236,7 @@ bool route_mask_set(const uint8_t* host, int64_t n_layers, int64_t n_expert, int
         return false;
     }
     // the SSD-demand counters (STRATA_MASK_RESIDENT): [layers][n_expert], zeroed, indexed by the model's own expert count (the kernel's ne).
-    // route_mask_cost_read hands them out padded to the [layers][512] the learner reads. On failure they stay nullptr and the feature has
+    // route_mask_cost_read hands them out at the same [layers][n_expert] stride the learner reads with. On failure they stay nullptr and the feature has
     // no cost data (the mask itself is unaffected).
     uint32_t* cst = nullptr;
     const size_t cn = (size_t) n_layers * (size_t) n_expert;
@@ -1285,19 +1285,16 @@ const uint8_t* route_mask_layer(int64_t layer, int64_t n_expert) {
     return dev == g_mask_dev_id ? g_mask_dev + (size_t) layer * (size_t) n_expert : nullptr;   // another GPU's router keeps its own picks
 }
 const std::vector<uint8_t>* route_mask_host() { return &g_mask_host; }
-bool route_mask_cost_read(std::vector<uint32_t>& out) {   // the SSD-demand counters, [layers][512] (not reset: the learner takes the deltas)
+bool route_mask_cost_read(std::vector<uint32_t>& out) {   // the SSD-demand counters, [layers][n_expert] (not reset: the learner takes the deltas)
     out.clear();
     if (g_mask_cost == nullptr) return false;
-    // the device counters are [layers][ne]; the readers' contract is [layers][512], so the rows are copied into a 512 stride, zero past ne
-    std::vector<uint32_t> dev(g_mask_cost_n);
-    if (cudaMemcpy(dev.data(), g_mask_cost, g_mask_cost_n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    // the device counters are [layers][ne] and the readers use the same stride (the model's own expert count): copied as they are
+    out.assign(g_mask_cost_n, 0u);
+    if (cudaMemcpy(out.data(), g_mask_cost, g_mask_cost_n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
+        out.clear();
         return false;
     }
-    const size_t ne = (size_t) g_mask_ne, layers = (size_t) g_mask_layers;
-    out.assign(layers * 512, 0u);
-    for (size_t l = 0; l < layers; ++l)
-        for (size_t e = 0; e < ne; ++e) out[l * 512 + e] = dev[l * ne + e];
     return true;
 }
 void native_route_mask(float* logits, int32_t* ids, float* weights, const uint8_t* mask, int n_tok, float* row_shift, void* stream,

@@ -3820,7 +3820,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!route_resident_cfg().fragile_on) row_shift_ = nullptr;
         // STRATA_MASK=learn (opt-in): the replaced picks of each decode row and the cut row's first-pass logits; the whole model on one GPU
         const bool mlr_on = mask_learn_seeded() && route_resident_cfg().fragile_on && route_resident_cfg().margin > 0.0f && lb_ == 0 &&
-                            le_ >= g.n_layers && g.n_expert == 512 && ss.k == 10;
+                            le_ >= g.n_layers;   // (any expert count and top-k the route config takes: the learner's tables are [layer][ne])
         uint32_t* mev_raw = b.take<uint32_t>(mlr_on ? (sizeof(strata::kernels::MaskEvs) + 3) / 4 : 0);
         mev_ = mlr_on ? reinterpret_cast<strata::kernels::MaskEvs*>(mev_raw) : nullptr;
         mlr_logit0_ = b.take<float>(mlr_on ? (uint64_t) n_vocab_ : 0);
@@ -5538,9 +5538,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // (which writes ids and weights, not the logits).  Otherwise the separate calls, as before.
         const strata::kernels::SubfitRoute sub_r = subfit_route_(l, (int) tb);   // SPEC-substitute-fit stage 2 (all null: off)
         // (--loop-adapter type 1, a later pass: no mask and no stand-in stage, so the picks are the router's)
-        const bool own_mask_on = !lp_exact && NE == 512 && K == 10 && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
-        const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr;
-        const bool post_own = router_post_on() && NE == 512 && (own_mask_on || own_res_on);   // (NE != 512: the separate calls below)
+        // (the fused launch takes the model's expert count and top-k for both stages: route_post_k's mask stage reads a.ne, its resident stage the config)
+        const bool own_mask_on = !lp_exact && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
+        const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && hits_.d_res != nullptr;
+        const bool post_own = router_post_on() && (own_mask_on || own_res_on);
         const bool label_pass = la_learn_win;   // every visit labels its own rows (la_visit): a later pass no longer overwrites pass 0
         float* const lab_dev = post_own && label_pass ? strata::kernels::la_learn_label_dev(la_visit(l, pass), n) : nullptr;
         // STRATA_LA_LEARN: this layer's router logits are the label of this window's batch (copied here; the batch runs after the window)
@@ -5592,7 +5593,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // STRATA_MASK (opt-in, changes the output): the layer's masked picks move before the stand-ins see them; each move adds its w x gap to
         // the row's row_shift (the flip re-check's risk).  The flip re-check's exact re-run (win_exact) runs unmasked.
         if (!post_own) {
-        if (NE == 512 && K == 10 && !route_resident_cfg().win_exact && !lp_exact) {
+        if (!route_resident_cfg().win_exact && !lp_exact) {
             if (const uint8_t* mk = strata::kernels::route_mask_layer(l, g.n_expert)) {
                 try {
                     // STRATA_MASK_RESIDENT: this layer's residency tables (the rule's `cheap`); none when it is off (the old rule)

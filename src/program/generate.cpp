@@ -5567,13 +5567,14 @@ int main(int argc, char** argv) {
         }
         // STRATA_MASK=<share> (opt-in, changes the output): per layer the least-used experts of the profile are masked at the router (the
         // profile ranks every pair; a pair it does not rank counts as the least used).  The floor and edge are route-resident's
-        // (STRATA_ROUTE_RESIDENT_RANKS, default 6-9; STRATA_ROUTE_RESIDENT_EDGE, default off).  Unset: nothing here runs.
+        // (STRATA_ROUTE_RESIDENT_RANKS, default 6 to the last rank k-1; STRATA_ROUTE_RESIDENT_EDGE, default off).  Unset: nothing here runs.
         // (default since 7 Nov: STRATA_MASK=learn when route-resident stand-ins are configured; =0 turns it off - strata::core::mask_env)
         if (const char* mv = strata::core::mask_env()) {
             const bool mlearn = strata::core::mask_learn_env();   // STRATA_MASK=learn: the share is the learner's start (p0), see mask_learn_begin
             const double share = mlearn ? 0.05 : std::min(0.95, std::atof(mv));
             if (share > 0.0) {
-                int mlo = 6, mhi = 9;
+                // the default ranks: the stand-ins' first rank (6) to the model's last rank (k - 1, the top-k's last rank)
+                int mlo = 6, mhi = (int) g.n_expert_used - 1;
                 if (const char* rv = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rv, "%d-%d", &mlo, &mhi);
                 float medge = -1.0f;
                 if (const char* ev = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) medge = (float) std::atof(ev);
@@ -5594,7 +5595,7 @@ int main(int argc, char** argv) {
                     for (int64_t q = 0; q < per; ++q) host[(size_t) (il * ne + order[(size_t) q])] = 1;
                 }
                 // STRATA_MASK_FLOOR: the mask's own floor.  Unset or "standin": the stand-ins' floor (mlo).  "all": 0, masked picks move at every
-                // rank.  A number 0..10 (for tests) is the floor itself.  mlo stays the SSD-demand cost floor (route_mask_set's cost_lo).
+                // rank.  A number 0..k (for tests, k the top-k) is the floor itself.  mlo stays the SSD-demand cost floor (route_mask_set's cost_lo).
                 int mfloor = mlo;
                 bool mfall = false, mfnum = false;
                 int mfn = 0;
@@ -5607,11 +5608,12 @@ int main(int argc, char** argv) {
                         bool digits = fv[0] != '\0';
                         for (const char* c = fv; *c != '\0'; ++c) digits = digits && *c >= '0' && *c <= '9';
                         mfn = digits ? std::atoi(fv) : -1;
-                        if (mfn >= 0 && mfn <= 10) {
+                        if (mfn >= 0 && mfn <= (int) g.n_expert_used) {   // 0..k: k is past the last rank (no rank moves)
                             mfnum = true;
                             mfloor = mfn;
                         } else
-                            std::fprintf(stderr, "strata: STRATA_MASK_FLOOR=%s is not standin, all or 0..10: the stand-ins' floor is used\n", fv);
+                            std::fprintf(stderr, "strata: STRATA_MASK_FLOOR=%s is not standin, all or 0..%d: the stand-ins' floor is used\n", fv,
+                                         (int) g.n_expert_used);
                     }
                 }
                 char mfdesc[160];
