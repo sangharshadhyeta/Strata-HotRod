@@ -19,7 +19,7 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr int HC = 4;   // streams (both Qwen shapes); the residual width and hc_lr are template parameters or runtime values
 constexpr int S = 128, HK = 16, HV = 48, C = 10240;
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -2252,39 +2252,42 @@ __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
     (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
 #endif
 }
-constexpr int UM_T = 128, UM_D = 16, UM_LD = LR + 8;   // a block: 128 tokens x 16 columns x the 4 streams
+constexpr int UM_T = 128, UM_D = 16;   // a block: 128 tokens x 16 columns x the 4 streams
 __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 bytes, 16-byte aligned)
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(um_b16, w);
 }
-// The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
+// The block's w_up rows (16 columns x 4 streams x all hc_lr k) are staged in LDS once; each wave streams its own 16
 // tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
+// NW: the residual width, LRW: hc_lr (the instances gr_upmix dispatches: see um_instance)
+template <int NW, int LRW>
 __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                        const float* __restrict__ R, const float* __restrict__ rs,
                                                        const float* __restrict__ w, float* __restrict__ mixed,
                                                        uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
                                                        int64_t T) {
+    constexpr int DW = HC * NW, UM_LD = LRW + 8;   // D = 4 streams x N; the LDS row stride: hc_lr + 8 (as before)
     __shared__ __align__(16) uint16_t sB[HC * UM_D][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     // blocks ordered column-tile fastest: the blocks in flight share a token tile, so the epilogue's R reads run
     // along rows (token-tile fastest scattered them over 512 rows x 40 KB per block: 28 ms instead of 3.7 at 8K)
     const int64_t t0 = (int64_t) blockIdx.y * UM_T + 16 * wave;
     const int d0 = blockIdx.x * UM_D;
-    for (int i = tid; i < HC * UM_D * (LR / 8); i += 256) {
-        const int rr = i / (LR / 8), q = i % (LR / 8);
+    for (int i = tid; i < HC * UM_D * (LRW / 8); i += 256) {
+        const int rr = i / (LRW / 8), q = i % (LRW / 8);
         const int c = rr / UM_D, dd = rr % UM_D;
-        *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = *reinterpret_cast<const uint4*>(wu + (size_t) (c * N + d0 + dd) * LR + 8 * q);
+        *reinterpret_cast<uint4*>(&sB[rr][8 * q]) = *reinterpret_cast<const uint4*>(wu + (size_t) (c * NW + d0 + dd) * LRW + 8 * q);
     }
     __syncthreads();
     if (t0 >= T) return;
     const int64_t ta = t0 + l16 < T ? t0 + l16 : T - 1;
-    const uint16_t* arow = lo16 + ta * LR;
+    const uint16_t* arow = lo16 + ta * LRW;
     um_f8 acc[HC];
 #pragma unroll
     for (int c = 0; c < HC; ++c) acc[c] = um_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-    for (int ks = 0; ks < LR; ks += 16) {
+    for (int ks = 0; ks < LRW; ks += 16) {
         const um_b16 a = um_frag(arow + ks);
 #pragma unroll
         for (int c = 0; c < HC; ++c) acc[c] = um_wmma(a, um_frag(&sB[c * UM_D + l16][ks]), acc[c]);
@@ -2297,19 +2300,19 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
-            const float x = R[t * D + c * N + d] * rs[t * HC + c] * w[c * N + d];   // gr_mix_r_kernel's order
+            const float x = R[t * DW + c * NW + d] * rs[t * HC + c] * w[c * NW + d];   // gr_mix_r_kernel's order
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
-        if (mixed16) mixed16[t * N + d] = act16(s);
-        if (mixed_h) mixed_h[t * N + d] = hf(s);
+        mixed[t * NW + d] = s;
+        if (mixed16) mixed16[t * NW + d] = act16(s);
+        if (mixed_h) mixed_h[t * NW + d] = hf(s);
     }
 }
 #endif
 #if !defined(__HIPCC__)
 // S23 on CUDA (sm_80+; opt-in STRATA_HC_UPMIX=1, see hc_upmix in prefill.cpp): the hyper-connection read's up
-// projection (lo16 x w_up^T, BF16 in, FP32 accumulate over K = 320) with gr_mix_r as its epilogue, so `gated`
+// projection (lo16 x w_up^T, BF16 in, FP32 accumulate over K = hc_lr) with gr_mix_r as its epilogue, so `gated`
 // (T x 10240 FP32, 336 MB for an 8,192-token chunk) is neither written by the GEMM nor read back by the mix - gr_mix_r
 // reads R and `gated` at ~96% of the bandwidth already, so only fewer bytes make the read faster.  A block: 128 tokens
 // x 32 columns x the 4 streams (128 output columns), K staged in 32-deep slices (cp.async, double-buffered), 8 warps of
@@ -2337,6 +2340,7 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
+template <int NW, int LRW>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
                                                               const float* __restrict__ R, const float* __restrict__ rs,
@@ -2345,6 +2349,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed_h,
                                                               int64_t T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int DW = HC * NW;   // D = 4 streams x N
     __shared__ __align__(16) uint16_t sA[2][UC_BM][UC_LD];
     __shared__ __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
@@ -2355,17 +2360,17 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
     for (int i = tid; i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + i / HC;
-        if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
+        if (t < T) uc_pf_l2(R + t * DW + (i % HC) * NW + d0);
     }
     auto stage = [&](int kc, int buf) {
         for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
             const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
             const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
-            uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sA[buf][r][q * 8], lo16 + t * LRW + kc * UC_KC + q * 8);
         }
         for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
             const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
-            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * NW + d0 + r % UC_BD) * LRW + kc * UC_KC + q * 8);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -2378,7 +2383,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
             for (int s = 0; s < 2; ++s)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc[mt][c][s][i] = 0.0f;
-    constexpr int NK = LR / UC_KC;
+    constexpr int NK = LRW / UC_KC;
     stage(0, 0);
     for (int kc = 0; kc < NK; ++kc) {
         const int buf = kc & 1;
@@ -2419,8 +2424,8 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 float sm[2] = {0.0f, 0.0f};
 #pragma unroll
                 for (int c = 0; c < HC; ++c) {
-                    const float2 r2 = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
-                    const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
+                    const float2 r2 = *reinterpret_cast<const float2*>(R + t * DW + c * NW + d);
+                    const float2 w2 = *reinterpret_cast<const float2*>(w + c * NW + d);
                     const float rsc = rs[t * HC + c];
                     const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
                     sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
@@ -2428,12 +2433,12 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                *reinterpret_cast<float2*>(mixed + t * NW + d) = make_float2(sm[0], sm[1]);
                 if (mixed16)
-                    *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
+                    *reinterpret_cast<uint32_t*>(mixed16 + t * NW + d) =
                         (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
                 if (mixed_h)
-                    *reinterpret_cast<uint32_t*>(mixed_h + t * N + d) = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
+                    *reinterpret_cast<uint32_t*>(mixed_h + t * NW + d) = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
             }
         }
 #endif
@@ -2524,12 +2529,43 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
                                                                             mixed_h, mixed16_lo, (int) n_e);
     check("gr_mix_r");
 }
-// The residual width and hc_lr the fused up projection's tiles are compiled for (gr_upmix refuses any other pair).
-bool gr_upmix_shape_supported(int64_t n_e, int64_t lr) { return n_e == N && lr == LR; }
+// The compiled instances of the fused up projection, as (residual width, hc_lr) pairs: Qwen3.8 and Qwen4-35B-A3B. The
+// tiles divide both shapes (gr_upmix_launch's static_asserts). um_instance: 1 = Qwen3.8, 2 = Qwen4, 0 = no instance.
+constexpr int UM_N_Q38 = 2560, UM_LR_Q38 = 320, UM_N_Q4 = 2048, UM_LR_Q4 = 256;
+static int um_instance(int64_t n_e, int64_t lr) {
+    if (n_e == UM_N_Q38 && lr == UM_LR_Q38) return 1;
+    if (n_e == UM_N_Q4 && lr == UM_LR_Q4) return 2;
+    return 0;
+}
+bool gr_upmix_shape_supported(int64_t n_e, int64_t lr) { return um_instance(n_e, lr) != 0; }
+// one instance's launch: the backend's tile constants give the grid, the static_asserts check that the tiles divide the shape
+template <int NW, int LRW>
+static void gr_upmix_launch(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+                            float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, cudaStream_t st) {
+#if defined(__HIPCC__)
+    static_assert(NW % UM_D == 0 && LRW % 8 == 0 && LRW % 16 == 0, "gr_upmix (HIP): the tiles do not divide the shape");
+    gr_upmix_kernel<NW, LRW><<<dim3(NW / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 256, 0, st>>>(
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+#else
+    static_assert(NW % UC_BD == 0 && LRW % UC_KC == 0 && UC_KC % 16 == 0, "gr_upmix (CUDA): the tiles do not divide the shape");
+    gr_upmix_cuda_kernel<NW, LRW><<<dim3(NW / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, st>>>(
+        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+#endif
+    check("gr_upmix");
+}
+static void gr_upmix_run(int inst, const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs,
+                         const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, cudaStream_t st) {
+    if (inst == 1) gr_upmix_launch<UM_N_Q38, UM_LR_Q38>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, st);
+    else gr_upmix_launch<UM_N_Q4, UM_LR_Q4>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, st);
+}
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, int64_t n_e) {
-    // the up projection's shared tiles are sized for Qwen3.8's residual width (2560) and hc_lr (320): other geometries refuse
-    if (T > 0 && n_e != N) refuse_qwen38("gr_upmix (the residual width and hc_lr are compiled in)", n_e, N);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, int64_t n_e, int64_t lr) {
+    const int inst = um_instance(n_e, lr);
+    if (T > 0 && inst == 0) {
+        std::fprintf(stderr, "prefill gr_upmix: no compiled instance for residual width %lld, hc_lr %lld\n",
+                     (long long) n_e, (long long) lr);
+        std::exit(1);
+    }
 #if defined(__HIPCC__)
     static const bool gfx11 = [] {
         int dev = 0;
@@ -2538,9 +2574,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
     }();
     if (!gfx11 || T <= 0) return false;
-    gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-    check("gr_upmix");
+    gr_upmix_run(inst, lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
     return true;
 #else
     static int ok_dev[64] = {};   // per device: 0 not asked yet, 1 sm_80+, 2 no
@@ -2553,9 +2587,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         cudaGetLastError();
     }
     if (ok_dev[dev] != 1) return false;
-    gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-    check("gr_upmix");
+    gr_upmix_run(inst, lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, (cudaStream_t) stream);
     return true;
 #endif
 }
