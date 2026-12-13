@@ -495,6 +495,20 @@ bool refill_blocking() {
     return v;
 }
 
+// STRATA_PF_ZERO_BORROW=1 (default off; upstream 3d28807ad): the zero-borrow owned chunk for a prompt when every expert is in VRAM.
+bool pf_zero_borrow_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_ZERO_BORROW"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+// Constants of that path, from upstream 3d28807ad: the free VRAM kept after the owned buffers (the verify windows and the
+// K/V growth need it), the ring of a prompt that streams nothing (16 = kRingMin in plan_lend, the smallest ring the prompt
+// path keeps), the chunk granularity of the scan, its smallest chunk, and how many segments it tries.
+constexpr uint64_t kZeroBorrowHeadroom = 768ull << 20;
+constexpr int kZeroBorrowRing = 16;
+constexpr int64_t kZeroBorrowAlign = 128;
+constexpr int64_t kZeroBorrowMinChunk = 4096;
+constexpr int64_t kZeroBorrowMaxChunks = 16;
+
 using Clock = std::chrono::steady_clock;
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
@@ -20574,7 +20588,44 @@ int main(int argc, char** argv) {
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
-        if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
+        // STRATA_PF_ZERO_BORROW=1 (default off; upstream 3d28807ad): when every expert is in VRAM the prompt streams none
+        // of them, so an OWNED chunk costs no refill, whereas a loan lends cache slots and refills them after the prompt.
+        // The largest owned chunk that leaves kZeroBorrowHeadroom free is taken with a kZeroBorrowRing-slot ring and no
+        // loan. No such chunk: the ring goes back to its default and the loan path below runs as it always did.
+        bool zero_borrow = false;
+        if (pf_zero_borrow_on() && host_all_vram && !multi_gpu && !peer.valid() && d_res != nullptr) {
+            size_t fb = 0, tb = 0;
+            const bool have_mem = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+            if (!have_mem) (void) cudaGetLastError();
+            auto fits = [&](int64_t c) -> bool {
+                return have_mem && c > 0 &&
+                       fb > strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) + kZeroBorrowHeadroom;
+            };
+            strata::prefill::Prefill::set_ring_override(kZeroBorrowRing);   // before the sizing: the ring is counted in it
+            int64_t picked = 0;
+            if (fits(o.prefill_chunk)) {
+                picked = o.prefill_chunk;
+            } else if (o.prefill_auto) {
+                const int64_t min_c = std::min<int64_t>(n_batched, kZeroBorrowMinChunk);
+                for (int64_t nchunks = 2; nchunks <= kZeroBorrowMaxChunks && picked == 0; ++nchunks) {
+                    int64_t cand = (n_batched + nchunks - 1) / nchunks;          // the prompt split into nchunks segments
+                    cand = ((cand + kZeroBorrowAlign - 1) / kZeroBorrowAlign) * kZeroBorrowAlign;
+                    cand = std::min(cand, n_batched);
+                    if (cand < min_c) break;
+                    if (fits(cand)) picked = cand;
+                }
+            }
+            if (picked > 0) {
+                if (picked != o.prefill_chunk)
+                    std::fprintf(stderr, "strata generate: STRATA_PF_ZERO_BORROW: all experts resident (%.2f GiB free): owned chunk %lld -> %lld tokens (0 borrowed slots, 0 refill)\n",
+                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                o.prefill_chunk = picked;
+                zero_borrow = true;
+            } else {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
+        if (!zero_borrow && !o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
             const int64_t request_sized = equal_chunk(n_batched, chunk);
@@ -20715,6 +20766,8 @@ int main(int argc, char** argv) {
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        // STRATA_PF_ZERO_BORROW: the owned prompt buffers are released before decode (nothing reads the prompt path again here)
+        if (zero_borrow) prefill.reset();
     }
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
