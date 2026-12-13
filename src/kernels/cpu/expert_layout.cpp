@@ -417,6 +417,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+    int64_t pack_layers = 0;   // the layers the pack's lines name (the pack has no layer count of its own)
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -513,8 +514,15 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         L.fmt[(size_t) l] = f;
         L.offset[(size_t) l] = off;
+        pack_layers = std::max<int64_t>(pack_layers, l + 1);
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
+    }
+    if (pack_layers != n_layers) {
+        // a pack-only start takes the layer count from the compiled geometry (no --native GGUF): a pack of another model's depth is refused here, said once
+        err = "native_experts.txt has " + std::to_string(pack_layers) + " layers and this model has " + std::to_string(n_layers) +
+              ": the pack is for another model (a pack of another depth needs --native with that model's GGUF)";
+        return false;
     }
     uint64_t at = 0;
     for (int64_t l = 0; l < n_layers; ++l) {
