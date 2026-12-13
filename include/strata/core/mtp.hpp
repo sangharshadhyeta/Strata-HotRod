@@ -335,6 +335,15 @@ private:
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 
+    // ---- the sparse indexer: the drafter's own layer attends over the trunk's top-k selection when its rt dir carries
+    // self_attn.indexer.* (load decides; record_front appends the keys, record_rest selects and attends).
+    bool indexer_ = false;             ///< false: dense attention over ident_
+    int64_t max_blocks_ = 0;           ///< pooled-key rows of st_: max_cells / idx_block + 2
+    float *idx_raw_ = nullptr;         ///< T raw indexer keys (idx_key_dim each), the append's input
+    float *qidx_ = nullptr;            ///< the draft row's indexer query (idx_q_heads * idx_key_dim), normed and rotated
+    float *iscores_ = nullptr;         ///< the draft row's block scores (max_blocks_)
+    int32_t *sel_ = nullptr;           ///< the draft row's selected cells, ascending (cap_ ids)
+
     // ---- STRATA_MTP_SLOTS=<n> (opt-in): only n of the 512 drafter experts are on the GPU, in slots 0..n-1.  A pick whose
     // expert is resident uses its slot; a miss takes a stand-in (mtp_slot_remap, native_router.cu).  A rank 0-1 miss is
     // loaded by the host loader thread from experts.bin and installed between rounds (slot_service), evicting by CLOCK.

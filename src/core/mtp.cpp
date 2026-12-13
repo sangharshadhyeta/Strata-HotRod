@@ -19,10 +19,12 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -1051,6 +1053,38 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    // ---- the sparse indexer (mtp.hpp). The drafter's layer is a QSA layer like the trunk's: when its dense.txt carries the
+    // indexer's weights (tools/mtp_rt_any.py) it scores its cells with the trunk's indexer and attends over the top-k
+    // selection, as the trunk does. The shapes come from the model's geometry (qsa_shapes) and the tensors' own rows/cols.
+    max_blocks_ = max_cells / s.idx_block + 2;   // qsa.hpp: the pooled-key rows the block score kernel is given
+    {
+        auto tensor_of = [this](const char* name) -> const Tensor* {
+            for (const auto& t : tensors_) if (t.name == name) return &t;
+            return nullptr;
+        };
+        const int64_t ID = g.idx_key_dim, IQ = g.idx_q_heads;
+        const Tensor *ik = tensor_of("self_attn.indexer.k_proj.weight"), *iq = tensor_of("self_attn.indexer.q_proj.weight"),
+                     *ikn = tensor_of("self_attn.indexer.k_norm.weight"), *iqn = tensor_of("self_attn.indexer.q_norm.weight");
+        const bool have = ik && iq && ikn && iqn;
+        if (have && !(ik->kind == "bf16" && iq->kind == "bf16" && ikn->kind == "f32" && iqn->kind == "f32" &&
+                      ik->rows == ID && ik->cols == g.n_embd && iq->rows == IQ * ID && iq->cols == g.n_embd &&
+                      ikn->cols == ID && iqn->cols == ID)) {
+            err = "mtp: " + rt_dir + " has self_attn.indexer.* with shapes the model's indexer does not have (re-run tools/mtp_rt_any.py)";
+            return false;
+        }
+        // window > 0: the drafter's K/V is a ring of its window with no pooled keys (kv_plan), so it attends densely over it.
+        // The kernels must also build for this indexer shape, and the query's rotation positions are the drafter's NH per-head
+        // position rows, one of which each indexer head reads.
+        const bool built = strata::kernels::native_qsa_indexer_enabled() &&
+                           strata::kernels::native_qsa_indexer_shape_supported(ID, s.idx_block, s.n_rot) &&
+                           strata::kernels::qsa_select_shape_supported(ID, IQ, s.idx_block) &&
+                           strata::kernels::native_qsa_score_shape_supported(ID, IQ, s.idx_block) && IQ <= g.n_head;
+        indexer_ = have && window_ == 0 && built;
+        if (shared == nullptr && !have && g.has_indexer())
+            std::fprintf(stderr, "strata mtp: drafter attention dense: this rt dir has no indexer weights; re-run tools/mtp_rt_any.py\n");
+        if (shared == nullptr && !indexer_ && have && window_ == 0)
+            std::fprintf(stderr, "strata mtp: drafter attention dense: the indexer kernels do not build this shape, the native indexer is off, or the drafter's heads exceed the model's\n");
+    }
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k_;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
@@ -1103,6 +1137,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
+        if (indexer_) {   // the sparse indexer's buffers (the draft row needs one row of each)
+            idx_raw_ = b.take<float>(T * (uint64_t) g.idx_key_dim);
+            qidx_ = b.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);
+            iscores_ = b.take<float>((uint64_t) max_blocks_);
+            sel_ = b.take<int32_t>((uint64_t) cap_);
+        }
     };
     Bump count;
     carve(count);
@@ -1664,6 +1704,18 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                    vcur_ + t * NKV * HD, s, cs, &st_.host);
             }
+        if (indexer_) {
+            // each row's indexer key: the trunk's projection of the same normed input its K is projected from (qsa_layer,
+            // step 3), appended for the cell (pooling and rotation fire on a block's completion, as the trunk's append does).
+            // pos_base 0: the drafter's cells are its own positions (step[kStepPos] is the cell, pos_ rows are the cell).
+            const int64_t ID = g.idx_key_dim;
+            const float* gamma = f32("self_attn.indexer.k_norm.weight");
+            const uint16_t* wk = bf16("self_attn.indexer.k_proj.weight");
+            for (int t = 0; t < T; ++t) bf16_gemv_fp32_mmvf(mixed_ + t * N, wk, idx_raw_ + t * ID, N, ID, cs);
+            const QsaIndexerBuffers ib{st_.idx_tail, st_.idx_dead, st_.idx_pooled, st_.idx_block_pos};
+            native_qsa_indexer_append_steps(idx_raw_, step + kStepPos, kStepCount, T, 0, gamma, EPS, ib, s, st_.max_cells,
+                                            rope_scaling(), cs);
+        }
         g_mp.stamp(4, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -1714,10 +1766,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        // the cells attention reads: the window's or every cell's identity list, or with the sparse indexer the trunk's top-k
+        // selection of the draft row (the trunk's qsa_layer steps 7-8: the indexer query, its block scores, the block top-k).
+        // Below the selection width the top-k is every cell in ascending order, which is the identity list: the same cells.
+        const int32_t* ids = ident_;
+        if (indexer_) {
+            const int64_t ID = g.idx_key_dim, IQ = g.idx_q_heads;
+            bf16_gemv_fp32_mmvf(mixed_, bf16("self_attn.indexer.q_proj.weight"), qidx_, N, IQ * ID, cs);
+            norm_rope(qidx_, f32("self_attn.indexer.q_norm.weight"), (int) IQ, (int) ID, pos, cs);
+            qsa_block_scores(st_.idx_pooled, st_.idx_dead, qidx_, step, 1, max_blocks_, s, iscores_, cs);
+            qsa_block_topk(iscores_, step, 1, max_blocks_, cap_, s, sel_, cs);
+            ids = sel_;
+        }
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-        if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ids, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+        qsa_decode_attn_batch(qcur_, pools, ids, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);

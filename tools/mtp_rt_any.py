@@ -12,6 +12,8 @@ fixed to one model.  `--layout` names the file's tensor layout:
          attn_*, ffn_*_shexp), the routed experts in Q8_0.  The experts are written as native blobs ([gate rows | up rows |
          down rows], ggml Q8_0, 3,342,336 B each for 2048 x 512) with experts.txt naming their type and shape; the engine reads
          that file and runs the blobs with the trunk's native grouped kernel (native_expert_grouped; core/mtp.cpp, load).
+         When the sidecar has blk.40.indexer.* (the sparse QSA indexer), they go to dense.bin as self_attn.indexer.k_proj /
+         q_proj (bf16) and q_norm / k_norm (f32), and experts.txt records "indexer 1". An rt dir without them attends densely.
 
 Writes experts.bin, dense.bin, dense.txt (one line per tensor: name kind rows cols offset bytes; kind = q8_0 | bf16 | f32),
 and for qwen4 experts.txt.  The dense tensors go to 256-byte aligned offsets.  For qwen4, token_embd and output.weight are left
@@ -33,6 +35,8 @@ Q2_PACK_ROW = 18            # bytes per 64-weight Q2_0 block
 QFN_Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
           "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
           "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
+# the sparse indexer of a sparse-attention drafter layer: blk.40.indexer.<suffix> in the sidecar (the trunk's names, minus blk.N.)
+INDEXER_SUFFIXES = ("k_proj.weight", "q_proj.weight", "q_norm.weight", "k_norm.weight")
 
 
 class Dense:
@@ -216,6 +220,23 @@ def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool, prefc_plus_one
     for src, dst in (("blk.40.attn_q_norm.weight", "self_attn.q_norm.weight"), ("blk.40.attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm(src)
         dense.add(dst, "f32", 1, g.size, f32(g))
+    # the sparse indexer (a sparse-attention model's drafter layer): the trunk's blk.N.indexer.* tensors under the same names
+    # (layout.cpp, layer.cpp). The projections are bf16 in the engine, the norms f32, as the trunk reads them. A file
+    # without them keeps dense drafter attention; a file with only some of them is refused.
+    present = [f"blk.40.indexer.{s}" in T for s in INDEXER_SUFFIXES]
+    if any(present) and not all(present):
+        sys.exit("mtp_rt_any: the blk.40.indexer.* tensors are only partly in the GGUF: " +
+                 ", ".join(s for s, p in zip(INDEXER_SUFFIXES, present) if not p) + " missing")
+    has_indexer = all(present)
+    if has_indexer:
+        for src, dst in (("blk.40.indexer.k_proj.weight", "self_attn.indexer.k_proj.weight"),
+                         ("blk.40.indexer.q_proj.weight", "self_attn.indexer.q_proj.weight")):
+            m = mat(src)                                       # [idx_key_dim | idx_q_heads * idx_key_dim, n_embd]
+            dense.add(dst, "bf16", m.shape[0], m.shape[1], bf16(m))
+        for src, dst in (("blk.40.indexer.q_norm.weight", "self_attn.indexer.q_norm.weight"),
+                         ("blk.40.indexer.k_norm.weight", "self_attn.indexer.k_norm.weight")):
+            g = norm(src)
+            dense.add(dst, "f32", 1, g.size, f32(g))
     # the shared expert, the router (bf16: the drafter reads it through bf16) and the shared expert's gate
     for src, dst in (("blk.40.ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
                      ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
@@ -259,7 +280,8 @@ def convert_qwen4(r, out: Path, plus_one: bool, strip_embd: bool, prefc_plus_one
         f"top_k {top_k}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"
-        f"blob_bytes {blob}\n",
+        f"blob_bytes {blob}\n"
+        f"indexer {int(has_indexer)}\n",   # 1: dense.txt carries self_attn.indexer.* (the drafter attends sparsely over them)
         encoding="utf-8")
     print(f"experts.bin {ne * blob} B ({ne} x {blob} B, Q8_0 native); dense.bin {total} B -> {out}")
 
