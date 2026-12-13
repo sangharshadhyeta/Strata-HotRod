@@ -4425,6 +4425,8 @@ void Verifier::la_learn_before_launch(int T) {
         }
     }
     if (la_learn_env_on()) strata::kernels::la_learn_pre_launch(cs_);
+    // STRATA_LA_LEARN_NEXT=2: the learning window's input copy and published slot (its word, on cs; no-op otherwise)
+    if (la_learn_env_on() && T >= 0 && T < 9 && la_win_[T]) strata::kernels::la_learn_pipe_window(cs_);
     if (la_learn_env_on() && T >= 0 && T < 9 && la_win_[T]) strata::kernels::la_learn_window_gate(cs_);   // STRATA_LA_SCORE_ON_TRAIN (no-op off)
     if (strata::kernels::la_mtp_active()) strata::kernels::la_mtp_pre_launch(cs_);   // STRATA_MTP_LA: the drafter's batch and copies first
 }
@@ -5484,7 +5486,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // STRATA_LA_LEARN_NEXT=1 (opt-in, default off): a learning window's look-ahead node (the learner's forward, the GEMVs, the select and
         // the tail) runs on la_cs_ like any other window's node, not on cs.  The window joins la_cs_ before its end (ev_la_done_), so the
         // batch (which waits for the window's end) reads the forward's output as before.  Not with the MTP drafter (its forward shares the node).
-        static const bool la_learn_next_env = [] { const char* e = std::getenv("STRATA_LA_LEARN_NEXT"); return e != nullptr && e[0] == '1'; }();
+        // (STRATA_LA_LEARN_NEXT=2: the same node placement, and the pipelined batch: la_learn_pipe_window, native_router.cu)
+        static const bool la_learn_next_env = [] { const char* e = std::getenv("STRATA_LA_LEARN_NEXT"); return e != nullptr && (e[0] == '1' || e[0] == '2'); }();
         const bool la_learn_next = la_learn_next_env && la_learn_win && !strata::kernels::la_mtp_active();
 #if !defined(STRATA_USE_HIP)
         const bool la_on_stream = la_gpu && !la_gpu_fork_env && (la_gpu_stream_env || la_learn_next) && la_cs_ != nullptr && ev_la_fork_ != nullptr &&

@@ -330,6 +330,10 @@ float* la_learn_label_dev(int64_t visit, int n);
 void la_learn_window_end(void* stream);
 void la_learn_pre_launch(void* stream);
 void la_learn_post_launch(void* stream, const int* resident, int n);
+/// STRATA_LA_LEARN_NEXT=2 (pipelined): true when the main learner runs pipelined; la_learn_pipe_window is then the learning window's copy and
+/// published-slot choice (its word, on stream, before the window's graph).  The pipelined batch runs during the next window; nothing waits.
+bool la_learn_pipe();
+void la_learn_pipe_window(void* stream);
 /// a window the per-window pass choice stopped early: no batch (its later visits' rows are stale); counted for the report
 void la_learn_stopped_window();
 /// STRATA_LA_SCORE_ON_TRAIN: this window's device train gate and GEMV word, on stream after la_learn_pre_launch (no-op when the switch is off)

@@ -2809,6 +2809,15 @@ constexpr int kLaCnt = 18;       // counters per (s,d): [0] picks since change, 
                                  // [17] recent blocks in a row where the plain router beat the leader
 constexpr int kLaMinPicks = 200, kLaFreezePicks = 2000, kLaRecPicks = 500;
 constexpr float kLaLr = 1e-3f, kLaB1 = 0.9f, kLaB2 = 0.999f, kLaEps = 1e-8f, kLaWd = 1e-3f;
+// STRATA_LA_LEARN_NEXT=2 (pipelined, see la_learn_pipe_window): the training inputs (x, u, pred, lab) come in kLaIn copies; a batch reads
+// one while a later window writes another (a copy is free once the batch that read it is done).  Copy kLaIn is the scratch copy: a window
+// whose real copies are all still read takes its writes there, and its batch is skipped.  The published weights (A, B, lead) come in kLaPub
+// slots: a window reads the latest finished batch's slot; a batch writes a slot that is neither that one nor a pending batch's slot.  One
+// read slot and at most two pending ones leave a free slot among three.
+constexpr int kLaIn = 3;
+constexpr int kLaCopies = kLaIn + 1;   // the real input copies and the scratch copy: the device word is copy + kLaCopies * slot
+constexpr int kLaPub = 3;
+constexpr int kLaWords = 4;            // the pinned host ring the window words go through (a memcpy from pageable memory would sync the stream)
 
 static int la_dist_index(int dist) {
     for (int i = 0; i < kLaNd; ++i)
@@ -2874,8 +2883,31 @@ struct LaFwdArgs {
     int n, H, ne;               // ne: the expert count (the route config's; pred, route and B are ne wide)
     const uint32_t* gate;       // STRATA_LA_SCORE_ON_TRAIN: the need word's GEMV bits (device); nullptr: always run
     int gbit;                   // this forward's dist bit in gate: 0 = no forward in this window
+    // STRATA_LA_LEARN_NEXT=2: word (device) = copy + kLaCopies * slot.  The forward reads the published slot's A, B, lead (sA, sB, sL: the
+    // slot strides); copy_on: the forward also writes the window's input copy (xsave, u, pred: strides sx, su, sp).  word nullptr: as before.
+    const int* word;
+    bool copy_on;
+    size_t sA[kLaSlots], sB[kLaSlots], sL, sx, su, sp;
 };
+// the pipelined forward's pointers for this window: the copy and the published slot of the word (la_fwd_sel)
+__device__ LaFwdArgs la_fwd_sel(LaFwdArgs a) {
+    if (a.word == nullptr) return a;
+    const int w = *a.word;
+    const size_t c = (size_t) (w % kLaCopies), p = (size_t) (w / kLaCopies);
+    for (int i = 1; i < kLaSlots; ++i) {
+        a.A[i] += p * a.sA[i];
+        a.B[i] += p * a.sB[i];
+    }
+    a.lead += p * a.sL;
+    if (a.copy_on) {
+        if (a.xsave != nullptr) a.xsave += c * a.sx;
+        a.u += c * a.su;
+        a.pred += c * a.sp;
+    }
+    return a;
+}
 __global__ void la_fwd_u_k(LaFwdArgs a) {   // grid 28, block 256
+    a = la_fwd_sel(a);
     if (a.gate != nullptr && !((*a.gate >> a.gbit) & 1u)) return;   // (uniform per block)
     const int k = blockIdx.x, c = k < 4 ? 1 : (k < 12 ? 2 : 3);
     const float* row = a.A[c] + (size_t) (k - la_row_off(c)) * a.H;
@@ -2890,6 +2922,7 @@ __global__ void la_fwd_u_k(LaFwdArgs a) {   // grid 28, block 256
     }
 }
 __global__ void la_fwd_pred_k(LaFwdArgs a) {   // grid ceil(n * 512 / 256), block 256
+    a = la_fwd_sel(a);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n * a.ne) return;
     if (a.gate != nullptr && !((*a.gate >> a.gbit) & 1u)) return;
@@ -2908,6 +2941,13 @@ __global__ void la_fwd_pred_k(LaFwdArgs a) {   // grid ceil(n * 512 / 256), bloc
         if (lead == c) sel = v;
     }
     a.route[i] = sel;
+}
+
+// STRATA_LA_LEARN_NEXT=2: a visit's label copy into the input copy the word selects (in the window's graph, the way la_learn_label's copy is)
+__global__ void la_lab_copy_k(float* lab, size_t cstr, size_t voff, const float* src, int cnt, const int* word) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cnt) return;
+    lab[(size_t) (*word % kLaCopies) * cstr + voff + i] = src[i];
 }
 
 // the batch (one window, after its graph): every (source visit s, dist d, slot c) at once.  sd = s * kLaNd + dd is the (visit, dist)
@@ -3304,6 +3344,29 @@ struct LaLearn {
     std::vector<unsigned long long> resets_seen;                  // host: per (s,d), the resets already logged
     std::vector<char> logged;    // host: the (s,d) whose chosen r was logged
     size_t bytes = 0;
+    // STRATA_LA_LEARN_NEXT=2 (pipelined; the main learner only, not with STRATA_LA_SCORE_ON_TRAIN): the window reads the published weights
+    // (PA, PB, PL: kLaPub slots) and the batch writes the working ones and publishes them at its end; the training inputs are kLaCopies
+    // copies (cstr_* elements each).  See la_learn_pipe_window.
+    bool pipe = false;
+    float* PA[kLaSlots] = {};    // slot c: [kLaPub][Nsd][r_c][H]
+    float* PB[kLaSlots] = {};    // slot c: [kLaPub][Nsd][NE][r_c]
+    int* PL = nullptr;           // [kLaPub][Nsd]
+    size_t pA_str[kLaSlots] = {}, pB_str[kLaSlots] = {};   // one published slot's size of A and B per slot c (elements)
+    size_t pL_str = 0;
+    size_t cstr_x = 0, cstr_u = 0, cstr_p = 0, cstr_l = 0; // one input copy's size of x, u, pred, lab (elements)
+    int* dw = nullptr;           // device: the window's word, copy + kLaCopies * slot (written on cs before the window's graph)
+    int* wh = nullptr;           // pinned host ring [kLaWords] of the words; ev_wh: each entry's copy (read on cs) is done
+    cudaEvent_t ev_wh[kLaWords] = {};
+    int wh_i = 0;
+    cudaEvent_t ev_in[kLaCopies] = {}, ev_pub[kLaPub] = {};   // recorded after a batch: its input copy is read, its slot is written
+    bool in_pend[kLaCopies] = {}, pub_pend[kLaPub] = {};      // host: a pending batch reads the copy / writes the slot
+    long long pub_w[kLaPub] = {};   // host: the batch index a slot holds (its batch's window)
+    int wcopy = 0, wscratch = 0;    // host: the current learning window's input copy (wscratch: it is the scratch copy: no batch)
+    int pub_L = 0;                  // host: the published slot a window reads (the latest finished batch's)
+    long long pub_Lw = -1;         // host: that batch's window (-1: the initial weights)
+    unsigned long long pipe_busy = 0;   // learning windows whose batch was skipped (scratch copy, or no free published slot)
+    unsigned long long pipe_wins = 0;   // learning windows of the pipelined learner
+    double stale_sum = 0.0;             // host: the sum over those windows of (window - pub_Lw): the windows between the weights read and the window
 };
 static LaLearn* g_la = nullptr;
 
@@ -3332,9 +3395,27 @@ void la_learn_set_model(uint64_t fp) {
 uint64_t la_learn_model() { return g_la_fp; }
 bool la_learn_shape_ok(int64_t ne, int64_t k) { return g_la != nullptr && g_la->NE == ne && g_la->K == k; }
 
+// STRATA_LA_LEARN_NEXT=2: the working weights (A, B, lead) copied into every published slot, synchronously (at the start, and after a load
+// when no batch is pending).  The slots hold the batch of window w (-1: the initial weights), which the next window reads.
+static void la_pipe_publish_all(LaLearn& s, long long w) {
+    for (int p = 0; p < kLaPub; ++p) {
+        for (int c = 1; c < kLaSlots; ++c) {
+            cudaMemcpy(s.PA[c] + (size_t) p * s.pA_str[c], s.A[c], s.pA_str[c] * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(s.PB[c] + (size_t) p * s.pB_str[c], s.B[c], s.pB_str[c] * sizeof(float), cudaMemcpyDeviceToDevice);
+        }
+        cudaMemcpy(s.PL + (size_t) p * s.pL_str, s.lead, s.pL_str * sizeof(int), cudaMemcpyDeviceToDevice);
+        s.pub_pend[p] = false;
+        s.pub_w[p] = -1;
+    }
+    s.pub_L = 0;
+    s.pub_w[0] = w;
+    s.pub_Lw = w;
+    (void) cudaGetLastError();
+}
+
 // one learner instance: L layers, V visits (0: V = L, no loop), H wide, Nd distances per visit (the caller sets the dists), lo the stand-in floor,
 // ne experts and top-k (the route config's)
-static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& msg, int V, int ne, int k) {
+static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& msg, int V, int ne, int k, bool main_inst) {
     LaLearn* s = new LaLearn();
     s->L = L;
     s->V = V > 0 ? V : L;
@@ -3348,6 +3429,14 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     s->K = k;
     // STRATA_LA_SCORE_ON_TRAIN=1 (opt-in, default off): the learner's forward and scoring only in the windows the cadence trains
     s->sot = [] { const char* v = std::getenv("STRATA_LA_SCORE_ON_TRAIN"); return v != nullptr && std::atoi(v) != 0; }();
+    // STRATA_LA_LEARN_NEXT=2 (opt-in, default off): the pipelined learner (la_learn_pipe_window).  The main instance only, and not with
+    // STRATA_LA_SCORE_ON_TRAIN (its gate reads the batch's decision inside the window)
+    {
+        const char* nx = std::getenv("STRATA_LA_LEARN_NEXT");
+        const bool want = main_inst && nx != nullptr && nx[0] == '2';
+        s->pipe = want && !s->sot;
+        if (want && s->sot) std::fprintf(stderr, "strata: STRATA_LA_LEARN_NEXT=2 needs STRATA_LA_SCORE_ON_TRAIN off: the learner runs as 1\n");
+    }
     bool ok = true;
     auto dalloc = [&](void** p, size_t bytes) {
         *p = nullptr;
@@ -3365,10 +3454,27 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         dalloc((void**) &s->mB[c], rb);
         dalloc((void**) &s->vB[c], rb);
     }
-    dalloc((void**) &s->x, (size_t) s->V * kLaTok * s->H * sizeof(float));
-    dalloc((void**) &s->u, (size_t) s->Nsd * kLaTok * kLaRows * sizeof(float));
-    dalloc((void**) &s->pred, (size_t) s->Nsd * kLaSlots * kLaTok * s->NE * sizeof(float));
-    dalloc((void**) &s->lab, (size_t) s->V * kLaTok * s->NE * sizeof(float));
+    // the training inputs: one copy, or kLaCopies copies when pipelined (a copy's size is its stride)
+    const size_t ncp = s->pipe ? (size_t) kLaCopies : 1;
+    s->cstr_x = (size_t) s->V * kLaTok * s->H;
+    s->cstr_u = (size_t) s->Nsd * kLaTok * kLaRows;
+    s->cstr_p = (size_t) s->Nsd * kLaSlots * kLaTok * s->NE;
+    s->cstr_l = (size_t) s->V * kLaTok * s->NE;
+    dalloc((void**) &s->x, ncp * s->cstr_x * sizeof(float));
+    dalloc((void**) &s->u, ncp * s->cstr_u * sizeof(float));
+    dalloc((void**) &s->pred, ncp * s->cstr_p * sizeof(float));
+    dalloc((void**) &s->lab, ncp * s->cstr_l * sizeof(float));
+    if (s->pipe) {   // the published weights (kLaPub slots of A, B and lead) and the device word
+        for (int c = 1; c < kLaSlots; ++c) {
+            s->pA_str[c] = (size_t) s->Nsd * la_rank(c) * s->H;
+            s->pB_str[c] = (size_t) s->Nsd * s->NE * la_rank(c);
+            dalloc((void**) &s->PA[c], kLaPub * s->pA_str[c] * sizeof(float));
+            dalloc((void**) &s->PB[c], kLaPub * s->pB_str[c] * sizeof(float));
+        }
+        s->pL_str = (size_t) s->Nsd;
+        dalloc((void**) &s->PL, kLaPub * s->pL_str * sizeof(int));
+        dalloc((void**) &s->dw, sizeof(int));
+    }
     dalloc((void**) &s->rk, (size_t) s->V * kLaTok * s->NE * sizeof(int));
     dalloc((void**) &s->thr, (size_t) s->V * kLaTok * sizeof(float));
     dalloc((void**) &s->g, (size_t) s->Nset * kLaTok * s->NE * sizeof(float));
@@ -3419,11 +3525,24 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         (void) cudaGetLastError();
         ok = false;
     }
+    if (ok && s->pipe) {   // the pipelined learner's events: one per input copy and per published slot
+        for (int i = 0; i < kLaCopies && ok; ++i) ok = cudaEventCreateWithFlags(&s->ev_in[i], cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; i < kLaPub && ok; ++i) ok = cudaEventCreateWithFlags(&s->ev_pub[i], cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; i < kLaWords && ok; ++i) ok = cudaEventCreateWithFlags(&s->ev_wh[i], cudaEventDisableTiming) == cudaSuccess;
+        if (ok) ok = cudaHostAlloc((void**) &s->wh, kLaWords * sizeof(int), cudaHostAllocDefault) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+    }
     if (!ok) {
         msg = "no room on the GPU for it (or no stream and events)";
         for (int c = 1; c < kLaSlots; ++c) {
             cudaFree(s->A[c]); cudaFree(s->B[c]); cudaFree(s->mA[c]); cudaFree(s->vA[c]); cudaFree(s->mB[c]); cudaFree(s->vB[c]);
+            cudaFree(s->PA[c]); cudaFree(s->PB[c]);
         }
+        cudaFree(s->PL); cudaFree(s->dw);
+        for (cudaEvent_t e : s->ev_in) if (e != nullptr) cudaEventDestroy(e);
+        for (cudaEvent_t e : s->ev_pub) if (e != nullptr) cudaEventDestroy(e);
+        for (cudaEvent_t e : s->ev_wh) if (e != nullptr) cudaEventDestroy(e);
+        if (s->wh != nullptr) cudaFreeHost(s->wh);
         cudaFree(s->x); cudaFree(s->u); cudaFree(s->pred); cudaFree(s->lab); cudaFree(s->rk); cudaFree(s->thr); cudaFree(s->g);
         cudaFree(s->du); cudaFree(s->act); cudaFree(s->tstep); cudaFree(s->steps); cudaFree(s->tick); cudaFree(s->live);
         cudaFree(s->lead); cudaFree(s->frozen); cudaFree(s->reset); cudaFree(s->pair_ok); cudaFree(s->tgt); cudaFree(s->tgt_layer);
@@ -3450,6 +3569,7 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     std::vector<int> live((size_t) s->Nsd * kLaSlots, 1);
     cudaMemcpy(s->live, live.data(), live.size() * sizeof(int), cudaMemcpyHostToDevice);
     s->logged.assign((size_t) s->Nsd, 0);
+    if (s->pipe) la_pipe_publish_all(*s, -1);   // the initial weights are every slot's (no batch yet)
     char buf[160];
     if (s->V == s->L)
         std::snprintf(buf, sizeof buf, "%lld layers, %zu MiB of VRAM%s", (long long) L, s->bytes >> 20, timing ? ", timing on" : "");
@@ -3484,7 +3604,7 @@ bool la_learn_alloc(int64_t n_layers, int64_t n_embd, int lo, bool timing, std::
     if (n_visits != 0 && n_visits < n_layers) { msg = "fewer visits than layers"; return false; }
     note_scratch_dev();
     if (!scratch_here()) { msg = "not on the scratch GPU"; return false; }
-    LaLearn* s = la_new((int) n_layers, (int) n_embd, lo, kLaNd, timing, msg, (int) n_visits, (int) g_cfg_host->ne, (int) g_cfg_host->k);
+    LaLearn* s = la_new((int) n_layers, (int) n_embd, lo, kLaNd, timing, msg, (int) n_visits, (int) g_cfg_host->ne, (int) g_cfg_host->k, true);
     if (s == nullptr) return false;
     for (int i = 0; i < kLaNd; ++i) s->dist[i] = kLaDist[i];
     la_default_pairs(*s);
@@ -3495,6 +3615,21 @@ bool la_learn_active() { return g_la != nullptr && scratch_here(); }
 // the learner's VRAM per visit (every array of it is a multiple of the visit count V, see la_new), 0 when it is not allocated: what one more
 // pass of the loop costs the learner is this times the core's layers (--loop-passes auto's cap check, generate.cpp)
 uint64_t la_learn_bytes_per_visit() { return g_la != nullptr && g_la->V > 0 ? (uint64_t) (g_la->bytes / (size_t) g_la->V) : 0ull; }
+
+// STRATA_LA_LEARN_NEXT=2: the forward's word and strides (la_fwd_sel); copy: the forward also writes the window's input copy.  Not pipelined: nothing set.
+static void la_fwd_fill(LaFwdArgs& a, const LaLearn& s, bool copy) {
+    if (!s.pipe) return;
+    a.word = s.dw;
+    a.copy_on = copy;
+    for (int c = 1; c < kLaSlots; ++c) {
+        a.sA[c] = s.pA_str[c];
+        a.sB[c] = s.pB_str[c];
+    }
+    a.sL = s.pL_str;
+    a.sx = s.cstr_x;
+    a.su = s.cstr_u;
+    a.sp = s.cstr_p;
+}
 
 // the forward, on cs (in the window's graph)
 void la_learn_forward(int64_t visit, int dist, const float* x, int n, void* stream) {
@@ -3512,14 +3647,15 @@ void la_learn_forward_at(int64_t visit, int dist, const float* x, int n, void* s
     a.u = s.u + (size_t) sd * kLaTok * kLaRows;
     a.pred = s.pred + (size_t) sd * kLaSlots * kLaTok * s.NE;
     a.route = route;
-    a.lead = s.lead + sd;
+    a.lead = (s.pipe ? s.PL : s.lead) + sd;
     a.n = n;
     a.H = s.H;
     a.ne = s.NE;
     for (int c = 1; c < kLaSlots; ++c) {
-        a.A[c] = s.A[c] + (size_t) sd * la_rank(c) * s.H;
-        a.B[c] = s.B[c] + (size_t) sd * s.NE * la_rank(c);
+        a.A[c] = (s.pipe ? s.PA[c] : s.A[c]) + (size_t) sd * la_rank(c) * s.H;
+        a.B[c] = (s.pipe ? s.PB[c] : s.B[c]) + (size_t) sd * s.NE * la_rank(c);
     }
+    la_fwd_fill(a, s, true);
     // STRATA_LA_SCORE_ON_TRAIN: the forward runs for this dist only when its GEMV bit is on (a training window, or a reader needs its picks)
     if (s.sot && g_need_dev != nullptr) {
         a.gate = g_need_dev + 1;
@@ -3545,14 +3681,15 @@ void la_learn_forward_scratch_at(int64_t visit, int dist, const float* x, int n,
     a.u = s.u_scr;
     a.pred = s.pred_scr;
     a.route = route;
-    a.lead = s.lead + sd;
+    a.lead = (s.pipe ? s.PL : s.lead) + sd;
     a.n = n;
     a.H = s.H;
     a.ne = s.NE;
     for (int c = 1; c < kLaSlots; ++c) {
-        a.A[c] = s.A[c] + (size_t) sd * la_rank(c) * s.H;
-        a.B[c] = s.B[c] + (size_t) sd * s.NE * la_rank(c);
+        a.A[c] = (s.pipe ? s.PA[c] : s.A[c]) + (size_t) sd * la_rank(c) * s.H;
+        a.B[c] = (s.pipe ? s.PB[c] : s.B[c]) + (size_t) sd * s.NE * la_rank(c);
     }
+    la_fwd_fill(a, s, false);   // (the scratch projections are not a copy: only the published slot is read)
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     la_fwd_u_k<<<kLaRows, 256, 0, cs>>>(a);
     la_fwd_pred_k<<<(n * s.NE + 255) / 256, 256, 0, cs>>>(a);
@@ -3589,8 +3726,9 @@ int la_learn_num_dists() { return kLaNd; }
 int la_learn_dist_index(int dist) { return la_dist_index(dist); }
 
 // SPEC-router-fuse step 2: the label slab of layer l (rows 0..n-1 of this window), for the post-routing kernel's label copy; nullptr when off.
+// (pipelined: nullptr, the label is copied by la_learn_label into the window's input copy)
 float* la_learn_label_dev(int64_t visit, int n) {
-    if (!la_learn_active() || n < 1 || n > kLaTok || visit < 0 || visit >= g_la->V) return nullptr;
+    if (!la_learn_active() || n < 1 || n > kLaTok || visit < 0 || visit >= g_la->V || g_la->pipe) return nullptr;
     return g_la->lab + (size_t) visit * kLaTok * g_la->NE;
 }
 // the label of visit `visit` for this window (on cs, in the graph): its router logits, kept for the batch
@@ -3598,6 +3736,13 @@ void la_learn_label(int64_t visit, const float* tl, int n, void* stream) {
     if (!la_learn_active() || n < 1 || n > kLaTok || visit < 0 || visit >= g_la->V) return;
     LaLearn& s = *g_la;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (s.pipe) {   // the copy the window's word selects (a kernel: a memcpy's destination cannot follow the word)
+        const int cnt = n * s.NE;
+        la_lab_copy_k<<<(cnt + 255) / 256, 256, 0, cs>>>(s.lab, s.cstr_l, (size_t) visit * kLaTok * s.NE, tl, cnt, s.dw);
+        const auto error = cudaGetLastError();
+        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        return;
+    }
     if (cudaMemcpyAsync(s.lab + (size_t) visit * kLaTok * s.NE, tl, (size_t) n * s.NE * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
         const auto error = cudaGetLastError();
         throw std::runtime_error(cudaGetErrorString(error));
@@ -3615,8 +3760,9 @@ void la_learn_window_end(void* stream) {
 // before a window's graph is launched on cs: the previous window's batch must be done (its weights, its inputs)
 // The real wait: the batch is pending when this window's launch comes, so the query tells whether cs will stall on it.  A window that
 // finds it not done is counted, and under TIMING an event before and after the wait on cs is kept (read at the request's end).
+// (pipelined: no wait at all: the window reads published weights and writes a copy no pending batch reads; see la_learn_pipe_window)
 void la_learn_pre_launch(void* stream) {
-    if (!la_learn_active() || !g_la->pending) return;
+    if (!la_learn_active() || !g_la->pending || g_la->pipe) return;
     LaLearn& s = *g_la;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     s.win_pending += 1;
@@ -3636,6 +3782,93 @@ void la_learn_pre_launch(void* stream) {
     }
     (void) cudaGetLastError();
     cudaStreamWaitEvent(cs, s.ev_done, 0);
+}
+
+// STRATA_LA_LEARN_NEXT=2 (pipelined, opt-in): a learning window's batch runs during the NEXT window, and no stream of the decode waits for it.
+// The host keeps the bookkeeping, with queries only (cudaEventQuery: done or not), so a window is never held back by a batch:
+//  - input copies: a learning window writes the lowest copy no pending batch reads.  When all kLaIn are read, it writes the scratch copy
+//    (kLaIn) and its batch is skipped.  A batch reads its copy during the next window, which writes another copy.
+//  - published weights: a window reads the slot of the latest finished batch (pub_L).  A batch writes, at its end, a slot that is neither
+//    pub_L nor a pending batch's slot; when there is none, the batch is skipped.  The next window reads pub_L, never a slot being written.
+//  - the window's word (copy + kLaCopies * slot) goes to the device on cs before the window's graph (one memcpy from a pinned ring: the
+//    graph's kernels read it), so the captured nodes follow the host's choice.
+// Staleness: the windows between the batch whose weights a window reads and the window (1 when the previous batch has finished).
+static void la_pipe_refresh(LaLearn& s) {
+    for (int c = 0; c < kLaIn; ++c) {
+        if (!s.in_pend[c]) continue;
+        if (cudaEventQuery(s.ev_in[c]) == cudaSuccess) s.in_pend[c] = false;
+        else (void) cudaGetLastError();
+    }
+    for (int p = 0; p < kLaPub; ++p) {
+        if (!s.pub_pend[p]) continue;
+        if (cudaEventQuery(s.ev_pub[p]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        s.pub_pend[p] = false;
+        if (s.pub_w[p] > s.pub_Lw) {   // the batches finish in order (one side stream): the newest finished one is the latest
+            s.pub_Lw = s.pub_w[p];
+            s.pub_L = p;
+        }
+    }
+}
+// a learning window's copy and slot, before its graph (la_learn_before_launch, after the pre launch): the word on cs
+void la_learn_pipe_window(void* stream) {
+    if (!la_learn_active() || !g_la->pipe) return;
+    LaLearn& s = *g_la;
+    la_pipe_refresh(s);
+    s.wscratch = 1;
+    s.wcopy = kLaIn;
+    for (int c = 0; c < kLaIn; ++c) {
+        if (s.in_pend[c]) continue;
+        s.wcopy = c;
+        s.wscratch = 0;
+        break;
+    }
+    s.pipe_wins += 1;
+    s.stale_sum += (double) (s.win - s.pub_Lw);
+    const int word = s.wcopy + kLaCopies * s.pub_L;
+    const int i = s.wh_i;
+    s.wh_i = (s.wh_i + 1) % kLaWords;
+    if (cudaEventQuery(s.ev_wh[i]) != cudaSuccess) {   // the entry's last copy still queued (not expected): the host waits for it
+        (void) cudaGetLastError();
+        cudaEventSynchronize(s.ev_wh[i]);
+    }
+    s.wh[i] = word;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (cudaMemcpyAsync(s.dw, s.wh + i, sizeof(int), cudaMemcpyHostToDevice, cs) != cudaSuccess || cudaEventRecord(s.ev_wh[i], cs) != cudaSuccess) {
+        const auto error = cudaGetLastError();
+        throw std::runtime_error(cudaGetErrorString(error));
+    }
+}
+bool la_learn_pipe() { return g_la != nullptr && g_la->pipe; }
+// a learning window's batch (pipelined): after the window's graph.  The batch waits for the window's end (the side stream only); a window
+// that wrote the scratch copy, or a batch with no free published slot, is skipped (pipe_busy).  The cadence reads the decision of the latest
+// finished batch (gate_done == pub_Lw); until one is finished every window trains (the cadence has nothing to go on).
+static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn,
+                     int copy, int pub);
+static void la_pipe_post(LaLearn& s, void* stream, const int* res, int n, int w) {
+    la_pipe_refresh(s);
+    if (s.wscratch != 0) { s.pipe_busy += 1; return; }
+    int P = -1;
+    for (int p = 0; p < kLaPub && P < 0; ++p)
+        if (p != s.pub_L && !s.pub_pend[p]) P = p;
+    if (P < 0) { s.pipe_busy += 1; return; }
+    bool train = true;
+    if (s.cad_on) {
+        const bool valid = *static_cast<volatile int*>(&s.gate_min_h[1]) == (int) s.pub_Lw;
+        const int min_due = *static_cast<volatile int*>(&s.gate_min_h[0]);
+        train = la_cadence::launch_needed(valid, min_due, w);
+        if (!train) s.skipped += 1;
+    }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    cudaEventRecord(s.ev_end, cs);
+    cudaStreamWaitEvent(s.side, s.ev_end, 0);
+    s.last_launch = w;
+    s.in_pend[s.wcopy] = true;
+    s.pub_pend[P] = true;
+    s.pub_w[P] = w;
+    la_batch(s, res, n, kLaDist, kLaNd, route_mask_layer(0, s.NE), w, train, nullptr, s.wcopy, P);
 }
 
 // STRATA_LA_SCORE_ON_TRAIN: this window's train flag, on the device, after the last batch (the pre launch waits for it): the cadence's rule
@@ -3667,11 +3900,14 @@ void la_learn_stopped_window() {
     g_la->stopped += 1;
 }
 // after a learning window's graph is launched on cs: the batch on the side stream, which waits for the window's end and records done
-static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn);
 void la_learn_post_launch(void* stream, const int* res, int n) {
     if (!la_learn_active() || n < 1 || n > kLaTok) return;
     LaLearn& s = *g_la;
     const int w = s.win++;   // every window counts
+    if (s.pipe) {   // STRATA_LA_LEARN_NEXT=2: the batch runs during the next window (la_pipe_post)
+        la_pipe_post(s, stream, res, n, w);
+        return;
+    }
     // the batch always runs its scoring and decision (rank, score, decide, reinit: the counters and the cadence advance every window);
     // the training kernels only when a set is due (SPEC-adaptive-la change 2).  The gate: the last batch is done (its decide wrote the
     // next training window, a host-mapped word read with no CUDA call) and no set is due in w.  STRATA_LA_CADENCE=0: always trains.
@@ -3690,17 +3926,20 @@ void la_learn_post_launch(void* stream, const int* res, int n) {
     cudaStreamWaitEvent(s.side, s.ev_end, 0);
     s.last_launch = w;
     // the mask's base ([layers][NE]; route_mask_layer(0) is the base): nullptr when no mask is set or it lives on another GPU
-    la_batch(s, res, n, kLaDist, kLaNd, route_mask_layer(0, s.NE), w, train, s.sot ? s.trn : nullptr);
+    la_batch(s, res, n, kLaDist, kLaNd, route_mask_layer(0, s.NE), w, train, s.sot ? s.trn : nullptr, 0, 0);
 }
 // the batch of n token rows on the instance's side stream (the caller ordered it after the work it reads): the LaBatch from the instance,
 // the dists (Nd of them), every kernel in launch order, and the done event.  The main learner's post launch and the drafter's batch share it.
 // mask: the route mask's base for the target layers (nullptr: none; the drafter's label is its own router, not a main layer, so it passes none).
-static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn) {
+static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn,
+                     int copy, int pub) {
     LaBatch a{};
     for (int c = 1; c < kLaSlots; ++c) {
         a.A[c] = s.A[c]; a.B[c] = s.B[c]; a.mA[c] = s.mA[c]; a.vA[c] = s.vA[c]; a.mB[c] = s.mB[c]; a.vB[c] = s.vB[c];
     }
-    a.x = s.x; a.u = s.u; a.pred = s.pred; a.lab = s.lab; a.res = res;
+    // the training inputs of the copy this batch reads (copy 0 when not pipelined: the only copy)
+    a.x = s.x + (size_t) copy * s.cstr_x; a.u = s.u + (size_t) copy * s.cstr_u; a.pred = s.pred + (size_t) copy * s.cstr_p;
+    a.lab = s.lab + (size_t) copy * s.cstr_l; a.res = res;
     a.rk = s.rk; a.thr = s.thr; a.mask = mask; a.ne = s.NE; a.g = s.g; a.du = s.du; a.act = s.act; a.tstep = s.tstep;
     a.steps = s.steps; a.live = s.live; a.lead = s.lead; a.frozen = s.frozen; a.reset = s.reset; a.tick = s.tick;
     a.cnt = s.cnt; a.st = s.st; a.tot_ns = s.tot_ns; a.wait_ns = s.wait_ns; a.nwin = s.nwin;
@@ -3752,6 +3991,15 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
     la_b_reinit_k<<<dim3(160, s.Nsd), 256, 0, sd_s>>>(a);
     mark(7, 1);
     if (s.timing) la_b_end_k<<<1, 1, 0, sd_s>>>(a);
+    if (s.pipe) {   // STRATA_LA_LEARN_NEXT=2: publish the new weights into the slot (after the batch's last kernel, on its stream), then the events
+        for (int c = 1; c < kLaSlots; ++c) {
+            cudaMemcpyAsync(s.PA[c] + (size_t) pub * s.pA_str[c], s.A[c], s.pA_str[c] * sizeof(float), cudaMemcpyDeviceToDevice, sd_s);
+            cudaMemcpyAsync(s.PB[c] + (size_t) pub * s.pB_str[c], s.B[c], s.pB_str[c] * sizeof(float), cudaMemcpyDeviceToDevice, sd_s);
+        }
+        cudaMemcpyAsync(s.PL + (size_t) pub * s.pL_str, s.lead, s.pL_str * sizeof(int), cudaMemcpyDeviceToDevice, sd_s);
+        cudaEventRecord(s.ev_pub[pub], sd_s);
+        cudaEventRecord(s.ev_in[copy], sd_s);
+    }
     cudaEventRecord(s.ev_done, sd_s);
     s.pending = true;
     const auto error = cudaGetLastError();
@@ -3856,6 +4104,12 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
             out += pre + ": trained in " + std::to_string(nt) + " of " + std::to_string(s.win) + " windows";
             if (s.cad_on) out += " (cadence median " + std::to_string(med) + ")";
             out += ", " + std::to_string(s.skipped) + " windows whose training launch was skipped (no set due)";
+            if (s.pipe) {   // STRATA_LA_LEARN_NEXT=2: the batches not launched (no free copy or slot) and the weights' staleness per window
+                char pb[200];
+                std::snprintf(pb, sizeof pb, ", %llu batches skipped (no free input copy or published slot), mean staleness %.2f windows over %llu learning windows",
+                              s.pipe_busy, s.pipe_wins > 0 ? s.stale_sum / (double) s.pipe_wins : 0.0, s.pipe_wins);
+                out += pb;
+            }
             if (s.stopped > 0)   // the per-window pass choice's stopped windows: outside the count above (they ran only some visits)
                 out += "; " + std::to_string(s.stopped) + " more windows were stopped early by the pass choice and did not train (" +
                        std::to_string(s.win + s.stopped > 0 ? (int) (100 * s.stopped / (s.win + s.stopped)) : 0) + "% of all windows)";
@@ -3993,6 +4247,7 @@ bool la_learn_save(const char* path, std::string& msg) {
 // Loads a file saved for this model shape.  Each (s,d) takes the file's leader in its rank's slot; the other slots start from the
 // leader's first rows and columns (the rest random / zero), all live, with fresh moments.  Called between requests, before any window.
 static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
+    if (s.pipe) cudaStreamSynchronize(s.side);   // the load writes the working weights: no batch may still be running (between requests)
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = "no file"; return false; }
     uint32_t hdr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4144,6 +4399,7 @@ static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
     if (cudaGetLastError() != cudaSuccess) { msg = "the copy to the GPU failed"; return false; }
     int nfrozen = 0;
     for (int v : fzv) nfrozen += v;
+    if (s.pipe) la_pipe_publish_all(s, (long long) s.win - 1);   // the loaded weights are what the next window reads
     msg = "loaded, " + std::to_string(nfrozen) + " of " + std::to_string(s.Nsd) + " frozen";
     if (n_skip > 0) msg += ", " + std::to_string(n_skip) + " file visits not in this schedule";
     return true;
@@ -4255,7 +4511,7 @@ bool la_mtp_alloc(int64_t n_embd, int64_t ne, int64_t k, bool timing, std::strin
         msg = "no room on the GPU for the drafter's look-ahead (or no events)";
         return false;
     }
-    LaLearn* s = la_new(2, (int) n_embd, 2, 1, timing, msg, 0, m.NE, m.K);
+    LaLearn* s = la_new(2, (int) n_embd, 2, 1, timing, msg, 0, m.NE, m.K, false);
     if (s == nullptr) {
         la_mtp_free_buf();
         return false;
@@ -4337,7 +4593,7 @@ void la_mtp_label(const float* logits_row, void* stream) {
 void la_mtp_batch() {
     if (!la_mtp_active()) return;
     static const int kDist1[1] = {1};
-    la_batch(*g_lam, g_mla.res2, 1, kDist1, 1, nullptr, g_lam->win++, true, nullptr);
+    la_batch(*g_lam, g_mla.res2, 1, kDist1, 1, nullptr, g_lam->win++, true, nullptr, 0, 0);
 }
 
 // before a window's graph is launched on its stream: the last batch is done, and the source copies are (the forward overwrites them)
