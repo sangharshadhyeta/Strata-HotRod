@@ -1693,6 +1693,9 @@ static int64_t g_vram_safe_mib = [] {
     return v != nullptr && std::atoll(v) >= 0 ? (int64_t) std::atoll(v) : kVramSafeDefaultMib;
 }();
 
+/// The model's shape, set once the expert layout is loaded (the file's own geometry): every learned reserve, seed and chunk key starts with it, so a
+/// model of another shape on the same card and profile directory (Qwen3.8 512 x 10 x 48, Qwen4 256 x 8 x 40) learns and seeds its own values.
+static std::string g_model_key;
 /// The VRAM reserve this machine and setup learned: `vram-reserve.json` beside the expert profile (or the profile
 /// this run saves), `{ "<key>": reserve_mib, ... }`.  A missing file is nothing learned; a file error is said once and
 /// never fails the engine.  The auto cache reads it at its sizing; the serve path writes it when a start ends low.
@@ -1807,7 +1810,7 @@ static std::string chunk_learn_key(const Options& o) {
     // draft take that cache (vram_reserve_key's terms): a chunk learned under one of them is not used under another
     std::string kv = o.kv;
     for (char& c : kv) if (c == ' ' || c == '\t') c = '_';
-    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB/ctx" +
+    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB" + g_model_key + "/ctx" +
            std::to_string((long long) o.max_context) + "/kv" + std::to_string((long long) o.kv_resident) + kv + "/b" +
            std::to_string((long long) o.batch) +
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
@@ -1982,7 +1985,7 @@ static std::string vram_reserve_key_for(const Options& o, int batch, bool with_c
     }
     for (char& c : name)
         if (c == '"' || c == '\\') c = '_';   // the file is read back by its quotes: a key keeps none
-    return name + " " + std::to_string(total_mib) + "MiB ctx" + std::to_string((long long) o.max_context) + " kv" +
+    return name + " " + std::to_string(total_mib) + "MiB" + g_model_key + " ctx" + std::to_string((long long) o.max_context) + " kv" +
            std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(batch) +
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
            (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
@@ -2066,7 +2069,7 @@ static std::string vram_gpu_id() {
     }
     for (char& c : name)
         if (c == '"' || c == '\\') c = '_';
-    return name + " " + std::to_string(total_mib) + "MiB";
+    return name + " " + std::to_string(total_mib) + "MiB" + g_model_key;
 }
 /// The seed entry of this start's context size: "<gpu> seed ctx<N>" = the base reserve that size ended with (a new key seeds from the nearest).
 static std::string vram_seed_key(const Options& o) {
@@ -4374,6 +4377,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        g_model_key = " L" + std::to_string((long long) g0.n_layers) + " E" + std::to_string((long long) g0.n_expert) + " H" +
+                      std::to_string((long long) g0.n_embd) + " F" + std::to_string((long long) g0.n_ff);
         // The mode by fit: the RAM arena (every expert loaded into RAM once) when the experts fit in this process's RAM room with the
         // memory floor kept free, the tiered mode (--mmap-experts: the hottest in a RAM tier sized from the room, the rest read from the
         // drive) when they do not.  The room is the engine's own reading (host_ram_room_bytes: MemAvailable or the cgroup limit, whichever
