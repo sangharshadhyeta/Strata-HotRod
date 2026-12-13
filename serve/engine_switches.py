@@ -275,6 +275,9 @@ ROWS = [
     ("STRATA_NO_COMBINE_MULTI", "Debug: per-row expert combine", "toggle", False,
      "Debug only. On: a verify window combines the experts' outputs one row at a time again instead of in one launch "
      "(STRATA_NO_COMBINE_MULTI=1). Off (default): one launch for the window.", env_on_off()),
+    ("STRATA_NO_BATCH_ROUTER", "Debug: per-row router in verify windows", "toggle", False,
+     "Debug only. On: a verify window routes a model whose router is not 512 x 10 (Qwen4: 256 x 8) one row at a time again "
+     "(STRATA_NO_BATCH_ROUTER=1). Off (default): one projection and one top-k launch for the window's rows.", env_on_off()),
     ("STRATA_NO_COPY_ROWS", "Debug: whole-window copy of CPU rows", "toggle", False,
      "Debug only. On: a verify window copies the whole block of CPU-computed expert rows again instead of only the rows the CPU made "
      "(STRATA_NO_COPY_ROWS=1). Off (default): only the CPU's rows cross PCIe.", env_on_off()),

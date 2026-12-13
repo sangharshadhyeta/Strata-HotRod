@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -204,6 +205,47 @@ Stats run(int n_expert, int k, Cat c, cudaStream_t st) {
     return s;
 }
 
+// The verify window's batched routing (router_top10 over all kTokens rows in one launch) against the per-row calls
+// moe_route makes (router_top10 on one row at a time, the same kernel).  Bitwise: every id and every weight's bit
+// pattern must match.  Returns the number of values that differ.
+long batched_vs_per_row(int n_expert, int k, Cat c) {
+    long diff = 0;
+    const size_t nk = (size_t) kTokens * (size_t) k;
+    for (int seed = 0; seed < kSeeds; ++seed) {
+        std::mt19937 rng(0x5eed0000u + 97u * (unsigned) seed + 13u * (unsigned) c + (unsigned) n_expert);
+        std::vector<float> lg;
+        make_logits(c, n_expert, rng, lg);
+        float* d_l = up(lg);
+        int32_t* d_bi = nullptr;
+        float* d_bw = nullptr;
+        int32_t* d_pi = nullptr;
+        float* d_pw = nullptr;
+        check(cudaMalloc((void**) &d_bi, nk * sizeof(int32_t)), "batched ids");
+        check(cudaMalloc((void**) &d_bw, nk * sizeof(float)), "batched weights");
+        check(cudaMalloc((void**) &d_pi, nk * sizeof(int32_t)), "per-row ids");
+        check(cudaMalloc((void**) &d_pw, nk * sizeof(float)), "per-row weights");
+
+        strata::kernels::router_top10(d_l, kTokens, n_expert, k, d_bi, d_bw, nullptr);
+        for (int t = 0; t < kTokens; ++t)
+            strata::kernels::router_top10(d_l + (size_t) t * (size_t) n_expert, 1, n_expert, k,
+                                          d_pi + (size_t) t * (size_t) k, d_pw + (size_t) t * (size_t) k, nullptr);
+        check(cudaDeviceSynchronize(), "sync");
+
+        const std::vector<int32_t> bi = down(d_bi, nk), pi = down(d_pi, nk);
+        const std::vector<float> bw = down(d_bw, nk), pw = down(d_pw, nk);
+        cudaFree(d_l);
+        cudaFree(d_bi);
+        cudaFree(d_bw);
+        cudaFree(d_pi);
+        cudaFree(d_pw);
+        for (size_t i = 0; i < nk; ++i) {
+            if (bi[i] != pi[i]) ++diff;
+            if (std::memcmp(&bw[i], &pw[i], sizeof(float)) != 0) ++diff;
+        }
+    }
+    return diff;
+}
+
 }  // namespace
 
 int main() {
@@ -239,6 +281,16 @@ int main() {
         for (const std::string& line : base.samples) std::printf("    512/10 mismatch (baseline): %s\n", line.c_str());
         std::printf("\n");
     }
+
+    // The verify window's batched routing at the Qwen4 shape: one router_top10 over all rows against one call per row.
+    // It must be bitwise equal (the same kernel, one block per row), so any difference is a failure.
+    std::printf("batched vs per-row router (256 x 8, bitwise ids and weights, %ld rows per category):\n", total);
+    for (Cat c : kCats) {
+        const long diff = batched_vs_per_row(256, 8, c);
+        if (diff != 0) ++failed;
+        std::printf("  [%s] %ld differing values: %s\n", cat_name(c), diff, diff == 0 ? "ok" : "FAIL");
+    }
+    std::printf("\n");
 
     cudaStreamDestroy(st);
     std::printf("router_topk_parity: %s (%d of %zu categories failed)\n", failed ? "FAIL" : "PASS", failed,

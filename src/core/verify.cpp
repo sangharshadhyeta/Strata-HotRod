@@ -679,6 +679,7 @@ const bool g_always_publish = env_on("STRATA_ALWAYS_PUBLISH");        // debug: 
 const bool g_no_qb_gate = env_on("STRATA_NO_QB_GATE");              // inside the qb block: per-row attention gate apply
 const bool g_no_qb_k = env_on("STRATA_NO_QB_K");                   // inside the qb block: per-row key norm-rope
 const bool g_no_combine_multi = env_on("STRATA_NO_COMBINE_MULTI"); // per-row expert combine again
+const bool g_no_batch_router = env_on("STRATA_NO_BATCH_ROUTER");   // debug: per-row router (moe_route) for non-512x10 window routing
 const bool g_no_copy_rows = env_on("STRATA_NO_COPY_ROWS");         // whole-window copy of the CPU rows again
 // STRATA_BATCH_SELF_COMMIT=1 (opt-in): a batch window whose rows are each another slot's one token keeps them itself,
 // as a one-token window does (record_window): the GDN conv histories and states advance inside the window graph, and
@@ -5493,6 +5494,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   cs, err))
                 return false;
 #endif
+        } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && layer_native_bf16_enabled() &&
+                   w_sgi == nullptr && !(fused_router_experts(NE) && K == 10)) {
+            // Any other router shape (Qwen4: 256 experts, top-8): the window's logits in one column-batched BF16 projection
+            // and its top-k in one launch.  moe_route's per-token path is bf16_gemv_fp32_mmvf on each row, which is what
+            // the _cols form runs per column, and the generic router_top10 is one block per row with the same arithmetic
+            // (its row strides are the runtime NE and K).  Only taken where moe_route would take router_top10 too.
+            try {
+                strata::kernels::bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                          N, NE, n, cs);
+                router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+            } catch (const std::exception& e) { err = "verify router (batched): " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
