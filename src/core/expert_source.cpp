@@ -2931,7 +2931,10 @@ void FileExpertSource::la_conf_setup(int n_dists, int n_ranks) {
 }
 
 bool lookahead_promote_vram_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_LOOKAHEAD_PROMOTE_VRAM"); return v != nullptr && std::atoi(v) == 1; }();
+    // default on since 13 Dec (=0 off): Qwen4 on a 16 GB / 8 GB PC decoded faster with it (2^40 35-40 -> 47-50 tok/s, cache
+    // hits ~88% -> ~94%, answers exact); Qwen3.8 on a 12 GB card the same speed and answers (few promotions, nearly all hit).
+    // It acts only when an expert sits in RAM and a swap round has a slot, so a model that fits the card pays nothing.
+    static const bool on = [] { const char* v = std::getenv("STRATA_LOOKAHEAD_PROMOTE_VRAM"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 
