@@ -108,27 +108,47 @@ class LowrankFit(unittest.TestCase):
     def test_nothing_skipped_nothing_to_fit(self):
         self.assertEqual(lf.pick_experts(np.zeros(512, dtype=np.uint32), set(), 5, 0.9), ([], 1.0))
 
+    FP = 0xABCDEF
+
+    def _skips(self, path, magic, layers, experts, fp=None):
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<II", magic, layers) + struct.pack("<I", experts))
+            if fp is not None:
+                fh.write(struct.pack("<Q", fp))
+            fh.write(np.arange(layers * experts, dtype=np.uint32).tobytes())
+
     def test_read_skips(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "layer-skips.bin")
-            data = np.arange(2 * 512, dtype=np.uint32).reshape(2, 512)
-            with open(p, "wb") as fh:
-                fh.write(struct.pack("<III", 0x314B534C, 2, 512))
-                fh.write(data.tobytes())
-            s = lf.read_skips(p, 512)
+            self._skips(p, 0x324B534C, 2, 512, self.FP)            # LSK2
+            s = lf.read_skips(p, 512, self.FP)
             self.assertEqual(int(s[1][3]), 512 + 3)
 
     def test_read_skips_refuses_other_model(self):
-        # a Qwen4-shaped skip file (256 expert columns) is refused by a Qwen3.8 reader, and a 256-column file reads at 256
+        # a Qwen4-shaped LSK2 file (256 columns) is refused by a Qwen3.8 reader; a 256-column file of this identity reads at 256;
+        # a file of another identity, or read with no identity, is refused
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "layer-skips.bin")
-            with open(p, "wb") as fh:
-                fh.write(struct.pack("<III", 0x314B534C, 1, 256))
-                fh.write(np.arange(256, dtype=np.uint32).tobytes())
+            self._skips(p, 0x324B534C, 1, 256, self.FP)
+            with self.assertRaises(ValueError):
+                lf.read_skips(p, 512, self.FP)
+            s = lf.read_skips(p, 256, self.FP)
+            self.assertEqual(int(s[0][255]), 255)
+            with self.assertRaises(ValueError):
+                lf.read_skips(p, 256, self.FP + 1)
+            with self.assertRaises(ValueError):
+                lf.read_skips(p, 256, None)
+
+    def test_read_skips_legacy_only_for_its_shape(self):
+        # LSK1 (no identity) is read only for 48 layers x 512 experts, the shape that wrote it
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "layer-skips.bin")
+            self._skips(p, 0x314B534C, lf.LEGACY_LAYERS, lf.LEGACY_EXPERTS)
+            s = lf.read_skips(p, lf.LEGACY_EXPERTS)
+            self.assertEqual(len(s), lf.LEGACY_LAYERS)
+            self._skips(p, 0x314B534C, 2, 512)
             with self.assertRaises(ValueError):
                 lf.read_skips(p, 512)
-            s = lf.read_skips(p, 256)
-            self.assertEqual(int(s[0][255]), 255)
 
 
 if __name__ == "__main__":

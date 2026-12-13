@@ -29,7 +29,11 @@ MAGIC2 = b"LRC2"
 LRC1_EMBD, LRC1_FF = 2560, 640     # the one shape LRC1 (which carries no shape) was fitted for
 LRC1_HEADER = 8                    # magic + u32 version
 LRC2_HEADER = 32                   # magic + 7 u32 (n_layers, n_expert, n_embd, n_ff, rank, identity low, identity high)
-LSK1_MAGIC = 0x314B534C            # "LSK1" as a little-endian u32 (layer-skips.bin)
+LSK1_MAGIC = 0x314B534C            # "LSK1" as a little-endian u32 (layer-skips.bin, the old format: no identity)
+LSK2_MAGIC = 0x324B534C            # "LSK2": magic, layers, experts (u32 each), the model identity (u64), then the counts
+LSK1_HEADER = 12                   # magic, layers, experts (u32 each)
+LSK2_HEADER = 20                   # LSK1_HEADER + the identity (u64)
+LEGACY_LAYERS, LEGACY_EXPERTS = 48, 512   # the one shape that wrote LSK1 (learned_identity.hpp: kLegacyLayers, kLegacyExperts)
 
 
 def quantize_q4(M, group=32):
@@ -135,18 +139,34 @@ def read_records(path):
     return out
 
 
-def read_skips(path, n_expert=None):
-    """{layer: np.array[n_expert]} from the engine's layer-skips.bin ("LSK1", layers, experts, u32 [layers][experts]).
-    A file whose expert columns are not the model's (a skip file from another model) is refused.  n_expert None: the file's own
-    columns are taken (the serve-side coverage check, which has no model shape; the fit tool passes the model's count)."""
+def read_skips(path, n_expert=None, model_fp=None):
+    """{layer: np.array[n_expert]} from the engine's layer-skips.bin.  "LSK2" (layers, experts, u64 model identity, u32 [layers][experts]) is
+    read only with the model's identity (model_fp, as the engine's INFO line prints it); the older "LSK1" (no identity) only for the shape that
+    wrote it (LEGACY_LAYERS x LEGACY_EXPERTS, as learned_identity.hpp names it).  A file whose expert columns are not the model's is refused.
+    n_expert None: the file's own columns are taken (the serve-side coverage check, which has no model shape; the fit tool passes the model's count)."""
     with open(path, "rb") as f:
-        magic, nl, ne = struct.unpack("<III", f.read(12))
-        if magic != LSK1_MAGIC:
+        head = f.read(LSK2_HEADER)
+        if len(head) < LSK1_HEADER:
+            raise ValueError("%s is cut short" % path)
+        magic, nl, ne = struct.unpack("<III", head[:LSK1_HEADER])
+        if magic == LSK2_MAGIC:
+            if len(head) < LSK2_HEADER:
+                raise ValueError("%s is cut short" % path)
+            fp = struct.unpack("<Q", head[LSK1_HEADER:LSK2_HEADER])[0]
+            if model_fp is None or fp != model_fp:
+                raise ValueError("%s was learned on another model (identity %s)" % (path, "%016x" % fp))
+            data_at = LSK2_HEADER
+        elif magic == LSK1_MAGIC:
+            if (nl, ne) != (LEGACY_LAYERS, LEGACY_EXPERTS):
+                raise ValueError("%s is the old format for another shape (%d layers, %d experts)" % (path, nl, ne))
+            data_at = LSK1_HEADER
+        else:
             raise ValueError("not a layer-skips.bin")
         if n_expert is None:
             n_expert = ne
         if ne != n_expert:
             raise ValueError("%s has %d expert columns, the model has %d experts (a skip file from another model)" % (path, ne, n_expert))
+        f.seek(data_at)
         data = np.frombuffer(f.read(nl * ne * 4), dtype=np.uint32).reshape(nl, ne)
     return {l: data[l].copy() for l in range(nl)}
 
@@ -234,7 +254,7 @@ def main(argv=None):
     # the model's shape: the skip file's columns must be its experts, and the layers asked for must exist
     try:
         n_expert, n_ff, n_embd, n_layers = model_shape(a.gguf)
-        skips = read_skips(a.skips, n_expert)
+        skips = read_skips(a.skips, n_expert, model_fp)
         if max(layers) >= n_layers or min(layers) < 0:
             raise ValueError("--layers %s: the model has %d layers" % (a.layers, n_layers))
         if not 0 < a.rank <= min(n_embd, n_ff):
