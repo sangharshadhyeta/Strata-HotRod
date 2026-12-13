@@ -19748,6 +19748,10 @@ int main(int argc, char** argv) {
                                      (unsigned long long) (ic.pf_dropped - ic_prev.pf_dropped), stale_txt,
                                      (double) (ic.crit_us - ic_prev.crit_us) / 1e3,
                                      (unsigned long long) (ic.crit_n - ic_prev.crit_n));
+                    // STRATA_LA_CONFIDENT: the rule's state (per (distance, rank) cell: use rate, samples, read or skip); cumulative
+                    if (src.la_conf_ready())
+                        std::fprintf(stderr, "; la confident: %s; %llu guesses not read ahead (cumulative)", src.la_conf_state().c_str(),
+                                     (unsigned long long) src.la_conf_gated());
                     // STRATA_IO_PF_THREADS=auto: the guess cap now and its range since start (opt-in, untested)
                     if (src.io_guess_auto())
                         std::fprintf(stderr, "; guess reads cap %llu (min %llu, max %llu, %llu moves)", (unsigned long long) ic.guess_cap,

@@ -135,6 +135,8 @@ ROWS = [
     ("STRATA_STANDIN_BALANCE", "Stand-in balancing", "toggle", False, "Balance how often each expert stands in.",
      env_on_off()),
     ("STRATA_LA_LEARN", "Look-ahead learning", "toggle", True, "Learn which experts come next.", env_on_off()),
+    ("STRATA_LA_CONFIDENT", "Confident read-ahead", "toggle", True,
+     "Read ahead only the guesses that have been used often enough to pay.", env_on_off()),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
      "How much the look-ahead values exactly right guesses.", num()),
     ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",

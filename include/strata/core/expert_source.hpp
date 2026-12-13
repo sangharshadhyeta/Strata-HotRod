@@ -39,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1226,6 +1227,19 @@ public:
     size_t io_queue_depth();
     int io_workers() const { return io_threads_; }
     IoCounters io_counters() const;
+    /// STRATA_LA_CONFIDENT (default on): the GPU look-ahead reads a guess ahead only while its (distance, rank) cell has paid.
+    /// A cell's use rate comes from the look-ahead's own guesses, read or not (every candidate is tagged and resolved against the
+    /// layer's routed experts), and the cost of a wasted read against the demand stall of a used one (both measured here).
+    /// la_conf_setup sizes the cells (n_dists x n_ranks, at most 64); la_conf_note tags a candidate for `layer` in `cell`;
+    /// la_conf_resolve (the layer's routed ids) counts the tagged candidates as used or unused; la_conf_open is the read gate.
+    void la_conf_setup(int n_dists, int n_ranks);
+    bool la_conf_ready() const { return la_conf_cells_ > 0; }
+    void la_conf_note(int64_t layer, int64_t expert, int cell);
+    void la_conf_resolve(int64_t layer, const int32_t* ids, int64_t n);
+    bool la_conf_open(int cell);
+    /// One line of the rule's state: per (distance, rank) cell, the measured use rate, its sample count and whether it reads ahead.
+    std::string la_conf_state() const;
+    uint64_t la_conf_gated() const { return la_conf_gated_.load(std::memory_order_relaxed); }
     /// STRATA_PROMPT_LOOKAHEAD_IO: the prompt's blobs taken from a read-ahead stage buffer (take_read_ahead) and those read from the drive.
     uint64_t prompt_ra_hits() const { return prompt_ra_hits_.load(std::memory_order_relaxed); }
     uint64_t prompt_ra_misses() const { return prompt_ra_miss_.load(std::memory_order_relaxed); }
@@ -1400,6 +1414,13 @@ private:
     std::atomic<uint64_t> io_pf_stale_{0};   ///< STRATA_IO_DEMAND_FIRST: queued read-aheads of a layer already routed, removed in begin_layer
     std::atomic<uint64_t> io_pf_jobs_{0}, io_pf_demand_{0}, io_pf_blobs_{0}, io_pf_skips_{0}, io_pf_dropped_{0}, io_pf_used_{0}, io_pf_unused_{0},
         io_crit_us_{0}, io_crit_n_{0};
+    // STRATA_LA_CONFIDENT (la_conf_*): cumulative over the process (not reset per request, so the rule keeps what it learned)
+    int la_conf_cells_ = 0, la_conf_dists_ = 0, la_conf_ranks_ = 0;
+    std::unique_ptr<std::atomic<uint64_t>[]> la_conf_tag_;                       ///< per (layer, expert): bit c = tagged in cell c
+    std::unique_ptr<std::atomic<uint64_t>[]> la_conf_seen_, la_conf_used_;       ///< per cell: resolved candidates, and used ones
+    std::atomic<uint64_t> la_conf_ra_us_{0}, la_conf_ra_n_{0};                   ///< read-ahead reads: wall time (us) and count
+    std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< demand stalls (us) and the demand blobs they waited for
+    std::atomic<uint64_t> la_conf_gated_{0};                                     ///< guesses not read ahead by the rule
     struct Span { const uint8_t* p; uint64_t n; int fd; uint64_t off; uint64_t at; };
     /// The (up to 3) file ranges of a blob: pointer in the mapping, size, descriptor and file offset, offset in the blob.
     int spans(int64_t layer, int64_t expert, Span* out) const;
