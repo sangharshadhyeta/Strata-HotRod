@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace strata::core {
 
@@ -26,6 +28,25 @@ inline void learned_identity_set(uint64_t fp, int64_t n_layers, int64_t n_expert
     id.fp = fp;
     id.n_layers = n_layers;
     id.n_expert = n_expert;
+}
+
+// The shape of the one engine that wrote the files from before the identity was recorded (layer-shadow SLH3, slot-share SSH1, layer-live
+// LLH1, the online tuner's old text, layer-skips LSK1): Qwen3.8, 48 layers x 512 experts.  Such a file is imported only for this shape (the
+// rule of the LAL1 import, la_load_inst in native_router.cu); any other shape refuses it, and the next save writes the keyed format.
+constexpr int64_t kLegacyLayers = 48;
+constexpr int64_t kLegacyExperts = 512;
+
+inline bool learned_legacy_shape(const LearnedIdentity& id) {
+    return id.known && id.n_layers == kLegacyLayers && id.n_expert == kLegacyExperts;
+}
+
+// The first line of a keyed text file: "<kind> fingerprint <hex> layers <n> experts <m>" with the identity in force.
+inline std::string learned_key_line(const char* kind) {
+    const LearnedIdentity& id = learned_identity();
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) id.fp);
+    return std::string(kind) + " fingerprint " + hex + " layers " + std::to_string((long long) id.n_layers) + " experts " +
+           std::to_string((long long) id.n_expert) + "\n";
 }
 
 }  // namespace strata::core
