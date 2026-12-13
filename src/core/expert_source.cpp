@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/capture_cold.hpp"   // SPEC-capture E: cold-expert samples (off unless STRATA_CAPTURE=1)
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -6011,6 +6012,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     const bool graph_hits = d.host_res != nullptr;
     const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
     int64_t njobs = 0;
+    // SPEC-capture E: the entries whose blob is an SSD read (the file tier, not the RAM tier), sampled once the pool has computed them.
+    // Off (STRATA_CAPTURE unset): cold_capture_on() is the only thing that runs.
+    FileExpertSource* cold_fs = cold_capture_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+    static thread_local std::vector<uint8_t> cold_one;
+    if (cold_fs != nullptr) cold_one.assign((size_t) k, 0);
 
     if (d.remote_count > 0) {
         int32_t kind[32];
@@ -6075,6 +6081,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         j.out = out + (size_t) i * (size_t) n_embd;
         j.weight = 1.0f;            // clause 2: a diagnostic field, NOT the router weight
         j.slot = (int) i;
+        if (cold_fs != nullptr && !cold_fs->has_resident(d.layers, e)) cold_one[(size_t) i] = 1;   // E: an SSD read
     }
 
     // Plan v0.3 P4: rows of every expert across all threads (bitwise the same as `run`).
@@ -6087,6 +6094,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
+    if (cold_fs != nullptr)   // E: the SSD-read experts' inputs and outputs (y before the router weight; host only, after the pool)
+        for (int64_t i = 0; i < k; ++i)
+            if (cold_one[(size_t) i]) cold_capture_sample(d.layers, ids[i], 0, x_f, n_embd, out + (size_t) i * (size_t) n_embd, n_embd);
     ++d.layers;
     d.experts += k;
 }
@@ -8124,6 +8134,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (tl) { tl_pf = tl_ns(); tl_misses = t_pf_reads; }
     }
     int njobs = 0;
+    // SPEC-capture E: the SSD-read entries of this call (the file tier, not the RAM tier); a latent pass computes a different
+    // product (the D/A/U rows), so it is not sampled.  Off: cold_capture_on() is the only thing that runs.
+    FileExpertSource* cold_fs = (cold_capture_on() && !latent) ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+    static thread_local std::vector<uint8_t> cold_of;
+    if (cold_fs != nullptr) cold_of.assign((size_t) (n_tok * k), 0);
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -8183,6 +8198,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
+            if (cold_fs != nullptr && !cold_fs->has_resident(d.layers, e)) cold_of[(size_t) i] = 1;   // E: an SSD read
         }
     if (ls_on() && d.layers + 1 == (int64_t) lay.fmt.size()) ls_report(lay.fmt.size());
     const auto c3 = std::chrono::steady_clock::now();
@@ -8203,6 +8219,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (bb > 0.0) d.fs->ring_cost_sample(d.layers, us / (double) njobs / (bb / 1e6));
         }
     }
+    if (cold_fs != nullptr)   // E: the SSD-read entries, computed above: x = the token's input row, y = its output row (before the router weight)
+        for (int64_t i = 0; i < n_tok * k; ++i)
+            if (cold_of[(size_t) i])
+                cold_capture_sample(d.layers, ids[i], i / k, x_f + (size_t) (i / k) * (size_t) Hin, Hin, out + (size_t) i * (size_t) Hout, Hout);
     if (native && !latent && sample_want(d.layers)) {   // STRATA_LAYER_LEARN=sample: one skipped expert of this window, also computed exactly (a separate pool call; the window's own work is untouched)
         for (int64_t i = 0; i < n_tok * k; ++i) {
             if (kind[i] != -2) continue;

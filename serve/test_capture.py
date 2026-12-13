@@ -299,5 +299,63 @@ class Server(TempFolder):
         self.assertEqual(len(recs[0]["arrays"]["answer"]), recs[0]["meta"]["n_answer"])
 
 
+# The engine's cold-expert frames (SPEC section E).  The golden frame is the output of src/core/capture_cold_test.cpp (the C++
+# packer, built with g++ alone): the same record, byte for byte, as encode_record writes it.
+COLD_GOLDEN = ("7d000000ef312eee05680000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227374616e64696e223a"
+               "2d312c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b2278222c226632222c345d2c5b2279222c226632222c"
+               "345d5d7d003c00c000380000ff7b00680000003c")
+
+
+class ColdFrames(unittest.TestCase):
+    META = {"layer": 3, "expert": 17, "token": 0, "standin": -1, "n_embd": 4, "n_out": 4}
+    X = bytes([0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x00])   # fp16 1.0, -2.0, 0.5, 0.0 (little-endian)
+    Y = bytes([0xFF, 0x7B, 0x00, 0x68, 0x00, 0x00, 0x00, 0x3C])   # fp16 65504, 2048, 0.0, 1.0
+
+    def test_packer_matches_the_cpp_golden_bytes(self):
+        frame = encode_record("E", self.META, {"x": ("f2", self.X), "y": ("f2", self.Y)})
+        self.assertEqual(frame.hex(), COLD_GOLDEN)
+
+    def test_reader_hands_each_frame_to_the_hook(self):
+        got = []
+
+        class Sink:
+            def add_engine_record(self, kind, meta, arrays):
+                got.append((kind, meta, arrays))
+                return True
+
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes.fromhex(COLD_GOLDEN) * 2)
+        n = cap.read_engine_frames(r, lambda: Sink())
+        self.assertEqual(n, 2)
+        kind, meta, arrays = got[0]
+        self.assertEqual(kind, "E")
+        self.assertEqual(meta["layer"], 3)
+        self.assertEqual(meta["expert"], 17)
+        self.assertEqual(meta["standin"], -1)
+        self.assertEqual(arrays["x"], ("f2", self.X))      # the hook takes (dtype, data)
+        self.assertEqual(arrays["y"], ("f2", self.Y))
+
+    def test_reader_stops_at_a_bad_crc_and_with_no_capture_takes_nothing(self):
+        bad = bytearray(bytes.fromhex(COLD_GOLDEN))
+        bad[-1] ^= 0x01
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes(bad))
+        self.assertEqual(cap.read_engine_frames(r, lambda: None), 0)
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes.fromhex(COLD_GOLDEN))
+        self.assertEqual(cap.read_engine_frames(r, lambda: None), 0)
+
+    def test_engine_pipe_only_with_STRATA_CAPTURE_1(self):
+        with mock.patch.dict(os.environ, {"STRATA_CAPTURE": "0"}):
+            self.assertIsNone(cap.engine_pipe())
+        with mock.patch.dict(os.environ, {"STRATA_CAPTURE": "1"}):
+            r, w = cap.engine_pipe()
+            os.close(r)
+            os.close(w)
+
+
 if __name__ == "__main__":
     unittest.main()
