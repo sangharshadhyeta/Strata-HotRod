@@ -4747,9 +4747,9 @@ int main(int argc, char** argv) {
                                          "width and hc_lr: its up projection runs unfused\n");
                 if (const char* c = std::getenv("STRATA_GDN_CHUNKED"); c != nullptr && std::atoi(c) != 0 &&
                                                                        !strata::prefill::gdn_chunked_shape_supported(g.ssm_v_heads, g.ssm_conv_channels))
-                    std::fprintf(stderr, "strata generate: STRATA_GDN_CHUNKED has no compiled instance for this model's GDN shape "
-                                         "(value heads, conv channels; it covers Qwen3.8 and Qwen4): this model's recurrence runs "
-                                         "the generic kernels\n");
+                    std::fprintf(stderr, "strata generate: STRATA_GDN_CHUNKED's shape rule (value heads a multiple of key heads, "
+                                         "at most 3 value heads per key head, conv channels (2 key heads + value heads) x 128) "
+                                         "does not hold for this model: its recurrence runs the generic kernels\n");
                 // a Qwen4 file carries its nextn (MTP) block as blk.<n_layers>; the pack leaves it out, so the dense walk stops at the trunk
                 if (g.family == strata::ModelFamily::Qwen4Exp) strata::core::NativeDense::set_trunk_layers((int) g.n_layers);
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";

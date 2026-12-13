@@ -8,6 +8,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include <mma.h>   // the tensor-core chunk scan (STRATA_GDN_CHUNKED=2)
+#endif
 #include <algorithm>
 
 #include <algorithm>
@@ -777,37 +780,25 @@ bool gdn_keyhead_ok(int vpk) {
 // than they save below ~100 tokens (gdn_rec_parity --bench: 32 tokens 0.58x gdn_rec_kh_kernel, 96 1.03x, 128 1.20x,
 // 512 1.67x, 2048+ 1.81x)
 //
-// Shapes: the value heads HV, key heads HK and conv channels C are run-time values in the kernels below, taken from
-// the matching kGdnChunkShapes entry (Qwen3.8: 48 / 16 / 10240, Qwen4-35B-A3B: 32 / 16 / 8192); the head dim S is the
-// build's (both models: 128).  Every stride is built from those values (the scan's vpk = hv / hk, the k and q offsets
-// hk * S, the v offset 2 * hk * S, the row stride conv_ch).
-// The shape table: the value heads, key heads and head dim of each geometry the chunked recurrence runs, read from its
-// ModelGeometry (core/geometry.hpp), not restated.  The conv channels follow: q and k (HK heads of S each) and v (HV).
-struct GdnChunkShape { int64_t hv, hk, s; };
-constexpr GdnChunkShape gdn_chunk_shape_of(const strata::core::ModelGeometry& g) {
-    return {g.ssm_v_heads, g.ssm_k_heads, g.ssm_state_size};
-}
-constexpr GdnChunkShape kGdnChunkShapes[] = {
-    gdn_chunk_shape_of(strata::core::kCompiledGeometry),   // Qwen3.8-Flash-Next: 48 value heads, 16 key heads
-    gdn_chunk_shape_of(strata::core::kQwen4Geometry),      // Qwen4-35B-A3B: 32 value heads, 16 key heads
-};
-constexpr int64_t gdn_chunk_conv_ch(const GdnChunkShape& e) { return (2 * e.hk + e.hv) * e.s; }
-constexpr int64_t gdn_chunk_max_hv() {
-    int64_t m = 0;
-    for (const GdnChunkShape& e : kGdnChunkShapes) m = std::max(m, e.hv);
-    return m;
-}
-constexpr int gdn_chunk_max_vpk() {   // value heads per key head, the most of the table
-    int64_t m = 0;
-    for (const GdnChunkShape& e : kGdnChunkShapes) m = std::max(m, e.hv / e.hk);
-    return (int) m;
-}
-constexpr int kGdnChunkMaxVpk = gdn_chunk_max_vpk();
-// the table entry for these value heads and conv channels (its head dim must be this build's S); nullptr: another shape
-const GdnChunkShape* gdn_chunk_shape_for(int64_t hv, int64_t conv_ch) {
-    for (const GdnChunkShape& e : kGdnChunkShapes)
-        if (e.hv == hv && e.s == S && gdn_chunk_conv_ch(e) == conv_ch) return &e;
-    return nullptr;
+// Shapes: the value heads HV, key heads HK and conv channels C are run-time values in the kernels below, from
+// gdn_chunk_shape_for (the rule: hv a multiple of hk with 1 to kGdnChunkMaxVpk value heads per key head, conv channels
+// (2 hk + hv) S); the head dim S is the build's.  Every stride is built from those values (the scan's vpk = hv / hk,
+// the k and q offsets hk * S, the v offset 2 * hk * S, the row stride conv_ch).
+// The shape rule (any model that meets it runs; no model is named): hv a multiple of hk, 1 to kGdnChunkMaxVpk value
+// heads per key head, head dim S (the build's), conv channels (2 hk + hv) S.  kGdnChunkMaxVpk is the scan's launch
+// bound: 128 threads (four warps) for each value head of a key head.
+constexpr int kGdnChunkMaxVpk = 3;
+struct GdnChunkShape { int64_t hv, hk; };
+constexpr int64_t gdn_chunk_conv_ch(const GdnChunkShape& e) { return (2 * e.hk + e.hv) * S; }
+// the shape a (value heads, conv channels) pair implies when the rule holds; false: refused (the generic kernels run)
+bool gdn_chunk_shape_for(int64_t hv, int64_t conv_ch, GdnChunkShape& out) {
+    if (hv <= 0 || conv_ch <= 0 || conv_ch % S != 0) return false;
+    const int64_t t = conv_ch / S - hv;   // 2 * hk
+    if (t <= 0 || t % 2 != 0) return false;
+    const int64_t hk = t / 2;
+    if (hv % hk != 0 || hv / hk > kGdnChunkMaxVpk) return false;
+    out = {hv, hk};
+    return true;
 }
 constexpr int64_t kGdnChunkedMin = 128;
 constexpr int GCH = 32;            // tokens per chunk (the prep's solve is a lane per token)
@@ -1083,37 +1074,230 @@ __global__ void __launch_bounds__(128 * kGdnChunkMaxVpk) gdn_chunk_scan_kernel(
         for (int y = 0; y < 4; ++y) state[(size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y] = s[xx][y];
 }
 
-// The scratch, one a device: allocated on first use at its largest (GSB / GCH chunks of T, P and gamma: 25.6 MB) and
-// kept (a device runs its prompt on one stream).  A stream-ordered allocation and free per call, even from a pool that
-// keeps its memory, cost host time the GPU waited for (a 2K prompt's recurrence took 78 ms against 34 ms for
-// gdn_rec_kh_kernel).
-float* gdn_chunk_scratch() {
-    static float* bufs[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
-    if (bufs[dev] == nullptr) {
-        const size_t n = (size_t) (GSB / GCH) * gdn_chunk_max_hv() * (2 * GCH * GCH + GCH);
-        if (cudaMalloc((void**) &bufs[dev], n * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            bufs[dev] = nullptr;
+// ---- the tensor-core scan (STRATA_GDN_CHUNKED=2) ----
+// gdn_chunk_scan_kernel with its five products on the FP16 tensor cores (wmma m16n16k16, FP32 accumulators): X = K S0 and
+// Q S0 (the state's FP16 copy is the B operand), D = T Y, O = P D, and the state update K^T (decay D).  The operands K, Q,
+// S0, Y, D, T and P are FP16; the state itself, the gates, the solve's inputs (the prep) and every elementwise step stay
+// FP32.  Upstream's gdn_chunk_wmma_kernel (engine/src/prefill/gdn_chunk.cu) makes the same FP16 staging choice; its chunk
+// is 64 tokens and it also folds the Gram products into the kernel, neither is taken here.  Its tile loads are
+// synchronous (no cp.async) and K and Q are staged once per key head per chunk, shared by the head's value heads.
+constexpr int GWK = S + 8;      // FP16 row stride of K and Q (a multiple of 8 for wmma: 136 halves)
+constexpr int GWT = GCH + 8;    // FP16 row stride of T and P (40 halves)
+// the shared memory of one value head: S0 in FP32 (the state) and FP16 (the B operand), the two FP32 products, the FP16
+// Y, D and sdd, T and P; and the chunk's K and Q (FP16, shared by the key head's value heads)
+constexpr size_t kWmmaHeadBytes = sizeof(float) * S * GDV + sizeof(__half) * S * GDV + sizeof(float) * 2 * GCH * GDV +
+                                  3 * sizeof(__half) * GCH * GDV + 2 * sizeof(__half) * GCH * GWT;
+constexpr size_t gdn_wmma_smem(int vpk) { return 2 * sizeof(__half) * GCH * GWK + vpk * kWmmaHeadBytes; }
+static_assert(kWmmaHeadBytes % 256 == 0 && (2 * sizeof(__half) * GCH * GWK) % 256 == 0,
+              "gdn_chunk_wmma_scan_kernel: wmma tiles need 32-byte aligned bases");
+
+__global__ void __launch_bounds__(128 * kGdnChunkMaxVpk) gdn_chunk_wmma_scan_kernel(
+    float* __restrict__ state, const float* __restrict__ h, const float* __restrict__ beta, const float* __restrict__ tm,
+    const float* __restrict__ pm, const float* __restrict__ gm, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
+    int hk, int hv, int64_t conv_ch) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // wmma: sm_70 and up (named in every device pass of a multi-arch build)
+    namespace wmma = ::nvcuda::wmma;
+    extern __shared__ __align__(1024) unsigned char wsm[];
+    const int vpk = hv / hk;
+    const int NT = 128 * vpk;
+    __half* kh = (__half*) wsm;                              // [GCH][GWK]: the chunk's k
+    __half* qs16 = kh + GCH * GWK;                          // [GCH][GWK]: the chunk's q
+    const int qh = blockIdx.x, c0 = blockIdx.y * GDV;
+    const int j = threadIdx.x / 128, tid = threadIdx.x % 128;   // value head j of the key head; thread in the head
+    const int vh = qh + j * hk;
+    unsigned char* hd = wsm + 2 * sizeof(__half) * GCH * GWK + (size_t) j * kWmmaHeadBytes;
+    float* ss = (float*) hd;                                // [S][GDV]: the state slice (FP32)
+    __half* sh = (__half*) (ss + S * GDV);                  // [S][GDV]: the state slice (FP16, B of X and QS)
+    float* acc = (float*) (sh + S * GDV);                   // [2][GCH][GDV]: X then Q S0; D, then O, in the first
+    __half* yh = (__half*) (acc + 2 * GCH * GDV);           // [GCH][GDV]: Y
+    __half* dh = yh + GCH * GDV;                            // [GCH][GDV]: D
+    __half* ddh = dh + GCH * GDV;                           // [GCH][GDV]: exp(gamma_last - gamma_t) D
+    __half* th = ddh + GCH * GDV;                           // [GCH][GWT]: T
+    __half* ph = th + GCH * GWT;                            // [GCH][GWT]: P
+    const size_t rs = (size_t) hv * S;
+    const int tr = tid >> 2, tv = 4 * (tid & 3);            // this thread's token row and 4 columns of the tile
+    const int wi = tid >> 5;                                // this head's warp: 0..3
+
+    auto stage_kq = [&](int64_t c_t0, int n) {              // the chunk's k and q (FP16), every thread of the block
+        for (int p = threadIdx.x; p < GCH * (S / 4); p += NT) {
+            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), qv = kv;
+            if (t < n) {
+                kv = *reinterpret_cast<const float4*>(h + (c_t0 + t) * conv_ch + hk * S + qh * S + r);
+                qv = *reinterpret_cast<const float4*>(h + (c_t0 + t) * conv_ch + qh * S + r);
+            }
+            __half* dk = kh + t * GWK + r;
+            __half* dq = qs16 + t * GWK + r;
+            dk[0] = __float2half_rn(kv.x); dk[1] = __float2half_rn(kv.y); dk[2] = __float2half_rn(kv.z); dk[3] = __float2half_rn(kv.w);
+            dq[0] = __float2half_rn(qv.x); dq[1] = __float2half_rn(qv.y); dq[2] = __float2half_rn(qv.z); dq[3] = __float2half_rn(qv.w);
         }
+    };
+    auto stage_tp = [&](int ch) {                           // this head's T and P of the chunk (FP16)
+        const float* T_ = tm + ((int64_t) ch * hv + vh) * GCH * GCH;
+        const float* P_ = pm + ((int64_t) ch * hv + vh) * GCH * GCH;
+        for (int i = tid; i < GCH * GCH; i += 128) {
+            const int t = i / GCH, s2 = i % GCH;
+            th[t * GWT + s2] = __float2half_rn(T_[i]);
+            ph[t * GWT + s2] = __float2half_rn(P_[i]);
+        }
+    };
+    for (int i = tid; i < S * GDV; i += 128)                // the state slice in
+        ss[i] = state[(size_t) (i / GDV) * rs + (size_t) vh * S + c0 + (i % GDV)];
+    const float out_scale = rsqrtf((float) S);
+
+    for (int ch = 0; ch < nch; ++ch) {
+        const int64_t c_t0 = t0 + (int64_t) ch * GCH;
+        const int n = (int) min((int64_t) GCH, T - c_t0);
+        // this head's gamma, beta and v of token tr (registers), and the chunk's last gamma
+        const float* g = gm + ((int64_t) ch * hv + vh) * GCH;
+        const float gam = __ldg(g + tr), glast = __ldg(g + GCH - 1);
+        const float bet = tr < n ? __ldg(beta + (c_t0 + tr) * hv + vh) : 0.0f;
+        const float4 v4 = tr < n ? __ldg(reinterpret_cast<const float4*>(h + (c_t0 + tr) * conv_ch + 2 * hk * S + vh * S + c0 + tv))
+                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        stage_kq(c_t0, n);
+        stage_tp(ch);
+        for (int i = tid; i < S * GDV; i += 128) sh[i] = __float2half_rn(ss[i]);   // S0 as FP16 (ss: the chunk's start)
+        __syncthreads();   // B0: k, q, T, P, S0 in place
+        {   // X = K S0 (prod 0) and Q S0 (prod 1): warp wi = (prod, token tile)
+            const int prod = wi >> 1, mt = wi & 1;
+            const __half* src = prod ? qs16 : kh;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> cF;
+            wmma::fill_fragment(cF, 0.0f);
+#pragma unroll 1
+            for (int kk = 0; kk < S / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF;
+                wmma::load_matrix_sync(aF, src + (size_t) (16 * mt) * GWK + 16 * kk, GWK);
+                wmma::load_matrix_sync(bF, sh + (size_t) (16 * kk) * GDV, GDV);
+                wmma::mma_sync(cF, aF, bF, cF);
+            }
+            wmma::store_matrix_sync(acc + prod * GCH * GDV + 16 * mt * GDV, cF, GDV, wmma::mem_row_major);
+        }
+        __syncthreads();   // B1: X and Q S0 complete
+        {   // Y = beta (V - exp(gamma) X), FP16 for D = T Y
+            const float e = expf(gam);
+            const float4 x4 = *reinterpret_cast<const float4*>(acc + tr * GDV + tv);
+            yh[tr * GDV + tv + 0] = __float2half_rn(bet * (v4.x - e * x4.x));
+            yh[tr * GDV + tv + 1] = __float2half_rn(bet * (v4.y - e * x4.y));
+            yh[tr * GDV + tv + 2] = __float2half_rn(bet * (v4.z - e * x4.z));
+            yh[tr * GDV + tv + 3] = __float2half_rn(bet * (v4.w - e * x4.w));
+        }
+        __syncthreads();   // B2: Y complete
+        if (wi < 2) {      // D = T Y: token tile wi (K = 32 tokens)
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> dF;
+            wmma::fill_fragment(dF, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < GCH / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF;
+                wmma::load_matrix_sync(aF, th + (size_t) (16 * wi) * GWT + 16 * kk, GWT);
+                wmma::load_matrix_sync(bF, yh + (size_t) (16 * kk) * GDV, GDV);
+                wmma::mma_sync(dF, aF, bF, dF);
+            }
+            wmma::store_matrix_sync(acc + 16 * wi * GDV, dF, GDV, wmma::mem_row_major);
+        }
+        __syncthreads();   // B3: D complete (in acc)
+        {   // D to FP16 (for O and the state), and the decayed copy for the state
+            const float f = expf(glast - gam);
+            const float4 d4 = *reinterpret_cast<const float4*>(acc + tr * GDV + tv);
+            const float dv[4] = {d4.x, d4.y, d4.z, d4.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dh[tr * GDV + tv + k] = __float2half_rn(dv[k]);
+                ddh[tr * GDV + tv + k] = __float2half_rn(f * dv[k]);
+            }
+        }
+        __syncthreads();   // B4: D and decayed D complete
+        if (wi < 2) {      // O = P D (token tile wi), into acc (the D above is consumed)
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> oF;
+            wmma::fill_fragment(oF, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < GCH / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF;
+                wmma::load_matrix_sync(aF, ph + (size_t) (16 * wi) * GWT + 16 * kk, GWT);
+                wmma::load_matrix_sync(bF, dh + (size_t) (16 * kk) * GDV, GDV);
+                wmma::mma_sync(oF, aF, bF, oF);
+            }
+            wmma::store_matrix_sync(acc + 16 * wi * GDV, oF, GDV, wmma::mem_row_major);
+        }
+        {   // S = exp(gamma_last) S0 + K^T (decayed D): the warp's two 16-row tiles of the state
+            const float gL = expf(glast);
+#pragma unroll 1
+            for (int x = 0; x < 2; ++x) {
+                const int mts = 2 * wi + x;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> sF;
+                wmma::load_matrix_sync(sF, ss + (size_t) (16 * mts) * GDV, GDV, wmma::mem_row_major);
+#pragma unroll
+                for (int q = 0; q < sF.num_elements; ++q) sF.x[q] *= gL;
+#pragma unroll 1
+                for (int kk = 0; kk < GCH / 16; ++kk) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> aF;   // A(r, t) = K[t][r]
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF;
+                    wmma::load_matrix_sync(aF, kh + (size_t) (16 * kk) * GWK + 16 * mts, GWK);
+                    wmma::load_matrix_sync(bF, ddh + (size_t) (16 * kk) * GDV, GDV);
+                    wmma::mma_sync(sF, aF, bF, sF);
+                }
+                wmma::store_matrix_sync(ss + (size_t) (16 * mts) * GDV, sF, GDV, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();   // B5: O and the new state complete
+        if (tr < n) {      // out = scale (exp(gamma) Q S0 + O)
+            const float e = expf(gam);
+            const float4 o4 = *reinterpret_cast<const float4*>(acc + tr * GDV + tv);
+            const float4 q4 = *reinterpret_cast<const float4*>(acc + GCH * GDV + tr * GDV + tv);
+            *reinterpret_cast<float4*>(oc_out + (c_t0 + tr) * hv * S + vh * S + c0 + tv) =
+                make_float4((e * q4.x + o4.x) * out_scale, (e * q4.y + o4.y) * out_scale,
+                            (e * q4.z + o4.z) * out_scale, (e * q4.w + o4.w) * out_scale);
+        }
+        __syncthreads();   // B6: every read of kh, qs16, sh, th, ph, ddh done before the next chunk's stage
     }
-    return bufs[dev];
+    __syncthreads();       // the last state update is in ss
+    for (int i = tid; i < S * GDV; i += 128)
+        state[(size_t) (i / GDV) * rs + (size_t) vh * S + c0 + (i % GDV)] = ss[i];
+#endif
 }
 
-// The whole recurrence of T tokens in super-blocks of GSB: a prep and a scan launch each, the scratch (T, P and gamma
-// of a super-block's chunks: up to GSB / GCH x 48 heads x (2 x 32 x 32 + 32) floats, 25.6 MB) from gdn_chunk_scratch.
-// y: the [T][hv][S] output.  shape: the table entry for the model (its hv, hk and conv channels are the kernels' run-time
-// values).  An error return means nothing was launched (the caller takes another kernel): the scratch could not be had,
-// or the card has fewer than 128 SMs (a second wave of the scan would double it) or too little shared memory for it
-// (Turing).
+// The scratch, one per device: the T, P and gamma of a super-block's chunks (GSB / GCH chunks of hv heads, 2 x 32 x 32 + 32
+// floats each), grown on demand.  A stream-ordered allocation and free per call, even from a pool that keeps its memory,
+// cost host time the GPU waited for (a 2K prompt's recurrence took 78 ms against 34 ms for gdn_rec_kh_kernel), so the
+// buffer is kept; it grows (after the stream drains) only when a model has more value heads than the last one.
+float* gdn_chunk_scratch(size_t n, cudaStream_t s) {
+    struct Buf { float* p = nullptr; size_t cap = 0; };
+    static Buf bufs[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    Buf& b = bufs[dev];
+    if (b.cap < n) {
+        if (b.p != nullptr) {
+            cudaStreamSynchronize(s);
+            cudaFree(b.p);
+            b.p = nullptr;
+            b.cap = 0;
+        }
+        if (cudaMalloc((void**) &b.p, n * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        b.cap = n;
+    }
+    return b.p;
+}
+
+// The whole recurrence of T tokens in super-blocks of GSB: a prep and a scan launch each (the scan is the FP32 one, or
+// the tensor-core one when tensor_cores), the scratch (T, P and gamma of a super-block's chunks) from gdn_chunk_scratch.
+// y: the [T][hv][S] output.  shape: the value heads and key heads of the model (the rule of gdn_chunk_shape_for).  An
+// error return means nothing was launched (the caller takes another kernel): the scratch could not be had, or the card
+// has fewer than 128 SMs (a second wave of the scan would double it; STRATA_GDN_CHUNKED_ANY_SMS=1 skips that test for a
+// measurement) or too little shared memory for it (Turing).
 cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                            const GdnChunkShape& shape, cudaStream_t s) {
+                            const GdnChunkShape& shape, bool tensor_cores, cudaStream_t s) {
     if (T <= 0) return cudaSuccess;
     const int64_t hv = shape.hv, hk = shape.hk, conv_ch = gdn_chunk_conv_ch(shape);
     const int vpk = (int) (hv / hk);
-    {   // sm_80+ (cp.async), the scan's 128 blocks one an SM in one wave, and its 93.7 KB of shared memory (else:
-        // another kernel)
+    const size_t scan_smem = tensor_cores ? gdn_wmma_smem(kGdnChunkMaxVpk) : gdn_chunk_scan_smem(kGdnChunkMaxVpk);
+    {   // sm_80+ (cp.async in the FP32 scan; wmma needs sm_70), the scan's 128 blocks one an SM in one wave, and its
+        // shared memory (else: another kernel)
         int dev = 0, major = 0, sms = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -1122,15 +1306,13 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        // STRATA_GDN_CHUNKED=2 skips the SM-count test (measurement on a card under 128 SMs: the scan then runs in
-        // several waves and is expected to be slower than the default kernel; the architecture and shared-memory
-        // tests stay)
-        static const bool any_sms = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
+        const bool any_sms = std::getenv("STRATA_GDN_CHUNKED_ANY_SMS") != nullptr;
         if (strata::cc_major_of(major) < 8 || (!any_sms && sms < hk * (S / GDV)) ||
-            (size_t) strata::smem_optin_of(smem) < gdn_chunk_scan_smem(kGdnChunkMaxVpk))
+            (size_t) strata::smem_optin_of(smem) < scan_smem)
             return cudaErrorNotSupported;
     }
-    float* scratch = gdn_chunk_scratch();
+    const size_t scratch_n = (size_t) (GSB / GCH) * hv * (2 * GCH * GCH + GCH);
+    float* scratch = gdn_chunk_scratch(scratch_n, s);
     if (scratch == nullptr) return cudaErrorMemoryAllocation;
     const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
     const size_t tsz = (size_t) nb * hv * GCH * GCH;
@@ -1143,6 +1325,8 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
             cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
             cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) gdn_chunk_scan_smem(kGdnChunkMaxVpk));
+            cudaFuncSetAttribute(gdn_chunk_wmma_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) gdn_wmma_smem(kGdnChunkMaxVpk));
             attrs[dev] = true;
         }
     }
@@ -1150,8 +1334,12 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, (unsigned) hk), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T,
                                                                                                (int) hk, (int) hv, conv_ch);
-        gdn_chunk_scan_kernel<<<dim3((unsigned) hk, S / GDV), 128 * vpk, gdn_chunk_scan_smem(vpk), s>>>(
-            state, h, beta, tm, pm, gm, y, t0, nch, T, (int) hk, (int) hv, conv_ch);
+        if (tensor_cores)
+            gdn_chunk_wmma_scan_kernel<<<dim3((unsigned) hk, S / GDV), 128 * vpk, gdn_wmma_smem(vpk), s>>>(
+                state, h, beta, tm, pm, gm, y, t0, nch, T, (int) hk, (int) hv, conv_ch);
+        else
+            gdn_chunk_scan_kernel<<<dim3((unsigned) hk, S / GDV), 128 * vpk, gdn_chunk_scan_smem(vpk), s>>>(
+                state, h, beta, tm, pm, gm, y, t0, nch, T, (int) hk, (int) hv, conv_ch);
     }
     return cudaSuccess;   // launch errors surface at the caller's check; an error above means nothing ran
 }
@@ -2675,9 +2863,19 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream, int64_t n_e
     check("gr_broadcast");
 }
 static bool gdn_is_qwen38(int64_t hv, int64_t conv_ch) { return hv == HV && conv_ch == C; }
-// The shapes the chunked GDN recurrence (STRATA_GDN_CHUNKED) runs: the value heads and the conv channels of a
-// kGdnChunkShapes entry (Qwen3.8 and Qwen4-35B-A3B).  Another shape takes the generic recurrence.
-bool gdn_chunked_shape_supported(int64_t hv, int64_t conv_ch) { return gdn_chunk_shape_for(hv, conv_ch) != nullptr; }
+// The shapes the chunked GDN recurrence (STRATA_GDN_CHUNKED) runs: the rule of gdn_chunk_shape_for (any model that meets
+// it).  Another shape takes the generic recurrence.
+bool gdn_chunked_shape_supported(int64_t hv, int64_t conv_ch) {
+    GdnChunkShape s{};
+    return gdn_chunk_shape_for(hv, conv_ch, s);
+}
+// STRATA_GDN_CHUNKED's value: 0 (or unset) the generic kernels, 1 the FP32 chunked scan, 2 the tensor-core scan
+int gdn_chunk_mode() {
+    const char* v = std::getenv("STRATA_GDN_CHUNKED");
+    if (v == nullptr) return 0;
+    const int m = std::atoi(v);
+    return m == 2 ? 2 : (m != 0 ? 1 : 0);
+}
 // The diagnostic kernels below are written for Qwen3.8's shape: on another one this says so once (stderr) and the
 // generic recurrence runs instead.
 void gdn_diag_generic_note(const char* what, int64_t hv) {
@@ -2792,13 +2990,14 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
         const int vpk = (int) (hv / HK);
         const bool kh_geom = hv == (int64_t) vpk * HK && (vpk == 2 || vpk == 3);
 #if !defined(__HIPCC__)
-        // STRATA_GDN_CHUNKED=1 (opt-in): the recurrence in chunks for prompt chunks of kGdnChunkedMin+ tokens (other
-        // bits; a shorter chunk, a card it does not fit or a failed scratch allocation takes the kernels below)
-        static const bool chunked = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
-        // the shapes of kGdnChunkShapes (both models); another shape takes the kernels below
-        const GdnChunkShape* cshape = gdn_chunk_shape_for(hv, conv_ch);
-        if (chunked && T >= kGdnChunkedMin && cshape != nullptr &&
-            gdn_rec_chunked(state, h, gate, beta, y, T, *cshape, (cudaStream_t) stream) == cudaSuccess) {
+        // STRATA_GDN_CHUNKED (opt-in, read per call): 1 the chunked recurrence in FP32 for prompt chunks of
+        // kGdnChunkedMin+ tokens (other bits), 2 the same with its five products on the FP16 tensor cores (FP32 accumulate,
+        // other bits again).  A shape outside the rule, a shorter chunk, a card it does not fit or a failed scratch
+        // allocation takes the kernels below.
+        const int chunk_mode = gdn_chunk_mode();
+        GdnChunkShape cshape{};
+        if (chunk_mode != 0 && T >= kGdnChunkedMin && gdn_chunk_shape_for(hv, conv_ch, cshape) &&
+            gdn_rec_chunked(state, h, gate, beta, y, T, cshape, chunk_mode == 2, (cudaStream_t) stream) == cudaSuccess) {
         } else if (pipe && kh_geom && gdn_keyhead_ok(vpk)) {   // the value heads of a key head in one thread (same bits)
             if (vpk == 2)
                 gdn_rec_kh_kernel<2><<<HK * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T,

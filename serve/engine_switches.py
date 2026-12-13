@@ -70,11 +70,13 @@ ROWS = [
     ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
-    ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "toggle", False,
-     "The prompt's DeltaNet (GDN) recurrence runs as a chunked scan, in FP32, for prompts of 128 tokens and more. It covers "
-     "Qwen3.8-Flash-Next and Qwen4-35B-A3B; another model's shape, and a card the scan does not fit, take the generic kernels. "
-     "Same math as the generic kernels, another order of the sums (last bits differ). Off (default): the generic kernels.",
-     env_on_off()),
+    ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
+     "The prompt's DeltaNet (GDN) recurrence as a chunked scan, for prompts of 128 tokens and more, on any model whose value "
+     "heads are a multiple of its key heads (at most 3 per key head), e.g. Qwen3.8-Flash-Next and Qwen4-35B-A3B. 1: the scan "
+     "in FP32, the same math as the generic kernels in another order of the sums (last bits differ). 2: the same scan with "
+     "its matrix products on FP16 tensor cores (FP32 accumulate; FP16 operands, other bits). 0 (default): the generic kernels. "
+     "A model outside the rule, or a card the scan does not fit, takes the generic kernels.",
+     words("0", "1", "2")),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
