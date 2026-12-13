@@ -46,11 +46,13 @@ namespace {
 int g_fused_gr_instance = 0;
 }  // namespace
 
-void fused_gr_select(int n_embd, int hc_lr) {
-    if (n_embd == 2560 && hc_lr == 320) g_fused_gr_instance = 0;
-    else if (n_embd == 2048 && hc_lr == 256) g_fused_gr_instance = 1;
+void fused_gr_select(int n_embd, int hc, int hc_lr) {
+    // each instance answers for its own compiled geometry (its N, HC, LR): no shape is restated here
+    if (gr_q38::fused_gr_supported(n_embd, hc, hc_lr)) g_fused_gr_instance = 0;
+    else if (gr_q4::fused_gr_supported(n_embd, hc, hc_lr)) g_fused_gr_instance = 1;
     else {
-        std::fprintf(stderr, "fused_gr_select: n_embd %d / hc_lr %d is not a supported geometry\n", n_embd, hc_lr);
+        std::fprintf(stderr, "fused_gr_select: n_embd %d / hc %d / hc_lr %d matches no compiled hyper-connection instance\n", n_embd,
+                     hc, hc_lr);
         std::exit(1);
     }
 }

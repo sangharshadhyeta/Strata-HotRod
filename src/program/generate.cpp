@@ -5110,7 +5110,7 @@ int main(int argc, char** argv) {
 
     // The fused hyper-connection read's compiled instance for this model's shape, before any Verifier::init runs
     // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
-    strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc_lr);
+    strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc, (int) g.hc_lr);
     strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
