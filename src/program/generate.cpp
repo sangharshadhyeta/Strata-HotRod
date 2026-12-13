@@ -5199,7 +5199,8 @@ int main(int argc, char** argv) {
     // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
     strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc, (int) g.hc_lr);
     strata::core::set_model_top_k((int) g.n_expert_used);   // the rank bounds (stand-in ranks, tail skip) are the model's: ranks 0..k-1
-    strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them
+    strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them (STRATA_LOWRANK=1: one line)
+    strata::core::layer_skip_set_experts((int) g.n_expert);   // layer-skips.bin's columns are the model's experts
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "strata generate: doorbell_init failed\n");

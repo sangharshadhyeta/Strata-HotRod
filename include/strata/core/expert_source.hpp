@@ -781,6 +781,8 @@ float tail_weight_layer_mult(int64_t layer);
 /// The active model's shape (n_embd, expert n_ff). The low-rank copies are Qwen3.8's (2560 x 640): any other shape turns
 /// lowrank_apply off (false), so no record is read at the wrong size. Default: Qwen3.8.
 void lowrank_set_shape(int64_t n_embd, int64_t n_ff);
+/// The model's routed experts per layer: the LSK1 skip-count file (layer-skips.bin) gets this many columns (the tables hold at most 512).
+void layer_skip_set_experts(int n_expert);
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout);   ///< opt-in STRATA_LOWRANK=1: a skipped pick's output from its low-rank copy (false: none, the row stays zero)
 float layer_budget_shape(int64_t layer);   ///< per-layer stand-in budget multiplier from the measured cost of a drop in each settled layer (the weight shape where not settled)
 void slot_share_apply(float* usage, const float* before, int n_layers, int n_expert);   ///< STRATA_SLOT_SHARE=1: scale a swap round's newly drained usage per layer by its share of non-skippable misses (ratios)

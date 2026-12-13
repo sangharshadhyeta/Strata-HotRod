@@ -56,8 +56,20 @@ class LowrankFit(unittest.TestCase):
             with open(p, "wb") as fh:
                 fh.write(struct.pack("<III", 0x314B534C, 2, 512))
                 fh.write(data.tobytes())
-            s = lf.read_skips(p)
+            s = lf.read_skips(p, 512)
             self.assertEqual(int(s[1][3]), 512 + 3)
+
+    def test_read_skips_refuses_other_model(self):
+        # a Qwen4-shaped skip file (256 expert columns) is refused by a Qwen3.8 reader, and a 256-column file reads at 256
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "layer-skips.bin")
+            with open(p, "wb") as fh:
+                fh.write(struct.pack("<III", 0x314B534C, 1, 256))
+                fh.write(np.arange(256, dtype=np.uint32).tobytes())
+            with self.assertRaises(ValueError):
+                lf.read_skips(p, 512)
+            s = lf.read_skips(p, 256)
+            self.assertEqual(int(s[0][255]), 255)
 
 
 if __name__ == "__main__":

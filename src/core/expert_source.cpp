@@ -6063,9 +6063,10 @@ std::atomic<int> g_tail_weight_from{2};
 int tail_weight_from() { return g_tail_weight_from.load(std::memory_order_relaxed); }
 namespace {
 constexpr int kLayerMultCap = 256;
-// The per-expert tables (skip counts, shadow candidates) hold this many experts.  The LSK1 file keeps its 512 columns whatever the model
-// (the on-disk format is unchanged).  A model with more experts than this skips the out-of-range ones in these tables (warned once); no id is masked or wrapped.
+// The per-expert tables (skip counts, shadow candidates) hold this many experts.  The LSK1 file has the model's expert count as its columns
+// (layer_skip_set_experts; 512 for Qwen3.8, the same bytes as before).  A model with more experts than this skips the out-of-range ones in these tables (warned once); no id is masked or wrapped.
 constexpr int kMaxExperts = 512;
+std::atomic<int> g_skip_ne{kMaxExperts};   // the LSK1 columns: the model's routed experts, at most kMaxExperts
 std::atomic<uint32_t> g_mult_gen{1};   // bumped whenever the multiplier table really changes: whoever pushes it somewhere (the stand-in budgets) asks only when this moved
 std::atomic<int> g_mult_layers{0};   // how many layers the multiplier table covers (set by the table loader and by the live refresh)
 std::atomic<bool> g_earn{false}, g_earned{false};   // earn mode: no layer skips (multiplier 0) until the first complete table has been loaded
@@ -6499,15 +6500,16 @@ bool layer_live_save() {
         return true;
     });
     if (!ok) std::fprintf(stderr, "strata serve: layer live: could not write %s (the file is unchanged)\n", g_live_path.c_str());
-    if (skipcnt_on()) {   // the skip counts: <dir>/layer-skips.bin, "LSK1", layers, 512, u32 [layers][512]
+    if (skipcnt_on()) {   // the skip counts: <dir>/layer-skips.bin, "LSK1", layers, experts, u32 [layers][experts] (the model's experts; 512 for Qwen3.8)
         const std::string sp = (std::filesystem::path(g_live_path).parent_path() / "layer-skips.bin").string();
-        const uint32_t m2 = 0x314b534cu, nl2 = (uint32_t) g_live_layers, ne2 = kMaxExperts;   // the file's 512 columns (kMaxExperts): the same header and layout as before
-        std::vector<uint32_t> row((size_t) kMaxExperts);
+        const int ne = g_skip_ne.load(std::memory_order_relaxed);
+        const uint32_t m2 = 0x314b534cu, nl2 = (uint32_t) g_live_layers, ne2 = (uint32_t) ne;   // the same header and layout as before, at the model's columns
+        std::vector<uint32_t> row((size_t) ne);
         const bool ok2 = write_file_atomic(sp, [&](FILE* g) {
             if (!put_bytes(g, &m2, 4, 1) || !put_bytes(g, &nl2, 4, 1) || !put_bytes(g, &ne2, 4, 1)) return false;
             for (int l = 0; l < g_live_layers; ++l) {
-                for (int e = 0; e < kMaxExperts; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
-                if (!put_bytes(g, row.data(), 4, (size_t) kMaxExperts)) return false;
+                for (int e = 0; e < ne; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
+                if (!put_bytes(g, row.data(), 4, (size_t) ne)) return false;
             }
             return true;
         });
@@ -6668,7 +6670,17 @@ bool layer_earned() { return !g_earn.load(std::memory_order_relaxed) || g_earned
 
 /// A skipped missed expert's output from its low-rank copy (row = Hout floats, the raw expert output the router weight is applied to later); false when there is no copy (the row stays zero).
 void lowrank_set_shape(int64_t n_embd, int64_t n_ff) {
-    g_lr_shape_ok.store(n_embd == 2560 && n_ff == 640, std::memory_order_relaxed);
+    const bool ok = n_embd == 2560 && n_ff == 640;   // the copies' fitted shape (tools/lowrank_fit.py DIMS; lr_reload_locked and lowrank_apply below)
+    g_lr_shape_ok.store(ok, std::memory_order_relaxed);
+    if (!ok) {
+        const char* e = std::getenv("STRATA_LOWRANK");
+        if (e != nullptr && e[0] == '1')
+            std::fprintf(stderr, "strata serve: STRATA_LOWRANK=1 is off: the low-rank copies are fitted for 2560 x 640 experts, this model has %lld x %lld\n",
+                         (long long) n_embd, (long long) n_ff);
+    }
+}
+void layer_skip_set_experts(int n_expert) {
+    g_skip_ne.store(n_expert >= 1 && n_expert <= kMaxExperts ? n_expert : kMaxExperts, std::memory_order_relaxed);
 }
 
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout) {

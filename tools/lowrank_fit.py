@@ -89,14 +89,27 @@ def read_records(path):
     return out
 
 
-def read_skips(path):
-    """{layer: np.array[512]} from the engine's layer-skips.bin ("LSK1", layers, 512, u32 [layers][512])."""
+def read_skips(path, n_expert):
+    """{layer: np.array[n_expert]} from the engine's layer-skips.bin ("LSK1", layers, experts, u32 [layers][experts]).
+    A file whose expert columns are not the model's (a skip file from another model) is refused."""
     with open(path, "rb") as f:
         magic, nl, ne = struct.unpack("<III", f.read(12))
         if magic != 0x314B534C:
             raise ValueError("not a layer-skips.bin")
+        if ne != n_expert:
+            raise ValueError("%s has %d expert columns, the model has %d experts (a skip file from another model)" % (path, ne, n_expert))
         data = np.frombuffer(f.read(nl * ne * 4), dtype=np.uint32).reshape(nl, ne)
     return {l: data[l].copy() for l in range(nl)}
+
+
+def model_shape(gguf_glob):
+    """(n_expert, n_ff, n_embd) of the model: the expert tensor's shape (gguf-py order: experts, expert FFN rows, hidden columns)."""
+    from gguf import GGUFReader
+    for p in sorted(glob.glob(gguf_glob)):
+        for t in GGUFReader(p, "r").tensors:
+            if t.name == "blk.0.ffn_gate_exps.weight":
+                return int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+    raise ValueError("no blk.0.ffn_gate_exps.weight in %s" % gguf_glob)
 
 
 def pick_experts(counts, have, batch, cover):
@@ -153,14 +166,21 @@ def main(argv=None):
     import trace_reader
     from gguf import GGUFReader, quants
     layers = [int(v) for v in a.layers.split(",")]
-    skips = read_skips(a.skips)
+    # the model's shape: the skip file's columns must be its experts, and this fitter only knows DIMS (Qwen3.8's 640 x 2560 experts)
+    try:
+        n_expert, n_ff, n_embd = model_shape(a.gguf)
+        skips = read_skips(a.skips, n_expert)
+    except ValueError as e:
+        sys.exit("lowrank_fit: %s" % e)
+    if (n_ff, n_embd) != DIMS["gate"]:
+        sys.exit("lowrank_fit: the model's experts are %d x %d; this fitter is for 640 x 2560 (DIMS) only" % (n_ff, n_embd))
     have = {}
     for l, e, r in read_records(a.out):
         have.setdefault(l, set()).add(e)
     plan, cover_after = {}, {}
     budget = a.batch
     for l in layers:
-        chosen, cov = pick_experts(skips.get(l, np.zeros(512, dtype=np.uint32)), have.get(l, set()), budget, a.cover)
+        chosen, cov = pick_experts(skips.get(l, np.zeros(n_expert, dtype=np.uint32)), have.get(l, set()), budget, a.cover)
         plan[l], cover_after[l] = chosen, cov
         budget -= len(chosen)
     todo = [l for l in layers if plan[l]]
