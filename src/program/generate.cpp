@@ -77,6 +77,7 @@
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/batch_read.hpp"
@@ -5201,6 +5202,11 @@ int main(int argc, char** argv) {
     strata::core::set_model_top_k((int) g.n_expert_used);   // the rank bounds (stand-in ranks, tail skip) are the model's: ranks 0..k-1
     strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them (STRATA_LOWRANK=1: one line)
     strata::core::layer_skip_set_experts((int) g.n_expert);   // layer-skips.bin's columns are the model's experts
+#if defined(STRATA_PREFILL_MMQ)
+    if (!strata::prefill::fused::native_set_shape(g.n_embd, g.n_ff))   // the native fused prompt experts: Qwen3.8's shape only
+        std::fprintf(stderr, "strata generate: the native fused prompt experts are for n_embd 2560 / n_ff 640 (Qwen3.8): this model's "
+                             "prompt experts run the MMQ / FP16 path\n");
+#endif
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "strata generate: doorbell_init failed\n");

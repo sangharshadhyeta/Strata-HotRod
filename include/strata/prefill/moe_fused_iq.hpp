@@ -29,6 +29,11 @@ struct NativeGeom {
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
 
+/// The expert shape the native kernels are compiled for (n_embd 2560, n_ff 640: Qwen3.8).  Set once at start-up, before any layer is
+/// planned: false for another shape, and native_supported() then answers false, so every layer keeps MMQ or the FP16 path (experts_native
+/// exits on a row of another width, which a request must never reach).  Returns whether the shape is the compiled one.
+bool native_set_shape(int64_t n_embd, int64_t n_ff);
+
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 

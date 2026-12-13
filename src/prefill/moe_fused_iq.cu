@@ -20,6 +20,7 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include <atomic>
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
 
@@ -1383,7 +1384,15 @@ int pick_ww(int64_t n, int n_expert) {
 
 }  // namespace
 
+static std::atomic<bool> g_native_shape_ok{true};   // native_set_shape: false for a shape the kernels are not compiled for
+bool native_set_shape(int64_t n_embd, int64_t n_ff) {
+    const bool ok = n_embd == GU_ROWS_K && n_ff == D_ROWS_K;
+    g_native_shape_ok.store(ok, std::memory_order_relaxed);
+    return ok;
+}
+
 bool native_supported(int gu_type, int d_type) {
+    if (!g_native_shape_ok.load(std::memory_order_relaxed)) return false;   // another shape: MMQ / FP16 (native_set_shape)
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
