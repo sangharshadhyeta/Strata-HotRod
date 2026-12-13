@@ -38,7 +38,7 @@ public:
 
     /// Device scratch: routed rows [max_t][n_embd], the zero shared row [n_embd], the per-row weights g [max_t].
     float* routed_dev() const { return routed_; }
-    const float* zero_dev() const { return zero_; }
+    float* zero_dev() const { return zero_; }   // read only; the combine wrappers take the shared rows as float*
     const float* g_dev() const { return g_; }
 
     /// Launch arguments for window rows [tb, tb + n): x = the layer's MoE input rows, bo = the combined rows, routed = the routed rows

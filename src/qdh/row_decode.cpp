@@ -86,7 +86,7 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
         return false;
     }
     if (!alloc_zero((void**) &routed_, (size_t) max_t * (size_t) H * sizeof(float), err) ||
-        !alloc_zero((void**) &zero_, (size_t) H * sizeof(float), err) ||
+        !alloc_zero((void**) &zero_, (size_t) max_t * (size_t) H * sizeof(float), err)   /* one zero shared row per window row: the multi-row combines read shared at row t */ ||
         !alloc_zero((void**) &counters_, 2 * sizeof(uint32_t), err) ||
         !alloc_zero((void**) &g_, (size_t) max_t * sizeof(float), err)) {
         release();
