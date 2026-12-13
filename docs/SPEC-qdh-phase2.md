@@ -1,5 +1,12 @@
 # SPEC: QDH phase 2, step 1 - the correspondence study (Qwen4-35B-A3B host, QFN experts)
 
+> **Correction, 14 Dec (after the move to today's code).** This spec was written on an older base. Three of its findings
+> no longer hold, and the parts that depend on them (§2b, the "width fix", next steps 2-3) are superseded:
+> the 35B GGUF **is** on disk (`/home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL/`); the engine **does** load
+> the 35B (shape-driven; 8095 serves it); `STRATA_ROUTER_TRACE` writes rows of the model's own width (2560 for QFN, 2048
+> for the 35B). Both recordings were made with our engine, with no llama.cpp run:
+> `/mnt/nvme/strata-data/qdh/rec/qfn_prompts.rtr2` and `q4_prompts.rtr2`. The alignment and probe method below stands.
+
 Status: plan and tooling, no engine runs yet. Source: the QDH proposal (README in git commit 6d09e2be9 of Strata-q4, Part II §3-5, Part XI Phase 2)
 as refined by the user on 14 Dec: NEITHER model's weights are modified. The host is Qwen4-35B-A3B (arch `qwen4exp`, n_embd 2048, 40 layers,
 256 experts top-8, 4 hyper-connection streams, PLE). Some of its routed picks go to experts of Qwen3.8-Flash-Next (QFN: `qwen4exp`, n_embd 2560,

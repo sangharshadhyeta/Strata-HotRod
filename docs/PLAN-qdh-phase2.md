@@ -12,8 +12,9 @@ Nothing here runs on 8095 without the owner's go.*
 - **Neither model's weights are modified.** Everything learned (the maps between the two models, the mask, the escalation set)
   is a small side file beside the models, versioned and switchable off with one flag.
 - **The goal:** the 35B's speed almost always, QFN's quality where it changes the answer.
-- **The mask decides which experts are not needed**, over the combined pool (the host's experts and the mapped QFN experts),
-  chosen by RCO-style selection and learned by GSQ-style soft gates, from the owner's own traffic only.
+- **The mask decides which experts are not needed**, over the combined pool (the host's experts and the mapped QFN experts).
+  The RCO/GSQ components are already in the engine as its stand-in selection (owner, 14 Dec; reviewed in §3a): Phase 2
+  extends them to the QFN experts instead of adding a second selector. Learned from the owner's own traffic only.
 - Quality is read by hand; any wrong exact answer disqualifies a setting; degeneration and degradation are reported apart.
 
 ## 2. What we already know (measured)
@@ -36,26 +37,33 @@ Nothing here runs on 8095 without the owner's go.*
    training through either model. Used only on pairs that pass the alignment bar.
    *Fallback:* where a lone QFN expert misses its target (it expects context QFN's own attention mixed in), run one or two
    QFN layers with attention over that stretch, only for selected tokens.
-2. **Selection: the mask over the combined pool (RCO + GSQ).** Per host layer the candidates are its 256 experts plus the
-   mapped QFN experts of the paired layer, each with a cost (VRAM slot, RAM, SSD bytes per use, map compute). RCO-style
-   selection keeps the experts that matter for the owner's traffic within the budget, minimising divergence from the
-   reference, and masks the rest; GSQ-style (Gumbel-Softmax) soft gates are fitted layer by layer on recorded
-   (input, router scores, output) and hardened into the mask. The engine's per-layer stand-in budgets (already a
-   "pseudo-RCO") become the constraint side. Output: the mask in the engine's own format plus an escalation set (the QFN
-   experts allowed per layer).
-   *Two references, not one:* the mask over the host's own experts is fitted against the host's exact output (no answer may
-   get worse than the 35B alone); the escalation set is fitted against QFN's full output on the cases where QFN is right
-   and the 35B is not (measured against the 35B alone, a QFN expert could never score as an improvement). Today's engine
-   already ranks experts by measured harm (`STRATA_MASK=learn`: KL from flip re-checks per use, mask-learn-<model>.bin);
-   RCO adds the joint budget solve, GSQ only if the greedy solve misses its bar.
-   *The two papers (read 14 Dec; [qdh-proposals/rco_gsq_paper.md](qdh-proposals/rco_gsq_paper.md)):* **RCO** = Helcig &
-   Alistarh, "Model Compression with Exact Budget Constraints via Riemannian Manifolds", arXiv 2605.00649 - minimises the
-   model's own loss with the cost budget met exactly; expert selection is one of its uses; it warns that per-group proxy
-   objectives fail when groups interact, so the layer-local error must be checked against the whole model's loss before
-   it is trusted. **GSQ** = Dadgarnia et al., "GSQ: Highly-Accurate Low-Precision Scalar Quantization for LLMs via
-   Gumbel-Softmax Sampling", arXiv 2604.18556 - low-bit weight values (Kimi-K2.5 experts at 2 bits); it fits expert
-   precision (fewer bits for rarely used experts, the repack) more than expert choice. The engine comment at
-   expert_source.hpp ~777 that calls 2604.18556 "RCO-GSQ" mislabels it.
+2. **Selection: the engine's own stand-in selection, extended to the QFN experts.** The selection the two papers describe
+   is already in the engine in pieces (§3a, code review 14 Dec). Phase 2 does not add a second selector: a mapped QFN
+   expert becomes one more *candidate* in the rules that exist, with its own cost and its own measured harm.
+   - *Per pick:* the stand-in rule (`route_resident_warp`) already decides "serve this pick exactly, or by something
+     cheaper" from weight x gap against a budget. The QFN expert enters as a third outcome for the picks the rule refuses
+     today (heavy picks, large gap): served by the host's own expert as now, plus the QFN row when the trigger fires.
+   - *Per layer:* the budget each layer gets is already allocated by measured cost (§3a rows 2-4). The same multipliers
+     decide which layers may call QFN at all: escalation is spent where a wrong pick costs most, which is the opposite
+     end of the same table.
+   - *Per expert:* the mask learner's harm table (harm per exposure, per layer and expert) already ranks experts from the
+     user's own traffic. The combined pool is that table with rows added for the mapped QFN experts; the masked set is
+     its low-harm end, the escalation set its high-gain end.
+
+   *Two references, not one:* the mask over the host's own experts is measured against the host's exact output (no answer
+   may get worse than the 35B alone); the escalation set is measured against QFN's full output on the cases where QFN is
+   right and the 35B is not (measured against the 35B alone, a QFN expert could never score as an improvement).
+
+   *What is really new:* (a) the gain side - today every learner measures harm only; a QFN row needs "divergence removed",
+   which needs the QFN reference; (b) the joint solve - today's allocations are per-group shapes (clamped ratios with a
+   mean of 1), not one solve over all layers under one budget; RCO's warning that per-group proxies fail when groups
+   interact applies to them, so the layer-local numbers are checked against whole-model divergence before they are
+   trusted; (c) soft gates (GSQ-style) only if the greedy fill from the harm table misses its bar.
+
+   *The two papers ([qdh-proposals/rco_gsq_paper.md](qdh-proposals/rco_gsq_paper.md)):* **RCO** = Helcig & Alistarh,
+   arXiv 2605.00649 (exact-budget compression on the model's own loss; expert selection is one use). **GSQ** = Dadgarnia
+   et al., arXiv 2604.18556 (Gumbel-Softmax low-bit quantisation; it fits expert *precision* more than expert choice).
+   QFN's own files are GSQ-RCO quantised. The engine comment at expert_source.hpp ~777 cites 2604.18556 as "RCO-GSQ".
 3. **When QFN is used (the trigger).** First trigger: per pick, from the engine's existing risk score (router weight ×
    score gap), computed on the GPU inside the decode window; the threshold learned from held-out flips (90% bounds). Later:
    per token (uncertain next token) and per request (requested depth - not yet wired to the engine).
@@ -64,6 +72,38 @@ Nothing here runs on 8095 without the owner's go.*
    predicted a few layers ahead and read ahead - a read that has not landed gets weight 0, a window never waits; no host call
    inside a window; ~70% of the path reuses existing code, ~1,500 new lines.
 
+## 3a. What the engine already has (code review, 14 Dec)
+
+Read in `src/core/expert_source.cpp`, `src/kernels/cuda/native_router.cu`, `src/core/verify.cpp`,
+`include/strata/core/subfit_learn.hpp`, `tools/layer_table.py`; the last column is from the serving log of build 57 on 8095.
+
+| # | Piece | What it does | RCO/GSQ part it covers | State on Qwen4 serving |
+| --- | --- | --- | --- | --- |
+| 1 | Stand-in rule (`route_resident_warp`) | per pick: best resident expert not already picked; taken when weight x gap <= budget (ranks 3-7); heavy picks (weight >= 0.099) stay exact | the per-item decision under a cost bound | **on** (budget 0.100, fixed: re-check off) |
+| 2 | Live layer thresholds (`layer_live_refresh`) | per layer: histogram of missed picks' router weights; threshold shape ~ 1 / mean weight of the weakest 10%; scale solved by bisection so the total skip count equals the target share | budget allocation across layers at an exact total (the count is exact; the objective is a weight proxy) | **on** (50% share, layer-live.bin) |
+| 3 | Sensitivity table (`STRATA_LAYER_SENS`, `tools/layer_table.py`) | per layer: block-output change when 10% of picks are dropped, measured offline from a router trace and the real expert outputs; multiplier ~ 1/sensitivity, clamped 0.25-4 | the measured objective for row 2 (replaces the weight proxy) | off (no table made for Qwen4) |
+| 4 | Layer learning (`STRATA_LAYER_LEARN`) + `layer_budget_shape` | per layer: w^2 x \|e\|^2 of each missed pick the CPU computes anyway; stand-in budget multiplier ~ 1/sqrt(cost), 0.25-2 | measured per-layer cost feeding the stand-in budget | off (opt-in); `STRATA_LAYER_SUB` off |
+| 5 | Slot share / layout weights | VRAM slots per layer follow each layer's share of non-skippable misses | the cost side: where residency is spent | on |
+| 6 | Budget search (`STRATA_ROUTE_BUDGET_AUTO`) | paired A/B on live traffic of budget b vs b x s, quality veto from flips, per-request brake, per size class | the budget level itself, from the model's own divergence | off (needs the flip re-check, which slows decode) |
+| 7 | Mask learner (`STRATA_MASK=learn`) | per (layer, expert): harm = KL of exact vs first pass, shared over the row's replaced picks, per exposure; the lowest-harm of the least-used are masked; share p and depth g tested like row 6 | selection of the experts that are not required, on the whole model's loss | off (needs the re-check); a fixed 5% least-used mask is on, and its profile is the empty one in the serving config |
+| 8 | Stand-in learner / subfit | per (missing, stand-in) pair: scale c and a rank-16 correction B A x fitted live with a held-out gate (gain >= 0.20); fallback ladder pair -> expert -> layer | the *map* between two experts' outputs - the form Phase 2 needs between a host expert and a QFN expert | off (needs the re-check) |
+| 9 | Low-rank copies (`STRATA_LOWRANK`) | a skipped expert served by a low-rank copy | a cheaper precision tier for cold experts (the GSQ direction) | refuses cleanly on Qwen4 |
+
+Three consequences for Phase 2:
+
+- **The harm signal exists but is switched off in serving.** Every learner that measures the whole model's divergence
+  (rows 6-8) rides on the flip re-check, and the re-check costs decode speed (10-15% measured on the small setup). The
+  pieces that are on (rows 1, 2, 5) use router weights only. So the first selection work is not new maths: it is getting
+  a divergence signal at no serving cost - offline from the recordings (step 4), or in idle time as the shadow queue
+  already does for the stand-in learner.
+- **The pair fit (row 8) is the Phase 2 map in miniature.** Its learner, held-out gate, fallback ladder and apply kernel
+  are reused for (host expert, QFN expert) pairs: the input map adds the 2048 -> 2560 projection in front, the output
+  correction is the same B A x form. `tools/qdh/align.py` fits the shared part offline; the engine side is an extension
+  of subfit, not a new mechanism.
+- **Row 2's solve is the only exact-budget solve in the tree, and its objective is a proxy.** Row 3 is the measured
+  objective and has never been built for Qwen4. Making the table for both models from the recordings already taken is
+  cheap, may improve today's serving on its own, and gives the per-layer numbers the escalation budget needs.
+
 ## 4. Steps, each with a stop/go bar
 
 | # | Step | Needs | Go when |
@@ -71,7 +111,9 @@ Nothing here runs on 8095 without the owner's go.*
 | 1 | **Correspondence:** record both models' MoE inputs on the same ~16K tokens (`STRATA_ROUTER_TRACE` + prefill records, our engine, one run per model), fit the maps (`tools/qdh/align.py`) | 2 engine runs (~4 GB + ~2.6 GB) | held-out R² both ways above the bar on enough layer pairs (proposed 0.5; null < 0.05) |
 | 2 | **Offline expert probe** (`tools/qdh/expert_probe.py`): mapped host input → QFN expert(s) → mapped back, vs the host's own MoE output; also with QFN's real input, to measure what the input map loses | step 1 | cosine and relative error clearly better than "no expert" (proposed top-1 cos ≥ 0.8) |
 | 3 | **Expert registry** (schema of QDH_COMPONENTS §4.1): both models' experts, roles host/donor, lifecycle states, deltas, stand-in pairs | — | self-tests pass |
-| 4 | **Selection on one layer** (RCO + GSQ, offline) from router traces and cold-expert samples (capture E) | capture E run | the mask + escalation set beat the host alone on the layer's reconstruction at equal budget |
+| 4a | **Layer table for both models** (`tools/layer_table.py` on the two recordings; row 3 of §3a) | recordings (done) | tables written; the per-layer order agrees with the live thresholds' at least at the extremes |
+| 4b | **Harm table offline:** per (layer, expert) harm from the recordings and cold-expert samples (capture E), in the mask learner's own format, so `STRATA_MASK=learn` starts from it without the re-check | capture E run | masked set from the table: answers exact on the check prompts, speed not lower |
+| 4c | **QFN rows in the table:** gain of each mapped QFN expert against the QFN reference, on one layer pair; greedy fill under one budget, checked against whole-model divergence | steps 1-2 | the escalation set lowers divergence from QFN on held-out tokens at equal cost |
 | 5 | **Engine milestone:** one layer pair, one fixed QFN expert, fixed map | build | weight 0 = bit-identical to the host alone; matches the offline reference; graphs replay; answers exact |
 | 6 | **Trigger** (per pick) on the milestone path | step 5 | escalation share and speed within budget; flips caught |
 | 7 | **Evaluation:** a panel where QFN beats the 35B (found by running both, kept on a held-out half); host alone vs QFN alone vs hybrid; drift probe vs the host; canary | steps 5-6 | answers changed wrong→right, none right→wrong; speed within the agreed loss |
@@ -81,7 +123,9 @@ Numeric bars marked "proposed" are set with the owner before the first run.
 ## 5. Branches and state
 
 - `living-model` — this plan, the README, the capture server side.
-- `qdh-phase2` (now on today's code) — SPEC-qdh-phase2.md, align.py, expert_probe.py (self-tests pass).
+- `qdh-phase2-q4` (today's code, pushed as `living-model`) — SPEC-qdh-phase2.md, align.py, expert_probe.py (self-tests pass).
+- Step 1 recordings (done 14 Dec, our engine, both models): `/mnt/nvme/strata-data/qdh/rec/qfn_prompts.rtr2` (17,619
+  prompt tokens, rows 2560 wide) and `q4_prompts.rtr2` (17,384 tokens, rows 2048 wide); stand-ins, mask and learners off.
 - `capture-e` — cold-expert samples (input, output; stand-in id being added): feeds step 4. Engine test leg pending.
 - `capture-d` — router samples (top-32 scores): parked for the trigger and later phases.
 

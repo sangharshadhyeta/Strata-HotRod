@@ -27,7 +27,9 @@
 - **Neither model's weights are modified.** The maps between the two models' spaces, the layer pairing, the mask and the
   escalation set are small learned side files, versioned and switchable off with one flag.
 - **The mask selects the experts that are not required** over the combined pool (the 35B's experts and the mapped QFN
-  experts), with RCO-style selection (§11) and GSQ-style soft gates (§10), learned from the user's own traffic.
+  experts). The RCO (§11) and GSQ (§10) components already exist in the engine as its stand-in selection - the per-pick
+  weight x gap rule, the per-layer budget allocation, the harm-ranked mask learner and the per-pair output fit - and
+  Phase 2 extends those to the QFN experts rather than adding a second selector. Learned from the user's own traffic.
 - Where v0.5 below says "host" for QFN and "donor" for the 35B, read the roles of this revision. Phase 2 (§37) is
   replaced; the plan and its stop/go bars are in [docs/PLAN-qdh-phase2.md](docs/PLAN-qdh-phase2.md).
 
