@@ -26,6 +26,7 @@ numpy only, CPU.  Run with:  /home/Projects/Strata/.venv/bin/python tools/qdh/al
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -35,6 +36,8 @@ import time
 from collections import Counter, defaultdict
 
 import numpy as np
+
+print = functools.partial(print, flush=True)   # progress is read from a log file while it runs
 
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
 KEY = 1 << 24          # pos < 16M: key = request * KEY + pos
@@ -274,9 +277,15 @@ def fit_pair(X_tr, Y_tr, X_val, Y_val, X_te, Y_te, Y_tr_null=None) -> dict:
 
 def pca_basis(X: np.ndarray, p: int):
     mu = X.mean(0)
-    _, _, Vt = np.linalg.svd(X - mu, full_matrices=False)
-    p = min(p, Vt.shape[0])
-    return mu, Vt[:p].T
+    Xc = (X - mu).astype(np.float64)
+    if Xc.shape[0] >= Xc.shape[1]:      # the top directions from the d x d covariance (one symmetric eigen-solve; a full SVD of
+        w, V = np.linalg.eigh(Xc.T @ Xc)   # 4000 x 2560 per layer took most of the first real run)
+        V = V[:, ::-1]
+    else:
+        _, _, Vt = np.linalg.svd(Xc, full_matrices=False)
+        V = Vt.T
+    p = min(p, V.shape[1])
+    return mu, V[:, :p].astype(np.float32)
 
 
 def coarse_scan(Xa_list, Xb_list, tr_mask, te_mask, p: int, rng) -> np.ndarray:
