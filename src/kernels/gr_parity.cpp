@@ -275,10 +275,13 @@ int scalar_activation_contract() {
     return bad;
 }
 
+// The multi-token read against single-token calls, for the instance selected by fused_gr_select(N, 4, LR): N and LR are
+// that instance's geometry (2560/320 Qwen3.8, 2048/256 Qwen4), the weights are its (N, LR) buffers.
+template <int N, int LR>
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int HC = 4, D = N * HC, T = kFusedGrMaxT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -811,10 +814,48 @@ int main(int argc, char** argv) {
                         activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        bad += fused_multi_lds_parity<2560, 320>(dN, dD, dU, dJ, eps);
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
+    }
+
+    // ---- Qwen4-35B-A3B's instance (n_embd 2048, hc 4, hc_lr 256; LR 256 has no up75 tail). The multi-token read with
+    // STRATA_GR_UP75 as the environment sets it is compared bit for bit with single-token calls: run once with
+    // STRATA_GR_UP75=0 (gr_up_multi_kernel) and once with STRATA_GR_UP75=1 (gr_up75_kernel), both must pass.
+    {
+        const long long qn = 2048, qhc = 4, qlr = 256, qdim = qhc * qn;
+        std::mt19937 qrng(0x4b1d);
+        std::normal_distribution<float> qg(0.0f, 1.0f);
+        std::vector<float> qnorm((size_t) qdim), qdown((size_t) (qlr * qdim)), qup((size_t) (qdim * qlr)), qinj((size_t) (qhc * qdim));
+        for (auto& x : qnorm) x = 1.0f + 0.1f * qg(qrng);
+        for (auto& x : qdown) x = to_bf16(0.2f * qg(qrng));
+        for (auto& x : qup) x = to_bf16(0.2f * qg(qrng));
+        for (auto& x : qinj) x = to_bf16(0.05f * qg(qrng));
+        std::vector<uint16_t> qd(qdown.size()), qu(qup.size()), qi(qinj.size());
+        for (size_t i = 0; i < qdown.size(); ++i) qd[i] = bf16_bits(qdown[i]);
+        for (size_t i = 0; i < qup.size(); ++i) qu[i] = bf16_bits(qup[i]);
+        for (size_t i = 0; i < qinj.size(); ++i) qi[i] = bf16_bits(qinj[i]);
+
+        float* dN = nullptr;
+        uint16_t *dD = nullptr, *dU = nullptr, *dJ = nullptr;
+        check(cudaMalloc(&dN, qnorm.size() * 4), "q4 norm");
+        check(cudaMalloc(&dD, qd.size() * 2), "q4 down");
+        check(cudaMalloc(&dU, qu.size() * 2), "q4 up");
+        check(cudaMalloc(&dJ, qi.size() * 2), "q4 inject");
+        check(cudaMemcpy(dN, qnorm.data(), qnorm.size() * 4, cudaMemcpyHostToDevice), "q4 copy norm");
+        check(cudaMemcpy(dD, qd.data(), qd.size() * 2, cudaMemcpyHostToDevice), "q4 copy down");
+        check(cudaMemcpy(dU, qu.data(), qu.size() * 2, cudaMemcpyHostToDevice), "q4 copy up");
+        check(cudaMemcpy(dJ, qi.data(), qi.size() * 2, cudaMemcpyHostToDevice), "q4 copy inject");
+
+        strata::kernels::fused_gr_select(static_cast<int>(qn), 4, static_cast<int>(qlr));
+        const int q4_bad = fused_multi_lds_parity<2048, 256>(dN, dD, dU, dJ, eps);
+        std::printf("\n  fused GR multi, Qwen4 instance 2048/4/256 (STRATA_GR_UP75=%s): %s\n",
+                    std::getenv("STRATA_GR_UP75") ? std::getenv("STRATA_GR_UP75") : "default",
+                    q4_bad == 0 ? "pass" : "*** FAIL ***");
+        bad += q4_bad;
+        strata::kernels::fused_gr_select(2560, 4, 320);   // back to the Qwen3.8 instance for what follows
+        cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ);
     }
 
     bad += scalar_activation_contract();
