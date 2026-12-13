@@ -65,6 +65,30 @@ const Case CASES[] = {
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
 
+// `--qwen4`: the Qwen4-35B-A3B (UD-Q4_K_XL) shapes and types, one case per (role, type, n_in, n_out) that a decode
+// window's native_mmvq calls see.  Dense rows are Q8_0 in the GGUF (the pack keeps them Q8_0); the routed experts go
+// through the grouped kernels, their per-expert gemv shapes are listed too.  n_in 512 is the expert ff width (2
+// blocks of 256, 16 of 32).  Ordering in the GGUF is [n_in, n_out] (ne0 = n_in).
+const Case QWEN4_CASES[] = {
+    {"attn_q Q8_0", 8, 2048, 8192, 32, 34, {0, -1}},       // blk.N.attn_q (gated: 16 heads * 256 * 2)
+    {"attn_k Q8_0", 8, 2048, 512, 32, 34, {0, -1}},        // 2 kv heads * 256
+    {"attn_v Q8_0", 8, 2048, 512, 32, 34, {0, -1}},
+    {"attn_o Q8_0", 8, 4096, 2048, 32, 34, {0, -1}},       // 16 heads * 256 -> n_embd
+    {"qkv_gate Q8_0", 8, 2048, 12288, 32, 34, {0, -1}},    // GDN blocks (attn_qkv_gate)
+    {"ssm_out Q8_0", 8, 4096, 2048, 32, 34, {0, -1}},      // GDN out (32 v-heads * 128)
+    {"shexp gate Q8_0", 8, 2048, 512, 32, 34, {0, -1}},
+    {"shexp up Q8_0", 8, 2048, 512, 32, 34, {0, -1}},
+    {"shexp down Q8_0", 8, 512, 2048, 32, 34, {0, -1}},    // n_in = ff 512
+    {"exp gate Q4_K", 12, 2048, 512, 256, 144, {0, 2}},    // blk 0-23 (per expert)
+    {"exp gate Q5_K", 13, 2048, 512, 256, 176, {0, 2}},    // blk 24-39
+    {"exp up Q4_K", 12, 2048, 512, 256, 144, {0, 2}},
+    {"exp up Q5_K", 13, 2048, 512, 256, 176, {0, 2}},
+    {"exp down Q5_K", 13, 512, 2048, 256, 176, {0, 2}},    // blk 0-15, n_in 512
+    {"exp down Q6_K", 14, 512, 2048, 256, 210, {208, -1}}, // blk 16-39, n_in 512
+};
+const Case* g_cases = CASES;
+std::size_t g_ncases = sizeof(CASES) / sizeof(CASES[0]);
+
 // a normal fp16 in +-[2^-10, 2^-5): exponent field 5..9 (bias 15), any mantissa, either sign
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
@@ -72,7 +96,7 @@ uint16_t sane_half(std::mt19937& rng) {
 }
 
 // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
+const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 7, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(cudaError_t e, const char* what) {
@@ -81,10 +105,14 @@ bool ck(cudaError_t e, const char* what) {
     return false;
 }
 
+// the largest |multi - single| over the finite outputs of the last compare() call
+double g_maxabs = 0.0;
+
 // Returns the number of outputs that differ bit for bit; counts the non-finite outputs and the differences on
 // outputs that are finite in both paths.
 long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran) {
     ran = false;
+    g_maxabs = 0.0;
     if (!strata::kernels::native_mmvq_supported(c.type)) return -1;
 
     const std::size_t wbytes = strata::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
@@ -158,6 +186,7 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
         std::memcpy(&fb, &b[i], 4);
         const bool both_finite = std::isfinite(fa) && std::isfinite(fb);
         if (!both_finite) ++nonfinite;
+        else if (std::fabs(fa - fb) > g_maxabs) g_maxabs = std::fabs(fa - fb);
         if (a[i] != b[i]) {
             ++diff;
             if (both_finite) ++diff_finite;
@@ -174,6 +203,14 @@ struct Totals {
     int powerless_cases = 0;   // cases where the control found no difference at any T > COINCIDE_MAX_T
 };
 
+// the cases this run covers: CASES, or QWEN4_CASES with --qwen4
+struct CaseRange {
+    const Case* b;
+    const Case* e;
+    const Case* begin() const { return b; }
+    const Case* end() const { return e; }
+};
+
 int sweep(bool exact, cudaStream_t s, Totals& t) {
     strata::kernels::native_mmvq_set_multi_exact(exact);
     if (strata::kernels::native_mmvq_multi_exact() != exact) {
@@ -181,9 +218,10 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
         return 1;
     }
     std::printf("\n=== multi_exact %s ===\n", exact ? "ON (the default)" : "off (negative control)");
-    std::printf("%-12s %3s %10s %10s %14s %10s\n", "type", "T", "outputs", "bits diff", "finite diff", "nonfinite");
+    std::printf("%-24s %3s %10s %10s %14s %10s %12s  %s\n", "kernel/type/shape", "T", "outputs", "bits diff", "finite diff",
+                "nonfinite", "max abs diff", "verdict");
     int bad = 0;
-    for (const Case& c : CASES) {
+    for (const Case& c : CaseRange{g_cases, g_cases + g_ncases}) {
         long long case_wide = 0;
         for (int T : WIDTHS) {
             long long nf = 0, dfin = 0;
@@ -200,7 +238,7 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
             if (exact) verdict = diff == 0 ? "ok" : "FAIL";
             else if (dfin > 0) verdict = "control sees it";
             else verdict = T <= COINCIDE_MAX_T ? "layouts coincide here (NW = 4)" : "no power at this T";
-            std::printf("%-12s %3d %10lld %10lld %14lld %10lld  %s\n", c.name, T, n, diff, dfin, nf, verdict);
+            std::printf("%-24s %3d %10lld %10lld %14lld %10lld %12.3g  %s\n", c.name, T, n, diff, dfin, nf, g_maxabs, verdict);
             if (exact && diff != 0) ++bad;
         }
         if (!exact && case_wide == 0) ++t.powerless_cases;
@@ -210,7 +248,13 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // --qwen4: the Qwen4-35B-A3B shapes and types (QWEN4_CASES) instead of the Qwen3.8 ones
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--qwen4") {
+            g_cases = QWEN4_CASES;
+            g_ncases = sizeof(QWEN4_CASES) / sizeof(QWEN4_CASES[0]);
+        }
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream create")) return 1;
 

@@ -335,6 +335,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(split_rules_test PRIVATE include)
   add_test(NAME split_rules_test COMMAND split_rules_test)
 
+  # the automatic VRAM reserve's arithmetic (terms, margin, nearest-context seed): header-only rule, no GPU
+  add_executable(vram_reserve_test tests/program/vram_reserve_test.cpp)
+  target_include_directories(vram_reserve_test PRIVATE include)
+  add_test(NAME vram_reserve_test COMMAND vram_reserve_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
@@ -1012,6 +1017,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME mmvq_multi_parity_cuda_layout COMMAND mmvq_multi_parity)
       set_tests_properties(mmvq_multi_parity_cuda_layout PROPERTIES ENVIRONMENT "STRATA_MMVQ_WAVE=0")
     endif()
+    # Qwen4-35B-A3B (UD-Q4_K_XL) shapes and types: `mmvq_multi_parity --qwen4` (Q8_0 dense, Q4_K/Q5_K/Q6_K expert
+    # shapes incl. n_in 512).  The IL path (ncols 2..4) is the default table; its off arm is run by hand (see the report)
+    add_test(NAME mmvq_multi_parity_qwen4 COMMAND mmvq_multi_parity --qwen4)
   endif()
   if(STRATA_ENABLE_CUDA)
     # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
@@ -1227,6 +1235,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(native_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_multi_parity COMMAND native_multi_parity)
+  # native_router_topk's route_topk<256, 8> against the generic router_top10 on the same logits (ids exact, weights 1e-5
+  # relative), with the 512 x 10 QFN path as the baseline: the 256/8 id mismatches may not exceed the baseline's
+  if(STRATA_ENABLE_CUDA)
+    add_executable(router_topk_parity src/kernels/router_topk_parity.cpp)
+    target_include_directories(router_topk_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(router_topk_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME router_topk_parity COMMAND router_topk_parity)
+  endif()
   # #783 PR-d: the batched K/V append (INT8, Q4_0, the hybrid fold) against the per-cell appends, memcmp
   add_executable(kv_steps_parity src/kernels/kv_steps_parity.cpp)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1242,6 +1258,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_multi_parity COMMAND gr_multi_parity)
+  add_test(NAME gr_multi_parity_qwen4 COMMAND gr_multi_parity --qwen4)
+  # Qwen4-35B-A3B shapes (BF16 projections, router top-8 over 256, the K = 8 combine) against their single-row calls
+  add_executable(qwen4_multi_parity EXCLUDE_FROM_ALL src/kernels/qwen4_multi_parity.cpp)
+  target_include_directories(qwen4_multi_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_multi_parity COMMAND qwen4_multi_parity)
+  add_test(NAME qwen4_multi_parity_mmvf_rows COMMAND qwen4_multi_parity)
+  set_tests_properties(qwen4_multi_parity_mmvf_rows PROPERTIES ENVIRONMENT "STRATA_MMVF_ROWS=1")
+  # Qwen4 routed-expert window (native_expert_grouped over T tokens, Q4_K/Q5_K/Q6_K, hit/miss with mapped miss blobs,
+  # the combines) against each token run alone (GPU, synthetic, no model)
+  add_executable(qwen4_expert_grouped_parity EXCLUDE_FROM_ALL src/kernels/qwen4_expert_grouped_parity.cpp)
+  target_include_directories(qwen4_expert_grouped_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_expert_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_expert_grouped_parity COMMAND qwen4_expert_grouped_parity)
+  # Qwen4 attention window: norm+rope, the T-row KV append, block scores, top-k and decode attention (int8 and fp16 KV,
+  # L around the block and selection boundaries) against the rows appended and attended one at a time (GPU, synthetic)
+  add_executable(qwen4_attn_window_parity EXCLUDE_FROM_ALL src/kernels/qwen4_attn_window_parity.cpp)
+  target_include_directories(qwen4_attn_window_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qwen4_attn_window_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qwen4_attn_window_parity COMMAND qwen4_attn_window_parity)
   # STRATA_HC_PERSIST=1: the persistent hyper-connection read against the default multi read (bounded, two runs bitwise),
   # and with the variable unset it never runs (a skip where the card cannot hold its 80 blocks, and on CUDA)
   add_executable(hc_persist_parity src/kernels/hc_persist_parity.cpp)

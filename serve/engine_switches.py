@@ -182,31 +182,9 @@ ROWS = [
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
     ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
-     "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
-     "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
-     "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
-     "when the re-check gate is off, moved live by the gate's rule 5 when it is on; STRATA_RECHECK_P_HI sets the start). The rule is armed from "
-     "the start by that threshold, but it stops nothing until shadow windows validate it: until then every confident window is a shadow, which runs the stop path "
-     "for real (the same window stopped after pass 1, coda and head included), keeps the tokens that window emitted, rewinds the probe's indexer state, then runs "
-     "every pass, and every other window runs every pass. A cut validates when its held-out confident shadow samples show that the stop's ROW 0 is the full "
-     "window's ROW 0 in at least 1 - the risk of the cases (the same one-sided 90% bound as the other learners); a validated cut is withdrawn (every window runs "
-     "every pass, one log line) when that stops holding, and validated again when it recovers. A window with no drafter probability (one "
-     "token, a suffix or chain draft, the first window) and the re-check's own windows (control, exact successor, audit, held rows) always run "
-     "every pass. Until every cut is validated each confident window is a shadow; afterwards one window in 1 / risk or fewer when the probes are dear, the exit "
-     "report prints the probe cost against the saving, and the best learned threshold for comparison; neither decides anything. It is "
-     "used with the single stage only (not with a layer split, a batch, LoopCD, the PCIe balance or the later-pass "
-     "device plan: one log line names the blocker and every window then runs every pass). It works with the look-ahead learner: a "
-     "window that stops early trains the learner nothing (its later visits did not run), and the learner's report counts those "
-     "windows apart. The log reports the fire rate. "
-     "token only learns and logs the same rule per row: a row cannot skip a pass inside a window because the GDN recurrence of the later "
-     "rows reads it (docs/OWN_MODE_LEARNER.md 9.13). It applies to the prompt read as well as to decode: measure prints, per prompt read, the "
-     "per-row change deciles of each pass (labelled prefill); on makes one decision per segment of a layer-major read (per chunk of a "
-     "chunk-major one) from the (1 - risk) quantile of the segment's row changes, against a threshold learned from the prompt reads' own "
-     "samples (never decode's), with the same held-out check, 16 units before it arms and shadow segments that run pass 2 anyway. A segment "
-     "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
-     "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
-     "when a loop adapter is loaded.",
+     "A confident decode window can stop after one pass instead of running every pass of the loop. "
+     "Off (the default) runs every pass; measure only records how big the later passes' change is and changes no output; "
+     "on skips passes, but only after shadow windows have validated the rule.",
      words("measure", "on", "token")),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
      "The MORE button of the per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
@@ -253,6 +231,62 @@ ROWS = [
      num(0, True)),
     ("--prompt-cache-every", "Checkpoint spacing (tokens)", "number", 16384.0, "New prompt tokens between extra checkpoints.",
      num(1, True)),
+    # debug (diagnostic only, default off): the drafter corruption A/B on Qwen4 with --mtp
+    ("STRATA_NO_QB", "Debug: per-row attention projections", "toggle", False,
+     "Debug only. On: a verify window projects, norms and rotates its attention queries, keys and indexer queries one row at a time "
+     "again instead of all rows in one launch (STRATA_NO_QB=1). Off (default): one launch for the window.", env_on_off()),
+    ("STRATA_NO_QB_IDXK", "Debug: per-row indexer key projection", "toggle", False,
+     "Debug only. On: a verify window projects the indexer's keys one row at a time again (STRATA_NO_QB_IDXK=1). Off (default): one launch.",
+     env_on_off()),
+    ("STRATA_NO_QB_IDXQ", "Debug: per-row indexer query", "toggle", False,
+     "Debug only. On: a verify window projects, norms and rotates the indexer's queries one row at a time again (STRATA_NO_QB_IDXQ=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_Q", "Debug: per-row attention query", "toggle", False,
+     "Debug only. On: a verify window splits, norms and rotates the attention queries one row at a time again (STRATA_NO_QB_Q=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_K", "Debug: per-row key norm-rope", "toggle", False,
+     "Debug only. On: a verify window norms and rotates the attention keys one row at a time again (STRATA_NO_QB_K=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_GATE", "Debug: per-row attention gate", "toggle", False,
+     "Debug only. On: a verify window applies the attention output gate one row at a time again (STRATA_NO_QB_GATE=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_DBG_SUMS", "Debug: per-layer row checksums", "toggle", False,
+     "Debug only. On: after each verify window one line of 64-bit checksums per layer, stage and row is appended to the file "
+     "named by STRATA_DBG_SUMS_FILE (STRATA_DBG_SUMS=1), to find the first layer where two runs differ. Off (default): nothing is "
+     "recorded and no launch is added.", env_on_off()),
+    ("STRATA_VERIFY_HOST_SYNC", "Debug: wait before staging a window", "toggle", False,
+     "Debug only. 1: the verify engine waits for all earlier GPU work before it overwrites a window's host inputs "
+     "(STRATA_VERIFY_HOST_SYNC=1). 2: it only counts, per staging place, how often the window stream was still busy (printed "
+     "every 100 windows). Off (default): neither.", env_on_off()),
+    ("STRATA_ALWAYS_PUBLISH", "Debug: always publish expert input", "toggle", False,
+     "Debug only. On: every layer of a verify window hands its input rows to the host expert workers whatever the device's "
+     "residency table says (STRATA_ALWAYS_PUBLISH=1), so a row the host computes can never read a stale input. Off (default): "
+     "the rows are handed over only when the device sees a missing expert.", env_on_off()),
+    ("STRATA_ACCEPT_CAP", "Debug: cap accepted drafts per window", "number", None,
+     "Debug only. STRATA_ACCEPT_CAP=N: a decode window still verifies all its draft rows but keeps at most N of the drafts it "
+     "could accept, so tokens never arrive in bursts; the rows after are decided again by the next window. Unset (default): all "
+     "accepted drafts are kept.", num(0, True)),
+    ("STRATA_HOST_ZERO_HITS", "Debug: host zeroes GPU expert rows", "toggle", False,
+     "Debug only. On: in a batched verify window the host zeroes the rows of experts the GPU computes, as it does without "
+     "batching, instead of leaving that to the GPU's row copy. Off (default): the GPU's copy zeroes them.", env_on_off()),
+    ("STRATA_NO_SH_BATCH", "Debug: per-row shared expert gate", "toggle", False,
+     "Debug only. On: a verify window runs the shared expert's gate and its input conversion one row at a time, as without "
+     "batching. Off (default): one launch for the window's rows.", env_on_off()),
+    ("STRATA_NO_COMBINE_MULTI", "Debug: per-row expert combine", "toggle", False,
+     "Debug only. On: a verify window combines the experts' outputs one row at a time again instead of in one launch "
+     "(STRATA_NO_COMBINE_MULTI=1). Off (default): one launch for the window.", env_on_off()),
+    ("STRATA_NO_COPY_ROWS", "Debug: whole-window copy of CPU rows", "toggle", False,
+     "Debug only. On: a verify window copies the whole block of CPU-computed expert rows again instead of only the rows the CPU made "
+     "(STRATA_NO_COPY_ROWS=1). Off (default): only the CPU's rows cross PCIe.", env_on_off()),
+    ("STRATA_VEC4_K8", "Debug: K=8 generic combine", "toggle", False,
+     "Debug only. On: the K=8 expert combine uses the generic kernel again instead of the vec4 one (STRATA_VEC4_K8=0). "
+     "Off (default): the vec4 combine for K=8.", env_on_off(on="0", off="1")),
+    ("STRATA_MTP_SYNC", "Debug: drafter ordered with the trunk", "toggle", False,
+     "Debug only. On: the drafter waits for the device at each entry that touches the main model's buffers, and its window "
+     "copies finish before returning (STRATA_MTP_SYNC=1). Off (default): no extra waits.", env_on_off()),
+    ("STRATA_MTP_ISOLATE", "Debug: drafter's own window buffer", "toggle", False,
+     "Debug only. On: the drafter writes its window rows to its own buffer, not the main model's residuals (STRATA_MTP_ISOLATE=1). "
+     "Off (default): the drafter uses the main model's buffer.", env_on_off()),
 ]
 
 
@@ -264,6 +298,7 @@ TOPIC_STARTS = {
     "STRATA_MASK": "learning",
     "STRATA_FRAGILE_RECHECK": "quality",
     "--prompt-cache": "serving",
+    "STRATA_VEC4_K8": "debug",
 }
 
 

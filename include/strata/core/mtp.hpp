@@ -23,6 +23,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/iq_kernels.hpp"   // NativeExpertLayout: a native (ggml-type) expert blob, the trunk's layout
 
 #include <cuda_runtime.h>
 
@@ -83,7 +84,8 @@ public:
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
-    void set_window_R(const float* window_R) { window_R_ = window_R; }
+    // STRATA_MTP_ISOLATE=1: the trunk's buffer is kept as trunk_R_ and the drafter's window stays its own (win_priv_)
+    void set_window_R(const float* window_R) { trunk_R_ = window_R; if (!isolate_) window_R_ = window_R; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
@@ -224,7 +226,17 @@ private:
     const WeightTable* wt_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
+    // STRATA_MTP_ISOLATE=1 (debug): win_priv_ is the drafter's own window (max_t_ rows, carved in the arena at load);
+    // trunk_R_ is the trunk's window; staged_: draft_first wrote this round's rows into win_priv_
+    float* win_priv_ = nullptr;
+    const float* trunk_R_ = nullptr;
+    bool isolate_ = false, staged_ = false;
+    bool stage_private_R(int T, std::string& err);   ///< isolate: this round's rows into win_priv_
     int max_t_ = 0;
+    int64_t ne_ = 512;   ///< the drafter's routed experts (its experts.txt; 512 for QFN's Q2_0 pack)
+    uint64_t blob_ = 0;  ///< bytes of one routed expert in experts.bin (set by load)
+    bool native_ = false;                             ///< the experts are a native ggml-type blob (experts.txt): the trunk's grouped kernel
+    strata::kernels::NativeExpertLayout native_L_{};  ///< that blob's layout (native_expert_layout), when native_
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;

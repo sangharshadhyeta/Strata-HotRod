@@ -125,6 +125,14 @@ struct UploadPacker;
 /// size (the key includes it) otherwise fails every request the same way, because the start-up learner never sees this capture.
 void set_graph_oom_hook(std::function<void()> hook);
 
+/// The window graph captures of this run and the free VRAM they took (the sum of the drops in cudaMemGetInfo across each capture):
+/// the reserve's per-window term (vram-reserve.json, "<key> wincost").  captures = 0: not measured yet.
+struct WindowCaptureStats {
+    uint64_t captures = 0;
+    uint64_t drop_bytes = 0;
+};
+WindowCaptureStats window_capture_stats();
+
 class Verifier {
 public:
     Verifier() = default;
@@ -1043,6 +1051,8 @@ private:
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    unsigned long long* h_dbg_ = nullptr; unsigned long long* m_dbg_ = nullptr;   // STRATA_DBG_SUMS: [layer][stage][row] checksums
+    int dbg_T_ = 0; int64_t dbg_pos0_ = 0;
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k

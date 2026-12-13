@@ -151,8 +151,17 @@
             </svg>
             <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
           </div>
-          <div class="bar-row"><span>Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
-          <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
+          <div class="bar-row"><span>VRAM</span><span class="muted" id="vram-text">&ndash;</span></div>
+          <div class="vram-stack" id="vram-stack" role="img" aria-label="VRAM by use">
+            <div class="vram-stack__seg vram-stack__seg--cache" id="vram-seg-cache" style="width:0%"></div>
+            <div class="vram-stack__seg vram-stack__seg--rest" id="vram-seg-rest" style="width:0%"></div>
+            <div class="vram-stack__seg vram-stack__seg--free" id="vram-seg-free" style="width:0%"></div>
+          </div>
+          <div class="vram-legend" id="vram-legend">
+            <span id="vram-key-cache"><i class="vram-key vram-key--cache"></i>Expert cache <b id="vram-val-cache">&ndash;</b></span>
+            <span id="vram-key-rest"><i class="vram-key vram-key--rest"></i>Weights, KV, buffers <b id="vram-val-rest">&ndash;</b></span>
+            <span id="vram-key-free"><i class="vram-key vram-key--free"></i>Free <b id="vram-val-free">&ndash;</b></span>
+          </div>
           <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
           <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
           <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
