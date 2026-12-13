@@ -3311,6 +3311,7 @@ struct PrefillStandin {
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) edge = (float) std::atof(v);
         if (const char* v = std::getenv("STRATA_ROUTE_BUDGET")) budget = std::max(0.0f, (float) std::atof(v));   // as decode's route_resident_cfg
         if (const char* v = std::getenv("STRATA_ROUTE_BUDGET_TAIL")) budget_tail = std::max(0.0f, (float) std::atof(v));   // as decode's
+        wmax = strata::kernels::standin_wmax_default((int) K);   // unset: by the model's top-k, as decode's
         if (const char* v = std::getenv("STRATA_ROUTE_WMAX")) wmax = std::max(0.0f, (float) std::atof(v));   // as decode's (verify.cpp)
         // STRATA_ROUTE_BUDGET_DYN: prompt reading keeps STRATA_ROUTE_BUDGET when set, else its b_lo (the decode rule is not used here)
         if (std::getenv("STRATA_ROUTE_BUDGET") == nullptr) {
