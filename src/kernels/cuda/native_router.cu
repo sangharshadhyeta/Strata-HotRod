@@ -885,6 +885,10 @@ void route_group_stats(unsigned long long out[2]) {
 // top_k: the experts each token uses, 10 (the Flash-Next 512 x 10 router) or 8 (Qwen3.6-35B-A3B's 256 x 8). The stand-in, mask and post
 // kernels take any expert count up to 512 at either k (the count is a stride and a bound); anything else throws here, not at a launch.
 void route_cfg_set_experts(int n_expert, int top_k) {
+    // The shape is needed by every route launch (the mask too), not only the stand-ins: with stand-ins off (STRATA_ROUTE_RESIDENT=0)
+    // route_cfg_init never ran, so this returned early and the mask's launch refused ("route_cfg_set_experts was not called").  The
+    // config is created here then, with the stand-ins off (margin 0: no replacement), and the stand-ins' own init fills it as before.
+    if (g_cfg_host == nullptr) route_cfg_init(0, 0, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
     if (g_cfg_host == nullptr) return;
     if (n_expert < 1 || n_expert > 512 || (top_k != 10 && top_k != 8))
         throw std::invalid_argument("route_cfg_set_experts: the experts must be 1..512 and k 10 or 8");
