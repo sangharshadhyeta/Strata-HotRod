@@ -285,6 +285,22 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     return true;
 }
 
+uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t head_rows, const std::string& vocab_file) const {
+    int64_t n = head_rows;   // no vocabulary (or an unreadable one): bind() uses the whole head and adds no rows of its own
+    uint64_t bytes = 0;
+    if (std::FILE* vf = vocab_file.empty() ? nullptr : std::fopen(vocab_file.c_str(), "rb")) {
+        std::fseek(vf, 0, SEEK_END);
+        const long size = std::ftell(vf);
+        std::fclose(vf);
+        if (size >= 4 && size % 4 == 0) {   // bind() gathers these rows into its own head and keeps the ids on the card
+            n = (int64_t) size / 4;
+            bytes += (uint64_t) n * head_row_bytes + (uint64_t) n * 4;
+        }
+    }
+    bytes += (uint64_t) kDrafts * (uint64_t) n * 4;   // the selector's logits
+    return bytes;
+}
+
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err) {
     const OnDevice on_device(device_);
     if (head == nullptr || !head->loaded()) { err = "dflash2: the drafter needs the native head (--native)"; return false; }
