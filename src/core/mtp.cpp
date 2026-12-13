@@ -301,7 +301,8 @@ struct MtpSlotLoader {
     int loads = 0;
     int seq_seen = 0;
     size_t blob = 0;   ///< bytes of one expert in experts.bin (the drafter's)
-    int64_t ne = 512;  ///< the drafter's routed experts
+    int64_t ne = 0;    ///< the drafter's routed experts (set with the loader; 0 until then: every expert id is refused)
+    int64_t k = 0;     ///< the drafter's top-k: the record holds k picks per row (set with the loader)
 };
 
 // STRATA_MTP_LA: a new window's record (under mu): its rows from the last down, each row's predicted ranks 0 and 1, the experts that are not
@@ -315,7 +316,7 @@ void slot_pred_poll(MtpSlotLoader* L) {
     int taken = 0;
     for (int t = n - 1; t >= 0 && taken < L->loads; --t)
         for (int r = 0; r < 2 && taken < L->loads; ++r) {
-            const int e = L->pred_h[2 + 10 * t + r];
+            const int e = L->pred_h[2 + (int) L->k * t + r];   // the record: K picks per row (the drafter's K, set_la_mtp checks it)
             if (e < 0 || e >= L->ne || L->pred.size() >= 16 || L->h_slot[e] >= 0 || (*L->pending)[(size_t) e]) continue;
             (*L->pending)[(size_t) e] = true;
             L->pred.push_back(e);
@@ -555,6 +556,7 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     slot_ld_->fd = fd;
     slot_ld_->blob = blob;   // the loader's read size and offsets (it read 0 bytes before this was set)
     slot_ld_->ne = ne_;
+    slot_ld_->k = k_;
     slot_ld_->h_slot = h_slot_;
     slot_ld_->pending = &pending_;
     slot_ld_->loads = la_loads();
@@ -719,9 +721,9 @@ bool MtpDrafter::set_la_mtp(bool on) {
         }
         return true;
     }
-    // the look-ahead's record (slot_pred_poll, the learner's kernels) is 512 experts by 10 picks: other drafter shapes are refused here
-    if (ne_ != 512 || k_ != 10) {
-        std::fprintf(stderr, "strata mtp: the look-ahead learner (STRATA_MTP_LA) is refused: the drafter is %lld experts, top %lld (512 x 10 only for now)\n",
+    // the look-ahead's instance and record are the drafter's own (experts, top-k), allocated by la_mtp_alloc(experts(), top_k()): refuse a mismatch
+    if (!strata::kernels::la_mtp_shape_is(ne_, k_)) {
+        std::fprintf(stderr, "strata mtp: the look-ahead learner (STRATA_MTP_LA) is refused: it was not allocated for the drafter's %lld experts, top %lld\n",
                      (long long) ne_, (long long) k_);
         return false;
     }

@@ -460,8 +460,9 @@ public:
     LaCost la_cost() const;
     static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
-    /// router weight (bf16 [512 x n_embd], MtpDrafter::gate_weight), src the layer.  Set before any window is captured.
-    void set_mtp_la(const uint16_t* gate, int src_layer) { mtp_gate_ = gate; mtp_src_ = src_layer; }
+    /// router weight (bf16 [ne x n_embd], MtpDrafter::gate_weight), src the layer, ne and k the drafter's own experts and top-k
+    /// (MtpDrafter::experts / top_k; the trunk's route config is not the drafter's).  Set before any window is captured.
+    void set_mtp_la(const uint16_t* gate, int src_layer, int64_t ne, int64_t k) { mtp_gate_ = gate; mtp_src_ = src_layer; mtp_ne_ = ne; mtp_k_ = k; }
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -1039,6 +1040,7 @@ private:
     bool la_win_[9] = {};               // STRATA_LA_LEARN: this window size's graph runs the learner (its batch follows each launch)
     const uint16_t* mtp_gate_ = nullptr; // STRATA_MTP_LA: the drafter's router weight (set_mtp_la)
     int mtp_src_ = -1;                   // STRATA_MTP_LA: the source layer whose router input the drafter's learner reads
+    int64_t mtp_ne_ = 0, mtp_k_ = 0;     // STRATA_MTP_LA: the drafter's experts and top-k (set_mtp_la): the GEMV's rows, the learner's K
     // the learner's visits: the position of (layer, pass) in the full schedule, la_visit_of_[pass * la_visit_L_ + layer] (-1: none);
     // set in init with the learner (no loop: the visit is the layer)
     std::vector<int> la_visit_of_;

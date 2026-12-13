@@ -127,12 +127,16 @@ public:
     bool prob() const { return coupled_active_ && h_q_ != nullptr; }
     const int32_t* spec_q() const { return h_q_; }
 
-    /// STRATA_MTP_LA=1 (opt-in): the drafter's router weight (bf16 [512 x n_embd]): the verify window's learner applies it to a main layer's input.
+    /// STRATA_MTP_LA=1 (opt-in): the drafter's router weight (bf16 [experts() x n_embd]): the verify window's learner applies it to a main layer's input.
     const uint16_t* gate_weight() const { return bf16("mlp.gate.weight"); }
+    /// The drafter's own routed experts and top-k (its experts.txt; the shape its MTP slots and its look-ahead run at).
+    int64_t experts() const { return ne_; }
+    int64_t top_k() const { return k_; }
     /// STRATA_MTP_SLOTS is on (the learner needs the slot loader).
     bool slots_on() const { return slots_n_ > 0; }
     /// STRATA_MTP_LA: turns the drafter's learner on or off.  On needs the slots, a drafter whose round graphs are not captured yet (their
-    /// label is part of them) and the learner (la_mtp_alloc); false otherwise (the reason is not kept: the caller says the feature is off).
+    /// label is part of them) and the learner (la_mtp_alloc, with experts() and top_k()); false otherwise (the reason is not kept: the caller
+    /// says the feature is off).
     bool set_la_mtp(bool on);
     /// STRATA_MTP_LA_LOADS (default 4, 0..16): the predicted experts loaded per window at most.
     static int la_loads();

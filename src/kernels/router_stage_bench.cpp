@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
     CK(cudaMemset(dstats, 0, 16 * 8));
     if (!K::la_learn_alloc(6, N, 3, false, msg)) std::printf("SKIP learner forward (la_learn_alloc: %s)\n", msg.c_str());
     const bool learner = K::la_learn_active();
-    if (learner && !K::la_mtp_alloc(N, false, msg)) std::printf("SKIP drafter forward (la_mtp_alloc: %s)\n", msg.c_str());
+    if (learner && !K::la_mtp_alloc(N, NE, KK, false, msg)) std::printf("SKIP drafter forward (la_mtp_alloc: %s)\n", msg.c_str());
     const bool drafter = K::la_mtp_active();
 
     cudaStream_t s;

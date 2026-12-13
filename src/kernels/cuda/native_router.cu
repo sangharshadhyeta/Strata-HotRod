@@ -2193,9 +2193,6 @@ static bool pred_shape_ok() {
 }
 static const char* pred_shape_msg = "the look-ahead needs its allocated (experts, k) to match the route config, a compiled shape (route_cfg_set_experts)";
 // The learner (la_*) takes its (experts, k) from the route config at allocation (LaLearn::NE, ::K); la_learn_shape_ok refuses any other.
-// The MTP drafter's look-ahead (la_mtp_*) still reads the top-10 record (native_router_top10_multi): it keeps the 512 x 10 gate (lam_shape_ok).
-static bool lam_shape_ok() { return g_cfg_shape_set && g_cfg_host->ne == 512 && g_cfg_host->k == 10; }
-static const char* lam_shape_msg = "the learner needs the 512 x 10 route config (route_cfg_set_experts(512, 10))";
 bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, std::string& msg) {
     if (g_lam_w != nullptr) {
         int dev = -1;
@@ -3991,33 +3988,36 @@ bool la_learn_load(const char* path, std::string& msg) {
 
 // ---- STRATA_MTP_LA=1 (opt-in; mtp.cpp, verify.cpp): the drafter's look-ahead.  A second instance g_lam: L = 2 (layer 0 is the main model's
 // layer src's router input, layer 1 the drafter), Nd = 1, dist {1}, lo 2.  Each decode window's graph runs la_mtp_forward on that layer's
-// input rows: the drafter's own router (its gate, the plain logits in la_mtp_route) with the learned correction, the leader's top 10 per row,
-// written to the mapped record (pred_h, its sequence last) for the drafter's loader.  The drafter's first round writes its router logits as
-// the label (la_mtp_label, in its graph) and starts from window row a: la_mtp_take_source copies that row's source, slot logits and u into
-// token 0 of the instance's own buffers before the round.  The batch (la_mtp_batch) runs when the drafter's stream is idle and reads only
-// those buffers: the window's forward buffers are written by the next window before the batch, so they cannot be what the batch reads.
+// input rows: the drafter's own router (its gate, the plain logits in la_mtp_route) with the learned correction, the leader's top K per row
+// (K = the drafter's top-k), written to the mapped record (pred_h, its sequence last) for the drafter's loader.  The drafter's first round
+// writes its router logits as the label (la_mtp_label, in its graph) and starts from window row a: la_mtp_take_source copies that row's
+// source, slot logits and u into token 0 of the instance's own buffers before the round.  The batch (la_mtp_batch) runs when the drafter's
+// stream is idle and reads only those buffers: the window's forward buffers are written by the next window before the batch, so they cannot
+// be what the batch reads.  The shape (NE x K) is the drafter's own (la_mtp_alloc); no route config of the trunk is read here.
 static LaLearn* g_lam = nullptr;
 struct MtpLaBuf {
     int H = 0;
-    int NE = 0;                 // the experts (route config's ne): route, pscr and res2 rows are NE wide
+    int NE = 0;                 // the drafter's experts: route, pscr, res2 rows are NE wide
+    int K = 0;                  // the drafter's top-k: pids, pw and the record hold K picks per row
     float* route = nullptr;     // [8][NE]: the plain logits in, the leader's out
     float* xall = nullptr;      // [8][H]: the window's source rows
     float* pscr = nullptr;      // [4][8][NE]: the window's slot logits (LaFwdArgs::pred)
     float* uscr = nullptr;      // [8][kLaRows]: the window's u (LaFwdArgs::u)
     int* res2 = nullptr;        // [2][NE]: row 0 all -1, row 1 the drafter's slot map (device copy of d_slot_)
-    int32_t* pids = nullptr;    // [8][10]: the leader's top 10 per row
-    float* pw = nullptr;        // [8][10]: their weights
-    int* pred_h = nullptr;      // mapped: [0] the sequence, [1] the rows, [2 + 10 t + r] row t's rank r id
+    int32_t* pids = nullptr;    // [8][K]: the leader's top K per row
+    float* pw = nullptr;        // [8][K]: their weights
+    int* pred_h = nullptr;      // mapped: [0] the sequence, [1] the rows, [2 + K t + r] row t's rank r id
     int* pred_d = nullptr;      // the device alias of pred_h
     cudaEvent_t ev_src = nullptr;   // recorded after take_source's copies
     bool src_recorded = false;
 };
 static MtpLaBuf g_mla;
 
-// the window's publish, one block of 128 threads: the ids of the rows, then the rows, then the sequence (after the ids, system-wide)
-__global__ void la_mtp_pub_k(const int32_t* pids, int n, int* rec) {
+// the window's publish, one block of 128 threads: the ids of the rows (n * k of them: k <= 10, so at most 80 <= 128), then the rows, then the
+// sequence (after the ids, system-wide)
+__global__ void la_mtp_pub_k(const int32_t* pids, int n, int k, int* rec) {
     const int i = threadIdx.x;
-    if (i < n * 10) rec[2 + i] = pids[i];
+    if (i < n * k) rec[2 + i] = pids[i];
     if (i == 0) rec[1] = n;
     __threadfence_system();
     __syncthreads();
@@ -4041,8 +4041,13 @@ static void la_mtp_free_buf() {
     m = MtpLaBuf();
 }
 
-bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
-    if (!lam_shape_ok()) { msg = lam_shape_msg; return false; }
+bool la_mtp_alloc(int64_t n_embd, int64_t ne, int64_t k, bool timing, std::string& msg) {
+    // the drafter's own shape: it must be a compiled instance (native_router_topk_supported, which the learner's la_ne_compiled also covers)
+    if (!native_router_topk_supported((int) ne, (int) k) || !la_ne_compiled((int) ne)) {
+        msg = "the drafter's look-ahead has no instance for " + std::to_string(ne) + " experts, top-" + std::to_string(k) +
+              " (compiled: 512 x 10, 256 x 8)";
+        return false;
+    }
     if (g_lam != nullptr) { msg = "already on"; return true; }
     if (g_la == nullptr) { msg = "the look-ahead learner is off"; return false; }
     if (n_embd <= 0) { msg = "no width"; return false; }
@@ -4050,7 +4055,9 @@ bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
     if (!scratch_here()) { msg = "not on the scratch GPU"; return false; }
     MtpLaBuf& m = g_mla;
     m.H = (int) n_embd;
-    m.NE = (int) g_cfg_host->ne;
+    m.NE = (int) ne;
+    m.K = (int) k;
+    const int rec_n = 2 + kLaTok * m.K;   // the mapped record: the sequence, the rows, then K ids per row
     bool ok = true;
     auto dalloc = [&](void** p, size_t bytes) {
         *p = nullptr;
@@ -4063,16 +4070,16 @@ bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
     dalloc((void**) &m.pscr, (size_t) kLaSlots * kLaTok * m.NE * sizeof(float));
     dalloc((void**) &m.uscr, (size_t) kLaTok * kLaRows * sizeof(float));
     dalloc((void**) &m.res2, (size_t) 2 * m.NE * sizeof(int));
-    dalloc((void**) &m.pids, (size_t) kLaTok * 10 * sizeof(int32_t));
-    dalloc((void**) &m.pw, (size_t) kLaTok * 10 * sizeof(float));
+    dalloc((void**) &m.pids, (size_t) kLaTok * m.K * sizeof(int32_t));
+    dalloc((void**) &m.pw, (size_t) kLaTok * m.K * sizeof(float));
     if (ok) {
         cudaMemset(m.res2, 0xff, (size_t) 2 * m.NE * sizeof(int));   // -1: not resident (row 1 is copied in by the drafter)
-        if (cudaHostAlloc((void**) &m.pred_h, (2 + kLaTok * 10) * sizeof(int), cudaHostAllocMapped) != cudaSuccess ||
+        if (cudaHostAlloc((void**) &m.pred_h, rec_n * sizeof(int), cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &m.pred_d, m.pred_h, 0) != cudaSuccess) {
             (void) cudaGetLastError();
             ok = false;
         } else {
-            for (int i = 0; i < 2 + kLaTok * 10; ++i) m.pred_h[i] = 0;
+            for (int i = 0; i < rec_n; ++i) m.pred_h[i] = 0;
         }
     }
     if (ok && cudaEventCreateWithFlags(&m.ev_src, cudaEventDisableTiming) != cudaSuccess) { (void) cudaGetLastError(); ok = false; }
@@ -4081,7 +4088,7 @@ bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
         msg = "no room on the GPU for the drafter's look-ahead (or no events)";
         return false;
     }
-    LaLearn* s = la_new(2, (int) n_embd, 2, 1, timing, msg, 0, (int) g_cfg_host->ne, (int) g_cfg_host->k);
+    LaLearn* s = la_new(2, (int) n_embd, 2, 1, timing, msg, 0, m.NE, m.K);
     if (s == nullptr) {
         la_mtp_free_buf();
         return false;
@@ -4092,12 +4099,14 @@ bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg) {
     return true;
 }
 bool la_mtp_active() { return g_lam != nullptr && scratch_here(); }
+// the drafter's shape the instance was allocated for (set_la_mtp checks the drafter's own (ne, k) against it)
+bool la_mtp_shape_is(int64_t ne, int64_t k) { return g_lam != nullptr && g_mla.NE == ne && g_mla.K == k; }
 float* la_mtp_route() { return la_mtp_active() ? g_mla.route : nullptr; }
 int* la_mtp_res_row() { return la_mtp_active() ? g_mla.res2 + g_mla.NE : nullptr; }
 const int* la_mtp_pred_host() { return la_mtp_active() ? g_mla.pred_h : nullptr; }
 
 // the window's forward (on the window's stream, in its graph): the source rows into xall, the drafter's plain logits (la_mtp_route, written by
-// the caller) through the leader of the instance's sd 0, then the top 10 per row and the record
+// the caller) through the leader of the instance's sd 0, then the top K per row (the drafter's compiled top-k) and the record
 void la_mtp_forward(const float* x, int n, void* stream) {
     if (!la_mtp_active() || n < 1 || n > kLaTok) return;
     LaLearn& s = *g_lam;
@@ -4120,8 +4129,11 @@ void la_mtp_forward(const float* x, int n, void* stream) {
     }
     la_fwd_u_k<<<kLaRows, 256, 0, cs>>>(a);
     la_fwd_pred_k<<<(n * s.NE + 255) / 256, 256, 0, cs>>>(a);
-    native_router_top10_multi(m.route, m.pids, m.pw, n, stream);
-    la_mtp_pub_k<<<1, 128, 0, cs>>>(m.pids, n, m.pred_d);
+    // the drafter's compiled (NE, K).  512 x 10 keeps its multi-row top-10 kernel exactly as before (bit-identical for Qwen3.8); the other
+    // compiled shape takes the generic top-k (native_router_topk's own instance)
+    if (m.NE == 512 && m.K == 10) native_router_top10_multi(m.route, m.pids, m.pw, n, stream);
+    else native_router_topk(m.route, m.pids, m.pw, m.NE, m.K, n, stream);
+    la_mtp_pub_k<<<1, 128, 0, cs>>>(m.pids, n, m.K, m.pred_d);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -4145,11 +4157,11 @@ void la_mtp_take_source(int row, void* stream) {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-// the drafter's first step's router logits (512) as the label of layer 1, token 0 (in the drafter's round graph)
+// the drafter's first step's router logits (NE floats) as the label of layer 1, token 0 (in the drafter's round graph)
 void la_mtp_label(const float* logits_row, void* stream) {
     if (!la_mtp_active()) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    cudaMemcpyAsync(g_lam->lab + (size_t) kLaTok * g_lam->NE, logits_row, (size_t) g_lam->NE * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(g_lam->lab + (size_t) kLaTok * g_lam->NE, logits_row, (size_t) g_lam->NE * sizeof(float), cudaMemcpyDeviceToDevice, cs);   // (NE: the drafter's)
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

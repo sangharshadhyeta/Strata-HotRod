@@ -321,12 +321,14 @@ void la_learn_set_model(uint64_t fp);
 /// The allocated learner runs this (experts, top-k) shape: the window's learning gate (false when off or another shape).
 bool la_learn_shape_ok(int64_t ne, int64_t k);
 /// STRATA_MTP_LA=1 (opt-in, with STRATA_MTP_SLOTS and the main learner): the drafter's look-ahead, a second instance (L = 2: layer 0 the
-/// main model's input, layer 1 the drafter; dist 1, lo 2).  la_mtp_alloc once before graph capture (needs the main learner on).  Per window
-/// (decode, in the window's graph): la_mtp_route() takes the drafter's plain logits, then la_mtp_forward(x, n) runs the forward and writes the
-/// leader's top 10 per row to the mapped record la_mtp_pred_host() (word 0 the sequence, word 1 the rows, then the ids).  The drafter's
-/// round: la_mtp_take_source(row) before its graph, la_mtp_label(logits) in it, la_mtp_batch() when its stream is idle; la_mtp_res_row()
-/// is the drafter's slot map (512 ints).  la_mtp_pre_launch before every window's graph launch (waits for the batch and the copies).
-bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg);
+/// main model's input, layer 1 the drafter; dist 1, lo 2).  la_mtp_alloc once before graph capture (needs the main learner on), with the
+/// drafter's own (experts, top-k): a compiled pair (512 x 10, 256 x 8), else refused with a message.  Per window (decode, in the window's
+/// graph): la_mtp_route() takes the drafter's plain logits (NE per row), then la_mtp_forward(x, n) runs the forward and writes the leader's
+/// top K per row to the mapped record la_mtp_pred_host() (word 0 the sequence, word 1 the rows, then K ids per row).  The drafter's round:
+/// la_mtp_take_source(row) before its graph, la_mtp_label(logits) in it, la_mtp_batch() when its stream is idle; la_mtp_res_row() is the
+/// drafter's slot map (NE ints).  la_mtp_pre_launch before every window's graph launch (waits for the batch and the copies).
+bool la_mtp_alloc(int64_t n_embd, int64_t ne, int64_t k, bool timing, std::string& msg);
+bool la_mtp_shape_is(int64_t ne, int64_t k);   ///< the instance was allocated for this drafter shape (false when off)
 bool la_mtp_active();
 float* la_mtp_route();
 void la_mtp_forward(const float* x, int n, void* stream);

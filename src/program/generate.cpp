@@ -10889,12 +10889,12 @@ int main(int argc, char** argv) {
             std::string lm;
             if (src < 0 || src >= g.n_layers)
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off: STRATA_MTP_LA_SRC=%lld is not a layer\n", (long long) src);
-            else if (!strata::kernels::la_mtp_alloc(g.n_embd, timing, lm))
+            else if (!strata::kernels::la_mtp_alloc(g.n_embd, mtp.experts(), mtp.top_k(), timing, lm))   // the drafter's own (experts, top-k)
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off (%s)\n", lm.c_str());
             else if (!mtp.set_la_mtp(true))
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off: the drafter's round graphs are already captured\n");
             else {
-                ver.set_mtp_la(mtp.gate_weight(), (int) src);
+                ver.set_mtp_la(mtp.gate_weight(), (int) src, mtp.experts(), mtp.top_k());
                 mtp_la_on = true;
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner (STRATA_MTP_LA): layer %d's router input predicts the drafter's first step, %d predicted loads a window at most\n",
                              (int) src, strata::core::MtpDrafter::la_loads());
