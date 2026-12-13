@@ -6522,7 +6522,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (cyc_vis_->owner_last) {
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_PREFILL_TAPS)   // the prompt taps: not ported to this lineage yet (opt-in, does not build)
                 if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
 #endif
                 if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
@@ -6554,7 +6554,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-#if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_PREFILL_TAPS)   // not ported to this lineage yet (opt-in, does not build)
             // this stage's DFlash2 prompt taps: the landing waits for every tapping stage's rows (a looped adapter only:
             // the stock split keeps its 0.2.23 behaviour)
             if (tap_rows > 0 && on_taps && strata::kernels::loop_adapter().loaded()) {
