@@ -501,6 +501,14 @@ inline bool pf_qsa_fuse_nr() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_QSA_FUSE_NR"); return e && e[0] == '1'; }();
     return v;
 }
+// S24 (opt-in STRATA_PF_HC_FOLD=1): the hyper-connection read's inject projection is computed by the kernel that writes the
+// normed rows it reads (gr_hc_tok_kernel with INJ), not by a GEMM over them: on a half whose norm runs on its own (the
+// first half of each layer-major visit, or a half the previous write did not norm) by gr_norm_rs_tok; on a token-major
+// half the write that norms it (gr_write_norm_rs_tok, into m.inj_nx, swapped in).  Rounding-level (another sum order).
+inline bool pf_hc_fold() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_FOLD"); return e && e[0] == '1'; }();
+    return v;
+}
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
 // hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
@@ -1517,6 +1525,7 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *inj_nx = nullptr;   // STRATA_PF_HC_FOLD only: the write-folded inject of the next half (swapped with inj)
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
@@ -2158,6 +2167,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.gated = o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    if (pf_hc_fold()) m.inj_nx = o.take<float>(T * HC, ok);
     if (checkpoint_alias_on()) m.R_mprev = m.gated;   // the checkpoint alias: R_mprev lives in the FFN scratch (see checkpoint_alias_on)
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
@@ -3856,6 +3866,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const bool setup = phase == PH_FULL || phase == PH_SETUP;
         const auto tsetup = Clock::now();
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
+        bool inj_ready = false;   // HC_FOLD: m.inj already holds this half's inject projection (set with normed, reset with it)
         bool ple_pending = ple_on && (phase == PH_FULL || (phase == PH_LAYER && lay == std::max<int64_t>(LB, 1)));
         int64_t kv_pending = -1;
         if (phase == PH_LAYER) lm_mark(true);
@@ -4434,10 +4445,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (stp.run_workspace_entry && !strata::kernels::loop_ablate("entry")) {
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
+                inj_ready = false;
             }
             if (stp.run_cross_pass_mixer && !strata::kernels::loop_ablate("mixer")) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
+                inj_ready = false;
             }
             for (int half = 0; half < 2; ++half) {
                 // ---- the hyper-connection read of this half
@@ -4461,8 +4474,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
+                // HC_FOLD: the inject projection of this half is taken from the kernel that norms its rows, when it has the weights
+                // in BF16 (no FP16 down/inject path, no split image): gr_norm_rs_tok writes m.inj with the norm
+                const bool inj_fold_ok = pf_hc_fold() && !hc_pad() && !gr_unfused() && !m.xn16_lo && wi->q8_scale == nullptr &&
+                                         wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC;
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16, N);
-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16, N);
+                else if (!normed && inj_fold_ok) {
+                    gr_norm_rs_tok(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, m.xn16_lo, ldx, xf16, (const uint16_t*) wi->data,
+                                   m.inj, T, m.cs, N);
+                    inj_ready = true;
+                    static int checks = [] { const char* e = std::getenv("STRATA_HC_FOLD_CHECK"); return e ? std::atoi(e) : 0; }();
+                    if (checks > 0) {   // the GEMM's inject over the same image, against the folded one
+                        --checks;
+                        float* ref = nullptr;
+                        cudaMalloc(&ref, (size_t) T * HC * 4);
+                        if (!bf16_proj(m.gemm, wi, m.xn16, ref, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                        std::vector<float> a((size_t) T * HC), b((size_t) T * HC);
+                        cudaMemcpyAsync(a.data(), m.inj, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(b.data(), ref, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaStreamSynchronize(m.cs);
+                        cudaFree(ref);
+                        double e2 = 0, r2 = 0, emax = 0;
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            const double dd = (double) a[i] - b[i];
+                            e2 += dd * dd; r2 += (double) b[i] * b[i]; emax = std::max(emax, std::fabs(dd));
+                        }
+                        std::fprintf(stderr, "strata: STRATA_HC_FOLD_CHECK norm layer %lld half %d T %lld: inject rel RMS %.3e, max |diff| %.3e\n",
+                                     (long long) l, half, (long long) T, std::sqrt(e2 / std::max(r2, 1e-30)), emax);
+                    }
+                } else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16, N);
+                // (inj_ready was set by the write that normed this half, or by the fold just above; it is consumed here)
+                const bool inj_done = inj_ready;
+                inj_ready = false;
                 normed = false;
                 bool hcd = false;
                 bool hdown = false;
@@ -4509,7 +4552,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_done && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 if (upmixed) {
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo, N);
@@ -6437,10 +6480,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
                 const bool fuse = !gr_unfused() && !loop_mat && next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
                 const core::WeightRef* wnn = nullptr;
+                const core::WeightRef* wni = nullptr;   // HC_FOLD: the next half's inject weights (the write folds its projection)
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
+                    // not in a layer-major visit: its next half is a later visit, which norms and projects its own rows
+                    if (pf_hc_fold() && phase != PH_LAYER && !hc_pad() && !m.xn16_lo && !gr_unfused()) {
+                        const core::WeightRef* w_next = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
+                        if (!w_next) return false;
+                        if (w_next->q8_scale == nullptr && w_next->kind == core::WeightKind::Bf16InF32 && w_next->data &&
+                            w_next->ne0 == D && w_next->ne1 == HC)
+                            wni = w_next;
+                    }
                 }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
@@ -6478,6 +6530,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16, N);
+                    normed = true;
+                } else if (wnn && wni) {
+                    // HC_FOLD: the next half's inject comes out of this write (into m.inj_nx, which then becomes m.inj):
+                    // gr_write_norm_rs_tok, with the same write and norm as gr_write_norm_rs
+                    gr_write_norm_rs_tok(m.R, m.bo, nullptr, nullptr, nullptr, 0, nullptr, nullptr, m.inj, HC,
+                                         (const float*) wnn->data, EPS, m.grs, m.xn16, m.xn16_lo, ldx, xf16,
+                                         (const uint16_t*) wni->data, m.inj_nx, T, m.cs, N);
+                    {
+                        static int wchecks = [] { const char* e = std::getenv("STRATA_HC_FOLD_CHECK"); return e ? std::atoi(e) : 0; }();
+                        if (wchecks > 0) {
+                            --wchecks;
+                            float* ref = nullptr;
+                            cudaMalloc(&ref, (size_t) T * HC * 4);
+                            if (!bf16_proj(m.gemm, wni, m.xn16, ref, T, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err, 0,
+                                           m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                            std::vector<float> a((size_t) T * HC), b((size_t) T * HC);
+                            cudaMemcpyAsync(a.data(), m.inj_nx, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                            cudaMemcpyAsync(b.data(), ref, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                            cudaStreamSynchronize(m.cs);
+                            cudaFree(ref);
+                            double e2 = 0, r2 = 0, emax = 0;
+                            for (size_t i2 = 0; i2 < a.size(); ++i2) {
+                                const double dd = (double) a[i2] - b[i2];
+                                e2 += dd * dd; r2 += (double) b[i2] * b[i2]; emax = std::max(emax, std::fabs(dd));
+                            }
+                            std::fprintf(stderr, "strata: STRATA_HC_FOLD_CHECK write layer %lld half %d T %lld: inject rel RMS %.3e, max |diff| %.3e\n",
+                                         (long long) l, half, (long long) T, std::sqrt(e2 / std::max(r2, 1e-30)), emax);
+                        }
+                    }
+                    std::swap(m.inj, m.inj_nx);
+                    inj_ready = true;
                     normed = true;
                 } else if (wnn) {
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,

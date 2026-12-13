@@ -79,6 +79,10 @@ ROWS = [
     ("STRATA_HC_UPMIX", "Fused stream up-projection (prompt)", "toggle", True,
      "The prompt's hyper-connection up projection runs as one fused kernel (chunks of 33+ tokens), compiled for both "
      "models' shapes. Answers exact; off: the unfused GEMM pair, as before.", env_on_off()),
+    ("STRATA_PF_HC_FOLD", "Inject projection folded into the stream norm (prompt)", "toggle", False,
+     "The prompt's hyper-connection inject projection is computed by the kernel that norms the stream rows it reads, one "
+     "pass per token, on both the layer-major and the token-major path. Sums in another order than the GEMM (rounding "
+     "level, checked with STRATA_HC_FOLD_CHECK). Off: the GEMM, as before.", env_on_off()),
     ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),

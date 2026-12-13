@@ -215,6 +215,105 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
+// STRATA_PF_HC_FOLD / STRATA_PF_FUSED_COMBINE: one block per token runs its HC rows c = 0..HC-1 in turn, so the MoE combine
+// (COMBINE: bo is formed in registers from Dm, never written), the residual write (WRITE), the row norm with the BF16 image
+// (always) and the next half's inject projection (INJ: the dot of the image with the inject weights, accumulated per thread
+// as the image is written, reduced at the end) are one pass.  Per row the arithmetic is gr_write_norm_rs_kernel's and
+// gr_norm_rs_kernel's: the same thread-to-element mapping, the same ss order and block_sum, so COMBINE and WRITE without INJ
+// are bit-exact with moe_combine + gr_write_norm_rs (or gr_norm_rs).  INJ sums in another order than the GEMM (rounding level).
+constexpr int GRW_BLOCK = 256;   // threads a token's block takes (the stride of every per-thread loop below)
+template <bool WRITE, bool COMBINE, bool INJ>
+__global__ void __launch_bounds__(GRW_BLOCK) gr_hc_tok_kernel(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+    const float* __restrict__ moe_w, const float* __restrict__ shared, const float* __restrict__ sg, int64_t K,
+    const float* __restrict__ inj, int64_t inj_ld, const float* __restrict__ w_norm, float eps, float* __restrict__ rs_out,
+    uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img,
+    const uint16_t* __restrict__ w_inj, float* __restrict__ inj_out, int n_e) {
+    __shared__ float sh[32];
+    __shared__ float inj_sh[INJ ? HC : 1][GRW_BLOCK / 32];
+    const int64_t t = blockIdx.x;
+    const int tid = threadIdx.x;
+    // the token's combined (or residual-source) columns, in registers: the thread's columns d = tid + GRW_BLOCK k
+    float bo_v[GRW_PER];
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) {
+        const int d = tid + k * GRW_BLOCK;
+        float b = 0.0f;
+        if constexpr (COMBINE) {   // moe_combine_kernel's order: the experts in slot order, then the shared expert
+            if (d < n_e) {
+                float s = 0.0f;
+                for (int64_t e = 0; e < K; ++e) {
+                    const int64_t r = slot[t * K + e];
+                    s = fmaf(moe_w[t * K + e], Dm[r * n_e + d], s);
+                }
+                const float g = sigm(sg[t]);
+                b = s + shared[t * n_e + d] * g;
+            }
+        } else if constexpr (WRITE) {
+            if (d < n_e) b = bo[t * n_e + d];
+        }
+        bo_v[k] = b;
+    }
+    float inj_acc[INJ ? HC : 1];
+    if constexpr (INJ) {
+#pragma unroll
+        for (int j = 0; j < HC; ++j) inj_acc[j] = 0.0f;
+    }
+#pragma unroll 1
+    for (int c = 0; c < HC; ++c) {
+        const int64_t row = t * HC + c;
+        float* r = R + row * n_e;
+        const float sc = WRITE ? 2.0f * sigm(inj[t * inj_ld + c] / (float) HC) : 0.0f;
+        float x[GRW_PER];
+        float ss = 0.0f;
+#pragma unroll
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int d = tid + k * GRW_BLOCK;
+            if (d < n_e) {
+                const float xv = WRITE ? fmaf(bo_v[k], sc, r[d]) : r[d];
+                if constexpr (WRITE) r[d] = xv;
+                x[k] = xv;
+                ss += xv * xv;
+            }
+        }
+        const float rs = rsqrtf(block_sum(ss, sh) / (float) n_e + eps);
+        if (tid == 0) rs_out[row] = rs;
+        const int64_t xo = t * ldx + (int64_t) c * n_e;
+#pragma unroll
+        for (int k = 0; k < GRW_PER; ++k) {
+            const int d = tid + k * GRW_BLOCK;
+            if (d < n_e) {
+                const float y = x[k] * rs * w_norm[c * n_e + d];
+                const uint16_t h = act16(y);
+                const uint16_t o = f16img ? bf_to_hf_conv(h) : h;
+                xn16[xo + d] = o;
+                if (xn16_lo) xn16_lo[xo + d] = bf_lo(y, h);
+                if constexpr (INJ) {   // the value the GEMM reads: the stored image
+                    const float fx = f16img ? __half2float(__ushort_as_half(o)) : __uint_as_float((uint32_t) o << 16);
+#pragma unroll
+                    for (int j = 0; j < HC; ++j) {
+                        const float wv = __uint_as_float((uint32_t) w_inj[(int64_t) j * HC * n_e + c * n_e + d] << 16);
+                        inj_acc[j] = fmaf(fx, wv, inj_acc[j]);
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (INJ) {
+#pragma unroll
+        for (int j = 0; j < HC; ++j) {
+            const float s = warp_sum(inj_acc[j]);
+            if ((tid & 31) == 0) inj_sh[j][tid >> 5] = s;
+        }
+        __syncthreads();
+        if (tid < HC) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < GRW_BLOCK / 32; ++w) tot += inj_sh[tid][w];
+            inj_out[t * HC + tid] = tot;
+        }
+    }
+}
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -2873,6 +2972,37 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                                                                                       ldx > 0 ? ldx : n_e * HC, f16img ? 1 : 0,
                                                                                       (int) n_e);
     check("gr_write_norm_rs");
+}
+// gr_hc_tok_kernel's launches: one per instance (WRITE, COMBINE, INJ); the combine is the write's (COMBINE implies WRITE)
+void gr_write_norm_rs_tok(float* R, const float* bo, const float* Dm, const int32_t* slot, const float* moe_w, int64_t K,
+                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                          const float* w_norm_next, float eps, float* rs, uint16_t* xn16, uint16_t* xn16_lo, int64_t ldx,
+                          bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const int64_t ld = ldx > 0 ? ldx : n_e * HC;
+    const unsigned grid = (unsigned) T;
+    if (Dm != nullptr && w_inj != nullptr)
+        gr_hc_tok_kernel<true, true, true><<<grid, GRW_BLOCK, 0, s>>>(R, nullptr, Dm, slot, moe_w, shared, sg, K, inj, inj_ld,
+            w_norm_next, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, w_inj, inj_out, (int) n_e);
+    else if (Dm != nullptr)
+        gr_hc_tok_kernel<true, true, false><<<grid, GRW_BLOCK, 0, s>>>(R, nullptr, Dm, slot, moe_w, shared, sg, K, inj, inj_ld,
+            w_norm_next, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, nullptr, nullptr, (int) n_e);
+    else if (w_inj != nullptr)
+        gr_hc_tok_kernel<true, false, true><<<grid, GRW_BLOCK, 0, s>>>(R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, 0, inj,
+            inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, w_inj, inj_out, (int) n_e);
+    else
+        gr_hc_tok_kernel<true, false, false><<<grid, GRW_BLOCK, 0, s>>>(R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, 0, inj,
+            inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, nullptr, nullptr, (int) n_e);
+    check("gr_write_norm_rs_tok");
+}
+void gr_norm_rs_tok(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, uint16_t* xn16_lo,
+                    int64_t ldx, bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const int64_t ld = ldx > 0 ? ldx : n_e * HC;
+    // WRITE false: R is only read (the kernel's R parameter is written only under WRITE)
+    gr_hc_tok_kernel<false, false, true><<<(unsigned) T, GRW_BLOCK, 0, s>>>(const_cast<float*>(R), nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, 0, nullptr, 0, w_norm, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, w_inj, inj_out, (int) n_e);
+    check("gr_norm_rs_tok");
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,

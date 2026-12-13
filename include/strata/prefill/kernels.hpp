@@ -37,6 +37,17 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false, int64_t n_e = 2560);
+/// STRATA_PF_HC_FOLD / STRATA_PF_FUSED_COMBINE: one kernel per chunk, one block per token (gr_hc_tok_kernel). With Dm
+/// (non-null) the MoE combine of the rows slot/moe_w (K per token, moe_combine's arguments) is formed in registers and
+/// bo is not used; with w_inj (non-null, BF16, T x HC inject weights of the next half) the next half's inject projection
+/// is written to inj_out (T x HC). The residual write and the row norms (rs, xn16) are gr_write_norm_rs's.
+void gr_write_norm_rs_tok(float* R, const float* bo, const float* Dm, const int32_t* slot, const float* moe_w, int64_t K,
+                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                          const float* w_norm_next, float eps, float* rs, uint16_t* xn16, uint16_t* xn16_lo, int64_t ldx,
+                          bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e);
+/// The row norms of gr_norm_rs (R is not written) and, with w_inj/inj_out, the inject projection of the normed image
+void gr_norm_rs_tok(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, uint16_t* xn16_lo,
+                    int64_t ldx, bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
