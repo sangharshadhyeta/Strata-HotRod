@@ -2001,50 +2001,60 @@ static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_u
 
 // The wait rule (the DeepSeek branch's step, chunk_learn_pass in ds4_model.cu), with the verdict on the measured read.  f = the share of the GPU
 // timeline spent waiting for the experts' copies over six chunks' worth of reads; the first figure, at the arena's chunk, is the reference.  One step
-// proposes the chunk where the wait would cost eps more, chunk' = chunk * (f / (f + eps))^1.5 (rounded to 256) - here at most a halving a step and
-// never below 512: on this engine a small chunk's cost is mostly the experts it re-reads (host staging, the SSD), which the wait counter does not see
-// (6 Dec test: f read 0% at a 505 chunk, and the 24K-token read went from 417 to 81 tok/s).  So the proposal is only read, never believed: the
-// candidate is judged on its real microseconds a token (the line's us_a / us_b): accepted when within eps of the reference's, else the two-point
-// model (cl_pure::settle_pair) picks the smallest chunk within eps, or none.  chosen = 0: no cap (the auto chunk stays).  Never goes above the reference.
+// The step search (cl_pure::search_*, include/strata/prefill/chunk_learn.hpp): from the reference, each test is a fixed share of the chunk
+// before it - the wait model's chunk' = chunk * (f / (f + eps))^1.5, on the grid, never less than half - so a bad step costs one step's reads
+// and the search has few steps from a large chunk.  Each test is judged on its real microseconds a token: accepted while within eps of the best
+// so far, and the first test that is not ends the search on the best (chosen = 0: no cap).  c_used is the chunk the read was cut at (the probe).
+// the line of the learner's state and back (the pure search state, cl_pure::search_of / entry_of, is kept in these fields)
+static cl_pure::Entry chunk_learn_line(const ChunkLearn& L) {
+    cl_pure::Entry e;
+    e.settled = L.settled ? 1 : 0; e.chosen = L.chosen; e.c_a = L.c_a; e.us_a = L.us_a; e.c_b = L.c_b; e.us_b = L.us_b;
+    return e;
+}
+static void chunk_learn_take(ChunkLearn& L, const cl_pure::Entry& e) {
+    L.settled = e.settled != 0; L.chosen = e.chosen; L.c_a = e.c_a; L.us_a = e.us_a; L.c_b = e.c_b; L.us_b = e.us_b;
+}
 static void chunk_learn_sample_wait(ChunkLearn& L, int64_t tokens, double wait_ms, double gpu_ms, double wall_ms, int c_used) {
     if (!L.on || !L.wait || L.settled || !(gpu_ms > 0.0) || !(wall_ms > 0.0) || c_used < 256) return;
     if (tokens < 2 * (int64_t) c_used) return;   // a pass of at least two chunks
+    // while a test is under way, only the reads cut at its chunk are its figure (another chunk's read is no figure for it)
+    if (L.c_a > 0 && L.c_b > 0 && c_used != L.c_b) return;
     L.w_wait += wait_ms; L.w_gpu += gpu_ms; L.w_wall += wall_ms; L.w_tok += tokens;
     if (L.w_tok < (int64_t) cl_pure::kSampleChunks * c_used) return;   // a steady figure: six chunks' worth, from one read or several
     const double f = std::min(1.0, L.w_wait / L.w_gpu);
     const double us = 1000.0 * L.w_wall / (double) L.w_tok;
     const int64_t toks = L.w_tok;
     L.w_wait = L.w_gpu = L.w_wall = 0; L.w_tok = 0;
-    auto r256 = [](double c) { return (int) (std::lround(c / 256.0) * 256); };
     const double eps = L.eps;
-    if (L.c_a == 0 || L.c_b == 0) {   // the reference was just read
-        L.c_a = c_used; L.us_a = us;
-        const double step = std::max(0.5, std::pow(std::max(f, 0.01) / (f + eps), 1.5));
-        const int next = std::max(cl_pure::kMinChunk, std::min(c_used, r256((double) c_used * step)));
-        if (c_used - next < 256) {
-            L.settled = true; L.chosen = 0; L.probe = 0;
+    if (L.c_a == 0 || L.c_b == 0) {   // the reference was just read: the search starts one step below it
+        cl_pure::Search s;
+        const int next = cl_pure::search_begin(s, c_used, us, f, eps);
+        chunk_learn_take(L, cl_pure::entry_of(s));
+        L.probe = next;
+        if (next == 0) {
             std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference): no room to go down: settled, no cap\n",
                          c_used, us, (long long) toks, 100.0 * f);
         } else {
-            L.c_b = next; L.us_b = 0; L.probe = next;
             std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference; the read cost accepted: %.0f%%): the next long read tests %d\n",
                          c_used, us, (long long) toks, 100.0 * f, 100.0 * eps, next);
         }
         chunk_learn_store(L);
         return;
     }
-    // the candidate was read (about L.c_b): its real cost decides
-    L.us_b = us;
-    int best = 0;   // 0: no cap
-    // a cap is only taken at a chunk that was read and cost no more than the accepted share: no fit between two points
-    // (the fit chose an unread chunk that read 8% slower than the auto one)
-    if (us <= (1.0 + eps) * L.us_a) best = c_used;
-    L.c_b = c_used;
-    L.settled = true; L.probe = 0;
-    L.chosen = best >= L.c_a ? 0 : best;
-    std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d (waited %.0f%% for the SSD), %.1f at %d: settled at %d (read cost accepted: %.0f%%)%s\n",
-                 L.us_a, (int) L.c_a, 100.0 * f, us, c_used, L.chosen > 0 ? L.chosen : (int) L.c_a, 100.0 * eps,
-                 L.chosen > 0 ? "; the arena follows at the next start" : "; no cap");
+    // a test (its reads were cut at c_b, checked above): its figure decides whether the search goes on below it or ends on the best so far
+    cl_pure::Search s = cl_pure::search_of(chunk_learn_line(L));
+    const int next = cl_pure::search_step(s, us, f, eps);
+    chunk_learn_take(L, cl_pure::entry_of(s));
+    L.probe = next;
+    const bool accepted = s.best == c_used;
+    if (s.done) {
+        std::fprintf(stderr, "strata serve: prompt chunk: %d at %.1f us a token (waited %.0f%% for the SSD)%s: settled at %d (read cost accepted: %.0f%%)%s\n",
+                     c_used, us, 100.0 * f, accepted ? ", accepted" : ", not accepted", s.best > 0 ? s.best : s.ref, 100.0 * eps,
+                     s.best > 0 ? "; the arena follows at the next start" : "; no cap");
+    } else {
+        std::fprintf(stderr, "strata serve: prompt chunk: %d at %.1f us a token (waited %.0f%% for the SSD), accepted: the next long read tests %d\n",
+                     c_used, us, 100.0 * f, next);
+    }
     chunk_learn_store(L);
 }
 
@@ -18102,7 +18112,7 @@ int main(int argc, char** argv) {
                     const int64_t nch = (rt + C - 1) / C;
                     if (chunk_learn.wait)
                         chunk_learn_sample_wait(chunk_learn, rt, chunk_learn.rd_wait, chunk_learn.rd_gpu,
-                                               std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
+                                               std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) C);   // the chunk the read was cut at (the probe or the arena's)
                     else
                         chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
                 }

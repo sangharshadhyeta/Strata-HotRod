@@ -2,6 +2,7 @@
 // No GPU and no model: include/strata/prefill/chunk_learn.hpp only.
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -12,6 +13,31 @@ using namespace strata::prefill::chunk_learn;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
+
+// One run of the step search from a reference, each test read at us(chunk) with wait fraction f (the chunk's figure is exact, not noisy).
+// resume: each test's state goes through its file line and back before the next step (a restart between tests).
+struct Run { int best = 0, tests = 0; std::string path; };
+static Run run_search(int ref, double f, const std::function<double(int)>& us, bool resume) {
+    Search s;
+    Run r;
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "ref %d (%.2f)", floor_grid(ref), us(floor_grid(ref)));
+    r.path = buf;
+    int c = search_begin(s, ref, us(floor_grid(ref)), f, kDefaultCost);
+    while (c != 0) {
+        if (resume) s = search_of(entry_of(s));
+        const double u = us(c);
+        ++r.tests;
+        const bool ok = u <= (1.0 + kDefaultCost) * s.us_best;
+        std::snprintf(buf, sizeof buf, " -> %d (%.2f %s)", c, u, ok ? "ok" : "worse");
+        r.path += buf;
+        c = search_step(s, u, f, kDefaultCost);
+    }
+    r.best = s.best;
+    std::snprintf(buf, sizeof buf, " -> settled at %d", s.best);
+    r.path += buf;
+    return r;
+}
 
 int main() {
     // the probe: 0.67 of the reference, on the 256 grid, never below 512 and never at or above the reference
@@ -75,6 +101,38 @@ int main() {
     CHECK(acc.tokens == 3 * 2048 && acc.c == 2048);
     CHECK(acc.add(3 * 2048, 30.0, 2048));           // 12288 = 6 x 2048: ready
     CHECK(std::fabs(acc.us_a_token() - 60.0 * 1000.0 / (6.0 * 2048.0)) < 1e-9);
+
+    // the step search (wait rule): each test is a share of the chunk before it, judged on a synthetic us-a-token curve.  The paths print;
+    // the checks: never above the reference, at most one test per grid step, the search resumes from its file line to the same result.
+    const double f = 0.3;   // a wait fraction for every read in these curves
+    const std::function<double(int)> u_shape = [](int c) { return 10.0 + 40000.0 / c + 0.002384 * c; };   // U: best near 4096
+    const std::function<double(int)> better_small = [](int c) { return std::pow(2.0, c / 1024.0); };       // monotone: a smaller chunk is better
+    const std::function<double(int)> worse_small = [](int c) { return std::pow(2.0, -c / 2048.0); };      // monotone: a smaller chunk is worse
+    struct Case { const char* name; int ref; const std::function<double(int)>* us; } cases[] = {
+        {"U-shaped", 8192, &u_shape}, {"monotone better (smaller)", 11205, &better_small}, {"monotone worse (smaller)", 11205, &worse_small},
+        {"monotone better from 1242", 1242, &better_small}};
+    for (const Case& k : cases) {
+        const Run a = run_search(k.ref, f, *k.us, false);
+        const Run b = run_search(k.ref, f, *k.us, true);
+        std::printf("%s: %s\n", k.name, a.path.c_str());
+        const int ref_g = floor_grid(k.ref);
+        CHECK(a.best == b.best && a.tests == b.tests);                 // resumes from the file line to the same answer
+        CHECK(a.best == 0 || (a.best < ref_g && a.best >= kMinChunk));  // never above the reference
+        CHECK(a.tests <= (ref_g - kMinChunk) / kGrid);                  // at most one test per grid step
+    }
+    const Run u = run_search(8192, f, u_shape, false);
+    CHECK(u.best >= 2048 && u.best <= 6400);   // the U's floor is near 4096: the search stops on it, not at the top or the bottom
+    const Run w = run_search(11205, f, worse_small, false);
+    CHECK(w.best == 0 && w.tests == 1);        // the first test is worse: settled at the reference, no cap
+
+    // the step sizes from the chunk the reference was rounded to (11205 -> 11008; 1242 -> 1024), by wait fraction
+    for (const int start : {11205, 1242})
+        for (const double ff : {0.1, 0.3, 0.5}) {
+            std::printf("steps from %d at f=%.1f:", start, ff);
+            int c = floor_grid(start);
+            while ((c = next_below(c, ff, kDefaultCost)) != 0) std::printf(" %d", c);
+            std::printf("\n");
+        }
 
     if (failed != 0) {
         std::printf("FAIL chunk_learn_test: %d check(s)\n", failed);
