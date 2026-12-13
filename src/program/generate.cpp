@@ -8352,9 +8352,13 @@ int main(int argc, char** argv) {
     if (const char* lr = std::getenv("STRATA_LOWRANK"); lr != nullptr && lr[0] == '1') {
         uint64_t fp = 0;
         std::string fe;
-        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr))
+        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
             strata::core::lowrank_set_model(fp);
-        else
+            // the identity as an INFO key (serve/lowrank_maint.py passes it to tools/lowrank_fit.py as --model-fp).  The 0x prefix keeps the
+            // server's INFO reader from taking an all-digit value for a number.
+            std::printf("INFO model_identity=0x%016llx\n", (unsigned long long) fp);
+            std::fflush(stdout);
+        } else
             std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown (%s): an LRC2 copy file is refused\n", fe.c_str());
     }
     strata::core::RouterLookahead lookahead;
