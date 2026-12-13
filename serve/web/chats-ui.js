@@ -29,6 +29,7 @@ let panel = null;                    // the open "Rewind to here" panel or answe
 // the API requests (docs/API_CHAT_VIEW.md): the server's list, the one on the screen ("" when one of the user's chats is),
 // its reply so far, and the live stream of it
 let apiList = null, apiOpen = "", apiReply = null, apiFollowCtl = null;
+let offMessages = null;              // Saved chats off: the page's one chat, kept aside while an API request is on the screen
 const chatStore = StrataChatStore.createChatStore({
   onProblem(kind) {
     toast("warn", tr("store.title", "Chat list not saved"), kind === "memory"
@@ -75,7 +76,6 @@ async function openChats(fromScreen) {
 async function setChatList(on, fromScreen) {
   listOn = on;
   clearApi();
-  $("sidebar").hidden = !on;
   $("new-btn").hidden = on;                              // the list has its own New chat
   if (!on) {                                             // off writes the single chat, so a reload shows the chat you were in
     if (chat) messages = chat.messages;
@@ -103,10 +103,16 @@ function chatItem(c) {
     `</span>`;
   return row;
 }
+// the side panel shows when Saved chats is on, or when the server has API requests to list (then only that section)
+function apiPanelOn() { return listOn || !!(apiList && apiList.enabled && apiList.chats.length); }
 function renderSidebar() {
-  if (!listOn) return;
+  const panel = apiPanelOn();
+  $("sidebar").hidden = !panel;
+  if (!panel) return;
+  // Saved chats off: the panel holds the API section only; the chat controls (search, New chat, count) stay hidden
+  $("sidebar-new").hidden = $("sidebar-search").hidden = $("sidebar-foot").hidden = !listOn;
   // the search reads every chat's message text, so the whole store is in memory after the first load
-  const list = H.filterChats(chats, sidebarQuery, untitled());
+  const list = listOn ? H.filterChats(chats, sidebarQuery, untitled()) : [];
   const box = $("sidebar-list");
   box.innerHTML = "";
   // the API requests come first, under their own heading (hidden while a search is typed: it searches the chats)
@@ -115,6 +121,7 @@ function renderSidebar() {
     box.appendChild(node("p", "sidebar-group", tr("api.group", "API requests")));
     for (const a of apis) box.appendChild(apiItem(a));
   }
+  if (!listOn) return;
   if (!list.length) {
     if (!apis.length) box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
   } else {
@@ -470,6 +477,16 @@ async function loadApiList() {
   apiDrawn = key;
   renderSidebar();
 }
+// the poll: every 2 s while the panel shows, every 5 s while it is hidden (a request is then only noticed, not drawn);
+// no read while the tab is in the background
+let apiTimer = 0;
+function startApiPoll() {
+  clearTimeout(apiTimer);
+  apiTimer = setTimeout(async () => {
+    if (!document.hidden) await loadApiList();
+    startApiPoll();
+  }, apiPanelOn() ? 2000 : 5000);
+}
 // the server's message as the page's message: a user bubble; a system or tool message is one too, its label says what it is
 function apiChatMessages(entry) {
   const time = entry.started_at * 1000;
@@ -550,6 +567,7 @@ function openApi(id) {
   releasePending();
   closePanel();
   clearApi();
+  if (!listOn) offMessages = messages;                 // Saved chats off: the one chat on the screen comes back after
   apiOpen = id;
   messages = [];
   renderChat();
@@ -562,12 +580,19 @@ function clearApi() {
   if (!apiOpen) return;
   apiOpen = ""; apiReply = null;
   if (chat) messages = chat.messages;
+  else if (offMessages) { messages = offMessages; offMessages = null; }
   setBusy(!!busy);
+}
+
+function closeApi() {
+  if (busy) { stillWriting(); return; }
+  clearApi();
+  renderChat();
 }
 
 function initChats() {
   $("sidebar-toggle").onclick = () => setSidebar(!sidebarOpen, true);
-  setInterval(() => { if (listOn) loadApiList(); }, 2000);
+  startApiPoll();
   $("sidebar-new").onclick = startChat;
   $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });
   $("sidebar-list").addEventListener("click", (e) => {
@@ -575,7 +600,11 @@ function initChats() {
     // which re-renders the list and takes the field away mid-click
     if (e.target.closest(".chat-item__input")) return;
     const api = e.target.closest(".api-item");
-    if (api) { openApi(api.dataset.api); return; }
+    if (api) {                                         // the open one again: back to the chat on the screen
+      if (apiOpen === api.dataset.api) closeApi();
+      else openApi(api.dataset.api);
+      return;
+    }
     const row = e.target.closest(".chat-item");
     if (!row) return;
     const c = chats.find((x) => x.id === row.dataset.id);
