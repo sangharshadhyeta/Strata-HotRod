@@ -103,17 +103,23 @@ def cfg_from_metadata(g):
         return md[key]
 
     taps = [int(x) - 1 for x in need("dflash.target_layers")]    # GGUF ids are 1-based (see the module docstring)
+    heads, kv_heads = need("dflash.attention.head_count"), need("dflash.attention.head_count_kv")
+    # The block's attention is causal on the Qwen4 drafter (upstream dflash2_attention_mode: the q4_lite shape) and not on Flash-Next.  The GGUF
+    # tells them apart by its shape: 16 query heads over 2 K/V heads is 8 query heads per K/V head, Flash-Next's is 4.  The engine reads this line
+    # (STRATA_DF2_CAUSAL overrides it) and takes the same rule for a pack that has no line.
+    causal = 1 if heads >= 8 * kv_heads else 0
     return {
         "hidden": need("dflash.embedding_length"),
         "layers": need("dflash.block_count"),
-        "heads": need("dflash.attention.head_count"),
-        "kv_heads": need("dflash.attention.head_count_kv"),
+        "heads": heads,
+        "kv_heads": kv_heads,
         "head_dim": need("dflash.attention.key_length"),
         "inter": need("dflash.feed_forward_length"),
         "window": need("dflash.attention.sliding_window"),
         "rope_theta": need("dflash.rope.freq_base"),
         "eps": need("dflash.attention.layer_norm_rms_epsilon"),
         "block": need("dflash.block_size"),
+        "causal": causal,
         "conv_group": need("dflash.conv_group_size"),
         "conv_kernel": need("dflash.conv_kernel_size"),
         "mask_token": need("tokenizer.ggml.mask_token_id"),

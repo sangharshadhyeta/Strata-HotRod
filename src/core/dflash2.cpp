@@ -127,6 +127,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
     uint32_t hdr[3];
     int block_cfg = 0;   // the pack's "block" cfg (the rows of a round): the kernels take kRows, so any other value is refused
+    int causal_cfg = -1; // the pack's "causal" cfg (1: the block's rows see only earlier block rows); -1: the pack has none
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
@@ -153,6 +154,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "conv_group") group_ = std::atoi(c);
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "block") block_cfg = std::atoi(c);
+            else if (key == "causal") causal_cfg = std::atoi(c) != 0 ? 1 : 0;
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
             else if (key == "taps") {
@@ -174,6 +176,12 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: unsupported pack geometry (head dim 128 or 256, query heads a multiple of 4 per K/V head, 512-wide GEMM tiles, selector rank 256)";
         return false;
     }
+    // The block's attention mask.  The pack's own "causal" cfg line decides (tools/dflash2_gguf_to_pack.py writes it from the GGUF's shape).  A pack
+    // without the line (converted before it existed) takes the same rule from its geometry: the Qwen4 drafter has 8 query heads per K/V head
+    // (16:2), Flash-Next 4 (the kernels' GQA), and only the Qwen4 drafter's block is causal (upstream: dflash2_attention_mode, q4_lite).
+    constexpr int kCausalGqa = 8;   // query heads per K/V head of the causal (Qwen4) drafter
+    causal_ = causal_cfg >= 0 ? causal_cfg == 1 : NH_ >= kCausalGqa * NKV_;
+    if (const char* e = std::getenv("STRATA_DF2_CAUSAL"); e && (e[0] == '0' || e[0] == '1')) causal_ = e[0] == '1';   // 0 / 1 overrides the pack
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -426,7 +434,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, HD_, eps_, cs);
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, NKV_, NH_ / NKV_, HD_, cs);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, NKV_, NH_ / NKV_, HD_, causal_, cs);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");

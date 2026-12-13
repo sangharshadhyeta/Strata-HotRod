@@ -105,6 +105,7 @@ private:
     // The model geometry comes only from the pack's cfg lines: 0 means the key was missing and the load check refuses the pack (no model's
     // shape is assumed here).  rank_ and mask_token_ are the selector's and the vocabulary's, not a model's.
     int N_ = 0, L_ = 0, NH_ = 0, NKV_ = 0, HD_ = 0, I_ = 0, window_ = 0, group_ = 0, rank_ = 256, mask_token_ = 0;
+    bool causal_ = false;           ///< the block's attention mask: block row i sees block rows <= i (the pack's cfg causal, else its geometry; STRATA_DF2_CAUSAL)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     /// the dynamic convolutions' row of parameters: two convolutions of two taps over N / group groups each
     int conv_stride() const { return 4 * (N_ / group_); }

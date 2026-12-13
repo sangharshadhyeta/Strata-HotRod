@@ -110,7 +110,7 @@ template <int HD>
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
-                                                       int variant, int nkv, int gqa, int nh) {
+                                                       int variant, int nkv, int gqa, int nh, int causal) {
     constexpr int AS = HD + 4;     // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
     constexpr int PSTR = HD + 2;   // partial stride
     constexpr int UF = HD / 16;    // float4 per thread of one 32-key tile
@@ -209,6 +209,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window);   // s + row - j < window
+                    else if (ok && causal) ok = k - nctx <= row;             // causal block: block key j visible to block row i when j <= i
                     Sc[qi * 33 + t] = ok ? acc[i][j] : -INFINITY;
                 }
         }
@@ -729,12 +730,12 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 namespace {
 template <int HD>
 void launch_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                      int ring_slots, int window, float* part, int8_t* xq, float* xd, int nkv, int gqa, int nh, cudaStream_t cs) {
+                      int ring_slots, int window, float* part, int8_t* xq, float* xd, int nkv, int gqa, int nh, int causal, cudaStream_t cs) {
     constexpr int AS = HD + 4;
     const int bytes = (2 * 32 * AS + 32 * PS + 32 * 33 + 3 * 32) * (int) sizeof(float);
     cudaFuncSetAttribute(attn_part_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     attn_part_kernel<HD><<<dim3(nkv, kDf2MaxChunks, gqa / 4), 128, bytes, cs>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part,
-                                                                            g_attn_variant, nkv, gqa, nh);
+                                                                            g_attn_variant, nkv, gqa, nh, causal);
     check("attn_part");
     attn_merge_kernel<<<nkv * gqa * 8, HD, 0, cs>>>(part, xq, xd, nh, gqa, HD);
     check("attn_merge");
@@ -743,12 +744,12 @@ void launch_attention(const float* q, const float* kring, const float* vring, co
 
 // nh = nkv * gqa query heads (gqa a multiple of 4), hd 128 or 256; part holds kDf2MaxChunks x (nh * 8) x (hd + 2) floats
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, int nkv, int gqa, int hd, void* stream) {
+                   int ring_slots, int window, float* part, void* xq, float* xd, int nkv, int gqa, int hd, bool causal, void* stream) {
     if (gqa < 4 || gqa % 4 || nkv < 1) throw std::invalid_argument("df2_attention: query heads per K/V head must be a multiple of 4");
     const int nh = nkv * gqa;
     cudaStream_t cs = (cudaStream_t) stream;
-    if (hd == 128) launch_attention<128>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, static_cast<int8_t*>(xq), xd, nkv, gqa, nh, cs);
-    else if (hd == 256) launch_attention<256>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, static_cast<int8_t*>(xq), xd, nkv, gqa, nh, cs);
+    if (hd == 128) launch_attention<128>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, static_cast<int8_t*>(xq), xd, nkv, gqa, nh, causal ? 1 : 0, cs);
+    else if (hd == 256) launch_attention<256>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, static_cast<int8_t*>(xq), xd, nkv, gqa, nh, causal ? 1 : 0, cs);
     else throw std::invalid_argument("df2_attention: head dim must be 128 or 256");
 }
 

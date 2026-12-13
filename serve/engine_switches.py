@@ -147,6 +147,9 @@ ROWS = [
     ("--draft-conf", "DFlash2 window confidence", "number", 0.0, "With --draft dflash2: the window ends where the product of the selector's probabilities falls below this (0 = --spec-min-p).",
      num(0.0)),
     ("--draft-cap", "DFlash2 window cap", "number", 0.0, "The widest verify window with --draft dflash2 (0 = --spec as given).", num(0, True)),
+    ("STRATA_DF2_CAUSAL", "DFlash2 causal block", "toggle", None, "The DFlash2 block's attention mask: on, each block row sees only the block rows up to its own "
+     "(the Qwen4 drafter). Off, every block row sees the whole block. Unset: the drafter pack decides (its causal line; the Qwen4 drafter is causal).",
+     env_on_off()),
     ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
     # learning
     ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
