@@ -5151,6 +5151,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+        close_continued = False                         # #1053: the reply went on after that close (a second pass)
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
@@ -5467,6 +5468,12 @@ class Service:
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
+                                # The continuation's prompt is prompt + this pass's tokens + the close, without the stop
+                                # token that ended the pass: the engine's state after it has no copy of that stop token,
+                                # so the saved list must not have one either (it is what the engine holds, as a save checks)
+                                if raw_ids and raw_ids[-1] in self.stop_ids:
+                                    del raw_ids[-1]
+                                close_continued = True
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
@@ -5613,9 +5620,11 @@ class Service:
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
                         if self.pcache is not None and not par:
+                            # one plain pass, or the one continuation of reasoning_close_retry (the closed thinking and the answer
+                            # are what the engine holds, and its read of the prompt is the first pass's: request_stats)
                             if (not emb and finish in ("stop", "length") and not cancel.is_set()
-                                    and len(segments) == 1 and not recovery_count):
-                                # one plain pass: the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
+                                    and len(segments) == 1 + int(close_continued) and not recovery_count):
+                                # the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
                                 def pcache_after():
                                     try:
                                         note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm)   # a warm saves nothing
