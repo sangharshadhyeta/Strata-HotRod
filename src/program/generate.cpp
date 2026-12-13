@@ -7414,6 +7414,10 @@ int main(int argc, char** argv) {
             if (used_it != vram_file.end() && minfree_it != vram_file.end()) {
                 rt.used_mib = used_it->second;
                 rt.min_free_mib = minfree_it->second;
+                // this key's learned value stays a floor (not an addend): the serve path's bumps (a start that ended low, a window
+                // graph that could not be captured) still raise the reserve, and nothing is counted twice
+                if (const auto lk = vram_file.find(key); lk != vram_file.end())
+                    rt.default_mib = std::max<int64_t>(rt.default_mib, lk->second);
                 std::fprintf(stderr, "strata generate: VRAM reserve from the last start on this machine and setup (it used %lld MiB and "
                                      "its lowest free was %lld MiB; --vram-reserve-mib N sets it)\n",
                              (long long) rt.used_mib, (long long) rt.min_free_mib);
