@@ -188,7 +188,7 @@ ROWS = [
      "feed the drafter before its first draft. Off: the drafter starts cold, as before the prompt context.", env_on_off()),
     ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
     # learning
-    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
+    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little: the least used by your use (none until use is measured).",
      words("0")),
     ("STRATA_STANDIN_LEARN", "Stand-in learning", "words", "0", "Learn which stand-ins are safe.", words("1", "observe")),
     ("STRATA_STANDIN_BALANCE", "Stand-in balancing", "toggle", False, "Balance how often each expert stands in.",

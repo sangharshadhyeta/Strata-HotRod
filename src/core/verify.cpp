@@ -11507,14 +11507,21 @@ bool mask_learn_open(const std::string& path, std::string& msg) {
     MaskLearnState& s = *g_mlr;
     s.path = path;
     const bool loaded = mlr_load(s, path);
+    // A saved table with no measured exposure or harm holds no evidence for its levels (they were seeded by position, or never
+    // measured): they are dropped and seeded again from the profile in use, which is empty when it carries no use.
+    bool measured = false;
+    for (size_t i = 0; i < s.expo.size() && !measured; ++i) measured = s.expo[i] > 0.0 || s.harm[i] > 0.0;
+    const bool reseed = loaded && !measured;
+    if (reseed) std::fill(s.lv.begin(), s.lv.end(), uint8_t(0));
     mlr_relevel(s);
     if (!strata::kernels::route_mask_update(s.lv)) {
         msg = "the mask rows not uploaded";
         return false;
     }
-    msg = std::string(loaded ? "the saved table" : "a fresh table") + ", p " + std::to_string(s.p) +
+    msg = std::string(reseed ? "a saved table with no measured exposure, levels seeded again from the profile"
+                             : loaded ? "the saved table" : "a fresh table") + ", p " + std::to_string(s.p) +
           (mask_resident_on() ? ", resident swap, expensive experts, live" : ", the old rule (STRATA_MASK_RESIDENT=0)");
-    return loaded;
+    return loaded && !reseed;
 }
 
 bool mask_learn_save(const std::string& path, std::string& msg) {

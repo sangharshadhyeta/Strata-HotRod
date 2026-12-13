@@ -54,6 +54,11 @@ inline constexpr int32_t kNotResident = -1;
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
 
+/// True when the profile ends in its n_layers x n_expert int32 counts table (the frequency table the format names) and every entry is
+/// zero: the file says no pair was ever used, so its order is not a ranking by use.  False when there is no such table (the ranking
+/// stands as the file gives it) or it holds a count.  The mask's least-used ranking takes this as "no usage in this profile".
+bool profile_counts_all_zero(const std::string& path, int64_t n_layers, int64_t n_expert);
+
 /// #477 (--expert-profile-save): what the adaptive tier learned, as a profile ranking EVERY (layer, expert) pair -
 /// the experts resident in VRAM now first (where the swaps left the cache), then the rest; within each, by `heat`
 /// (the routing the adaptive tier counted since the start, descending), then by `prior` (the profile the engine

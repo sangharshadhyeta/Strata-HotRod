@@ -143,6 +143,27 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     return true;
 }
 
+bool profile_counts_all_zero(const std::string& path, int64_t n_layers, int64_t n_expert) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint32_t hdr[5] = {0, 0, 0, 0, 0};
+    const int64_t cnt = n_layers * n_expert;
+    bool ok = cnt > 0 && std::fseek(f, 4, SEEK_SET) == 0 && std::fread(hdr, 4, 5, f) == 5 && hdr[0] == 1u &&
+              (int64_t) hdr[1] == n_layers && (int64_t) hdr[2] == n_expert;
+    // the table follows the header (24 bytes) and the ranked pairs (4 bytes each), and it is present only when the file ends after it
+    const int64_t table_at = 24 + 4 * (int64_t) hdr[4];
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    ok = ok && !ec && (int64_t) size == table_at + 4 * cnt;
+    std::vector<int32_t> table((size_t) (ok ? cnt : 0));
+    ok = ok && std::fseek(f, (long) table_at, SEEK_SET) == 0 && std::fread(table.data(), 4, table.size(), f) == table.size();
+    std::fclose(f);
+    if (!ok) return false;
+    for (int32_t v : table)
+        if (v != 0) return false;
+    return true;
+}
+
 std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,
