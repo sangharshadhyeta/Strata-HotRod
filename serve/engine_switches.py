@@ -61,6 +61,12 @@ ROWS = [
      "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "
      "before. Applies only to models with K-quant experts; without the library the FP16 path is used.",
      env_on_off()),
+    ("STRATA_HC_UPMIX", "Fused stream up-projection (prompt)", "toggle", True,
+     "The prompt's hyper-connection up projection runs as one fused kernel (chunks of 33+ tokens), compiled for both "
+     "models' shapes. Answers exact; off: the unfused GEMM pair, as before.", env_on_off()),
+    ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
+     "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
+     "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",

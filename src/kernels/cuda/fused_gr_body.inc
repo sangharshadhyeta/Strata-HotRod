@@ -1227,18 +1227,10 @@ bool up75_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
-    if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = strata::sm75_default(major, minor) ? 2 : 1;   // Turing, STRATA_SM75_PERF=1
-    }
-    return per_dev[dev] == 2;
+    // default ON on every CUDA card since 13 Dec (was Turing-only): bitwise the same as gr_up_multi_kernel, faster on Turing,
+    // neutral on Ampere (A/B 13 Dec, answers exact); STRATA_GR_UP75=0 turns it off
+    static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : 1; }();
+    return env != 0;
 #endif
 }
 // sm_75: the staged down kernel's tokens per block (gridDim.y = ct / tg), 0 = one block row for all of them.

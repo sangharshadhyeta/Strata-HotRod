@@ -4667,9 +4667,9 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-                if (const char* u = std::getenv("STRATA_HC_UPMIX"); u != nullptr && u[0] == '1' &&
+                if (const char* u = std::getenv("STRATA_HC_UPMIX"); (u == nullptr || u[0] != '0') &&
                                                                     !strata::prefill::gr_upmix_shape_supported(g.n_embd, g.hc_lr))
-                    std::fprintf(stderr, "strata generate: STRATA_HC_UPMIX=1 has no compiled instance for this model's residual "
+                    std::fprintf(stderr, "strata generate: STRATA_HC_UPMIX (default on) has no compiled instance for this model's residual "
                                          "width and hc_lr: its up projection runs unfused\n");
                 if (const char* c = std::getenv("STRATA_GDN_CHUNKED"); c != nullptr && std::atoi(c) != 0 &&
                                                                        !strata::prefill::gdn_chunked_shape_supported(g.ssm_v_heads, g.ssm_conv_channels))

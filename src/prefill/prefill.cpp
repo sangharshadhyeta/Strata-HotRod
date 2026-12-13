@@ -461,7 +461,8 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
     return v;
 }
 inline bool hc_upmix() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    // default ON since 13 Dec (=0 off): both models have a compiled instance (2560/320, 2048/256); answers exact, A/B neutral
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e == nullptr || e[0] != '0'; }();
     return v;
 }
 // CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
