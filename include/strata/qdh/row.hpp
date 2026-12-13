@@ -62,6 +62,18 @@ public:
     int64_t qfn_n_embd() const { return Q_; }
     int64_t qfn_n_ff() const { return F_; }
 
+    /// Dense float views for the device path (M5), filled by open(): the expert dequantised with ggml's to_float, row-major.
+    /// gate and up [F][Q], down [Q][F].  The maps: fwd_W [H][Q], bwd_W [Q][H] (the vectors below, the same as the host path uses).
+    const std::vector<float>& gate_dense() const { return gate_f_; }
+    const std::vector<float>& up_dense() const { return up_f_; }
+    const std::vector<float>& down_dense() const { return down_f_; }
+    const std::vector<float>& fwd_W_dense() const { return fwd_W_; }
+    const std::vector<float>& fwd_in_dense() const { return fwd_in_; }
+    const std::vector<float>& fwd_out_dense() const { return fwd_out_; }
+    const std::vector<float>& bwd_W_dense() const { return bwd_W_; }
+    const std::vector<float>& bwd_in_dense() const { return bwd_in_; }
+    const std::vector<float>& bwd_out_dense() const { return bwd_out_; }
+
 private:
     RowSpec spec_;
     int64_t H_ = 0, Q_ = 0, F_ = 0;
@@ -70,6 +82,7 @@ private:
     uint8_t* blob_ = nullptr;      ///< raw_ aligned to 64 bytes: [gate | up | down] contiguous, fmt_.bytes long
     std::vector<float> fwd_W_, fwd_in_, fwd_out_;   ///< H*Q, H, Q
     std::vector<float> bwd_W_, bwd_in_, bwd_out_;   ///< Q*H, Q, H
+    std::vector<float> gate_f_, up_f_, down_f_;     ///< F*Q, F*Q, Q*F (dense, from the blob; M5)
     std::vector<float> q_, h_, ye_, y_;             ///< scratch: Q, F, Q, H (preallocated in open; no allocation in compute)
 };
 

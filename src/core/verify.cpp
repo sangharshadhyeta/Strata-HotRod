@@ -11,6 +11,8 @@
 #include "strata/core/subfit_learn.hpp"
 #include "strata/core/risk_concentration.hpp"
 #include "strata/kernels/subfit_capture.hpp"
+#include "strata/kernels/qdh_row_apply.hpp"   // QDH phase 2, M5: the donor row on the decode path
+#include "strata/qdh/row_decode.hpp"
 #include <random>
 #include "strata/core/route_control.hpp"
 #include <cstring>
@@ -2611,6 +2613,35 @@ long long g_sub_req_corr = 0, g_sub_req_subs = 0, g_sub_req_refused = 0;   // th
 std::unique_ptr<strata::core::subfit_learn::Learner> g_sub_learn;   // created with the stand-in learner's dims (make_sub_learn)
 std::unique_ptr<strata::core::subfit_learn::UploadPacker> g_sub_packer;   // the host side of the device tables (the mirror, the writes)
 uint64_t g_sub_learn_req = 0;                                         // the learner's samples since the request's end (the stats line)
+
+// QDH phase 2, M5 (STRATA_QDH_ROW on the window path; docs/qdh-proposals/engine_m5_notes.md).  Opened once, from Verifier::run (host code,
+// before any window is captured: the device allocations must not happen under a capture).  Unset: nothing is opened or allocated.
+std::unique_ptr<strata::qdh::DecodeRow> g_qdh_dec;
+bool g_qdh_dec_tried = false;
+void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool blocked) {
+    if (g_qdh_dec_tried) return;
+    const char* spec = std::getenv("STRATA_QDH_ROW");
+    if (spec == nullptr || spec[0] == '\0') return;
+    g_qdh_dec_tried = true;
+    if (std::getenv("STRATA_QDH_TRIGGER") != nullptr && std::getenv("STRATA_QDH_TRIGGER")[0] != '\0') {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_TRIGGER is set, but the router's risk writer is not wired yet; the decode row is off\n");
+        return;
+    }
+    if (blocked) {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path (the loop adapter, latent experts or the remote expert "
+                             "option is on); the decode row is off\n");
+        return;
+    }
+    auto d = std::make_unique<strata::qdh::DecodeRow>();
+    std::string err;
+    if (!d->open(spec, n_embd, n_layers, max_t, err)) {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
+        return;
+    }
+    std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window)\n", (long long) d->host_layer(),
+                 (double) d->spec_weight(), (long long) max_t);
+    g_qdh_dec = std::move(d);
+}
 // SPEC-substitute-fit shadow samples: the idle-time CPU evaluation of the stand-in on the exact input (subfit_shadow.hpp)
 std::unique_ptr<strata::core::subfit_shadow::Queue> g_shadow;
 std::string g_subfit_pack;                                            // --pack (Verifier::subfit_set_pack)
@@ -3343,6 +3374,7 @@ std::string Verifier::standin_learn_report() {
         st.probe_none = 0;
         st.probe_recs = 0;
     }
+    if (g_qdh_dec) out += g_qdh_dec->report();   // QDH M5: the donor row's rows applied / seen this request (between windows)
     if (st.bal_on) {
         int kept = 0, soft = 0;
         for (const int8_t s : st.bal_state) {
@@ -6287,6 +6319,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
+        // QDH phase 2, M5 (STRATA_QDH_ROW): the donor row of the host layer, after the combine (bo_ is whole) and before the stream write.
+        // The routed part is the same combine with the shared row zeroed (the same variant as above, so the same hit rows); then
+        // bo_ += g[t] * (y - routed) on the device (rows with g == 0 untouched).  Unset: g_qdh_dec is null and nothing here runs.
+        if (g_qdh_dec && g_qdh_dec->host_layer() == l && n > 0) {
+            strata::qdh::DecodeRow& qd = *g_qdh_dec;
+            float* const rt = qd.routed_dev() + (size_t) tb * N;
+            if (sg_gated_[grp]) {
+                native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, qd.zero_dev(), sh_g_ + tb, rt, N, K, n, cs, nullptr);
+            } else if (hits_in_combine) {
+                native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K, qd.zero_dev(), rt,
+                                                    N, K, n, cs, nullptr, nullptr, nullptr);
+            } else if (dec_batch && !g_no_combine_multi && n > 1 && native_moe_combine_enabled()) {
+                native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, qd.zero_dev(), rt, N, K, n, cs, nullptr);
+            } else {
+                for (int t = tb; t < te; ++t) {
+                    float* const ro = qd.routed_dev() + (size_t) t * N;
+                    if (learn) {   // the stand-in learner's per-row combine, without its tap (the tap records the shared-row sums; the row needs none)
+                        if (native_moe_combine_enabled())
+                            strata::kernels::native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, qd.zero_dev(), ro, g.n_embd, K, cs, nullptr);
+                        else
+                            strata::kernels::moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, qd.zero_dev(), ro, g.n_embd, K, cs, nullptr);
+                    } else {
+                        MoEBuffers mb = ss.moe;
+                        mb.weights = w_ + t * K; mb.shared = qd.zero_dev();
+                        if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, ro, cs, err)) return false;
+                    }
+                }
+            }
+            strata::kernels::qdh_row_apply(qd.args(mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, tb, n), cs);
+        }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         if (!stage_mark(cs, kStRows, err)) return false;   // rows+combine: the copy, the hit add, the shared join, the combine
@@ -7655,6 +7717,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    // QDH phase 2, M5: the donor row's device state, allocated here (host code, before any window of this call is captured)
+    qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -10344,6 +10408,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
+    qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());   // QDH M5 (host, before capture)
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;

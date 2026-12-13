@@ -7,6 +7,8 @@
 
 #include "strata/qdh/row.hpp"
 
+#include "ggml.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -372,6 +374,22 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         !load_npy_f32(s.fwd_out_mean, Q, fwd_out_, err) || !load_npy_f32(s.bwd_W, Q * H, bwd_W_, err) ||
         !load_npy_f32(s.bwd_in_mean, Q, bwd_in_, err) || !load_npy_f32(s.bwd_out_mean, H, bwd_out_, err))
         return false;
+
+    // 4. the expert as dense floats for the device path (M5): gate and up rows of Q values, down rows of F values, ggml's own dequantiser
+    const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt.gu_type);
+    const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt.d_type);
+    if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) {
+        err = "qdh row: the expert's format has no ggml dequantiser";
+        return false;
+    }
+    gate_f_.assign((size_t) (F * Q), 0.0f);
+    up_f_.assign((size_t) (F * Q), 0.0f);
+    down_f_.assign((size_t) (Q * F), 0.0f);
+    for (int64_t r = 0; r < F; ++r) {
+        tg->to_float(blob_ + (size_t) r * fmt.gu_row, gate_f_.data() + r * Q, Q);
+        tg->to_float(blob_ + fmt.up_off + (size_t) r * fmt.gu_row, up_f_.data() + r * Q, Q);
+    }
+    for (int64_t r = 0; r < Q; ++r) td->to_float(blob_ + fmt.down_off + (size_t) r * fmt.d_row, down_f_.data() + r * F, F);
 
     spec_ = s;
     H_ = H;

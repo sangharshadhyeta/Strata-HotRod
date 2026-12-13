@@ -87,10 +87,15 @@ ROWS = [
      "The prompt's MoE combine and the residual write with the next norm are one kernel (no combined-output round trip); "
      "bit-exact with the separate kernels (checked with STRATA_PF_FUSED_COMBINE_CHECK). Off: the separate kernels, as before.",
      env_on_off()),
-    ("STRATA_QDH_ROW", "QFN expert row on one host layer (prompt)", "text", "",
+    ("STRATA_QDH_ROW", "QFN expert row on one host layer (prompt and decode)", "text", "",
      "A spec file (key value lines) for one extra row on one layer's MoE output: a QFN expert through fixed maps, "
-     "added as g times (its output minus the host's routed part). Read once at the first prompt. Empty: off. Refused, with the "
-     "row off, on the fused combine, a multi-GPU peer, the loop or latent experts.", {}),
+     "added as g times (its output minus the host's routed part). The prompt reads it at the first prompt; the decode windows "
+     "open it once before the first window, and their row runs inside the captured window with the weights on the device "
+     "(default: the spec's weight on every row). Empty: off, and nothing is allocated. Refused with the row off: on the decode "
+     "path, the loop, latent experts or the remote expert option; on the prompt, the fused combine or a multi-GPU peer.", {}),
+    ("STRATA_QDH_TRIGGER", "QFN row trigger threshold (not wired yet)", "text", "",
+     "Reserved for the per-row trigger (rows over a risk threshold get the weight, the others 0). The router's per-layer risk "
+     "writer is not wired yet: with this set the decode row is refused and stays off. Empty: off.", {}),
     ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
