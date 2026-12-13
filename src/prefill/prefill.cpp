@@ -3686,9 +3686,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     } lm_stage;
     bool lm_stage_on = false;               // the host part goes through lm_stage (set with the carve in the setup below)
-    bool lm_on = false, lm_first = false;   // the expert map: this run's layer-major passes, and the layer's first chunk
-    size_t lm_cap = 0, lm_used = 0, lm_reused = 0;
+    bool lm_on = false;                     // the expert map: this run's layer-major passes
+    size_t lm_cap = 0, lm_used = 0, lm_reused = 0, lm_twice = 0;
     std::vector<int64_t> lm_off;            // per expert: its offset in the map for the current layer, or -1
+    std::vector<char> lm_seen;              // per expert: streamed earlier in the current layer's pass (the "streamed twice" count)
     std::vector<int32_t> lm_steps;          // every token's QSA step records (a layer's pass uploads its chunk's)
     std::vector<char> lm_carry;             // per chunk: the layer's last write normed R for the next layer's first half (step 1: recomputed there, not carried)
     const size_t lm_xs = (size_t) (D + (hc_pad() ? XN_PAD : 0));
@@ -6016,7 +6017,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                                if (lm_on && !lm_first && lm_off[(size_t) e] >= 0) continue;   // layer-major: in the map
+                                if (lm_on && lm_off[(size_t) e] >= 0) continue;   // layer-major: in the map
                                 if (m.src->pinned(l, e)) continue;
                                 job_of[j] = (int) js.size();
                                 if (m.src->prompt_copies(l, e)) {   // CS-T: copied by the source
@@ -6034,7 +6035,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int32_t e = order[j];
                             const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                             if (resident) { if (phase_timers) lm_skip_n.fetch_add(1); return true; }
-                            if (lm_on && !lm_first && lm_off[(size_t) e] >= 0) {   // layer-major: the layer's map has it
+                            if (lm_on && lm_off[(size_t) e] >= 0) {   // layer-major: the layer's map has it
                                 stage_of[j] = -2;
                                 ++lm_reused;
                                 if (phase_timers) lm_skip_n.fetch_add(1);
@@ -6067,7 +6068,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 err = std::string("prefill: an expert copy call failed: ") + cudaGetErrorString((cudaError_t) cb) + " (the prompt's experts are not trusted: the request stops)";
                                 return false;
                             }
-                            if (lm_on && lm_first) {
+                            if (lm_on) {   // every chunk of the layer fills the map, not only its first: a later chunk's new expert is kept for the chunks after it
+                                if (lm_seen[(size_t) e]) ++lm_twice;
+                                lm_seen[(size_t) e] = 1;
                                 const size_t bytes = (size_t) lay.blob_bytes(l), off = (lm_used + 255) & ~(size_t) 255;
                                 if (off + bytes <= lm_cap) {
                                     note_copy(cudaMemcpyAsync(lmh.map + off, m.stage_dev[sl], bytes, cudaMemcpyDeviceToDevice, m.copy));
@@ -7205,6 +7208,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         lm_off.assign((size_t) g.n_expert, -1);
+        lm_seen.assign((size_t) g.n_expert, 0);
         lm_steps.assign((size_t) n * strata::kernels::kStepCount, 0);
         lm_carry.assign((size_t) ((n + C - 1) / C), 0);
         lm_sync.s = m.cs;
@@ -7307,9 +7311,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // the previous layer's last reads of the map are done before this layer's first writes into it
             cudaStreamWaitEvent(m.copy, lmh.ev, 0);
             std::fill(lm_off.begin(), lm_off.end(), (int64_t) -1);
+            std::fill(lm_seen.begin(), lm_seen.end(), (char) 0);
             lm_used = 0;
             for (int64_t ci = 0; ci < nch; ++ci) {
-                lm_first = ci == 0;
                 if (!run_chunk(ci * C, PH_LAYER, l)) return false;
                 // the serve's progress moves with the passes (the chunks report only at the tail): the share of the chunk-layer
                 // steps done, as tokens - after every chunk, so the Monitor's line moves without long steps
@@ -7344,9 +7348,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (int64_t ci = 0; ci < nch; ++ci)
                 if (!run_chunk(ci * C, PH_TAIL, 0)) return false;
         }
-        std::fprintf(stderr, "strata prefill: layer-major: %lld chunks, %lld layers, %lld experts streamed, %lld reused from "
+        std::fprintf(stderr, "strata prefill: layer-major: %lld chunks, %lld layers, %lld experts streamed (%lld streamed twice), %lld reused from "
                              "the layer map (%.0f MB, %s)\n", (long long) nch, (long long) g.n_layers,
-                     (long long) (stats_.experts_streamed - streamed0), (long long) lm_reused, lm_cap / 1048576.0,
+                     (long long) (stats_.experts_streamed - streamed0), (long long) lm_twice, (long long) lm_reused, lm_cap / 1048576.0,
                      lm_map_src);
         // the residual traffic of the passes (copy-in at a pass's start, copy-out at its end), timed by its CUDA events
         double copy_ms = 0;
