@@ -73,6 +73,8 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve import apichat  # noqa: E402  (the API conversations the web page lists as chats: docs/API_CHAT_VIEW.md)
+from serve.apichat import ApiChats  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -3869,6 +3871,8 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        # the API conversations the web page lists as chats (serve/apichat.py): on unless "api_chat_view": false
+        self.api_chats = ApiChats()
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -6200,7 +6204,8 @@ def make_handler(svc: Service):
         timeout = CLIENT_TIMEOUT_S                          # a stalled client (not reading or not sending) is dropped, not waited for
 
         record = None                                       # #332: this request's monitor record, if kept
-        watch_done = None                                   # #430 #431: stops this request's disconnect watcher
+        chat_entry = None                                   # serve/apichat.py: this request's entry in the API chat view, if any
+        watch_done = None                                  # #430 #431: stops this request's disconnect watcher
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
@@ -6407,6 +6412,8 @@ def make_handler(svc: Service):
             if self.record is not None:
                 with svc.status_lock:
                     self.record.update(values)
+            if self.chat_entry is not None and isinstance(values.get("error"), dict):
+                svc.api_chats.fail(self.chat_entry, values["error"].get("message") or "error")
 
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
@@ -6437,6 +6444,8 @@ def make_handler(svc: Service):
             self.end_headers()
 
         def _json(self, code, obj, headers=None):
+            if self.chat_entry is not None and code >= 400 and isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+                svc.api_chats.fail(self.chat_entry, obj["error"].get("message") or f"HTTP {code}")   # the chat view's reply
             if getattr(self, "answer_started", False):
                 # the answer is already on the wire (a stream that began, or an earlier response): a second HTTP response
                 # written into its body corrupts it.  A stream ends with its API's own error event instead.
@@ -6533,6 +6542,10 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     tl_after, tl_base = timeline_query(self.path)    # the Monitor's timeline rows since its last poll
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path, tl_after=tl_after, tl_base=tl_base))
+                return
+            if path == "/api/chats" or path.startswith("/api/chats/"):      # the web page's API chat list (serve/apichat.py)
+                if self._authorized():
+                    self._api_chats(path)
                 return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
@@ -6648,6 +6661,7 @@ def make_handler(svc: Service):
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
         def _post(self):
+            self.chat_entry = None
             if not self._authorized():
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
@@ -6766,6 +6780,9 @@ def make_handler(svc: Service):
                     (self._anthropic if anthropic else self._openai)(req, warm=True)
                 elif path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
+                    # the API chat view: a program's request is listed; the web page's own chat (its header) is kept in the browser
+                    if self.headers.get(apichat.PAGE_HEADER) != "1":
+                        self.chat_entry = svc.api_chats.begin(path, req)
                 if warm:
                     pass
                 elif path == "/v1/responses":
@@ -6834,6 +6851,9 @@ def make_handler(svc: Service):
                 if self.watch_done is not None:
                     self.watch_done.set()
                 record = self.record
+                if self.chat_entry is not None:                  # the API chat view: the request is over (serve/apichat.py)
+                    svc.api_chats.end(self.chat_entry, (record or {}).get("outcome") or "completed")
+                    self.chat_entry = None
                 if record is not None:
                     with svc.status_lock:
                         record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
@@ -7094,10 +7114,55 @@ def make_handler(svc: Service):
             self._cors()
             self.end_headers()
 
+        def _api_chats(self, path):
+            """GET /api/chats: the API conversations the web page lists (serve/apichat.py), newest first; /api/chats/<id>
+            one in full; /api/chats/<id>/live the same one as a server-sent stream: an "entry" event, then what the reply
+            gains (text, reasoning, and its state, usage, speed when done).  A stream that falls behind is not waited for by
+            the request that writes it, and a follower that goes away is simply dropped."""
+            rest = path[len("/api/chats"):].strip("/")
+            if not rest:
+                return self._json(200, svc.api_chats.listing())
+            entry_id, _, tail = rest.partition("/")
+            if tail == "":
+                view = svc.api_chats.view(entry_id)
+                if view is None:
+                    return self._json(404, {"error": {"message": "no such chat (the server keeps the newest ones only)"}})
+                return self._json(200, view)
+            if tail != "live":
+                return self._json(404, {"error": {"message": "not found"}})
+            meta = svc.api_chats.view(entry_id)
+            if meta is None:
+                return self._json(404, {"error": {"message": "no such chat (the server keeps the newest ones only)"}})
+            self._sse()
+            head = {k: v for k, v in meta.items() if k not in ("text", "reasoning")}
+            try:
+                self.wfile.write(b"data: " + json.dumps({"entry": head}, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
+                sent = {"text": 0, "reasoning": 0, "version": None}     # what the follower has: all of it comes in the stream
+                last_write, last = time.monotonic(), None
+                keep = min(10.0, max(1.0, CLIENT_TIMEOUT_S / 3))
+                while True:
+                    ev = svc.api_chats.follow(entry_id, sent, wait_s=1.0)
+                    if ev is None:
+                        break
+                    key = (ev["state"], ev["finish"], ev["error"], ev["done"], str(ev["usage"]))
+                    if ev["text"] or ev["reasoning"] or key != last:
+                        self.wfile.write(b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.flush()
+                        last_write, last = time.monotonic(), key
+                    elif time.monotonic() - last_write >= keep:
+                        self.wfile.write(b": keep-alive\n\n")         # an SSE comment: the connection is still wanted
+                        self.wfile.flush()
+                        last_write = time.monotonic()
+                    if ev["done"]:
+                        break
+            except OSError:
+                pass                                              # the follower went away: nothing else is affected
+
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
             are when the monitor is off)."""
-            if self.record is None:
+            if self.record is None and self.chat_entry is None:
                 return items
             return self._captured(items, api)
 
@@ -7105,6 +7170,10 @@ def make_handler(svc: Service):
             try:
                 for item in items:
                     if item is not None:
+                        # the API chat view (serve/apichat.py) copies what the client gets; it never raises or waits
+                        if self.chat_entry is not None:
+                            svc.api_chats.absorb(self.chat_entry, api, item)
+                    if item is not None and self.record is not None:
                         if api == "openai":
                             delta = item["choices"][0]["delta"]
                             content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
@@ -8289,6 +8358,12 @@ def main() -> int:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    # the API chat view (serve/apichat.py): the last N API requests, listed in the web page's chat list. On by default;
+    # "api_chat_view": false turns it off, "api_chat_view_size" sets N (default 50)
+    chat_size = cfg.get("api_chat_view_size", apichat.DEFAULT_SIZE)
+    if isinstance(chat_size, bool) or not isinstance(chat_size, int) or chat_size < 1:
+        raise SystemExit("[strata] config \"api_chat_view_size\" must be a whole number of 1 or more")
+    svc.api_chats = ApiChats(enabled=cfg.get("api_chat_view") is not False, size=chat_size)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

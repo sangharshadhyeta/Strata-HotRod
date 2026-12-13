@@ -3,7 +3,8 @@
 // the pure part is serve/web/history.js, the browser store is serve/web/chatstore.js.
 //
 // Both are opt-in (Chat settings > Chats) and off by default: off, the page keeps the one chat it always had, with "New chat"
-// clearing it (and an Undo). Nothing here goes to the server.
+// clearing it (and an Undo). The user's chats are not sent to the server. The one exception is the API requests section
+// (docs/API_CHAT_VIEW.md): the server's record of programs' requests is read from it (GET api/chats), never written.
 //
 // This file is loaded before app.js and uses its globals when its functions run: $, esc, icon, node, toast, store, settings,
 // messages, attachments, busy, pending, setBusy, renderChat, renderAttachments, autosize, generateReply, releasePending.
@@ -25,6 +26,9 @@ let chats = [], chat = null, chatId = "";
 let sidebarQuery = "", sidebarOpen = true;
 let undoState = null;                // one change, in memory until a new question, another chat or a reload
 let panel = null;                    // the open "Rewind to here" panel or answer editor: {kind, index, el}
+// the API requests (docs/API_CHAT_VIEW.md): the server's list, the one on the screen ("" when one of the user's chats is),
+// its reply so far, and the live stream of it
+let apiList = null, apiOpen = "", apiReply = null, apiFollowCtl = null;
 const chatStore = StrataChatStore.createChatStore({
   onProblem(kind) {
     toast("warn", tr("store.title", "Chat list not saved"), kind === "memory"
@@ -40,6 +44,7 @@ function setMessages(next) {
   if (chat) chat.messages = next;
 }
 function saveChat() {
+  if (apiOpen) return;                                   // a request from a program is shown, not kept: its chat is not changed
   if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
   chat.time = Date.now();
   chatStore.put(H.cleanChat(chat));
@@ -69,6 +74,7 @@ async function openChats(fromScreen) {
 }
 async function setChatList(on, fromScreen) {
   listOn = on;
+  clearApi();
   $("sidebar").hidden = !on;
   $("new-btn").hidden = on;                              // the list has its own New chat
   if (!on) {                                             // off writes the single chat, so a reload shows the chat you were in
@@ -103,8 +109,14 @@ function renderSidebar() {
   const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
   box.innerHTML = "";
+  // the API requests come first, under their own heading (hidden while a search is typed: it searches the chats)
+  const apis = apiList && apiList.enabled && !sidebarQuery.trim() ? apiList.chats : [];
+  if (apis.length) {
+    box.appendChild(node("p", "sidebar-group", tr("api.group", "API requests")));
+    for (const a of apis) box.appendChild(apiItem(a));
+  }
   if (!list.length) {
-    box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
+    if (!apis.length) box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
   } else {
     let group = "";
     for (const c of list) {
@@ -117,6 +129,7 @@ function renderSidebar() {
 }
 
 function showChat(c) {
+  clearApi();
   clearUndo();
   chat = c; chatId = c.id; messages = c.messages;
   store.set("chatId", chatId);
@@ -126,14 +139,14 @@ function showChat(c) {
 function openChat(id) {
   if (busy) { stillWriting(); return; }
   const c = chats.find((x) => x.id === id);
-  if (!c || c === chat) return;
+  if (!c || (c === chat && !apiOpen)) return;
   releasePending();
   closePanel();
   showChat(c);
 }
 function startChat() {
   if (busy) { stillWriting(); return; }
-  if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
+  if (!apiOpen && !messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
   releasePending();
   closePanel();
   const prev = chatId, c = H.newChat();
@@ -255,7 +268,7 @@ function undoHistory() {
 const hiddenText = (n) => tr("hist.hidden", {one: "{n} message hidden", other: "{n} messages hidden"}, {n});
 
 function msgActions(m, i) {
-  if (!settings.chatEdit) return null;
+  if (apiOpen || !settings.chatEdit) return null;       // a request from a program is read only: no buttons
   if (busy && busy.msg === m) return null;              // the answer being written has no buttons until it is done
   const row = node("div", "history-actions");
   const lock = historyLocked();
@@ -429,14 +442,140 @@ function branchHere(i) {
 }
 
 // ------------------------------------------------------------------ wiring (called once by app.js)
+// ------------------------------------------------------------------ API requests (docs/API_CHAT_VIEW.md)
+// A program's requests to the server (POST /v1/chat/completions, /v1/messages, /v1/responses) are listed by the server
+// (GET api/chats, read every 2 s while the list is on). Opening one shows it with the chat's own message rendering, read only:
+// the server's record of it is followed (GET api/chats/<id>/live) so a request in flight streams in. Nothing is kept here.
+function apiItem(a) {
+  const row = node("div", `chat-item api-item${apiOpen === a.id ? " on" : ""}`);
+  row.dataset.api = a.id;
+  const t = a.preview || tr("api.untitled", "API request");
+  const state = a.state === "waiting" ? tr("api.waiting", "waiting") : a.state === "answering" ? tr("api.answering", "answering") : "";
+  row.innerHTML = `<button class="chat-item__title" data-open-api title="${esc(t)}">${esc(t)}</button>` +
+    (state ? `<span class="chat-item__actions muted small">${esc(state)}</span>` : "");
+  return row;
+}
+let apiDrawn = "";                    // the list as last drawn: a poll that changes nothing draws nothing
+async function loadApiList() {
+  let j;
+  try {
+    const r = await fetch("api/chats", {headers: headers()});
+    if (!r.ok) return;
+    j = await r.json();
+  } catch (e) { return; }                              // the server is not reachable: the list keeps what it showed
+  apiList = j;
+  if (document.querySelector(".chat-item__input")) return;   // a rename in progress is not drawn over: the next poll does it
+  const key = JSON.stringify(j);
+  if (key === apiDrawn) return;
+  apiDrawn = key;
+  renderSidebar();
+}
+// the server's message as the page's message: a user bubble; a system or tool message is one too, its label says what it is
+function apiChatMessages(entry) {
+  const time = entry.started_at * 1000;
+  const out = entry.messages.map((x) => (x.role === "assistant"
+    ? {role: "assistant", text: x.text, reasoning: "", time}
+    : {role: "user", text: x.text, time, ...(x.role === "user" ? {} : {label: x.role})}));
+  apiReply = {role: "assistant", text: "", reasoning: "", time};
+  out.push(apiReply);
+  return out;
+}
+function apiMeta(ev) {                                  // what is known once the reply is done: the engine's own counts and speed
+  const parts = [];
+  const n = ev.usage && ev.usage.output_tokens;
+  if (n) parts.push(tr("chat.tokens", "{n} tokens", {n: fmt(n)}));
+  if (ev.tok_s) parts.push(tr("chat.decodeRate", "decode {r} tok/s", {r: fmt(ev.tok_s, 1)}));
+  if (ev.finish) parts.push(tr("api.finish", "finish: {f}", {f: ev.finish}));
+  if (ev.state === "disconnected") parts.push(tr("api.disconnected", "the client went away"));
+  return parts.join(" · ");
+}
+// one event of the live stream: the entry (first), then the reply's new text with the state so far
+function apiEvent(id, ev) {
+  if (apiOpen !== id) return;
+  if (ev.entry) {
+    messages = apiChatMessages(ev.entry);
+    renderChat();
+    labelApi();
+    return;
+  }
+  if (!apiReply) return;
+  apiReply.text += ev.text || "";
+  apiReply.reasoning += ev.reasoning || "";
+  apiReply.error = ev.error || null;
+  apiReply.meta = ev.done ? apiMeta(ev) : "";
+  apiReply.liveMeta = ev.done ? "" : tr("api.answering", "answering");
+  const el = $("chat").lastElementChild;
+  if (el && el.classList.contains("st-msg--assistant")) updateAssistant(el, apiReply, !ev.done);
+  scrollDown();
+}
+// the role of a message that is not the user's or the answer: its meta line says so (msgEl writes "You")
+function labelApi() {
+  for (const el of $("chat").querySelectorAll(".st-msg--user")) {
+    const m = messages[+el.dataset.i];
+    if (m && m.label) el.querySelector(".st-msg__meta").textContent = `${m.label} · ${timeStr(m.time)}`;
+  }
+}
+async function followApi(id) {
+  const ctl = new AbortController();
+  apiFollowCtl = ctl;
+  try {
+    const r = await fetch(`api/chats/${encodeURIComponent(id)}/live`, {headers: headers(), signal: ctl.signal});
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;          // ": keep-alive" comments
+        let ev;
+        try { ev = JSON.parse(line.slice(5)); } catch (e) { continue; }
+        if (apiFollowCtl !== ctl) return;
+        apiEvent(id, ev);
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError" && apiFollowCtl === ctl) toast("warn", tr("api.followFailed", "The request could not be followed"), e.message || String(e), 6000);
+  } finally {
+    if (apiFollowCtl === ctl) apiFollowCtl = null;
+  }
+}
+function openApi(id) {
+  if (busy) { stillWriting(); return; }
+  if (apiOpen === id || !apiList || !apiList.chats.some((x) => x.id === id)) return;
+  releasePending();
+  closePanel();
+  clearApi();
+  apiOpen = id;
+  messages = [];
+  renderChat();
+  setBusy(false);                                      // the composer goes read only
+  followApi(id);
+}
+// leave the view of a request from a program (the user's chat is on the screen again, as it was)
+function clearApi() {
+  if (apiFollowCtl) { apiFollowCtl.abort(); apiFollowCtl = null; }
+  if (!apiOpen) return;
+  apiOpen = ""; apiReply = null;
+  if (chat) messages = chat.messages;
+  setBusy(!!busy);
+}
+
 function initChats() {
   $("sidebar-toggle").onclick = () => setSidebar(!sidebarOpen, true);
+  setInterval(() => { if (listOn) loadApiList(); }, 2000);
   $("sidebar-new").onclick = startChat;
   $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });
   $("sidebar-list").addEventListener("click", (e) => {
     // a click inside the rename field is caret placement, not a click on the row: the row's handler would open the chat,
     // which re-renders the list and takes the field away mid-click
     if (e.target.closest(".chat-item__input")) return;
+    const api = e.target.closest(".api-item");
+    if (api) { openApi(api.dataset.api); return; }
     const row = e.target.closest(".chat-item");
     if (!row) return;
     const c = chats.find((x) => x.id === row.dataset.id);

@@ -2203,6 +2203,16 @@ Structured SSE buffers the answer while sending keep-alive comments. It emits co
 then usage/timings and `[DONE]`; failures emit an SSE error and `[DONE]` without invalid content deltas.
 `/v1/status.structured_output` advertises the formats, validation method and buffered streaming behavior.
 
+### API chat view (on by default)
+
+The web page lists the last API requests as chats, under "API requests" in its chat list (Chat settings > Chats):
+each program's request to `/v1/chat/completions`, `/v1/messages` or `/v1/responses` appears with its messages and
+its reply as it is produced. The server keeps them in memory only. Two config keys (in `strata-<model>.json`):
+`"api_chat_view": false` turns the record off (the API answers the same either way), and `"api_chat_view_size": N`
+sets how many requests are kept (default 50). `GET /api/chats` lists them, `GET /api/chats/<id>` gives one, and
+`GET /api/chats/<id>/live` streams one as it is written. They follow the API key rule of `/api/requests`. The
+page's own chats are not recorded here (the page sends `X-Strata-Page: 1`). See `docs/API_CHAT_VIEW.md`.
+
 ### API request monitor
 
 Off by default, since it keeps prompts and answers in memory: turn it on with `"api_monitor": true` in

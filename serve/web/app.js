@@ -1909,10 +1909,11 @@ function busyHint() {
 const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";
 function setBusy(on) {
   $("stop-btn").hidden = !on;
-  $("send-btn").disabled = (on && !parksWhileBusy()) || !!panel;
-  $("input").disabled = !!panel;
-  $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
-                                         : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
+  $("send-btn").disabled = (on && !parksWhileBusy()) || !!panel || !!apiOpen;
+  $("input").disabled = !!panel || !!apiOpen;
+  $("composer-hint").textContent = apiOpen ? tr("api.readOnly", "A request from a program: read only. Open a chat to write.")
+                                 : panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
+                                 : on ? busyHint() : tr("composer.newline", "Shift+Enter: new line");
   if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
   $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
   renderUndoBar();
@@ -1992,6 +1993,7 @@ function settlePending(cut, finished) {
 
 // the message box (or a parked message, `payload`) becomes a user turn and a reply is asked for
 async function send(payload) {
+  if (apiOpen) return;                                // a request from a program is read only (chats-ui.js)
   const own = !payload;
   const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
                         files: attachments.filter((a) => a.kind === "file")};
@@ -2097,8 +2099,9 @@ async function generateReply() {
   let firstAt = null, thinkStart = null, usage = null, timings = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
-    const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                   signal: controller.signal});
+    // X-Strata-Page: this chat is the page's own (kept in the browser), so the server's API chat list leaves it out
+    const r = await fetch("v1/chat/completions", {method: "POST", headers: {...headers(true), "X-Strata-Page": "1"},
+                                                   body: JSON.stringify(body), signal: controller.signal});
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
