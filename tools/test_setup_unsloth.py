@@ -138,6 +138,8 @@ class FakeGGUF:
     def __init__(self, path):
         names = ["per_layer_token_embd.weight"] if "00002-of" in str(path) else ["blk.0.ffn_up_exps.weight"]
         self.tensors = [types.SimpleNamespace(name=n) for n in names]
+        # the Flash-Next shape (48 layers, 512 experts, top-10) from the file's metadata, as the real reader gives it
+        self.metadata = {"qwen4exp.block_count": 48, "qwen4exp.expert_count": 512, "qwen4exp.expert_used_count": 10}
 
 
 class Base(unittest.TestCase):
@@ -591,15 +593,15 @@ class StrixHaloCache(Base):
         self.assertEqual(args[args.index("--resident-budget-gib") + 1], "55")
         slots = int(args[args.index("--expert-cache") + 1])
         # 124 - 24 (left) - 55 (budget) = 45 GiB of 1.1 x the average expert (59.5 GB / 24576)
-        self.assertEqual(slots, int(45 / (59.5e9 / setup.UMA_EXPERTS * 1.1 / 2**30)))
-        self.assertTrue(0 < slots < setup.UMA_EXPERTS)
+        self.assertEqual(slots, int(45 / (59.5e9 / (48 * 512) * 1.1 / 2**30)))
+        self.assertTrue(0 < slots < (48 * 512))
         self.assertIn("expert cache: %d slots (not auto)" % slots, out)
 
     def test_never_more_than_all_the_experts(self):
-        self.assertEqual(setup.uma_expert_cache("UD-IQ4_XS", 512.0, 55), setup.UMA_EXPERTS)
+        self.assertEqual(setup.uma_expert_cache("UD-IQ4_XS", 512.0, 55, 0.0, 48 * 512), 48 * 512)
 
     def test_no_room_keeps_auto_and_says_so(self):
-        self.assertIsNone(setup.uma_expert_cache("UD-IQ4_XS", 64.0, 40))
+        self.assertIsNone(setup.uma_expert_cache("UD-IQ4_XS", 64.0, 40, 0.0, 48 * 512))
         code, out, cfg = self.run_halo(64.0, ("--context", "8192", "--resident-budget-gib", "40"))
         self.assertEqual(code, 0, out)
         args = cfg["args"]

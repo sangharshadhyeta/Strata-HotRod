@@ -422,7 +422,7 @@ class VramReserve(unittest.TestCase):
         self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "2048")
         self.assertIn("VRAM kept free for other programs: 2048 MiB", out)
         code, out, cfg, _ = self.install()
-        self.assertNotIn("--vram-reserve-mib", cfg["args"])          # not given: the engine's default, as before
+        self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], str(setup.SHARED_VRAM_RESERVE_MIB))   # not given: the shared default
 
     def test_with_images_one_value(self):
         code, out, cfg, _ = self.install("--vision", "cpu", "--vram-reserve-mib", "1500")
@@ -477,7 +477,7 @@ class SmallCardTip(unittest.TestCase):
     def test_a_6gb_card(self):
         code, out, cfg, _ = self.install(6.0)
         self.assertEqual(code, 0, out)
-        self.assertNotIn("--vram-reserve-mib", cfg["args"])          # the engine decides (no fixed reserve)
+        self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], str(setup.SHARED_VRAM_RESERVE_MIB))   # the shared default (QFN's measured value)
         self.assertIn("no VRAM is left for the expert cache", out)
         self.assertIn("--draft-vocab en", out)
         self.assertIn("--mtp", cfg["args"])                          # the draft layer stays: the server needs it
@@ -487,7 +487,7 @@ class SmallCardTip(unittest.TestCase):
             code, out, cfg, _ = self.install(vram)
             self.assertEqual(code, 0, out)
             self.assertNotIn("no VRAM is left for the expert cache", out)
-            self.assertNotIn("--vram-reserve-mib", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], str(setup.SHARED_VRAM_RESERVE_MIB))
 
     def test_a_given_reserve_is_kept(self):
         code, out, cfg, _ = self.install(6.0, "--vram-reserve-mib", "500")
