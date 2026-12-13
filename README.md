@@ -9,13 +9,27 @@
 
 **Technical Architecture and Research Proposal**
 
-**Version:** 0.5  
+**Version:** 0.6 (14 Dec 2026; v0.5 text below unchanged except Phase 2)  
 **Status:** Consolidated architecture proposal  
-**Initial host:** Qwen3.8-Flash-Next (QFN)  
+**Host:** Qwen4-35B-A3B (fully loaded, does the work)  
+**Expert donor:** Qwen3.8-Flash-Next (QFN): experts read on demand, never fully loaded  
 **Planned successor host:** Qwen4 Air  
-**Capability donor:** Qwen4-35B-A3B  
 **Execution engine:** Strata-HotRod  
 **Core design objective:** One unified, adaptive and continuously evolving model capable of improving its own capabilities through observed outcomes and recursive self-improvement.
+
+---
+
+## Revision 0.6 (14 Dec 2026)
+
+- **The roles are reversed against v0.5:** the 35B is the host and runs fully loaded at its own speed; some of its routed
+  picks are served by QFN experts read on demand from QFN's pack. QFN is never fully loaded. The aim: *the 35B's speed,
+  with QFN's quality where it is required.*
+- **Neither model's weights are modified.** The maps between the two models' spaces, the layer pairing, the mask and the
+  escalation set are small learned side files, versioned and switchable off with one flag.
+- **The mask selects the experts that are not required** over the combined pool (the 35B's experts and the mapped QFN
+  experts), with RCO-style selection (§11) and GSQ-style soft gates (§10), learned from the user's own traffic.
+- Where v0.5 below says "host" for QFN and "donor" for the 35B, read the roles of this revision. Phase 2 (§37) is
+  replaced; the plan and its stop/go bars are in [docs/PLAN-qdh-phase2.md](docs/PLAN-qdh-phase2.md).
 
 ---
 
@@ -987,13 +1001,17 @@ QDH should have broad freedom to investigate and propose changes, but evidence m
 - Verify GPU/RAM/SSD residency and cache interfaces.
 - Identify required loader and execution changes.
 
-### Phase 2 — Unified Expert Pool
+### Phase 2 — Unified Expert Pool (revised 0.6: the 35B host, QFN experts on demand)
 
-- Extract source experts.
-- Establish layer and tensor correspondence.
-- Build the expert registry.
-- Validate host-compatible expert execution.
-- Integrate initial 35B-derived generic experts.
+- Record both models on the same text; pair their layers and fit the maps between the two spaces (no weights changed).
+- Probe offline: a mapped QFN expert's output against the 35B's own MoE output.
+- Build the expert registry over both models (host / donor roles).
+- Select the experts per layer with RCO-style selection and GSQ-style soft gates; the mask hides those not required.
+- Engine milestone: one layer pair, one QFN expert, read on demand, bit-identical at weight 0.
+- Trigger: bring in QFN experts only where the 35B is unsure.
+- Evaluate on a panel where QFN beats the 35B: the 35B alone, QFN alone and the hybrid; answers read by hand.
+
+Full plan and stop/go bars: [docs/PLAN-qdh-phase2.md](docs/PLAN-qdh-phase2.md).
 
 ### Phase 3 — EICE and Expert Engineering
 
