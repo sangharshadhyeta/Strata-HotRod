@@ -141,6 +141,8 @@ ROWS = [
      "Read ahead some guesses a stand-in would replace, from idle drive time, so they can be computed exactly.", env_on_off()),
     ("STRATA_LA_TIMING", "Look-ahead cost timing", "toggle", False,
      "Time what the GPU look-ahead and its learner cost per decode window (one line per request).", env_on_off()),
+    ("STRATA_LA_SCORE_ON_TRAIN", "Look-ahead learner on training windows", "toggle", False,
+     "Run the look-ahead learner's forward and scoring only in the windows it trains, so a window no reader needs skips the GEMV.", env_on_off()),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
      "How much the look-ahead values exactly right guesses.", num()),
     ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",

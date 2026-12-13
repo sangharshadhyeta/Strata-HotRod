@@ -2836,8 +2836,11 @@ struct LaFwdArgs {
     const float* B[kLaSlots];
     const int* lead;
     int n, H, ne;               // ne: the expert count (the route config's; pred, route and B are ne wide)
+    const uint32_t* gate;       // STRATA_LA_SCORE_ON_TRAIN: the need word's GEMV bits (device); nullptr: always run
+    int gbit;                   // this forward's dist bit in gate: 0 = no forward in this window
 };
 __global__ void la_fwd_u_k(LaFwdArgs a) {   // grid 28, block 256
+    if (a.gate != nullptr && !((*a.gate >> a.gbit) & 1u)) return;   // (uniform per block)
     const int k = blockIdx.x, c = k < 4 ? 1 : (k < 12 ? 2 : 3);
     const float* row = a.A[c] + (size_t) (k - la_row_off(c)) * a.H;
     __shared__ float sh[32];
@@ -2853,6 +2856,7 @@ __global__ void la_fwd_u_k(LaFwdArgs a) {   // grid 28, block 256
 __global__ void la_fwd_pred_k(LaFwdArgs a) {   // grid ceil(n * 512 / 256), block 256
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n * a.ne) return;
+    if (a.gate != nullptr && !((*a.gate >> a.gbit) & 1u)) return;
     const int t = i / a.ne, e = i % a.ne;
     const int lead = *a.lead;
     const float p0 = a.route[i];
@@ -2913,6 +2917,7 @@ struct LaBatch {
     const int* pair_ok;          // [Nsd]: 1 = the (visit, dist) pair learns and scores this window (0: no target this window)
     const int* tgt;              // [Nsd]: the target visit of the pair (-1: none)
     const int* tgt_layer;        // [Nsd]: the target visit's physical layer (the residency and the mask rows)
+    const int* trn;              // STRATA_LA_SCORE_ON_TRAIN: [0] 1 when this window trains (device gate); nullptr: no gate (as before)
 };
 // the true rank of each expert (ties by index) and the true 32nd logit: grid (n, V), a thread per expert
 template <int NE>
@@ -2920,6 +2925,7 @@ __global__ void la_b_rank_k(LaBatch a) {
     __shared__ float s[NE];
     const int t = blockIdx.x, m = blockIdx.y, e = threadIdx.x;
     if (a.timing && t == 0 && m == 0 && e == 0) a.st[0] = la_now();
+    if (a.trn != nullptr && !a.trn[0]) return;   // (uniform per block) no training window: the ranks feed only training and scoring
     const size_t row = (size_t) m * kLaTok + t;
     const float v = a.lab[row * NE + e];
     s[e] = v;
@@ -2936,6 +2942,7 @@ __global__ void la_b_score_k(LaBatch a) {
     const int m = a.tgt[sd];   // the target visit (its label rows); tl is its physical layer (its residency)
     if (m < 0) return;
     if (!a.pair_ok[sd]) return;   // no target this window: not scored
+    if (a.trn != nullptr && !a.trn[0]) return;   // (uniform per block) no training window: the forward did not run, nothing is scored
     const int tl = a.tgt_layer[sd];
     if (c > 0 && !a.live[sd * kLaSlots + c]) return;
     const size_t row = (size_t) m * kLaTok + t;
@@ -2962,6 +2969,7 @@ __global__ void la_b_prep_k(LaBatch a) {   // grid ceil(Nset / 64), block 64
     if (z >= a.Nset) return;
     const int sd = z / kLaNSlots, c = z % kLaNSlots + 1;
     int ok = a.tgt[sd] >= 0 && a.live[sd * kLaSlots + c] && a.pair_ok[sd];
+    if (a.trn != nullptr && !a.trn[0]) ok = 0;   // STRATA_LA_SCORE_ON_TRAIN: a window that does not train sets nothing
     if (a.frozen[sd]) {   // the frozen leader alone, in its cadence's windows (STRATA_LA_CADENCE=0: every 4th batch)
         const bool due = a.cad_on ? la_cadence::trains_at(a.cad[sd].due, a.win) : la_cadence::legacy_trains(a.tick[sd]);
         if (a.lead[sd] != c || !due) ok = 0;
@@ -3247,6 +3255,9 @@ struct LaLearn {
     int win = 0;                           // windows seen (batched or skipped): the index of the next window
     int last_launch = -1;                  // the window of the last batch launched (-1: none)
     bool cad_on = true;                    // STRATA_LA_CADENCE (default on): the due-based cadence and the batch gate; 0 = as before
+    bool sot = false;                      // STRATA_LA_SCORE_ON_TRAIN (default off): the forward, the learned GEMV and the scoring run only in training windows
+    int* trn = nullptr;                    // sot: [1] this window's train flag (device), written by la_fwd_gate_k before the window's graph
+    unsigned long long* fwd_cnt = nullptr; // sot: [0] windows gated, [1] training windows, [2] windows where a forward ran (device)
     unsigned long long skipped = 0;        // windows whose batch was not launched (no set trained in them)
     unsigned long long stopped = 0;        // windows the per-window pass choice stopped early (verify.cpp seg_*): they ran only some visits, so their batch is not launched and they are not in `win`
     // host: the real main-stream waits (the batch not done when a window's launch came): windows that found it pending, and the timed ones
@@ -3299,6 +3310,8 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     s->Nset = s->Nsd * kLaNSlots;
     s->NE = ne;
     s->K = k;
+    // STRATA_LA_SCORE_ON_TRAIN=1 (opt-in, default off): the learner's forward and scoring only in the windows the cadence trains
+    s->sot = [] { const char* v = std::getenv("STRATA_LA_SCORE_ON_TRAIN"); return v != nullptr && std::atoi(v) != 0; }();
     bool ok = true;
     auto dalloc = [&](void** p, size_t bytes) {
         *p = nullptr;
@@ -3338,6 +3351,10 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
     dalloc((void**) &s->u_scr, (size_t) kLaTok * kLaRows * sizeof(float));
     dalloc((void**) &s->pred_scr, (size_t) kLaSlots * kLaTok * s->NE * sizeof(float));
     dalloc((void**) &s->cnt, (size_t) s->Nsd * kLaCnt * sizeof(unsigned long long));
+    if (s->sot) {   // the device train flag and the window counters (STRATA_LA_SCORE_ON_TRAIN only)
+        dalloc((void**) &s->trn, sizeof(int));
+        dalloc((void**) &s->fwd_cnt, 3 * sizeof(unsigned long long));
+    }
     dalloc((void**) &s->st, 3 * sizeof(unsigned long long));
     dalloc((void**) &s->tot_ns, sizeof(unsigned long long));
     dalloc((void**) &s->wait_ns, sizeof(unsigned long long));
@@ -3377,7 +3394,7 @@ static LaLearn* la_new(int L, int H, int lo, int Nd, bool timing, std::string& m
         cudaFree(s->u_scr); cudaFree(s->pred_scr);
         cudaFree(s->cnt); cudaFree(s->st); cudaFree(s->tot_ns);
         cudaFree(s->wait_ns); cudaFree(s->nwin); cudaFree(s->rinfo); cudaFree(s->kst); cudaFree(s->kacc);
-        cudaFree(s->cad); cudaFree(s->ntrain);
+        cudaFree(s->cad); cudaFree(s->ntrain); cudaFree(s->trn); cudaFree(s->fwd_cnt);
         if (s->gate_min_h != nullptr) cudaFreeHost(s->gate_min_h);
         if (s->side != nullptr) cudaStreamDestroy(s->side);
         if (s->ev_end != nullptr) cudaEventDestroy(s->ev_end);
@@ -3466,6 +3483,11 @@ void la_learn_forward_at(int64_t visit, int dist, const float* x, int n, void* s
     for (int c = 1; c < kLaSlots; ++c) {
         a.A[c] = s.A[c] + (size_t) sd * la_rank(c) * s.H;
         a.B[c] = s.B[c] + (size_t) sd * s.NE * la_rank(c);
+    }
+    // STRATA_LA_SCORE_ON_TRAIN: the forward runs for this dist only when its GEMV bit is on (a training window, or a reader needs its picks)
+    if (s.sot && g_need_dev != nullptr) {
+        a.gate = g_need_dev + 1;
+        a.gbit = route_pred_slot(dist);
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     la_fwd_u_k<<<kLaRows, 256, 0, cs>>>(a);
@@ -3580,6 +3602,27 @@ void la_learn_pre_launch(void* stream) {
     cudaStreamWaitEvent(cs, s.ev_done, 0);
 }
 
+// STRATA_LA_SCORE_ON_TRAIN: this window's train flag, on the device, after the last batch (the pre launch waits for it): the cadence's rule
+// (la_cadence::launch_needed: no batch yet, or a set is due in w).  trn[0] gates the forward, the rank, the score and the training kernels;
+// the GEMV word [1] is all dists when the window trains and the picks (word [0]) otherwise.  cnt: windows gated, trained, and with a forward.
+__global__ void la_fwd_gate_k(const int* gate_min, int w, int valid, uint32_t* need, int* trn, unsigned long long* cnt) {
+    const int t = la_cadence::launch_needed(valid != 0, gate_min[0], w) ? 1 : 0;
+    trn[0] = t;
+    if (need != nullptr) need[1] = t != 0 ? ~0u : need[0];
+    cnt[0] += 1ull;
+    cnt[1] += (unsigned long long) t;
+    cnt[2] += (t != 0 || (need != nullptr && need[0] != 0u)) ? 1ull : 0ull;
+}
+// before a window's graph is launched on cs (after la_learn_pre_launch and the picks' word): the device gate above for the learner's window
+void la_learn_window_gate(void* stream) {
+    if (!la_learn_active() || !g_la->sot) return;
+    LaLearn& s = *g_la;
+    la_fwd_gate_k<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(s.gate_min_d, s.win, s.pending ? 1 : 0, g_need_dev, s.trn, s.fwd_cnt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// STRATA_LA_SCORE_ON_TRAIN is on for the learner (the window's GEMV word is then set by la_learn_window_gate)
+bool la_learn_score_on_train() { return g_la != nullptr && g_la->sot && scratch_here(); }
 // A window the pass choice stopped before its last pass: the visits it did not run left their forward/label buffers as the last full window
 // wrote them, so a batch over all visits would train on stale rows.  The window trains nothing and is not counted in `win` (the cadence's
 // window index and the decide/reinit counters only advance on windows that ran every visit); it is counted here and reported.
@@ -3588,7 +3631,7 @@ void la_learn_stopped_window() {
     g_la->stopped += 1;
 }
 // after a learning window's graph is launched on cs: the batch on the side stream, which waits for the window's end and records done
-static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train);
+static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn);
 void la_learn_post_launch(void* stream, const int* res, int n) {
     if (!la_learn_active() || n < 1 || n > kLaTok) return;
     LaLearn& s = *g_la;
@@ -3596,8 +3639,10 @@ void la_learn_post_launch(void* stream, const int* res, int n) {
     // the batch always runs its scoring and decision (rank, score, decide, reinit: the counters and the cadence advance every window);
     // the training kernels only when a set is due (SPEC-adaptive-la change 2).  The gate: the last batch is done (its decide wrote the
     // next training window, a host-mapped word read with no CUDA call) and no set is due in w.  STRATA_LA_CADENCE=0: always trains.
+    // STRATA_LA_SCORE_ON_TRAIN: the same rule is read on device (la_fwd_gate_k, before the window's graph) and gates the rank, the score
+    // and the training kernels there; the host launches the batch every window (its kernels early-exit where the device says no).
     bool train = true;
-    if (s.cad_on) {
+    if (s.cad_on && !s.sot) {
         std::atomic_thread_fence(std::memory_order_acquire);
         const bool valid = *static_cast<volatile int*>(&s.gate_min_h[1]) == s.last_launch;
         const int min_due = *static_cast<volatile int*>(&s.gate_min_h[0]);
@@ -3609,12 +3654,12 @@ void la_learn_post_launch(void* stream, const int* res, int n) {
     cudaStreamWaitEvent(s.side, s.ev_end, 0);
     s.last_launch = w;
     // the mask's base ([layers][NE]; route_mask_layer(0) is the base): nullptr when no mask is set or it lives on another GPU
-    la_batch(s, res, n, kLaDist, kLaNd, route_mask_layer(0, s.NE), w, train);
+    la_batch(s, res, n, kLaDist, kLaNd, route_mask_layer(0, s.NE), w, train, s.sot ? s.trn : nullptr);
 }
 // the batch of n token rows on the instance's side stream (the caller ordered it after the work it reads): the LaBatch from the instance,
 // the dists (Nd of them), every kernel in launch order, and the done event.  The main learner's post launch and the drafter's batch share it.
 // mask: the route mask's base for the target layers (nullptr: none; the drafter's label is its own router, not a main layer, so it passes none).
-static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train) {
+static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd, const uint8_t* mask, int win, bool train, const int* trn) {
     LaBatch a{};
     for (int c = 1; c < kLaSlots; ++c) {
         a.A[c] = s.A[c]; a.B[c] = s.B[c]; a.mA[c] = s.mA[c]; a.vA[c] = s.vA[c]; a.mB[c] = s.mB[c]; a.vB[c] = s.vB[c];
@@ -3625,6 +3670,7 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
     a.cnt = s.cnt; a.st = s.st; a.tot_ns = s.tot_ns; a.wait_ns = s.wait_ns; a.nwin = s.nwin;
     a.rinfo = s.rinfo; a.kst = s.kst; a.kacc = s.kacc; a.pair_ok = s.pair_ok; a.tgt = s.tgt; a.tgt_layer = s.tgt_layer;
     a.cad = s.cad; a.ntrain = s.ntrain; a.gate_min = s.gate_min_d; a.gate_done = s.gate_min_d + 1; a.cad_on = s.cad_on ? 1 : 0; a.win = win;
+    a.trn = trn;
     for (int i = 0; i < Nd; ++i) a.dist[i] = dist[i];
     a.V = s.V; a.H = s.H; a.lo = s.lo; a.n = n; a.Nd = Nd; a.Nsd = s.Nsd; a.Nset = s.Nset; a.timing = s.timing ? 1 : 0;
     static const float exact_w = [] { const char* v = std::getenv("STRATA_LA_EXACT_W"); const float w = v != nullptr ? (float) std::atof(v) : kLaExactWDefault; return w > 0.0f ? w : 1.0f; }();   // (default 4 since 7 Nov: the weight v2 was trained with; =1 the old loss)
@@ -3747,7 +3793,16 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
     for (int dd = 0; dd < s.Nd; ++dd)
         out += (dd > 0 ? ", " : " ") + std::string("d=") + std::to_string(s.dist[dd]) + " " + pct(hit_l[dd], tot[dd]) + " vs plain " +
                pct(hit_p[dd], tot[dd]);
-    out += " (non-resident ranks < lo; picks since each layer's last change), resets " + std::to_string(resets) + "\n";
+    out += " (non-resident ranks < lo; picks since each layer's last change), resets " + std::to_string(resets);
+    if (s.sot && s.timing) {   // STRATA_LA_SCORE_ON_TRAIN under STRATA_LA_TIMING: the windows where the learner's forward ran (device counters)
+        unsigned long long fc[3] = {0ull, 0ull, 0ull};
+        if (cudaMemcpy(fc, s.fwd_cnt, sizeof fc, cudaMemcpyDeviceToHost) == cudaSuccess)
+            out += ", learner forward in " + std::to_string(fc[2]) + " of " + std::to_string(fc[0]) + " windows (trained in " +
+                   std::to_string(fc[1]) + ")";
+        else
+            (void) cudaGetLastError();
+    }
+    out += "\n";
     // the training cadence (SPEC-adaptive-la change 2): the windows whose batch trained a set, of the windows seen; the median period of the
     // (s,d) with a target layer (1 live, 4..16 frozen; STRATA_LA_CADENCE=0: no period is kept)
     if (s.win > 0) {
@@ -4246,7 +4301,7 @@ void la_mtp_label(const float* logits_row, void* stream) {
 void la_mtp_batch() {
     if (!la_mtp_active()) return;
     static const int kDist1[1] = {1};
-    la_batch(*g_lam, g_mla.res2, 1, kDist1, 1, nullptr, g_lam->win++, true);
+    la_batch(*g_lam, g_mla.res2, 1, kDist1, 1, nullptr, g_lam->win++, true, nullptr);
 }
 
 // before a window's graph is launched on its stream: the last batch is done, and the source copies are (the forward overwrites them)

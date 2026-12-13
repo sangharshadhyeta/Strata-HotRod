@@ -4332,7 +4332,9 @@ void Verifier::la_need_before_launch(int T) {
     const bool unset = pred_need_d_ == nullptr;   // no dispatch wired: every dist on (the reason line says so)
     const uint32_t picks = unset ? ~0u : strata::core::expert_pred_need_bits(*pred_need_d_);
     const bool learn = T >= 0 && T < 9 && la_win_[T];
-    const uint32_t gemv = learn ? ~0u : picks;   // (a learner dist's GEMV: the node's live mask keeps only the dists it learns)
+    // (a learner dist's GEMV: the node's live mask keeps only the dists it learns).  STRATA_LA_SCORE_ON_TRAIN: the picks here, and the device
+    // gate (la_learn_window_gate, after the pre launch) sets the learned dists' bits in a window that trains
+    const uint32_t gemv = learn && !strata::kernels::la_learn_score_on_train() ? ~0u : picks;
     strata::kernels::route_pred_need_set(picks, gemv, cs_);
     ++la_need_wins_;
     for (int s = 0; s < kPredNeedSlots; ++s) {
@@ -4364,6 +4366,7 @@ void Verifier::la_learn_before_launch(int T) {
         }
     }
     if (la_learn_env_on()) strata::kernels::la_learn_pre_launch(cs_);
+    if (la_learn_env_on() && T >= 0 && T < 9 && la_win_[T]) strata::kernels::la_learn_window_gate(cs_);   // STRATA_LA_SCORE_ON_TRAIN (no-op off)
     if (strata::kernels::la_mtp_active()) strata::kernels::la_mtp_pre_launch(cs_);   // STRATA_MTP_LA: the drafter's batch and copies first
 }
 bool Verifier::la_learn_after_launch(int T, std::string& err) {

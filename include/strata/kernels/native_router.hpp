@@ -311,6 +311,10 @@ void la_learn_pre_launch(void* stream);
 void la_learn_post_launch(void* stream, const int* resident, int n);
 /// a window the per-window pass choice stopped early: no batch (its later visits' rows are stale); counted for the report
 void la_learn_stopped_window();
+/// STRATA_LA_SCORE_ON_TRAIN: this window's device train gate and GEMV word, on stream after la_learn_pre_launch (no-op when the switch is off)
+void la_learn_window_gate(void* stream);
+/// STRATA_LA_SCORE_ON_TRAIN is on for the learner: the window's GEMV word is then set by la_learn_window_gate (the picks otherwise)
+bool la_learn_score_on_train();
 std::string la_learn_report();                                       ///< the stats line(s) since the start; "" when off
 /// The learner's cumulative cost (for the per-request look-ahead line): on = the learner exists, timed = STRATA_LA_LEARN_TIMING or STRATA_LA_TIMING.
 struct LaLearnCost { bool on = false, timed = false; uint64_t windows = 0, trained = 0, waited = 0; double launch_ms = 0.0, wait_ms = 0.0; };
