@@ -509,6 +509,12 @@ inline bool pf_hc_fold() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_FOLD"); return e && e[0] == '1'; }();
     return v;
 }
+// S24 (opt-in STRATA_PF_FUSED_COMBINE=1): the half-1 MoE combine and the residual write (with the next norm) are one kernel
+// (gr_write_norm_rs_tok with Dm): bo is never written.  Bit-exact with moe_combine + gr_write_norm_rs.
+inline bool pf_fused_combine() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_FUSED_COMBINE"); return e && e[0] == '1'; }();
+    return v;
+}
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
 // hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
@@ -3867,6 +3873,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
         bool inj_ready = false;   // HC_FOLD: m.inj already holds this half's inject projection (set with normed, reset with it)
+        bool combine_pend = false;   // FUSED_COMBINE: the half-1 MoE combine is deferred to this half's write (m.bo not yet formed)
         bool ple_pending = ple_on && (phase == PH_FULL || (phase == PH_LAYER && lay == std::max<int64_t>(LB, 1)));
         int64_t kv_pending = -1;
         if (phase == PH_LAYER) lm_mark(true);
@@ -6435,7 +6442,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs, K, N);
                     else if (peer_now && m.pp->sums)
                         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs, K, N);
-                    else
+                    else if (pf_fused_combine() && !latent && std::getenv("STRATA_DBG_NAN") == nullptr &&
+                             !(use_mmq && !fused_l && lay.native && lay.fmt[(size_t) l].tail_off)) {
+                        // FUSED_COMBINE: the combine is formed by this half's write (the write below), in registers
+                        combine_pend = true;
+                    } else
                         moe_combine(m.Dm, latent ? m.lat_slot2 : m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
                                     use_mmq && !fused_l && !latent && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr, K, N);
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
@@ -6494,6 +6505,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             wni = w_next;
                     }
                 }
+                // the MoE combine the write below forms itself (FUSED_COMBINE), or, where the write is not the fused one, the combine
+                // runs here as it always did
+                const bool cf_tok = combine_pend && wnn && !cv_fused;
+                if (combine_pend && !cf_tok) {
+                    moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr, K, N);
+                    combine_pend = false;
+                }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
@@ -6531,16 +6549,53 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16, N);
                     normed = true;
-                } else if (wnn && wni) {
-                    // HC_FOLD: the next half's inject comes out of this write (into m.inj_nx, which then becomes m.inj):
-                    // gr_write_norm_rs_tok, with the same write and norm as gr_write_norm_rs
-                    gr_write_norm_rs_tok(m.R, m.bo, nullptr, nullptr, nullptr, 0, nullptr, nullptr, m.inj, HC,
-                                         (const float*) wnn->data, EPS, m.grs, m.xn16, m.xn16_lo, ldx, xf16,
-                                         (const uint16_t*) wni->data, m.inj_nx, T, m.cs, N);
-                    {
+                } else if (wnn && (cf_tok || wni)) {
+                    // FUSED_COMBINE (cf_tok: the MoE combine is formed here) and/or HC_FOLD (wni: the next half's inject comes out of it,
+                    // into m.inj_nx, which then becomes m.inj): gr_write_norm_rs_tok, with the same write and norm as gr_write_norm_rs
+                    // STRATA_PF_FUSED_COMBINE_CHECK=N: on the first N such writes, the unfused pair (moe_combine, gr_write_norm_rs) on
+                    // copies first; R, the row scales and the BF16 image must be bit-identical with the fused write's
+                    static int cchecks = [] { const char* e = std::getenv("STRATA_PF_FUSED_COMBINE_CHECK"); return e ? std::atoi(e) : 0; }();
+                    const bool cchk = cf_tok && cchecks > 0;
+                    float *Rc = nullptr, *bc = nullptr, *rsc = nullptr;
+                    uint16_t* xc = nullptr;
+                    if (cchk) {
+                        --cchecks;
+                        cudaMalloc(&Rc, (size_t) T * D * 4); cudaMalloc(&bc, (size_t) T * N * 4);
+                        cudaMalloc(&rsc, (size_t) T * HC * 4); cudaMalloc(&xc, (size_t) T * ldx * 2);
+                        cudaMemsetAsync(xc, 0, (size_t) T * ldx * 2, m.cs);
+                        cudaMemcpyAsync(Rc, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, m.cs);
+                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, bc, T, m.cs, nullptr, K, N);
+                        gr_write_norm_rs(Rc, bc, m.inj, HC, (const float*) wnn->data, EPS, rsc, xc, T, m.cs, nullptr, ldx, xf16, N);
+                    }
+                    gr_write_norm_rs_tok(m.R, m.bo, cf_tok ? m.Dm : nullptr, cf_tok ? m.slot_dev : nullptr, cf_tok ? m.w : nullptr,
+                                         K, m.shared, m.sg, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, m.xn16_lo,
+                                         ldx, xf16, wni ? (const uint16_t*) wni->data : nullptr, wni ? m.inj_nx : nullptr, T, m.cs, N);
+                    combine_pend = false;
+                    if (cchk) {
+                        std::vector<float> a((size_t) T * D), b((size_t) T * D), ra((size_t) T * HC), rb((size_t) T * HC);
+                        std::vector<uint16_t> xa((size_t) T * ldx), xb((size_t) T * ldx);
+                        cudaMemcpyAsync(a.data(), m.R, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(b.data(), Rc, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(ra.data(), m.grs, ra.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(rb.data(), rsc, rb.size() * 4, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(xa.data(), m.xn16, xa.size() * 2, cudaMemcpyDeviceToHost, m.cs);
+                        cudaMemcpyAsync(xb.data(), xc, xb.size() * 2, cudaMemcpyDeviceToHost, m.cs);
+                        cudaStreamSynchronize(m.cs);
+                        bool x_same = true;   // the rows' D values (the stride's padding is not written)
+                        for (int64_t t = 0; t < T && x_same; ++t)
+                            x_same = std::memcmp(xa.data() + t * ldx, xb.data() + t * ldx, (size_t) D * 2) == 0;
+                        std::fprintf(stderr, "strata: STRATA_PF_FUSED_COMBINE_CHECK layer %lld half %d T %lld: R %s, rs %s, xn16 %s\n",
+                                     (long long) l, half, (long long) T,
+                                     std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
+                                     std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
+                                     x_same ? "identical" : "DIFFERS");
+                        cudaFree(Rc); cudaFree(bc); cudaFree(rsc); cudaFree(xc);
+                    }
+                    if (wni) {
                         static int wchecks = [] { const char* e = std::getenv("STRATA_HC_FOLD_CHECK"); return e ? std::atoi(e) : 0; }();
                         if (wchecks > 0) {
                             --wchecks;
+                            // STRATA_HC_FOLD_CHECK: the GEMM's inject over the next half's image (the write's xn16), against the folded one
                             float* ref = nullptr;
                             cudaMalloc(&ref, (size_t) T * HC * 4);
                             if (!bf16_proj(m.gemm, wni, m.xn16, ref, T, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err, 0,
@@ -6551,16 +6606,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaStreamSynchronize(m.cs);
                             cudaFree(ref);
                             double e2 = 0, r2 = 0, emax = 0;
-                            for (size_t i2 = 0; i2 < a.size(); ++i2) {
-                                const double dd = (double) a[i2] - b[i2];
-                                e2 += dd * dd; r2 += (double) b[i2] * b[i2]; emax = std::max(emax, std::fabs(dd));
+                            for (size_t i = 0; i < a.size(); ++i) {
+                                const double dd = (double) a[i] - b[i];
+                                e2 += dd * dd; r2 += (double) b[i] * b[i]; emax = std::max(emax, std::fabs(dd));
                             }
                             std::fprintf(stderr, "strata: STRATA_HC_FOLD_CHECK write layer %lld half %d T %lld: inject rel RMS %.3e, max |diff| %.3e\n",
                                          (long long) l, half, (long long) T, std::sqrt(e2 / std::max(r2, 1e-30)), emax);
                         }
+                        std::swap(m.inj, m.inj_nx);
+                        inj_ready = true;
                     }
-                    std::swap(m.inj, m.inj_nx);
-                    inj_ready = true;
                     normed = true;
                 } else if (wnn) {
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
