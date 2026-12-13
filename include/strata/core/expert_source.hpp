@@ -644,9 +644,10 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
-    /// STRATA_RING_GPU: the GPU look-ahead's table ([n_layers][2][8][10] ids, route_pred_host); when set the pool feeds the ring from it at
+    /// STRATA_RING_GPU: the GPU look-ahead's table ([n_layers][dists][8][gpu_pred_k] ids, route_pred_host); when set the pool feeds the ring from it at
     /// every layer's dispatch and the CPU look-ahead thread is not used.  `gpu_pred_ranks`: the ranks (per token) it feeds (STRATA_RING_RANKS).
     const int32_t* gpu_pred = nullptr;
+    int gpu_pred_k = 0;   ///< the table's picks per token (the model's top-k, route_pred_k): the row stride of gpu_pred; 0 with no table
     bool gpu_pred_warm = false;   ///< STRATA_LOOKAHEAD_GPU: the GPU look-ahead's picks are warmed on the file tier (no ring), the CPU look-ahead thread is not used in decode
     bool gpu_pred_d4 = false;     ///< STRATA_LA_LEARN: the table's dist-4 slot is warmed too (after dists 1 and 2 of the same dispatch)
     int gpu_pred_ranks = 2;

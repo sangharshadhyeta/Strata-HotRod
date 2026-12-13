@@ -1768,19 +1768,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && ne_ == 512 && K == 10) {
+        // The model's own (experts, k) takes the compiled native top-k (native_router_topk: 512 x 10 is the pinned Qwen3.8 path, 256 x 8 the
+        // Qwen4 instance); another shape keeps the generic router_top10.
+        const bool native_topk = native_router_enabled() && native_router_topk_supported((int) ne_, (int) K);
+        if (T > 1 && native_topk) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, ne_, (int) N, (int) ne_, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) ne_, (int) K, (int) T, cs);
         } else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * ne_, (int) N, (int) ne_, cs);
-            if (native_router_enabled() && ne_ == 512 && K == 10) native_router_top10(logits_ + t * ne_, ids_ + t * K, w_ + t * K, cs);
+            if (native_topk) native_router_topk(logits_ + t * ne_, ids_ + t * K, w_ + t * K, (int) ne_, (int) K, 1, cs);
             else router_top10(logits_ + t * ne_, 1, (int) ne_, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
         if (g_tally.dev != nullptr && ne_ == 512 && K == 10) native_route_tally(logits_, ids_, w_, (int) T, g_tally.dev, cs,
                                                                                         g_tally.seq_ids, g_tally.seq_w, g_tally.seq_n, MtpTally::kSeqCap);
-        if (rr_res_ != nullptr && rr_margin_ > 0.0f && ne_ == 512 && K == 10 && slots_n_ == 0) {
+        if (rr_res_ != nullptr && rr_margin_ > 0.0f && native_router_topk_supported((int) ne_, (int) K) && slots_n_ == 0) {
             try {
                 // solid-wins: the floor (lo, hi, margin, edge) is the verifier's one shared RouteCfg, read by the kernel at every launch, so the
                 // draft window uses the same floor as the verify windows (rr_margin_/lo/hi only say that this draft layer takes part)

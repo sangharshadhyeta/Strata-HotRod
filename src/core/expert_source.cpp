@@ -6958,7 +6958,7 @@ static void tail_adapt_window_start() {
 }
 // layer d.layers' routed experts (ids: n_tok x k): a non-resident one predicted at a rank >= lo ends the restriction
 static void tail_adapt_observe(const ExpertDispatch& d, const int32_t* ids, int64_t n_tok, int64_t k, int64_t lo) {
-    if (k < 1 || lo <= 0 || g_ta_restricted.load(std::memory_order_relaxed) == 0) return;
+    if (k < 1 || lo <= 0 || d.gpu_pred_k <= 0 || g_ta_restricted.load(std::memory_order_relaxed) == 0) return;
     static const int kDists[3] = {1, 2, 4};
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int32_t e = ids[i];
@@ -6966,8 +6966,8 @@ static void tail_adapt_observe(const ExpertDispatch& d, const int32_t* ids, int6
         if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
         for (int di = 0; di < 3; ++di) {
             const size_t slot = (size_t) route_pred_slot(kDists[di]);
-            for (int64_t r = lo; r < 10; ++r)
-                if (d.gpu_pred[(((size_t) d.layers * kRoutePredDists + slot) * 8 + (size_t) t) * 10 + (size_t) r] == e) {
+            for (int64_t r = lo; r < d.gpu_pred_k; ++r)   // the table's row stride: its picks per token (route_pred_k)
+                if (d.gpu_pred[(((size_t) d.layers * kRoutePredDists + slot) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r] == e) {
                     g_ta_restricted.store(0, std::memory_order_relaxed);
                     g_ta_quiet.store(0, std::memory_order_relaxed);
                     return;
@@ -7020,7 +7020,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
     if (d.fs != nullptr) d.fs->at_layer.store(d.layers, std::memory_order_release);   // STRATA_RING's refill guard
-    if (d.gpu_pred != nullptr && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
         // the GPU look-ahead's picks for the next two layers (computed on this layer's input, before the doorbell this dispatch followed)
         // STRATA_RING_COST: each target's depth is its R_l, and the guesses are copied in order of the target's cost c_l (higher first,
         // stable); off, the order and the depth are the ones of the loop this replaces.
@@ -7031,8 +7031,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (target >= d.fs->n_layers) break;
             const int ranks = d.fs->ring_depth(target, d.gpu_pred_ranks);
             for (int64_t t = 0; t < n_tok; ++t)
-                for (int r = 0; r < ranks && r < 10; ++r) {
-                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * 10 + (size_t) r];
+                for (int r = 0; r < ranks && r < d.gpu_pred_k; ++r) {
+                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r];
                     if (e < 0 || e >= d.n_expert || d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) continue;
                     guesses.emplace_back(target, e);
                 }
@@ -7046,7 +7046,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.pred_fed;
         }
     }
-    if (d.gpu_pred != nullptr && d.gpu_pred_warm && d.host_res != nullptr && n_tok <= 8 && d.src != nullptr && !d.src->all_in_ram()) {   // (all in VRAM/RAM: no guess to queue)
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.gpu_pred_warm && d.host_res != nullptr && n_tok <= 8 && d.src != nullptr && !d.src->all_in_ram()) {   // (all in VRAM/RAM: no guess to queue)
         // SPEC-adaptive-la change 3: the host time of this dispatch (steady clock), its guesses considered and queued
         const auto ra_t0 = std::chrono::steady_clock::now();
         long long ra_cons = 0, ra_queued = 0;
@@ -7079,7 +7079,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             FileExpertSource* fs = tail_read ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
             const size_t tail_room = fs != nullptr ? (size_t) std::max(0, fs->io_workers() - (int) fs->io_queue_depth()) : 0;
             size_t tail_queued = 0;
-            int64_t n_ranks = tail_read ? 10 : std::min(d.gpu_pred_ranks, 10);
+            int64_t n_ranks = tail_read ? d.gpu_pred_k : std::min(d.gpu_pred_ranks, d.gpu_pred_k);
             if (tail_adapt && adapt_lo > 0 && g_ta_restricted.load(std::memory_order_relaxed) != 0) n_ranks = std::min<int64_t>(n_ranks, adapt_lo);
             const int64_t outer = rank_major ? n_ranks : n_tok, inner = rank_major ? n_tok : n_ranks;
             // STRATA_LA_TAIL_SKIP (decode, set per window by the verifier): the ids are ranked (r = the router's own order), so a
@@ -7090,7 +7090,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t b = 0; b < inner; ++b) {
                     const int64_t t = rank_major ? b : a, r = rank_major ? a : b;
                     ++ra_cons;
-                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * 10 + (size_t) r];
+                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r];
                     if (e < 0 || e >= d.n_expert || d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) continue;
                     // STRATA_RANK_CUTOFF=R: a guess at a rank that is never used at all is not read ahead.  (STRATA_TAIL_CPU=0 does not skip: a tail expert in RAM can be
                     // swapped into the GPU cache, it is only never computed by the CPU.)

@@ -505,7 +505,9 @@ static void pick_trace_window(int64_t position, int kept, const std::vector<int3
     static std::vector<uint16_t> out;
     static std::vector<uint8_t> map;
     static int64_t windows = 0;
-    rows.resize((size_t) n_layers * 80);
+    const size_t kk = (size_t) strata::kernels::route_rows_k();   // the record's picks per row (the model's k: 10 or 8)
+    if (kk == 0) return;
+    rows.resize((size_t) n_layers * 8 * kk);
     if (!strata::kernels::route_rows_read(rows.data(), n_layers)) return;
     if (windows == 0) {
         const int32_t hdr[2] = {(int32_t) n_layers, (int32_t) n_expert};
@@ -523,12 +525,12 @@ static void pick_trace_window(int64_t position, int kept, const std::vector<int3
     }
     ++windows;
     kept = std::min(kept, 8);
-    out.resize((size_t) kept * (size_t) n_layers * 10);
+    out.resize((size_t) kept * (size_t) n_layers * kk);
     size_t at = 0;
     for (int t = 0; t < kept; ++t)
         for (int64_t l = 0; l < n_layers; ++l)
-            for (int r = 0; r < 10; ++r, ++at) {
-                const int32_t e = rows[(size_t) l * 80 + (size_t) t * 10 + (size_t) r];
+            for (size_t r = 0; r < kk; ++r, ++at) {
+                const int32_t e = rows[(size_t) l * 8 * kk + (size_t) t * kk + r];
                 uint16_t v = 0x3FFF;
                 if (e >= 0 && e < n_expert) {
                     v = (uint16_t) e;
@@ -11557,8 +11559,9 @@ int main(int argc, char** argv) {
             if (fs_swap) fs_swap->host_res = drive.d.host_res;   // STRATA_RING: a ring slot whose expert the cache holds is free
             if (fs_swap && fs_swap->ring && strata::kernels::route_pred_active()) {   // STRATA_RING_GPU: the look-ahead is a graph node
                 drive.d.gpu_pred = strata::kernels::route_pred_host();
+                drive.d.gpu_pred_k = strata::kernels::route_pred_k();
                 const char* rr = std::getenv("STRATA_RING_RANKS");
-                drive.d.gpu_pred_ranks = std::max(1, std::min(10, rr != nullptr ? std::atoi(rr) : 2));
+                drive.d.gpu_pred_ranks = std::max(1, std::min(drive.d.gpu_pred_k, rr != nullptr ? std::atoi(rr) : 2));
                 std::fprintf(stderr, "strata serve: look-ahead ring: the look-ahead runs on the GPU (layers +1 and +2, ranks 0-%d)\n",
                              drive.d.gpu_pred_ranks - 1);
             }
@@ -11567,6 +11570,7 @@ int main(int argc, char** argv) {
                 const char* lg = std::getenv("STRATA_LOOKAHEAD_GPU");
                 if (lg == nullptr || std::atoi(lg) != 0) {
                     drive.d.gpu_pred = strata::kernels::route_pred_host();
+                    drive.d.gpu_pred_k = strata::kernels::route_pred_k();
                     drive.d.gpu_pred_ranks = drive.d.lookahead->k();
                     drive.d.gpu_pred_warm = true;
                     drive.d.gpu_pred_d4 = strata::core::Verifier::la_learn_on();   // STRATA_LA_LEARN: the head 4 layers ahead is warmed too

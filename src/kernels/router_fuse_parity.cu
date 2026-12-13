@@ -181,7 +181,7 @@ int main() {
     if (!K::route_fragile_control_alloc() || !K::route_shift_cap_alloc()) { std::fprintf(stderr, "hold / cap flags: no host-mapped memory\n"); return 2; }
     K::route_cfg_init(kLo, kHi, 0.f, 0.f, 0.f, 0, 1.f, 0.f, 0.f, 0.f, 0.f);   // the look-ahead and learner allocs read the shape: set it first
     K::route_cfg_set_experts(kNE, kK);
-    K::route_pred_alloc(kL);
+    K::route_pred_alloc(kL, kNE, kK);
     K::route_pred_edge_skip_alloc();
     K::route_pred_tail_read_alloc();
     const bool learner_ok = K::la_learn_alloc(kL, kN, kLo, false, msg);

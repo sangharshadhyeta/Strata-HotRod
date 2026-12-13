@@ -133,13 +133,15 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
 /// expert as resident: a pick it holds is computed exactly on the GPU from the slot, and it may serve as a stand-in.  Allocated
 /// once, outside graph capture, before the first window.
 /// STRATA_RING_GPU (the look-ahead as a graph node): at each layer l of a decode window the router of layers l+1 and l+2 is applied to
-/// layer l's MoE input on the GPU and their top-10 are written straight into host-mapped memory, [n_layers][2][8 rows][10], where the
+/// layer l's MoE input on the GPU and their top-k are written straight into host-mapped memory, [n_layers][dists][8 rows][k], where the
 /// pool reads them at layer l's dispatch (after the doorbell, which the kernels precede in the stream).  Punctual: a fixed lead of one
-/// and two layers, no thread to be busy or late.  Allocated once, outside graph capture.
-void route_pred_alloc(int64_t n_layers);
+/// and two layers, no thread to be busy or late.  Allocated once, outside graph capture.  The shape is the model's (n_expert, k): the
+/// logits are [8][n_expert] per slot and the picks [8][k]; false (no compiled instance for that shape, or no room) leaves it off.
+bool route_pred_alloc(int64_t n_layers, int n_expert, int k);
 bool route_pred_active();
 const int32_t* route_pred_host();                                   ///< the table the host reads
-/// The table is [target layer][slot][8 tokens][10 ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
+int route_pred_k();                                                 ///< the table's picks per token (the model's k; 0 when not allocated): its row stride
+/// The table is [target layer][slot][8 tokens][k ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
 /// (dist 4 is computed only with STRATA_LA_LEARN=1).  Every reader and writer takes its slot from route_pred_slot.
 constexpr int kRoutePredDists = 3;
 inline int route_pred_slot(int dist) { return dist == 1 ? 0 : dist == 2 ? 1 : dist == 4 ? 2 : -1; }
@@ -254,10 +256,11 @@ bool route_mask_read(unsigned long long& seen, unsigned long long& moved);
 /// matrix and a bias per target layer (tools/predictor/export_la_model.py writes the file).  Loaded once before graph capture;
 /// false (with the reason in `msg`) leaves the look-ahead on the routers.  The decode look-ahead's next-layer guess then applies
 /// the target layer's matrix and bias instead of that layer's router.
-bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, std::string& msg);
+/// The file's header carries the expert count and the hidden size: a file for another expert count (or hidden size, or layer count) is refused.
+bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, std::string& msg);
 const uint16_t* route_pred_model_w(int64_t target_layer);           ///< null: no predictor for this layer (the router is used)
 const float* route_pred_model_b(int64_t target_layer);
-void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream);   ///< logits [n_tok x 512] += bias
+void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream);   ///< logits [n_tok x n_expert] += bias
 /// STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned low-rank correction per (source layer, dist), four slots (plain, rank 4, 8, 16)
 /// trained live, and a leader chosen by a Newcombe test on the hits (native_router.cu, la_learn_*).  la_learn_alloc once before graph
 /// capture (false with the reason in msg); la_learn_forward in the look-ahead after the router's logits (route_pred_logits: the
@@ -346,12 +349,13 @@ void route_repl_drain(float* usage2, size_t n);
 /// SPEC 13.40 (STRATA_COUNT_KEPT=1): the per-row record of the router's original top-10, so the swap round counts only the rows of a
 /// window whose input token was kept (rows 0..a after a accepted drafts).  `route_rows_apply(kept, ...)` adds those rows' picks to the
 /// host usage table after the acceptance is known; with this on the atomic count (`want`) is not used.
-void route_rows_alloc(int64_t n_layers);
+void route_rows_alloc(int64_t n_layers, int k);   ///< k: the model's picks per row (the route config's k)
 int32_t* route_rows_layer(int64_t layer);   ///< nullptr when not allocated
+int route_rows_k();                         ///< the picks per row the record holds (0 when not allocated)
 bool route_rows_active();
 void route_rows_set_counting();   ///< STRATA_COUNT_KEPT: the record feeds the swap round
 bool route_rows_counting();
-bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][10] of the last window (STRATA_PICK_TRACE)
+bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][route_rows_k()] of the last window (STRATA_PICK_TRACE)
 void route_rows_apply(int kept, float* usage, int64_t n_layers, int64_t n_expert);
 /// STRATA_ROUTE_RAM_FLOOR=1 (opt-in, read once): a non-resident rank 1 pick (rank 0 too with STRATA_ROUTE_RAM_FLOOR_RANK0=1) may
 /// take a stand-in within STRATA_ROUTE_RAM_FLOOR_MARGIN logits (`cheap`, below, marks the RAM tier).  Measured 20 Oct (210 MMLU-Pro

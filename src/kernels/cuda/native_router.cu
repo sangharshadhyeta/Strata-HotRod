@@ -170,6 +170,59 @@ __device__ __forceinline__ void route_warp_top10(const float* __restrict__ logit
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
+// The same warp top-k for any compiled (experts, k): NE / 32 values per lane, K picks.  Its operations are route_warp_top10's with
+// NE = 512, K = 10 (the same loads through L2, the same selection order and tie rule), so route_warp_topk<512, 10> is that code.
+// Used by the look-ahead's fused selection (route_pred_sel_k), whose rows are NE wide and K picks.
+template <int NE, int K>
+__device__ __forceinline__ void route_warp_topk(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                float* __restrict__ weights, const int lane) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = ld_l2(logits + lane + i * 32);
+    __syncwarp();
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < K; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            ids[rank] = expert;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+}
 __launch_bounds__(256, 1)
 __global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
                             float* __restrict__ weights, int n_tok) {
@@ -2001,66 +2054,91 @@ static int32_t* g_pred_host = nullptr;
 static int32_t* g_pred_dev = nullptr;
 static float* g_pred_logits = nullptr;
 static float* g_pred_w = nullptr;
-void route_pred_alloc(int64_t n_layers) {
-    if (g_pred_host != nullptr || n_layers <= 0) return;
-    const size_t n = (size_t) n_layers * kRoutePredDists * 8 * 10;
-    if (cudaHostAlloc((void**) &g_pred_host, n * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) { cudaGetLastError(); g_pred_host = nullptr; return; }
+// The look-ahead's shape, fixed at allocation: its logits rows are n_expert wide, its ids and weights k wide (per row of 8 tokens).
+// Every reader and writer takes its stride from these, never from a compiled width.
+static int g_pred_ne = 0;
+static int g_pred_k = 0;
+bool route_pred_alloc(int64_t n_layers, int n_expert, int k) {
+    if (g_pred_host != nullptr) return n_expert == g_pred_ne && k == g_pred_k;   // allocated once: the same shape again is fine
+    if (n_layers <= 0 || !native_router_topk_supported(n_expert, k)) return false;   // no compiled instance for this shape: the look-ahead stays off
+    const size_t n = (size_t) n_layers * kRoutePredDists * 8 * (size_t) k;
+    if (cudaHostAlloc((void**) &g_pred_host, n * sizeof(int32_t), cudaHostAllocMapped) != cudaSuccess) { cudaGetLastError(); g_pred_host = nullptr; return false; }
     if (cudaHostGetDevicePointer((void**) &g_pred_dev, g_pred_host, 0) != cudaSuccess ||
-        cudaMalloc((void**) &g_pred_logits, (size_t) kRoutePredDists * 8 * 512 * sizeof(float)) != cudaSuccess ||
-        cudaMalloc((void**) &g_pred_w, (size_t) kRoutePredDists * 8 * 10 * sizeof(float)) != cudaSuccess) {
+        cudaMalloc((void**) &g_pred_logits, (size_t) kRoutePredDists * 8 * (size_t) n_expert * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &g_pred_w, (size_t) kRoutePredDists * 8 * (size_t) k * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
         g_pred_host = nullptr;
         g_pred_dev = nullptr;
-        return;
+        return false;
     }
+    g_pred_ne = n_expert;
+    g_pred_k = k;
     for (size_t i = 0; i < n; ++i) g_pred_host[i] = -1;
     note_scratch_dev();
+    return true;
 }
 // issue #10: like the router's other scratch, the look-ahead's buffers live on the GPU that allocated them; on any other GPU of a layer split
 // the accessors answer null (that stage runs without the look-ahead) - handing them out made the other stage's graph touch another device's
 // memory (an illegal address without peer access: "layer 0 never rang" on a 4080 + 2080 Ti split)
 bool route_pred_active() { return g_pred_host != nullptr && scratch_here(); }
 const int32_t* route_pred_host() { return g_pred_host; }
+int route_pred_k() { return g_pred_host != nullptr ? g_pred_k : 0; }
 int32_t* route_pred_dev(int64_t target_layer, int dist) {
     const int slot = route_pred_slot(dist);
-    return g_pred_dev && slot >= 0 && scratch_here() ? g_pred_dev + ((size_t) target_layer * kRoutePredDists + (size_t) slot) * 80 : nullptr;
+    return g_pred_dev && slot >= 0 && scratch_here() ? g_pred_dev + ((size_t) target_layer * kRoutePredDists + (size_t) slot) * 8 * (size_t) g_pred_k : nullptr;
 }
 float* route_pred_logits() { return scratch_here() ? g_pred_logits : nullptr; }
 float* route_pred_weights() { return scratch_here() ? g_pred_w : nullptr; }
 // SPEC-router-fuse step 1: the per-slot scratch (slot = route_pred_slot(dist)); slot 0 is route_pred_logits / route_pred_weights.
-float* route_pred_logits_at(int slot) { return g_pred_logits != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_logits + (size_t) slot * 8 * 512 : nullptr; }
-float* route_pred_weights_at(int slot) { return g_pred_w != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_w + (size_t) slot * 8 * 10 : nullptr; }
+float* route_pred_logits_at(int slot) {
+    return g_pred_logits != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_logits + (size_t) slot * 8 * (size_t) g_pred_ne : nullptr;
+}
+float* route_pred_weights_at(int slot) {
+    return g_pred_w != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_w + (size_t) slot * 8 * (size_t) g_pred_k : nullptr;
+}
 // STRATA_LA_MODEL=<file> (opt-in): the published per-layer d=1 linear predictors (tools/predictor/export_la_model.py folds their
-// standardisation in): for each target layer a bf16 [512 x H] matrix and a float bias, applied to the previous layer's router input.
+// standardisation in): for each target layer a bf16 [n_expert x H] matrix and a float bias, applied to the previous layer's router input.
 static uint16_t* g_lam_w = nullptr;
 static float* g_lam_b = nullptr;
 static std::vector<char> g_lam_has;
 static int64_t g_lam_h = 0;
+static int g_lam_ne = 0;     // the expert count the matrices were written for (the LAM1 header's); the look-ahead's rows must match it
 static int g_lam_dev = -1;   // the GPU the matrices live on: another GPU's look-ahead keeps its router
-// The look-ahead (LAM, route_pred_*) and the learner (la_*) are 512 x 10 by construction: their logits, ids, weights and tables are 512 wide
-// with 10 ranks (kLaE = 512; the LAM1 file is 512 experts). A route config of another shape is refused here with a clear error, not misread.
+// The look-ahead's shape is the one route_pred_alloc fixed (g_pred_ne, g_pred_k), and the route config must be that shape too: the
+// kernels read the config's ne and k at every launch, so a mismatch is refused here with a clear error, not misread.
+static bool pred_shape_ok() {
+    return g_cfg_shape_set && g_pred_ne > 0 && g_cfg_host->ne == g_pred_ne && g_cfg_host->k == g_pred_k && native_router_topk_supported(g_pred_ne, g_pred_k);
+}
+static const char* pred_shape_msg = "the look-ahead needs its allocated (experts, k) to match the route config, a compiled shape (route_cfg_set_experts)";
+// The learner (la_*) is still 512 x 10 by construction: its tables are kLaE = 512 wide with 10 ranks (the LAL1 file is 512 experts).
+// A route config of another shape is refused there with a clear error, not misread.
 static bool lam_shape_ok() { return g_cfg_shape_set && g_cfg_host->ne == 512 && g_cfg_host->k == 10; }
-static const char* lam_shape_msg = "the look-ahead and the learner need the 512 x 10 route config (route_cfg_set_experts(512, 10))";
-bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, std::string& msg) {
+static const char* lam_shape_msg = "the learner needs the 512 x 10 route config (route_cfg_set_experts(512, 10))";
+bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, std::string& msg) {
     if (g_lam_w != nullptr) {
         int dev = -1;
         const bool same = cudaGetDevice(&dev) == cudaSuccess && dev == g_lam_dev;
         msg = same ? "already loaded" : "loaded on another GPU only (this GPU's look-ahead keeps the router)";
-        return same && g_lam_h == n_embd && (int64_t) g_lam_has.size() == n_layers;
+        return same && g_lam_h == n_embd && g_lam_ne == n_expert && (int64_t) g_lam_has.size() == n_layers;
+    }
+    if (n_expert <= 0 || n_expert != g_pred_ne) {
+        msg = "the look-ahead's expert count (" + std::to_string(g_pred_ne) + ") is not the model's (" + std::to_string(n_expert) + ")";
+        return false;
     }
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = std::string("cannot open ") + path; return false; }
+    // the header's expert count must be this model's: a file for another expert count is refused (its rows would be misread)
     uint32_t hdr[4] = {0, 0, 0, 0};
     const bool hdr_ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == 0x314D414Cu /* "LAM1" */ &&
-                        (int64_t) hdr[1] == n_layers && hdr[2] == 512u && (int64_t) hdr[3] == n_embd;
+                        (int64_t) hdr[1] == n_layers && hdr[2] == (uint32_t) n_expert && (int64_t) hdr[3] == n_embd;
     if (!hdr_ok) {
         std::fclose(f);
-        msg = "not an LAM1 file for this model (layers, 512 experts, hidden size)";
+        msg = "not an LAM1 file for this model (layers, " + std::to_string(n_expert) + " experts, hidden size)";
         return false;
     }
-    const size_t per_w = (size_t) 512 * (size_t) n_embd;
+    const size_t per_w = (size_t) n_expert * (size_t) n_embd;
     std::vector<uint16_t> w((size_t) n_layers * per_w);
-    std::vector<float> b((size_t) n_layers * 512, 0.0f);
+    std::vector<float> b((size_t) n_layers * (size_t) n_expert, 0.0f);
     std::vector<char> has((size_t) n_layers, 0);
     bool ok = true;
     for (int64_t l = 0; l < n_layers && ok; ++l) {
@@ -2068,7 +2146,7 @@ bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, s
         ok = std::fread(&present, 1, 1, f) == 1;
         if (!ok || present == 0) continue;
         ok = std::fread(w.data() + (size_t) l * per_w, sizeof(uint16_t), per_w, f) == per_w &&
-             std::fread(b.data() + (size_t) l * 512, sizeof(float), 512, f) == 512;
+             std::fread(b.data() + (size_t) l * n_expert, sizeof(float), (size_t) n_expert, f) == (size_t) n_expert;
         has[(size_t) l] = ok ? 1 : 0;
     }
     std::fclose(f);
@@ -2094,6 +2172,7 @@ bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, s
     }
     g_lam_has = std::move(has);
     g_lam_h = n_embd;
+    g_lam_ne = n_expert;
     if (cudaGetDevice(&g_lam_dev) != cudaSuccess) g_lam_dev = -1;
     int64_t n = 0;
     for (char c : g_lam_has) n += c;
@@ -2104,17 +2183,19 @@ const uint16_t* route_pred_model_w(int64_t target_layer) {
     if (g_lam_w == nullptr || target_layer < 0 || target_layer >= (int64_t) g_lam_has.size() || !g_lam_has[(size_t) target_layer]) return nullptr;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev != g_lam_dev) return nullptr;   // recorded for another GPU
-    return g_lam_w + (size_t) target_layer * 512 * (size_t) g_lam_h;
+    return g_lam_w + (size_t) target_layer * (size_t) g_lam_ne * (size_t) g_lam_h;
 }
 const float* route_pred_model_b(int64_t target_layer) {
-    return route_pred_model_w(target_layer) != nullptr ? g_lam_b + (size_t) target_layer * 512 : nullptr;
+    return route_pred_model_w(target_layer) != nullptr ? g_lam_b + (size_t) target_layer * (size_t) g_lam_ne : nullptr;
 }
-__global__ void pred_bias_add_k(float* __restrict__ logits, const float* __restrict__ bias, int n_tok) {
+// logits [n_tok x ne] += bias[ne], the row stride and the bias length both the look-ahead's expert count
+__global__ void pred_bias_add_k(float* __restrict__ logits, const float* __restrict__ bias, int n_tok, int ne) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_tok * 512) logits[i] += bias[i % 512];
+    if (i < n_tok * ne) logits[i] += bias[i % ne];
 }
 void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream) {
-    pred_bias_add_k<<<(n_tok * 512 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(logits, bias, n_tok);
+    if (g_lam_ne != g_pred_ne) throw std::invalid_argument("route_pred_bias_add: the predictor's and the look-ahead's expert counts differ");
+    pred_bias_add_k<<<(n_tok * g_pred_ne + 255) / 256, 256, 0, (cudaStream_t) stream>>>(logits, bias, n_tok, g_pred_ne);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -2130,23 +2211,24 @@ __device__ __forceinline__ void pred_edge_skip_warp(const float* __restrict__ lo
     const int lane = (int) threadIdx.x;
     const int lo = ((const volatile RouteCfg*) cfg)->lo;
     const float edge = ((const volatile RouteCfg*) cfg)->edge;
-    if (edge < 0.f || lo <= 0 || lo - 1 >= 10) return;   // uniform across the warp
+    const int ne = ((const volatile RouteCfg*) cfg)->ne, k = ((const volatile RouteCfg*) cfg)->k;   // the model's experts and picks (row strides)
+    if (edge < 0.f || lo <= 0 || lo - 1 >= k) return;   // uniform across the warp
     const int r = lo - 1;
-    const int32_t* id = ids + (size_t) t * 10;
+    const int32_t* id = ids + (size_t) t * k;
     const int e = id[r];
-    if (e < 0 || e >= 512 || res[e] >= 0) return;   // uniform: no pick, or already resident (not read ahead anyway)
-    const float* l = logits + (size_t) t * 512;
+    if (e < 0 || e >= ne || res[e] >= 0) return;   // uniform: no pick, or already resident (not read ahead anyway)
+    const float* l = logits + (size_t) t * ne;
     float bv = -INFINITY;
-    for (int f = lane; f < 512; f += 32) {
+    for (int f = lane; f < ne; f += 32) {
         if (res[f] < 0) continue;   // not resident (the router's stand-in candidates are the resident experts)
         bool used = false;
-        for (int q = 0; q < 10; ++q) used |= id[q] == f;   // the router's stand-in is not one of the ten picks
+        for (int q = 0; q < k; ++q) used |= id[q] == f;   // the router's stand-in is not one of the k picks
         if (!used && l[f] > bv) bv = l[f];
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, off));
     if (lane == 0 && bv > -INFINITY && l[e] - bv <= edge) {
-        ids[(size_t) t * 10 + r] = -1;
+        ids[(size_t) t * k + r] = -1;
         atomicAdd(skipped, 1ull);
     }
 }
@@ -2164,7 +2246,7 @@ void route_pred_edge_skip_alloc() {
     note_scratch_dev();
 }
 void route_pred_edge_skip(const float* pred_logits, int32_t* pred_ids, const int32_t* res_layer, int n_tok, void* stream) {
-    if (!lam_shape_ok()) throw std::invalid_argument(lam_shape_msg);
+    if (!pred_shape_ok()) throw std::invalid_argument(pred_shape_msg);
     const RouteCfg* cfg = route_cfg_device();
     if (cfg == nullptr || g_pred_skip == nullptr || !scratch_here() || pred_logits == nullptr || pred_ids == nullptr || res_layer == nullptr || !stream || n_tok < 1)
         return;
@@ -2204,33 +2286,34 @@ __device__ __forceinline__ void pred_tail_read_warp(const float* __restrict__ lo
     // STRATA_LA_TAIL_READ=2 (all_ranks): ranks below lo take the router's budget test too (w * gap <= budget), so a rank 0..lo-1
     // pick a stand-in will serve is not read either - only the picks that will be computed exactly are read ahead
     const int r0 = all_ranks != 0 && budget > 0.f ? 0 : lo;
-    const float* l = logits + (size_t) t * 512;
-    int32_t* id = ids + (size_t) t * 10;
-    for (int r = r0; r <= hi && r < 10; ++r) {   // uniform across the warp: every value below is reduced or read from the same place
+    const int ne = ((const volatile RouteCfg*) cfg)->ne, k = ((const volatile RouteCfg*) cfg)->k;   // the model's experts and picks (row strides)
+    const float* l = logits + (size_t) t * ne;
+    int32_t* id = ids + (size_t) t * k;
+    for (int r = r0; r <= hi && r < k; ++r) {   // uniform across the warp: every value below is reduced or read from the same place
         if (r >= lo && tail_open) break;
         const int e = id[r];
-        if (e < 0 || e >= 512 || res[e] >= 0) continue;   // no pick, or resident (no stand-in is needed)
-        if (wmax > 0.f && w[(size_t) t * 10 + r] >= wmax) continue;   // a heavy pick stays exact (the router's wmax)
+        if (e < 0 || e >= ne || res[e] >= 0) continue;   // no pick, or resident (no stand-in is needed)
+        if (wmax > 0.f && w[(size_t) t * k + r] >= wmax) continue;   // a heavy pick stays exact (the router's wmax)
         float bv = -INFINITY;
-        for (int f = lane; f < 512; f += 32) {
+        for (int f = lane; f < ne; f += 32) {
             if (res[f] < 0) continue;   // the router's stand-in candidates are the resident experts
             bool used = false;
-            for (int q = 0; q < 10; ++q) used |= id[q] == f;
+            for (int q = 0; q < k; ++q) used |= id[q] == f;
             if (!used && l[f] > bv) bv = l[f];
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, off));
         if (bv == -INFINITY) continue;   // no resident stand-in: the pick is computed exactly
         if (maxrank > 0) {
-            int place = 0;   // the stand-in's place in the router's ranking of all 512 experts
-            for (int f = lane; f < 512; f += 32) place += l[f] > bv;
+            int place = 0;   // the stand-in's place in the router's ranking of all ne experts
+            for (int f = lane; f < ne; f += 32) place += l[f] > bv;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) place += __shfl_xor_sync(0xffffffffu, place, off);
             if (place >= maxrank) continue;   // refused by the place cap: exact
         }
         const float gap = l[e] - bv;
-        const bool take = r < lo ? w[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget
-                        : budget_tail > 0.f ? w[(size_t) t * 10 + r] * fmaxf(gap, 0.f) <= budget_tail : gap <= margin;
+        const bool take = r < lo ? w[(size_t) t * k + r] * fmaxf(gap, 0.f) <= budget
+                        : budget_tail > 0.f ? w[(size_t) t * k + r] * fmaxf(gap, 0.f) <= budget_tail : gap <= margin;
         if (lane == 0 && take) {
             id[r] = -1;
             atomicAdd(skipped, 1ull);
@@ -2252,7 +2335,7 @@ void route_pred_tail_read_alloc() {
     note_scratch_dev();
 }
 void route_pred_tail_read(const int32_t* res_layer, int32_t* pred_ids, int n_tok, void* stream, int all_ranks) {
-    if (!lam_shape_ok()) throw std::invalid_argument(lam_shape_msg);
+    if (!pred_shape_ok()) throw std::invalid_argument(pred_shape_msg);
     const RouteCfg* cfg = route_cfg_device();
     if (cfg == nullptr || g_pred_tail == nullptr || g_pred_w == nullptr || !scratch_here() || pred_ids == nullptr || res_layer == nullptr || !stream || n_tok < 1)
         return;
@@ -2294,18 +2377,19 @@ struct PredSelArgs {
     unsigned long long* tskip;
     int tail_all;
 };
+template <int NE, int K>
 __global__ void route_pred_sel_k(PredSelArgs a) {
     const int t = (int) blockIdx.x, d = (int) blockIdx.y;   // (one warp per block)
     if (t >= a.n_tok || a.logits[d] == nullptr) return;   // uniform across the block
     float* lg = a.logits[d];
     int32_t* id = a.ids[d];
     float* w = a.w[d];
-    route_warp_top10(lg + (size_t) t * 512, id + (size_t) t * 10, w + (size_t) t * 10, (int) threadIdx.x);
+    // the look-ahead's logits are its own [8][NE] slot rows (route_pred_logits), its picks and weights [8][K]: the model's shape
+    route_warp_topk<NE, K>(lg + (size_t) t * NE, id + (size_t) t * K, w + (size_t) t * K, (int) threadIdx.x);
     __syncwarp();
     if (a.flags[d] & 1u) {
-        // the look-ahead's logits are its own 8 x 512 slot rows (route_pred_logits): the stride is 512 here whatever the model's experts
-        route_mask_warp<10>(lg, id, w, a.mask[d], t, a.lo_mask, a.edge_mask, nullptr, a.mstats, nullptr, a.layer[d], 0, a.layer[d] == 0,
-                        a.mres[d], a.ring[d], a.cheap[d], nullptr, a.ctrl, a.cost_lo, a.fctrl, 512);
+        route_mask_warp<K>(lg, id, w, a.mask[d], t, a.lo_mask, a.edge_mask, nullptr, a.mstats, nullptr, a.layer[d], 0, a.layer[d] == 0,
+                        a.mres[d], a.ring[d], a.cheap[d], nullptr, a.ctrl, a.cost_lo, a.fctrl, NE);
     }
     __syncwarp();
     if (a.flags[d] & 2u) pred_edge_skip_warp(lg, id, a.res[d], a.cfg, a.eskip, t);
@@ -2313,7 +2397,7 @@ __global__ void route_pred_sel_k(PredSelArgs a) {
     if (a.flags[d] & 4u) pred_tail_read_warp(lg, id, w, a.res[d], a.cfg, a.tskip, t, a.tail_all);
 }
 void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, int tail_all, void* stream) {
-    if (!lam_shape_ok()) throw std::invalid_argument(lam_shape_msg);
+    if (!pred_shape_ok()) throw std::invalid_argument(pred_shape_msg);
     if (!stream || n_tok < 1 || n_tok > 8) throw std::invalid_argument("route_pred_select: a stream and 1..8 rows");
     PredSelArgs a{};
     const RouteCfg* cfg = route_cfg_device();
@@ -2332,7 +2416,14 @@ void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, in
     if (!any) return;
     a.n_tok = n_tok; a.lo_mask = g_mask_lo; a.edge_mask = g_mask_edge; a.cost_lo = g_mask_cost_lo; a.ctrl = g_mask_ctrl_dev;
     a.fctrl = g_frag_ctrl_dev; a.mstats = g_mask_stats; a.cfg = cfg; a.eskip = g_pred_skip; a.tskip = g_pred_tail; a.tail_all = tail_all;
-    route_pred_sel_k<<<dim3((unsigned) n_tok, kRoutePredDists), 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    // the instance of the look-ahead's shape (the compiled (experts, k) pairs of native_router_topk_supported; pred_shape_ok checked it)
+    const dim3 grid((unsigned) n_tok, kRoutePredDists);
+    if (g_pred_ne == 512 && g_pred_k == 10)
+        route_pred_sel_k<512, 10><<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    else if (g_pred_ne == 256 && g_pred_k == 8)
+        route_pred_sel_k<256, 8><<<grid, 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
+    else
+        throw std::invalid_argument("route_pred_select: no instance for this look-ahead shape");
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -2433,6 +2524,11 @@ void route_want_drain(float* usage, size_t n) {
 static int32_t* g_rows = nullptr;
 static int64_t g_rows_layers = 0;
 static bool g_rows_count = false;   // the record also feeds the swap round (STRATA_COUNT_KEPT); else it is only read (STRATA_PICK_TRACE)
+// The record's picks per row: the model's top-k. The writer (route_resident_warp) stores row t at t * K + r of its layer's slice, so a layer
+// is [8 rows][k] and every reader takes the stride from here (set at route_rows_alloc from the model's k).
+static int g_rows_k = 0;
+int route_rows_k() { return g_rows_k; }
+static size_t route_rows_stride() { return (size_t) 8 * (size_t) g_rows_k; }
 void route_rows_set_counting() { g_rows_count = true; }
 bool route_rows_counting() { return g_rows != nullptr && g_rows_count; }
 // The record of the last window ([layer][8 rows][10]), copied on a stream of its own: the window that wrote it has finished.
@@ -2440,27 +2536,28 @@ bool route_rows_read(int32_t* out, int64_t n_layers) {
     static cudaStream_t st = nullptr;
     if (g_rows == nullptr || out == nullptr || n_layers > g_rows_layers) return false;
     if (st == nullptr && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { st = nullptr; return false; }
-    return cudaMemcpyAsync(out, g_rows, (size_t) n_layers * 80 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+    return cudaMemcpyAsync(out, g_rows, (size_t) n_layers * route_rows_stride() * sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
            cudaStreamSynchronize(st) == cudaSuccess;
 }
-void route_rows_alloc(int64_t n_layers) {
-    if (g_rows != nullptr || n_layers <= 0) return;
-    if (cudaMalloc((void**) &g_rows, (size_t) n_layers * 8 * 10 * sizeof(int32_t)) != cudaSuccess) { g_rows = nullptr; return; }
-    cudaMemset(g_rows, 0xff, (size_t) n_layers * 8 * 10 * sizeof(int32_t));   // -1 everywhere
+void route_rows_alloc(int64_t n_layers, int k) {
+    if (g_rows != nullptr || n_layers <= 0 || k < 1 || k > 32) return;
+    if (cudaMalloc((void**) &g_rows, (size_t) n_layers * 8 * (size_t) k * sizeof(int32_t)) != cudaSuccess) { g_rows = nullptr; return; }
+    cudaMemset(g_rows, 0xff, (size_t) n_layers * 8 * (size_t) k * sizeof(int32_t));   // -1 everywhere
     g_rows_layers = n_layers;
+    g_rows_k = k;
     note_scratch_dev();
 }
-int32_t* route_rows_layer(int64_t layer) { return g_rows && scratch_here() ? g_rows + (size_t) layer * 80 : nullptr; }
+int32_t* route_rows_layer(int64_t layer) { return g_rows && scratch_here() ? g_rows + (size_t) layer * route_rows_stride() : nullptr; }
 bool route_rows_active() { return g_rows != nullptr; }
 void route_rows_apply(int kept, float* usage, int64_t n_layers, int64_t n_expert) {
     if (g_rows == nullptr || usage == nullptr || kept < 1 || n_layers > g_rows_layers) return;
     if (kept > 8) kept = 8;
-    std::vector<int32_t> h((size_t) n_layers * 80);
+    std::vector<int32_t> h((size_t) n_layers * route_rows_stride());
     if (cudaMemcpy(h.data(), g_rows, h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return;
     for (int64_t l = 0; l < n_layers; ++l)
         for (int t = 0; t < kept; ++t)
-            for (int r = 0; r < 10; ++r) {
-                const int32_t e = h[(size_t) l * 80 + (size_t) t * 10 + (size_t) r];
+            for (int r = 0; r < g_rows_k; ++r) {
+                const int32_t e = h[(size_t) l * route_rows_stride() + (size_t) t * (size_t) g_rows_k + (size_t) r];
                 if (e >= 0 && e < n_expert) usage[(size_t) (l * n_expert + e)] += (g_cfg_host == nullptr || r < g_cfg_host->lo) ? 1.0f : g_cfg_host->want_lo;
             }
 }

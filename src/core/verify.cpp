@@ -3351,27 +3351,30 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // SPEC 13.40 (T5): STRATA_COUNT_KEPT=1 counts only the kept rows of a verify window (the host applies them after the acceptance)
     if (route_resident_cfg().margin > 0.0f && route_resident_cfg().count && std::getenv("STRATA_COUNT_KEPT") != nullptr &&
         std::atoi(std::getenv("STRATA_COUNT_KEPT")) != 0) {
-        strata::kernels::route_rows_alloc(g.n_layers);
+        strata::kernels::route_rows_alloc(g.n_layers, (int) ss.k);
         strata::kernels::route_rows_set_counting();
     }
     // STRATA_PICK_TRACE=<file> (measurement): the same per-row record, only read by the host
     if (route_resident_cfg().margin > 0.0f && std::getenv("STRATA_PICK_TRACE") != nullptr)
-        strata::kernels::route_rows_alloc(g.n_layers);
+        strata::kernels::route_rows_alloc(g.n_layers, (int) ss.k);
     if (route_resident_cfg().margin > 0.0f && std::getenv("STRATA_TRACE_ADAPT") != nullptr)
         strata::kernels::route_detail_alloc();
     // STRATA_RING_GPU (default on with the ring): the look-ahead as a graph node, its table (allocated here, before any graph capture)
     // STRATA_LOOKAHEAD_GPU (default on; =0 off): the same table without the ring - the GPU look-ahead warms the file tier
     // (20 Oct A/B: 48.1 -> 47.2 ms a decode window, the host's per-layer time 15.8 -> 12.6 ms: the CPU's router recompute is gone)
-    if (route_resident_cfg().margin > 0.0f && g.n_expert == 512 &&
+    // The look-ahead runs at the model's own (experts, k) whenever the router has a compiled instance for it (native_router_topk_supported).
+    if (route_resident_cfg().margin > 0.0f &&
         ((std::getenv("STRATA_RING") != nullptr && std::atoi(std::getenv("STRATA_RING")) != 0 &&
           (std::getenv("STRATA_RING_GPU") == nullptr || std::atoi(std::getenv("STRATA_RING_GPU")) != 0)) ||
-         (std::getenv("STRATA_LOOKAHEAD_GPU") == nullptr || std::atoi(std::getenv("STRATA_LOOKAHEAD_GPU")) != 0)))
-        strata::kernels::route_pred_alloc(g.n_layers);
+         (std::getenv("STRATA_LOOKAHEAD_GPU") == nullptr || std::atoi(std::getenv("STRATA_LOOKAHEAD_GPU")) != 0))) {
+        if (!strata::kernels::route_pred_alloc(g.n_layers, (int) g.n_expert, (int) ss.k))
+            std::fprintf(stderr, "strata verify: the look-ahead is off: no router instance for %lld experts, top-%lld\n", (long long) g.n_expert, (long long) ss.k);
+    }
     // STRATA_LA_MODEL=<file> (opt-in): the next-layer guess from the published linear predictors instead of the next layer's router
     // (tools/predictor: rank 0-1 found in the top 2 on 71.7% of tokens against 55.3%, in the top 4 on 89.4% against 74.4%)
     if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0' && strata::kernels::route_pred_active()) {
         std::string msg;
-        const bool ok = strata::kernels::route_pred_model_load(lam, g.n_layers, g.n_embd, msg);
+        const bool ok = strata::kernels::route_pred_model_load(lam, g.n_layers, g.n_embd, (int) g.n_expert, msg);
         std::fprintf(stderr, "strata verify: STRATA_LA_MODEL %s: %s%s\n", lam, ok ? "loaded, " : "NOT loaded (the routers stay the look-ahead): ",
                      msg.c_str());
     }
@@ -3379,7 +3382,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if ((std::getenv("STRATA_LA_EDGE_SKIP") != nullptr && std::atoi(std::getenv("STRATA_LA_EDGE_SKIP")) != 0) && strata::kernels::route_pred_active())
         strata::kernels::route_pred_edge_skip_alloc();
     // STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned correction, its buffers allocated before any graph capture
-    if (la_learn_env_on() && g.n_expert == 512 && strata::kernels::route_pred_active()) {
+    // the learner's tables are 512 x 10 (kLaE, native_router.cu): another shape is refused here, said once, not silently skipped
+    if (la_learn_env_on() && (g.n_expert != 512 || ss.k != 10))
+        std::fprintf(stderr, "strata verify: STRATA_LA_LEARN off: the learner needs 512 experts and top-10 (this model: %lld, top-%lld)\n",
+                     (long long) g.n_expert, (long long) ss.k);
+    if (la_learn_env_on() && g.n_expert == 512 && ss.k == 10 && strata::kernels::route_pred_active()) {
         std::string lm;
         // the learner's visits: every step of the full schedule (no loop: one per layer, visit == layer)
         const auto full = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, 0, g.n_layers);
@@ -5323,7 +5330,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }();
         // (route_pred_logits is null on a GPU other than the scratch's - a layer split's later stage: no look-ahead node there)
         const bool la_gpu = strata::kernels::route_pred_active() && strata::kernels::route_pred_logits() != nullptr && n <= 8 &&
-                            NE == 512 && K == 10 && native_router_enabled();
+                            native_router_topk_supported((int) NE, (int) K) && native_router_enabled();
         const bool la_on_sh = la_gpu && sh_fork && la_gpu_fork_env && !la_learn_win;
 #if !defined(STRATA_USE_HIP)
         const bool la_on_stream = la_gpu && !la_gpu_fork_env && la_gpu_stream_env && la_cs_ != nullptr && ev_la_fork_ != nullptr &&
@@ -5393,7 +5400,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             p.ids = strata::kernels::route_pred_dev(tgt[di], dist);
                             p.w = strata::kernels::route_pred_weights_at(slot);
                             p.layer = tgt[di];
-                            if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
+                            if (native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact)
                                 p.mask = strata::kernels::route_mask_layer(tgt[di], g.n_expert);
                             const bool mres_on = mask_resident_on();
                             p.mres = mres_on && hits_.d_res != nullptr ? hits_.d_res + (tgt[di]) * g.n_expert : nullptr;
@@ -5421,10 +5428,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::route_pred_bias_add(strata::kernels::route_pred_logits(), strata::kernels::route_pred_model_b(tgt[0]), n, s);
                     // STRATA_LA_LEARN: the leader's slot of the learned correction replaces the guess; this window's input is kept for the training steps
                     if (la_learn_win) strata::kernels::la_learn_forward(la_visit(l, pass), dist, mixed_ + tb * N, n, s);   // (the visit's own buffers, any pass)
-                    native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
-                                              strata::kernels::route_pred_weights(), n, s);
+                    if (NE == 512 && K == 10)   // the Qwen3.8 router: the pinned 512 x 10 top-10, unchanged
+                        native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
+                                                  strata::kernels::route_pred_weights(), n, s);
+                    else   // the model's own (experts, k): the compiled instance of native_router_topk
+                        native_router_topk(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
+                                           strata::kernels::route_pred_weights(), (int) NE, (int) K, n, s);
                     // STRATA_MASK: the guesses follow the target layer's mask by the router's rule (no row_shift: a prefetch, not an output)
-                    if (NE == 512 && K == 10 && !route_resident_cfg().win_exact)
+                    if (native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact)
                         if (const uint8_t* mk = strata::kernels::route_mask_layer(tgt[di], g.n_expert)) {
                             // STRATA_MASK_RESIDENT: the same residency tables of the target layer, so the guesses follow the router's new rule
                             const bool mres = mask_resident_on();
@@ -5538,10 +5549,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // (which writes ids and weights, not the logits).  Otherwise the separate calls, as before.
         const strata::kernels::SubfitRoute sub_r = subfit_route_(l, (int) tb);   // SPEC-substitute-fit stage 2 (all null: off)
         // (--loop-adapter type 1, a later pass: no mask and no stand-in stage, so the picks are the router's)
-        // (the fused launch takes the model's expert count and top-k for both stages: route_post_k's mask stage reads a.ne, its resident stage the config)
-        const bool own_mask_on = !lp_exact && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
-        const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && hits_.d_res != nullptr;
-        const bool post_own = router_post_on() && (own_mask_on || own_res_on);
+        const bool own_mask_on = !lp_exact && native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
+        const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && native_router_topk_supported((int) NE, (int) K) && hits_.d_res != nullptr;
+        const bool post_own = router_post_on() && native_router_topk_supported((int) NE, (int) K) && (own_mask_on || own_res_on);   // (an unsupported shape: the separate calls below)
         const bool label_pass = la_learn_win;   // every visit labels its own rows (la_visit): a later pass no longer overwrites pass 0
         float* const lab_dev = post_own && label_pass ? strata::kernels::la_learn_label_dev(la_visit(l, pass), n) : nullptr;
         // STRATA_LA_LEARN: this layer's router logits are the label of this window's batch (copied here; the batch runs after the window)
@@ -5593,7 +5603,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // STRATA_MASK (opt-in, changes the output): the layer's masked picks move before the stand-ins see them; each move adds its w x gap to
         // the row's row_shift (the flip re-check's risk).  The flip re-check's exact re-run (win_exact) runs unmasked.
         if (!post_own) {
-        if (!route_resident_cfg().win_exact && !lp_exact) {
+        if (native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact && !lp_exact) {
             if (const uint8_t* mk = strata::kernels::route_mask_layer(l, g.n_expert)) {
                 try {
                     // STRATA_MASK_RESIDENT: this layer's residency tables (the rule's `cheap`); none when it is off (the old rule)
