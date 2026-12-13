@@ -1146,6 +1146,7 @@ void FileExpertSource::io_worker() {
             }
             if (any) io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
             else io_pf_skips_.fetch_add(1, std::memory_order_relaxed);
+            if (any) la_sr_landed(layer, expert);   // STRATA_LA_STANDIN_READ: the pages are read into the page cache
 #endif
             continue;
         }
@@ -1169,6 +1170,7 @@ void FileExpertSource::io_worker() {
         const auto ra0 = std::chrono::steady_clock::now();
         const bool ok = copy_from_files(layer, expert, dst);
         if (tl0 != 0) tl_read(layer, false, tl0);
+        if (ok) la_sr_landed(layer, expert);   // STRATA_LA_STANDIN_READ: the bytes are in RAM now
         if (ok) {   // STRATA_LA_CONFIDENT: what a read ahead costs (the wasted read's price)
             la_conf_ra_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ra0).count(),
                                      std::memory_order_relaxed);
@@ -3003,29 +3005,35 @@ bool FileExpertSource::la_sr_tagged(int64_t layer, int64_t expert) const {
 
 void FileExpertSource::la_sr_mark(int64_t layer, int64_t expert) {
     std::call_once(la_sr_once_, [this] {
-        if (n_layers_ > 0 && n_expert_ > 0) la_sr_tag_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+        if (n_layers_ > 0 && n_expert_ > 0) {
+            la_sr_n_ = (size_t) n_layers_ * (size_t) n_expert_;
+            la_sr_tag_.reset(new std::atomic<uint8_t>[la_sr_n_]());
+        }
     });
     if (!la_sr_tag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
     la_sr_tag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store(1, std::memory_order_relaxed);
 }
 
-void FileExpertSource::la_sr_resolve(int64_t layer, const int32_t* ids, int64_t n, const int32_t* res_row) {
-    if (!la_sr_tag_ || res_row == nullptr || layer < 0 || layer >= n_layers_) return;
+void FileExpertSource::la_sr_resolve(int64_t layer) {
+    if (!la_sr_tag_ || layer < 0 || layer >= n_layers_) return;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool any = false;
     for (int64_t e = 0; e < n_expert_ && !any; ++e) any = la_sr_tag_[base + (size_t) e].load(std::memory_order_relaxed) != 0;
     if (!any) return;
-    static thread_local std::vector<uint8_t> routed;
-    routed.assign((size_t) n_expert_, 0);
-    for (int64_t i = 0; ids != nullptr && i < n; ++i)
-        if (ids[i] >= 0 && ids[i] < n_expert_) routed[(size_t) ids[i]] = 1;
+    // the layer's router has launched and its dispatch has read the picks: the landed marks of its candidates are done with
+    uint8_t* landed = strata::kernels::route_landed_host();
     for (int64_t e = 0; e < n_expert_; ++e) {
         if (la_sr_tag_[base + (size_t) e].exchange(0, std::memory_order_relaxed) == 0) continue;
-        if (routed[(size_t) e] != 0 && res_row[e] >= 0)   // routed here and resident: the router computes it exactly
-            la_sr_used.fetch_add(1, std::memory_order_relaxed);
-        else
-            la_sr_wasted.fetch_add(1, std::memory_order_relaxed);
+        if (landed != nullptr && base + (size_t) e < la_sr_n_) landed[base + (size_t) e] = 0;
     }
+}
+
+// STRATA_LA_STANDIN_READ: a stand-in-rank read-ahead that has landed in RAM (its tag is still set: the layer has not resolved) marks the
+// expert in the router's landed table, so the router keeps its pick exact (route_resident_warp).  Called by the I/O worker when the read ends.
+void FileExpertSource::la_sr_landed(int64_t layer, int64_t expert) {
+    uint8_t* landed = strata::kernels::route_landed_host();
+    if (landed == nullptr || !la_sr_tagged(layer, expert)) return;
+    landed[(size_t) layer * (size_t) n_expert_ + (size_t) expert] = 1;
 }
 
 static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
@@ -7186,10 +7194,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.gpu_pred_warm && la_conf_on() && ids != nullptr && k >= 1) {
         if (FileExpertSource* cs = dynamic_cast<FileExpertSource*>(d.src)) cs->la_conf_resolve(d.layers, ids, n_tok * k);
     }
-    // STRATA_LA_STANDIN_READ: the stand-in-rank guesses read ahead for this layer count used (routed here and resident) or wasted
-    if (d.gpu_pred_warm && ids != nullptr && k >= 1 && d.host_res != nullptr && standin_read_on()) {
-        if (FileExpertSource* ss = dynamic_cast<FileExpertSource*>(d.src))
-            ss->la_sr_resolve(d.layers, ids, n_tok * k, d.host_res + (size_t) d.layers * (size_t) d.n_expert);
+    // STRATA_LA_STANDIN_READ: the stand-in-rank marks of this layer are released (the router has read them; see la_sr_landed)
+    if (d.gpu_pred_warm && standin_read_on()) {
+        if (FileExpertSource* ss = dynamic_cast<FileExpertSource*>(d.src)) ss->la_sr_resolve(d.layers);
     }
     if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
         // the GPU look-ahead's picks for the next two layers (computed on this layer's input, before the doorbell this dispatch followed)

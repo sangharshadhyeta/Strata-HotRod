@@ -310,10 +310,10 @@ inline std::atomic<int> la_tail_read_lo{0};
 inline std::atomic<long long> la_tail_read_queued{0}, la_tail_read_held{0}, la_tail_read_open_skips{0};
 /// STRATA_LA_STANDIN_READ (default on; =0 off; a user breadth STRATA_LOOKAHEAD_K=<n> wins): under the open rule (la_tail_read_mode 2) a rank
 /// >= lo guess is read ahead only from spare drive capacity: after the window's exact reads, the I/O workers without a read, best cell first.
-/// Counts since the request's stats line took them: guesses read, substitutions avoided (the expert was routed at its layer and resident
-/// there, so computed exactly), and wasted (read, but not routed and resident at its layer).
+/// A landed read marks its expert in the router's landed table, and the router keeps that pick exact (a substitution avoided; the kernel counts
+/// them, route_landed_kept_take).  la_sr_queued counts the guesses read since the request's stats line took it.
 bool standin_read_on();
-inline std::atomic<long long> la_sr_queued{0}, la_sr_used{0}, la_sr_wasted{0};
+inline std::atomic<long long> la_sr_queued{0};
 /// SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time (steady clock, ns, summed; the request's stats line takes it),
 /// the decode windows it ran in, the guesses it considered and queued, and (STRATA_TAIL_ADAPT=1) the windows the tail was restricted
 inline std::atomic<long long> la_ra_ns{0}, la_ra_windows{0}, la_ra_considered{0}, la_ra_queued{0}, la_tail_restrict_windows{0};
@@ -1252,7 +1252,10 @@ public:
     /// resolves; la_sr_resolve (the layer's routed ids and its residency row) counts each tag used (routed and resident) or wasted.
     bool la_sr_tagged(int64_t layer, int64_t expert) const;
     void la_sr_mark(int64_t layer, int64_t expert);
-    void la_sr_resolve(int64_t layer, const int32_t* ids, int64_t n, const int32_t* res_row);
+    /// The layer's dispatch: its tags are cleared and their landed marks released (the router has read them).
+    void la_sr_resolve(int64_t layer);
+    /// The I/O worker, when a read of a tagged guess has landed: the router's landed mark for the expert (route_landed_host).
+    void la_sr_landed(int64_t layer, int64_t expert);
     /// STRATA_PROMPT_LOOKAHEAD_IO: the prompt's blobs taken from a read-ahead stage buffer (take_read_ahead) and those read from the drive.
     uint64_t prompt_ra_hits() const { return prompt_ra_hits_.load(std::memory_order_relaxed); }
     uint64_t prompt_ra_misses() const { return prompt_ra_miss_.load(std::memory_order_relaxed); }
@@ -1437,6 +1440,7 @@ private:
     // STRATA_LA_STANDIN_READ (la_sr_*): allocated at the first mark (nothing when the rule queues nothing)
     std::once_flag la_sr_once_;
     std::unique_ptr<std::atomic<uint8_t>[]> la_sr_tag_;                          ///< per (layer, expert): 1 = queued from spare capacity, not resolved yet
+    size_t la_sr_n_ = 0;                                                         ///< the tag table's size (n_layers * n_expert)
     struct Span { const uint8_t* p; uint64_t n; int fd; uint64_t off; uint64_t at; };
     /// The (up to 3) file ranges of a blob: pointer in the mapping, size, descriptor and file offset, offset in the blob.
     int spans(int64_t layer, int64_t expert, Span* out) const;

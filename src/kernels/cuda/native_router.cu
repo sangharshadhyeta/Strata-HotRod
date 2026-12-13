@@ -476,6 +476,12 @@ __device__ __forceinline__ int sub_slot(const SubfitRoute& sub, int e, int s, in
     if (slot < 0 && sub.llut != nullptr) slot = (int) sub.llut[0];      // else the layer's group
     return slot;
 }
+// STRATA_LA_STANDIN_READ: the landed table.  One byte per (layer, expert), host-mapped like the RAM-tier table: the host sets 1 when a
+// stand-in-rank read-ahead of the expert has landed in RAM (the CPU computes it exactly), and clears it when the layer's dispatch has resolved.
+// g_landed_dev is the table's device address (nullptr = off: the router's decision is then the one it always was).  g_landed_kept counts the
+// stand-in picks the mark kept exact (a stand-in the router would have made, not made), taken by the request's log line.
+__device__ const uint8_t* g_landed_dev = nullptr;
+__device__ unsigned long long g_landed_kept = 0ull;
 // one warp of token t (SPEC-router-fuse step 2: a device function, shared by route_resident_k and the post-routing kernel).
 // margin_out / cap / cap_stats (SPEC-recheck-gated C, F; nullptr = off): the early margin (layers 0-3), the row's shift cap and its refusal counters.
 template<int K>
@@ -693,6 +699,13 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
         // (not the slot the learner samples y_e from in this window: gate[0] == 2 at gate[1] = layer, gate[2] = rank - it must stay exact)
         const bool learn_slot = sub.gate != nullptr && sub.gate[0] == 2 && sub.gate[1] == layer && sub.gate[2] == r;
         if (flip_win && !learn_slot && !take && bi >= 0 && sub_slot(sub, pair_orig[r], bi, ne) >= 0) take = true;
+        // STRATA_LA_STANDIN_READ: a rank >= lo pick whose read-ahead has landed in RAM is kept (the CPU computes it exactly from RAM), not replaced.
+        // The loop-adapter's forced takes (types 3, 6, 7) are not changed: their pass-1 consistency decides those.  Uniform across the warp.
+        if (g_landed_dev != nullptr && layer >= 0 && r >= lo && take && !((lps == 2 && !lp.reuse) || (lps == 0 && lp.new_sub) || (lps == 1 && lp.sub_stay))
+            && g_landed_dev[(size_t) layer * ne + e] != 0) {
+            take = false;
+            if (lane == 0) atomicAdd(&g_landed_kept, 1ull);
+        }
         // SPEC-recheck-gated step F: a move that would take the row's accumulated shift past its cap stays the router's pick (refused).
         // cap_row and shift_acc are the same in every lane (warp-reduced values; shift_acc starts at the row's shift and follows each move).
         // SPEC-substitute-fit stage 2 (steps 4-5): a fitted pair (its LUT entry) is taken corrected by subfit_rule::decide: dynamic past the
@@ -2466,6 +2479,33 @@ void route_cheap_alloc(size_t n) {
     g_cheap_n = n;
 }
 uint8_t* route_cheap_host() { return g_cheap_host; }
+
+// STRATA_LA_STANDIN_READ: the landed table (see g_landed_dev).  Allocated once, before any graph capture, when the stand-in read-ahead can run.
+static uint8_t* g_landed_host = nullptr;
+static size_t g_landed_n = 0;
+void route_landed_alloc(size_t n) {
+    if (g_landed_host != nullptr || n == 0) return;
+    uint8_t* h = nullptr;
+    uint8_t* d = nullptr;
+    if (cudaHostAlloc((void**) &h, n, cudaHostAllocMapped) != cudaSuccess) { cudaGetLastError(); return; }
+    if (cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess || cudaMemcpyToSymbol(g_landed_dev, &d, sizeof d) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFreeHost(h);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) h[i] = 0;   // not zeroed by cudaHostAlloc: nothing has landed yet
+    g_landed_host = h;
+    g_landed_n = n;
+}
+uint8_t* route_landed_host() { return g_landed_host; }
+unsigned long long route_landed_kept_take() {
+    if (g_landed_host == nullptr) return 0;
+    unsigned long long v = 0;
+    if (cudaMemcpyFromSymbol(&v, g_landed_kept, sizeof v) != cudaSuccess) { cudaGetLastError(); return 0; }
+    const unsigned long long zero = 0;
+    cudaMemcpyToSymbol(g_landed_kept, &zero, sizeof zero);
+    return v;
+}
 const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert) {
     if (g_cheap_dev == nullptr || layer < 0 || n_expert <= 0 || (size_t) (layer + 1) * (size_t) n_expert > g_cheap_n) return nullptr;
     return g_cheap_dev + (size_t) (layer * n_expert);

@@ -376,6 +376,12 @@ inline bool route_ram_floor_on() {
 void route_cheap_alloc(size_t n);
 uint8_t* route_cheap_host();                                        ///< the host copy (nullptr when not allocated)
 const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the layer's device slice (nullptr when not allocated)
+/// STRATA_LA_STANDIN_READ: the landed table (one byte per (layer, expert), host-mapped; 1 = a stand-in-rank read-ahead has landed in RAM).
+/// route_landed_alloc sets the device address the router reads; route_landed_host is the host copy; route_landed_kept_take returns and zeroes
+/// the stand-in picks the marks kept exact since the last take (the request's log line).
+void route_landed_alloc(size_t n);
+uint8_t* route_landed_host();
+unsigned long long route_landed_kept_take();
 /// The wanted-expert counter: what the unmasked router picked, for the swap round (a router confined to resident experts
 /// cannot tell the swap round which expert to bring in). Allocated once (outside graph capture), n_layers * n_expert floats.
 void route_want_alloc(size_t n);

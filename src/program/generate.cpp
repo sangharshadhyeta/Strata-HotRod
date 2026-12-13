@@ -19883,12 +19883,12 @@ int main(int argc, char** argv) {
                                  (long long) strata::kernels::route_pred_tail_read_take(),
                              strata::core::la_tail_read_held.exchange(0, std::memory_order_relaxed));
             // STRATA_LA_STANDIN_READ (default on): the stand-in-rank guesses read from spare drive capacity since the previous request, and how many
-            // of them computed their pick exactly (routed and resident at their layer: a substitution avoided), and how many were wasted
+            // stand-in picks their landed read kept exact (the router's count: a substitution avoided); wasted = the reads not kept
             if (strata::core::standin_read_on()) {
                 const long long sq = strata::core::la_sr_queued.exchange(0, std::memory_order_relaxed);
-                const long long su = strata::core::la_sr_used.exchange(0, std::memory_order_relaxed);
-                const long long sw = strata::core::la_sr_wasted.exchange(0, std::memory_order_relaxed);
-                if (sq + su + sw > 0)
+                const long long su = (long long) strata::kernels::route_landed_kept_take();
+                const long long sw = sq > su ? sq - su : 0;
+                if (sq + su > 0)
                     std::fprintf(stderr, "strata serve: stand-in-rank read-ahead (spare drive only): %lld guesses read, %lld substitutions avoided (computed exactly), %lld wasted\n",
                                  sq, su, sw);
             }

@@ -3414,6 +3414,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // STRATA_ROUTE_RAM_FLOOR=1: the RAM-tier table the router reads (host-mapped; FileExpertSource keeps it equal to the tier)
     if (route_resident_cfg().margin > 0.0f && strata::kernels::route_ram_floor_on())
         strata::kernels::route_cheap_alloc((size_t) (g.n_layers * g.n_expert));
+    // STRATA_LA_STANDIN_READ: the landed table the router reads (stand-ins on, and the tail read that queues the candidates; allocated before any graph capture)
+    if (route_resident_cfg().margin > 0.0f && strata::core::standin_read_on() && strata::core::la_tail_read_level() != 0)
+        strata::kernels::route_landed_alloc((size_t) (g.n_layers * g.n_expert));
     // STRATA_FRAGILE_CTRL_EVERY: the fragile control flag, allocated here so every kernel captured after this reads it (the mask kernel too)
     // (SPEC-recheck-cheap: the row-only successor needs the flag too, so it is allocated for STRATA_RECHECK_ROW_ONLY as well)
     if (route_resident_cfg().fragile_on && (route_resident_cfg().fr_ctrl_every > 0 || route_resident_cfg().recheck_row_only) &&
