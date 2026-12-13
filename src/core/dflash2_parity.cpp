@@ -2,7 +2,8 @@
 //
 //     dflash2_parity <pack> <case.bin> [rounds]
 //
-// case.bin comes from tools/dflash2/mk_parity_case.py: n_ctx random tap rows, an anchor, a random Q8_0 head over a draft-vocabulary subset, the
+// case.bin comes from tools/dflash2/mk_parity_case.py: a header of 4 int32 (n_ctx, anchor, vocabulary subset size, hidden width, which must equal
+// the pack's hidden width), n_ctx random tap rows, an anchor, a random Q8_0 head over a draft-vocabulary subset, the
 // target embedding rows of the anchor and the mask token, and the torch answer (tokens, probabilities, the 8 final normalized rows).  The engine's
 // drafter reads the same pack (Q8_0 weights, Q8_1 activations), so the rows agree to quantization noise, not bitwise: the test checks the rows'
 // cosine similarity, the walk's tokens and the time of a round.
@@ -25,9 +26,14 @@ int main(int argc, char** argv) {
     std::FILE* f = std::fopen(argv[2], "rb");
     if (!f) { std::fprintf(stderr, "cannot open %s\n", argv[2]); return 2; }
     int32_t hdr[4];
-    if (std::fread(hdr, 4, 4, f) != 4) return 2;
-    const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    const int H = 2560, tapn = 5 * H;
+    if (std::fread(hdr, 4, 4, f) != 4) { std::fclose(f); return 2; }
+    const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2], H = hdr[3];   // hdr[3]: the case's hidden width (its own metadata)
+    if (H <= 0) { std::fclose(f); std::fprintf(stderr, "case file has no hidden width in its header\n"); return 2; }
+    std::string err;
+    Dflash2Drafter d;
+    if (!d.load(argv[1], 0, err)) { std::fclose(f); std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (d.n_embd() != H) { std::fclose(f); std::fprintf(stderr, "case hidden width %d does not match the pack's %d\n", H, d.n_embd()); return 2; }
+    const int tapn = 5 * H;
     std::vector<float> taps((size_t) n_ctx * tapn), emb(2 * H), fn_ref(8 * H);
     std::vector<int32_t> dvocab(vp), tok_ref(7);
     std::vector<float> prob_ref(7);
@@ -39,9 +45,6 @@ int main(int argc, char** argv) {
     std::fclose(f);
     if (!ok) { std::fprintf(stderr, "case file is cut short\n"); return 2; }
 
-    std::string err;
-    Dflash2Drafter d;
-    if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     float *d_taps = nullptr, *d_emb = nullptr;
     uint8_t* d_head = nullptr;
     cudaMalloc((void**) &d_taps, taps.size() * 4);
