@@ -168,6 +168,11 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 /// scaling (rope_scaling.hpp) rides in as the process config - none is today's arithmetic exactly.
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const strata::kernels::RopeScaling& scaling, void* stream);
+/// STRATA_PF_QSA_FUSE_NR (prefill): rms_rows + rope in one pass, the same bits as the two: out[t * out_ts + h * dim + d] =
+/// rope(rms(in[t * in_ts + h * in_hs + :]) * w), 64 <= dim <= 256, rotating the first 64 dims at pos0 + t. in and out may be one buffer.
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream);
 /// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]  (Qwen3.8: 24, 256)
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t n_head = 24, int64_t head_dim = 256);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)

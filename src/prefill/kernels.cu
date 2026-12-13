@@ -2388,6 +2388,45 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
+// STRATA_PF_QSA_FUSE_NR: rms_rows + rope in one block per (token, head), the bits of the chain it replaces: the same sums (one
+// column a thread, block_sum, as rms_rows_kernel with dim <= blockDim), the same products (sc * x * w), and the same rope
+// formulas as rope_kernel.  in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be one buffer
+// (every thread reads its element before any write).  The first 64 dims rotate (pair, pair + 32); the rest keep the norm.
+template <bool TAB>
+__global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
+                                                            int64_t out_ts, const float* __restrict__ w, int64_t heads,
+                                                            int64_t dim, float eps, int64_t pos0, float theta_scale,
+                                                            float freq_scale, float corr_low, float corr_high,
+                                                            float ext_factor, float mscale, const int32_t* __restrict__ mtab,
+                                                            strata::kernels::RopeTab rt) {
+    __shared__ float sh[32];                    // block_sum's partials: one per warp of the 256 threads
+    __shared__ float sv[256];                   // the normed row, rotated below
+    const int64_t row = blockIdx.x;             // t * heads + h
+    const int64_t t = row / heads, h = row % heads;
+    const int tid = threadIdx.x;
+    const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
+    const float ss = x * x;                     // rms_rows_kernel's ss += r * r from 0, one column a thread: the rounded square
+    const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
+    if (tid < dim) sv[tid] = sc * x * w[tid];
+    __syncthreads();
+    float* o = out + t * out_ts + h * dim;
+    if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
+        const int pair = tid;
+        float c, s;
+        if (!(TAB && strata::kernels::rope_tab_cs(rt, strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+                                                  s))) {
+            const float theta_extrap =
+                (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+            strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                               pair, c, s);
+        }
+        const float a = sv[pair], b = sv[pair + 32];
+        o[pair] = a * c - b * s;
+        o[pair + 32] = a * s + b * c;
+    } else if (tid >= 64 && tid < dim) {
+        o[tid] = sv[tid];
+    }
+}
 // n_head query heads of head_dim values each; the gated query row is 2 * n_head * head_dim (q | gate per head).
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T, int64_t n_head,
                                int64_t head_dim) {
@@ -3272,6 +3311,32 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             strata::kernels::mrope_table(), rt);
     check("rope");
+}
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream) {
+    if (T <= 0) return;
+    // 64: the rotated dims of a head (the rope's pairs); 256: the most columns one block of 256 threads norms a thread each
+    if (dim < 64 || dim > 256) {
+        std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
+        std::exit(1);
+    }
+    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);   // rope()'s constants, unchanged
+    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
+    if (rt.cos != nullptr)
+        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    else
+        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    check("rms_rope_rows");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t n_head, int64_t head_dim) {
     split_q_kernel<<<blocks_for(T * n_head * head_dim), 256, 0, (cudaStream_t) stream>>>(q_full, q, T, n_head, head_dim);

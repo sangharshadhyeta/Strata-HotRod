@@ -495,6 +495,12 @@ inline bool pf_qsa_fuse_gate() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_QSA_FUSE_GATE"); return e && e[0] == '1'; }();
     return v;
 }
+// STRATA_PF_QSA_FUSE_NR=1 (default off; upstream's STRATA_QSA_FUSE_NR): the QSA layers' K, query and indexer-query norm + rotary
+// in one pass each (rms_rope_rows, the same bits as rms_rows + rope [+ split_q]).
+inline bool pf_qsa_fuse_nr() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_QSA_FUSE_NR"); return e && e[0] == '1'; }();
+    return v;
+}
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
 // hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
@@ -4588,8 +4594,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, QFULL, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    rms_rows(m.Kc, (const float*) wkn->data, T * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
-                    rope(m.Kc, T, g.n_head_kv, g.head_dim, KVW, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (pf_qsa_fuse_nr()) {   // K's norm and rotary in one pass (KVW = n_head_kv * head_dim: the rows the chain norms)
+                        rms_rope_rows(m.Kc, KVW, g.head_dim, m.Kc, KVW, (const float*) wkn->data, T, g.n_head_kv, g.head_dim, EPS, p0,
+                                      strata::kernels::rope_scaling(), m.cs);
+                    } else {
+                        rms_rows(m.Kc, (const float*) wkn->data, T * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
+                        rope(m.Kc, T, g.n_head_kv, g.head_dim, KVW, p0, strata::kernels::rope_scaling(), m.cs);
+                    }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1;
@@ -4668,12 +4679,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    split_q(m.Qf, m.q, T, m.cs, g.n_head, g.head_dim);
-                    rms_rows(m.q, (const float*) wqn->data, T * g.n_head, g.head_dim, g.head_dim, EPS, m.cs);
-                    rope(m.q, T, g.n_head, g.head_dim, QW, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (pf_qsa_fuse_nr()) {   // the query split, norm and rotary in one pass: Qf's rows are QFULL wide, q's QW
+                        rms_rope_rows(m.Qf, QFULL, 2 * g.head_dim, m.q, QW, (const float*) wqn->data, T, g.n_head, g.head_dim, EPS, p0,
+                                      strata::kernels::rope_scaling(), m.cs);
+                    } else {
+                        split_q(m.Qf, m.q, T, m.cs, g.n_head, g.head_dim);
+                        rms_rows(m.q, (const float*) wqn->data, T * g.n_head, g.head_dim, g.head_dim, EPS, m.cs);
+                        rope(m.q, T, g.n_head, g.head_dim, QW, p0, strata::kernels::rope_scaling(), m.cs);
+                    }
                     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * g.n_head, m.cs);
-                    rms_rows(m.q_idx, (const float*) wiqn->data, T * g.idx_q_heads, g.idx_key_dim, g.idx_key_dim, EPS, m.cs);
-                    rope(m.q_idx, T, g.idx_q_heads, g.idx_key_dim, IDXQ, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (pf_qsa_fuse_nr()) {   // the indexer query's norm and rotary in one pass (IDXQ = idx_q_heads * idx_key_dim)
+                        rms_rope_rows(m.q_idx, IDXQ, g.idx_key_dim, m.q_idx, IDXQ, (const float*) wiqn->data, T, g.idx_q_heads,
+                                      g.idx_key_dim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                    } else {
+                        rms_rows(m.q_idx, (const float*) wiqn->data, T * g.idx_q_heads, g.idx_key_dim, g.idx_key_dim, EPS, m.cs);
+                        rope(m.q_idx, T, g.idx_q_heads, g.idx_key_dim, IDXQ, p0, strata::kernels::rope_scaling(), m.cs);
+                    }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
