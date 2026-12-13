@@ -737,6 +737,20 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// Plan v0.3 P6: the pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
 /// resident experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
+/// The model's top-k: the routed experts each token uses, so its ranks are 0..k-1 (Qwen3.8 10, Qwen4-35B-A3B 8).  Set once at load, after
+/// the geometry is read (generate.cpp); 0 until then, and with 0 no rank bound applies.
+void set_model_top_k(int k);
+int model_top_k();
+/// The last rank the model has (k-1), or `fallback` when the top-k is not known yet.
+int model_last_rank(int fallback);
+/// A rank brought into the model's ranks: r past the last rank (k-1) becomes k-1 (k = 10: r <= 9 is unchanged).
+int clamp_rank(int r);
+/// A user's rank range "lo-hi" (`named_by` = the env name it came from, or nullptr for a default): lo and hi past the last rank are clamped
+/// to it, and a clamp the user named is noted on stderr once (e.g. "ranks 3-9 on a top-8 model: 3-7").  Never refused.
+void clamp_rank_range(int& lo, int& hi, const char* named_by);
+/// A single rank threshold ("skip from rank R on"): R when 1 <= R < k, else 0 (off).  A threshold at k or past names no rank, so it is off
+/// rather than moved to the last rank (which would skip a rank the user did not ask for).  k unknown: any R >= 1.
+int rank_threshold(int r);
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0 until the serve start-up sets the default.
 int tail_skip_rank();
 void set_tail_skip_rank(int r);

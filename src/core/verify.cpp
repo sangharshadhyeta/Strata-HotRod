@@ -483,9 +483,9 @@ RouteResidentCfg& route_resident_cfg() {
         // score (an unlimited margin over ranks 0-9 is exactly "the k best resident experts, softmax over the chosen"), and
         // the router's own top-10 is counted for the swap round. An explicit STRATA_ROUTE_RESIDENT / _RANKS still wins.
         const char* si = std::getenv("STRATA_STANDIN");
-        if (si != nullptr && std::atoi(si) != 0) { r.margin = 1e30f; r.lo = 0; r.hi = 9; r.count = true; }
+        if (si != nullptr && std::atoi(si) != 0) { r.margin = 1e30f; r.lo = 0; r.hi = strata::core::model_last_rank(9); r.count = true; }
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) r.margin = (float) std::atof(v);
-        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &r.lo, &r.hi);
+        if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) { std::sscanf(v, "%d-%d", &r.lo, &r.hi); strata::core::clamp_rank_range(r.lo, r.hi, "STRATA_ROUTE_RESIDENT_RANKS"); }
         // STRATA_ROUTE_RESIDENT_COUNT=1|0: count what the unmasked router wanted (decode windows) for the swap round
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_COUNT")) r.count = std::atoi(v) != 0;
         // a fractional floor: STRATA_ROUTE_RESIDENT_RANKS=2-9 with STRATA_ROUTE_RESIDENT_EDGE=1 is "floor 1.5" (rank 1 is
@@ -3438,11 +3438,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (route_resident_cfg().margin > 0.0f) {
         // the one floor, in host-mapped memory the router kernel reads at every launch (so the floor can be moved between
         // windows, which a controller that follows the drive's load needs, SPEC 19.8; nothing moves it today)
-        strata::kernels::route_cfg_init(route_resident_cfg().lo,
-                                        // STRATA_RANK_CUTOFF=R: ranks R..9 are not computed at all, so no stand-in either - the stand-in range ends at rank R-1
+        // the ranks are the model's (k-1 is the last): the default range 6-9 on a top-8 model ends at 7
+        strata::kernels::route_cfg_init(strata::core::clamp_rank(route_resident_cfg().lo),
+                                        // STRATA_RANK_CUTOFF=R: ranks R..k-1 are not computed at all, so no stand-in either - the stand-in range ends at rank R-1
                                         // (the read-ahead leaves those ranks unread: expert_source.cpp's warm loop; the plan skips them: the tail skip block)
                                         strata::core::rank_cutoff() > 0 && !(std::getenv("STRATA_RANK_CUTOFF_CLIP") != nullptr && std::atoi(std::getenv("STRATA_RANK_CUTOFF_CLIP")) == 0)
-                                            ? std::min<int>(route_resident_cfg().hi, strata::core::rank_cutoff() - 1) : route_resident_cfg().hi,
+                                            ? std::min<int>(strata::core::clamp_rank(route_resident_cfg().hi), strata::core::rank_cutoff() - 1) : strata::core::clamp_rank(route_resident_cfg().hi),
                                         route_resident_cfg().margin,
                                         route_resident_cfg().edge, route_resident_cfg().bias, route_resident_cfg().maxrank, route_resident_cfg().want_lo, route_resident_cfg().repl_gap, route_resident_cfg().wmax,
                                         route_resident_cfg().budget, route_resident_cfg().budget_tail);

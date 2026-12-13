@@ -5989,6 +5989,27 @@ static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify wi
 }  // namespace
 
 namespace {
+// The model's top-k (0 until the load sets it) and the one-time note for a user's rank range clamped to it.
+std::atomic<int> g_model_top_k{0};
+std::atomic<bool> g_rank_clamp_noted{false};
+}  // namespace
+void set_model_top_k(int k) { g_model_top_k.store(k > 0 ? k : 0, std::memory_order_relaxed); }
+int model_top_k() { return g_model_top_k.load(std::memory_order_relaxed); }
+int model_last_rank(int fallback) { const int k = model_top_k(); return k > 0 ? k - 1 : fallback; }
+int clamp_rank(int r) { const int k = model_top_k(); return k > 0 && r > k - 1 ? k - 1 : r; }
+void clamp_rank_range(int& lo, int& hi, const char* named_by) {
+    const int lo0 = lo, hi0 = hi;
+    lo = clamp_rank(lo);
+    hi = clamp_rank(hi);
+    if (named_by != nullptr && (lo != lo0 || hi != hi0) && !g_rank_clamp_noted.exchange(true))
+        std::fprintf(stderr, "strata serve: %s=%d-%d on a top-%d model: ranks %d-%d (the last rank is %d)\n", named_by, lo0, hi0, model_top_k(), lo, hi,
+                     model_last_rank(hi));
+}
+int rank_threshold(int r) {
+    const int k = model_top_k();
+    return r > 0 && (k <= 0 || r < k) ? r : 0;
+}
+namespace {
 // STRATA_ROUTE_TAIL_SKIP: the rank from which a missed expert that every token of the window routes that low is skipped.  An
 // explicit environment value is read once; the serve start-up (generate.cpp) sets the CUDA default where it applies.
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
@@ -5997,13 +6018,12 @@ int tail_skip_rank() {
     int r = g_tail_skip_rank.load(std::memory_order_relaxed);
     if (r < 0) {
         const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP");
-        r = v != nullptr ? std::atoi(v) : 0;
-        r = r > 0 && r < 10 ? r : 0;
+        r = v != nullptr ? rank_threshold(std::atoi(v)) : 0;
         g_tail_skip_rank.store(r, std::memory_order_relaxed);
     }
     return r;
 }
-void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+void set_tail_skip_rank(int r) { g_tail_skip_rank.store(rank_threshold(r), std::memory_order_relaxed); }
 namespace {
 std::atomic<int> g_rank_cutoff{-1};   // -1: not resolved yet
 }  // namespace
@@ -6011,13 +6031,12 @@ int rank_cutoff() {
     int r = g_rank_cutoff.load(std::memory_order_relaxed);
     if (r < 0) {
         const char* v = std::getenv("STRATA_RANK_CUTOFF");
-        r = v != nullptr ? std::atoi(v) : 0;
-        r = r > 0 && r < 10 ? r : 0;
+        r = v != nullptr ? rank_threshold(std::atoi(v)) : 0;
         g_rank_cutoff.store(r, std::memory_order_relaxed);
     }
     return r;
 }
-void set_rank_cutoff(int r) { g_rank_cutoff.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+void set_rank_cutoff(int r) { g_rank_cutoff.store(rank_threshold(r), std::memory_order_relaxed); }
 namespace {
 std::atomic<bool> g_tail_read_skip{false};
 }  // namespace
@@ -6843,7 +6862,7 @@ float tail_weight_layer_mult(int64_t layer) {
     if (!g_layer_mult_init.load(std::memory_order_relaxed)) return 1.0f;
     return layer >= 0 && layer < kLayerMultCap ? g_layer_mult[layer].load(std::memory_order_relaxed) : 1.0f;
 }
-void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank >= 1 && rank < 10 ? rank : 2, std::memory_order_relaxed); }
+void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank_threshold(rank) > 0 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
 void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
 

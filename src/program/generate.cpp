@@ -5198,6 +5198,7 @@ int main(int argc, char** argv) {
     // The fused hyper-connection read's compiled instance for this model's shape, before any Verifier::init runs
     // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
     strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc, (int) g.hc_lr);
+    strata::core::set_model_top_k((int) g.n_expert_used);   // the rank bounds (stand-in ranks, tail skip) are the model's: ranks 0..k-1
     strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
@@ -5653,7 +5654,10 @@ int main(int argc, char** argv) {
             if (share > 0.0) {
                 // the default ranks: the stand-ins' first rank (6) to the model's last rank (k - 1, the top-k's last rank)
                 int mlo = 6, mhi = (int) g.n_expert_used - 1;
-                if (const char* rv = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rv, "%d-%d", &mlo, &mhi);
+                if (const char* rv = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                    std::sscanf(rv, "%d-%d", &mlo, &mhi);
+                    strata::core::clamp_rank_range(mlo, mhi, "STRATA_ROUTE_RESIDENT_RANKS");
+                }
                 float medge = -1.0f;
                 if (const char* ev = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) medge = (float) std::atof(ev);
                 const int64_t nl = g.n_layers, ne = g.n_expert;
@@ -8334,7 +8338,10 @@ int main(int argc, char** argv) {
                 // lo: the stand-in floor's first rank.  6 is the Qwen3.8 tuned default, kept as is (a measured default, not derived from the
                 // shape: re-measure it per model); hi: the last rank a stand-in covers, the model's top-k less one (9 on the top-10 models)
                 int lo = 6, hi = model_k - 1;
-                if (const char* rr = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rr, "%d-%d", &lo, &hi);
+                if (const char* rr = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                    std::sscanf(rr, "%d-%d", &lo, &hi);
+                    strata::core::clamp_rank_range(lo, hi, "STRATA_ROUTE_RESIDENT_RANKS");
+                }
                 const char* rm = std::getenv("STRATA_ROUTE_RESIDENT");
                 la_k = rm != nullptr && std::atof(rm) > 0.0 ? std::min(model_k, std::max(1, lo)) : model_k;
             } else if (kv != nullptr) {
@@ -10614,8 +10621,11 @@ int main(int argc, char** argv) {
         if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("STRATA_ROUTE_RESIDENT") != nullptr &&
             std::getenv("STRATA_ROUTE_RESIDENT_MTP") != nullptr && std::atoi(std::getenv("STRATA_ROUTE_RESIDENT_MTP")) != 0) {
             const float margin = (float) std::atof(std::getenv("STRATA_ROUTE_RESIDENT"));
-            int lo = 6, hi = 9;
-            if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
+            int lo = 6, hi = (int) g.n_expert_used - 1;   // the default: the last rank (k-1) of the model
+            if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                std::sscanf(v, "%d-%d", &lo, &hi);
+                strata::core::clamp_rank_range(lo, hi, "STRATA_ROUTE_RESIDENT_RANKS");
+            }
             if (margin > 0.0f) {
                 mtp.set_route_resident(thits.d_res + (size_t) (g.n_layers - 1) * (size_t) g.n_expert, margin, lo, hi);
                 std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
