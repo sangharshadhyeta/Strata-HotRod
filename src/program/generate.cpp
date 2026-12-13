@@ -7892,6 +7892,19 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
+    // The RAM tier is sized from what the VRAM cache will NOT hold.  The sizing above only read the host room; nothing is pinned yet
+    // (pin_cache_complement, later, pins the experts outside the cache capped at this budget).  Every expert in VRAM, no prompt lend
+    // (its refill reads the RAM copy) and one device: no tier at all.  An explicit --resident-budget-gib or STRATA_RAM_TIER_GIB stays.
+    // A partial fit keeps the auto size: pin_cache_complement already takes min(budget, bytes outside the cache).
+    if (ram_tier_auto_sized && o.mmap_experts && o.resident_budget > 0 && !multi_gpu && !remote_caches && o.peer_device < 0 &&
+        (o.prefill_chunk <= 0 || o.no_prefill_borrow) &&
+        xcache.slots() > 0 && xcache.slots() >= (int64_t) g.n_layers * (int64_t) g.n_expert) {
+        o.resident_budget = 0;
+        ram_tier_auto_sized = false;
+        src.set_io_overlay(false);
+        std::fprintf(stderr, "strata generate: RAM tier not needed: every expert fits the VRAM cache (%lld slots for %lld experts)\n",
+                     (long long) xcache.slots(), (long long) g.n_layers * (long long) g.n_expert);
+    }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
