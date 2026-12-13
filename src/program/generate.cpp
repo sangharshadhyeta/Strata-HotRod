@@ -20380,9 +20380,10 @@ int main(int argc, char** argv) {
                 const long long sq = strata::core::la_sr_queued.exchange(0, std::memory_order_relaxed);
                 const long long su = (long long) strata::kernels::route_landed_kept_take();
                 const long long sw = sq > su ? sq - su : 0;
-                if (sq + su > 0)
-                    std::fprintf(stderr, "strata serve: stand-in-rank read-ahead (spare drive only): %lld guesses read, %lld substitutions avoided (computed exactly), %lld wasted\n",
-                                 sq, su, sw);
+                const long long sk = strata::core::la_sr_bounds_skips.exchange(0, std::memory_order_relaxed);   // landed marks past the table (never written)
+                if (sq + su + sk > 0)
+                    std::fprintf(stderr, "strata serve: stand-in-rank read-ahead (spare drive only): %lld guesses read, %lld substitutions avoided (computed exactly), %lld wasted%s\n",
+                                 sq, su, sw, sk > 0 ? (", " + std::to_string(sk) + " landed-table skips").c_str() : "");
             }
             // SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time since the previous request (the counts are taken and zeroed
             // here); STRATA_TAIL_ADAPT=1 adds the windows the tail was restricted in (the rule is opt-in: it is not on by default)

@@ -2542,12 +2542,10 @@ void route_pred_select(const RoutePredDist (&dd)[kRoutePredDists], int n_tok, in
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 static uint8_t* g_ring = nullptr;
-static size_t g_ring_n = 0;
 void route_ring_alloc(size_t n) {
     if (g_ring != nullptr || n == 0) return;
     if (cudaMalloc((void**) &g_ring, n) != cudaSuccess) { cudaGetLastError(); g_ring = nullptr; return; }
     cudaMemset(g_ring, 0, n);
-    g_ring_n = n;
     note_scratch_dev();
 }
 uint8_t* route_ring_ptr() { return g_ring; }
@@ -2591,6 +2589,7 @@ void route_landed_alloc(size_t n) {
     g_landed_n = n;
 }
 uint8_t* route_landed_host() { return g_landed_host; }
+size_t route_landed_size() { return g_landed_n; }
 unsigned long long route_landed_kept_take() {
     if (g_landed_host == nullptr) return 0;
     unsigned long long v = 0;

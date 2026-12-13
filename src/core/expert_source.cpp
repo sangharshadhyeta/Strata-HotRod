@@ -3087,7 +3087,12 @@ void FileExpertSource::la_sr_resolve(int64_t layer) {
 void FileExpertSource::la_sr_landed(int64_t layer, int64_t expert) {
     uint8_t* landed = strata::kernels::route_landed_host();
     if (landed == nullptr || !la_sr_tagged(layer, expert)) return;
-    landed[(size_t) layer * (size_t) n_expert_ + (size_t) expert] = 1;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (idx >= strata::kernels::route_landed_size()) {   // the router's table is smaller than this model's: never write past it
+        la_sr_bounds_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    landed[idx] = 1;
 }
 
 static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)

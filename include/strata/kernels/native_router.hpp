@@ -407,6 +407,7 @@ const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the lay
 /// the stand-in picks the marks kept exact since the last take (the request's log line).
 void route_landed_alloc(size_t n);
 uint8_t* route_landed_host();
+size_t route_landed_size();   ///< the landed table's size in bytes: n_layers * n_expert of the route config that allocated it (0 when not allocated)
 unsigned long long route_landed_kept_take();
 /// The wanted-expert counter: what the unmasked router picked, for the swap round (a router confined to resident experts
 /// cannot tell the swap round which expert to bring in). Allocated once (outside graph capture), n_layers * n_expert floats.

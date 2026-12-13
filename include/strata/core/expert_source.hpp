@@ -314,6 +314,8 @@ inline std::atomic<long long> la_tail_read_queued{0}, la_tail_read_held{0}, la_t
 /// them, route_landed_kept_take).  la_sr_queued counts the guesses read since the request's stats line took it.
 bool standin_read_on();
 inline std::atomic<long long> la_sr_queued{0};
+/// the landed marks not written because the expert's index is past the router's landed table (route_landed_size); counted since the stats line took it
+inline std::atomic<long long> la_sr_bounds_skips{0};
 /// STRATA_LA_NEED: the look-ahead dists (bit = route_pred_slot) that this window's readers consume.  Set before each window's launch by
 /// expert_pred_need_bits; the readers skip a dist whose bit is 0, and the GPU node computes only those dists.  All bits (the default): as before.
 void expert_pred_need_store(uint32_t bits);
