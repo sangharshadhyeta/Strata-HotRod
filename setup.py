@@ -2457,6 +2457,30 @@ LA_MODEL_REPO, LA_MODEL_REV = "aswinkumar99/qwen3.8-flash-next-expert-traces", "
 LA_MODEL_TAR = "compact/heads/197/197_models_d48_linear.tar"
 LA_MODEL_SHA = "92d8a164c134950154939715443648d1cbef9efcfa074f2af5b644241d3046d2"
 LA_MODEL_FAMILIES = ("qwen", "unsloth", "nvfp4")
+# the model the published file describes (a LAM1 file: 48 layers, 512 experts, top-10, hidden 2560); a file of another shape is left off
+LA_MODEL_SHAPE = {"layers": 48, "experts": 512, "top_k": 10, "hidden": 2560}
+LAM1_TOP_K = 10      # a LAM1 header has no top-k: the engine reads it as the 512 x 10 model's only (expert_source.cpp load_la_model_host)
+
+
+def la_model_fits(path: Path, shape: dict) -> str:
+    """'' when `path` is a LAM1 or LAM2 file of this shape (layers, experts, top-k, hidden); else why not.  A LAM2 file's identity is
+    checked by the engine when it loads the file (setup does not know the model's identity); a file of another identity stays a router."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(28)
+    except OSError as e:
+        return f"cannot read it ({e})"
+    if head[:4] not in (b"LAM1", b"LAM2"):
+        return "not an LAM1 or LAM2 file"
+    lam2 = head[:4] == b"LAM2"
+    if len(head) < (28 if lam2 else 16):
+        return "the file is cut short"
+    layers, experts, hidden = struct.unpack_from("<3I", head, 4)
+    top_k = struct.unpack_from("<I", head, 16)[0] if lam2 else LAM1_TOP_K
+    got = {"layers": layers, "experts": experts, "top_k": top_k, "hidden": hidden}
+    if got == shape:
+        return ""
+    return f"a {'LAM2' if lam2 else 'LAM1'} file of {experts} experts, top-{top_k}, {layers} layers, hidden {hidden}"
 
 
 def expert_predictor_choice(flag: str | None, cfg_path: Path) -> str:
@@ -7086,6 +7110,10 @@ def main() -> int:
         la_model = Path(la_choice).expanduser().resolve()
         if not la_model.is_file():
             fail(f"the expert predictor file is missing: {la_model}")
+        why = la_model_fits(la_model, LA_MODEL_SHAPE)
+        if why:
+            warn(f"the expert predictor file is not for this model ({why}): left off")
+            la_model = None
     ok("expert predictor: " + (f"ON, {la_model} (not measured yet)" if la_model else "off"))
     # the learned look-ahead's trained state (HOTROD_PREDICTOR above): only for the model it was trained on
     fetch_hotrod_predictor(family, model)

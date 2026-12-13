@@ -3,6 +3,16 @@
 Question: can a predictor tell, a layer or two ahead, which experts a token's rank 0-1 picks will be, so they are on the GPU before the CPU has to compute them?
 Model and hardware: Qwen3.8-Flash-Next IQ3_S on the RTX 3060 (12 GB).  The CPU rank 0-1 path is NOT removed; the predictor only makes it needed less often.
 
+## Making a predictor file for any model (train_lam.py, LAM2)
+* Trace the model with the engine (decode windows only are used by the trainer): `STRATA_ROUTER_TRACE=<trace.bin>` with the stand-ins off
+  (no `STRATA_ROUTE_RESIDENT`), through `trace_run.py` (`CFG=<the model's config json> TRACE=<trace.bin> SET=all EXE=<strata binary>
+  python3 tools/predictor/trace_run.py start`, then `... drive <limit>`; it starts its own engine and stops it with `systemctl stop`).
+* Train: `python3 tools/predictor/train_lam.py <trace.bin> <la_model.bin> --gguf <model's first GGUF shard> --model-fp <16 hex digits>`.
+  The sizes (layers, hidden, experts, top-k) come from the GGUF metadata; `--model-fp` is the identity the engine prints as `model_identity`
+  (and names its `predictor-<hex>.bin` files).  Without `--model-fp` the file is LAM1, and only 512 experts x top-10 is accepted.
+* The file is `STRATA_LA_MODEL=<la_model.bin>`.  The engine refuses a file of another shape or another identity and keeps the routers.
+* Checked by `test_train_lam.py` (layout, fold re-scored from the file's bytes, GGUF path, refusals) and with a tiny synthetic trace.
+
 ## How the data was made
 * `STRATA_ROUTER_TRACE=<file>` (src/core/expert_source.cpp, `expert_pool_dispatch_multi`; off by default) writes, for every MoE layer of every decode window, the router input (bf16)
   and the routed ids.  Run with the stand-ins off so the ids are the model's own top-10.  `trace_run.py` starts a trace engine on port 8097 and drives it with
