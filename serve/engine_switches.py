@@ -137,9 +137,11 @@ ROWS = [
     ("--suffix-draft", "Repeat drafting", "number", 3.0, "Guess from text already seen; the match length, 0 turns it off.",
      num(0, True)),
     ("--mtp-hnorm", "Drafter input", "words", "pooled", "What the drafter is fed.", words("stream")),
-    ("--draft", "Draft source", "words", "mtp", "The drafter that guesses ahead: the MTP head, or the DFlash2 block drafter (it needs --draft-model and the MTP as its fallback).",
+    ("--mtp", "MTP drafter", "text", "", "The directory with the MTP drafter files; with --draft dflash2 the MTP stays as the fallback.", {}),
+    ("--draft", "Draft source", "words", "mtp", "The drafter that guesses ahead: the MTP head (mtp, the default), or the DFlash2 block drafter (dflash2). "
+     "dflash2 needs the pack set in 'DFlash2 drafter pack' and the MTP as its fallback; with no pack it is off and the MTP drafts.",
      words("dflash2")),
-    ("--draft-model", "DFlash2 drafter pack", "text", "", "The DF2P drafter pack for --draft dflash2 (tools/dflash2_pack.py or dflash2_gguf_to_pack.py).", {}),
+    ("--draft-model", "DFlash2 drafter pack", "text", "", "The DF2P drafter pack for --draft dflash2 (tools/dflash2_pack.py or dflash2_gguf_to_pack.py); empty means no pack.", {}),
     ("--draft-conf", "DFlash2 window confidence", "number", 0.0, "With --draft dflash2: the window ends where the product of the selector's probabilities falls below this (0 = --spec-min-p).",
      num(0.0)),
     ("--draft-cap", "DFlash2 window cap", "number", 0.0, "The widest verify window with --draft dflash2 (0 = --spec as given).", num(0, True)),
