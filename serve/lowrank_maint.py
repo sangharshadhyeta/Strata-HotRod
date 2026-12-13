@@ -92,7 +92,7 @@ class LowrankMaint:
         have = {}
         for l, e, r in lowrank_fit.read_records(self.out):
             have.setdefault(l, set()).add(e)
-        return coverage(lowrank_fit.read_skips(self.skips_path), have, self.layers)
+        return coverage(lowrank_fit.read_skips(self.skips_path, None, self.model_fp), have, self.layers)
 
     def tick(self):
         now = self._now()
