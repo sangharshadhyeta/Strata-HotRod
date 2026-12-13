@@ -64,6 +64,18 @@ ROWS = [
     ("STRATA_PF_FUSED_Q4", "Fused K-quant prompt experts (Qwen4)", "toggle", False,
      "Qwen4's prompt experts (Q4_K, Q5_K, Q6_K, Q5_1, Q8_0 in the fused native kernels, CUDA) run the fused kernels instead of "
      "MMQ, for the layers they cover. Off: MMQ, as before. Not yet measured as a default.", env_on_off()),
+    ("STRATA_PF_ZERO_BORROW", "Owned prompt chunk when all experts fit", "toggle", False,
+     "When every expert of the model already sits in the card's memory, the prompt is read in one owned chunk as large as the free "
+     "memory allows, and no cache slots are lent to it, so nothing is refilled after the prompt. Off: the loan path, as before.",
+     env_on_off()),
+    ("STRATA_PF_QSA_FUSE_GATE", "Attention gate in the prompt attention", "toggle", False,
+     "On the prompt's attention layers, the output gate is applied inside the attention kernel instead of in a separate pass; the "
+     "answers are the same bits. Runs only on the int8-cache kernel on sm_80 and newer. Off: the separate pass, as before.",
+     env_on_off()),
+    ("STRATA_PF_QSA_FUSE_NR", "Norm and rotary in one pass (prompt)", "toggle", False,
+     "On the prompt's attention layers, the key, query and indexer-query norms and rotary steps run as one pass each; the "
+     "answers are the same bits. Off: the separate norm and rotary kernels, as before.",
+     env_on_off()),
     ("STRATA_HC_UPMIX", "Fused stream up-projection (prompt)", "toggle", True,
      "The prompt's hyper-connection up projection runs as one fused kernel (chunks of 33+ tokens), compiled for both "
      "models' shapes. Answers exact; off: the unfused GEMM pair, as before.", env_on_off()),
