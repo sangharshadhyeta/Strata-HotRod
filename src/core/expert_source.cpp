@@ -2988,6 +2988,46 @@ std::string FileExpertSource::la_conf_state() const {
     return out;
 }
 
+double FileExpertSource::la_conf_rate(int cell) const {
+    if (!la_conf_ready() || cell < 0 || cell >= la_conf_cells_) return 0.0;
+    const double s = (double) la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    return s > 0.0 ? (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed) / s : 0.0;
+}
+
+// STRATA_LA_STANDIN_READ (la_sr_* in the header): the tag of a guess queued from spare capacity.  The table is allocated at the first mark,
+// so a run that queues nothing allocates nothing.  Marks and resolves come from the one decode dispatch thread.
+bool FileExpertSource::la_sr_tagged(int64_t layer, int64_t expert) const {
+    if (!la_sr_tag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return la_sr_tag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].load(std::memory_order_relaxed) != 0;
+}
+
+void FileExpertSource::la_sr_mark(int64_t layer, int64_t expert) {
+    std::call_once(la_sr_once_, [this] {
+        if (n_layers_ > 0 && n_expert_ > 0) la_sr_tag_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+    });
+    if (!la_sr_tag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_sr_tag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_sr_resolve(int64_t layer, const int32_t* ids, int64_t n, const int32_t* res_row) {
+    if (!la_sr_tag_ || res_row == nullptr || layer < 0 || layer >= n_layers_) return;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    bool any = false;
+    for (int64_t e = 0; e < n_expert_ && !any; ++e) any = la_sr_tag_[base + (size_t) e].load(std::memory_order_relaxed) != 0;
+    if (!any) return;
+    static thread_local std::vector<uint8_t> routed;
+    routed.assign((size_t) n_expert_, 0);
+    for (int64_t i = 0; ids != nullptr && i < n; ++i)
+        if (ids[i] >= 0 && ids[i] < n_expert_) routed[(size_t) ids[i]] = 1;
+    for (int64_t e = 0; e < n_expert_; ++e) {
+        if (la_sr_tag_[base + (size_t) e].exchange(0, std::memory_order_relaxed) == 0) continue;
+        if (routed[(size_t) e] != 0 && res_row[e] >= 0)   // routed here and resident: the router computes it exactly
+            la_sr_used.fetch_add(1, std::memory_order_relaxed);
+        else
+            la_sr_wasted.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
     int n = 0;
     for (; x != 0; x &= x - 1) ++n;
@@ -7050,6 +7090,22 @@ static bool la_conf_on() {
     }();
     return on;
 }
+// STRATA_LA_STANDIN_READ (default on; =0 off).  A breadth the user set (STRATA_LOOKAHEAD_K=<n>) wins, as for the confident rule.
+bool standin_read_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LA_STANDIN_READ");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
+        return kv == nullptr || std::strcmp(kv, "floor") == 0;
+    }();
+    return on;
+}
+// a stand-in-rank guess under the open rule: its target layer, its expert, and its (distance, rank) cell (the order key: the cell's use rate)
+struct StandinReadCand {
+    int64_t target;
+    int64_t e;
+    int cell;
+};
 static bool tail_adapt_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TAIL_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
@@ -7130,6 +7186,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.gpu_pred_warm && la_conf_on() && ids != nullptr && k >= 1) {
         if (FileExpertSource* cs = dynamic_cast<FileExpertSource*>(d.src)) cs->la_conf_resolve(d.layers, ids, n_tok * k);
     }
+    // STRATA_LA_STANDIN_READ: the stand-in-rank guesses read ahead for this layer count used (routed here and resident) or wasted
+    if (d.gpu_pred_warm && ids != nullptr && k >= 1 && d.host_res != nullptr && standin_read_on()) {
+        if (FileExpertSource* ss = dynamic_cast<FileExpertSource*>(d.src))
+            ss->la_sr_resolve(d.layers, ids, n_tok * k, d.host_res + (size_t) d.layers * (size_t) d.n_expert);
+    }
     if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
         // the GPU look-ahead's picks for the next two layers (computed on this layer's input, before the doorbell this dispatch followed)
         // STRATA_RING_COST: each target's depth is its R_l, and the guesses are copied in order of the target's cost c_l (higher first,
@@ -7174,6 +7235,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_LA_CONFIDENT: each candidate is tagged in its (distance, rank) cell; a cell that has not paid is not read ahead
         FileExpertSource* conf_src = la_conf_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
         if (conf_src != nullptr) conf_src->la_conf_setup((int) (sizeof kWarmDist / sizeof kWarmDist[0]), (int) d.gpu_pred_k);
+        // STRATA_LA_STANDIN_READ: the open rule's stand-in-rank guesses of this window, read from spare capacity after the exact reads
+        const bool sr_on = standin_read_on();
+        static thread_local std::vector<StandinReadCand> sr_cands;
+        sr_cands.clear();
         if (d.gpu_pred_d4 && g_warm4_mark.size() != (size_t) d.n_layers * (size_t) d.n_expert) g_warm4_mark.assign((size_t) d.n_layers * (size_t) d.n_expert, 0);
         for (int di = 0; di < (d.gpu_pred_d4 ? 3 : 2); ++di) {
             const int dist = kWarmDist[di];
@@ -7208,7 +7273,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (conf_src != nullptr) {   // the cell (distance index, rank): tagged for the resolve, read ahead only while it pays
                         const int cell = di * (int) d.gpu_pred_k + (int) r;
                         conf_src->la_conf_note(target, e, cell);
-                        if (!conf_src->la_conf_open(cell)) continue;
+                        // (a stand-in-rank guess under the open rule is not gated here: it is read only from spare capacity, below)
+                        if (!conf_src->la_conf_open(cell) && !(sr_on && tail_read && tail_mode == 2 && r >= tail_lo)) continue;
                     }
                     // STRATA_RANK_CUTOFF=R: a guess at a rank that is never used at all is not read ahead.  (STRATA_TAIL_CPU=0 does not skip: a tail expert in RAM can be
                     // swapped into the GPU cache, it is only never computed by the CPU.)
@@ -7218,6 +7284,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                     if (tail_read && r >= tail_lo) {
                         if (tail_mode == 2) {   // the open rule: a resident stand-in serves this rank in this window, so it is not read
+                            // STRATA_LA_STANDIN_READ: unless it can go from spare capacity (queued after the exact reads, below)
+                            if (sr_on && fs != nullptr && std::find(want, want + nw, (int64_t) e) == want + nw && !fs->la_sr_tagged(target, e)) {
+                                sr_cands.push_back({target, (int64_t) e, di * (int) d.gpu_pred_k + (int) r});
+                                continue;
+                            }
                             la_tail_read_open_skips.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
@@ -7247,6 +7318,41 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             t_decode_guess = false;
             d.pred_fed += nw;
             ra_queued += nw;
+        }
+        // STRATA_LA_STANDIN_READ: the candidates take only the I/O workers the window's exact reads left idle (measured now, after them), best
+        // cell first (its measured use rate; a cell not measured yet keeps the order it was gathered in: rank-major, nearer distance first).
+        // A candidate taken is tagged, so its layer counts it used or wasted.  No idle worker, or no candidate: nothing is marked or read.
+        if (!sr_cands.empty()) {
+            FileExpertSource* fs = dynamic_cast<FileExpertSource*>(d.src);
+            const size_t room = fs != nullptr ? (size_t) std::max(0, fs->io_workers() - (int) fs->io_queue_depth()) : 0;
+            if (room > 0) {
+                std::stable_sort(sr_cands.begin(), sr_cands.end(), [&](const StandinReadCand& a, const StandinReadCand& b) {
+                    return fs->la_conf_rate(a.cell) > fs->la_conf_rate(b.cell);
+                });
+                static thread_local std::vector<StandinReadCand> sr_sel;
+                static thread_local std::vector<int64_t> sr_buf;
+                sr_sel.clear();
+                for (const auto& c : sr_cands) {
+                    if (sr_sel.size() >= room) break;
+                    if (fs->la_sr_tagged(c.target, c.e)) continue;   // the same expert twice in this window: once
+                    fs->la_sr_mark(c.target, c.e);
+                    sr_sel.push_back(c);
+                }
+                for (int di = 0; di < (int) (sizeof kWarmDist / sizeof kWarmDist[0]); ++di) {   // one warm call per target layer
+                    const int64_t target = d.layers + kWarmDist[di];
+                    sr_buf.clear();
+                    for (const auto& c : sr_sel)
+                        if (c.target == target) sr_buf.push_back(c.e);
+                    if (sr_buf.empty()) continue;
+                    t_decode_guess = true;
+                    d.src->warm(target, sr_buf.data(), (int64_t) sr_buf.size());
+                    t_decode_guess = false;
+                    const int64_t nq = (int64_t) sr_buf.size();
+                    d.pred_fed += nq;
+                    ra_queued += nq;
+                    la_sr_queued.fetch_add(nq, std::memory_order_relaxed);
+                }
+            }
         }
         la_ra_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ra_t0).count(),
                            std::memory_order_relaxed);
