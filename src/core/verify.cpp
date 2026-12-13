@@ -3669,7 +3669,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // DFlash2 taps (set_taps): [max_t][taps][n_embd] floats on this card.  Off (no set_taps): nothing is allocated and no layer records a tap.
     if (!tap_req_.empty() && tap_block_ && lb_ == 0 && le_ == g.n_layers) {
         tap_layers_.clear();
-        for (int l : tap_req_) if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l);
+        // a tap id names the block input of the layer after it (upstream core/tap_plan.hpp layer_of, BlockInput: requested + 1; the
+        // RadixArk/Qwen4 pack's ids 19..35 read the inputs of layers 20..36).  The id must leave a layer after it: id < n_layers - 1.
+        for (int l : tap_req_) if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l + 1);
         tap_slot_.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
         const size_t nt = tap_layers_.size();
