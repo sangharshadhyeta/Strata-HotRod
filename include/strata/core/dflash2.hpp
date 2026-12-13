@@ -115,7 +115,7 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [18] first ring position since reset, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
@@ -139,6 +139,7 @@ private:
     cudaGraphExec_t exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
+    int64_t first_pos_ = 0;         ///< the position of the first ring row since reset(): the attention never reads an earlier slot
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
 };

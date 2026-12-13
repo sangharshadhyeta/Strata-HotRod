@@ -125,8 +125,12 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     float* const corr_s = l_s + 32;
     const int kvh = blockIdx.x, chunk = blockIdx.y, hb = blockIdx.z, tid = threadIdx.x;
     const int NQ = nh * 8;
-    const int s = *anchor_pos;
-    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int s = anchor_pos[0];
+    // anchor_pos[1]: the first position the ring holds (the first row ingested since the drafter's reset); older slots were never written
+    // or hold an earlier request, so the window starts no earlier than that
+    const int first = anchor_pos[1];
+    const int lo_win = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int lo = lo_win > first ? lo_win : first;
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * kDf2Chunk;

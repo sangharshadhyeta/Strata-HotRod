@@ -497,6 +497,7 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
+    if (have_ctx_ == 0) first_pos_ = pos0;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
@@ -522,9 +523,11 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
+    if (have_ctx_ == 0) first_pos_ = pos0;   // the ring's first row since the reset: the attention starts there (anchor_pos[1])
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) s;
+    h_meta_[18] = (int32_t) first_pos_;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
