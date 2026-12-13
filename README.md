@@ -22,7 +22,7 @@ pull requests are welcome.</p>
 <h2 align="center">Qwen4-35B-A3B. 12 GB of VRAM. 31 GB of RAM. Zero cloud.</h2>
 
 <p align="center"><b>A 35-billion-parameter mixture-of-experts model on one gaming card, streaming from your SSD.</b><br>
-<b>Qwen4-35B-A3B on the same card at 140+ tokens/s with MTP drafts.</b><br>
+<b>140+ tokens/s with MTP drafts, at a 262K-token context.</b><br>
 Nothing leaves your PC.</p>
 
 <p align="center">
