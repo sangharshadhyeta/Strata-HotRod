@@ -12,13 +12,16 @@ What it does
   3. splits by request: train (with a validation tail for the ridge penalty) and test (held out, whole requests);
   4. coarse scan: every 35B layer x every QFN layer, ridge on a per-layer PCA (--coarse-pca dims), score = mean held-out R^2
      of the two directions; 40 x 48 pairs cost a few seconds;
-  5. refine the top --top pairs with full-width ridge in both directions (35B -> QFN is the 2048 -> 2560 map into QFN's
-     expert-input space; QFN -> 35B the 2560 -> 2048 map back), lambda chosen on the validation tail;
+  5. refine the best coarse partner of every host layer (--top N: only the first N) with a reduced-rank ridge in both directions
+     (host -> donor and donor -> host).  Candidates: PCA ranks 64/128/256/512 and the full width, times a lambda grid; the pair
+     with the best VALIDATION R^2 is kept, and its held-out R^2 is reported.  The map is written full width (V_r B_r), so the
+     six .npy per pair keep their shape and the predict rule (X - in_mean) @ W + out_mean;
   6. reports held-out R^2 (variance-weighted), mean cosine and relative error, and a null floor (the same fit with the
-     target rows shuffled); writes report.json and the map matrices (.npy) under --out.
+     target rows shuffled, its own rank chosen the same way); writes report.json, summary.md (one page: the table and the
+     verdict per host layer) and the map matrices (.npy) under --out.
 
 Usage
-  align.py --a REC_35B --a-h 2048 --b REC_QFN --b-h 2560 --out DIR [--top 8] [--coarse-pca 128]
+  align.py --a REC_35B --a-h 2048 --b REC_QFN --b-h 2560 --out DIR [--top 0] [--coarse-pca 128]
   align.py --selftest [--out DIR]          synthetic recordings with a planted layer correspondence and linear maps
 
 numpy only, CPU.  Run with:  /home/Projects/Strata/.venv/bin/python tools/qdh/align.py ...
@@ -41,7 +44,9 @@ print = functools.partial(print, flush=True)   # progress is read from a log fil
 
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
 KEY = 1 << 24          # pos < 16M: key = request * KEY + pos
-LAMBDAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)   # ridge penalty, relative to the mean diagonal of the Gram matrix
+LAMBDAS = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)   # ridge penalty, relative to the mean eigenvalue of the fitted subspace
+RANKS = (64, 128, 256, 512)   # reduced-rank candidates (PCA subspace of the input); the full width is always a candidate too
+VERDICT_BAR, NULL_BAR = 0.5, 0.05   # the M1 bar of docs/METHOD-qdh-phase2.md: held-out R2 >= 0.5 both ways, null < 0.05
 
 
 # ---------------------------------------------------------------- reading the RTR2 layout
@@ -101,6 +106,24 @@ def x_of(rec: dict, layer: int, idx: np.ndarray) -> np.ndarray:
         u[at:at + n] = np.ndarray((n,), dtype=dt, buffer=buf, offset=off)["x"]
         at += n
     return bf16_to_f32(u[idx])
+
+
+def ids_of(rec: dict, layer: int, idx: np.ndarray) -> np.ndarray:
+    """int64 [len(idx), k]: the routed expert ids the engine picked for the layer at rows idx (same row order as x_of)."""
+    H = rec["H"]
+    buf = np.memmap(rec["path"], dtype=np.uint8, mode="r")
+    n_all = sum(n for _, n, _ in rec[layer]["chunks"])
+    ks = {k for _, _, k in rec[layer]["chunks"]}
+    if len(ks) != 1:
+        raise ValueError("layer %d has records of different k: %s" % (layer, sorted(ks)))
+    k = ks.pop()
+    u = np.empty((n_all, k), np.int64)
+    at = 0
+    for off, n, _ in rec[layer]["chunks"]:
+        dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (k,))])
+        u[at:at + n] = np.ndarray((n,), dtype=dt, buffer=buf, offset=off)["ids"]
+        at += n
+    return u[idx]
 
 
 def bf16_to_f32(u: np.ndarray) -> np.ndarray:
@@ -208,6 +231,20 @@ def paired_rows(recA: dict, recB: dict, b2a: dict, posmap: dict):
     return idxA, idxB, common
 
 
+def pair_recordings(recA: dict, recB: dict, min_requests: int = 4):
+    """Requests and rows of two recordings that hold the same tokens: (match info, idxA, idxB, common keys).  idxA[l] / idxB[l] index
+    the rows of each layer in the common order, so x_of(recA, l, idxA[l]) and x_of(recB, m, idxB[m]) are the same tokens."""
+    seqA, seqB = request_seqs(recA), request_seqs(recB)
+    m = align_requests(seqA, seqB)
+    b2a = m["map"]
+    if len(set(b2a.values())) < len(b2a):
+        raise SystemExit("two QFN requests matched one 35B request: the recordings are not the same prompts")
+    if len(b2a) < min_requests:
+        raise SystemExit("only %d requests matched between the two recordings (need %d); same prompts on both?" % (len(b2a), min_requests))
+    idxA, idxB, common = paired_rows(recA, recB, b2a, m["pos"])
+    return m, idxA, idxB, common
+
+
 # ---------------------------------------------------------------- the fits
 def split_requests(reqs_sorted: list, test_frac: float, val_frac: float):
     n = len(reqs_sorted)
@@ -275,6 +312,54 @@ def fit_pair(X_tr, Y_tr, X_val, Y_val, X_te, Y_te, Y_tr_null=None) -> dict:
     return out, W, g.mx, g.my
 
 
+class Spectral:
+    """Centred normal equations of one training set, eigen-decomposed once.  With G = V diag(w) V^T (the input's centred covariance)
+    the ridge in the rank-r PCA subspace of X is closed form: B_r = (V_r^T C) / (w_r + lam * s_r), C = Xc^T Yc, s_r = mean(w_r)
+    (the penalty scale of the subspace; for r = full width it is the mean diagonal of G, as in Gram).  The full-width map is
+    W = V_r B_r, so the file written for a reduced-rank fit has the same shape as a full-width one."""
+
+    def __init__(self, X: np.ndarray, Y: np.ndarray):
+        self.mx, self.my = X.mean(0), Y.mean(0)
+        Xc = X.astype(np.float64) - self.mx
+        Yc = Y.astype(np.float64) - self.my
+        G = Xc.T @ Xc
+        self.C = Xc.T @ Yc
+        w, V = np.linalg.eigh(G)
+        self.w = np.maximum(w[::-1], 0.0)
+        self.V = V[:, ::-1]
+
+    def coef(self, r: int, lam: float) -> np.ndarray:
+        wr = self.w[:r]
+        s = max(float(wr.mean()), 1e-12)
+        return (self.V[:, :r].T @ self.C) / (wr + lam * s)[:, None]          # [r, Hy]
+
+
+def fit_rr(X_tr, Y_tr, X_val, Y_val, X_te, Y_te, ranks=RANKS, lams=LAMBDAS):
+    """Reduced-rank ridge X -> Y.  Candidates: each rank in `ranks` (clipped to the input width) plus the full width, times each
+    lambda.  The pair with the best validation R^2 is kept; held-out R^2 is reported for that pair only.  Returns (stats, W, in_mean,
+    out_mean) with W full width [Hx, Hy] = V_r B_r, so the caller's files keep their format.  rank_val_r2 is the validation curve."""
+    sp = Spectral(X_tr, Y_tr)
+    dx = sp.V.shape[0]
+    cand = sorted({min(r, dx) for r in ranks} | {dx})
+    best, curve = None, {}
+    if len(X_val):
+        Pv = (X_val - sp.mx).astype(np.float64) @ sp.V          # validation rows in the eigen-coordinates, once
+        for r in cand:
+            for lam in lams:
+                score = r2(Y_val, Pv[:, :r] @ sp.coef(r, lam) + sp.my)
+                curve[r] = max(curve.get(r, float("-inf")), score) if score == score else curve.get(r, float("nan"))
+                if best is None or (score == score and score > best[0]):
+                    best = (score, r, lam)
+    else:
+        best = (float("nan"), dx, 1e-2)
+    score, r, lam = best
+    W = (sp.V[:, :r] @ sp.coef(r, lam)).astype(np.float32)
+    P = (X_te - sp.mx) @ W + sp.my
+    stats = {"rank": int(r), "lambda": lam, "val_r2": score, "test_r2": r2(Y_te, P), "test_cos": cosine(Y_te, P),
+             "test_rel_err": rel_err(Y_te, P), "rank_val_r2": {str(k): v for k, v in curve.items()}}
+    return stats, W, sp.mx.astype(np.float32), sp.my.astype(np.float32)
+
+
 def pca_basis(X: np.ndarray, p: int):
     mu = X.mean(0)
     Xc = (X - mu).astype(np.float64)
@@ -322,14 +407,8 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     os.makedirs(os.path.join(out, "maps"), exist_ok=True)
     recA, recB = read_rtr2(a_path, a_h), read_rtr2(b_path, b_h)
     la, lb = layers_of(recA), layers_of(recB)
-    seqA, seqB = request_seqs(recA), request_seqs(recB)
-    m = align_requests(seqA, seqB)
+    m, idxA, idxB, common = pair_recordings(recA, recB, min_requests)
     b2a = m["map"]
-    if len(set(b2a.values())) < len(b2a):
-        raise SystemExit("two QFN requests matched one 35B request: the recordings are not the same prompts")
-    if len(b2a) < min_requests:
-        raise SystemExit("only %d requests matched between the two recordings (need %d); same prompts on both?" % (len(b2a), min_requests))
-    idxA, idxB, common = paired_rows(recA, recB, b2a, m["pos"])
     keyA = common // KEY                  # the 35B request of each common row
     tok_check = 0
     # the same tokens on both sides at every common row
@@ -352,15 +431,23 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     Xa_list = [(lambda l=l: x_of(recA, l, idxA[l])) for l in la]
     Xb_list = [(lambda l=l: x_of(recB, l, idxB[l])) for l in lb]
     S = coarse_scan(Xa_list, Xb_list, tr, te, coarse_pca, None)
-    order = np.argsort(-S, axis=None)[:top]
     print("coarse scan: %dx%d pairs in %.1fs; best coarse score %.3f" % (len(la), len(lb), time.time() - t0, S.max()))
+    # refine: the best coarse partner of every host layer (top > 0 limits this to the first `top` host layers)
+    hosts = list(range(len(la))) if top <= 0 else list(range(min(top, len(la))))
     pairs = []
-    for flat in order:
-        i, j = divmod(int(flat), len(lb))
+    for i in hosts:
+        j = int(np.argmax(S[i]))
         A, B = Xa_list[i](), Xb_list[j]()
-        Yn = B[tr][np.random.default_rng(seed + i * 100 + j).permutation(int(tr.sum()))]
-        fwd, Wf, mxf, myf = fit_pair(A[tr], B[tr], A[va], B[va], A[te], B[te], Y_tr_null=Yn)
-        bwd, Wb, mxb, myb = fit_pair(B[tr], A[tr], B[va], A[va], B[te], A[te])
+        rng = np.random.default_rng(seed + i * 100 + j)
+        # null: the same fit with the targets shuffled within each split (same inputs, no relation)
+        Yn_tr = B[tr][rng.permutation(int(tr.sum()))]
+        Yn_va = B[va][rng.permutation(int(va.sum()))] if va.sum() else B[va]
+        fwd, Wf, mxf, myf = fit_rr(A[tr], B[tr], A[va], B[va], A[te], B[te])
+        fwd["null_test_r2"] = fit_rr(A[tr], Yn_tr, A[va], Yn_va, A[te], B[te])[0]["test_r2"]
+        An_tr = A[tr][rng.permutation(int(tr.sum()))]
+        An_va = A[va][rng.permutation(int(va.sum()))] if va.sum() else A[va]
+        bwd, Wb, mxb, myb = fit_rr(B[tr], A[tr], B[va], A[va], B[te], A[te])
+        bwd["null_test_r2"] = fit_rr(B[tr], An_tr, B[va], An_va, B[te], A[te])[0]["test_r2"]
         tag = "a%02d_b%02d" % (la[i], lb[j])
         names = {}
         for nm, arr in (("fwd_W", Wf), ("fwd_in_mean", mxf), ("fwd_out_mean", myf),
@@ -368,10 +455,12 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
             fn = os.path.join(out, "maps", "%s_%s.npy" % (tag, nm))
             np.save(fn, arr.astype(np.float32))
             names[nm] = fn
-        pairs.append({"a_layer": la[i], "b_layer": lb[j], "coarse_r2": float(S[i, j]), "fwd": fwd, "bwd": bwd, "files": names})
-        print("  35B L%02d <-> QFN L%02d: coarse %.3f | fwd (2048->2560) test R2 %.3f cos %.3f relerr %.3f (null %.3f) | bwd (2560->2048) test R2 %.3f cos %.3f"
-              % (la[i], lb[j], S[i, j], fwd["test_r2"], fwd["test_cos"], fwd["test_rel_err"], fwd["null_test_r2"],
-                 bwd["test_r2"], bwd["test_cos"]))
+        row = S[i]
+        pairs.append({"a_layer": la[i], "b_layer": lb[j], "coarse_r2": float(S[i, j]),
+                      "row_spread": float(S[i, j] - np.median(row)), "fwd": fwd, "bwd": bwd, "files": names})
+        print("  35B L%02d <-> QFN L%02d: coarse %.3f | fwd rank %d test R2 %.3f cos %.3f (null %.3f) | bwd rank %d test R2 %.3f cos %.3f (null %.3f)"
+              % (la[i], lb[j], S[i, j], fwd["rank"], fwd["test_r2"], fwd["test_cos"], fwd["null_test_r2"],
+                 bwd["rank"], bwd["test_r2"], bwd["test_cos"], bwd["null_test_r2"]), flush=True)
     pairs.sort(key=lambda p: -(p["fwd"]["test_r2"] + p["bwd"]["test_r2"]))
     report = {"a": {"path": a_path, "H": a_h, "k": recA["k"], "layers": len(la)},
               "b": {"path": b_path, "H": b_h, "k": recB["k"], "layers": len(lb)},
@@ -382,10 +471,54 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
               "pairs": pairs, "seconds": round(time.time() - t0, 1)}
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=1)
+    write_summary(report, os.path.join(out, "summary.md"))
     best = pairs[0]
     print("best pair: 35B L%02d <-> QFN L%02d (test R2 fwd %.3f, bwd %.3f). report: %s"
           % (best["a_layer"], best["b_layer"], best["fwd"]["test_r2"], best["bwd"]["test_r2"], os.path.join(out, "report.json")))
     return report
+
+
+def verdict(p: dict) -> str:
+    """clear: the M1 bar (both directions held-out R2 >= 0.5 and the shuffled-target null < 0.05); weak: both >= 0.1; else flat."""
+    f, b = p["fwd"]["test_r2"], p["bwd"]["test_r2"]
+    null = max(p["fwd"]["null_test_r2"], p["bwd"]["null_test_r2"])
+    if min(f, b) >= VERDICT_BAR and null < NULL_BAR:
+        return "clear"
+    if min(f, b) >= 0.1:
+        return "weak"
+    return "flat"
+
+
+def write_summary(report: dict, path: str) -> None:
+    """One page: the rows, the split, the bar, and one line per host layer (its best coarse donor partner)."""
+    rows = report["rows"]
+    lines = [
+        "# align: host layer -> donor layer (best coarse partner per host layer)", "",
+        "Host (a): `%s` (H=%d, k=%d, %d layers)  |  donor (b): `%s` (H=%d, k=%d, %d layers)" % (
+            os.path.basename(report["a"]["path"]), report["a"]["H"], report["a"]["k"], report["a"]["layers"],
+            os.path.basename(report["b"]["path"]), report["b"]["H"], report["b"]["k"], report["b"]["layers"]),
+        "",
+        "Rows: %d common tokens from %d requests; train %d (%d req), val %d (%d req), test %d (%d req, held out)." % (
+            rows["common"], rows["requests"], rows["train"], rows["train_requests"], rows["val"], rows["val_requests"],
+            rows["test"], rows["test_requests"]),
+        "",
+        "Fit: reduced-rank ridge (rank in {%s} plus full width, lambda grid %s), rank and lambda chosen on the validation rows by R2 only; "
+        "test R2 reported for that choice. Null = the same fit with targets shuffled. Verdict: clear = both directions test R2 >= %.2f and "
+        "null < %.2f (the M1 bar); weak = both >= 0.10; flat = otherwise." % (
+            ", ".join(str(r) for r in RANKS), ", ".join("%g" % l for l in LAMBDAS), VERDICT_BAR, NULL_BAR),
+        "",
+        "| host L | donor L | coarse R2 | row spread | fwd rank | fwd test R2 | bwd test R2 | fwd cos | bwd cos | null fwd / bwd | verdict |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for p in sorted(report["pairs"], key=lambda p: p["a_layer"]):
+        lines.append("| %d | %d | %.3f | %.3f | %d | %.3f | %.3f | %.3f | %.3f | %.3f / %.3f | %s |" % (
+            p["a_layer"], p["b_layer"], p["coarse_r2"], p["row_spread"], p["fwd"]["rank"], p["fwd"]["test_r2"],
+            p["bwd"]["test_r2"], p["fwd"]["test_cos"], p["bwd"]["test_cos"], p["fwd"]["null_test_r2"],
+            p["bwd"]["null_test_r2"], verdict(p)))
+    counts = Counter(verdict(p) for p in report["pairs"])
+    lines += ["", "Counts: " + ", ".join("%s %d" % (k, counts.get(k, 0)) for k in ("clear", "weak", "flat")) + "."]
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------- synthetic test
@@ -457,7 +590,7 @@ def selftest(out: str) -> int:
     seqs_b = [seqs[p] for p in perm]
     B_perm = {j: v[perm] for j, v in B_layers.items()}
     write_rtr2(pb, seqs_b, B_perm, Hb, kb, [100 + int(x) for x in range(n_seq)], rng)
-    rep = run(pa, Ha, pb, Hb, out, top=6, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4)
+    rep = run(pa, Ha, pb, Hb, out, top=0, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4)
     got = {(p["a_layer"], p["b_layer"]) for p in rep["pairs"][:len(planted)]}
     ok_pairs = got == planted
     planted_r2 = [p["fwd"]["test_r2"] for p in rep["pairs"] if (p["a_layer"], p["b_layer"]) in planted]
@@ -477,7 +610,7 @@ def main(argv=None) -> int:
     ap.add_argument("--b", help="QFN recording (RTR2)")
     ap.add_argument("--b-h", type=int, default=2560, help="QFN n_embd (2560)")
     ap.add_argument("--out", default="/mnt/nvme/strata-data/qdh/align", help="output directory (report.json, maps/)")
-    ap.add_argument("--top", type=int, default=8, help="pairs refined with full-width fits")
+    ap.add_argument("--top", type=int, default=0, help="refine the best donor partner of the first N host layers (0: every host layer)")
     ap.add_argument("--coarse-pca", type=int, default=128, help="PCA dims for the coarse scan")
     ap.add_argument("--test-frac", type=float, default=0.25, help="share of requests held out")
     ap.add_argument("--val-frac", type=float, default=0.2, help="share of the training requests used to pick the penalty")
