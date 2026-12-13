@@ -29,6 +29,8 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).
 // Exact output==attn is supported; all other spans must be disjoint.
+// debug only (STRATA_DBG_SUMS): a 64-bit checksum of each of the rows into out[row] (mapped host memory)
+void native_debug_row_sums(const float* x, int rows, int cols, unsigned long long* out, void* stream);
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 

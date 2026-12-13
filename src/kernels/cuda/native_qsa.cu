@@ -100,6 +100,22 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
 }
+// debug only (STRATA_DBG_SUMS): one 64-bit checksum per row of the float rows, written straight to mapped host memory
+__global__ void dbg_row_sum(const float* x, int cols, unsigned long long* out) {
+    // a weighted double-precision sum (the bits of the double): the host compares rows with a tolerance
+    const float* row = x + std::size_t(blockIdx.x) * cols;
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x)
+        acc += (double) row[i] * (1.0 + 0.0625 * (double) (i % 13));
+    __shared__ double part[256];
+    part[threadIdx.x] = acc;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (threadIdx.x < o) part[threadIdx.x] += part[threadIdx.x + o];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = (unsigned long long) __double_as_longlong(part[0]);
+}
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
@@ -156,6 +172,9 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
         norm_grouped<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
                                                                                            groups, epsilon);
     check_launch();
+}
+void native_debug_row_sums(const float* x, int rows, int cols, unsigned long long* out, void* stream) {
+    dbg_row_sum<<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(x, cols, out);
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream) {
