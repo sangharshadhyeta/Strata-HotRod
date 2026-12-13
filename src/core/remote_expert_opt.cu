@@ -7,17 +7,14 @@
 
 #include <algorithm>
 #include <cstring>
-#include <iterator>
 
 namespace strata::core {
 namespace {
 constexpr int64_t CAP = strata::kernels::cpu::MAXT * kRemoteMaxTopK;
 struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
 
-// The (n_embd, experts per token) pairs with a kernel instance: Qwen3.8 Flash-Next (2560, 10) and Qwen4-35B-A3B (2048, 8).
-// The kernels take both from the run (hid, k); only the pairs listed here are admitted.
-struct RemoteShape { int64_t n_embd, k; };
-constexpr RemoteShape kRemoteShapes[] = {{2560, 10}, {2048, 8}};
+// The activation quantization block (Q8_1): remote_experts.cpp sizes the activation buffers by hid / kActBlock.
+constexpr int64_t kActBlock = 32;
 
 bool check(cudaError_t status, std::string& err) {
     if (status == cudaSuccess) return true;
@@ -214,7 +211,8 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     return true;
 }
 bool remote_expert_opt_shape_supported(int64_t n_embd, int64_t k) {
-    return std::any_of(std::begin(kRemoteShapes), std::end(kRemoteShapes),
-                       [&](const RemoteShape& s) { return s.n_embd == n_embd && s.k == k; });
+    // The limits the remote path has, derived from the code: the activation blocks divide the residual width (which
+    // also gives the float4 lanes of the row copy), and the metadata holds up to kRemoteMaxTopK routing entries per token.
+    return n_embd > 0 && n_embd % kActBlock == 0 && k > 0 && k <= kRemoteMaxTopK;
 }
 } // namespace strata::core

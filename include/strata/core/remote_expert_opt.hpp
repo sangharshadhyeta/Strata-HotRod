@@ -54,7 +54,8 @@ private:
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
 };
-/// True when the reduce kernels have an instance for this model (the residual width and the experts a token takes):
-/// (2560, 10) and (2048, 8).  RemoteExpertOpt::init refuses any other pair; the start-up gate asks this before the run starts.
+/// True when the remote path's kernels take this model: the residual width divides into 32-wide activation blocks
+/// (hid % 32 == 0, so also whole float4 lanes) and the experts a token takes fit the metadata (0 < k <= kRemoteMaxTopK).
+/// RemoteExpertOpt::init refuses any other pair; the start-up gate asks this before the run starts.
 bool remote_expert_opt_shape_supported(int64_t n_embd, int64_t k);
 } // namespace strata::core

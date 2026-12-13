@@ -5,7 +5,7 @@
 // out), and the host sums each token's routing entries that the helper owns, weighted, in routing order j = 0..k-1.  The CPU
 // rows then take the rows the helper did not answer.  The optimized path (reduce_experts, copy_cpu_rows) must match it: the
 // reduce to 1e-5 relative (the device may contract multiply-add), the row copy exactly.
-// Also checked: remote_expert_opt_shape_supported admits the two shapes and refuses the mixed pairs.
+// Also checked: remote_expert_opt_shape_supported admits the two shapes and refuses a top-k above kRemoteMaxTopK.
 //
 // Build against the engine (the .cu defines RemoteExpertOpt, which references RemoteExperts and ExpertSource, so link the
 // strata_engine objects as the other CUDA tests do); e.g.
@@ -150,18 +150,17 @@ int main() {
         return kExitNoDevice;
     }
     int fails = 0;
-    // the refusal predicate: both shapes admitted, the mixed pairs and an unrelated width refused
+    // the refusal predicate: both shapes admitted, one refused (top-k 11 is above kRemoteMaxTopK)
     for (const Case& c : kCases)
         if (!strata::core::remote_expert_opt_shape_supported(c.hid, c.k)) {
             std::fprintf(stderr, "FAIL shape (%lld, %lld) not admitted\n", (long long) c.hid, (long long) c.k);
             ++fails;
         }
-    const Case refused[] = {{2560, 8}, {2048, 10}, {4096, 8}};
-    for (const Case& c : refused)
-        if (strata::core::remote_expert_opt_shape_supported(c.hid, c.k)) {
-            std::fprintf(stderr, "FAIL shape (%lld, %lld) admitted\n", (long long) c.hid, (long long) c.k);
-            ++fails;
-        }
+    const Case refused{2560, strata::core::kRemoteMaxTopK + 1};
+    if (strata::core::remote_expert_opt_shape_supported(refused.hid, refused.k)) {
+        std::fprintf(stderr, "FAIL shape (%lld, %lld) admitted\n", (long long) refused.hid, (long long) refused.k);
+        ++fails;
+    }
     // kernels: both shapes, one token and a full decode window, three seeds
     for (const Case& c : kCases)
         for (int T : {1, strata::kernels::cpu::MAXT})
