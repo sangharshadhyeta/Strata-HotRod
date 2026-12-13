@@ -633,6 +633,13 @@ public:
     void set_pcie_balance(PcieModel* model) { bal_ = model; }
     /// STRATA_LA_NEED: the dispatch whose readers say which look-ahead dists each decode window computes (null: all dists, as before).
     void set_pred_need_dispatch(const ExpertDispatch* d) { pred_need_d_ = d; }
+    /// DFlash2 drafter taps (CUDA builds with STRATA_HAVE_DFLASH2): the layers whose hidden state the drafter reads.  block_input: the tensor each
+    /// layer's attention reads, after its hyper-connection mix and norm (the Qwen4 DFlash2 tap; default off = no tap, no cost).  Set before
+    /// `init`; tap_dev() = [max_t][taps][n_embd] floats, valid until the next window.
+    void set_taps(const std::vector<int>& layers, bool block_input = true) { tap_req_ = layers; tap_block_ = block_input; }
+    const float* tap_dev() const { return tap_dev_; }
+    bool tapping() const { return tap_on_; }
+    const std::vector<int>& tap_layers() const { return tap_layers_; }
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
@@ -1007,6 +1014,12 @@ private:
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     int max_t_ = 0;
+    bool tap_on_ = false;               ///< set_taps and the buffer exist (init)
+    bool tap_block_ = false;            ///< set_taps: the block-input tap (else no tap)
+    std::vector<int> tap_req_;          ///< set_taps
+    std::vector<int> tap_layers_;       ///< the tapped layer ids
+    std::vector<int> tap_slot_;         ///< layer -> slot in tap_layers_, or -1
+    float* tap_dev_ = nullptr;          ///< [max_t][taps][n_embd]
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections
     float* ple_val_ = nullptr;
     int last_t_ = 0;
