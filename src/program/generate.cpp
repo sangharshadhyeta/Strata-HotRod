@@ -5200,7 +5200,7 @@ int main(int argc, char** argv) {
     // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
     strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc, (int) g.hc_lr);
     strata::core::set_model_top_k((int) g.n_expert_used);   // the rank bounds (stand-in ranks, tail skip) are the model's: ranks 0..k-1
-    strata::core::lowrank_set_shape(g.n_embd, g.n_ff);   // the LRC1 copies are Qwen3.8's shape; other shapes run without them (STRATA_LOWRANK=1: one line)
+    strata::core::lowrank_set_shape(g.n_embd, g.n_ff, g.n_expert, g.n_layers);   // the low-rank copies' sizes; a file of another shape or model is refused (STRATA_LOWRANK=1: one line)
     strata::core::layer_skip_set_experts((int) g.n_expert);   // layer-skips.bin's columns are the model's experts
 #if defined(STRATA_PREFILL_MMQ)
     if (!strata::prefill::fused::native_set_shape(g.n_embd, g.n_ff))   // the native fused prompt experts: Qwen3.8's shape only
@@ -8347,6 +8347,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: STRATA_LA_MODEL %s: the model identity is unknown (%s): a LAM2 predictor file is refused\n", lam,
                          fe.c_str());
         }
+    }
+    // The low-rank copies' identity (an LRC2 file is loaded only with it): the same fingerprint, computed only when STRATA_LOWRANK=1
+    if (const char* lr = std::getenv("STRATA_LOWRANK"); lr != nullptr && lr[0] == '1') {
+        uint64_t fp = 0;
+        std::string fe;
+        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr))
+            strata::core::lowrank_set_model(fp);
+        else
+            std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown (%s): an LRC2 copy file is refused\n", fe.c_str());
     }
     strata::core::RouterLookahead lookahead;
     // #1348, one prefetch design: with the Foresight swap space on (STRATA_FS_SLOTS) the look-ahead also runs on the pinned-RAM

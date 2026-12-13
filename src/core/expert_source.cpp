@@ -6156,10 +6156,17 @@ bool layer_live_on() { return g_live_on.load(std::memory_order_relaxed); }
 struct LowrankCopy { int rank = 0; std::vector<float> bg, ag, bu, au, bd, ad; };
 std::mutex g_lr_mu;
 std::unordered_map<uint32_t, LowrankCopy> g_lr;
-uint64_t g_lr_off = 8;            // how far into lowrank.bin has been read
-// The copies are fitted for the Qwen3.8 shape (hidden 2560, expert FFN 640: the literals below). The reader and the
-// apply take no geometry, so lowrank_set_shape turns the feature off for any other shape instead of misreading records.
-std::atomic<bool> g_lr_shape_ok{true};
+uint64_t g_lr_off = 0;            // how far into lowrank.bin has been read (0: the header is not read yet)
+// The model this process runs (lowrank_set_shape, lowrank_set_model: both before decode).  Every size on the low-rank path comes from these.
+std::atomic<int64_t> g_lr_nlayers{0}, g_lr_nexp{0}, g_lr_nembd{0}, g_lr_nff{0};
+uint64_t g_lr_model = 0;          // the model identity (guarded by g_lr_mu): an LRC2 file must carry it
+bool g_lr_refused = false;        // a file that does not fit this model is said once and not read again (guarded by g_lr_mu)
+bool g_lr_v2 = false;             // the file being read is LRC2 (guarded by g_lr_mu)
+uint32_t g_lr_rank_file = 0;      // LRC2: the rank every record has (guarded by g_lr_mu)
+// LRC1 is the legacy format: no shape and no identity in the file, fitted for 2560 x 640 experts only.  LRC2 carries its shape and the model's identity.
+constexpr int64_t kLrc1Embd = 2560, kLrc1Ff = 640;
+constexpr uint64_t kLrc1Header = 8;     // "LRC1", u32 version
+constexpr uint64_t kLrc2Header = 32;    // "LRC2", then u32 n_layers, n_expert, n_embd, n_ff, rank, identity low, identity high
 std::atomic<uint32_t> g_lr_calls{0};
 std::atomic<uint32_t> g_lr_next_check{0};
 std::atomic<uint64_t> g_lr_served{0};
@@ -6190,14 +6197,72 @@ size_t lr_matrix(const uint8_t* p, int rows, int cols, int group, std::vector<fl
         }
     return (size_t) rows * ng * 2 + (size_t) rows * ng * group / 2;
 }
+// Bytes of one record's three W ~ B A pairs for a model of n_embd x n_ff: gate and up (n_ff x rank B, rank x n_embd A), down (n_embd x rank B, rank x n_ff A).
+// A matrix of rows x cols is rows * ng fp16 scales then rows * ng * group / 2 nibble bytes, ng = ceil(cols / group) (lr_matrix reads the same layout).
+size_t lr_record_bytes(int rank, int group, int64_t n_embd, int64_t n_ff) {
+    const int64_t ng_r = (rank + group - 1) / group, ng_e = (n_embd + group - 1) / group, ng_f = (n_ff + group - 1) / group;
+    auto mat = [group](int64_t rows, int64_t ng) { return (size_t) rows * (size_t) ng * 2 + (size_t) rows * (size_t) ng * (size_t) group / 2; };
+    return 2 * mat(n_ff, ng_r) + 2 * mat(rank, ng_e) + mat(n_embd, ng_r) + mat(rank, ng_f);
+}
+// The header at offset 0 of the file (f is there).  true: accepted (g_lr_off, g_lr_v2 and g_lr_rank_file are set).  false with `why` empty: not complete yet, read again later.
+// false with `why`: not this model's copies (the caller says it once).
+bool lr_header_locked(FILE* f, std::string& why) {
+    const int64_t nl = g_lr_nlayers.load(std::memory_order_relaxed), ne = g_lr_nexp.load(std::memory_order_relaxed);
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
+    char mg[4];
+    if (std::fread(mg, 1, 4, f) != 4) return false;
+    if (std::memcmp(mg, "LRC1", 4) == 0) {
+        uint32_t version = 0;
+        if (std::fread(&version, 4, 1, f) != 1) return false;
+        if (nd != kLrc1Embd || nf != kLrc1Ff) {
+            why = "an LRC1 file has no shape and is for 2560 x 640 experts, this model is " + std::to_string(nd) + " x " + std::to_string(nf);
+            return false;
+        }
+        g_lr_v2 = false;
+        g_lr_off = kLrc1Header;
+        return true;
+    }
+    if (std::memcmp(mg, "LRC2", 4) != 0) { why = "not a low-rank copy file"; return false; }
+    uint32_t hd[7];
+    if (std::fread(hd, 4, 7, f) != 7) return false;
+    const uint64_t fp = (uint64_t) hd[5] | (uint64_t) hd[6] << 32;
+    char a[24], b[24];
+    if (g_lr_model == 0) why = "the model's identity is not set";
+    else if (fp != g_lr_model) {
+        std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp);
+        std::snprintf(b, sizeof b, "%016llx", (unsigned long long) g_lr_model);
+        why = std::string("a file of another model (identity ") + a + ", this model " + b + ")";
+    } else if ((int64_t) hd[0] != nl || (int64_t) hd[1] != ne || (int64_t) hd[2] != nd || (int64_t) hd[3] != nf)
+        why = "a file for " + std::to_string(hd[0]) + " layers, " + std::to_string(hd[1]) + " experts, " + std::to_string(hd[2]) + " x " +
+              std::to_string(hd[3]) + " (this model: " + std::to_string(nl) + " layers, " + std::to_string(ne) + " experts, " + std::to_string(nd) +
+              " x " + std::to_string(nf) + ")";
+    else if (hd[4] == 0 || hd[4] > 1024) why = "a rank of " + std::to_string(hd[4]);
+    if (!why.empty()) return false;
+    g_lr_v2 = true;
+    g_lr_rank_file = hd[4];
+    g_lr_off = kLrc2Header;
+    return true;
+}
 void lr_reload_locked(const std::string& path) {
+    if (g_lr_refused) return;
     std::error_code ec;
     const uint64_t sz = std::filesystem::file_size(path, ec);
     if (ec || sz <= g_lr_off) return;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return;
-    char mg[8];
-    if (std::fread(mg, 1, 8, f) != 8 || std::memcmp(mg, "LRC1", 4) != 0) { std::fclose(f); return; }
+    if (g_lr_off == 0) {
+        std::string why;
+        if (!lr_header_locked(f, why)) {
+            std::fclose(f);
+            if (!why.empty()) {
+                g_lr_refused = true;
+                std::fprintf(stderr, "strata serve: low-rank copies not loaded from %s: %s (STRATA_LOWRANK=1 has no copies for this model)\n", path.c_str(), why.c_str());
+            }
+            return;
+        }
+    }
+    const int64_t nl = g_lr_nlayers.load(std::memory_order_relaxed), ne = g_lr_nexp.load(std::memory_order_relaxed);
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
     size_t added = 0;
     std::fseek(f, (long) g_lr_off, SEEK_SET);
     for (;;) {
@@ -6205,19 +6270,18 @@ void lr_reload_locked(const std::string& path) {
         if (std::fread(h, 2, 4, f) != 4) break;
         const int layer = h[0], expert = h[1], rank = h[2], group = h[3];
         if (rank <= 0 || rank > 1024 || group <= 0 || group > 256) break;
-        const int ng_r = (rank + group - 1) / group, ng_i = (2560 + group - 1) / group, ng_h = (640 + group - 1) / group;
-        const size_t bytes = (size_t) 640 * (ng_r * 2 + ng_r * group / 2) * 2 + (size_t) rank * (ng_i * 2 + ng_i * group / 2) * 2 +
-                             (size_t) 2560 * (ng_r * 2 + ng_r * group / 2) + (size_t) rank * (ng_h * 2 + ng_h * group / 2);
+        if (g_lr_v2 && (rank != (int) g_lr_rank_file || layer >= nl || expert >= ne)) break;   // a record that does not fit the header: the end
+        const size_t bytes = lr_record_bytes(rank, group, nd, nf);
         std::vector<uint8_t> buf(bytes);
         if (std::fread(buf.data(), 1, bytes, f) != bytes) break;   // a record cut short at the end: read when it is complete
         LowrankCopy lc; lc.rank = rank;
         size_t o = 0;
-        o += lr_matrix(buf.data() + o, 640, rank, group, lc.bg);
-        o += lr_matrix(buf.data() + o, rank, 2560, group, lc.ag);
-        o += lr_matrix(buf.data() + o, 640, rank, group, lc.bu);
-        o += lr_matrix(buf.data() + o, rank, 2560, group, lc.au);
-        o += lr_matrix(buf.data() + o, 2560, rank, group, lc.bd);
-        o += lr_matrix(buf.data() + o, rank, 640, group, lc.ad);
+        o += lr_matrix(buf.data() + o, (int) nf, rank, group, lc.bg);
+        o += lr_matrix(buf.data() + o, rank, (int) nd, group, lc.ag);
+        o += lr_matrix(buf.data() + o, (int) nf, rank, group, lc.bu);
+        o += lr_matrix(buf.data() + o, rank, (int) nd, group, lc.au);
+        o += lr_matrix(buf.data() + o, (int) nd, rank, group, lc.bd);
+        o += lr_matrix(buf.data() + o, rank, (int) nf, group, lc.ad);
         g_lr[(uint32_t) layer << 16 | (uint32_t) expert] = std::move(lc);
         g_lr_off += 8 + bytes;
         ++added;
@@ -6700,15 +6764,16 @@ bool layer_earned() { return !g_earn.load(std::memory_order_relaxed) || g_earned
 // The multipliers' shape alone, mean 1 over the layers: what the per-layer stand-in budget uses (its overall level is the user's budget, not the skip threshold's).
 
 /// A skipped missed expert's output from its low-rank copy (row = Hout floats, the raw expert output the router weight is applied to later); false when there is no copy (the row stays zero).
-void lowrank_set_shape(int64_t n_embd, int64_t n_ff) {
-    const bool ok = n_embd == 2560 && n_ff == 640;   // the copies' fitted shape (tools/lowrank_fit.py DIMS; lr_reload_locked and lowrank_apply below)
-    g_lr_shape_ok.store(ok, std::memory_order_relaxed);
-    if (!ok) {
-        const char* e = std::getenv("STRATA_LOWRANK");
-        if (e != nullptr && e[0] == '1')
-            std::fprintf(stderr, "strata serve: STRATA_LOWRANK=1 is off: the low-rank copies are fitted for 2560 x 640 experts, this model has %lld x %lld\n",
-                         (long long) n_embd, (long long) n_ff);
-    }
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_layers) {
+    g_lr_nembd.store(n_embd, std::memory_order_relaxed);
+    g_lr_nff.store(n_ff, std::memory_order_relaxed);
+    g_lr_nexp.store(n_expert, std::memory_order_relaxed);
+    g_lr_nlayers.store(n_layers, std::memory_order_relaxed);
+}
+// The model identity (session_model_fingerprint, as LAL1 keys it): an LRC2 file is loaded only with this identity.  Set before decode.
+void lowrank_set_model(uint64_t fp) {
+    std::lock_guard<std::mutex> lk(g_lr_mu);
+    g_lr_model = fp;
 }
 void layer_skip_set_experts(int n_expert) {
     g_skip_ne.store(n_expert >= 1 && n_expert <= kMaxExperts ? n_expert : kMaxExperts, std::memory_order_relaxed);
@@ -6719,7 +6784,8 @@ bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_
         const char* e = std::getenv("STRATA_LOWRANK");
         g_lr_on.store(e != nullptr && e[0] == '1' && !g_live_path.empty() ? 1 : 0, std::memory_order_relaxed);
     }
-    if (g_lr_on.load(std::memory_order_relaxed) != 1 || hout != 2560 || !g_lr_shape_ok.load(std::memory_order_relaxed)) return false;
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
+    if (g_lr_on.load(std::memory_order_relaxed) != 1 || nd <= 0 || hout != nd) return false;   // no shape set, or not this model's output width
     const uint32_t calls = g_lr_calls.fetch_add(1, std::memory_order_relaxed);
     const LowrankCopy* lc = nullptr;
     {
@@ -6734,14 +6800,14 @@ bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_
     if (lc == nullptr) return false;
     const int r = lc->rank;
     static thread_local std::vector<float> t, g, u, h, t2;
-    t.resize((size_t) r); g.resize(640); u.resize(640); h.resize(640); t2.resize((size_t) r);
-    lr_matvec(lc->ag.data(), r, 2560, x, t.data());
-    lr_matvec(lc->bg.data(), 640, r, t.data(), g.data());
-    lr_matvec(lc->au.data(), r, 2560, x, t.data());
-    lr_matvec(lc->bu.data(), 640, r, t.data(), u.data());
-    for (int i = 0; i < 640; ++i) h[(size_t) i] = g[(size_t) i] / (1.0f + std::exp(-g[(size_t) i])) * u[(size_t) i];
-    lr_matvec(lc->ad.data(), r, 640, h.data(), t2.data());
-    lr_matvec(lc->bd.data(), 2560, r, t2.data(), row);
+    t.resize((size_t) r); g.resize((size_t) nf); u.resize((size_t) nf); h.resize((size_t) nf); t2.resize((size_t) r);
+    lr_matvec(lc->ag.data(), r, (int) nd, x, t.data());
+    lr_matvec(lc->bg.data(), (int) nf, r, t.data(), g.data());
+    lr_matvec(lc->au.data(), r, (int) nd, x, t.data());
+    lr_matvec(lc->bu.data(), (int) nf, r, t.data(), u.data());
+    for (int64_t i = 0; i < nf; ++i) h[(size_t) i] = g[(size_t) i] / (1.0f + std::exp(-g[(size_t) i])) * u[(size_t) i];
+    lr_matvec(lc->ad.data(), r, (int) nf, h.data(), t2.data());
+    lr_matvec(lc->bd.data(), (int) nd, r, t2.data(), row);
     if ((g_lr_served.fetch_add(1, std::memory_order_relaxed) & 4095u) == 0)
         std::fprintf(stderr, "strata serve: low-rank copies: %llu skipped picks served by a copy so far\n", (unsigned long long) g_lr_served.load(std::memory_order_relaxed));
     return true;

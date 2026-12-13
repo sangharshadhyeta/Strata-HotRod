@@ -778,9 +778,11 @@ bool layer_sens_load(const char* path, int n_layers, std::string& err);
 // Safe to call again while decoding: the table is atomic per layer, so a table refreshed on disk (tools/layer_table.py) takes effect at the next window.
 /// The multiplier of STRATA_TAIL_WEIGHT for `layer` (1 when no sensitivity file was loaded).
 float tail_weight_layer_mult(int64_t layer);
-/// The active model's shape (n_embd, expert n_ff). The low-rank copies are Qwen3.8's (2560 x 640): any other shape turns
-/// lowrank_apply off (false), so no record is read at the wrong size. Default: Qwen3.8.
-void lowrank_set_shape(int64_t n_embd, int64_t n_ff);
+/// The active model's shape (n_embd, expert n_ff, n_expert, n_layers).  Every size of a low-rank copy comes from it.  A legacy LRC1 file is
+/// read only for 2560 x 640; an LRC2 file only for its own shape and identity (lowrank_set_model).  Anything else is said once and not read.
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_layers);
+/// The model identity (session_model_fingerprint): the value an LRC2 file must carry.  Set before decode, with lowrank_set_shape.
+void lowrank_set_model(uint64_t fp);
 /// The model's routed experts per layer: the LSK1 skip-count file (layer-skips.bin) gets this many columns (the tables hold at most 512).
 void layer_skip_set_experts(int n_expert);
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout);   ///< opt-in STRATA_LOWRANK=1: a skipped pick's output from its low-rank copy (false: none, the row stays zero)
