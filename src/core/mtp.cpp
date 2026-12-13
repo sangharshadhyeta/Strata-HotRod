@@ -1142,6 +1142,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             qidx_ = b.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);
             iscores_ = b.take<float>((uint64_t) max_blocks_);
             sel_ = b.take<int32_t>((uint64_t) cap_);
+            idx_snap_ = b.take<float>((T + 1) * (uint64_t) (s.idx_block - 1) * g.idx_key_dim);   // one tail per snapshot row
         }
     };
     Bump count;
@@ -2042,6 +2043,43 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
+// The indexer tail after cell idx_end_ + m, copied into snapshot row m (verify.cpp's tail_snap_ copy, device to device, so the
+// round's and the chain steps' graphs carry it).
+bool MtpDrafter::tail_snapshot(int m, cudaStream_t cs) {
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const size_t TS = (size_t) (s.idx_block - 1) * (size_t) s.idx_dim;
+    return cudaMemcpyAsync(idx_snap_ + (size_t) m * TS, st_.idx_tail, TS * sizeof(float), cudaMemcpyDeviceToDevice, cs) ==
+           cudaSuccess;
+}
+
+// Before a round whose window starts at cell p: the tail must be the state after cell p - 1. The last round's snapshots
+// hold that state at row m = p - 1 - idx_end_ (its window end, or the chain step that wrote cell p - 1); the round's own
+// appends then continue from it. Then this round's window end is p + T - 1.
+bool MtpDrafter::tail_for_round(int64_t p, int T, cudaStream_t cs, std::string& err) {
+    if (!indexer_) return true;
+    if (idx_round_) {
+        const int64_t m = p - 1 - idx_end_;
+        if (m >= 0 && m <= max_t_) {
+            const strata::kernels::QsaShapes s = shapes_of(*g_);
+            const size_t TS = (size_t) (s.idx_block - 1) * (size_t) s.idx_dim;
+            if (cudaMemcpyAsync(st_.idx_tail, idx_snap_ + (size_t) m * TS, TS * sizeof(float), cudaMemcpyDeviceToDevice, cs) !=
+                cudaSuccess) {
+                err = "mtp: restoring the indexer tail failed";
+                return false;
+            }
+        } else {
+            // outside the snapshots: the round does not continue the last one's cells (a restart at an earlier cell). The tail
+            // keeps its state, as before the snapshots existed; said once.
+            static bool noted = false;
+            if (!noted) std::fprintf(stderr, "strata mtp: a round restarted outside the indexer tail's snapshots; its tail is not restored\n");
+            noted = true;
+        }
+    }
+    idx_end_ = p + T - 1;
+    idx_round_ = true;
+    return true;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
@@ -2073,6 +2111,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     copy_from_mapped_multi(in, 7, cs_);
 #endif
     ok = record_front(T, 0, cs_, err);
+    if (ok && indexer_) ok = tail_snapshot(0, cs_);   // row 0: the tail after the window's last cell (idx_end_)
     if (ok) {
         if (T > 1) {
             copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
@@ -2114,6 +2153,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
+    if (ok && indexer_) ok = tail_snapshot(j, cs_);   // row j: the tail after chain step j's cell (idx_end_ + j)
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
@@ -2197,6 +2237,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+    idx_round_ = false;   // the prefill's cells are committed: the next round needs no tail restore
     const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: R_rows are the trunk's
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -2401,6 +2442,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    if (!tail_for_round(p, T, cs_, err)) return false;
     int n = 0;
     if (min_p <= 0.0f && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
@@ -2612,6 +2654,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!la_mtp_entry(a, err)) return false;   // STRATA_MTP_LA: the round's source row, before its graph (no-op when off)
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
+    if (!tail_for_round(p, T, cs_, err)) return false;
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {

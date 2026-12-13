@@ -343,6 +343,14 @@ private:
     float *qidx_ = nullptr;            ///< the draft row's indexer query (idx_q_heads * idx_key_dim), normed and rotated
     float *iscores_ = nullptr;         ///< the draft row's block scores (max_blocks_)
     int32_t *sel_ = nullptr;           ///< the draft row's selected cells, ascending (cap_ ids)
+    // the indexer tail's snapshots (verify.cpp's tail_snap_ pattern): row m is the tail after cell idx_end_ + m, written by
+    // the round's graph (m = 0: its window's last cell; m = j: chain step j's cell). The next round restores row m = p - 1 -
+    // idx_end_ before its first append, so the frontier block's pooled key is the accepted sequence's.
+    float* idx_snap_ = nullptr;        ///< (max_t + 1) tails, idx_block - 1 rows of idx_dim each
+    int64_t idx_end_ = 0;              ///< the last round's window end cell
+    bool idx_round_ = false;           ///< a round ran since the last prefill: the snapshots above are its
+    bool tail_snapshot(int m, cudaStream_t cs);
+    bool tail_for_round(int64_t p, int T, cudaStream_t cs, std::string& err);
 
     // ---- STRATA_MTP_SLOTS=<n> (opt-in): only n of the 512 drafter experts are on the GPU, in slots 0..n-1.  A pick whose
     // expert is resident uses its slot; a miss takes a stand-in (mtp_slot_remap, native_router.cu).  A rank 0-1 miss is

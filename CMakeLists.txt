@@ -540,6 +540,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_scores_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_scores_parity COMMAND qsa_scores_parity)
     set_tests_properties(qsa_scores_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SCORES_THREAD=1")
+    # the drafter's sparse attention (core/mtp.cpp, record_rest) against its dense list: bitwise while the cells fit the
+    # selection width, and a valid selection above it (synthetic K/V and indexer keys, no model)
+    add_executable(mtp_indexer_parity src/core/mtp_indexer_parity_test.cpp)
+    target_include_directories(mtp_indexer_parity PRIVATE include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(mtp_indexer_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME mtp_indexer_parity COMMAND mtp_indexer_parity)
   endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
