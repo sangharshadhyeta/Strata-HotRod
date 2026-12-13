@@ -12516,12 +12516,11 @@ int main(int argc, char** argv) {
         // what the adaptive tier has DONE since the start (always on: a feature that silently stops working is worse than one never built; the per-request line below reports the difference)
         int64_t life_rounds = 0, life_swaps = 0, life_quality = 0;
         // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; null when off, and then nothing below changes): the look-ahead's claims in the same-layer candidate list.
-        // life_la_*: the swaps they drove (issued), the ones whose expert was routed in the window after (hits), the candidates offered, and the claim
-        // evaluations by outcome (indexed by FileExpertSource::VramClaim).  la_track: the issued swaps' flat indices and the drained usage before the next drain.
+        // life_la_*: the swaps they drove (issued), the candidates offered, and the claim evaluations by outcome (indexed by FileExpertSource::VramClaim).
+        // life_la_hits / life_la_unused are the source's promotion windows (la_vram_hits / la_vram_unused), read where they are printed.
         strata::core::FileExpertSource* vclaim_src = strata::core::lookahead_promote_vram_on() && srcp != nullptr ? dynamic_cast<strata::core::FileExpertSource*>(srcp) : nullptr;
-        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_offered = 0, life_la_repromo = 0;
+        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_unused = 0, life_la_offered = 0, life_la_repromo = 0;
         int64_t life_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
-        std::vector<std::pair<size_t, float>> la_track;
         // la_evicted_round: per (layer, expert), the swap round that last evicted it (-1: never).  A promotion of an expert evicted within the last
         // la_re_window rounds is a re-promotion (the usage memory: 1 / (1 - decay) rounds).
         std::vector<int64_t> la_evicted_round(vclaim_src != nullptr ? (size_t) (g.n_layers * g.n_expert) : 0, -1);
@@ -12563,11 +12562,7 @@ int main(int argc, char** argv) {
         };
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
-            // STRATA_LOOKAHEAD_PROMOTE_VRAM: a look-ahead swap is a hit when the routing drained now counts its expert (the drain only adds counts)
-            for (auto& t : la_track) t.second = drive.d.usage[t.first];
             drain_want();
-            for (const auto& t : la_track) if (drive.d.usage[t.first] > t.second) ++life_la_hits;
-            la_track.clear();
             if (cross_on) {
                 const auto tn = Clock::now();
                 const double wms = std::chrono::duration<double, std::milli>(tn - cross_t_last).count();
@@ -13002,12 +12997,19 @@ int main(int argc, char** argv) {
                     const size_t in = (size_t) (s.layer * g.n_expert + s.in);
                     if (s.la) {
                         ++life_la_swaps;
-                        la_track.emplace_back(in, 0.0f);
                         if (la_evicted_round[in] >= 0 && life_rounds - la_evicted_round[in] <= re_window) ++life_la_repromo;
                     }
+                    // a promotion evicted before this round ends: unused if its window had no VRAM hit (counted by the source)
+                    vclaim_src->la_vram_evicted(ol(s), s.out);
+                    if (s.out2 >= 0) vclaim_src->la_vram_evicted(s.out2_layer, s.out2);
                     la_evicted_round[(size_t) (ol(s) * g.n_expert + s.out)] = life_rounds;
                     if (s.out2 >= 0) la_evicted_round[(size_t) (s.out2_layer * g.n_expert + s.out2)] = life_rounds;
                 }
+                // this swap round closes every open window (a promotion not hit in its window is still resident: the window is over, not counted),
+                // then the claim-driven swaps open their windows: from their copy to the next round
+                vclaim_src->la_vram_close();
+                for (const Swap& s : swaps)
+                    if (s.la) vclaim_src->la_vram_mark(s.layer, s.in);
             }
             // STRATA_TRACE_ADAPT: what each serve swap round saw and did (default off, one getenv)
             static const bool trace_serve_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
@@ -20018,7 +20020,7 @@ int main(int argc, char** argv) {
             {
                 static int64_t prev_rounds = 0, prev_swaps = 0, prev_quality = 0, prev_pred = 0, prev_skip = 0, prev_evict = 0;
                 static int64_t prev_promo = 0, prev_promo_hits = 0, prev_promo_skips = 0;
-                static int64_t prev_la_swaps = 0, prev_la_hits = 0, prev_la_offered = 0, prev_la_repromo = 0, prev_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
+                static int64_t prev_la_swaps = 0, prev_la_hits = 0, prev_la_unused = 0, prev_la_offered = 0, prev_la_repromo = 0, prev_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
                 // the GPU look-ahead (STRATA_LOOKAHEAD_GPU, the ring) counts its own picks: the CPU thread's counter stays at 0 then
                 const int64_t la_pred = drive.d.gpu_pred != nullptr ? drive.d.pred_fed
                                       : drive.d.lookahead != nullptr ? drive.d.lookahead->predicted() : 0;
@@ -20033,22 +20035,24 @@ int main(int argc, char** argv) {
                     std::snprintf(promo_txt, sizeof promo_txt, ", promoted %lld, promotion hits %lld, promotion skips (no place) %lld",
                                   (long long) (promo_n - prev_promo), (long long) (promo_hit - prev_promo_hits),
                                   (long long) (promo_skip - prev_promo_skips));
-                // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; empty when off): the swaps the look-ahead's claims drove, the ones whose expert was routed after,
-                // the copy time they cost (the measured time per copied expert), and what kept the rest out: not in RAM, not paid, unmeasured, outbid
-                char vram_txt[320] = "";
+                // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; empty when off): the swaps the look-ahead's claims drove, the ones whose expert was computed from VRAM in its
+                // window (hit) and the ones evicted with no hit (unused), the copy time they cost (the measured time per copied expert), and what kept the rest out
+                char vram_txt[448] = "";
                 if (vclaim_src != nullptr) {
-                    const int64_t d_sw = life_la_swaps - prev_la_swaps, d_hit = life_la_hits - prev_la_hits, d_re = life_la_repromo - prev_la_repromo;
+                    life_la_hits = vclaim_src->la_vram_hits();
+                    life_la_unused = vclaim_src->la_vram_unused();
+                    const int64_t d_sw = life_la_swaps - prev_la_swaps, d_hit = life_la_hits - prev_la_hits, d_un = life_la_unused - prev_la_unused, d_re = life_la_repromo - prev_la_repromo;
                     int64_t d_why[strata::core::FileExpertSource::kVramClaimKinds];
                     for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) d_why[k] = life_la_why[k] - prev_la_why[k];
                     const int64_t outbid = std::max<int64_t>(0, (life_la_offered - prev_la_offered) - d_sw);   // offered by a claim, not issued
                     const int64_t skipped = d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram] + d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid] +
                                             d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured] + d_why[(int) strata::core::FileExpertSource::VramClaim::standin_rank] + outbid;
-                    std::snprintf(vram_txt, sizeof vram_txt, ", promoted to VRAM: %lld (hits %lld, re-promoted %lld, copy ms %.1f, skipped %lld: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld)",
-                                  (long long) d_sw, (long long) d_hit, (long long) d_re, (double) d_sw * cross_copy_ms, (long long) skipped,
+                    std::snprintf(vram_txt, sizeof vram_txt, ", promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld, copy ms %.1f, skipped %lld: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld)",
+                                  (long long) d_sw, (long long) d_hit, (long long) d_un, (long long) d_re, (double) d_sw * cross_copy_ms, (long long) skipped,
                                   (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram], (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid],
                                   (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured], (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::standin_rank],
                                   (long long) outbid);
-                    prev_la_swaps = life_la_swaps; prev_la_hits = life_la_hits; prev_la_offered = life_la_offered; prev_la_repromo = life_la_repromo;
+                    prev_la_swaps = life_la_swaps; prev_la_hits = life_la_hits; prev_la_unused = life_la_unused; prev_la_offered = life_la_offered; prev_la_repromo = life_la_repromo;
                     for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) prev_la_why[k] = life_la_why[k];
                 }
                 std::fprintf(stderr, "strata serve: work done: swap rounds %lld (%lld swaps, %lld quality), ram evictions %lld, look-ahead %lld predicted experts (%lld layers skipped)%s%s%s\n",
@@ -21116,13 +21120,12 @@ int main(int argc, char** argv) {
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; null when off, and then nothing below changes): the same claims as the serve round's (see there).
-        // life_la_*: the swaps the claims drove (issued), the ones whose expert was routed in the window after (hits), the candidates offered, and the
-        // claim outcomes.  la_track: the issued swaps' flat indices and the drained usage before the next drain.  The copy price per expert is
-        // measured by CUDA events around the round's copies (la_ev0 .. la_ev1), read at the next round (la_prev_n swaps).
+        // life_la_*: the swaps the claims drove (issued), the candidates offered, and the claim outcomes.  life_la_hits / life_la_unused are the source's
+        // promotion windows, read where they are printed.  The copy price per expert is measured by CUDA events around the round's copies (la_ev0 .. la_ev1),
+        // read at the next round (la_prev_n swaps).
         strata::core::FileExpertSource* vclaim_src = strata::core::lookahead_promote_vram_on() && srcp != nullptr ? dynamic_cast<strata::core::FileExpertSource*>(srcp) : nullptr;
-        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_offered = 0, life_la_repromo = 0;
+        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_unused = 0, life_la_offered = 0, life_la_repromo = 0;
         int64_t life_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
-        std::vector<std::pair<size_t, float>> la_track;
         std::vector<int64_t> la_evicted_round(vclaim_src != nullptr ? (size_t) (g.n_layers * g.n_expert) : 0, -1);   // as the serve round's (the round counter: adapt_rounds)
         cudaEvent_t la_ev0 = nullptr, la_ev1 = nullptr;
         double la_copy_ms = 0;
@@ -21164,11 +21167,7 @@ int main(int argc, char** argv) {
         auto adapt = [&]() -> bool {
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
-            // STRATA_LOOKAHEAD_PROMOTE_VRAM: a look-ahead swap is a hit when the routing drained now counts its expert (the drain only adds counts)
-            for (auto& t : la_track) t.second = drive.d.usage[t.first];
             strata::kernels::route_want_drain(drive.d.usage.data(), drive.d.usage.size());   // what the unmasked router wanted (13.20)
-            for (const auto& t : la_track) if (drive.d.usage[t.first] > t.second) ++life_la_hits;
-            la_track.clear();
             // STRATA_TRACE_ADAPT: why an adapt round did or did not swap.  Default off, one getenv, and it
             // reports the only thing that can make an adapt round a coin flip: whether the PREVIOUS round's
             // asynchronous expert copies had landed by the time this round started.
@@ -21251,12 +21250,18 @@ int main(int argc, char** argv) {
                     const size_t in = (size_t) (s.layer * g.n_expert + s.in);
                     if (s.la) {
                         ++life_la_swaps;
-                        la_track.emplace_back(in, 0.0f);
                         if (la_evicted_round[in] >= 0 && adapt_rounds - la_evicted_round[in] <= re_window) ++life_la_repromo;
                     }
+                    // a promotion evicted before this round ends: unused if its window had no VRAM hit (counted by the source)
+                    vclaim_src->la_vram_evicted(ol(s), s.out);
+                    if (s.out2 >= 0) vclaim_src->la_vram_evicted(s.out2_layer, s.out2);
                     la_evicted_round[(size_t) (ol(s) * g.n_expert + s.out)] = adapt_rounds;
                     if (s.out2 >= 0) la_evicted_round[(size_t) (s.out2_layer * g.n_expert + s.out2)] = adapt_rounds;
                 }
+                // this swap round closes every open window (see the serve round), then the claim-driven swaps open theirs
+                vclaim_src->la_vram_close();
+                for (const Swap& s : swaps)
+                    if (s.la) vclaim_src->la_vram_mark(s.layer, s.in);
             }
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, drive.d.usage, swaps,
@@ -21628,9 +21633,11 @@ int main(int argc, char** argv) {
         if (vclaim_src != nullptr && rounds > 0 && !drive.d.usage.empty()) {   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the claims' swaps and what kept the rest out (see the serve line)
             using VC = strata::core::FileExpertSource::VramClaim;
             const int64_t outbid = std::max<int64_t>(0, life_la_offered - life_la_swaps);
-            std::printf("%-24s promoted to VRAM: %lld (hits %lld, re-promoted %lld), skipped: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld; "
+            life_la_hits = vclaim_src->la_vram_hits();
+            life_la_unused = vclaim_src->la_vram_unused();
+            std::printf("%-24s promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld), skipped: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld; "
                         "copy %.3f ms, host compute %.3f ms per RAM-tier expert\n", "look-ahead claims", (long long) life_la_swaps, (long long) life_la_hits,
-                        (long long) life_la_repromo,
+                        (long long) life_la_unused, (long long) life_la_repromo,
                         (long long) life_la_why[(int) VC::not_in_ram], (long long) life_la_why[(int) VC::not_paid],
                         (long long) life_la_why[(int) VC::unmeasured], (long long) life_la_why[(int) VC::standin_rank], (long long) outbid, la_copy_ms, la_cpu_expert_us(drive.d) / 1000.0);
         }

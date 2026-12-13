@@ -1305,6 +1305,16 @@ public:
     float la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, int standin_floor, VramClaim* why) const;
     /// Forgets every claim (the swap round has read them).
     void la_claim_clear();
+    /// STRATA_LOOKAHEAD_PROMOTE_VRAM: a promoted expert (a look-ahead swap's incoming expert) is a hit when the pool computes it from VRAM in its
+    /// window: from the swap round that copied it until the next swap round (la_vram_close) or its eviction (la_vram_evicted).  la_vram_hit runs
+    /// at each VRAM hit (a no-op when the switch is off); la_vram_mark opens a window at a claim-driven swap; la_vram_evicted counts a promotion
+    /// evicted with no hit in its window; la_vram_close ends every open window without counting.
+    void la_vram_hit(int64_t layer, int64_t expert) { if (la_vram_flag_ != nullptr) la_vram_hit_(layer, expert); }
+    void la_vram_mark(int64_t layer, int64_t expert);
+    void la_vram_evicted(int64_t layer, int64_t expert);
+    void la_vram_close();
+    int64_t la_vram_hits() const { return la_vram_hits_.load(std::memory_order_relaxed); }
+    int64_t la_vram_unused() const { return la_vram_unused_.load(std::memory_order_relaxed); }
     /// STRATA_LA_STANDIN_READ (la_sr_*): a stand-in-rank guess queued from spare capacity is tagged for its (layer, expert) until that layer
     /// resolves; la_sr_resolve (the layer's routed ids and its residency row) counts each tag used (routed and resident) or wasted.
     bool la_sr_tagged(int64_t layer, int64_t expert) const;
@@ -1495,6 +1505,9 @@ private:
     std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< the "decode waited" time (us) and the demand blobs it covered (one per staged_blob wait, the read count of a prefetch wait)
     std::atomic<uint64_t> la_conf_gated_{0};                                     ///< guesses not read ahead by the rule
     std::unique_ptr<std::atomic<uint8_t>[]> la_claim_cell_;                      ///< STRATA_LOOKAHEAD_PROMOTE_VRAM: per (layer, expert), cell + 1 of its last guess (0: none); allocated only when on
+    std::unique_ptr<std::atomic<uint8_t>[]> la_vram_flag_;                       ///< STRATA_LOOKAHEAD_PROMOTE_VRAM: per (layer, expert), 1 while a promotion's window is open and no VRAM hit has come in it
+    std::atomic<int64_t> la_vram_hits_{0}, la_vram_unused_{0};                   ///< promotions with a VRAM hit in their window; promotions evicted with none
+    void la_vram_hit_(int64_t layer, int64_t expert);
     // STRATA_LA_STANDIN_READ (la_sr_*): allocated at the first mark (nothing when the rule queues nothing)
     std::once_flag la_sr_once_;
     std::unique_ptr<std::atomic<uint8_t>[]> la_sr_tag_;                          ///< per (layer, expert): 1 = queued from spare capacity, not resolved yet

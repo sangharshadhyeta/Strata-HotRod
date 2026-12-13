@@ -2923,7 +2923,10 @@ void FileExpertSource::la_conf_setup(int n_dists, int n_ranks) {
     la_conf_tag_.reset(new std::atomic<uint64_t>[(size_t) n_layers_ * (size_t) n_expert_]());
     la_conf_seen_.reset(new std::atomic<uint64_t>[(size_t) cells]());
     la_conf_used_.reset(new std::atomic<uint64_t>[(size_t) cells]());
-    if (lookahead_promote_vram_on()) la_claim_cell_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+    if (lookahead_promote_vram_on()) {
+        la_claim_cell_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+        la_vram_flag_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+    }
     la_conf_cells_ = cells;   // last: la_conf_ready() turns true with the arrays in place
 }
 
@@ -2967,6 +2970,31 @@ void FileExpertSource::la_claim_clear() {
     if (!la_claim_cell_) return;
     const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
     for (size_t i = 0; i < n; ++i) la_claim_cell_[i].store(0, std::memory_order_relaxed);
+}
+
+// STRATA_LOOKAHEAD_PROMOTE_VRAM: the promotion's window (see the header).  The flag is per (layer, expert): one window per placement, so the first
+// VRAM hit in it counts once, and an eviction counts only a window that had no hit.
+void FileExpertSource::la_vram_hit_(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    if (la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].exchange(0, std::memory_order_relaxed) != 0)
+        la_vram_hits_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_mark(int64_t layer, int64_t expert) {
+    if (!la_vram_flag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_evicted(int64_t layer, int64_t expert) {
+    if (!la_vram_flag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    if (la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].exchange(0, std::memory_order_relaxed) != 0)
+        la_vram_unused_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_close() {
+    if (!la_vram_flag_) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    for (size_t i = 0; i < n; ++i) la_vram_flag_[i].store(0, std::memory_order_relaxed);
 }
 
 void FileExpertSource::la_conf_note(int64_t layer, int64_t expert, int cell) {
@@ -6021,7 +6049,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         // A hit's row was zeroed by `Launch` and belongs to the GPU; the pool must not touch it.
         if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
                                     : d.is_hit[(size_t) i] != 0)) {
-            if (graph_hits) ++d.cache_hits;
+            if (graph_hits) { ++d.cache_hits; if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e); }
             // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
             // `y_miss` is a REUSED pinned buffer, so the row must be written, not merely skipped.
             std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
@@ -8116,7 +8144,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
-                if (kind[i] == 0) ++d.cache_hits;
+                if (kind[i] == 0) { ++d.cache_hits; if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e); }
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
@@ -8302,6 +8330,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 slot = cand;
             } else {
                 ++d.cache_hits;
+                if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e);
             }
             d.is_hit[(size_t) i] = 1;
             d.h_slot[(size_t) d.n_hits] = slot;
