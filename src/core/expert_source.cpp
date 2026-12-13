@@ -3074,20 +3074,46 @@ void RouterLookahead::set_foresight(ForesightSwap* fs) {
     }
 }
 
-bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std::vector<std::vector<uint16_t>>& w,
-                        std::vector<std::vector<float>>& b, std::string& msg) {
+bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, int64_t n_expert, int64_t k, uint64_t model_fp,
+                        std::vector<std::vector<uint16_t>>& w, std::vector<std::vector<float>>& b, std::string& msg) {
+    // the same header rules as kernels::route_pred_model_load (native_router.cu): LAM1 = the 512 x 10 model's only, no identity; LAM2 =
+    // layers, experts, hidden size, top-k, then the identity (low, high words) that must be model_fp
+    constexpr uint32_t kLamV1Magic = 0x314D414Cu;   // "LAM1"
+    constexpr uint32_t kLamV2Magic = 0x324D414Cu;   // "LAM2"
+    constexpr int64_t kLamV1Experts = 512, kLamV1TopK = 10;   // the only shape a LAM1 file describes
     w.clear();
     b.clear();
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = std::string("cannot open ") + path; return false; }
-    uint32_t hdr[4] = {0, 0, 0, 0};
-    if (std::fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != 0x314D414Cu /* "LAM1" */ || (int64_t) hdr[1] != n_layers ||
-        hdr[2] != 512u || (int64_t) hdr[3] != n_embd) {
+    uint32_t hdr[7] = {0, 0, 0, 0, 0, 0, 0};
+    bool hdr_ok = std::fread(hdr, 4 * sizeof(uint32_t), 1, f) == 1 && (hdr[0] == kLamV1Magic || hdr[0] == kLamV2Magic);
+    if (hdr_ok && hdr[0] == kLamV2Magic) hdr_ok = std::fread(hdr + 4, 3 * sizeof(uint32_t), 1, f) == 1;
+    std::string refuse;
+    if (!hdr_ok) {
+        refuse = "not an LAM1 or LAM2 file";
+    } else {
+        const bool shape_ok = (int64_t) hdr[1] == n_layers && (int64_t) hdr[2] == n_expert && (int64_t) hdr[3] == n_embd;
+        if (hdr[0] == kLamV1Magic) {
+            if (!shape_ok || n_expert != kLamV1Experts || k != kLamV1TopK)
+                refuse = "a LAM1 file (512 experts, top-10, no model identity) for this model";
+        } else {
+            const uint64_t fp_file = (uint64_t) hdr[5] | ((uint64_t) hdr[6] << 32);
+            char a[24], bb[24];
+            std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp_file);
+            std::snprintf(bb, sizeof bb, "%016llx", (unsigned long long) model_fp);
+            if (model_fp == 0) refuse = "the model's identity is not set yet (a LAM2 file is keyed to it)";
+            else if (fp_file != model_fp) refuse = std::string("a LAM2 file of another model (identity ") + a + ", this model " + bb + ")";
+            else if (!shape_ok || (int64_t) hdr[4] != k)
+                refuse = "a LAM2 file for " + std::to_string(hdr[2]) + " experts, top-" + std::to_string(hdr[4]);
+        }
+    }
+    if (!refuse.empty()) {
         std::fclose(f);
-        msg = "not an LAM1 file for this model (layers, 512 experts, hidden size)";
+        msg = refuse + ": not loaded";
         return false;
     }
-    const size_t per_w = (size_t) 512 * (size_t) n_embd;
+    const size_t per_w = (size_t) n_expert * (size_t) n_embd;
+    const size_t per_b = (size_t) n_expert;
     w.resize((size_t) n_layers);
     b.resize((size_t) n_layers);
     bool ok = true;
@@ -3097,9 +3123,9 @@ bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std:
         ok = std::fread(&present, 1, 1, f) == 1;
         if (!ok || present == 0) continue;
         w[(size_t) l].resize(per_w);
-        b[(size_t) l].resize(512);
+        b[(size_t) l].resize(per_b);
         ok = std::fread(w[(size_t) l].data(), sizeof(uint16_t), per_w, f) == per_w &&
-             std::fread(b[(size_t) l].data(), sizeof(float), 512, f) == 512;
+             std::fread(b[(size_t) l].data(), sizeof(float), per_b, f) == per_b;
         n += ok ? 1 : 0;
     }
     std::fclose(f);
@@ -3109,7 +3135,7 @@ bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std:
         msg = "the file is cut short";
         return false;
     }
-    msg = std::to_string(n) + " layers, " + std::to_string((uint64_t) n * (per_w * 2 + 512 * 4) >> 20) + " MiB of RAM";
+    msg = std::to_string(n) + " layers, " + std::to_string((uint64_t) n * (per_w * 2 + per_b * 4) >> 20) + " MiB of RAM";
     return true;
 }
 
@@ -3134,8 +3160,13 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
         pred_[j].assign(routers_.size() * (size_t) n_expert, 0);
         pred_valid_[j].assign(routers_.size(), 0);
     }
-    // set_model's predictors are 512 x n_embd per layer (load_la_model_host checked n_embd): another shape keeps the routers
-    if (!model_w_.empty() && (model_w_.size() != routers_.size() || model_b_.size() != routers_.size() || n_expert != 512)) {
+    // set_model's predictors are n_expert x n_embd per layer (load_la_model_host checked the file's shape): a predictor of another
+    // shape keeps the routers
+    bool model_shape = model_w_.size() == routers_.size() && model_b_.size() == routers_.size();
+    for (size_t l = 0; model_shape && l < model_w_.size(); ++l)
+        if (!model_w_[l].empty() && (model_w_[l].size() != (size_t) (n_embd * n_expert) || model_b_[l].size() != (size_t) n_expert))
+            model_shape = false;
+    if (!model_w_.empty() && !model_shape) {
         model_w_.clear();
         model_b_.clear();
     }

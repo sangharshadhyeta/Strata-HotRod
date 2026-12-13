@@ -3384,7 +3384,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // (tools/predictor: rank 0-1 found in the top 2 on 71.7% of tokens against 55.3%, in the top 4 on 89.4% against 74.4%)
     if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0' && strata::kernels::route_pred_active()) {
         std::string msg;
-        const bool ok = strata::kernels::route_pred_model_load(lam, g.n_layers, g.n_embd, (int) g.n_expert, msg);
+        const bool ok = strata::kernels::route_pred_model_load(lam, g.n_layers, g.n_embd, (int) g.n_expert, (int) ss.k,
+                                                               strata::kernels::la_learn_model(), msg);
         std::fprintf(stderr, "strata verify: STRATA_LA_MODEL %s: %s%s\n", lam, ok ? "loaded, " : "NOT loaded (the routers stay the look-ahead): ",
                      msg.c_str());
     }

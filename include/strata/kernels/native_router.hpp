@@ -268,12 +268,13 @@ bool route_shift_cap_read(unsigned long long& moves, unsigned long long& rows, u
                           unsigned long long* substituted = nullptr);
 /// The seen / moved counts since the last read (read and reset); false when no mask is set.
 bool route_mask_read(unsigned long long& seen, unsigned long long& moved);
-/// STRATA_LA_MODEL=<file> (opt-in): the published per-layer d=1 linear expert predictors, folded into one bf16 [512 x n_embd]
+/// STRATA_LA_MODEL=<file> (opt-in): the per-layer d=1 linear expert predictors, folded into one bf16 [n_expert x n_embd]
 /// matrix and a bias per target layer (tools/predictor/export_la_model.py writes the file).  Loaded once before graph capture;
 /// false (with the reason in `msg`) leaves the look-ahead on the routers.  The decode look-ahead's next-layer guess then applies
 /// the target layer's matrix and bias instead of that layer's router.
-/// The file's header carries the expert count and the hidden size: a file for another expert count (or hidden size, or layer count) is refused.
-bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, std::string& msg);
+/// A LAM2 file carries the layers, experts, hidden size, top-k and the model's identity (`model_fp`, la_learn_model): a file for
+/// another model or another (experts, top-k, layers, hidden) is refused.  A LAM1 file (no identity) is the 512 x 10 model's only.
+bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, int k, uint64_t model_fp, std::string& msg);
 const uint16_t* route_pred_model_w(int64_t target_layer);           ///< null: no predictor for this layer (the router is used)
 const float* route_pred_model_b(int64_t target_layer);
 void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream);   ///< logits [n_tok x n_expert] += bias
@@ -318,6 +319,8 @@ bool la_learn_save(const char* path, std::string& msg);              ///< the le
 bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model (identity, shape)
 /// The model's identity (the session fingerprint): every LAL1 file carries it, and save / load refuse without it.  Set before la_learn_open.
 void la_learn_set_model(uint64_t fp);
+/// The identity set by la_learn_set_model (0: not set yet).  The LAM2 predictor file is keyed to it.
+uint64_t la_learn_model();
 /// The allocated learner runs this (experts, top-k) shape: the window's learning gate (false when off or another shape).
 bool la_learn_shape_ok(int64_t ne, int64_t k);
 /// STRATA_MTP_LA=1 (opt-in, with STRATA_MTP_SLOTS and the main learner): the drafter's look-ahead, a second instance (L = 2: layer 0 the

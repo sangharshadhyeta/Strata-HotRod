@@ -422,12 +422,12 @@ private:
     static constexpr int kVoteN = 16;
 };
 
-/// STRATA_LA_MODEL's file (tools/predictor/export_la_model.py, "LAM1") read into host memory for RouterLookahead::set_model:
-/// `w[l]` empty where the file has no predictor for layer l (layer 0 never has one).  False, with the reason in `msg`, for a file
-/// of another model (layers, 512 experts, hidden size) or one cut short.  The GPU look-ahead loads the same file on the device
-/// (kernels::route_pred_model_load).
-bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std::vector<std::vector<uint16_t>>& w,
-                        std::vector<std::vector<float>>& b, std::string& msg);
+/// STRATA_LA_MODEL's file (tools/predictor/export_la_model.py: "LAM1", or "LAM2" with top-k and the model identity) read into host
+/// memory for RouterLookahead::set_model: `w[l]` empty where the file has no predictor for layer l (layer 0 never has one).  False,
+/// with the reason in `msg`, for a file of another model or shape (layers, experts, top-k, hidden size; identity for LAM2) or one
+/// cut short.  The same rules as the GPU look-ahead's load of the same file (kernels::route_pred_model_load).
+bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, int64_t n_expert, int64_t k, uint64_t model_fp,
+                        std::vector<std::vector<uint16_t>>& w, std::vector<std::vector<float>>& b, std::string& msg);
 
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the

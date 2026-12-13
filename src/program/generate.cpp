@@ -8368,7 +8368,8 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<uint16_t>> lam_w;
                 std::vector<std::vector<float>> lam_b;
                 std::string msg;
-                const bool lam_ok = strata::core::load_la_model_host(lam, g.n_layers, g.n_embd, lam_w, lam_b, msg);
+                const bool lam_ok = strata::core::load_la_model_host(lam, g.n_layers, g.n_embd, g.n_expert, model_k,
+                                                                     strata::kernels::la_learn_model(), lam_w, lam_b, msg);
                 if (lam_ok) lookahead.set_model(std::move(lam_w), std::move(lam_b));
                 std::fprintf(stderr, "strata generate: STRATA_LA_MODEL %s on the CPU look-ahead (prompt path): %s%s\n", lam,
                              lam_ok ? "loaded, " : "NOT loaded (the routers stay its guess): ", msg.c_str());

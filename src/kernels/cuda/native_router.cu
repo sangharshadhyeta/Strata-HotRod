@@ -2184,8 +2184,14 @@ static uint16_t* g_lam_w = nullptr;
 static float* g_lam_b = nullptr;
 static std::vector<char> g_lam_has;
 static int64_t g_lam_h = 0;
-static int g_lam_ne = 0;     // the expert count the matrices were written for (the LAM1 header's); the look-ahead's rows must match it
+static int g_lam_ne = 0;     // the expert count the matrices were written for (the file's header's); the look-ahead's rows must match it
 static int g_lam_dev = -1;   // the GPU the matrices live on: another GPU's look-ahead keeps its router
+// the predictor file's magics: "LAM1" (the published file: no shape words beyond experts, no identity) and "LAM2" (+ top-k, + the identity)
+static constexpr uint32_t kLamV1Magic = 0x314D414Cu;
+static constexpr uint32_t kLamV2Magic = 0x324D414Cu;
+// the only shape a LAM1 file can describe: the published Qwen3.8 predictors (512 experts, top-10)
+static constexpr int kLamV1Experts = 512;
+static constexpr int kLamV1TopK = 10;
 // The look-ahead's shape is the one route_pred_alloc fixed (g_pred_ne, g_pred_k), and the route config must be that shape too: the
 // kernels read the config's ne and k at every launch, so a mismatch is refused here with a clear error, not misread.
 static bool pred_shape_ok() {
@@ -2193,26 +2199,50 @@ static bool pred_shape_ok() {
 }
 static const char* pred_shape_msg = "the look-ahead needs its allocated (experts, k) to match the route config, a compiled shape (route_cfg_set_experts)";
 // The learner (la_*) takes its (experts, k) from the route config at allocation (LaLearn::NE, ::K); la_learn_shape_ok refuses any other.
-bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, std::string& msg) {
+bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, int k, uint64_t model_fp, std::string& msg) {
     if (g_lam_w != nullptr) {
         int dev = -1;
         const bool same = cudaGetDevice(&dev) == cudaSuccess && dev == g_lam_dev;
         msg = same ? "already loaded" : "loaded on another GPU only (this GPU's look-ahead keeps the router)";
         return same && g_lam_h == n_embd && g_lam_ne == n_expert && (int64_t) g_lam_has.size() == n_layers;
     }
-    if (n_expert <= 0 || n_expert != g_pred_ne) {
-        msg = "the look-ahead's expert count (" + std::to_string(g_pred_ne) + ") is not the model's (" + std::to_string(n_expert) + ")";
+    if (n_expert <= 0 || n_expert != g_pred_ne || k != g_pred_k) {
+        msg = "the look-ahead's shape (" + std::to_string(g_pred_ne) + " experts, top-" + std::to_string(g_pred_k) + ") is not the model's (" +
+              std::to_string(n_expert) + " experts, top-" + std::to_string(k) + ")";
         return false;
     }
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = std::string("cannot open ") + path; return false; }
-    // the header's expert count must be this model's: a file for another expert count is refused (its rows would be misread)
-    uint32_t hdr[4] = {0, 0, 0, 0};
-    const bool hdr_ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == 0x314D414Cu /* "LAM1" */ &&
-                        (int64_t) hdr[1] == n_layers && hdr[2] == (uint32_t) n_expert && (int64_t) hdr[3] == n_embd;
+    // LAM1 (the published file, 4 words: magic, layers, experts, hidden) or LAM2 (the same 4 and then top-k and the model's identity,
+    // low word then high word, as the LAL1 header).  A LAM1 file has no identity and describes the 512 x 10 model only.  A LAM2 file is
+    // refused unless its identity is this model's (set by la_learn_set_model) and its shape is this model's.
+    uint32_t hdr[7] = {0, 0, 0, 0, 0, 0, 0};
+    bool hdr_ok = std::fread(hdr, 4 * sizeof(uint32_t), 1, f) == 1 && (hdr[0] == kLamV1Magic || hdr[0] == kLamV2Magic);
+    if (hdr_ok && hdr[0] == kLamV2Magic) hdr_ok = std::fread(hdr + 4, 3 * sizeof(uint32_t), 1, f) == 1;
+    std::string refuse;
     if (!hdr_ok) {
+        refuse = "not an LAM1 or LAM2 file";
+    } else {
+        const bool shape_ok = (int64_t) hdr[1] == n_layers && hdr[2] == (uint32_t) n_expert && (int64_t) hdr[3] == n_embd;
+        if (hdr[0] == kLamV1Magic) {
+            if (!shape_ok || n_expert != kLamV1Experts || k != kLamV1TopK)
+                refuse = "a LAM1 file (" + std::to_string(kLamV1Experts) + " experts, top-" + std::to_string(kLamV1TopK) +
+                         ", no model identity) for this model";
+        } else {
+            const uint64_t fp_file = (uint64_t) hdr[5] | ((uint64_t) hdr[6] << 32);
+            char a[24], b[24];
+            std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp_file);
+            std::snprintf(b, sizeof b, "%016llx", (unsigned long long) model_fp);
+            if (model_fp == 0) refuse = "the model's identity is not set yet (a LAM2 file is keyed to it)";
+            else if (fp_file != model_fp) refuse = std::string("a LAM2 file of another model (identity ") + a + ", this model " + b + ")";
+            else if (!shape_ok || hdr[4] != (uint32_t) k)
+                refuse = "a LAM2 file for " + std::to_string(hdr[2]) + " experts, top-" + std::to_string(hdr[4]) + " (layers " +
+                         std::to_string(hdr[1]) + ")";
+        }
+    }
+    if (!refuse.empty()) {
         std::fclose(f);
-        msg = "not an LAM1 file for this model (layers, " + std::to_string(n_expert) + " experts, hidden size)";
+        msg = refuse + ": not loaded (the routers stay the look-ahead)";
         return false;
     }
     const size_t per_w = (size_t) n_expert * (size_t) n_embd;
@@ -3207,6 +3237,7 @@ static bool la_cfg_shape_ok() {
 // the model's identity (the session fingerprint, serve's session_identity): every LAL1 file carries it and a file of another model is refused
 static uint64_t g_la_fp = 0;
 void la_learn_set_model(uint64_t fp) { g_la_fp = fp; }
+uint64_t la_learn_model() { return g_la_fp; }
 bool la_learn_shape_ok(int64_t ne, int64_t k) { return g_la != nullptr && g_la->NE == ne && g_la->K == k; }
 
 // one learner instance: L layers, V visits (0: V = L, no loop), H wide, Nd distances per visit (the caller sets the dists), lo the stand-in floor,

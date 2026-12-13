@@ -1,12 +1,17 @@
 """Writes the published per-layer d=1 linear expert predictors (aswinkumar99/qwen3.8-flash-next-expert-traces, models_linear/) as the
 engine's STRATA_LA_MODEL file.  Their model for layer l on the previous layer's router input x:  logits = ((x - mu) / sd) @ W.T + b
-(the first 512 outputs).  The standardisation is folded in:  W' = W / sd,  b' = b - W' @ mu,  so the engine runs the same bf16 GEMV
+(the first `--experts` outputs).  The standardisation is folded in:  W' = W / sd,  b' = b - W' @ mu,  so the engine runs the same bf16 GEMV
 as the router, plus a bias.
 
-File (little endian): u32 "LAM1", u32 n_layers, u32 512, u32 hidden; then per layer 0..n_layers-1: u8 present, and when present
-bf16 W'[512][hidden], f32 b'[512].  (Layer 0 has no predictor: nothing comes before it.)
+File (little endian), two versions:
+  LAM1 (no --model-fp; the published Qwen3.8 files, 512 experts x top-10 only): u32 "LAM1", u32 n_layers, u32 experts, u32 hidden.
+  LAM2 (--model-fp <16 hex digits>, the model's identity: the predictor-<hex>.bin name serve prints): u32 "LAM2", u32 n_layers,
+       u32 experts, u32 hidden, u32 top-k, u32 identity low word, u32 identity high word.
+then per layer 0..n_layers-1: u8 present, and when present bf16 W'[experts][hidden], f32 b'[experts].  (Layer 0 has no predictor:
+nothing comes before it.)  The engine refuses a LAM2 file of another model or another (experts, top-k, layers, hidden).
 
 usage: python export_la_model.py <models_linear dir | 197_models_d48_linear.tar> <out.bin> [--layers 48] [--hidden 2560]
+       [--experts 512] [--top-k 10] [--model-fp <hex>]
 The published files: aswinkumar99/qwen3.8-flash-next-expert-traces, compact/heads/197/197_models_d48_linear.tar (L00..L47_d1_linear_state.pt;
 setup --expert-predictor on downloads it).  The .pt files are read without torch (pt_reader.py: the same allow-list as torch.load's
 weights_only - OrderedDict, the typed storages, _rebuild_tensor_v2 - anything else is refused).
@@ -22,7 +27,9 @@ import numpy as np
 
 from pt_reader import load as load_pt
 
-E = 512
+# the only shape a LAM1 file describes: the published Qwen3.8 predictors (512 experts, top-10)
+LAM1_EXPERTS = 512
+LAM1_TOP_K = 10
 
 
 def bf16(a):
@@ -57,12 +64,29 @@ def main(argv=None):
     ap.add_argument("out")
     ap.add_argument("--layers", type=int, default=48)
     ap.add_argument("--hidden", type=int, default=2560)
+    ap.add_argument("--experts", type=int, default=LAM1_EXPERTS, help="the expert count the model was trained for")
+    ap.add_argument("--top-k", type=int, default=LAM1_TOP_K, help="the model's top-k routing")
+    ap.add_argument("--model-fp", help="the model's identity, 16 hex digits (the predictor-<hex>.bin name serve prints): writes LAM2")
     a = ap.parse_args(argv)
+    E = a.experts
+    if a.model_fp is None:
+        # the LAM1 header has no top-k and no identity: it can only describe the 512 x 10 model
+        if (E, a.top_k) != (LAM1_EXPERTS, LAM1_TOP_K):
+            sys.exit(f"{E} experts, top-{a.top_k}: a LAM1 file describes {LAM1_EXPERTS} x top-{LAM1_TOP_K} only; give --model-fp (LAM2)")
+        header = b"LAM1" + struct.pack("<III", a.layers, E, a.hidden)
+    else:
+        try:
+            fp = int(a.model_fp, 16) if len(a.model_fp) == 16 else 0
+        except ValueError:
+            fp = 0
+        if not 0 < fp < 1 << 64:
+            sys.exit("--model-fp must be the model's identity: 16 hex digits, not all zero")
+        header = b"LAM2" + struct.pack("<6I", a.layers, E, a.hidden, a.top_k, fp & 0xFFFFFFFF, fp >> 32)
     get = open_models(a.models)
     rng = np.random.default_rng(0)
     agree2, agree4, n_written = [], [], 0
     with open(a.out + ".tmp", "wb") as f:
-        f.write(b"LAM1" + struct.pack("<III", a.layers, E, a.hidden))
+        f.write(header)
         for l in range(a.layers):
             sd = get(l) if l > 0 else None
             if sd is None:
