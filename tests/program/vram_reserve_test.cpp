@@ -13,49 +13,122 @@ static int failed = 0;
 int main() {
     const int64_t kSafe = 512;   // kVramSafeMib on Linux
 
-    // a new key with nothing measured: the base is the default, the extras are the priced windows only (the seed per window)
+    // a first start (new key, nothing measured): the base is the default, the window graphs are priced at the seed
     {
         Terms t;
+        t.default_mib = kFloorMib;
+        t.base_mib = base_mib(kFloorMib, -1, -1);
         t.windows = 4;   // verify sizes 1..4
-        CHECK(base_mib(kFloorMib, -1, -1) == 700);
-        CHECK(extra_mib(t, kSafe) == (4 * kWindowSeedBytes + kMiB - 1) / kMiB);   // 4 x 14 MiB = 56
-        CHECK(extra_mib(t, kSafe) == 56);
-        CHECK(margin_mib(t, kSafe) == 0);
+        CHECK(!closed_loop(t));
+        CHECK(t.base_mib == 700);
+        CHECK(window_mib(t) == 56);   // 4 x 14 MiB
+        CHECK(reserve_mib(t, kSafe) == 756);
+        CHECK(seed_base_mib(t, kSafe) == 700);   // a first start seeds with its base
+    }
+
+    // a first start on a seed: the seed is the base, the windows are priced on top
+    {
+        Terms t;
+        t.base_mib = base_mib(kFloorMib, -1, 900);
+        t.windows = 6;
+        t.window_bytes = 10 * kMiB;
+        CHECK(reserve_mib(t, kSafe) == 900 + 60);
     }
 
     // never below the old number: no windows, nothing measured -> exactly the base (QFN's 700 is unchanged)
     {
         Terms t;
+        t.base_mib = base_mib(700, -1, -1);
         t.windows = 0;
-        CHECK(extra_mib(t, kSafe) == 0);
-        CHECK(base_mib(700, -1, -1) + extra_mib(t, kSafe) == 700);
+        CHECK(window_mib(t) == 0);
+        CHECK(reserve_mib(t, kSafe) == 700);
     }
 
-    // measured overhead and margin: min free 100 MiB seen -> margin 412; overhead 300 MiB
+    // the example of the bug: the last run used 700 MiB, its lowest free was 208 MiB, the safe line is 512 MiB -> 1004 MiB
+    // (no separate overhead or margin: the measurement already holds every allocation made after the cache)
     {
         Terms t;
-        t.windows = 2;
+        t.used_mib = 700;
+        t.min_free_mib = 208;
+        t.windows = 6;
+        t.windows_prev = 6;
+        t.window_bytes = 16 * kMiB;
+        CHECK(closed_loop(t));
+        CHECK(loop_base_mib(t, kSafe) == 1004);
+        CHECK(window_mib(t) == 0);   // the same windows as the last run: already in its reserve
+        CHECK(reserve_mib(t, kSafe) == 1004);
+    }
+
+    // the closed loop's floor: a lowest free far above the safe line cannot take the reserve below the default
+    {
+        Terms t;
+        t.default_mib = kFloorMib;
+        t.used_mib = 700;
+        t.min_free_mib = 900;   // 700 - 900 + 512 = 312
+        CHECK(loop_base_mib(t, kSafe) == 700);
+        CHECK(reserve_mib(t, kSafe) == 700);
+    }
+
+    // a Windows floor (2560) is the closed loop's floor too
+    {
+        Terms t;
+        t.default_mib = 2560;
+        t.used_mib = 2600;
+        t.min_free_mib = 2400;   // 2600 - 2400 + 1024 = 1224
+        CHECK(loop_base_mib(t, 1024) == 2560);
+    }
+
+    // extra window graphs: 6 this start, 4 captured by the last run -> 2 more, 10 MiB each = 20 MiB on the closed loop's base
+    {
+        Terms t;
+        t.used_mib = 700;
+        t.min_free_mib = 208;
+        t.windows = 6;
+        t.windows_prev = 4;
         t.window_bytes = 10 * kMiB;
-        t.overhead_bytes = 300 * kMiB;
-        t.min_free_mib = 100;
-        CHECK(margin_mib(t, kSafe) == 412);
-        CHECK(extra_mib(t, kSafe) == 20 + 300 + 412);
+        CHECK(window_mib(t) == 20);
+        CHECK(reserve_mib(t, kSafe) == 1004 + 20);
     }
 
-    // a lowest free above the safe line: the margin keeps its floor of 128 MiB
+    // fewer window graphs than the last run captured add nothing (the reserve it ended with already holds them)
     {
         Terms t;
-        t.min_free_mib = 2000;
-        CHECK(margin_mib(t, kSafe) == kMarginMinMib);
-        CHECK(extra_mib(t, kSafe) == kMarginMinMib);
+        t.used_mib = 700;
+        t.min_free_mib = 208;
+        t.windows = 2;
+        t.windows_prev = 4;
+        t.window_bytes = 10 * kMiB;
+        CHECK(window_mib(t) == 0);
+        CHECK(reserve_mib(t, kSafe) == 1004);
     }
 
-    // the extras never make the reserve smaller: a negative overhead (the lowest free above the cache's free) counts as nothing
+    // the window cost is in bytes: a capture of one MiB + 1 KiB prices 2 MiB for one window (rounded up to whole MiB)
     {
         Terms t;
-        t.overhead_bytes = -50 * kMiB;
-        t.windows = -3;
-        CHECK(extra_mib(t, kSafe) == 0);
+        t.used_mib = 700;
+        t.min_free_mib = 208;
+        t.windows = 1;
+        t.windows_prev = 0;
+        t.window_bytes = kMiB + 1024;
+        CHECK(window_mib(t) == 2);
+        CHECK(reserve_mib(t, kSafe) == 1004 + 2);
+    }
+
+    // a new context seeded from a closed-loop run: the seed holds the base without the window graphs that run captured
+    // (4 x 14 MiB = 56): 1004 - 56 = 948, and never below the default
+    {
+        Terms t;
+        t.used_mib = 700;
+        t.min_free_mib = 208;
+        t.windows = 4;
+        t.windows_prev = 4;
+        CHECK(seed_base_mib(t, kSafe) == 948);
+        Terms low;
+        low.default_mib = kFloorMib;
+        low.used_mib = 700;
+        low.min_free_mib = 500;   // loop base 712, less 56 -> 656, never below 700
+        low.windows_prev = 4;
+        CHECK(seed_base_mib(low, kSafe) == 700);
     }
 
     // the base: the learned value wins but never goes below the default (a Windows floor of 2560 stays)

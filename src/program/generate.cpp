@@ -1663,11 +1663,10 @@ bool launch_blocking() {
 /// #2065: the VRAM free when the current request began (-1 before the first); the stall report prints it, because a
 /// card this full is the one measured cause of a window that never finishes (the driver pages GPU memory).
 std::atomic<int64_t> g_req_vram_free_mib{-1};
-// The reserve's measured terms of this run (vram-reserve-rules.hpp): the lowest free VRAM a request saw, the free VRAM right after
-// the auto expert cache was opened, and the reserve in force split into its base (what is learned and saved: the old number)
-// and the computed extras (windows, measured overhead, margin).  vram_run_persist writes the measurements for the next start.
+// The reserve's measured terms of this run (vram-reserve-rules.hpp): the lowest free VRAM a request saw, and the base the run
+// was sized from (what a NEW key seeds from: the reserve without the window graphs it held).  vram_run_persist writes the
+// measurements for the next start: the reserve this run used, its lowest free and the window graphs it captured (a closed loop).
 std::atomic<int64_t> g_vram_min_free_mib{INT64_MAX};
-std::atomic<int64_t> g_vram_free_after_cache_mib{-1};
 static int64_t g_vram_base_mib = 0;
 static int64_t g_vram_min_persisted = INT64_MAX;   ///< the lowest free last written to vram-reserve.json (a write needs 16 MiB lower)
 static uint64_t g_vram_captures_persisted = 0;     ///< the window captures last written
@@ -2065,10 +2064,11 @@ static int64_t vram_seed_for(const std::map<std::string, int64_t>& m, const Opti
     }
     return strata::program::vram_reserve_rules::nearest_seed(seeds, (int64_t) o.max_context);
 }
-/// The measurements of this run for the next start, under the same key in vram-reserve.json: "<key> minfree" (the lowest free VRAM a
-/// request saw), "<key> overhead" (the free VRAM right after the expert cache was opened minus that lowest one) and "<key> wincost"
-/// (KiB per window graph capture, this run's average).  Written from the request path when the lowest free fell 16 MiB or a window
-/// was captured since the last write.  Not called when --vram-reserve-mib is given.
+/// The measurements of this run for the next start, under the same key in vram-reserve.json (vram_reserve_rules, closed loop):
+/// "<key> used" (MiB: the reserve this run sized to, o.vram_reserve_mib after sizing), "<key> minfree" (MiB: the lowest free VRAM a
+/// request saw), "<key> windows" (a count: the window graph captures this run made) and "<key> wincost" (KiB per window graph capture,
+/// this run's average; the reader shifts it << 10 to bytes).  Written from the request path when the lowest free fell 16 MiB or a
+/// window was captured since the last write.  Not called when --vram-reserve-mib is given.
 static void vram_run_persist(const Options& o) {
     const int64_t mn = g_vram_min_free_mib.load();
     if (mn == INT64_MAX) return;
@@ -2080,9 +2080,9 @@ static void vram_run_persist(const Options& o) {
     g_vram_captures_persisted = wc.captures;
     const std::string key = vram_reserve_key(o);
     auto m = vram_reserve_read(file);
+    m[key + " used"] = o.vram_reserve_mib;
     m[key + " minfree"] = mn;
-    const int64_t fa = g_vram_free_after_cache_mib.load();
-    if (fa >= 0) m[key + " overhead"] = std::max<int64_t>(0, fa - mn);
+    m[key + " windows"] = (int64_t) wc.captures;
     if (wc.captures > 0) m[key + " wincost"] = (int64_t) (wc.drop_bytes / wc.captures / 1024);
     vram_reserve_write(file, m);
 }
@@ -7398,29 +7398,41 @@ int main(int argc, char** argv) {
             }
 #endif
         }
-        // the reserve this machine and setup learned on an earlier start (vram-reserve.json, see the serve path): the
-        // sizing below cannot see what is allocated after the cache, so a start that ended low raised it there
-        // The base of the reserve (vram_reserve_rules::base_mib): this key's learned value, else for a new key the nearest seed of this GPU
-        // (the same GPU, the closest context size), else the default.  The computed terms are added after the draft head and the swap
-        // space are sized (below); --vram-reserve-mib given: nothing is read and nothing is added.
+        // The automatic reserve (vram_reserve_rules::reserve_mib), computed after the draft head and the swap space are sized (below).
+        // A key with a closed loop (vram-reserve.json: "<key> used" and "<key> minfree", written by the last run) is sized from what that
+        // run used and the lowest free it saw; the measurement holds everything allocated after the cache, so nothing is added to it.
+        // Otherwise (a first start or a new key) the base is this key's learned value, else the nearest seed of this GPU (the same GPU, the
+        // closest context size), else the default.  --vram-reserve-mib given: nothing is read and nothing is added.
         std::map<std::string, int64_t> vram_file;
+        namespace vr = strata::program::vram_reserve_rules;
+        vr::Terms rt;
+        rt.default_mib = o.vram_reserve_mib;   // the default this start would use anyway (the closed loop's floor)
         if (!o.vram_reserve_given) {
             vram_file = vram_reserve_read(vram_reserve_path(o));
-            auto it = vram_file.find(vram_reserve_key(o));
-            if (it == vram_file.end()) {   // a swap-space / ring start with nothing of its own yet: the setup's reserve without it (its slots are set aside on top)
-                const std::string k = vram_reserve_key(o);
-                const size_t fsp = k.rfind(" fs");
-                if (fsp != std::string::npos) it = vram_file.find(k.substr(0, fsp));
-            }
-            if (it != vram_file.end()) {
-                o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
-                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
-                                     "start ended below the %lld MiB line; --vram-reserve-mib N sets it)\n",
-                             o.vram_reserve_mib, (long long) kVramSafeMib);
-            } else if (const int64_t seed = vram_seed_for(vram_file, o); seed >= 0) {
-                o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, seed);
-                std::fprintf(stderr, "strata generate: VRAM reserve base %d MiB (a new context size on this GPU: the nearest one "
-                                     "learned on this machine, seeded from it; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib);
+            const std::string key = vram_reserve_key(o);
+            const auto used_it = vram_file.find(key + " used"), minfree_it = vram_file.find(key + " minfree");
+            if (used_it != vram_file.end() && minfree_it != vram_file.end()) {
+                rt.used_mib = used_it->second;
+                rt.min_free_mib = minfree_it->second;
+                std::fprintf(stderr, "strata generate: VRAM reserve from the last start on this machine and setup (it used %lld MiB and "
+                                     "its lowest free was %lld MiB; --vram-reserve-mib N sets it)\n",
+                             (long long) rt.used_mib, (long long) rt.min_free_mib);
+            } else {
+                auto it = vram_file.find(key);
+                if (it == vram_file.end()) {   // a swap-space / ring start with nothing of its own yet: the setup's reserve without it (its slots are set aside on top)
+                    const size_t fsp = key.rfind(" fs");
+                    if (fsp != std::string::npos) it = vram_file.find(key.substr(0, fsp));
+                }
+                if (it != vram_file.end()) {
+                    o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
+                    std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
+                                         "start ended below the %lld MiB line; --vram-reserve-mib N sets it)\n",
+                                 o.vram_reserve_mib, (long long) kVramSafeMib);
+                } else if (const int64_t seed = vram_seed_for(vram_file, o); seed >= 0) {
+                    o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, seed);
+                    std::fprintf(stderr, "strata generate: VRAM reserve base %d MiB (a new context size on this GPU: the nearest one "
+                                         "learned on this machine, seeded from it; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib);
+                }
             }
         }
         const int64_t prefill_mib = owned_prefill_mib();
@@ -7447,28 +7459,34 @@ int main(int argc, char** argv) {
                                      "STRATA_FS_SLOTS)\n", (long long) (fs_bytes >> 20), fs_n);
             }
         }
-        // The computed terms (vram_reserve_rules::extra_mib), added to the base for an automatic reserve: the window graphs this start
-        // captures (each verify size up to the widest window, at the measured cost of an earlier run or the RTX 3060 seed), the overhead
-        // an earlier run measured (the free VRAM it lost after the cache was sized) and the margin.  Not priced: cuBLAS's 32 MiB
-        // workspace (the prompt path's owned buffers already count it, or it is lent from the cache) and the K/V growth (the cache gives
-        // those cells first, so its cost is not known at sizing).
+        // The automatic reserve (vram_reserve_rules::reserve_mib).  The window graphs this start captures (each verify size up to the
+        // widest window) are priced at the measured cost of an earlier run or the RTX 3060 seed: a first start prices all of them on the
+        // base, a closed loop only the ones beyond the last run's captures (its measured reserve already holds those).  Not priced: cuBLAS's
+        // 32 MiB workspace (the prompt path's owned buffers already count it, or it is lent from the cache) and the K/V growth (the cache
+        // gives those cells first, so its cost is not known at sizing).
         if (!o.vram_reserve_given) {
-            namespace vr = strata::program::vram_reserve_rules;
             const std::string key = vram_reserve_key(o);
-            vr::Terms rt;
-            rt.base_mib = o.vram_reserve_mib;
+            rt.base_mib = o.vram_reserve_mib;   // a first start: the learned / seed / default base (above); a closed loop does not use it
             rt.windows = o.batch_mtp ? (int64_t) strata::kernels::kVerifyMaxT
                                      : (int64_t) std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
-            if (const auto it = vram_file.find(key + " wincost"); it != vram_file.end() && it->second > 0) rt.window_bytes = it->second << 10;
-            if (const auto it = vram_file.find(key + " overhead"); it != vram_file.end()) rt.overhead_bytes = it->second << 20;
-            if (const auto it = vram_file.find(key + " minfree"); it != vram_file.end()) rt.min_free_mib = it->second;
-            const int64_t extra = vr::extra_mib(rt, kVramSafeMib);
-            g_vram_base_mib = rt.base_mib;   // what is learned and saved: the base, the terms are priced again on each start
-            o.vram_reserve_mib = (int) (rt.base_mib + extra);
-            std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = base %lld + %lld window graph(s) x %.1f MiB (%s) + measured "
-                                 "overhead %lld + margin %lld MiB\n", o.vram_reserve_mib, (long long) rt.base_mib, (long long) rt.windows,
-                         (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured",
-                         (long long) (rt.overhead_bytes >> 20), (long long) vr::margin_mib(rt, kVramSafeMib));
+            if (const auto it = vram_file.find(key + " wincost"); it != vram_file.end() && it->second > 0) rt.window_bytes = it->second << 10;   // KiB -> bytes
+            // the window graphs the last run captured (no entry: it held the ones this start prices, so none are added)
+            rt.windows_prev = rt.windows;
+            if (const auto it = vram_file.find(key + " windows"); it != vram_file.end()) rt.windows_prev = it->second;
+            const bool closed = vr::closed_loop(rt);
+            const int64_t extra_windows = closed ? std::max<int64_t>(0, rt.windows - rt.windows_prev) : rt.windows;
+            const int64_t reserve = vr::reserve_mib(rt, kVramSafeMib);
+            g_vram_base_mib = vr::seed_base_mib(rt, kVramSafeMib);   // what a new key seeds from: the base without the window graphs held
+            o.vram_reserve_mib = (int) reserve;
+            if (closed)
+                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = max(floor %lld, used %lld - lowest free %lld + safe line %lld) "
+                                     "+ %lld extra window graph(s) x %.1f MiB (%s)\n", o.vram_reserve_mib, (long long) rt.default_mib,
+                             (long long) rt.used_mib, (long long) rt.min_free_mib, (long long) kVramSafeMib, (long long) extra_windows,
+                             (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured");
+            else
+                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = base %lld + %lld window graph(s) x %.1f MiB (%s)\n",
+                             o.vram_reserve_mib, (long long) rt.base_mib, (long long) extra_windows,
+                             (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured");
         } else {
             g_vram_base_mib = o.vram_reserve_mib;   // --vram-reserve-mib given: that reserve is the base, nothing is added
         }
@@ -7757,11 +7775,6 @@ int main(int argc, char** argv) {
                                      "Performance > Advanced > Virtual memory), or lower --expert-cache\n");
 #endif
                 return 1;
-            }
-            if (auto_cache) {   // the free VRAM right after the cache is opened: the overhead term (vram_run_persist) is measured from it
-                size_t fa_b = 0, ft_b = 0;
-                if (cudaMemGetInfo(&fa_b, &ft_b) == cudaSuccess) g_vram_free_after_cache_mib.store((int64_t) (fa_b >> 20));
-                else (void) cudaGetLastError();
             }
             if (!auto_cache || attempt - failed >= 6) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
@@ -13403,12 +13416,11 @@ int main(int argc, char** argv) {
                     }
                 }
                 // the seed of this context size: a new key on this GPU starts from the nearest seed (vram_seed_for); the value is the
-                // base this key ended with (learned, or this start's base)
+                // base this start was sized from, without the window graphs it held (vram_reserve_rules::seed_base_mib)
                 const std::string seedfile = vram_reserve_path(o);
                 if (!seedfile.empty()) {
                     auto m = vram_reserve_read(seedfile);
-                    const auto it = m.find(key);
-                    m[vram_seed_key(o)] = it != m.end() ? it->second : g_vram_base_mib;
+                    m[vram_seed_key(o)] = g_vram_base_mib;
                     vram_reserve_write(seedfile, m);
                 }
             }
