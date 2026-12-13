@@ -93,7 +93,7 @@ architecture is read from the model file.
 
 | Model | Files | Status on this branch | Measured |
 |---|---|---|---|
-| **Qwen4-35B-A3B** (arch `qwen4exp`: 40 layers, 256 experts, top-8) | Unsloth UD-Q4_K_XL, 2 shards | First-class, experimental. Needs `STRATA_QWEN4_EXPERIMENTAL=1`. Routing features are off ([status](#qwen4-status)). | 13 Dec 2026: 97-106 tok/s with the MTP draft head (peaks near 120); 71-76 tok/s with lookup drafts. Short coding prompt, one request. |
+| **Qwen4-35B-A3B** (arch `qwen4exp`: 40 layers, 256 experts, top-8) | Unsloth UD-Q4_K_XL, 2 shards | First-class, experimental. Needs `STRATA_QWEN4_EXPERIMENTAL=1`. Routing features are off ([status](#qwen4-status)). | MTP drafts: 97-106 tok/s, peaks near 120; lookup drafts: 71-76 tok/s, 262K context (13 Dec). | 13 Dec 2026: 97-106 tok/s with the MTP draft head (peaks near 120); 71-76 tok/s with lookup drafts. Short coding prompt, one request. |
 | **Qwen3.8-Flash-Next** | IQ3_S (setup) or UD-Q4_K_XL | Full feature set: stand-ins, learners, MTP, adaptive tier, `--kv-grow`. | IQ3_S: 50-70 tok/s, 131K context (24 Oct). UD-Q4_K_XL: 21-25 tok/s (13 Dec, serving features on; the same as the main branch that day). |
 
 Speed figures are for one RTX 3060-class 12 GB card, 31 GB RAM, NVMe, and a 262,144-token context unless noted.
@@ -151,8 +151,8 @@ checkout, with the Python that has `numpy` and the llama.cpp `gguf` package (`ST
   `native_experts.txt`, and `tokenizer/` (the server reads the tokenizer from there).
 - If the packer says a tensor needs `--compat-bf16`, add that flag and run again. It names the tensors
   (`tools/iq_pack.py`, the "needs --compat-bf16" messages). The Qwen3.8 Unsloth pack uses it; Qwen4 may not.
-- `mtp_rt_any.py --layout qwen4` takes Qwen4's MTP GGUF (the docstring's example is `mtp-Qwen4-35B-A3B-Q8_0.gguf`).
-  This tree does not say where to get that file. `<mtp-rt-dir>` is the `--mtp` directory.
+- `mtp_rt_any.py --layout qwen4` takes Qwen4's MTP GGUF: `mtp-Qwen4-35B-A3B-Q8_0.gguf`, in the `MTP/` folder of the same
+  Unsloth download as the model (also offered as Q6_K, Q5_K, Q4_K and BF16). `<mtp-rt-dir>` is the `--mtp` directory.
 
 </div>
 
