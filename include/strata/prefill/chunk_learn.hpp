@@ -16,6 +16,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace strata::prefill::chunk_learn {
 
@@ -58,11 +59,21 @@ struct Entry {
 };
 
 // Seven fields and nothing else; no negative number; settled is 0 or 1.
+// The key is everything before the six numbers: it may hold spaces (the model part "L40 E256 H2048 F512 fp<hex>" does), so
+// the line is split from its end - the last six fields are the numbers.  A line written with a space-free key reads the same.
 inline bool parse_line(const std::string& line, std::string& key, Entry& e) {
+    constexpr std::size_t kFields = 6;   // settled, chosen, c_a, us_a, c_b, us_b
     std::istringstream ls(line);
+    std::vector<std::string> w;
+    for (std::string t; ls >> t;) w.push_back(t);
+    if (w.size() < kFields + 1) return false;   // a key word and the six numbers at least
+    const std::size_t nk = w.size() - kFields;
+    key = w[0];
+    for (std::size_t i = 1; i < nk; ++i) key += " " + w[i];   // the key's words, joined as the writer joins them
+    std::istringstream ns(w[nk] + " " + w[nk + 1] + " " + w[nk + 2] + " " + w[nk + 3] + " " + w[nk + 4] + " " + w[nk + 5]);
     std::string extra;
     Entry x;
-    if (!(ls >> key >> x.settled >> x.chosen >> x.c_a >> x.us_a >> x.c_b >> x.us_b) || (ls >> extra)) return false;
+    if (!(ns >> x.settled >> x.chosen >> x.c_a >> x.us_a >> x.c_b >> x.us_b) || (ns >> extra)) return false;
     if (key.empty() || x.settled < 0 || x.settled > 1 || x.chosen < 0 || x.c_a < 0 || x.c_b < 0 || x.us_a < 0.0 || x.us_b < 0.0)
         return false;
     e = x;
