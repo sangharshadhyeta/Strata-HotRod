@@ -4458,8 +4458,9 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(), "prefill_tok_s_now": self._prefill_tok_s_now(), "rb": self._rb_state()},
+            self.telemetry = Telemetry(extra=lambda: {"tok_s": self._sample_tok_s(), "tok_s_mean": self._tok_s_mean(),
+                                                    "prefill_tok_s_mean": self._sample_prefill(self._prefill_tok_s_mean()),
+                                                    "prefill_tok_s_now": self._sample_prefill(self._prefill_tok_s_now()), "rb": self._rb_state()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -4505,6 +4506,43 @@ class Service:
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
             return max(0.0, (newest[1] - oldest[1]) / (newest[0] - oldest[0]))
         return s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
+
+    # The Monitor's needles read the telemetry's one-second samples (serve/telemetry.py). A request that ends inside a second
+    # (a short answer, max_tokens 1) was never sampled, so its speed never reached them. The engine's own timing of the
+    # request that just ended is kept for that second; nothing is estimated, and a span too short to time is not a speed.
+    RECENT_DONE_S = 1.0          # the sample that follows a request's end shows it for this long
+    MIN_TIMED_MS = 50.0          # shorter than this, the engine's clock is too coarse for a speed
+
+    def _note_done_speed(self, hist_item):
+        """Called when a request ends, with its history entry (the engine's DONE numbers, as the history has them)."""
+        decode = hist_item.get("decode_tok_s")
+        prompt_ms = hist_item.get("prompt_ms") or 0.0
+        read = (hist_item.get("prompt_tokens") or 0) - (hist_item.get("reused") or 0)
+        prefill = round(read / (prompt_ms / 1000), 1) if read > 0 and prompt_ms >= self.MIN_TIMED_MS else None
+        if (hist_item.get("decode_ms") or 0.0) < self.MIN_TIMED_MS:
+            decode = None
+        self.recent_done = {"at": time.monotonic(), "decode": decode, "prefill": prefill}
+
+    def _recent(self, key):
+        d = getattr(self, "recent_done", None)
+        if d is None or time.monotonic() - d["at"] > self.RECENT_DONE_S:
+            return None
+        return d[key]
+
+    def _sample_tok_s(self):
+        """The one-second decode sample: the live rate while a request runs; else the decode speed of a request that just ended."""
+        live = self._tok_s()
+        if live > 0 or self._rb_active() or self.status.get("busy"):
+            return live
+        recent = self._recent("decode")
+        return recent if recent is not None else live
+
+    def _sample_prefill(self, live):
+        """The one-second prefill sample: the live read speed while a prompt is read; else the read speed of a request that just ended."""
+        if live or self.status.get("busy"):
+            return live
+        recent = self._recent("prefill")
+        return recent if recent is not None else live
 
     def _tok_s_mean(self):
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
@@ -5572,13 +5610,16 @@ class Service:
                                     "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                     "engine_generated": last.get("generated"),
                                     "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
+                                    # a decode span under MIN_TIMED_MS (a one-token answer) is not timed: no speed
                                     "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                                    if n and last.get("generated") and last.get("decode_ms") else None,
+                                    if n and last.get("generated") and (last.get("decode_ms") or 0) >= self.MIN_TIMED_MS else None,
                                     "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
                                     "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                     # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                     "drafts_offered": last.get("drafts_offered"),
                                     "drafts_accepted": last.get("drafts_accepted")})
+                                if not admission_rejected:              # the Monitor's needles: this request's speed for its second
+                                    self._note_done_speed(self.history[-1])
                                 if not admission_rejected:              # #3040: a refused admission did no work
                                     t = self.totals
                                     t["requests"] += 1

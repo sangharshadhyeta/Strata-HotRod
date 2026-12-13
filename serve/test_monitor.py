@@ -267,5 +267,47 @@ class ConversationCacheCard(unittest.TestCase):
         self.assertNotIn('id="slots-', html)                       # the old expert-only bar is gone
 
 
+class NeedleSpeed(unittest.TestCase):
+    """The Monitor's one-second speed samples (the needles) take a request's own engine-timed speed when it ended inside
+    the second, so a short request (max_tokens 1, a one-line answer) moves them too. Nothing is invented: a span the
+    engine timed under 50 ms, or a request not finished, gives no speed."""
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                           ChatTemplate(Path(__file__).resolve().parents[1] / "serve/chat_template.jinja"))
+
+    def item(self, **kw):
+        base = {"decode_tok_s": 500.0, "decode_ms": 200.0, "prompt_ms": 400.0, "prompt_tokens": 1000, "reused": 200}
+        return {**base, **kw}
+
+    def test_a_request_that_ended_inside_the_second_is_sampled(self):
+        self.svc._note_done_speed(self.item())
+        self.assertEqual(self.svc._sample_tok_s(), 500.0)
+        self.assertEqual(self.svc._sample_prefill(self.svc._prefill_tok_s_mean()), 2000.0)   # (1000 - 200) / 0.4 s
+
+    def test_after_the_second_the_sample_is_the_idle_value_again(self):
+        self.svc._note_done_speed(self.item())
+        self.svc.recent_done["at"] -= 2.0                          # the second is over
+        self.assertEqual(self.svc._sample_tok_s(), self.svc._tok_s())
+        self.assertFalse(self.svc._sample_tok_s())
+
+    def test_a_span_too_short_to_time_is_no_speed(self):
+        self.svc._note_done_speed(self.item(decode_ms=3.0, decode_tok_s=2000.0, prompt_ms=10.0))
+        self.assertFalse(self.svc._sample_tok_s())
+        self.assertIsNone(self.svc._recent("prefill"))
+
+    def test_while_a_request_runs_the_live_rate_is_the_sample(self):
+        self.svc._note_done_speed(self.item())
+        with self.svc.status_lock:
+            self.svc.status.update(busy=True, first_token=time.time() - 1.0, generated=40, phase="answering")
+        try:
+            self.assertNotEqual(self.svc._sample_tok_s(), 500.0)                  # the request's own rate, not the old one
+            self.assertAlmostEqual(self.svc._sample_tok_s(), self.svc._tok_s(), delta=2.0)   # the live rate (read a moment apart)
+        finally:
+            with self.svc.status_lock:
+                self.svc.status.update(busy=False)
+
+
 if __name__ == "__main__":
     unittest.main()
