@@ -19499,6 +19499,10 @@ int main(int argc, char** argv) {
                                      (unsigned long long) (ic.pf_dropped - ic_prev.pf_dropped), stale_txt,
                                      (double) (ic.crit_us - ic_prev.crit_us) / 1e3,
                                      (unsigned long long) (ic.crit_n - ic_prev.crit_n));
+                    // STRATA_LA_CONFIDENT: the rule's state (per (distance, rank) cell: use rate, samples, read or skip); cumulative
+                    if (src.la_conf_ready())
+                        std::fprintf(stderr, "; la confident: %s; %llu guesses not read ahead (cumulative)", src.la_conf_state().c_str(),
+                                     (unsigned long long) src.la_conf_gated());
                     // STRATA_IO_PF_THREADS=auto: the guess cap now and its range since start (opt-in, untested)
                     if (src.io_guess_auto())
                         std::fprintf(stderr, "; guess reads cap %llu (min %llu, max %llu, %llu moves)", (unsigned long long) ic.guess_cap,
@@ -19544,6 +19548,27 @@ int main(int argc, char** argv) {
                     dr_prev = dr;
                     dc_prev = dc;
                 }
+            }
+            // STRATA_LA_TIMING=1 (opt-in): the GPU look-ahead's cost this request. prediction: the look-ahead node per decode window; learner
+            // and main-stream wait: per learner window (the windows the learner ran, the denominator of "trained in N of M")
+            if (strata::core::Verifier::la_timing_on()) {
+                static strata::core::Verifier::LaCost lc_prev;
+                const strata::core::Verifier::LaCost lc = ver.la_cost();
+                const double nw = (double) (lc.windows - lc_prev.windows), mw = (double) (lc.learn_windows - lc_prev.learn_windows);
+                if (nw > 0) {
+                    char la_txt[320];
+                    int len = std::snprintf(la_txt, sizeof la_txt, "strata serve: look-ahead cost: prediction %.3f ms/window (%.0f windows)",
+                                            (lc.pred_ms - lc_prev.pred_ms) / nw, nw);
+                    if (lc.learner && mw > 0)
+                        len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len,
+                                             ", learner %.3f ms/window (trained in %lld of %.0f windows), main stream waited %.3f ms/window",
+                                             (lc.launch_ms - lc_prev.launch_ms) / mw, (long long) (lc.trained - lc_prev.trained), mw,
+                                             (lc.wait_ms - lc_prev.wait_ms) / mw);
+                    else
+                        len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, lc.learner ? ", learner: no learning window" : ", learner off");
+                    std::fprintf(stderr, "%s\n", la_txt);
+                }
+                lc_prev = lc;
             }
             // STRATA_LA_LEARN: the learned corrections are saved (their leaders, fp16) and the learner's stats line is logged - at most every
             // 2 minutes, not after every request (6 Nov overhead audit: a device sync, reads and a file of several MB each time)

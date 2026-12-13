@@ -1166,8 +1166,14 @@ void FileExpertSource::io_worker() {
             dst = stage_buf_[v].get();
         }
         const int64_t tl0 = timeline_on() ? tl_ns() : 0;
+        const auto ra0 = std::chrono::steady_clock::now();
         const bool ok = copy_from_files(layer, expert, dst);
         if (tl0 != 0) tl_read(layer, false, tl0);
+        if (ok) {   // STRATA_LA_CONFIDENT: what a read ahead costs (the wasted read's price)
+            la_conf_ra_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ra0).count(),
+                                     std::memory_order_relaxed);
+            la_conf_ra_n_.fetch_add(1, std::memory_order_relaxed);
+        }
         io_pf_blobs_.fetch_add(1, std::memory_order_relaxed);
         if (ok) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         {
@@ -1888,8 +1894,10 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
     const auto t0 = std::chrono::steady_clock::now();
     auto crit = [&] {
         if (!io_pf_) return;
-        io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                              std::memory_order_relaxed);
+        const uint64_t us = (uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        io_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_dem_n_.fetch_add(1, std::memory_order_relaxed);   // the demand blob this wait was for
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     };
     {
@@ -2043,8 +2051,10 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
     }
     t_pf_fill_us_.fetch_add(us_since(tf), std::memory_order_relaxed);
     if (io_pf_ && !todo.empty()) {
-        io_crit_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                              std::memory_order_relaxed);
+        const uint64_t us = (uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        io_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_dem_n_.fetch_add(todo.size(), std::memory_order_relaxed);   // the demand blobs this wait read
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -2890,6 +2900,92 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n, co
 #if defined(_WIN32)
     if (pvm != nullptr && !ranges.empty()) (void) pvm(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
 #endif
+}
+
+// STRATA_LA_CONFIDENT (la_conf_* in the header).  A cell (distance, rank) is read ahead while its measured use rate pays:
+// p * D >= (1 - p) * W, with p the cell's use rate, W the measured price of a read ahead (wall time per read) and D the measured
+// demand stall per demanded blob (the time a used read ahead saves).  No other threshold.  Until a cell has resolved a candidate,
+// and until both prices are measured, the cell is read ahead as it was before the rule.
+namespace {
+// the memory of a cell's counts: halved once it has resolved this many candidates (the use rate follows the learner within about this many)
+constexpr uint64_t kConfMemory = 4096;
+}  // namespace
+
+void FileExpertSource::la_conf_setup(int n_dists, int n_ranks) {
+    const int cells = n_dists * n_ranks;
+    // at most 64 cells: one bit each in the per-expert tag (la_conf_tag_)
+    if (la_conf_cells_ > 0 || n_dists <= 0 || n_ranks <= 0 || cells > 64 || n_layers_ <= 0 || n_expert_ <= 0) return;
+    la_conf_dists_ = n_dists;
+    la_conf_ranks_ = n_ranks;
+    la_conf_tag_.reset(new std::atomic<uint64_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+    la_conf_seen_.reset(new std::atomic<uint64_t>[(size_t) cells]());
+    la_conf_used_.reset(new std::atomic<uint64_t>[(size_t) cells]());
+    la_conf_cells_ = cells;   // last: la_conf_ready() turns true with the arrays in place
+}
+
+void FileExpertSource::la_conf_note(int64_t layer, int64_t expert, int cell) {
+    if (!la_conf_ready() || cell < 0 || cell >= la_conf_cells_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_conf_tag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].fetch_or(uint64_t(1) << cell, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_conf_resolve(int64_t layer, const int32_t* ids, int64_t n) {
+    if (!la_conf_ready() || layer < 0 || layer >= n_layers_) return;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    bool any = false;
+    for (int64_t e = 0; e < n_expert_ && !any; ++e) any = la_conf_tag_[base + (size_t) e].load(std::memory_order_relaxed) != 0;
+    if (!any) return;
+    static thread_local std::vector<uint8_t> routed;
+    routed.assign((size_t) n_expert_, 0);
+    for (int64_t i = 0; ids != nullptr && i < n; ++i)
+        if (ids[i] >= 0 && ids[i] < n_expert_) routed[(size_t) ids[i]] = 1;
+    for (int64_t e = 0; e < n_expert_; ++e) {
+        const uint64_t m = la_conf_tag_[base + (size_t) e].exchange(0, std::memory_order_relaxed);
+        if (m == 0) continue;
+        for (int c = 0; c < la_conf_cells_; ++c) {
+            if (((m >> c) & 1) == 0) continue;
+            const uint64_t s = la_conf_seen_[(size_t) c].fetch_add(1, std::memory_order_relaxed) + 1;
+            if (routed[(size_t) e]) la_conf_used_[(size_t) c].fetch_add(1, std::memory_order_relaxed);
+            if (s >= kConfMemory) {
+                la_conf_seen_[(size_t) c].store(s / 2, std::memory_order_relaxed);
+                la_conf_used_[(size_t) c].store(la_conf_used_[(size_t) c].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+bool FileExpertSource::la_conf_open(int cell) {
+    if (!la_conf_ready() || cell < 0 || cell >= la_conf_cells_) return true;
+    const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+    if (s == 0 || ran == 0 || dn == 0) return true;   // not measured yet: as before the rule
+    const double u = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed), w = (double) s - u;
+    const double W = (double) la_conf_ra_us_.load(std::memory_order_relaxed) / (double) ran;   // a wasted read ahead (us)
+    const double D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;  // a used one: the demand stall it saves (us)
+    const bool open = u * D >= w * W;
+    if (!open) la_conf_gated_.fetch_add(1, std::memory_order_relaxed);
+    return open;
+}
+
+std::string FileExpertSource::la_conf_state() const {
+    if (!la_conf_ready()) return "off";
+    static const int kDistOf[3] = {1, 2, 4};   // the warm dispatch's distances (cell = distance index x rank)
+    const double ran = (double) la_conf_ra_n_.load(std::memory_order_relaxed), dn = (double) la_conf_dem_n_.load(std::memory_order_relaxed);
+    const double W = ran > 0 ? (double) la_conf_ra_us_.load(std::memory_order_relaxed) / ran : 0.0;
+    const double D = dn > 0 ? (double) la_conf_crit_us_.load(std::memory_order_relaxed) / dn : 0.0;
+    std::string out;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "read-ahead %.0f us, demand stall %.0f us per blob; ", W, D);
+    out += buf;
+    for (int di = 0; di < la_conf_dists_; ++di)
+        for (int r = 0; r < la_conf_ranks_; ++r) {
+            const int c = di * la_conf_ranks_ + r;
+            const uint64_t s = la_conf_seen_[(size_t) c].load(std::memory_order_relaxed);
+            const double p = s > 0 ? (double) la_conf_used_[(size_t) c].load(std::memory_order_relaxed) / (double) s : 0.0;
+            const bool open = s == 0 || ran == 0 || dn == 0 || p * D >= (1.0 - p) * W;
+            std::snprintf(buf, sizeof buf, "d%d r%d use %.2f (%llu) %s; ", kDistOf[di], r, p, (unsigned long long) s, open ? "read" : "skip");
+            out += buf;
+        }
+    return out;
 }
 
 static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
@@ -6937,6 +7033,18 @@ static uint32_t g_warm4_pass = 0;
 // dist's prediction for its layer) brings the tail back.  Off: nothing here runs.
 static std::atomic<int> g_ta_quiet{0}, g_ta_this{0}, g_ta_restricted{0};
 static constexpr int kTailQuietWindows = 64;
+// STRATA_LA_CONFIDENT (default on; =0 off).  A breadth the user set (STRATA_LOOKAHEAD_K=<n>) wins: the rule does not change it.
+static bool la_conf_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_LA_CONFIDENT");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
+        return kv == nullptr || std::strcmp(kv, "floor") == 0;
+    }();
+    return on;
+}
+// the GPU look-ahead table's ranks per token (the warm loop reads them at stride 10: the 512 x 10 learner's top-k)
+static constexpr int kGpuPredTopK = 10;
 static bool tail_adapt_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TAIL_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
@@ -7013,6 +7121,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
     if (d.fs != nullptr) d.fs->at_layer.store(d.layers, std::memory_order_release);   // STRATA_RING's refill guard
+    // STRATA_LA_CONFIDENT: the candidates the GPU look-ahead tagged for this layer are resolved against the layer's routed experts
+    if (d.gpu_pred_warm && la_conf_on() && ids != nullptr && k >= 1) {
+        if (FileExpertSource* cs = dynamic_cast<FileExpertSource*>(d.src)) cs->la_conf_resolve(d.layers, ids, n_tok * k);
+    }
     if (d.gpu_pred != nullptr && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
         // the GPU look-ahead's picks for the next two layers (computed on this layer's input, before the doorbell this dispatch followed)
         // STRATA_RING_COST: each target's depth is its R_l, and the guesses are copied in order of the target's cost c_l (higher first,
@@ -7054,6 +7166,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // dists 1 and 2, then (STRATA_LA_LEARN: gpu_pred_d4) dist 4: queued after the nearer targets' guesses of this dispatch
         static constexpr int kWarmDist[3] = {1, 2, 4};
         if (d.layers == 0) ++g_warm4_pass;   // a new window: the dist-4 marks of the last one are stale
+        // STRATA_LA_CONFIDENT: each candidate is tagged in its (distance, rank) cell; a cell that has not paid is not read ahead
+        FileExpertSource* conf_src = la_conf_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        if (conf_src != nullptr) conf_src->la_conf_setup((int) (sizeof kWarmDist / sizeof kWarmDist[0]), kGpuPredTopK);
         if (d.gpu_pred_d4 && g_warm4_mark.size() != (size_t) d.n_layers * (size_t) d.n_expert) g_warm4_mark.assign((size_t) d.n_layers * (size_t) d.n_expert, 0);
         for (int di = 0; di < (d.gpu_pred_d4 ? 3 : 2); ++di) {
             const int dist = kWarmDist[di];
@@ -7085,6 +7200,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++ra_cons;
                     const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * 10 + (size_t) r];
                     if (e < 0 || e >= d.n_expert || d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                    if (conf_src != nullptr) {   // the cell (distance index, rank): tagged for the resolve, read ahead only while it pays
+                        const int cell = di * kGpuPredTopK + (int) r;
+                        conf_src->la_conf_note(target, e, cell);
+                        if (!conf_src->la_conf_open(cell)) continue;
+                    }
                     // STRATA_RANK_CUTOFF=R: a guess at a rank that is never used at all is not read ahead.  (STRATA_TAIL_CPU=0 does not skip: a tail expert in RAM can be
                     // swapped into the GPU cache, it is only never computed by the CPU.)
                     if (tail_read && ((rank_cutoff() > 0 && r >= rank_cutoff()) || (r >= tail_lo && tail_read_skip()))) {

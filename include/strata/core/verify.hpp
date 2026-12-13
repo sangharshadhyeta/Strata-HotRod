@@ -441,6 +441,13 @@ public:
     static void la_learn_set_saved(bool saved);
     static bool la_learn_open(const std::string& path, std::string& msg);
     static void la_learn_request_end(const std::string& path, std::string& report);
+    /// STRATA_LA_TIMING=1 (opt-in; off: nothing runs): the GPU look-ahead's cost, cumulative since the start (a request's line is the difference).
+    /// pred_ms: the look-ahead node's time on the capturing stream, summed over the decode windows (its learner forward included);
+    /// learner: the learner's windows, the batches that trained, the host time of the training launches and the main stream's timed waits.
+    struct LaCost { int64_t windows = 0; double pred_ms = 0.0; bool learner = false, timed = false; int64_t learn_windows = 0, trained = 0, waited = 0;
+                    double launch_ms = 0.0, wait_ms = 0.0; };
+    LaCost la_cost() const;
+    static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
     /// router weight (bf16 [512 x n_embd], MtpDrafter::gate_weight), src the layer.  Set before any window is captured.
     void set_mtp_la(const uint16_t* gate, int src_layer) { mtp_gate_ = gate; mtp_src_ = src_layer; }
@@ -955,8 +962,8 @@ private:
     // stream as event-record nodes inside each decode window graph, read back after the window's own sync in run().
     // Keyed by the window size and the graph variant (T * 2 + ar_off_).  The times of one window are the intervals
     // between consecutive boundaries in the stream's order; the forked shared-expert stream is a separate pair.
-    static constexpr int kStageN = 15;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write
-    static constexpr int kStagePerLayer = 16;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post)
+    static constexpr int kStageN = 16;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write, look-ahead node
+    static constexpr int kStagePerLayer = 18;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post, the look-ahead node's 2)
     struct StageMark { cudaEvent_t ev; int stage; };
     struct StageChain {
         std::vector<cudaEvent_t> owned;   // created before the capture, destroyed with the verifier
