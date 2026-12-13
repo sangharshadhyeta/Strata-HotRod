@@ -1951,6 +1951,8 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         if (P.sub_stay && r < first && lps != 1) continue;   // type 6: below the floor only a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;   // uniform across the warp
         const bool trank = budget_tail > 0.f && r >= lo;   // uniform across the warp
+        // STRATA_ROUTE_WMAX (decode's route_resident_warp, the same test): a heavy pick stays exact; the weight is the router's, before any swap
+        if (R.wmax > 0.f && weights[t * K + r] >= R.wmax) continue;
         float bv = -INFINITY;
         int bi = -1;
         for (int f = lane; f < n_expert; f += 32) {

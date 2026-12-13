@@ -3265,6 +3265,7 @@ struct PrefillStandin {
     bool on = false;
     float margin = 0.0f, edge = -1.0f, budget = 0.0f;   // budget: STRATA_ROUTE_BUDGET (ranks below lo; 0 = off)
     float budget_tail = 0.0f;   // STRATA_ROUTE_BUDGET_TAIL (ranks at or above lo; 0 = off)
+    float wmax = 0.0f;          // STRATA_ROUTE_WMAX (decode's weight floor: a pick at or above it stays exact; 0 = off)
     int lo = 6, hi = 9;
     int64_t n_expert = 0;
     int64_t picks = 0, reads_saved = 0;   // the run's totals: picks replaced; distinct (layer, expert) reads avoided
@@ -3295,6 +3296,7 @@ struct PrefillStandin {
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) edge = (float) std::atof(v);
         if (const char* v = std::getenv("STRATA_ROUTE_BUDGET")) budget = std::max(0.0f, (float) std::atof(v));   // as decode's route_resident_cfg
         if (const char* v = std::getenv("STRATA_ROUTE_BUDGET_TAIL")) budget_tail = std::max(0.0f, (float) std::atof(v));   // as decode's
+        if (const char* v = std::getenv("STRATA_ROUTE_WMAX")) wmax = std::max(0.0f, (float) std::atof(v));   // as decode's (verify.cpp)
         // STRATA_ROUTE_BUDGET_DYN: prompt reading keeps STRATA_ROUTE_BUDGET when set, else its b_lo (the decode rule is not used here)
         if (std::getenv("STRATA_ROUTE_BUDGET") == nullptr) {
             if (const char* d = std::getenv("STRATA_ROUTE_BUDGET_DYN")) {
@@ -4954,7 +4956,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const bool floor_over = P.lo >= 0;
                             const bool no_budget = floor_over || P.open;
                             return StandinRule{floor_over ? P.lo : sa.lo, P.hi >= 0 ? P.hi : sa.hi, floor_over ? -1.0f : sa.edge,
-                                               no_budget ? 0.0f : sa.budget, no_budget ? 0.0f : sa.budget_tail};
+                                               no_budget ? 0.0f : sa.budget, no_budget ? 0.0f : sa.budget_tail, sa.wmax};
                         };
                         standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.margin, sa.pre, cs,
                                       rule_of(lp_pick), rule_of(lp_norec), &lp_pick, &lp_norec, K);

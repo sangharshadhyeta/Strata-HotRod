@@ -67,6 +67,8 @@ ROWS = [
      "Which of the router's ranks may be stood in for, as low-high.", {"ranks": True}),
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
+    ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", 0.0,
+     "Replace a pick only when its router weight is below this; 0 = by rank only.", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
     ("STRATA_SWAP2_MAX", "Second swaps", "number", 2.0, "Extra expert swaps per layer and step; 0 turns them off.", num(0, True)),

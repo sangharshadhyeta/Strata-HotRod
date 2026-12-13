@@ -98,6 +98,7 @@ struct StandinRule {
     float edge;
     float budget;
     float budget_tail;
+    float wmax;   // STRATA_ROUTE_WMAX (decode's rule): a pick whose router weight (before any swap) is >= wmax stays exact; 0 = off
 };
 /// STRATA_PREFILL_STANDIN: the decode stand-in rule (route_resident_k) on the top-10 in place, ranks lo..hi of `rule`, `margin` logits (`rule.edge`
 /// for the rank lo - 1 when >= 0).  `res` is the layer's residency row (slot or -1, the experts the GPU holds now); `pre` (T x 10) receives the
