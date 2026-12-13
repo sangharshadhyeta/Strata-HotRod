@@ -3694,38 +3694,54 @@ bool la_learn_save(const char* path, std::string& msg) {
 // Loads a file saved for this model shape.  Each (s,d) takes the file's leader in its rank's slot; the other slots start from the
 // leader's first rows and columns (the rest random / zero), all live, with fresh moments.  Called between requests, before any window.
 static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
-    if (g_la_fp == 0) { msg = "the model's identity is not set: nothing loaded"; return false; }
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = "no file"; return false; }
     uint32_t hdr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (std::fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != 0x314C414Cu) { std::fclose(f); msg = "not a LAL1 file"; return false; }
-    // refused, said once: a file of another model (its identity), a file of another shape, a file from before the identity (versions 1-4)
-    const uint64_t fp_file = (uint64_t) hdr[6] | ((uint64_t) hdr[7] << 32);
-    if (hdr[1] != 5u && hdr[1] != 6u) {
-        std::fclose(f);
-        msg = "a LAL1 file from before the model identity was recorded (version " + std::to_string(hdr[1]) + "): not loaded, the learner starts fresh";
-        return false;
+    if (std::fread(hdr, 5 * sizeof(uint32_t), 1, f) != 1 || hdr[0] != 0x314C414Cu) { std::fclose(f); msg = "not a LAL1 file"; return false; }
+    const bool v56 = hdr[1] == 5u || hdr[1] == 6u;
+    if (v56 && std::fread(hdr + 5, 3 * sizeof(uint32_t), 1, f) != 1) { std::fclose(f); msg = "the file is cut short"; return false; }
+    if (v56) {
+        // version 5 / 6: the header carries the shape (experts, top-k) and the model's identity (fingerprint).  Refused, said once:
+        // a file of another model, a file of another shape
+        if (g_la_fp == 0) { std::fclose(f); msg = "the model's identity is not set: nothing loaded"; return false; }
+        const uint64_t fp_file = (uint64_t) hdr[6] | ((uint64_t) hdr[7] << 32);
+        if (fp_file != g_la_fp) {
+            std::fclose(f);
+            char a[24], b[24];
+            std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp_file);
+            std::snprintf(b, sizeof b, "%016llx", (unsigned long long) g_la_fp);
+            msg = std::string("a LAL1 file learned on another model (identity ") + a + ", this model " + b + "): not loaded, the learner starts fresh";
+            return false;
+        }
+        if ((int) hdr[2] != s.L || (int) hdr[3] != s.H || (int) hdr[4] != s.NE || (int) hdr[5] != s.K) {
+            std::fclose(f);
+            msg = "a LAL1 file for " + std::to_string(hdr[4]) + " experts, top-" + std::to_string(hdr[5]) + " (this model: " +
+                  std::to_string(s.NE) + ", top-" + std::to_string(s.K) + "): not loaded";
+            return false;
+        }
+    } else {
+        // versions 1 to 4 (before the identity was recorded): the only shape that learner supported was 512 experts x top-10, so only that
+        // learner imports one, with the same layers and width.  Read in the old layout; the next save writes version 5 / 6 with this model's
+        // identity, so the file is keyed from then on.  Any other learner, or any other shape, refuses it.
+        const bool legacy_ok = hdr[1] >= 1u && hdr[1] <= 4u && hdr[4] == 512u && s.NE == 512 && s.K == 10 &&
+                               (int) hdr[2] == s.L && (int) hdr[3] == s.H && (hdr[1] >= 3u || s.Nd == kLaNd);
+        if (!legacy_ok) {
+            std::fclose(f);
+            msg = "a LAL1 file from before the model identity was recorded (version " + std::to_string(hdr[1]) + ", " + std::to_string(hdr[4]) +
+                  " experts, layers " + std::to_string(hdr[2]) + "): not loaded, the learner starts fresh";
+            return false;
+        }
+        std::fprintf(stderr, "strata: look-ahead learner: imported a legacy LAL1 file (version %u, no model identity; 512 experts x top-10); it is keyed to this model on the next save\n",
+                     (unsigned) hdr[1]);
+        msg = "legacy file imported (version " + std::to_string(hdr[1]) + "); ";
     }
-    if (fp_file != g_la_fp) {
-        std::fclose(f);
-        char a[24], b[24];
-        std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp_file);
-        std::snprintf(b, sizeof b, "%016llx", (unsigned long long) g_la_fp);
-        msg = std::string("a LAL1 file learned on another model (identity ") + a + ", this model " + b + "): not loaded, the learner starts fresh";
-        return false;
-    }
-    if ((int) hdr[2] != s.L || (int) hdr[3] != s.H || (int) hdr[4] != s.NE || (int) hdr[5] != s.K) {
-        std::fclose(f);
-        msg = "a LAL1 file for " + std::to_string(hdr[4]) + " experts, top-" + std::to_string(hdr[5]) + " (this model: " +
-              std::to_string(s.NE) + ", top-" + std::to_string(s.K) + "): not loaded";
-        return false;
-    }
+    const bool loop_file = hdr[1] == 4u || hdr[1] == 6u;
     bool ok = true;
     // the file's visits: a non-loop file has one per layer (pass 0); a loop file lists them.  Each file visit goes to this learner's visit of
     // the same layer and pass; a file visit this schedule does not have (-1) is read and dropped.  The file's (s,d) list has this
     // instance's dists (Nd per visit).
     std::vector<int> fv_layer, fv_pass;
-    if (hdr[1] == 6u) {
+    if (loop_file) {
         uint32_t nv = 0;
         ok = std::fread(&nv, sizeof nv, 1, f) == 1 && nv >= (uint32_t) s.L && nv <= (1u << 16);
         for (uint32_t v = 0; ok && v < nv; ++v) {
@@ -3737,7 +3753,7 @@ static bool la_load_inst(LaLearn& s, const char* path, std::string& msg) {
     } else {
         for (int l = 0; l < s.L; ++l) { fv_layer.push_back(l); fv_pass.push_back(0); }
     }
-    const int file_nd = s.Nd;
+    const int file_nd = hdr[1] >= 3u ? s.Nd : 2;   // versions 1 and 2 had dists 1 and 2 only
     const int n_fv = (int) fv_layer.size();
     const int n_file = file_nd * n_fv;
     std::vector<int> fv_cur((size_t) n_fv, -1);
