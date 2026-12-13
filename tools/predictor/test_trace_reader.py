@@ -155,6 +155,40 @@ def test_bad_magic_is_refused():
         raise AssertionError("bad magic was accepted")
 
 
+def write_rtr2_width(path, hidden, k):
+    """A trace of another model (the 35B's width and k): a request of 2 prompt tokens, one prefill row, the token record of a window of 2
+    tokens and that window's decode records (layer 0 carries the pairing)."""
+    def row(seed):
+        return ((np.arange(hidden, dtype=np.uint32) + seed * 1000) & 0xFFFF).astype(np.uint16)
+    with open(path, "wb") as f:
+        f.write(b"RTR2")
+        f.write(struct.pack("<IHHI", 1, 0xFFFE, 0, 2))
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFD, 3, 1, k, 0))
+        f.write(struct.pack("<ii", 1, 42) + row(4).tobytes() + np.arange(k, dtype=np.int16).tobytes())
+        f.write(struct.pack("<IHBB", 0, 0xFFFF, 2, 0) + np.array([7, 8], np.int32).tobytes())
+        f.write(struct.pack("<IHBB", 1, 0, 2, k))
+        for t in range(2):
+            f.write(row(10 + t).tobytes() + np.array([t * 3 + r for r in range(k)], np.int16).tobytes())
+
+
+def test_a_second_width_reads_with_its_width():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        W, K = 2048, 8
+        write_rtr2_width(p, W, K)
+        kinds = [r["kind"] for r in iter_records(p, hidden=W)]
+        assert kinds == ["request", "prefill", "tokens", "decode"], kinds
+        pf = [r for r in iter_records(p, hidden=W) if r["kind"] == "prefill"][0]
+        assert pf["x"].shape == (1, W) and pf["ids"].shape == (1, K) and pf["tok"].tolist() == [42], (pf["x"].shape, pf["ids"].shape)
+        dec = [r for r in iter_records(p, hidden=W) if r["kind"] == "decode"][0]
+        assert dec["x"].shape == (2, W) and dec["ids"].shape == (2, K) and (dec["x"][1] == ((np.arange(W) + 11000) & 0xFFFF)).all()
+        r = read_trace(p, hidden=W)
+        assert r["x"].shape == (2, W) and r["ids"].shape == (2, K) and r["tok"].tolist() == [7, 8] and r["tok_paired"] == 1
+        # the same file read at the default width parses the prefill row at 2560: the width is not in the file, the caller gives it
+        pfd = [x for x in iter_records(p) if x["kind"] == "prefill"]
+        assert pfd and pfd[0]["x"].shape == (1, H), [x["kind"] for x in iter_records(p)]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -10,8 +10,11 @@ RTR2 (engine with STRATA_ROUTER_TRACE_PREFILL=1): u32 'RTR2', then the same reco
            i32 pos (absolute position in the conversation) | i32 token id | u16[2560] bf16 router input | i16[k] ids (the router's own top-k)
 """
 import struct, sys
+from pathlib import Path
 import numpy as np
 
+# The default width (QFN's n_embd) for callers that pass no `hidden`.  The trace does not record its width: a caller that has the
+# model (its GGUF or its loaded router) passes n_embd, and the command line takes it from a GGUF given as its second argument.
 H = 2560
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
 
@@ -68,16 +71,16 @@ def iter_records(path, want_x=True, hidden=H):
             off += 8 + nt * dt.itemsize
 
 
-def read_trace(path, max_records=None, step_mod=1, want_x=True):
+def read_trace(path, max_records=None, step_mod=1, want_x=True, hidden=H):
     """Returns dict of arrays over TOKEN ROWS of the decode records: step, layer, pos (token index in its window), nt (window size), x (bf16 as uint16
-    [n, H]), ids int16 [n, k], tok int32 (the row's token id, -1 when the trace has no token records or the pairing failed); also tok_paired /
-    tok_mismatch (windows).  Prefill and request records are skipped (see iter_records).
+    [n, hidden]), ids int16 [n, k], tok int32 (the row's token id, -1 when the trace has no token records or the pairing failed); also tok_paired /
+    tok_mismatch (windows).  Prefill and request records are skipped (see iter_records).  `hidden` is the model's n_embd (see iter_records).
     want_x=False leaves x empty (the inputs are most of the file; tools that need only the routing skip them)."""
     steps, layers, pos, nts, xs, ids = [], [], [], [], [], []
     pending, step_tok = [], {}                      # token records not yet paired; step -> that window's token ids
     paired = mismatch = 0
     n_rec = 0
-    for r in iter_records(path, want_x=want_x):
+    for r in iter_records(path, want_x=want_x, hidden=hidden):
         if r["kind"] == "tokens":
             pending.append(r["tok"])
             continue
@@ -102,7 +105,7 @@ def read_trace(path, max_records=None, step_mod=1, want_x=True):
             break
     tok = np.array([int(step_tok[s][p]) if s in step_tok else -1 for s, p in zip(steps, pos)], np.int32)
     return dict(step=np.array(steps, np.uint32), layer=np.array(layers, np.uint16), pos=np.array(pos, np.uint8), nt=np.array(nts, np.uint8),
-                x=np.concatenate(xs) if xs else np.zeros((0, H), np.uint16), ids=np.concatenate(ids) if ids else np.zeros((0, 10), np.int16),
+                x=np.concatenate(xs) if xs else np.zeros((0, hidden), np.uint16), ids=np.concatenate(ids) if ids else np.zeros((0, 10), np.int16),
                 records=n_rec, tok=tok, tok_paired=paired, tok_mismatch=mismatch)
 
 
@@ -111,19 +114,28 @@ def bf16_to_f32(u):
 
 
 if __name__ == "__main__":
-    d = read_trace(sys.argv[1])
+    # usage: trace_reader.py TRACE [MODEL.gguf]: with the GGUF the width, layer count and k come from its metadata; without it, QFN's
+    shape = None
+    if len(sys.argv) > 2:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        import make_profile
+        shape = make_profile.model_shape(sys.argv[2])
+    hidden = shape["n_embd"] if shape else H
+    n_layer = shape["n_layer"] if shape else 48
+    n_used = shape["n_used"] if shape else 10
+    d = read_trace(sys.argv[1], hidden=hidden)
     print("records", d["records"], "token rows", len(d["layer"]), "| steps", len(set(d["step"].tolist())))
-    ls = np.bincount(d["layer"], minlength=48)
-    print("layers seen:", int((ls > 0).sum()), "of 48; rows per layer min/max", int(ls.min()), int(ls.max()))
+    ls = np.bincount(d["layer"], minlength=n_layer)
+    print("layers seen:", int((ls > 0).sum()), "of %d; rows per layer min/max" % n_layer, int(ls.min()), int(ls.max()))
     print("token records: %d windows paired, %d with a different row count" % (d["tok_paired"], d["tok_mismatch"]))
     print("window sizes:", {int(k): int(v) for k, v in zip(*np.unique(d["nt"], return_counts=True))})
     ids = d["ids"]
-    print("ids range", int(ids.min()), int(ids.max()), "| distinct per row (10 expected):", int(np.mean([len(set(r.tolist())) for r in ids[:2000]])))
+    print("ids range", int(ids.min()), int(ids.max()), "| distinct per row (%d expected):" % n_used, int(np.mean([len(set(r.tolist())) for r in ids[:2000]])))
     x = bf16_to_f32(d["x"][:2000])
     print("x finite:", bool(np.isfinite(x).all()), "| mean |x| %.3f, max |x| %.1f" % (np.abs(x).mean(), np.abs(x).max()))
     kinds = {}
     prefill_rows = {}
-    for r in iter_records(sys.argv[1], want_x=False):
+    for r in iter_records(sys.argv[1], want_x=False, hidden=hidden):
         kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
         if r["kind"] == "prefill":
             prefill_rows[r["request"]] = prefill_rows.get(r["request"], 0) + r["n_tok"]

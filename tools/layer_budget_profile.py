@@ -14,10 +14,13 @@ for ANY N near the measured one (the cache size varies with the free VRAM) and e
 """
 import argparse
 import struct
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_profile as mp  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
-N_LAYER, N_EXPERT = 48, 512
 MAGIC = b"STRP"
 
 
@@ -64,13 +67,17 @@ def main():
     ap.add_argument("--floor", type=float, default=10.0)
     ap.add_argument("--cap", type=float, default=2.0, help="cap as a multiple of the equal share (13.24: about 2x)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--gguf", help="the model's GGUF (any shard): its metadata gives the layer and expert counts (default: from --base's header)")
     a = ap.parse_args()
+    nl, ne = mp.resolve_shape(a.gguf, a.base)
     unmet, resident = last_layervec(a.log) if a.log else ([int(x) for x in a.unmet.split()], [int(x) for x in a.resident.split()])
-    if len(unmet) != N_LAYER or len(resident) != N_LAYER:
-        raise SystemExit("48 values per layer are needed")
+    if len(unmet) != nl or len(resident) != nl:
+        raise SystemExit(f"{nl} values per layer are needed")
     hdr, pairs = read_profile(a.base)
+    if (hdr[1], hdr[2]) != (nl, ne):
+        raise SystemExit(f"{a.base}: {hdr[1]}x{hdr[2]}, not the model's {nl}x{ne}")
     w = budgets(unmet, resident, a.beta, a.floor, a.cap)
-    place, seen = {}, [0] * N_LAYER
+    place, seen = {}, [0] * nl
     for l, e in pairs:                         # j: the pair's place in its own layer's base order
         place[(l, e)] = seen[l]
         seen[l] += 1
@@ -78,12 +85,12 @@ def main():
     blob = MAGIC + struct.pack("<5I", *hdr) + b"".join(struct.pack("<HH", l, e) for l, e in ranked)
     Path(a.out).write_bytes(blob)
     n = sum(resident)
-    new = [0] * N_LAYER
+    new = [0] * nl
     for l, e in ranked[:n]:
         new[l] += 1
     print(f"N = {n}; budgets per layer (old -> new), beta {a.beta}:")
-    print("  " + " ".join(f"L{l}:{resident[l]}->{new[l]}" for l in range(N_LAYER) if abs(new[l] - resident[l]) >= 3))
-    print(f"  min/median/max old {min(resident)}/{sorted(resident)[24]}/{max(resident)}, new {min(new)}/{sorted(new)[24]}/{max(new)}; wrote {a.out}")
+    print("  " + " ".join(f"L{l}:{resident[l]}->{new[l]}" for l in range(nl) if abs(new[l] - resident[l]) >= 3))
+    print(f"  min/median/max old {min(resident)}/{sorted(resident)[nl // 2]}/{max(resident)}, new {min(new)}/{sorted(new)[nl // 2]}/{max(new)}; wrote {a.out}")
 
 
 if __name__ == "__main__":
