@@ -29,6 +29,24 @@ in: the alignment numbers of step M1 (running).
 Rule that follows (owner, 14 Dec): **every item is searched in the tree before it is proposed**; an agent's brief names
 the existing thing first and only the "truly missing" column is work.
 
+## 0b. "Mostly there" is not "good": what is weak in the existing pieces (owner, 14 Dec)
+
+Existing is the starting point, not the standard. Each weakness below is work on the existing piece (same file, same
+switch, same saved format), never a parallel mechanism. Order = how much Phase 2 depends on it.
+
+| # | Existing piece | What is not ideal | Fix on the piece itself | Step |
+| --- | --- | --- | --- | --- |
+| W1 | Harm learners (budget search, mask learner, pair fit) | all three learn only through the flip re-check, which costs 10-15% of decode, so in serving they are off: today nothing measures real harm | feed them from windows that cost nothing: the shadow queue's idle-time evaluation (exists for the pair fit) extended to the mask learner's harm, and recorded windows replayed while idle | M7 |
+| W2 | Live layer thresholds | the total is solved exactly, but what is allocated is a proxy (the weakest picks' router weight), not the measured cost | the measured table (M3) as the shape, kept fresh by the idle job that already exists | M3 |
+| W3 | The fixed 5% mask in the Qwen4 serving config | it masks "the least-used" experts of a profile that is the empty one, so the masked 12 per layer are not chosen by use (to verify: which experts it masks) | seed the mask from the learned scores (`profile-learned.bin.scores`), or switch it off until W1 gives it harm | before M7 |
+| W4 | Stand-in budget | fixed at the last learned value (0.100); the search that set it is off for the same reason as W1 | as W1 | M7 |
+| W5 | Tools locked to QFN sizes (`subfit_fit.cpp`, `make_profile*.py`, `layer_budget_profile.py`, `trace_reader.py`'s default width) | they do not run on the 35B at all | sizes from the file header or the GGUF, as `layer_table.py` now does | with the step that needs each |
+| W6 | The per-pick rule | two outcomes only (stand-in or exact); the early margin is computed in the kernel and thrown away | the third outcome and a filled margin array are M6 itself | M6 |
+| W7 | Kept-answer record | written only when the same prompt is re-sent; the web page's regenerate button tells the server nothing | the page sends keep / replace with the regenerate request (`add_preference` exists, has no caller) | after M8 |
+| W8 | The sample log | capped at 300 MiB, one file, stand-in samples only where a re-check cut a window | probe samples (tag 2) need no re-check: raise their share; rotate the file instead of stopping | M7 |
+
+A weakness found while working on any step is added here first, then fixed.
+
 ---
 
 ## 0. Rules every agent follows
