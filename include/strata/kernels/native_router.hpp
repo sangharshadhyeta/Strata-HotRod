@@ -75,6 +75,11 @@ void native_router_gemv_topk_fused(const float* x, int64_t ldx, const uint16_t* 
 /// `margin` the largest score gap a replacement may have (1e30 = any); `edge` >= 0 makes the floor fractional: the rank below the
 /// floor is replaced too, but only by a substitute within `edge` logits of it; -1 = off. (SPEC 17's per-part floors, with a
 /// thinking / fence tracker, were built, measured and REMOVED: no gain from a higher code floor, see SPEC 17 and 18.1.)
+/// The stand-ins' weight limit when STRATA_ROUTE_WMAX is unset (13 Dec, the About page's default): a pick of the stand-in ranks
+/// takes a stand-in only below this router weight; 0 (STRATA_ROUTE_WMAX=0) = no weight limit, the rank rule alone. 0.099 is
+/// Qwen3.8's own rank-3 mean weight; measured: Qwen4 on a 16 GB / 8 GB PC 0 of 26 answers wrong (5 of 26 with no limit),
+/// Qwen3.8 0 of 26 at the same speed. One value for every model: decode (verify.cpp) and the prompt path (prefill.cpp) read it.
+inline constexpr float kStandinWmaxDefault = 0.099f;
 struct RouteCfg {
     int32_t lo;
     int32_t hi;

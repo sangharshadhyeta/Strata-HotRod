@@ -74,8 +74,9 @@ ROWS = [
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
     ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", 0.099,
-     "Replace a pick only when its router weight is below this; 0 = by rank only. 0.099 (set with the stand-ins): no wrong "
-     "answers in 26 for Qwen4 on a 16 GB / 8 GB PC (5 of 26 without it) or for Qwen3.8, at the same speed.", num()),
+     "Replace a pick only when its router weight is below this; 0 = no weight limit (the rank rule alone). The default 0.099, "
+     "one value for every model: no wrong answers in 26 for Qwen4 on a 16 GB / 8 GB PC (5 of 26 with no limit) or for Qwen3.8, "
+     "at the same speed.", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
     ("STRATA_SWAP2_MAX", "Second swaps", "number", 2.0, "Extra expert swaps per layer and step; 0 turns them off.", num(0, True)),

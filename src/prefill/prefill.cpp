@@ -2,6 +2,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/verify.hpp"   // loop_visit_policy (E10): the pick policy of a visit, the table the decode path reads too
+#include "strata/kernels/native_router.hpp"   // kStandinWmaxDefault: the stand-ins' weight limit, the same default as decode's
 #include "strata/core/loop_own_learn.hpp"   // skip_verdict, held_index, kZ90 (the pass choice of the prompt read: its own learner over the same rules)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -3269,7 +3270,7 @@ struct PrefillStandin {
     bool on = false;
     float margin = 0.0f, edge = -1.0f, budget = 0.0f;   // budget: STRATA_ROUTE_BUDGET (ranks below lo; 0 = off)
     float budget_tail = 0.0f;   // STRATA_ROUTE_BUDGET_TAIL (ranks at or above lo; 0 = off)
-    float wmax = 0.0f;          // STRATA_ROUTE_WMAX (decode's weight floor: a pick at or above it stays exact; 0 = off)
+    float wmax = strata::kernels::kStandinWmaxDefault;   // STRATA_ROUTE_WMAX (decode's weight floor: a pick at or above it stays exact; 0 = no limit)
     int lo = 6, hi = 9;
     int64_t n_expert = 0;
     int64_t picks = 0, reads_saved = 0;   // the run's totals: picks replaced; distinct (layer, expert) reads avoided
