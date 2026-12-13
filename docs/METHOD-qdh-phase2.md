@@ -49,6 +49,28 @@ Every row passing = the pipeline works, even if the hybrid changes no answer on 
 Rule that follows (owner, 14 Dec): **every item is searched in the tree before it is proposed**; an agent's brief names
 the existing thing first and only the "truly missing" column is work.
 
+## 0c. The stand-in machinery is the framework (owner, 14 Dec)
+
+The stand-ins and the tools around them are not a speed trick for one model: they are a general way to *serve a pick by
+something other than the expert the router asked for*, at a measured price. Each part answers a question that every
+later idea asks again, so Phase 2 is written as new uses of these parts, not as a mechanism beside them.
+
+| Part (exists) | The general question it answers | Repurposed in Phase 2 as |
+| --- | --- | --- |
+| Candidate search in `route_resident_warp` | what else could serve this pick? | the donor expert is one more kind of candidate |
+| weight x gap against a budget | is the substitute cheap enough in risk for this pick? | the same score read the other way: where the risk is high, spend on the donor (M6) |
+| Rank window, weight limit, edge | which picks may never be touched? | the same guards bound where the donor may act |
+| Pair fit `c*y + B*A*x` with a held-out gate | how do I correct one expert's output toward another's? | the map between a host expert and a donor expert (two widths: the new part) |
+| Sample log, shadow queue | what did the true expert say on this input? | the training rows for the maps and the gain (M7) |
+| Mask learner (harm per exposure) | which experts cost least to lose? | the same table with a gain column: which donors are worth having |
+| Layer thresholds, layer table, slot share | where is the budget best spent across layers? | which layers may call the donor at all |
+| Budget search with flip veto and brake | how far can I go before answers change? | the dial for the donor's weight `g` |
+| Profile, promotion, read-ahead | what should be resident before it is asked for? | the donor experts that should be in memory |
+
+Consequence for the code: the donor row of M4/M5 is a **new outcome of the stand-in rule**, recorded where stand-ins are
+recorded (the per-row replaced-pick list, the sample taps, the counters), so every learner above sees it without a
+second set of learners. The same parts are what a later host (Air) and any other source of substitutes will reuse.
+
 ## 0b. "Mostly there" is not "good": what is weak in the existing pieces (owner, 14 Dec)
 
 Existing is the starting point, not the standard. Each weakness below is work on the existing piece (same file, same
