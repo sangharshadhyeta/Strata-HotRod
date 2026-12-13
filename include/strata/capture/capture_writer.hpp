@@ -1,0 +1,37 @@
+// capture_writer.hpp - the engine's side of the capture ring on disk (docs/SPEC-capture.md "Storage").  One writer thread takes
+// packed records from a bounded queue and appends them to segment files in the capture folder, the same folder serve/capture.py
+// writes its own segments into.  The engine's files are named eng-<pid 8 digits>-<seq 8 digits>.part while written and
+// .cap when closed; serve/capture.py and serve/capture_read.py read both kinds.
+//
+// The request path (the engine's window loop) only calls writer_push and router_drain; neither waits on the disk.  A full queue
+// drops the record and counts it.
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace strata::capture {
+
+struct WriterConfig {
+    std::string dir;                  ///< the capture folder (created owner-only)
+    std::string fingerprint;          ///< the engine's fingerprint (the server passes it: STRATA_CAPTURE_FP); json_safe
+    std::string model;                ///< the model's name for the header; json_safe
+    double gib = 4.0;                 ///< the ring's limit: at most this many GiB, and never more than 1/16 of the drive's free space
+};
+
+/// Starts the writer thread.  False (msg says why) for a folder it cannot make or a config it refuses.  Idempotent.
+bool writer_start(const WriterConfig& cfg, std::string& msg);
+/// Appends one packed record.  Never blocks: when the queue is full the record is dropped and counted.
+void writer_push(std::vector<uint8_t>&& record);
+uint64_t writer_written_bytes();
+uint64_t writer_dropped_records();
+/// Host, between windows: takes every sample the device ring holds and queues it as a D record.  Returns the count.  No CUDA call
+/// from here (the ring is mapped host memory).
+int router_drain();
+/// The engine's capture folder, fingerprint and limits from the environment (STRATA_CAPTURE_DIR, STRATA_CAPTURE_FP, STRATA_CAPTURE_GIB);
+/// the folder defaults to /mnt/nvme/strata-data/capture (serve/capture.py's DEFAULT_DIR).
+WriterConfig writer_config_from_env();
+/// STRATA_CAPTURE_ROUTER_EVERY: the router samples' decode interval (SPEC-capture section D, default 64); unset, unreadable or below 1: the default.
+int router_every_from_env();
+
+}  // namespace strata::capture

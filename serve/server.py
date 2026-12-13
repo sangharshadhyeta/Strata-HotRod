@@ -3555,6 +3555,12 @@ def child_env(cfg: dict) -> dict:
             env.pop(str(k), None)
             continue
         env[str(k)] = str(v)
+    cap_cfg = capture_mod.settings(cfg, env)         # the capture record on (STRATA_CAPTURE=1 or "capture": true): the engine's D records
+    if cap_cfg is not None:                          # go to the same ring folder, under this build's fingerprint (src/core/capture_writer.cpp)
+        env["STRATA_CAPTURE"] = "1"
+        env["STRATA_CAPTURE_DIR"] = cap_cfg["dir"]
+        env["STRATA_CAPTURE_GIB"] = f"{cap_cfg['gib']:g}"
+        env["STRATA_CAPTURE_FP"] = prompt_cache_fingerprint(cfg)
     env.setdefault("STRATA_RESIDENCY_FILE", RESIDENCY_FILE)   # the engine's expert map for the Monitor (residency_view)
     env.setdefault("STRATA_TIMELINE_FILE", TIMELINE_FILE)     # the Monitor's decode timeline (timeline_view), off until switched on
     env.setdefault("STRATA_TIMELINE_CTL", TIMELINE_CTL)

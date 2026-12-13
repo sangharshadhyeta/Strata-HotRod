@@ -24,10 +24,10 @@ import time
 import uuid
 
 try:
-    from .capture_format import encode_header, encode_record
+    from .capture_format import encode_header, encode_record, is_segment_name, segment_seq
     from .prompt_cache import conversation_len
 except ImportError:          # imported as a top-level module (serve/ on sys.path, as server.py does)
-    from capture_format import encode_header, encode_record
+    from capture_format import encode_header, encode_record, is_segment_name, segment_seq
     from prompt_cache import conversation_len
 
 DEFAULT_DIR = "/mnt/nvme/strata-data/capture"
@@ -36,7 +36,7 @@ DEFAULT_AGE_D = 14.0         # capture_max_age_d: a segment not written for long
 QUEUE_MAX = 256              # records waiting for the writer; a full queue drops the next one
 MIN_SEG = 64 << 10           # a segment is an eighth of the ring, between these bounds
 MAX_SEG = 64 << 20
-SEG_PREFIX, SEG_SUFFIX = "seg-", ".cap"
+SEG_PREFIX, SEG_SUFFIX = "seg-", ".cap"   # this writer's segments (the engine's are eng-<pid>-<seq>.cap)
 ENGINE_KINDS = ("C", "D", "E")
 CONVS_KEPT = 64              # regenerate tracking: conversations kept in memory, and answers kept per conversation
 ANSWERS_KEPT = 16
@@ -166,28 +166,26 @@ class Capture:
         except OSError:
             pass
         segs = self._segments()
-        self._seq = (segs[-1][0] + 1) if segs else 1
+        self._seq = (max(s[0] for s in segs) + 1) if segs else 1
         self._trim(reserve=0)                   # the age and size rules on what is already here
         if start:
             self.start()
 
     # ---- the ring on disk
     def _segments(self) -> list[tuple[int, str, int, float]]:
-        """(seq, path, bytes, mtime) of every segment file in the folder, oldest first."""
+        """(seq, path, bytes, mtime) of every closed segment file in the folder (this writer's and the engine's), oldest first by
+        mtime: the engine's files carry its own counter, so the name's order is not the time order."""
         out = []
         for name in os.listdir(self.dir):
-            if not (name.startswith(SEG_PREFIX) and name.endswith(SEG_SUFFIX)):
-                continue
-            digits = name[len(SEG_PREFIX):-len(SEG_SUFFIX)]
-            if not digits.isdigit():
+            if not is_segment_name(name):
                 continue
             path = os.path.join(self.dir, name)
             try:
                 st = os.stat(path)
             except OSError:
                 continue
-            out.append((int(digits), path, st.st_size, st.st_mtime))
-        return sorted(out)
+            out.append((segment_seq(name), path, st.st_size, st.st_mtime))
+        return sorted(out, key=lambda s: (s[3], s[1]))
 
     def _cap(self) -> int:
         """The ring's size limit now: capture_gib, and never more than an sixteenth of the drive's free space."""

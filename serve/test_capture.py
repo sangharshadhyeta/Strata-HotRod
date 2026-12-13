@@ -17,7 +17,7 @@ from unittest import mock
 
 from serve import capture as cap
 from serve import capture_read
-from serve.capture_format import encode_header, encode_record
+from serve.capture_format import encode_header, encode_record, is_segment_name
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -101,6 +101,55 @@ class RoundTrip(TempFolder):
         with self.assertRaises(ValueError):
             c.add_engine_record("A", {}, {})
         c.close()
+
+
+# A D record packed by the engine's C++ packer (include/strata/capture/record_pack.hpp), from tools/capture/capture_pack_test.cpp:
+# req "e1-2", t 1000.5, ord 64, layer 3, ids 511 - 3i, logits 0.5i - 3 (i = 0..31).  Pinned here so the reader is checked against the
+# engine's bytes, not against this file's own encoder.
+GOLDEN_D_HEX = (
+    "61010000507365b7045c0000007b22726571223a2265312d32222c2274223a313030302e3530302c226f7264223a36342c226c61796572223a332c22617272"
+    "617973223a5b5b22696473222c226934222c33325d2c5b226c6f67697473222c226634222c33325d5d7dff010000fc010000f9010000f6010000f3010000f0"
+    "010000ed010000ea010000e7010000e4010000e1010000de010000db010000d8010000d5010000d2010000cf010000cc010000c9010000c6010000c3010000"
+    "c0010000bd010000ba010000b7010000b4010000b1010000ae010000ab010000a8010000a5010000a2010000000040c0000020c0000000c00000c0bf000080"
+    "bf000000bf000000000000003f0000803f0000c03f0000004000002040000040400000604000008040000090400000a0400000b0400000c0400000d0400000e0"
+    "400000f04000000041000008410000104100001841000020410000284100003041000038410000404100004841")
+
+
+class EngineRouterRecords(TempFolder):
+    """The engine's D records (SPEC-capture section D) as the reader sees them, and the engine's files in the shared ring."""
+
+    def test_golden_d_record_from_the_engine_packer_reads_back(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, "eng-00000001-00000001.cap")
+        with open(path, "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(bytes.fromhex(GOLDEN_D_HEX))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        meta = recs[0]["meta"]
+        self.assertEqual((meta["req"], meta["t"], meta["ord"], meta["layer"]), ("e1-2", 1000.5, 64, 3))
+        self.assertEqual(recs[0]["arrays"]["ids"].tolist(), [511 - 3 * i for i in range(32)])
+        self.assertEqual(recs[0]["arrays"]["logits"].tolist(), [0.5 * i - 3.0 for i in range(32)])
+
+    def test_the_engine_packed_arrays_re_encode_to_the_same_bytes(self):
+        body = bytes.fromhex(GOLDEN_D_HEX)[8:]
+        self.assertEqual(body[0], 4)                                # kind D
+        jlen = int.from_bytes(body[1:5], "little")
+        meta = json.loads(body[5:5 + jlen])
+        raw = body[5 + jlen:]                                       # 32 ids then 32 logits, raw
+        self.assertEqual(len(raw), 256)
+        rebuilt = encode_record("D", {k: v for k, v in meta.items() if k != "arrays"},
+                                {"ids": ("i4", array.array("i", raw[:128])), "logits": ("f4", array.array("f", raw[128:]))})
+        rbody = rebuilt[8:]
+        rj = int.from_bytes(rbody[1:5], "little")
+        self.assertEqual(rbody[5 + rj:], raw)                       # the arrays, byte for byte
+        self.assertEqual(json.loads(rbody[5:5 + rj])["arrays"], [["ids", "i4", 32], ["logits", "f4", 32]])
+
+    def test_engine_names_are_ring_members_and_other_names_are_not(self):
+        for good in ("seg-00000001.cap", "eng-00000001-00000002.cap", "eng-12345678-00000003.cap"):
+            self.assertTrue(is_segment_name(good), good)
+        for bad in ("eng-1-2.part", "eng-x-2.cap", "eng-1.cap", "seg-x.cap", "other-1.cap", "seg-1.part", "eng-1-2-3.cap"):
+            self.assertFalse(is_segment_name(bad), bad)
 
 
 class Ring(TempFolder):

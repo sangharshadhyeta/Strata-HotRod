@@ -24,6 +24,8 @@
 #include "strata/core/paired_test.hpp"
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
+#include "strata/kernels/capture_router.hpp"   // SPEC-capture section D: the router samples (STRATA_CAPTURE=1)
+#include "strata/capture/capture_writer.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -3459,6 +3461,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         std::fprintf(stderr, "strata verify: STRATA_LA_LEARN: %s%s\n", ok ? "on, " : "NOT on: ", lm.c_str());
         if (ok && strata::kernels::loop_adapter().loaded()) la_loop_set_pairs(g.n_layers, g.qsa_interval);   // --loop-adapter: each visit learns its next step
     }
+    // SPEC-capture section D (STRATA_CAPTURE=1): the router samples' writer and mapped ring, allocated before any graph capture.  Off:
+    // nothing here runs, and the windows' graphs carry no capture node (cap_win is false).
+    if (strata::kernels::capture_router_env_on()) {
+        std::string wmsg, cmsg;
+        const bool ok = strata::capture::writer_start(strata::capture::writer_config_from_env(), wmsg) &&
+                        strata::kernels::capture_router_alloc((int) g.n_expert, strata::capture::router_every_from_env(), cmsg);
+        std::fprintf(stderr, "strata verify: STRATA_CAPTURE router samples (every %d decode rows): %s%s\n",
+                     strata::capture::router_every_from_env(), ok ? "on" : "NOT on: ", ok ? "" : (wmsg + cmsg).c_str());
+    }
     // STRATA_LA_TAIL_READ=1: its stand-in counter (the same rule: allocated before any graph capture)
     if (strata::core::la_tail_read_level() != 0 && strata::kernels::route_pred_active())
         strata::kernels::route_pred_tail_read_alloc();
@@ -4424,6 +4435,8 @@ void Verifier::la_learn_before_launch(int T) {
             std::fill(b->snap.begin(), b->snap.end(), 0.0);
         }
     }
+    // SPEC-capture section D: the device ring's samples so far go to the writer (host only, between windows: no CUDA call here)
+    if (strata::kernels::capture_router_active()) strata::capture::router_drain();
     if (la_learn_env_on()) strata::kernels::la_learn_pre_launch(cs_);
     // STRATA_LA_LEARN_NEXT=2: the learning window's input copy and published slot (its word, on cs; no-op otherwise)
     if (la_learn_env_on() && T >= 0 && T < 9 && la_win_[T]) strata::kernels::la_learn_pipe_window(cs_);
@@ -4601,6 +4614,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // the launches of this window size run the batch after them (a --batch-mtp capture of the same size must not clear the flag
     // of the single-request graph, whose learner nodes would then run without their training batch: 24 Oct review)
     if (T >= 0 && T < 9 && !batch_rec_) la_win_[T] = la_learn_win;
+    // SPEC-capture section D: this window carries the router-sample nodes (one per layer, and the window end) only when the capture is on,
+    // for a single-request decode window of up to 8 rows over every layer (the same shape rule as the learner's window)
+    const bool cap_win = strata::kernels::capture_router_active() && G == 1 && !batch_rec_ && T >= 1 && T <= 8 && lb_ == 0 &&
+                         le_ == g.n_layers;
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     // (E13, --loop-adapter) step i's residual write stays pending for its successor's cross-pass mixer, which folds it (the fused write
@@ -5727,6 +5744,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        // SPEC-capture section D: this layer's router top-32 of the group's rows, pass 0 only (a loop pass re-routes the same rows).  The
+        // logits are the router's own output on cs, so the sample is ordered after the router and before the next layer overwrites them.
+        if (cap_win && pass == 0) {
+            try {
+                strata::kernels::capture_router_sample((int) l, logits_ + tb * NE, (int) n, (int) tb, (int) NE, cs);
+            } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }
+        }
         // STRATA_LOOP_SKIP=measure: the router's top-1 minus top-2 weight of each row of this group, at the core's last layer on pass 1 (the
         // router's own output, before any mask or stand-in).  Kind 3 of the per-row buffer, q 0; one row per token.
         if (lp_row_ != nullptr && loop_on && pass == 0 && l == loop_adapter().core_end - 1)
@@ -6516,6 +6540,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     if (la_stream_used) {
         cudaEventRecord(ev_la_done_, la_cs_);
         cudaStreamWaitEvent(cs, ev_la_done_, 0);
+    }
+    // SPEC-capture section D: the window's decode ordinal advances by its rows, after the last layer's samples
+    if (cap_win) {
+        try {
+            strata::kernels::capture_router_window_end((int) T, cs);
+        } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }
     }
     // STRATA_LA_LEARN: the window's decisions (the leader, the freeze, a reset) are device code, after the last layer's training
     if (la_learn_win) {

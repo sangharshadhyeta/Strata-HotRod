@@ -27,6 +27,26 @@ _REC = struct.Struct("<II")
 _U32 = struct.Struct("<I")
 
 
+def is_segment_name(name: str) -> bool:
+    """A closed segment of the ring: seg-<digits>.cap (serve/capture.py) or eng-<pid digits>-<seq digits>.cap (the engine's
+    writer, src/core/capture_writer.cpp).  No regex: the name is split and its parts are checked."""
+    if not name.endswith(".cap"):
+        return False
+    stem = name[:-4]
+    if stem.startswith("seg-"):
+        return stem[4:].isdigit()
+    if stem.startswith("eng-"):
+        parts = stem[4:].split("-")
+        return len(parts) == 2 and all(p.isdigit() for p in parts)
+    return False
+
+
+def segment_seq(name: str) -> int:
+    """The sequence number in a segment's name (the engine's own counter for its eng- files)."""
+    stem = name[:-4]
+    return int(stem[4:]) if stem.startswith("seg-") else int(stem[4:].split("-")[1])
+
+
 def encode_header(fingerprint: str, model: str, seq: int, created: float) -> bytes:
     body = json.dumps({"format": VERSION, "fingerprint": fingerprint, "model": model, "seq": seq,
                        "created": created}, separators=(",", ":")).encode("utf-8")
