@@ -1768,11 +1768,12 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
 }
-// The learned profile (profile-learned.bin) is taken when it exists and has the shipped one's dims, unless the restart that drops it is in
-// force (STRATA_PROFILE_DROPPED, set by the identity check at the model's identity).  g_learned_profile_taken: the file in use is the learned one.
+// The learned profile (profile-learned.bin) is taken when it exists and has the shipped one's dims.  g_learned_profile_taken: the file in use is
+// the learned one (its identity is checked at the model's identity).  g_profile_stale: that file was another model's and was set aside; this
+// process then writes no profile.
 static bool g_learned_profile_taken = false;
+static bool g_profile_stale = false;
 static bool learned_profile_usable(const std::filesystem::path& learned, const std::filesystem::path& shipped, std::error_code& pec) {
-    if (std::getenv("STRATA_PROFILE_DROPPED") != nullptr) return false;
     if (!std::filesystem::exists(learned, pec) || !profile_dims_match(learned, shipped)) return false;
     g_learned_profile_taken = true;
     return true;
@@ -8392,28 +8393,31 @@ int main(int argc, char** argv) {
         }
     }
     // The learned profile in use (taken before the model's files were opened, so it is checked here, at the identity): its <profile>.key sidecar
-    // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the process starts again
-    // without the learned profile (STRATA_PROFILE_DROPPED), which rebuilds the ranking from the shipped one; one line says so.
+    // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the file and its key are
+    // set aside as <profile>.stale-<their identity> (nothing is deleted); this start keeps the experts it already placed, writes nothing, and the
+    // next start uses the shipped profile and writes a fresh keyed file.
     if (g_learned_profile_taken && model_fp) {
-        std::string key_text;
-        if (std::ifstream kf(o.expert_profile + ".key"); kf) {
+        std::ifstream kf(o.expert_profile + ".key");
+        if (kf) {
             std::stringstream ks;
             ks << kf.rdbuf();
-            key_text = ks.str();
+            const std::string key_text = ks.str();
             if (key_text != strata::core::learned_key_line("profile-learned 1")) {
-                std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (its key differs): restarting without it, the ranking is rebuilt\n",
-                             o.expert_profile.c_str());
-                std::fflush(nullptr);
-#if !defined(_WIN32)
-                setenv("STRATA_PROFILE_DROPPED", "1", 1);
-                std::vector<char*> cav;
-                for (auto& s : g_start_argv) cav.push_back(const_cast<char*>(s.c_str()));
-                cav.push_back(nullptr);
-                if (!cav.empty()) execv("/proc/self/exe", cav.data());
-                std::fprintf(stderr, "strata generate: the restart could not be started (exec failed): the learned profile is kept\n");
-#else
-                std::fprintf(stderr, "strata generate: restart the engine to rebuild the ranking, or delete %s\n", o.expert_profile.c_str());
-#endif
+                // the other model's identity hex: the fourth word of its key line ("profile-learned 1 fingerprint <hex> ...")
+                std::istringstream kl(key_text);
+                std::string w0, w1, w2, hex = "unknown";
+                kl >> w0 >> w1 >> w2 >> hex;
+                const std::string stale = o.expert_profile + ".stale-" + hex;
+                std::error_code rec;
+                std::filesystem::rename(o.expert_profile, stale, rec);
+                if (!rec) std::filesystem::rename(o.expert_profile + ".key", stale + ".key", rec);
+                g_profile_stale = true;   // no write from this process either way: the file it would replace is another model's
+                if (rec)
+                    std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (identity %s) and could not be set aside (%s): this start keeps the experts it placed and writes no profile\n",
+                                 o.expert_profile.c_str(), hex.c_str(), rec.message().c_str());
+                else
+                    std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (identity %s): set aside as %s; this start keeps the experts it placed and writes no profile, the next start uses the shipped profile\n",
+                                 o.expert_profile.c_str(), hex.c_str(), stale.c_str());
             }
         }
     }
@@ -13576,7 +13580,9 @@ int main(int argc, char** argv) {
                 ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, wanted.empty() ? heat : wanted,
                                                             profile_loaded);
             }
-            if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
+            if (g_profile_stale) {   // this start's learned profile was another model's and was set aside: this process writes nothing (the next start's writes are keyed)
+                e = "the learned profile of another model was set aside at this start";
+            } else if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
                 std::fprintf(stderr, "strata serve: expert profile saved to %s (%s%s)\n", o.expert_profile_save.c_str(),
                              why, fade_slow > 0 ? (", " + std::to_string((long long) faded_tokens) + " tokens added to the scores").c_str() : "");
             else
