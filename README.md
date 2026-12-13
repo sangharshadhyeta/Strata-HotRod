@@ -102,8 +102,8 @@ this fork's own. Works at 512, 384, 257, 130 and 96 experts per layer.
 
 | Switch | Choices | Meaning |
 |---|---|---|
-| **Loop passes** | Off, 2 | Off: one pass, adapter not loaded |
-| **Pass 2 new picks** | normal, standin | experts only pass 2 picks: computed, or a stand-in |
+| **Loop passes** | Off, 2-8 | Off (1): one pass, adapter not loaded |
+| **Pass 2 new picks** | normal, standin, none | experts only pass 2 picks: computed, a stand-in, or none (pass 2 takes pass 1's experts) |
 | **Pass 1 picks in pass 2** | standin, all | pass-1 results reused, or every pick recomputed |
 
 Measured on one RTX 3060 (UD-Q4_K_XL): a decode window takes about 130 ms with the loop off, 168 ms on. We claim no quality gain.
@@ -250,7 +250,7 @@ and every answer we read was correct either way.
 
 <div align="justify">
 
-**A look-ahead that learns.** Experts 1, 2 and 4 layers ahead are guessed on the card and read from the SSD before they are needed: the router's score plus a correction learned live from real routing, falling back to the plain router if it does worse. A trained one for Qwen3.8 IQ3_S (5.1 MB) guessed **89 / 81 / 74%** of the needed experts 1 / 2 / 4 layers ahead, against **78 / 64 / 56%** for the plain router. Otherwise it starts empty and trains during calibration. Fetch it with `HOTROD_PREDICTOR_DOWNLOAD=1 ./setup.sh`; `STRATA_LA_LEARN=0` turns it off.
+**A look-ahead that learns.** Experts 1, 2 and 4 layers ahead are guessed on the card and read from the SSD before they are needed: the router's score plus a correction learned live from real routing, falling back to the plain router if it does worse. A trained one for Qwen3.8 IQ3_S (about 4 MB) guessed **89 / 81 / 74%** of the needed experts 1 / 2 / 4 layers ahead, against **78 / 64 / 56%** for the plain router. Otherwise it starts empty and trains during calibration. Fetch it with `HOTROD_PREDICTOR_DOWNLOAD=1 ./setup.sh`; `STRATA_LA_LEARN=0` turns it off.
 
 </div>
 
@@ -387,9 +387,9 @@ not yet safe - do not turn it on). DeepSeek's limit on this PC is the NVMe at ab
 <div align="justify">
 
 You need a recent NVIDIA driver, the CUDA 13 toolkit, gcc-toolset-13 (Rocky Linux 9; other distributions are untested),
-**Python 3.10 or newer with venv** and free disk on an NVMe: setup refuses to start below **about 137 GB free** for IQ3_S on a PC whose
+**Python 3.10 or newer with venv** and free disk on an NVMe: setup refuses to start below **about 137-144 GB free** for IQ3_S on a PC whose
 RAM cannot hold the experts (its low-RAM mode, like this 31 GB PC): the 84 GB download, a 50 GB copy of the experts it writes for that mode,
-and room for the MTP layer (setup.py's check, `need = to_fetch + MTP + arena`). Rocky / Alma / RHEL 9 ship `python3` as 3.9, which is
+room for the MTP layer and, with pictures on, the vision files (setup.py's check, `need = to_fetch + MTP + vision + arena`; about 144 GB for a fresh install with pictures). Rocky / Alma / RHEL 9 ship `python3` as 3.9, which is
 too old: install `sudo dnf install -y python3.12 python3.12-pip` first (`setup.sh` looks for `python3.13` down to
 `python3.10` by name, then `python3`). The CUDA 13 toolkit and the NVIDIA driver are not installed for you.
 
@@ -414,7 +414,7 @@ scl enable gcc-toolset-13 -- ./setup.sh --model IQ3_S --context 131072 --build -
 - `--build` compiles this fork's engine; without it setup downloads upstream's, which lacks these changes. The compiled
   engine was checked against the one measured here: the same speed.
 - For Qwen3.8 IQ3_S setup does not download the learned look-ahead by default: it starts empty on your PC, trains during the calibration and keeps learning. To start from the published one, run setup with
-  `HOTROD_PREDICTOR_DOWNLOAD=1` (5.1 MB, SHA-256 checked, into `data/`; kept if the file is already there). It is the
+  `HOTROD_PREDICTOR_DOWNLOAD=1` (about 4 MB, SHA-256 checked, into `data/`; kept if the file is already there). It is the
   [`predictor-qwen38-iq3s-v3`](https://github.com/sangharshadhyeta/Strata-HotRod/releases/tag/predictor-qwen38-iq3s-v3) release (v2 trained for another week of real use).
 - For 262K context set `--max-context 262144` in the config's `args`.
 - `--model IQ3_S` is the size tested here. Setup says it wants a 64 GB PC; naming it is the consent, and it runs on 30 GB.
@@ -470,7 +470,7 @@ When it prints `ready: http://127.0.0.1:8095/v1`, open `http://127.0.0.1:8095`. 
   measures how much the masked experts changed the output; the least harmful of the little-used experts are masked, the
   proven-harmless ones at every rank, and the depth follows the speed test. The look-ahead learns the picks that cost a read
   4x harder (`STRATA_LA_EXACT_W`, default 4) and gives the experts the mask removed no weight. `"STRATA_MASK": "0"` and
-  `"STRATA_LA_EXACT_W": "1"` turn them off (do so on AMD or Apple). Opt-in (all need the re-check): `"STRATA_STANDIN_LEARN": "1"`,
+  `"STRATA_LA_EXACT_W": "1"` (the plain loss, no extra weight on costly picks) turn them off (do so on AMD or Apple). Opt-in (all need the re-check): `"STRATA_STANDIN_LEARN": "1"`,
   `"STRATA_STANDIN_BALANCE": "1"` (no gain shown yet) and `"STRATA_SUBFIT_APPLY": "flip"` (the substitute corrections).
 - **What to watch** in the server log after a request (the tests and learners need the re-check on): `auto mask test` and `auto budget test` (each test's speeds and
   what it kept), `mask learn:` (share, masked, at all ranks, re-check divergence) and `look-ahead learner:` (its guess rates
@@ -592,8 +592,8 @@ curl http://127.0.0.1:8095/v1/chat/completions \
 <div align="justify">
 
 - **Thinking** is on by default; the chat menu picks off, low, medium or high.
-- **Sampling:** with no temperature set, decoding is greedy. The model card recommends temperature 1.0, top-p 0.95, top-k 20
-  with thinking on, and 0.7 / 0.8 / 20 with it off.
+- **Sampling:** with no temperature set, the server uses the model card's sampling: temperature 1.0, top-p 0.95, top-k 20
+  with thinking on, and 0.7 / 0.8 / 20 with it off (`MODEL_CARD_SAMPLING` in `serve/server.py`). Send temperature 0 for greedy decoding.
 - **Reading while you type:** the chat page sends your draft as you pause, so Send only reads what changed. Programs can do
   the same with `"strata_prefill": true` (or `X-Strata-Prefill: 1`, or `/v1/prefill`).
 - **Pictures (optional):** add a `"vision"` section to the config; a message can then carry an `image_url`
