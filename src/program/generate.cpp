@@ -1038,6 +1038,12 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// --draft mtp|dflash2 (default mtp): the draft source.  dflash2 needs --draft-model PACK (a DF2P drafter pack) and the MTP as its fallback
+    /// (--mtp with --spec 2 or more), the rule the Flash-Next build uses; without them it is off and the MTP drafts.
+    std::string draft = "mtp";
+    std::string draft_model;    ///< --draft-model PACK
+    double draft_conf = 0.0;    ///< --draft-conf P: with --draft dflash2 the window ends where the selector's probabilities' product falls below P
+    int draft_cap = 0;          ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = --spec as given)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -1203,6 +1209,10 @@ void usage() {
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK and --mtp (the fallback) with --spec 2 or more\n"
+                 "  --draft-model PACK   the DFlash2 drafter pack (DF2P: tools/dflash2_pack.py, or tools/dflash2_gguf_to_pack.py for the Unsloth GGUF)\n"
+                 "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0)\n"
+                 "  --draft-cap N        the widest verify window with --draft dflash2 (default 0: --spec as given)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -3567,6 +3577,16 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--draft") {
+            o.draft = next("--draft");
+            if (o.draft != "dflash2" && o.draft != "mtp") {
+                std::fprintf(stderr, "strata generate: --draft takes mtp or dflash2\n");
+                return 2;
+            }
+        }
+        else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
+        else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -6884,6 +6904,32 @@ int main(int argc, char** argv) {
 
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+#if defined(STRATA_HAVE_DFLASH2)
+    if (o.draft == "dflash2") {
+        // the rule of the Flash-Next build: the DFlash2 drafter drafts and the MTP is its fallback, so it needs --mtp with --spec 2 or more and a
+        // pack; otherwise it is off and the MTP drafts as before
+        const char* why = o.mtp.empty() || o.spec < 2 ? "it needs --mtp (the fallback) with --spec 2 or more"
+                          : o.draft_model.empty()   ? "it needs --draft-model PACK (a DF2P drafter pack)"
+                          : o.serve                 ? "it is not wired into --serve in this build"
+                          : o.batch > 0             ? "it is not wired into --batch in this build"
+                                                    : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
+            o.draft = "mtp";
+        } else {
+            // the drafter's decode-loop integration (the context ingest, the draft round and the verify window's taps) is not in this build yet:
+            // the request is parsed and checked, and the MTP drafts
+            std::fprintf(stderr, "strata generate: --draft dflash2: the drafter's decode loop is not wired in this build yet (pack %s); the MTP drafts\n",
+                         o.draft_model.c_str());
+            o.draft = "mtp";
+        }
+    }
+#else
+    if (o.draft == "dflash2") {
+        std::fprintf(stderr, "strata generate: --draft dflash2 needs a CUDA or HIP build (STRATA_HAVE_DFLASH2); the MTP drafts instead\n");
+        o.draft = "mtp";
+    }
+#endif
     strata::core::MtpDrafter mtp;
     // the draft layer's geometry: the target's own (the drafter is that model's MTP head, so its attention, hyper-connection and
     // K/V shapes are the target's). Its routed expert count and blob come from its own dir (MtpDrafter::load reads experts.txt;
