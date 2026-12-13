@@ -135,13 +135,16 @@ def read_records(path):
     return out
 
 
-def read_skips(path, n_expert):
+def read_skips(path, n_expert=None):
     """{layer: np.array[n_expert]} from the engine's layer-skips.bin ("LSK1", layers, experts, u32 [layers][experts]).
-    A file whose expert columns are not the model's (a skip file from another model) is refused."""
+    A file whose expert columns are not the model's (a skip file from another model) is refused.  n_expert None: the file's own
+    columns are taken (the serve-side coverage check, which has no model shape; the fit tool passes the model's count)."""
     with open(path, "rb") as f:
         magic, nl, ne = struct.unpack("<III", f.read(12))
         if magic != LSK1_MAGIC:
             raise ValueError("not a layer-skips.bin")
+        if n_expert is None:
+            n_expert = ne
         if ne != n_expert:
             raise ValueError("%s has %d expert columns, the model has %d experts (a skip file from another model)" % (path, ne, n_expert))
         data = np.frombuffer(f.read(nl * ne * 4), dtype=np.uint32).reshape(nl, ne)
