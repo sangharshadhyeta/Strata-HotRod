@@ -1297,10 +1297,12 @@ public:
     /// probability p), 0 when there is none.  p is the cell's measured use rate; the claim pays when p * D >= (1 - p) * C.  D is the decode cost
     /// of a missed expert that the RAM tier serves: cpu_us, the measured host compute per CPU-computed expert (us, the caller's; 0 until
     /// measured), else the measured demand stall per demanded blob (us).  C is the measured copy time per expert (us, the caller's).  `why` says what decided it.
-    enum class VramClaim : uint8_t { none, claimed, not_in_ram, not_paid, unmeasured };
-    static constexpr int kVramClaimKinds = static_cast<int>(VramClaim::unmeasured) + 1;   ///< the outcomes above, for per-outcome counters
+    /// standin_floor: the first rank the stand-ins replace (route_cfg_floor; -1 when they are off).  A guess at such a rank is served by a stand-in,
+    /// so its expert is never computed from VRAM and gets no claim (standin_rank).
+    enum class VramClaim : uint8_t { none, claimed, not_in_ram, not_paid, unmeasured, standin_rank };
+    static constexpr int kVramClaimKinds = static_cast<int>(VramClaim::standin_rank) + 1;   ///< the outcomes above, for per-outcome counters
     void la_claim_note(int64_t layer, int64_t expert, int cell);
-    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, VramClaim* why) const;
+    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, int standin_floor, VramClaim* why) const;
     /// Forgets every claim (the swap round has read them).
     void la_claim_clear();
     /// STRATA_LA_STANDIN_READ (la_sr_*): a stand-in-rank guess queued from spare capacity is tagged for its (layer, expert) until that layer
