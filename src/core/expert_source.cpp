@@ -1899,6 +1899,7 @@ const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
         const uint64_t us = (uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         io_crit_us_.fetch_add(us, std::memory_order_relaxed);
         la_conf_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_dem_n_.fetch_add(1, std::memory_order_relaxed);   // the demand blob this wait was for
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     };
     {
@@ -1954,7 +1955,6 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
             uint64_t total = 0;
             if (cached_bytes(layer, e, total, false) >= total) continue;
             io_pf_demand_.fetch_add(1, std::memory_order_relaxed);
-            la_conf_dem_n_.fetch_add(1, std::memory_order_relaxed);
             if (io_demand_first_) io_enqueue_demand(layer, e);   // STRATA_IO_DEMAND_FIRST: the layer's own misses, ahead of the guesses (not purged as stale)
             else io_enqueue(layer, e);
         }
@@ -2023,7 +2023,6 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
                     stage_queued_[v] = 1;                     // reserved; a worker reads it (or the decode, if it asks first)
                     reserved.push_back(e);
                     io_pf_demand_.fetch_add(1, std::memory_order_relaxed);
-                    la_conf_dem_n_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     todo.push_back({v, layer, e, stage_buf_[v].get()});
                 }
@@ -2057,6 +2056,7 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
         const uint64_t us = (uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         io_crit_us_.fetch_add(us, std::memory_order_relaxed);
         la_conf_crit_us_.fetch_add(us, std::memory_order_relaxed);
+        la_conf_dem_n_.fetch_add(todo.size(), std::memory_order_relaxed);   // the demand blobs this wait read
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     }
 }

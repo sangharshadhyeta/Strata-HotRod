@@ -297,6 +297,9 @@ void la_learn_post_launch(void* stream, const int* resident, int n);
 /// a window the per-window pass choice stopped early: no batch (its later visits' rows are stale); counted for the report
 void la_learn_stopped_window();
 std::string la_learn_report();                                       ///< the stats line(s) since the start; "" when off
+/// The learner's cumulative cost (for the per-request look-ahead line): on = the learner exists, timed = STRATA_LA_LEARN_TIMING or STRATA_LA_TIMING.
+struct LaLearnCost { bool on = false, timed = false; uint64_t windows = 0, trained = 0, waited = 0; double launch_ms = 0.0, wait_ms = 0.0; };
+void la_learn_cost(LaLearnCost& out);   ///< syncs the last batch and the timed waits: call at a request's end
 bool la_learn_save(const char* path, std::string& msg);              ///< the leaders (fp16) and their ranks
 bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model (identity, shape)
 /// The model's identity (the session fingerprint): every LAL1 file carries it, and save / load refuse without it.  Set before la_learn_open.

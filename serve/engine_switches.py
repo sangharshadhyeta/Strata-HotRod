@@ -139,6 +139,8 @@ ROWS = [
      "Read ahead only the guesses that have been used often enough to pay.", env_on_off()),
     ("STRATA_LA_STANDIN_READ", "Stand-in read-ahead", "toggle", True,
      "Read ahead some guesses a stand-in would replace, from idle drive time, so they can be computed exactly.", env_on_off()),
+    ("STRATA_LA_TIMING", "Look-ahead cost timing", "toggle", False,
+     "Time what the GPU look-ahead and its learner cost per decode window (one line per request).", env_on_off()),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
      "How much the look-ahead values exactly right guesses.", num()),
     ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",

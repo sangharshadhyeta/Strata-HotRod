@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
@@ -3123,6 +3124,7 @@ struct LaLearn {
     // host: the real main-stream waits (the batch not done when a window's launch came): windows that found it pending, and the timed ones
     unsigned long long win_pending = 0, win_waited = 0;
     double wait_ms_total = 0.0;   // the timed waits so far (ms)
+    unsigned long long train_host_ns = 0;   // timing (STRATA_LA_LEARN_TIMING / STRATA_LA_TIMING): the host's time enqueuing the training kernels, summed
     std::vector<std::pair<cudaEvent_t, cudaEvent_t>> wait_ev;   // timing: before/after the wait on cs, read at the request's end
     std::vector<unsigned long long> resets_seen;                  // host: per (s,d), the resets already logged
     std::vector<char> logged;    // host: the (s,d) whose chosen r was logged
@@ -3506,6 +3508,7 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
     la_b_score_k<<<dim3(n, s.Nsd, kLaSlots), s.NE, 0, sd_s>>>(a);
     mark(1, 1);
     mark(2, 0);
+    const auto train_t0 = s.timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};   // (timing only)
     if (train) {   // the training kernels: skipped when no set is due (their act flags would all be 0: nothing changes)
         la_b_prep_k<<<(s.Nset + 63) / 64, 64, 0, sd_s>>>(a);
         mark(2, 1);
@@ -3522,6 +3525,8 @@ static void la_batch(LaLearn& s, const int* res, int n, const int* dist, int Nd,
         la_b_upd_a_k<<<dim3((s.H + 255) / 256, s.Nset), 256, 0, sd_s>>>(a);
         mark(5, 1);
     }
+    if (s.timing && train)   // the host's launch time of the training kernels (the GPU runs them on the side stream, later)
+        s.train_host_ns += (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - train_t0).count();
     mark(6, 0);
     la_b_decide_k<<<1, 256, 0, sd_s>>>(a);   // one block: the (s,d) loop and the block's gate and count
     mark(6, 1);
@@ -3552,6 +3557,17 @@ static std::string la_vis_name(const LaLearn& s, int v) {
     return n;
 }
 // the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
+// the timed waits of the main stream (events before/after each wait on cs, see la_learn_pre_launch): their elapsed time into wait_ms_total
+static void la_flush_waits(LaLearn& s) {
+    for (auto& p : s.wait_ev) {
+        float ms = 0.0f;
+        if (cudaEventSynchronize(p.second) == cudaSuccess && cudaEventElapsedTime(&ms, p.first, p.second) == cudaSuccess) s.wait_ms_total += ms;
+        else (void) cudaGetLastError();
+        cudaEventDestroy(p.first);
+        cudaEventDestroy(p.second);
+    }
+    s.wait_ev.clear();
+}
 static std::string la_report_inst(LaLearn& s, const char* name) {
     const std::string pre = std::string("strata serve: ") + name;
     std::vector<unsigned long long> cnt;
@@ -3633,14 +3649,7 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
                std::to_string(q[1]) + " hits, the leader r=" + std::to_string(la_rank((int) q[3])) + " " + std::to_string(q[2]) + "\n";
     }
     // the main stream's real waits on the batch: the windows that found it pending, and (TIMING) the time cs spent waiting
-    for (auto& p : s.wait_ev) {
-        float ms = 0.0f;
-        if (cudaEventSynchronize(p.second) == cudaSuccess && cudaEventElapsedTime(&ms, p.first, p.second) == cudaSuccess) s.wait_ms_total += ms;
-        else (void) cudaGetLastError();
-        cudaEventDestroy(p.first);
-        cudaEventDestroy(p.second);
-    }
-    s.wait_ev.clear();
+    la_flush_waits(s);
     char wbuf[200];
     std::snprintf(wbuf, sizeof wbuf, "%s: main stream waited on the batch in %llu of %llu windows%s\n", pre.c_str(),
                   s.win_waited, s.win_pending, s.timing ? "" : " (not timed: STRATA_LA_LEARN_TIMING=1 times it)");
@@ -3648,6 +3657,11 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
     if (s.timing) {
         std::snprintf(wbuf, sizeof wbuf, "%s: waited %.3f ms in total (measured on cs)\n", pre.c_str(), s.wait_ms_total);
         out += wbuf;
+        if (s.win > 0) {
+            std::snprintf(wbuf, sizeof wbuf, "%s: training launch %.3f ms/window (host, %llu windows)\n", pre.c_str(),
+                          (double) s.train_host_ns / 1e6 / (double) s.win, s.win);
+            out += wbuf;
+        }
     }
     if (!s.timing) return out;
     unsigned long long tot_ns = 0, wait_ns = 0, nwin = 0, kacc[kLaKernels] = {};
@@ -3675,6 +3689,24 @@ static std::string la_report_inst(LaLearn& s, const char* name) {
 std::string la_learn_report() {
     if (g_la == nullptr) return "";
     return la_report_inst(*g_la, "look-ahead learner");
+}
+// the learner's cumulative cost for the per-request line (STRATA_LA_TIMING): windows seen, batches that trained, the host time of the
+// training launches and the main stream's timed waits (ms). Syncs the last batch and the timed waits, so it runs at a request's end.
+void la_learn_cost(LaLearnCost& out) {
+    out = LaLearnCost{};
+    if (g_la == nullptr) return;
+    LaLearn& s = *g_la;
+    out.on = true;
+    out.timed = s.timing;
+    if (s.pending) cudaEventSynchronize(s.ev_done);   // the last batch may still run: its training counter is not final until then
+    unsigned long long nt = 0;
+    if (cudaMemcpy(&nt, s.ntrain, sizeof nt, cudaMemcpyDeviceToHost) != cudaSuccess) (void) cudaGetLastError();
+    la_flush_waits(s);
+    out.windows = (uint64_t) s.win;
+    out.trained = (uint64_t) nt;
+    out.waited = (uint64_t) s.win_waited;
+    out.launch_ms = (double) s.train_host_ns / 1e6;
+    out.wait_ms = s.wait_ms_total;
 }
 
 // The file (STRATA_LA_LEARN): "LAL1", version (5: one visit per layer, 6: a loop), n_layers, n_embd, n_expert, top-k, the model's identity

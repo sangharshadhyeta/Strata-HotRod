@@ -129,7 +129,7 @@ inline bool pcie_early_env() {
     return on;
 }
 enum StageId : int { kStOther = 0, kStHc, kStAttn, kStGdn, kStFfn, kStRouter, kStDoor, kStShared,
-                     kStPlan, kStVram, kStPcieWait, kStPcieExp, kStCpuWait, kStRows, kStHcWrite };
+                     kStPlan, kStVram, kStPcieWait, kStPcieExp, kStCpuWait, kStRows, kStHcWrite, kStLa };
 constexpr int kStLater = 0x100;   // --loop-adapter: a stage mark recorded by a later pass (pass > 0) is charged to stage_ms2_
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
@@ -146,9 +146,17 @@ static bool la_learn_env_on() {
 }
 // the engine found nothing to read the look-ahead's picks (VerifyHits::lookahead_idle): the learner was not allocated (Verifier::init)
 static bool la_learn_idle_ = false;
+// STRATA_LA_TIMING=1 (opt-in): the GPU look-ahead's cost per decode window (Verifier::la_cost, one line per request): the look-ahead node's
+// time in the window (stage marks, kStLa) and the learner's timing (training launch, main-stream wait).  Off: nothing here runs.
+static bool la_timing_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_LA_TIMING"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+// the stage marks run when the stage timers or the look-ahead timing are on (the same window events, the same harvest after the sync)
+inline bool stage_timing_on() { return g_stage_timers() || la_timing_env(); }
 static bool la_learn_timing_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_LA_LEARN_TIMING"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    return on || la_timing_env();
 }
 // STRATA_MASK_RESIDENT (opt-in, =1; unset or 0: the old rule): the mask moves a pick only onto a cheap expert, the masked set is chosen by
 // the measured SSD demand, and p and g move only by the live flip comparison (no mask test).  Read once.  Opt-in since 7 Nov: on 8095 it
@@ -1147,11 +1155,11 @@ void Verifier::stage_harvest(int key) {
         if (cudaEventElapsedTime(&ms, p.first, p.second) == cudaSuccess) stage_shared_ms_ += (double) ms;
         else (void) cudaGetLastError();
     }
-    if (++stage_windows_ % 200 == 0) stage_report();
+    if (++stage_windows_ % 200 == 0 && g_stage_timers()) stage_report();
 }
 
 void Verifier::stage_report() const {
-    if (stage_windows_ == 0) return;
+    if (stage_windows_ == 0 || !g_stage_timers()) return;   // (STRATA_LA_TIMING alone: the per-request line, la_cost, carries it)
     const double w = (double) stage_windows_;
     if (!strata::kernels::loop_adapter().loaded()) {   // loop off: the line as it has always been
         std::fprintf(stderr,
@@ -4279,6 +4287,22 @@ void Verifier::la_learn_request_end(const std::string& path, std::string& report
     }
     report = strata::kernels::la_learn_report();
 }
+bool Verifier::la_timing_on() { return la_timing_env(); }
+Verifier::LaCost Verifier::la_cost() const {
+    LaCost c;
+    c.windows = stage_windows_;
+    c.pred_ms = stage_ms_[kStLa] + stage_ms2_[kStLa];
+    strata::kernels::LaLearnCost lc;
+    strata::kernels::la_learn_cost(lc);
+    c.learner = lc.on;
+    c.timed = lc.timed;
+    c.learn_windows = (int64_t) lc.windows;
+    c.trained = (int64_t) lc.trained;
+    c.waited = (int64_t) lc.waited;
+    c.launch_ms = lc.launch_ms;
+    c.wait_ms = lc.wait_ms;
+    return c;
+}
 void Verifier::la_learn_before_launch() {
     // every decode window launches through here (prelaunch, run, pl_launch): the own learner's sums start at zero for this window
     if (own_learn_on_) strata::kernels::loop_own_acc_reset(cs_);
@@ -5552,7 +5576,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // type 4: the later pass's entries that pass 1 served real (the pass-1 rank to reuse, or -1); the stand-ins and the mask keep them real
         if (lp_later && strata::kernels::loop_keeps(lp_type)) strata::kernels::loop_reuse_mark(ids_ + tb * K, lp_or, lp_sb, (int) n, (int) tb, lp_ru, lp_cnt_, cs);
         // the look-ahead node: on la_cs_ (above) or the shared stream (STRATA_LOOKAHEAD_GPU_FORK=1), else here on cs
-        if (la_gpu && !la_on_sh && !la_on_stream && !lookahead_node(cs)) return false;
+        // (the node on cs is the window's prediction stage: a mark before it, one after; the node's learner forward is inside it)
+        if (la_gpu && !la_on_sh && !la_on_stream && (!stage_mark(cs, kStOther, err) || !lookahead_node(cs) || !stage_mark(cs, kStLa, err))) return false;
         // SPEC-router-fuse step 2 (STRATA_ROUTER_FUSE_POST=0 or STRATA_ROUTER_FUSE=0: off): the layer's mask, its stand-in stage and the learner's
         // label are one launch (native_route_post, below) when the mask or the stand-ins are on; the label is copied there, after route_prior
         // (which writes ids and weights, not the logits).  Otherwise the separate calls, as before.
@@ -6534,7 +6559,7 @@ bool Verifier::seg_eligible(int T, std::string& why) const {
     if (batch_rec_) { why = "a batch window"; return false; }
     if (la.core_end >= g_->n_layers) { why = "the core reaches the last layer (no coda: the head folds the last write)"; return false; }
     if (la.cd_omega != 0.0f) { why = "LoopCD reads the first pass's output after the last pass (--loop-cd-omega)"; return false; }
-    if (prof_on_ || g_stage_timers() || dtr_ != nullptr || trace_m_ != nullptr) { why = "a profiler, stage timers or a trace reads every step"; return false; }
+    if (prof_on_ || stage_timing_on() || dtr_ != nullptr || trace_m_ != nullptr) { why = "a profiler, stage timers or a trace reads every step"; return false; }
     // (STRATA_LA_LEARN is no reason to refuse: its forward/label nodes are plain nodes of the visits that run, and its batch is launched by
     // run() after the window's LAST graph, only for a window that ran every pass; a window the chain stopped trains nothing: see
     // la_learn_stopped_window, native_router.cu)
@@ -7019,7 +7044,7 @@ bool Verifier::capture(int T, std::string& err) {
     }
     // STRATA_DECODE_STAGE_TIMERS: the stage events are created before the capture starts (its thread-local mode)
     const int stage_key = T * 2 + (ar_off_ ? 1 : 0);
-    const bool stage_on = g_stage_timers();
+    const bool stage_on = stage_timing_on();
     if (stage_on) stage_prepare(stage_key, g_->n_layers);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -7888,7 +7913,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (seg_own && se == cudaErrorNotReady)
         return seg_fail(T, "the window's last work (the GPU never finished it: a wait nobody raised)", tokens, pos0, pool, user, out, err);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
-    if (g_stage_timers()) stage_harvest(T * 2 + (ar_off_ ? 1 : 0));   // after the window's own sync: no new one
+    if (stage_timing_on()) stage_harvest(T * 2 + (ar_off_ ? 1 : 0));   // after the window's own sync: no new one
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;

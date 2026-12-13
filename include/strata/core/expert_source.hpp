@@ -1435,7 +1435,7 @@ private:
     std::unique_ptr<std::atomic<uint64_t>[]> la_conf_tag_;                       ///< per (layer, expert): bit c = tagged in cell c
     std::unique_ptr<std::atomic<uint64_t>[]> la_conf_seen_, la_conf_used_;       ///< per cell: resolved candidates, and used ones
     std::atomic<uint64_t> la_conf_ra_us_{0}, la_conf_ra_n_{0};                   ///< read-ahead reads: wall time (us) and count
-    std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< demand stalls (us) and the demand blobs they waited for
+    std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< the "decode waited" time (us) and the demand blobs it covered (one per staged_blob wait, the read count of a prefetch wait)
     std::atomic<uint64_t> la_conf_gated_{0};                                     ///< guesses not read ahead by the rule
     // STRATA_LA_STANDIN_READ (la_sr_*): allocated at the first mark (nothing when the rule queues nothing)
     std::once_flag la_sr_once_;
