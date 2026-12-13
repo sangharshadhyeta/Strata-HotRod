@@ -1891,7 +1891,11 @@ void route_pred_alloc(int64_t n_layers) {
 // issue #10: like the router's other scratch, the look-ahead's buffers live on the GPU that allocated them; on any other GPU of a layer split
 // the accessors answer null (that stage runs without the look-ahead) - handing them out made the other stage's graph touch another device's
 // memory (an illegal address without peer access: "layer 0 never rang" on a 4080 + 2080 Ti split)
-bool route_pred_active() { return g_pred_host != nullptr && scratch_here(); }
+// route_pred_park: the look-ahead has no consumer (nothing reads its picks: no ring, no file tier to warm, no learner), so its per-layer
+// prediction is not launched at all - it would only cost decode time (Qwen4 with every expert in RAM: 13 Dec, about 6% of decode).
+static bool g_pred_parked = false;
+void route_pred_park(bool parked) { g_pred_parked = parked; }
+bool route_pred_active() { return g_pred_host != nullptr && !g_pred_parked && scratch_here(); }
 const int32_t* route_pred_host() { return g_pred_host; }
 int32_t* route_pred_dev(int64_t target_layer, int dist) {
     const int slot = route_pred_slot(dist);

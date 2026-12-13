@@ -130,6 +130,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
 /// and two layers, no thread to be busy or late.  Allocated once, outside graph capture.
 void route_pred_alloc(int64_t n_layers);
 bool route_pred_active();
+/// Parks the look-ahead (route_pred_active() answers false) while nothing consumes its picks; the buffers stay.
+void route_pred_park(bool parked);
 const int32_t* route_pred_host();                                   ///< the table the host reads
 /// The table is [target layer][slot][8 tokens][10 ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
 /// (dist 4 is computed only with STRATA_LA_LEARN=1).  Every reader and writer takes its slot from route_pred_slot.
