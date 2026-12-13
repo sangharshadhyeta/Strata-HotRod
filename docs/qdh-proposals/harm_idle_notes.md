@@ -1,0 +1,267 @@
+# Harm signal without serving cost: notes for METHOD rows W1, W3, W4, W8
+
+*14 Dec 2026. Branch `qdh-harm-idle`, read-only analysis (no build, no GPU, no 8095, no push).*
+
+Marks: **READ** = checked by reading the file at the line given; **INFERRED** = a conclusion from the code or the docs that I did not
+run or measure. Line numbers are to this worktree's files.
+
+---
+
+## Part 1 (W3): which 12 experts per layer does the Qwen4 mask hit?
+
+**Answer in one line:** the mask is chosen by file position, not by use. With the shipped `profile-empty.bin` every layer masks the
+same experts, **244 to 255** (the 12 highest expert ids). No usage information enters the mask in the serving config.
+
+### How the mask is built (READ)
+
+- `src/program/generate.cpp:5779-5781`: `STRATA_MASK` is read through `mask_env()`; numeric values take the numeric path, and
+  `learn` takes the learner path (`mask_learn_env()`).
+- `src/program/generate.cpp:5786-5788`: `profile` (from `read_expert_profile`, `profile[r] = (layer, expert)`, index 0 = "hottest")
+  becomes `pos[l*ne+e] = r` (first occurrence; `INT64_MAX` if the pair is not ranked).
+- `src/program/generate.cpp:5798`: `per = floor(share * ne)`. With share 0.05 and ne 256, `per = 12`.
+- `src/program/generate.cpp:5802-5806`: for each layer `std::stable_sort` by `pos` **descending** (the least-used first, i.e. the
+  largest rank index), ties keep index order; the first `per` are masked.
+- `src/program/generate.cpp:5812-5815`: `route_mask_set(...)` and the log line `strata: STRATA_MASK=%.2f: %lld of %lld experts per layer
+  masked (...)`. The log prints `share` and `per`, so it is the same text whichever path ran (see the caveat below).
+- The profile is `o.expert_profile`. In the serving config it is `profile-empty.bin`: the learned-profile switch at
+  `src/program/generate.cpp:4000-4013` only runs when `--expert-profile-save` is empty, and the config passes it, so
+  `profile-learned.bin` is written but not read for the mask.
+- `.scores` (`src/program/generate.cpp:12350`) is read only to carry the decayed usage scores into the **saved** profile. It is never
+  read by the mask code above. **So the learned scores do not influence the mask in this config** (READ).
+
+### The profile file (READ: `src/core/expert_cache.cpp:77-140`)
+
+Layout: 4-byte magic `STRP`, then five little-endian `uint32`: `version (=1), n_layers, n_expert, slots, n_ranked`, then `n_ranked`
+pairs of `uint16 (layer, expert)`, hottest first. `read_expert_profile` reads only this part; the remaining bytes in the file (40,960
+in both files) are not read by the mask path (their format I did not check).
+
+Both files are 40 layers x 256 experts, `n_ranked = 10240`, i.e. every pair is ranked.
+
+### Evidence (replay of the rule in Python, `/tmp/qdh_h2/replay_mask.py`, run on the real files; not committed)
+
+`profile-empty.bin` (version 1, 40 x 256, 10240 ranked):
+
+```
+first 20 (layer, expert): (0,0) (1,0) (2,0) ... (19,0)
+last 20  (layer, expert): (20,255) (21,255) ... (39,255)
+layer 0 masked (sorted ids): [244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255]   count 12
+layer 0 rule order (least used first): [255, 254, ..., 244]
+same set in every layer: True
+layer 39 masked: [244, ..., 255]
+```
+
+The file is in expert-major order (`rank = 40*expert + layer`), so "least used" in the rule means "highest expert id". Nothing in the
+file says anything about use.
+
+For contrast, `profile-learned.bin` (which ranks by use) gives different sets per layer:
+
+```
+layer 0 masked (sorted ids):  [223, 235, 239, 241, 244, 246, 247, 248, 250, 251, 253, 255]
+layer 39 masked:              [224, 226, 229, 243, 244, 245, 246, 247, 251, 252, 253, 255]
+same set in every layer: False
+```
+
+### What a masked pick does (READ: `src/kernels/cuda/native_router.cu:1177-1322`, `route_mask_warp`)
+
+- Only picks of the router's top-k whose expert is masked are considered (`:1226`).
+- A masked pick at rank `r < lo-1` stays (`:1238`). `lo` comes from `STRATA_ROUTE_RESIDENT_RANKS` (the log's "ranks below 2 exact"
+  means `lo = 3`, INFERRED from the log text: `mfdesc` at `generate.cpp:5831-5832`).
+- Rank `lo-1` moves only if the substitute is within `edge` logits (`:1257`; the log's "edge 1").
+- The substitute is the best-logit expert that is unmasked and not already picked (`:1242-1243`). With route-resident on, it must be
+  "cheap" (resident, ring or RAM) (`:1243`).
+- The moved slot's weight is recomputed as a softmax over the new picks (`:1305` onward). The moved pick's `w x gap` is added to
+  `row_shift` (the re-check's signal).
+- So: a masked expert at ranks 0-1 is always served, at ranks 2+ it is replaced when a substitute exists, and the replacement is
+  chosen by router logit, not by a harm estimate.
+
+### Caveat about the log line (READ + INFERRED)
+
+`STRATA_MASK=learn` (default when `STRATA_ROUTE_RESIDENT` is set: `src/core/verify.cpp:11471-11481`, `serve/engine_switches.py:191`)
+goes through `mask_learn_begin` (`generate.cpp:5800`). Its initial levels (`verify.cpp:11283-11291`, `mlr_levels` at
+`verify.cpp:11196-11280`) also pick the least-used pool by `pos` and mask the same 244-255 at p = 0.05 (zero scores, so rates tie
+and the pool order decides). **So the initial mask is the same on both paths**, and the log line does not tell them apart. The path
+matters after start: on the learn path the levels move with measured harm, but only when the re-check runs (`generate.cpp:15195`
+prints "mask learn: off (needs the flip re-check ...)" in that case). Serving has the re-check off (PLAN §3a row 7), so the set stays at
+244-255 in either path (INFERRED from those two lines).
+
+### Verdict on W3
+
+The masked set is by file position (expert id) in every layer, and the learned scores never reach it. The fix in METHOD W3 (seed from
+the scores, or switch off until harm exists) is needed: the seeded set differs per layer (`profile-learned.bin` layers 0 and 39 above).
+
+---
+
+## Part 2 (W1, W4, W8): the three learners and what they need
+
+### 2a. Inputs of each learner, from a re-checked window
+
+A re-check ("cut") works like this (READ): the stand-in window runs; `route_fragile_first` picks a cut row `r` (`generate.cpp:19436-19447`).
+Rows `0..r-1` are kept and `r..` discarded (`generate.cpp:19503`). The **exact successor** runs next with row 0 exact (the row-only
+default, `src/core/verify.cpp:272-280`, `:535`), and the verdict is taken on the successor's row 0 (`generate.cpp:19410-19419`).
+
+**Budget search (`STRATA_ROUTE_BUDGET_AUTO`, `verify.cpp` budget test, quality veto `:9670-9679`).**
+- Needs per cut: the stand-in window's argmax of row r (`fr_top1[r]`, `generate.cpp:19436`, `:19466`, read by `route_fragile_gaps`
+  `verify.cpp:9127-9140`), the exact successor's argmax of row 0 (`ex_top1`, `generate.cpp:19410-19411`), the arm of the cut window, and
+  kept tokens per arm (`auto_tok`).
+- The flip verdict is `route_fragile_settle` (`verify.cpp:9270-9305`): `flipped = exact_top1 != fragile_pend_tok`, counted per arm
+  (`auto_fl`, `auto_rc`). Explore cuts (`auto_xfl`) feed the k-margin veto (`verify.cpp:9676`).
+- Sample: cut rows only (close calls). That is a biased estimate of flips per token, because the cut selector chooses the rows.
+
+**Mask learner (`STRATA_MASK=learn`, `verify.cpp:11126-11800`).**
+- At cut, `mask_learn_cut` copies the stand-in window's full logits of row r to `mlr_logit0_` (`verify.cpp:11586-11600`) and the row's
+  replaced picks from `mev_` (`verify.cpp:11593-11607`; `MaskEvs`, rows < 8, `include/strata/kernels/native_router.hpp:15-16`).
+- At settle, `mask_learn_settle` takes `D = KL(exact row 0 || cut row's first pass)` on the device (`logit_kl`, `verify.cpp:11663-11680`),
+  shares D over the row's picks by `w x gap` (`:11682-11683`), and updates `ag` (agreement), `fm/nm` and `fs/fsn` (flips with and without
+  a mask move) (`:11684-11689`).
+- Exposure comes from `mask_learn_window` (`verify.cpp:11694-11707`), which reads `mev_` on every 64th non-cut window. **So exposure is
+  already free; harm is not.**
+
+**Stand-in learner and subfit (`STRATA_STANDIN_LEARN`, `STRATA_SUBFIT_LEARN`, `include/strata/core/subfit_learn.hpp`).**
+- Per cut row (`standin_learn_cut`, `verify.cpp:2867-2912`): the pair `(l, rank, e, s)` from `lrn_rec_`, the stand-in output
+  `y_s` (`lrn_ys_`) and the layer input `x` (`lrn_x_`), **both from the stand-in window**.
+- Per settle (`standin_learn_settle`, `verify.cpp:2915-2948`): `y_e` from `lrn_ye_`, **from the exact successor's row 0**.
+- The learner (`subfit_learn.hpp`, lines 4-16) fits `c` and `B` from `(x, y_s, y_e)` with a held-out gain gate (0.20 / 0.10). It is
+  pure CPU and takes any sample source.
+- **Finding (READ, INFERRED magnitude):** the primary sample pairs `y_s = s(x_standin)` with `y_e = e(x_exact)`. The two `x` differ by
+  the stand-in moves of earlier layers in that row. The shadow path (below) uses one consistent input: the exact successor's `x` for
+  both `y_s` and `y_e` (`subfit_shadow_xi`, `verify.cpp:5848`; eval in `subfit_shadow_collect`, `verify.cpp:3083-3130`).
+
+**Shadow queue (`include/strata/core/subfit_shadow.hpp`).**
+- Its inputs are the exact successor's per-layer row-0 input `x` (`shd_x_`, `verify.cpp:5848`) and the true expert output `y_e`
+  (`shd_y_`, `verify.cpp:6217`), **both captured in the successor window** (`gate[3] = 2`, `standin_learn_begin_window`
+  `verify.cpp:2858-2862`). The CPU then computes `y_s` (`make_shadow_eval`, `verify.cpp:2618-2640`, `native_expert_forward`).
+- **So the shadow queue moves the stand-in expert computation off the decode path; it does not remove the re-check.** It needs a cut
+  and its successor. (The queue is paused during decode and resumed at request end, `verify.cpp:2827`, `:3280`.)
+
+**What is impossible, and why (INFERRED from the above):**
+- **KL (mask learner) cannot come from CPU work.** It needs the full-vocabulary logits of two versions of the same position. The
+  exact version needs a forward pass through all layers on the same history (attention, GDN, all experts); the CPU worker only has the
+  expert FFNs. The stand-in version exists on the device during serving only; `mlr_logit0_` is a 1 MB device copy per cut and is not
+  kept. A top-k of each version would make KL approximate but storable.
+- **Flip (budget test) cannot come from CPU work.** The exact argmax of row r needs the same forward pass as above.
+- **Stand-in `y_s`, `y_e` can come from CPU work once `x` is known** (the shadow eval already does this). Only `x` needs the GPU.
+
+**The three sources (i), (ii), (iii) for each learner:**
+
+| Learner | (i) idle CPU recompute | (ii) exact rows already computed | (iii) recorded window replayed idle |
+| --- | --- | --- | --- |
+| Budget search (flip per arm) | no: needs exact argmax (full model) | rows with no stand-in move are exact, so their argmax is exact. Rare (see 2b) | yes, exact argmax per row by a teacher-forced pass (see design) |
+| Mask learner (KL, agreement, exposure) | KL no; exposure already free (`verify.cpp:11702-11707`) | the same rare rows; KL still needs the stand-in logits (not kept) | yes, with stand-in top-k stored per row |
+| Stand-in / subfit learner | `y_s`, `y_e` from `x`: yes | exact `x` and `y_e` of unmoved rows; rare | yes: the exact `x` at the substituted layers from one teacher-forced pass, then (i) |
+| Shadow queue (existing) | `y_s` yes, given the successor's `x` | the successor is a re-check window | not needed: it already needs the successor |
+
+### 2b. What the flip re-check costs, and where (READ + INFERRED)
+
+Where it is paid (READ):
+1. **Discarded rows:** a cut drops rows `r..a0` of the stand-in window (`generate.cpp:19397-19401`, `:19503`). Their drafts are lost and
+   their compute is wasted.
+2. **The exact successor:** one extra decode window. Row 0 runs with all ranks exact (`verify.cpp:272-280`, row-only default), so every
+   expert missing on the card is read from the NVMe. The old whole-window exact successor measured **3.6 tok/s against 38**
+   (`docs/SPEC-recheck-cheap.md`, lines 6-8), which is the read cost, not the window count.
+3. **The cut's prefetch** of the replaced picks (`generate.cpp:19466-19470`, `recheck_prefetch`), bounded (default 96; tuned 12 under the gate,
+   `verify.cpp:11650-11657`, `route_recheck_prefetch_max`).
+4. **Per-window instrumentation:** the gap and top-1 host copies (`route_fragile_gaps`, `verify.cpp:9127-9140`) and the row-shift
+   arrays. These are small copies; they add a sync per window (INFERRED cost, not measured here).
+
+Measured (READ, from the docs; they disagree):
+- `docs/FEATURES-qwen.md:201`: on 8095, re-check **on 31.0-33.7 tok/s, off 42.4-43.6** (about 22-27%).
+- `docs/SPEC-substitute-fit.md:10`: "re-check costs ~26% of decode (41.0 vs 30.4)".
+- `docs/SPEC-recheck-gated.md:96`: "the re-check costing ~30% of decode" (before the k-raise fix, 8 Nov).
+- `docs/PLAN-qdh-phase2.md` §0/3a says 10-15% "on the small setup". Not matched by the 8095 numbers above; I did not find the small-setup run in the tree.
+
+**Which term dominates:** the successor's exact reads (item 2). The lost drafts (item 1) are the second term: `SPEC-recheck-cheap.md`
+notes that only 15 of 57 cuts flipped, so most discarded rows were fine. The window count is the smallest term (INFERRED).
+
+**Cheaper modes already in the tree (READ):**
+- `STRATA_RECHECK_ROW_ONLY` (default on): row-only exact successor (`verify.cpp:535`).
+- `STRATA_RECHECK_GATE` (default on, but only with the re-check; `FEATURES-qwen.md:596`): confident drafted rows are not cut, uncertain
+  ones held exact, audit every 256 windows (`docs/SPEC-recheck-gated.md`). Its data table: rows with draft p 0.9-1.0 flip 0.22%; "none"
+  rows hold 76% of flips. No live result for the gate is recorded in the docs I searched.
+- `STRATA_FRAGILE_CTRL_EVERY` (code default 128, `verify.cpp:251`, `:556`; `FEATURES-qwen.md:43` says 1024, a doc mismatch): one window
+  in 128 moves nothing, so a control re-check gives exact vs exact. `docs/SPEC-control-windows.md` asked for a live check with "<= 1%
+  decode cost" and no recorded result for it is in the docs I searched.
+- `STRATA_SHIFT_CAP`: opt-in (off), two A/Bs found it slower (`SPEC-recheck-gated.md`, step F).
+- The re-check itself, `STRATA_FRAGILE_RECHECK`, is **off by default** (`verify.cpp:531`, FEATURES line 201), so the serving config has
+  no re-check, no harm signal, and therefore nothing for the learners to learn from.
+
+### 2c. The smallest change that gives a harm signal without serving cost
+
+**Honest answer first.** A harm signal with *no* serving cost is possible only by moving the exact computation to idle time. Nothing in
+the tree can compute an exact argmax or a KL on the CPU alone. What is free already: the stand-in argmax per row, the replaced picks
+(`mev`), exposure. So the change is: at idle, one exact teacher-forced pass per finished request, and the existing learners consume its
+output. If the GPU is never idle, only a gated re-check gives harm, at the cost in 2b.
+
+**Design (uses existing mechanisms; no new file format):**
+
+1. **Serving path, record what is already computed (no new kernel).** In each decode window, keep per row: token position,
+   stand-in argmax (`dyn_top1_`, already read by `route_fragile_gaps`), and the replaced picks (`mev`, read as `route_recheck_picks`
+   does). Keep them in host memory for the request. Extend the `mev` read to every decode window, reading only the counts and the used
+   entries (not the full 131 KB `MaskEvs`). Written at request end as one new tag in the existing `subfit-samples-<id>.bin` STSB log
+   (tag 3 = row, position, stand-in argmax, picks). Functions: `Verifier::route_recheck_picks` (`verify.cpp:11608`),
+   `mask_learn_window` (`verify.cpp:11694`), `route_fragile_gaps` (`verify.cpp:9127`).
+
+2. **Idle, after the request (where the shadow queue already resumes, `verify.cpp:3280`), one teacher-forced exact pass over the
+   request's tokens.** It runs through the prefill path, with stand-ins off (INFERRED: `route_budget_window` and the stand-in
+   settings are decode-only, `verify.cpp:8983-9030`; I did not read the prefill path to confirm). It yields exact argmax per position and,
+   at the substituted layers, the exact layer input `x` (the existing `subfit_shadow_xi` / `subfit_shadow_y` kernels, gate value 2,
+   `standin_learn_begin_window` `verify.cpp:2818-2862`).
+
+3. **Feed the learners, nothing new:**
+   - Budget search: per position, flip = exact argmax != recorded stand-in argmax. Add the flips to `auto_fl` / `auto_tok` through a
+     sibling of `route_fragile_settle` (`verify.cpp:9270`). Every row counts, not only close calls, so the quality veto
+     (`verify.cpp:9670`) reads a larger and unbiased sample.
+   - Mask learner: a sibling of `mask_learn_settle` (`verify.cpp:11663`) that takes the flip (not the KL) as harm. Flip-only harm
+     fits the existing `ag`, `fm/nm`, `fs/fsn` counters unchanged. Full KL needs stand-in top-k per row: a later step, with a device
+     top-k kernel for the stand-in row, not on the decode path until then.
+   - Stand-in / subfit: samples from the exact `x` of the pass, with `y_s` and `y_e` computed on the CPU by `make_shadow_eval`
+     (`verify.cpp:2618`) and the existing queue (`subfit_shadow_collect`, `verify.cpp:3083`). This also fixes the `x` mismatch in 2a.
+     Learner unchanged (`subfit_learn.hpp`).
+
+4. **Storage:** tables stay where they are: `mask-learn-<id>.bin`, `standin-tune-<id>.txt`, `standin-learn-<id>.bin`,
+   `subfit-learn-<id>.bin`. Only the per-request row record is new, as STSB tag 3 (step 1).
+
+5. **Switch and cost:** `STRATA_HARM_IDLE=1` (opt-in, one row in `serve/engine_switches.py`). Off = today's path bit for bit. On:
+   the serving cost is the per-window `mev` count read (small, between windows, no host call inside a window: rule 5 of METHOD §0);
+   the replay runs only when no request is in flight.
+
+**What the idle pass costs (INFERRED):** one prefill of the request's whole token sequence, per finished request, not per cut. Its
+time is about `L / R_prefill`, with `L` the request length and `R_prefill` the exact prefill rate on this GPU, which I did not measure.
+Long sessions make `L` large. Replaying only from a saved state would bound it, but the tree has no saved state at a chosen position
+that I checked.
+
+**The rate at which it is free in practice:** free when the idle gap between requests is at least `L / R_prefill` on average. I could not
+compute this from the tree: it needs the server's request log (timestamps, lengths) and a measured `R_prefill` on 8095. Until both are
+measured, the honest statement is: free if the user is idle for about that long after each answer; otherwise it competes with the next
+request and must be skipped (the request queue has priority).
+
+**Which functions to extend (summary):** `route_fragile_settle` (`verify.cpp:9270`), `mask_learn_settle` (`verify.cpp:11663`),
+`mask_learn_window` (`verify.cpp:11694`), `route_recheck_picks` (`verify.cpp:11608`), `subfit_shadow_collect` (`verify.cpp:3083`),
+`standin_learn_begin_window` (`verify.cpp:2818`), and the request-end resume at `verify.cpp:3280`.
+
+**Data each needs:** budget test: per-position stand-in argmax and the arm, plus the exact argmax from the pass. Mask learner: the
+per-row replaced picks (`mev`) and the stand-in argmax (flip mode), and the stand-in top-k for KL later. Subfit: the exact `x` at the
+substituted layers and the pair ids.
+
+### 2c, short form (for the report)
+
+1. Free today: stand-in argmax per row (`route_fragile_gaps`), replaced picks (`mev`), and exposure (`mask_learn_window`).
+2. Not free: the exact argmax and the KL. They need a full-model forward on the same history; the CPU cannot do it.
+3. Idle design: one teacher-forced exact pass per finished request, run when no request is in flight.
+4. The pass gives: exact argmax per position (flips for the budget test and the mask's agreement) and exact layer inputs at the
+   substituted layers (samples for the subfit learner, with `y_s`, `y_e` computed on the CPU by the existing shadow eval).
+5. Existing learners and tables are reused; the new part is a sibling of each settle function and one STSB tag for the per-row record.
+6. The shadow queue already computes `y_s` on the CPU but still needs the successor window, so it does not remove the re-check.
+7. The primary stand-in sample mixes two inputs (`x` from the stand-in window, `y_e` from the exact successor); the idle pass fixes this.
+8. KL needs stand-in top-k per row: a later step, not on the decode path until measured.
+9. Serving cost on this design: the per-window `mev` count read only. The replay cost is about `L / R_prefill` per request, when idle.
+10. If the GPU is never idle, the only harm signal is the gated re-check (`STRATA_RECHECK_GATE`), at the 22-27% cost measured in 2b.
+
+---
+
+## Open items I did not check
+
+- The prefill path's stand-in settings and whether it returns logits for every row (I inferred "decode only" from `route_budget_window`).
+- The measured prefill rate on 8095 and the user's idle gaps between requests (needed for the rate in 2c).
+- The serving config itself (`STRATA_MASK`, `STRATA_ROUTE_RESIDENT_RANKS`) is not in this worktree; the brief's log lines are the only evidence of its values.
+- The 40,960 trailing bytes in the STRP files.
+- Doc mismatches noted: `STRATA_FRAGILE_CTRL_EVERY` default (128 in code, 1024 in `FEATURES-qwen.md:43`); the re-check cost (10-15% in PLAN vs 22-30% in the 8095 docs).
