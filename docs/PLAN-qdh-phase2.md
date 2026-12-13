@@ -301,6 +301,33 @@ fitted cases; only the 35B so far.
   loop with QFN's own direction and split); natural text instead of templated cases; what it costs on ordinary answers
   (the panel).
 
+**The causal tests of the router term (14 Dec, night). Result: the hand-set push does not help and is disqualified.**
+- *The same direction exists in QFN* (240 cases, exact experts, `qfn_pairs2.rtr2`): chance at layers 0-1, 96-99% at 3-6,
+  100% of items on an unseen kind of task from layer 7 to 47, shuffled labels at chance. Two different models, the same
+  structure.
+- *The experts' part is already in the router matrix:* each expert's own response to the direction (its row times the
+  direction) agrees with the measured split at -0.6 to -0.8 on the experts with a clear preference (the router lowers
+  the new-work experts as the state moves to "already had"). So the term needs only the direction and one strength per
+  layer; a side file in that form was built for both models. The direction itself is not one of the matrix's main
+  directions (best match about 0.1) and has to be found from paired cases.
+- *QFN token loop* (the reproducible `t=-0?` question, weight limit off, fresh start per run, term confirmed applied):
+  no term 1 loop in 5, term 0.5 0 in 5, term 1.0 1 in 5; baseline over 21 earlier runs 7 loops. No effect. Reason,
+  measured: inside the loop the direction does not fire (scores about 0, against -0.5 for new work and +0.5 for a
+  thought already had). **A token loop is not, in the model's own state, a thought had again; it is a breakdown.** The
+  two were being treated as one thing; they are two. What prevents the loop here is the stand-in weight limit.
+- *The 35B on long thinking* (the 8 panel questions with the longest thinking, 4 runs per arm in alternating blocks,
+  term 0.5 with the measured split, 27 layers patched): thinking, summed over questions, 13,679 characters without the
+  term and 15,940 with it - not shorter. **One wrong answer with the term** (d012: 99946 for 64999, 1 run of 32; 0 of
+  32 without, and none in any earlier unpatched run): by the rule that a wrong exact answer disqualifies, this setting
+  is out. The long division with room to finish (16,000 tokens) is answered correctly in all four runs, with or
+  without the term (15,302 and 12,957 tokens without; 7,603 and 14,917 with): the earlier "runs out of tokens" was the
+  6,000-token limit, and its re-verification is by other methods, not a thought had again.
+- *Reading:* the model knows when it is on ground it has covered, in both models, and its routing follows that. Pushing
+  the routing against it by a fixed amount does not make it think less and can make it wrong - going back over work
+  is sometimes how it catches an error. So the direction is an input the router should have, and what it does with it
+  has to be learned from outcomes, as the owner said from the start (not a mechanical controller). The next question is
+  the outcome: which returns to old ground change the answer and which change nothing.
+
 **What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
 outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
 
