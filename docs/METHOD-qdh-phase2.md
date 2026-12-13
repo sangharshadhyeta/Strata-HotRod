@@ -15,6 +15,20 @@ another pair*, not *does QFN improve the 35B*: tools and engine paths take a hos
 roles are swappable (the 35B is the host here and the donor in the target), and a negative result on this pair is a
 finding about the pair, not a reason to stop building the method. Nothing about Air's shape is assumed.
 
+**What "the pipeline works" means (independent of what the two models can do).**
+
+| Stage | Works when |
+| --- | --- |
+| Record both models | the same text gives rows that pair up token for token, at each model's own width |
+| Pair layers, fit maps | the tool finds a planted pairing in its self-test and reports held-out numbers with a null baseline on real data |
+| Load donor experts beside the host | a donor expert of another shape loads from its own files without disturbing the host; the roles can be swapped |
+| Add the row | switch unset = the old path bit for bit; weight 0 = identical output; weight 1 = the Python reference |
+| Decide when to use it | the weight is set per token on the GPU with no graph re-capture; the share used stays inside the speed budget |
+| Learn which experts and layers | the tables fill from usage at no serving cost and survive a restart |
+| Evaluate | the panel runs on host alone, donor alone and hybrid and gives a per-question right/wrong table, read by hand |
+
+Every row passing = the pipeline works, even if the hybrid changes no answer on this pair.
+
 ---
 
 ## 0a. Inventory: what the tree already has for each item (search first, then propose)
