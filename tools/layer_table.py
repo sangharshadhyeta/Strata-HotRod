@@ -166,14 +166,23 @@ def measure(args, layers):
 
 
 def detect_layers(gguf_glob):
-    """The number of MoE layers of the model: the layers that have a router (blk.N.ffn_gate_inp.weight) in its GGUF files."""
+    """The number of MoE layers of the model: block_count minus the multi-token-prediction (nextn) layers the GGUF metadata declares
+    (those blocks also have a router, but they are a draft head, not part of the forward pass).  Without that metadata: the layers
+    that have a router (blk.N.ffn_gate_inp.weight) in its GGUF files."""
     from gguf import GGUFReader
-    n = 0
+    n, meta = 0, None
     for p in sorted(glob.glob(gguf_glob)):
-        for t in GGUFReader(p, "r").tensors:
+        r = GGUFReader(p, "r")
+        arch = r.fields.get("general.architecture")
+        if arch is not None and meta is None:
+            a = str(bytes(arch.parts[arch.data[0]]), "utf-8")
+            bc, nx = r.fields.get(a + ".block_count"), r.fields.get(a + ".nextn_predict_layers")
+            if bc is not None:
+                meta = int(bc.parts[bc.data[0]][0]) - (int(nx.parts[nx.data[0]][0]) if nx is not None else 0)
+        for t in r.tensors:
             if t.name.startswith("blk.") and t.name.endswith(".ffn_gate_inp.weight"):
                 n += 1
-    return n
+    return meta if meta is not None else n
 
 
 def main(argv=None):
