@@ -411,7 +411,15 @@ def describe(spec: dict) -> dict:
                     expert_source=source, fingerprint_files=len(files),
                     pack_pool_bytes=pack_pool_bytes(os.path.join(spec["pack"], "index.txt")),
                     expert_bytes_per_expert=sorted({r["blob_bytes"] for r in rows}),
-                    engine_fingerprint_check=tune_check, fingerprint_rule="engine session_model_fingerprint")
+                    engine_fingerprint_check=tune_check, computed_fingerprint=fingerprint_hex(fp),
+                    fingerprint_rule="engine session_model_fingerprint")
+    # The identity the engine itself wrote for this pack (online-tune.txt) is the one its learned files are keyed by
+    # (standin-tune-<fp>.txt, predictor-<fp>.bin, mask-learn-<fp>.bin): when the sidecar is there and its shape agrees,
+    # it is the registry's fingerprint.  The value computed here depends on the serving run's file list (embedding and
+    # drafter roles), which is not on disk; it is kept beside it as computed_fingerprint.
+    if tune is not None and tune["layers"] == geo["n_layers"] and tune["experts"] == geo["n_expert"]:
+        fp = int(tune["fingerprint"], 16)
+        geometry["fingerprint_rule"] = "the engine's own sidecar (online-tune.txt)"
     experts = []
     for r in rows:
         fmt = "gate_up=%s down=%s" % (ggml_name(r["gu_type"]), ggml_name(r["d_type"]))

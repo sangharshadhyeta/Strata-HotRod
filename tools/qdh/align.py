@@ -43,13 +43,14 @@ LAMBDAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)   # ridge penalty, relative to the mean 
 
 # ---------------------------------------------------------------- reading the RTR2 layout
 def read_rtr2(path: str, H: int) -> dict:
-    """{layer: {'req','pos','tok' (int64 [n]), 'x' (uint16 bf16 [n, H])}}, plus 'k' and 'seqs' ({req: {pos: tok}}).
+    """{layer: {'req','pos','tok' (int64 [n]), 'chunks' [(file offset, rows, k)]}}, plus 'k', 'path' and 'H'.  The MoE inputs stay
+    in the file: x_of(rec, layer) loads one layer (about 90 MB for 17K rows), so 88 layers never sit in memory together.
     Decode records and token records are skipped by their size; a record cut by the end of the file ends the read."""
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     if bytes(buf[:4]) != b"RTR2":
         raise ValueError("%s: not an RTR2 router trace (magic %r); the 35B and QFN recordings must both be RTR2" % (path, bytes(buf[:4])))
     size, off, request = len(buf), 4, 0
-    parts = defaultdict(lambda: {"req": [], "pos": [], "tok": [], "x": []})
+    parts = defaultdict(lambda: {"req": [], "pos": [], "tok": [], "chunks": []})
     ks = Counter()
     while off + 8 <= size:
         marker = struct.unpack_from("<H", buf, off + 4)[0]
@@ -61,12 +62,12 @@ def read_rtr2(path: str, H: int) -> dict:
             dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (k,))])
             if off + 12 + n * dt.itemsize > size:
                 break
-            rows = np.frombuffer(buf[off + 12:off + 12 + n * dt.itemsize].tobytes(), dtype=dt)
+            rows = np.ndarray((n,), dtype=dt, buffer=buf, offset=off + 12)   # a view of the mapped file: only pos / tok are copied
             p = parts[layer]
             p["req"].append(np.full(n, req, np.int64))
             p["pos"].append(rows["pos"].astype(np.int64))
             p["tok"].append(rows["tok"].astype(np.int64))
-            p["x"].append(rows["x"].copy())
+            p["chunks"].append((off + 12, n, k))
             ks[k] += 1
             off += 12 + n * dt.itemsize
         elif marker == MARK_TOKENS:
@@ -79,9 +80,24 @@ def read_rtr2(path: str, H: int) -> dict:
     out = {}
     for layer, p in parts.items():
         out[layer] = {"req": np.concatenate(p["req"]), "pos": np.concatenate(p["pos"]),
-                      "tok": np.concatenate(p["tok"]), "x": np.concatenate(p["x"])}
+                      "tok": np.concatenate(p["tok"]), "chunks": p["chunks"]}
     out["k"] = ks.most_common(1)[0][0]
+    out["path"], out["H"] = path, H
     return out
+
+
+def x_of(rec: dict, layer: int, idx: np.ndarray) -> np.ndarray:
+    """float32 [len(idx), H]: the layer's MoE inputs at rows idx (the order of rec[layer]['req'])."""
+    H = rec["H"]
+    buf = np.memmap(rec["path"], dtype=np.uint8, mode="r")
+    n_all = sum(n for _, n, _ in rec[layer]["chunks"])
+    u = np.empty((n_all, H), np.uint16)
+    at = 0
+    for off, n, k in rec[layer]["chunks"]:
+        dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (k,))])
+        u[at:at + n] = np.ndarray((n,), dtype=dt, buffer=buf, offset=off)["x"]
+        at += n
+    return bf16_to_f32(u[idx])
 
 
 def bf16_to_f32(u: np.ndarray) -> np.ndarray:
@@ -126,17 +142,47 @@ def match_requests(seqA: dict, seqB: dict, min_shared: int = 4) -> dict:
     return {"map": out, "ambiguous": ambiguous, "unmatched_b": len(seqB) - len(out) - ambiguous}
 
 
-def paired_rows(recA: dict, recB: dict, b2a: dict):
+def align_requests(seqA: dict, seqB: dict, min_shared: int = 4) -> dict:
+    """Pairs requests and their positions by token content.  The two models wrap the same text in different chat templates, so
+    the same token sits at a different position on each side: positions cannot be compared directly.  A request of B goes
+    to the A request it shares the most token ids with (counted with multiplicity; a tie is ambiguous and left out); the two
+    token sequences are then aligned by their longest common runs (difflib, id equality only), and only positions inside
+    a common run are paired.  Returns {'map': {reqB: reqA}, 'pos': {reqB: {posB: posA}}, 'ambiguous', 'unmatched_b'}."""
+    import difflib
+    cntA = {ra: Counter(d.values()) for ra, d in seqA.items()}
+    out, posmap, ambiguous = {}, {}, 0
+    for rb, d in seqB.items():
+        cb = Counter(d.values())
+        scored = sorted(((sum((cb & ca).values()), ra) for ra, ca in cntA.items()), reverse=True)
+        if not scored or scored[0][0] < min_shared:
+            continue
+        if len(scored) > 1 and scored[1][0] == scored[0][0]:
+            ambiguous += 1
+            continue
+        ra = scored[0][1]
+        pa, pb = sorted(seqA[ra]), sorted(d)
+        ta, tb = [seqA[ra][x] for x in pa], [d[x] for x in pb]
+        sm = difflib.SequenceMatcher(None, tb, ta, autojunk=False)
+        pm = {}
+        for blk in sm.get_matching_blocks():
+            for i in range(blk.size):
+                pm[pb[blk.a + i]] = pa[blk.b + i]
+        if len(pm) >= min_shared:
+            out[rb] = ra
+            posmap[rb] = pm
+    return {"map": out, "pos": posmap, "ambiguous": ambiguous, "unmatched_b": len(seqB) - len(out) - ambiguous}
+
+
+def paired_rows(recA: dict, recB: dict, b2a: dict, posmap: dict):
     """Rows present in every layer of both recordings, in one order: returns (layers A, layers B) lists of index arrays
-    (one per layer, identical key order) and the sorted common keys."""
+    (one per layer, identical key order) and the sorted common keys (the A side's request * KEY + position)."""
     def keys(rec, translate):
         out = {}
         for l in layers_of(rec):
             r = rec[l]["req"]
             if translate is not None:
-                ok = np.array([int(x) in translate for x in r.tolist()], bool)
-                key = np.array([translate.get(int(x), -1) for x in r.tolist()], np.int64) * KEY + rec[l]["pos"]
-                key = np.where(ok, key, -1)
+                key = np.array([b2a[x] * KEY + posmap[x][q] if (x in b2a and q in posmap[x]) else -1
+                                for x, q in zip(r.tolist(), rec[l]["pos"].tolist())], np.int64)
             else:
                 key = r * KEY + rec[l]["pos"]
             out[l] = key
@@ -234,14 +280,21 @@ def pca_basis(X: np.ndarray, p: int):
 
 
 def coarse_scan(Xa_list, Xb_list, tr_mask, te_mask, p: int, rng) -> np.ndarray:
-    """Mean held-out R^2 of the two directions for every (35B layer, QFN layer), on per-layer PCA coordinates."""
+    """Mean held-out R^2 of the two directions for every (35B layer, QFN layer), on per-layer PCA coordinates.  The lists hold
+    loaders (a call returns the layer's rows): each layer is loaded, projected to p coordinates and dropped."""
     Za, Zb = [], []
-    for X in Xa_list:
-        mu, V = pca_basis(X[tr_mask][:4000], p)
+    tr_idx = np.flatnonzero(tr_mask)
+    sub = tr_idx[np.linspace(0, len(tr_idx) - 1, min(4000, len(tr_idx))).astype(np.int64)]   # spread over the training requests
+    for load in Xa_list:
+        X = load()
+        mu, V = pca_basis(X[sub], p)
         Za.append((X - mu) @ V)
-    for X in Xb_list:
-        mu, V = pca_basis(X[tr_mask][:4000], p)
+        del X
+    for load in Xb_list:
+        X = load()
+        mu, V = pca_basis(X[sub], p)
         Zb.append((X - mu) @ V)
+        del X
     S = np.zeros((len(Za), len(Zb)))
     for i, A in enumerate(Za):
         for j, B in enumerate(Zb):
@@ -261,13 +314,13 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     recA, recB = read_rtr2(a_path, a_h), read_rtr2(b_path, b_h)
     la, lb = layers_of(recA), layers_of(recB)
     seqA, seqB = request_seqs(recA), request_seqs(recB)
-    m = match_requests(seqA, seqB)
+    m = align_requests(seqA, seqB)
     b2a = m["map"]
     if len(set(b2a.values())) < len(b2a):
         raise SystemExit("two QFN requests matched one 35B request: the recordings are not the same prompts")
     if len(b2a) < min_requests:
         raise SystemExit("only %d requests matched between the two recordings (need %d); same prompts on both?" % (len(b2a), min_requests))
-    idxA, idxB, common = paired_rows(recA, recB, b2a)
+    idxA, idxB, common = paired_rows(recA, recB, b2a, m["pos"])
     keyA = common // KEY                  # the 35B request of each common row
     tok_check = 0
     # the same tokens on both sides at every common row
@@ -287,17 +340,15 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     if te.sum() == 0 or tr.sum() < 8:
         raise SystemExit("too few rows for a split")
 
-    Xa_all = {l: bf16_to_f32(recA[l]["x"][idxA[l]]) for l in la}
-    Xb_all = {l: bf16_to_f32(recB[l]["x"][idxB[l]]) for l in lb}
-    Xa_list = [Xa_all[l] for l in la]
-    Xb_list = [Xb_all[l] for l in lb]
+    Xa_list = [(lambda l=l: x_of(recA, l, idxA[l])) for l in la]
+    Xb_list = [(lambda l=l: x_of(recB, l, idxB[l])) for l in lb]
     S = coarse_scan(Xa_list, Xb_list, tr, te, coarse_pca, None)
     order = np.argsort(-S, axis=None)[:top]
     print("coarse scan: %dx%d pairs in %.1fs; best coarse score %.3f" % (len(la), len(lb), time.time() - t0, S.max()))
     pairs = []
     for flat in order:
         i, j = divmod(int(flat), len(lb))
-        A, B = Xa_list[i], Xb_list[j]
+        A, B = Xa_list[i](), Xb_list[j]()
         Yn = B[tr][np.random.default_rng(seed + i * 100 + j).permutation(int(tr.sum()))]
         fwd, Wf, mxf, myf = fit_pair(A[tr], B[tr], A[va], B[va], A[te], B[te], Y_tr_null=Yn)
         bwd, Wb, mxb, myb = fit_pair(B[tr], A[tr], B[va], A[va], B[te], A[te])

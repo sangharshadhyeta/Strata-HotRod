@@ -103,14 +103,22 @@ def measure(args, layers):
             return np.array(d, dtype=np.float32)
         return quants.dequantize(np.asarray(d), t.tensor_type).astype(np.float32)
 
+    # the model's width, from its own router (experts x n_embd): the trace does not record it
+    w0 = deq("blk.%d.ffn_gate_inp.weight" % layers[0])
+    hidden = int(w0.shape[-1]) if w0.ndim == 2 else 2560
+    kinds = ("decode", "prefill") if args.prefill else ("decode",)   # --prefill: the prompt rows of an RTR2 trace count too
     X = {l: [] for l in layers}
     IDS = {l: [] for l in layers}
+    seen = {l: 0 for l in layers}
     for tp in args.trace:
-        for rec in trace_reader.iter_records(tp, want_x=True):
-            if rec["kind"] != "decode" or rec["layer"] not in X:
+        for rec in trace_reader.iter_records(tp, want_x=True, hidden=hidden):
+            if rec["kind"] not in kinds or rec["layer"] not in X:
                 continue
             l = rec["layer"]
             for i in range(rec["n_tok"]):
+                seen[l] += 1
+                if (seen[l] - 1) % args.every != 0:   # --every n: one row in n, so the rows spread over the whole trace
+                    continue
                 if len(X[l]) < args.rows:
                     X[l].append(rec["x"][i].copy())
                     IDS[l].append(rec["ids"][i].astype(np.int64))
@@ -123,7 +131,7 @@ def measure(args, layers):
         if len(X[l]) < args.min_rows:
             print("layer %d: only %d rows in the trace, skipped" % (l, len(X[l])), flush=True)
             continue
-        W = deq("blk.%d.ffn_gate_inp.weight" % l).reshape(-1, 2560)
+        W = deq("blk.%d.ffn_gate_inp.weight" % l).reshape(-1, hidden)
         x = (np.stack(X[l]).astype(np.uint32) << 16).view(np.float32)
         ids = np.stack(IDS[l])
         N = len(x)
@@ -179,6 +187,8 @@ def main(argv=None):
     ap.add_argument("--part", default="0/1", help="k/n: measure only layers l with l %% n == k (a short job per run)")
     ap.add_argument("--from-rank", type=int, default=3, help="ranks below this are never dropped (the stand-ins' floor)")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--prefill", action="store_true", help="also take the prompt rows of an RTR2 trace (STRATA_ROUTER_TRACE_PREFILL=1), not only decode rows")
+    ap.add_argument("--every", type=int, default=1, help="take one row in this many, so the rows spread over the whole trace")
     ap.add_argument("--min-rows", type=int, default=50, help="a layer with fewer rows in the capture is skipped this run")
     a = ap.parse_args(argv)
     if a.layers <= 0:
