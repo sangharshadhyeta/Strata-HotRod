@@ -487,12 +487,14 @@ function startApiPoll() {
     startApiPoll();
   }, apiPanelOn() ? 2000 : 5000);
 }
-// the server's message as the page's message: a user bubble; a system or tool message is one too, its label says what it is
+// the server's message as the page's message, in the bubble of its role; every one that came in the request is labelled
+// as sent by the program (an assistant turn the program supplied must not read as the model's answer)
 function apiChatMessages(entry) {
   const time = entry.started_at * 1000;
+  const sent = tr("api.sent", "sent in the request");
   const out = entry.messages.map((x) => (x.role === "assistant"
-    ? {role: "assistant", text: x.text, reasoning: "", time}
-    : {role: "user", text: x.text, time, ...(x.role === "user" ? {} : {label: x.role})}));
+    ? {role: "assistant", text: x.text, reasoning: "", time, label: `${x.role} · ${sent}`}
+    : {role: "user", text: x.text, time, label: `${x.role} · ${sent}`}));
   apiReply = {role: "assistant", text: "", reasoning: "", time};
   out.push(apiReply);
   return out;
@@ -519,17 +521,35 @@ function apiEvent(id, ev) {
   apiReply.text += ev.text || "";
   apiReply.reasoning += ev.reasoning || "";
   apiReply.error = ev.error || null;
-  apiReply.meta = ev.done ? apiMeta(ev) : "";
-  apiReply.liveMeta = ev.done ? "" : tr("api.answering", "answering");
+  const reply = tr("api.reply", "reply");
+  apiReply.meta = ev.done ? [reply, apiMeta(ev)].filter(Boolean).join(" · ") : "";
+  apiReply.liveMeta = ev.done ? "" : `${reply} · ${tr("api.answering", "answering")}`;
   const el = $("chat").lastElementChild;
-  if (el && el.classList.contains("st-msg--assistant")) updateAssistant(el, apiReply, !ev.done);
+  if (el && el.classList.contains("st-msg--assistant")) {
+    updateAssistant(el, apiReply, !ev.done);
+    // done with thinking only (no answer text): the thinking block and the meta line, not an empty bubble
+    const bubble = el.querySelector(".st-bubble");
+    if (bubble) bubble.hidden = !!ev.done && !apiReply.text && !apiReply.error;
+  }
   scrollDown();
 }
-// the role of a message that is not the user's or the answer: its meta line says so (msgEl writes "You")
+// the messages that came in the request carry their label (role, "sent in the request"); the model's reply is the last
+// item, after a thin line that separates what was sent from what came back
 function labelApi() {
-  for (const el of $("chat").querySelectorAll(".st-msg--user")) {
+  const last = messages.length - 1;
+  for (const el of $("chat").querySelectorAll(".st-msg")) {
     const m = messages[+el.dataset.i];
-    if (m && m.label) el.querySelector(".st-msg__meta").textContent = `${m.label} · ${timeStr(m.time)}`;
+    if (!m || !m.label) continue;
+    if (el.classList.contains("st-msg--user")) el.querySelector(".st-msg__meta").textContent = `${m.label} · ${timeStr(m.time)}`;
+    else el.querySelector(".meta-text").textContent = m.label;
+  }
+  const replyEl = $("chat").querySelector(`.st-msg[data-i="${last}"]`);
+  if (replyEl && last > 0) {
+    const sep = document.createElement("div");
+    sep.className = "api-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.style.cssText = "border-top:1px solid currentColor;opacity:.25;margin:10px 0";
+    replyEl.before(sep);
   }
 }
 async function followApi(id) {
