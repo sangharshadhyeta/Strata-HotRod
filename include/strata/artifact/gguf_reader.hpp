@@ -288,7 +288,7 @@ struct MetaValue {
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool keep_all = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -339,7 +339,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (keep_all || i < 64) v.items.push_back(std::move(e)); // a sample, unless the caller needs every item (the vocabulary)
         }
         break;
     }
@@ -443,7 +443,9 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            // the vocabulary is kept whole: a control token is looked up by its exact text (read_geometry)
+            const bool vocab = key == "tokenizer.ggml.tokens";
+            meta_.emplace(std::move(key), read_value(c, t, 0, vocab));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
@@ -730,6 +732,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         if ((int64_t) v->u < 0 || (int64_t) v->u >= g.n_vocab)
             return p + "ple.image_token_id = " + std::to_string((int64_t) v->u) + " is not a token of this vocabulary";
         g.image_token_id = (int64_t) v->u;
+    } else if (const MetaValue* t = f.get("tokenizer.ggml.tokens");
+               t && t->type == MetaType::ARRAY && t->items.size() == t->count) {
+        // second source, when the arch key is absent: the control token whose text is exactly "<|image_pad|>" (exact
+        // string equality on the whole vocabulary entry, no pattern).  Absent from the vocabulary too: -1 (no pictures).
+        constexpr const char* kImagePadText = "<|image_pad|>";
+        for (size_t i = 0; i < t->items.size(); ++i)
+            if (t->items[i].s == kImagePadText) { g.image_token_id = (int64_t) i; break; }
     }
 
     if (g.n_head % g.n_head_kv != 0)
