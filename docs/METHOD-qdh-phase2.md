@@ -9,6 +9,12 @@ inventory of §0a (a full survey of the tree, 14 Dec; the items marked "checked"
 M4/M5 come from the notes of the stopped milestone agent: line numbers are to be re-checked by the next one. Not yet
 in: the alignment numbers of step M1 (running).
 
+**What this pair is for (owner, 14 Dec).** The main target is Qwen4 Air as the host; the 35B with QFN experts is the
+practice run on the two models that are on disk. So the yardstick for every step is *does the machinery carry over to
+another pair*, not *does QFN improve the 35B*: tools and engine paths take a host and a donor by file and shape, the two
+roles are swappable (the 35B is the host here and the donor in the target), and a negative result on this pair is a
+finding about the pair, not a reason to stop building the method. Nothing about Air's shape is assumed.
+
 ---
 
 ## 0a. Inventory: what the tree already has for each item (search first, then propose)
