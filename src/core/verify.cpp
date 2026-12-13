@@ -5494,17 +5494,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   cs, err))
                 return false;
 #endif
-        } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && layer_native_bf16_enabled() &&
-                   w_sgi == nullptr && !(fused_router_experts(NE) && K == 10)) {
-            // Any other router shape (Qwen4: 256 experts, top-8): the window's logits in one column-batched BF16 projection
-            // and its top-k in one launch.  moe_route's per-token path is bf16_gemv_fp32_mmvf on each row, which is what
-            // the _cols form runs per column, and the generic router_top10 is one block per row with the same arithmetic
-            // (its row strides are the runtime NE and K).  Only taken where moe_route would take router_top10 too.
-            try {
-                strata::kernels::bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                                          N, NE, n, cs);
-                router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
-            } catch (const std::exception& e) { err = "verify router (batched): " + std::string(e.what()); return false; }
+        } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && w_sgi == nullptr &&
+                   !(fused_router_experts(NE) && K == 10)) {
+            // Any router shape the fused 512x10 kernels do not take (Qwen4: 256 experts, top-8): the existing window router
+            // (layer.cpp moe_route_window, until now gfx906-only here) - the window's logits in one column-batched BF16
+            // projection and its top-k in one launch, each row bitwise moe_route's own (it falls back to moe_route per row
+            // where the native BF16 projection is off).  Row strides are the runtime NE and K.
+            if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                  cs, err))
+                return false;
         } else
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
