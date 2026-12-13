@@ -215,44 +215,62 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
-// STRATA_PF_HC_FOLD / STRATA_PF_FUSED_COMBINE: one block per token runs its HC rows c = 0..HC-1 in turn, so the MoE combine
-// (COMBINE: bo is formed in registers from Dm, never written), the residual write (WRITE), the row norm with the BF16 image
-// (always) and the next half's inject projection (INJ: the dot of the image with the inject weights, accumulated per thread
-// as the image is written, reduced at the end) are one pass.  Per row the arithmetic is gr_write_norm_rs_kernel's and
-// gr_norm_rs_kernel's: the same thread-to-element mapping, the same ss order and block_sum, so COMBINE and WRITE without INJ
-// are bit-exact with moe_combine + gr_write_norm_rs (or gr_norm_rs).  INJ sums in another order than the GEMM (rounding level).
-constexpr int GRW_BLOCK = 256;   // threads a token's block takes (the stride of every per-thread loop below)
+// STRATA_PF_HC_FOLD / STRATA_PF_FUSED_COMBINE: one block per token runs its HC rows c = 0..HC-1 in turn (GRW_BLOCK threads).
+// Each row takes the residual write (WRITE: R += the token's bo scaled by the row's inject gate; COMBINE: bo is the MoE combine,
+// formed here from Dm and never written), the sum of squares and rs, and the BF16 (or FP16) image of the normed row. The row is
+// staged in shared memory (xs): thread tid sums its columns d = tid + GRW_BLOCK k in gr_write_norm_rs_kernel's order and reduces
+// with block_sum, so R, rs and the image are bit-identical to the unfused kernels. The columns are then moved four at a time
+// (float4 / uint2). INJ takes the next half's inject projection from the image the thread just wrote: its 4 columns times the
+// 4 BF16 inject weights of each stream (one uint2 load per stream), accumulated per thread and reduced at the end. That sum is
+// in another order than the GEMM's (rounding level).
+constexpr int GRW_BLOCK = 256;                                   // threads per token block (the stride of the per-thread loops)
+constexpr int GRW_VEC = 4;                                       // columns per vector access: a float4 of FP32, a uint2 of 16-bit
+constexpr int GRW_ALIGN = 16;                                    // bytes: the float4 accesses need 16-byte aligned rows and weights
+constexpr int GRW_MAX_N = GRW_PER * GRW_BLOCK;                   // the widest residual row a block stages (2560)
+constexpr int GRW_PER4 = (GRW_MAX_N / GRW_VEC + GRW_BLOCK - 1) / GRW_BLOCK;   // column groups a thread takes (3)
+// 4 blocks per SM: 4 x 256 threads x 64 registers fills the SM's 64K registers; the INJ instance needs under 64 (ptxas -v)
+constexpr int GRW_MIN_BLOCKS = 4;
 template <bool WRITE, bool COMBINE, bool INJ>
-__global__ void __launch_bounds__(GRW_BLOCK) gr_hc_tok_kernel(
+__global__ void __launch_bounds__(GRW_BLOCK, GRW_MIN_BLOCKS) gr_hc_tok_kernel(
     float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ Dm, const int32_t* __restrict__ slot,
     const float* __restrict__ moe_w, const float* __restrict__ shared, const float* __restrict__ sg, int64_t K,
     const float* __restrict__ inj, int64_t inj_ld, const float* __restrict__ w_norm, float eps, float* __restrict__ rs_out,
     uint16_t* __restrict__ xn16, uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img,
     const uint16_t* __restrict__ w_inj, float* __restrict__ inj_out, int n_e) {
     __shared__ float sh[32];
+    __shared__ __align__(16) float xs[GRW_MAX_N];
     __shared__ float inj_sh[INJ ? HC : 1][GRW_BLOCK / 32];
     const int64_t t = blockIdx.x;
     const int tid = threadIdx.x;
-    // the token's combined (or residual-source) columns, in registers: the thread's columns d = tid + GRW_BLOCK k
-    float bo_v[GRW_PER];
+    const int n4 = n_e / GRW_VEC;
+    // the token's residual source in registers: thread tid owns the column groups g = tid + GRW_BLOCK k
+    float4 bo_v[WRITE ? GRW_PER4 : 1];
+    if constexpr (WRITE) {
 #pragma unroll
-    for (int k = 0; k < GRW_PER; ++k) {
-        const int d = tid + k * GRW_BLOCK;
-        float b = 0.0f;
-        if constexpr (COMBINE) {   // moe_combine_kernel's order: the experts in slot order, then the shared expert
-            if (d < n_e) {
-                float s = 0.0f;
-                for (int64_t e = 0; e < K; ++e) {
-                    const int64_t r = slot[t * K + e];
-                    s = fmaf(moe_w[t * K + e], Dm[r * n_e + d], s);
+        for (int k = 0; k < GRW_PER4; ++k) {
+            const int g = tid + k * GRW_BLOCK;
+            float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (g < n4) {
+                if constexpr (COMBINE) {   // moe_combine's order: the experts in slot order from 0, then the shared expert
+                    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    for (int64_t e = 0; e < K; ++e) {
+                        const float we = moe_w[t * K + e];
+                        const int64_t r = slot[t * K + e];
+                        const float4 v = reinterpret_cast<const float4*>(Dm + r * n_e)[g];
+                        s.x = fmaf(we, v.x, s.x);
+                        s.y = fmaf(we, v.y, s.y);
+                        s.z = fmaf(we, v.z, s.z);
+                        s.w = fmaf(we, v.w, s.w);
+                    }
+                    const float gate = sigm(sg[t]);
+                    const float4 sv = reinterpret_cast<const float4*>(shared + t * n_e)[g];
+                    b = make_float4(s.x + sv.x * gate, s.y + sv.y * gate, s.z + sv.z * gate, s.w + sv.w * gate);
+                } else {
+                    b = reinterpret_cast<const float4*>(bo + t * n_e)[g];
                 }
-                const float g = sigm(sg[t]);
-                b = s + shared[t * n_e + d] * g;
             }
-        } else if constexpr (WRITE) {
-            if (d < n_e) b = bo[t * n_e + d];
+            bo_v[k] = b;
         }
-        bo_v[k] = b;
     }
     float inj_acc[INJ ? HC : 1];
     if constexpr (INJ) {
@@ -262,42 +280,66 @@ __global__ void __launch_bounds__(GRW_BLOCK) gr_hc_tok_kernel(
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
         const int64_t row = t * HC + c;
-        float* r = R + row * n_e;
+        float4* r4 = reinterpret_cast<float4*>(R + row * n_e);
         const float sc = WRITE ? 2.0f * sigm(inj[t * inj_ld + c] / (float) HC) : 0.0f;
-        float x[GRW_PER];
-        float ss = 0.0f;
 #pragma unroll
-        for (int k = 0; k < GRW_PER; ++k) {
-            const int d = tid + k * GRW_BLOCK;
-            if (d < n_e) {
-                const float xv = WRITE ? fmaf(bo_v[k], sc, r[d]) : r[d];
-                if constexpr (WRITE) r[d] = xv;
-                x[k] = xv;
-                ss += xv * xv;
+        for (int k = 0; k < GRW_PER4; ++k) {
+            const int g = tid + k * GRW_BLOCK;
+            if (g < n4) {
+                float4 xv = r4[g];
+                if constexpr (WRITE) {
+                    xv = make_float4(fmaf(bo_v[k].x, sc, xv.x), fmaf(bo_v[k].y, sc, xv.y), fmaf(bo_v[k].z, sc, xv.z),
+                                     fmaf(bo_v[k].w, sc, xv.w));
+                    r4[g] = xv;
+                }
+                reinterpret_cast<float4*>(xs)[g] = xv;
             }
         }
+        __syncthreads();
+        // the sum of squares in gr_write_norm_rs_kernel's order: thread tid takes d = tid + GRW_BLOCK k
+        float ss = 0.0f;
+        for (int d = tid; d < n_e; d += GRW_BLOCK) ss += xs[d] * xs[d];
         const float rs = rsqrtf(block_sum(ss, sh) / (float) n_e + eps);
         if (tid == 0) rs_out[row] = rs;
         const int64_t xo = t * ldx + (int64_t) c * n_e;
+        const float4* w4 = reinterpret_cast<const float4*>(w_norm + (int64_t) c * n_e);
+        uint2* x2 = reinterpret_cast<uint2*>(xn16 + xo);
+        uint2* xlo2 = xn16_lo ? reinterpret_cast<uint2*>(xn16_lo + xo) : nullptr;
 #pragma unroll
-        for (int k = 0; k < GRW_PER; ++k) {
-            const int d = tid + k * GRW_BLOCK;
-            if (d < n_e) {
-                const float y = x[k] * rs * w_norm[c * n_e + d];
-                const uint16_t h = act16(y);
-                const uint16_t o = f16img ? bf_to_hf_conv(h) : h;
-                xn16[xo + d] = o;
-                if (xn16_lo) xn16_lo[xo + d] = bf_lo(y, h);
+        for (int k = 0; k < GRW_PER4; ++k) {
+            const int g = tid + k * GRW_BLOCK;
+            if (g < n4) {
+                const float4 xv = reinterpret_cast<const float4*>(xs)[g];
+                const float4 wv = w4[g];
+                const float y0 = xv.x * rs * wv.x, y1 = xv.y * rs * wv.y;
+                const float y2 = xv.z * rs * wv.z, y3 = xv.w * rs * wv.w;
+                const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
+                const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0;
+                const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
+                const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2;
+                const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
+                x2[g] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+                if (xlo2) {
+                    const uint16_t l0 = bf_lo(y0, h0), l1 = bf_lo(y1, h1), l2 = bf_lo(y2, h2), l3 = bf_lo(y3, h3);
+                    xlo2[g] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+                }
                 if constexpr (INJ) {   // the value the GEMM reads: the stored image
-                    const float fx = f16img ? __half2float(__ushort_as_half(o)) : __uint_as_float((uint32_t) o << 16);
+                    const float f0 = f16img ? __half2float(__ushort_as_half(o0)) : __uint_as_float((uint32_t) o0 << 16);
+                    const float f1 = f16img ? __half2float(__ushort_as_half(o1)) : __uint_as_float((uint32_t) o1 << 16);
+                    const float f2 = f16img ? __half2float(__ushort_as_half(o2)) : __uint_as_float((uint32_t) o2 << 16);
+                    const float f3 = f16img ? __half2float(__ushort_as_half(o3)) : __uint_as_float((uint32_t) o3 << 16);
 #pragma unroll
                     for (int j = 0; j < HC; ++j) {
-                        const float wv = __uint_as_float((uint32_t) w_inj[(int64_t) j * HC * n_e + c * n_e + d] << 16);
-                        inj_acc[j] = fmaf(fx, wv, inj_acc[j]);
+                        const uint2 wi = reinterpret_cast<const uint2*>(w_inj + (int64_t) j * HC * n_e + (int64_t) c * n_e)[g];
+                        inj_acc[j] = fmaf(f0, __uint_as_float((uint32_t) wi.x << 16), inj_acc[j]);
+                        inj_acc[j] = fmaf(f1, __uint_as_float(wi.x & 0xffff0000u), inj_acc[j]);
+                        inj_acc[j] = fmaf(f2, __uint_as_float((uint32_t) wi.y << 16), inj_acc[j]);
+                        inj_acc[j] = fmaf(f3, __uint_as_float(wi.y & 0xffff0000u), inj_acc[j]);
                     }
                 }
             }
         }
+        __syncthreads();   // xs is restaged by the next row
     }
     if constexpr (INJ) {
 #pragma unroll
@@ -2973,6 +3015,16 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
                                                                                       (int) n_e);
     check("gr_write_norm_rs");
 }
+// gr_hc_tok_kernel's vector accesses take GRW_VEC columns at a time: the width and the image stride must be whole groups, the
+// weights 16-byte aligned, and the row must fit the block's staged row (GRW_MAX_N). Refused loudly, as check() does.
+void hc_tok_geometry(const char* what, int64_t n_e, int64_t ldx, const void* w_norm, const void* w_inj) {
+    const bool aligned = reinterpret_cast<uintptr_t>(w_norm) % GRW_ALIGN == 0 &&
+                         (w_inj == nullptr || reinterpret_cast<uintptr_t>(w_inj) % GRW_ALIGN == 0);
+    if (n_e > 0 && n_e <= GRW_MAX_N && n_e % GRW_VEC == 0 && ldx % GRW_VEC == 0 && aligned) return;
+    std::fprintf(stderr, "prefill %s: n_e %lld, ldx %lld: needs n_e and ldx multiples of %d up to %d, 16-byte aligned weights\n",
+                 what, (long long) n_e, (long long) ldx, GRW_VEC, GRW_MAX_N);
+    std::exit(1);
+}
 // gr_hc_tok_kernel's launches: one per instance (WRITE, COMBINE, INJ); the combine is the write's (COMBINE implies WRITE)
 void gr_write_norm_rs_tok(float* R, const float* bo, const float* Dm, const int32_t* slot, const float* moe_w, int64_t K,
                           const float* shared, const float* sg, const float* inj, int64_t inj_ld,
@@ -2980,6 +3032,7 @@ void gr_write_norm_rs_tok(float* R, const float* bo, const float* Dm, const int3
                           bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e) {
     cudaStream_t s = (cudaStream_t) stream;
     const int64_t ld = ldx > 0 ? ldx : n_e * HC;
+    hc_tok_geometry("gr_write_norm_rs_tok", n_e, ld, w_norm_next, w_inj);
     const unsigned grid = (unsigned) T;
     if (Dm != nullptr && w_inj != nullptr)
         gr_hc_tok_kernel<true, true, true><<<grid, GRW_BLOCK, 0, s>>>(R, nullptr, Dm, slot, moe_w, shared, sg, K, inj, inj_ld,
@@ -2999,6 +3052,7 @@ void gr_norm_rs_tok(const float* R, const float* w_norm, float eps, float* rs, u
                     int64_t ldx, bool f16img, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, int64_t n_e) {
     cudaStream_t s = (cudaStream_t) stream;
     const int64_t ld = ldx > 0 ? ldx : n_e * HC;
+    hc_tok_geometry("gr_norm_rs_tok", n_e, ld, w_norm, w_inj);
     // WRITE false: R is only read (the kernel's R parameter is written only under WRITE)
     gr_hc_tok_kernel<false, false, true><<<(unsigned) T, GRW_BLOCK, 0, s>>>(const_cast<float*>(R), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, 0, nullptr, 0, w_norm, eps, rs, xn16, xn16_lo, ld, f16img ? 1 : 0, w_inj, inj_out, (int) n_e);
