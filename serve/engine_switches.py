@@ -61,6 +61,9 @@ ROWS = [
      "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "
      "before. Applies only to models with K-quant experts; without the library the FP16 path is used.",
      env_on_off()),
+    ("STRATA_PF_FUSED_Q4", "Fused K-quant prompt experts (Qwen4)", "toggle", False,
+     "Qwen4's prompt experts (Q4_K, Q5_K, Q6_K, Q5_1, Q8_0 in the fused native kernels, CUDA) run the fused kernels instead of "
+     "MMQ, for the layers they cover. Off: MMQ, as before. Not yet measured as a default.", env_on_off()),
     ("STRATA_HC_UPMIX", "Fused stream up-projection (prompt)", "toggle", True,
      "The prompt's hyper-connection up projection runs as one fused kernel (chunks of 33+ tokens), compiled for both "
      "models' shapes. Answers exact; off: the unfused GEMM pair, as before.", env_on_off()),

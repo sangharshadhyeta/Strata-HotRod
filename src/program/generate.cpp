@@ -5275,9 +5275,9 @@ int main(int argc, char** argv) {
     strata::core::lowrank_set_shape(g.n_embd, g.n_ff, g.n_expert, g.n_layers);   // the low-rank copies' sizes; a file of another shape or model is refused (STRATA_LOWRANK=1: one line)
     strata::core::layer_skip_set_experts((int) g.n_expert);   // layer-skips.bin's columns are the model's experts
 #if defined(STRATA_PREFILL_MMQ)
-    if (!strata::prefill::fused::native_set_shape(g.n_embd, g.n_ff))   // the native fused prompt experts: Qwen3.8's shape only
-        std::fprintf(stderr, "strata generate: the native fused prompt experts are for n_embd 2560 / n_ff 640 (Qwen3.8): this model's "
-                             "prompt experts run the MMQ / FP16 path\n");
+    if (!strata::prefill::fused::native_set_shape(g.n_embd, g.n_ff))   // the native fused prompt experts: Qwen3.8's shape, and Qwen4's with STRATA_PF_FUSED_Q4=1
+        std::fprintf(stderr, "strata generate: the native fused prompt experts are for n_embd 2560 / n_ff 640 (Qwen3.8), or 2048 / 512 "
+                             "(Qwen4, STRATA_PF_FUSED_Q4=1): this model's prompt experts run the MMQ / FP16 path\n");
 #endif
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {

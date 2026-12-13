@@ -124,6 +124,7 @@ void group(const int32_t*, int64_t, int, int, void*, int32_t*, int32_t*, void*) 
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
 bool native_supported(int, int) { return false; }
 bool native_set_shape(int64_t, int64_t) { return true; }   // no native kernels in this build: nothing to refuse
+bool native_q4_shape() { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
@@ -1803,8 +1804,11 @@ const MmqPlan& mmq_plan(const Dims& d) {
         const int64_t kin_w = lay.latent ? lay.expert_embd : (int64_t) N;   // the experts' input / output width
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+            // STRATA_PF_FUSED_Q4=1 (Qwen4's shape): a layer the native kernels take runs them, not MMQ (the same plan entry as
+            // a layer MMQ does not fit, below); every other layer keeps MMQ
+            const bool q4_fused = lay.native && fused::native_q4_shape() && fused::native_supported(gt, dt);
             // #420: a tile on every GPU for these shapes (gate+up: 2 * FF rows, down: N rows), else the FP16 path
-            if (!mmq::fits(gt, 2 * FF) || !mmq::fits(dt, kin_w)) {
+            if (q4_fused || !mmq::fits(gt, 2 * FF) || !mmq::fits(dt, kin_w)) {
                 p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
                 if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
