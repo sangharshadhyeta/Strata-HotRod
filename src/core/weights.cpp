@@ -1,5 +1,6 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/core/pinned.hpp"
 #include <vector>
 #include <cmath>
 
@@ -596,6 +597,57 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->bytes = q.size() + sc.size() * 4;
     }
     bytes = total;
+    return true;
+}
+
+// ---- STRATA_ROUTER_DELTA (opt-in; see router_delta.hpp for the file and the rounding) ----
+
+bool router_delta_read_file(const std::string& path, RouterDelta& out, std::string& why) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { why = "cannot open " + path; return false; }
+    std::vector<uint8_t> bytes;
+    uint8_t buf[1 << 16];
+    size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + got);
+    std::fclose(f);
+    if (!router_delta_parse(bytes.data(), bytes.size(), out, why)) return false;
+    out.digest = fnv1a64(bytes.data(), bytes.size());
+    return true;
+}
+
+bool WeightTable::apply_router_delta(const RouterDelta& d, int64_t& patched, std::string& err) {
+    patched = 0;
+    const uint64_t elems = (uint64_t) d.n_expert * (uint64_t) d.n_embd;
+    for (const RouterDeltaLayer& L : d.layers) {
+        if (L.alpha == 0.f) continue;   // alpha 0: the layer is not touched at all
+        const std::string name = "blk." + std::to_string(L.layer) + ".ffn_gate_inp.weight";
+        const auto it = table_.find(name);
+        if (it == table_.end() || !it->second.resident || it->second.data == nullptr) continue;   // not in this table
+        WeightRef& r = it->second;
+        // the router's arena copy: n_expert rows of n_embd bf16, row-major (ne0 = n_embd is the contiguous axis)
+        if (r.kind != WeightKind::Bf16InF32 || (uint64_t) r.elements != elems || r.bytes != elems * 2) {
+            err = name + " is not a bf16 router of " + std::to_string(d.n_expert) + " x " + std::to_string(d.n_embd);
+            return false;
+        }
+        std::vector<uint16_t> h((size_t) elems);
+        if (cudaMemcpy(h.data(), r.data, (size_t) elems * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = name + ": read back for the router delta failed";
+            return false;
+        }
+        for (int64_t e = 0; e < d.n_expert; ++e) {
+            const float ab = L.alpha * L.b[(size_t) e];
+            for (int64_t j = 0; j < d.n_embd; ++j) {
+                uint16_t& v = h[(size_t) (e * d.n_embd + j)];
+                // one rounding: bf16(W + alpha b_e w_j), W exact in f32 (a bf16 value is its own f32 image)
+                v = router_delta_f32_to_bf16(router_delta_bf16_to_f32(v) + ab * L.w[(size_t) j]);
+            }
+        }
+        if (cudaMemcpy((void*) r.data, h.data(), (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = name + ": upload of the patched router failed";
+            return false;
+        }
+        ++patched;
+    }
     return true;
 }
 

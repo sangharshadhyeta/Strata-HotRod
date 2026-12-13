@@ -206,6 +206,8 @@ ROWS = [
      "Time what the GPU look-ahead and its learner cost per decode window (one line per request, and its parts: gemv per distance, learner, top-k, mask and tail).", env_on_off()),
     ("STRATA_LA_GEMV_Q8", "Look-ahead router at 8 bits", "toggle", False,
      "Rank the experts the look-ahead guesses with an 8-bit copy of each router (half the bytes of the bf16 rows; the copies take VRAM; speed not yet measured).", env_on_off()),
+    ("STRATA_ROUTER_DELTA", "Router delta file", "text", "",
+     "A side file of rank-1 terms added to the routers of chosen layers (the model's files are not changed). Empty: the routers are the model's own. A file for another model or shape is refused at start.", {}),
     ("STRATA_LA_SCORE_ON_TRAIN", "Look-ahead learner on training windows", "toggle", False,
      "Run the look-ahead learner's forward and scoring only in the windows it trains, so a window no reader needs skips the GEMV.", env_on_off()),
     ("STRATA_LA_LEARN_NEXT", "Look-ahead learner beside the window", "words", "0",

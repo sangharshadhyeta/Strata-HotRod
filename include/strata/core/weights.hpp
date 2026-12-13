@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include "strata/core/router_delta.hpp"
 #include <map>
 #include <set>
 #include <string>
@@ -145,6 +146,10 @@ public:
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
+    /// STRATA_ROUTER_DELTA: W' = W + alpha * b w^T on each present layer's ffn_gate_inp that is resident in THIS table, in
+    /// place in the bf16 arena (read back, added in f32, rounded once to bf16, written back).  `patched` = layers changed.
+    /// Refuses (false, `err`) a router that is not bf16 or not of the file's shape.  The caller sets the device first.
+    bool apply_router_delta(const RouterDelta& d, int64_t& patched, std::string& err);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

@@ -8081,6 +8081,12 @@ def prompt_cache_fingerprint(cfg: dict) -> str:
         st_exe = os.stat(exe) if exe and os.path.exists(exe) else None
         parts += [st_exe.st_size if st_exe else 0, st_exe.st_mtime_ns if st_exe else 0]
     parts.append(state_args)
+    # STRATA_ROUTER_DELTA (the engine also folds its digest into the disk-session fingerprint): a saved prompt of the unpatched router
+    # is not reused under a delta file; the engine refuses it anyway, this only avoids the wasted restore
+    delta = (cfg.get("env") or {}).get("STRATA_ROUTER_DELTA") if isinstance(cfg.get("env"), dict) else None
+    if delta and os.path.isfile(delta):
+        with open(delta, "rb") as fh:
+            parts.append(hashlib.sha256(fh.read()).hexdigest())
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 

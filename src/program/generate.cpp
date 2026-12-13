@@ -8515,6 +8515,41 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: the model identity is unknown (%s): the learned state files are neither loaded nor saved\n", fe.c_str());
         }
     }
+    // STRATA_ROUTER_DELTA=<file> (opt-in; router_delta.hpp): rank-1 terms W' = W + alpha b w^T on the routers, applied in place to the
+    // bf16 router arenas (the primary table and each later GPU stage's) before any consumer reads one, so every consumer (decode, prefill,
+    // look-ahead, the RAM copy of the routers, the 8-bit look-ahead copy made later) sees the same patched matrix.  A mismatch of the model
+    // identity or the shape refuses the file and the routers stay as they are.  The file's digest joins the session config fingerprint
+    // below (only when it is set), so a saved session of the unpatched router is not restored under the patch.
+    uint64_t router_delta_digest = 0;
+    if (const char* rdp = std::getenv("STRATA_ROUTER_DELTA"); rdp != nullptr && rdp[0] != '\0') {
+        strata::core::RouterDelta rd;
+        std::string why, aerr;
+        if (!strata::core::router_delta_read_file(rdp, rd, why) ||
+            !strata::core::router_delta_check(rd, model_fp.value_or(0), g.n_layers, g.n_expert, g.n_embd, why)) {
+            std::fprintf(stderr, "strata: STRATA_ROUTER_DELTA=%s refused: %s; the routers are unchanged\n", rdp, why.c_str());
+        } else {
+            int prev_dev = 0;
+            (void) cudaGetDevice(&prev_dev);
+            int64_t patched = 0;
+            bool ok = wt.apply_router_delta(rd, patched, aerr);
+            for (auto& st : stages) {
+                if (!ok || !st) continue;
+                int64_t n_st = 0;
+                (void) cudaSetDevice(st->dev);
+                ok = st->wt.apply_router_delta(rd, n_st, aerr);
+                patched += n_st;
+            }
+            (void) cudaSetDevice(prev_dev);
+            if (!ok) {
+                // a mismatch is found on the first layer, before anything is written; this is only a failed copy
+                std::fprintf(stderr, "strata: STRATA_ROUTER_DELTA=%s: %s (a copy failed part way: restart without the switch)\n", rdp, aerr.c_str());
+            } else {
+                router_delta_digest = rd.digest;
+                std::fprintf(stderr, "strata: STRATA_ROUTER_DELTA=%s: %lld layer(s) patched of %zu in the file, max |alpha| %.6g\n", rdp,
+                             (long long) patched, rd.layers.size(), (double) rd.max_abs_alpha());
+            }
+        }
+    }
     // The learned profile in use (taken before the model's files were opened, so it is checked here, at the identity): its <profile>.key sidecar
     // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the file and its key are
     // set aside as <profile>.stale-<their identity> (nothing is deleted); this start keeps the experts it already placed, writes nothing, and the
@@ -11481,6 +11516,8 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // STRATA_ROUTER_DELTA: only when a delta was applied, so an unset run keeps its fingerprint
+                if (router_delta_digest != 0) c.switches.push_back({"router_delta", (int64_t) router_delta_digest});
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
