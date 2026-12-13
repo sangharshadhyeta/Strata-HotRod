@@ -22,7 +22,8 @@ pull requests are welcome.</p>
 <h2 align="center">111 GB of model. 30 GB of RAM. 12 GB of VRAM. Zero cloud.</h2>
 
 <p align="center"><b>A 125-billion-parameter AI on one gaming card, streaming from your SSD.</b><br>
-Nothing leaves your PC.</p>
+Nothing leaves your PC.<br>
+<b>New: Qwen4-35B-A3B at about 100 tokens/s on the same card, on the <a href="https://github.com/sangharshadhyeta/Strata-HotRod/tree/qwen4-load">qwen4-load</a> branch.</b></p>
 
 <p align="center">
 🔥 <b>hot experts</b> on the card &nbsp;→&nbsp; 🌡️ <b>warm</b> in RAM &nbsp;→&nbsp; ❄️ <b>cold</b> on the SSD
@@ -73,6 +74,12 @@ on the same PC at 15-25 tokens/s in short tests on 14 Nov (131K context, three q
 tokens/s; the learners were still cold, and it has not been measured as widely as IQ3_S).
 
 </div>
+
+> ### 🚀 Looking for Qwen4-35B-A3B? It is on the `qwen4-load` branch.
+> **Go to the [`qwen4-load` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/qwen4-load)**: the same engine serves
+> Qwen4-35B-A3B (Unsloth UD-Q4_K_XL) at 97-106 tokens/s with MTP drafts on this PC (13 Dec, 262K context), beside Qwen3.8. It is
+> experimental and set up by hand (its README has the build, pack and run commands); stand-ins and the other routing features are
+> being ported to it one by one. This page covers Qwen3.8 until that work is done.
 
 > ### 🐋 Looking for DeepSeek-V4.1-Flash? It is on another branch.
 > **Go to the [`ds-v41` branch](https://github.com/sangharshadhyeta/Strata-HotRod/tree/ds-v41)**: it has its own engine
