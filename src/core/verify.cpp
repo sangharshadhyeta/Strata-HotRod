@@ -8917,7 +8917,9 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
     static const bool brake_step = [] { const char* v = std::getenv("STRATA_ROUTE_BRAKE_STEP"); return v != nullptr && std::atoi(v) != 0; }();
     if (brake_step && decode && c.auto_on) {
         tail = 0.0f;
-        strata::kernels::route_cfg_set_floor((int) std::min<long long>((long long) c.lo + c.req_brakes, (long long) c.hi + 1));
+        // (the model's last rank bounds the floor: on a top-8 model hi + 1 = 10 would name a rank that does not exist)
+        strata::kernels::route_cfg_set_floor((int) std::min<long long>((long long) strata::core::clamp_rank(c.lo) + c.req_brakes,
+                                                                       (long long) strata::core::clamp_rank(c.hi) + 1));
     } else if (brake_step) {
         strata::kernels::route_cfg_set_floor(c.lo);
     }
