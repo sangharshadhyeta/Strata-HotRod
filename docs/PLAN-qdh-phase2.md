@@ -253,6 +253,31 @@ content as new? If yes, it is the model's own knowledge and the router is alread
 does not carry it and it has to be learned in. (`/root/.claude/jobs/743230e4/tmp/thought/`, trace under
 `/mnt/nvme/strata-data/qdh/thought/`.)
 
+**Result of the paired-case test (14 Dec, the 35B, exact weights; 80 items x 3 continuations, 240 cases, every token
+recorded; scripts and outputs in `/root/.claude/jobs/743230e4/tmp/thought/`, trace `…/qdh/thought/q4_pairs.rtr2`).**
+One direction per layer, fitted on four kinds of task and tested on the fifth (arithmetic, code trace, long division,
+ordering facts, record entries):
+
+| Layer | "already had" scores above "new" on the unseen kind | the same with labels shuffled | where "same names, new content" falls (0 = new, 1 = already had) |
+| --- | --- | --- | --- |
+| 0 | 85% | 49% | 0.81 |
+| 5 | 99% | 58% | 0.57 |
+| 10 | 100% (80 of 80) | 46% | 0.61 |
+| 20 | 100% | 53% | 0.38 |
+| 25 | 100% | 48% | 0.24 |
+| 30 | 100% | 51% | 0.36 |
+| 39 | 100% | 52% | 0.28 |
+
+So the state does carry it: from layer 5 up, a single direction separates a thought already had from new work on kinds
+of task it never saw, and from layer 20 up it treats reused names with new content mostly as new. It is the model's
+own; nothing in it was written by us. Applied unchanged to the real reply of §3e case (b): the long division scores as
+new work (-0.2 to -0.3 at layer 20, rows 1000-3500) and everything after it, the change of approach and the re-check,
+scores higher (0 to +0.14) - the reverse of the likeness measure, which had flagged the honest division.
+**Limits:** the cases are templated; "already had" shares more tokens with the first working than the control does, so
+part of the direction may still be token reuse (the next control: the same thought with no token in common, e.g.
+numbers in digits against numbers in words); one real reply; on real text the scores are small beside the +-0.5 of the
+fitted cases; only the 35B so far.
+
 **What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
 outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
 
