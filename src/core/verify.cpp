@@ -5628,12 +5628,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::route_pred_bias_add(strata::kernels::route_pred_logits(), strata::kernels::route_pred_model_b(tgt[0]), n, s);
                     // STRATA_LA_LEARN: the leader's slot of the learned correction replaces the guess; this window's input is kept for the training steps
                     if (la_learn_win) strata::kernels::la_learn_forward(la_visit(l, pass), dist, mixed_ + tb * N, n, s);   // (the visit's own buffers, any pass)
-                    if (NE == 512 && K == 10)   // the Qwen3.8 router: the pinned 512 x 10 top-10, unchanged
-                        native_router_top10_multi(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
-                                                  strata::kernels::route_pred_weights(), n, s);
-                    else   // the model's own (experts, k): the compiled instance of native_router_topk
-                        native_router_topk(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
-                                           strata::kernels::route_pred_weights(), (int) NE, (int) K, n, s);
+                    // the model's own (experts, k): native_router_topk picks the compiled instance by shape (512 x 10 the pinned top-10)
+                    native_router_topk(strata::kernels::route_pred_logits(), strata::kernels::route_pred_dev(tgt[di], dist),
+                                       strata::kernels::route_pred_weights(), (int) NE, (int) K, n, s);
                     // STRATA_MASK: the guesses follow the target layer's mask by the router's rule (no row_shift: a prefetch, not an output)
                     if (native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact)
                         if (const uint8_t* mk = strata::kernels::route_mask_layer(tgt[di], g.n_expert)) {
@@ -5715,13 +5712,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   cs, err))
                 return false;
 #endif
-        } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && w_sgi == nullptr &&
-                   !(NE == 512 && K == 10)) {
-            // Every shape but the Flash-Next pinned 512 x 10 (its per-token path with native routing off, as before; with native routing
-            // on the branch above takes every compiled (experts, k) pair): the existing window router
+        } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && w_sgi == nullptr) {
+            // Every shape not taken by the branch above (native routing off, or no compiled instance for (NE, K)): the window router
             // (layer.cpp moe_route_window, until now gfx906-only here) - the window's logits in one column-batched BF16
             // projection and its top-k in one launch, each row bitwise moe_route's own (it falls back to moe_route per row
-            // where the native BF16 projection is off).  Row strides are the runtime NE and K.
+            // where the native BF16 projection is off, so it is the per-token path exactly).  Row strides are the runtime NE and K.
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;

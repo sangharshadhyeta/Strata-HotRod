@@ -4552,10 +4552,8 @@ void la_mtp_forward(const float* x, int n, void* stream) {
     }
     la_fwd_u_k<<<kLaRows, 256, 0, cs>>>(a);
     la_fwd_pred_k<<<(n * s.NE + 255) / 256, 256, 0, cs>>>(a);
-    // the drafter's compiled (NE, K).  512 x 10 keeps its multi-row top-10 kernel exactly as before (bit-identical for Qwen3.8); the other
-    // compiled shape takes the generic top-k (native_router_topk's own instance)
-    if (m.NE == 512 && m.K == 10) native_router_top10_multi(m.route, m.pids, m.pw, n, stream);
-    else native_router_topk(m.route, m.pids, m.pw, m.NE, m.K, n, stream);
+    // the drafter's compiled (NE, K): native_router_topk picks the instance by shape (512 x 10 the pinned top-10, the other compiled shape its own)
+    native_router_topk(m.route, m.pids, m.pw, m.NE, m.K, n, stream);
     la_mtp_pub_k<<<1, 128, 0, cs>>>(m.pids, n, m.K, m.pred_d);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
