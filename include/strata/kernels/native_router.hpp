@@ -98,7 +98,7 @@ int route_cfg_floor();                                           ///< the stand-
 /// launchers throw until it is called, and route_mask_set with another count is refused). Throws for any other value.
 void route_cfg_set_experts(int n_expert, int top_k);
 /// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
-/// Throws until route_cfg_set_experts has been called. The look-ahead and the learner accept only 512 x 10 (they refuse otherwise).
+/// Throws until route_cfg_set_experts has been called. The look-ahead accepts only its compiled (experts, k) pairs (512 x 10, 256 x 8) and throws for others.
 int route_cfg_k();
 /// True when the route kernels have a compiled instance for top-k routing (with_route_k refuses any other k).
 bool route_k_supported(int k);

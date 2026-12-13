@@ -1910,9 +1910,9 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < K) wout[t * K + lane] = selected / selected_sum;
 }
-// STRATA_PREFILL_STANDIN (opt-in): the decode stand-in rule (native_router.cu route_resident_k) on a prompt chunk's top-10, one warp per
+// STRATA_PREFILL_STANDIN (opt-in): the decode stand-in rule (native_router.cu route_resident_k) on a prompt chunk's K picks (the model's top-k), one warp per
 // token, in place.  A pick at rank r in [lo, hi] that is not resident (res < 0) is replaced by the best-scoring resident expert not already
-// among the ten, when its logit is within `margin` of the pick's; the edge rank lo - 1 (when edge >= 0 and lo > 0) only within `edge`.
+// among the K picks, when its logit is within `margin` of the pick's; the edge rank lo - 1 (when edge >= 0 and lo > 0) only within `edge`.
 // Ranks are visited in order (a swap changes the set already picked).  A token with a swap gets its ten weights again as the softmax of the
 // chosen logits, as route_resident_k does; a token without one keeps the router's weights.  `pre` (T x 10) keeps the router's own ten.
 __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -2789,7 +2789,7 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
                    int32_t* pre, void* stream, const StandinRule& rule, const StandinRule& rule_norec,
                    const strata::kernels::LoopPick* lp, const strata::kernels::LoopPick* lp_norec, int64_t k) {
     if (k < 1 || k > kStandinKMax) refuse_qwen38("standin_route (experts a token: 1..32)", k, 10);
-    // the loop tables (LoopPick::orig, sub) are laid out ten a token: a loop on another K is refused.  A call without a
+    // the loop tables (LoopPick::orig, sub) are laid out K a token: a loop on a K it does not support is refused.  A call without a
     // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
     if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k))
         refuse_qwen38("standin_route with a loop table", k, 10);

@@ -86,7 +86,7 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
                             void* stream, int64_t ld16 = 0, int64_t hv = 48, int64_t conv_ch = 10240);
 
 // ---- MoE
-/// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
+/// softmax over the experts, top-k (ties to the lower id), weights renormalised over the K picks (the native router).
 /// k: experts a token (Qwen3.8 10; 1..32).
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t k = 10);
 /// One stand-in rule's values for a visit: the floor `lo` and the last rank `hi`, the exact edge (`edge` >= 0: rank lo - 1 takes a stand-in
@@ -100,8 +100,8 @@ struct StandinRule {
     float budget_tail;
     float wmax;   // STRATA_ROUTE_WMAX (decode's rule): a pick whose router weight (before any swap) is >= wmax stays exact; 0 = off
 };
-/// STRATA_PREFILL_STANDIN: the decode stand-in rule (route_resident_k) on the top-10 in place, ranks lo..hi of `rule`, `margin` logits (`rule.edge`
-/// for the rank lo - 1 when >= 0).  `res` is the layer's residency row (slot or -1, the experts the GPU holds now); `pre` (T x 10) receives the
+/// STRATA_PREFILL_STANDIN: the decode stand-in rule (route_resident_k) on the K picks (the model's top-k) in place, ranks lo..hi of `rule`, `margin` logits (`rule.edge`
+/// for the rank lo - 1 when >= 0).  `res` is the layer's residency row (slot or -1, the experts the GPU holds now); `pre` (T x K) receives the
 /// router's own picks before any swap.  Tokens without a swap keep the router's weights.  `rule.budget` > 0 (STRATA_ROUTE_BUDGET): ranks below
 /// lo are replaced only when w * gap <= budget (route_resident_k's rule), and the loop starts at rank 0.  `rule.budget_tail` > 0
 /// (STRATA_ROUTE_BUDGET_TAIL): ranks at or above lo are replaced only when w * max(gap, 0) <= budget_tail, instead of the margin.
