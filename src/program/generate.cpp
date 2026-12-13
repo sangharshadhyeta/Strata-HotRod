@@ -1747,6 +1747,8 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
 }
+// STRATA_LA_LEARN set by the engine's own default (a latent pack, below), not by the user: the learner is then not an explicit request
+static bool g_la_learn_defaulted = false;
 // setenv(..., 0) on both platforms: an explicit setting of the user wins
 static void strata_set_env_default(const char* name, const char* value) {
 #if defined(_WIN32)
@@ -4309,6 +4311,7 @@ int main(int argc, char** argv) {
             // (two rounds of three questions each, within noise): the accuracy is the gain so far, not speed.
             if (std::getenv("STRATA_LA_LEARN") == nullptr) {
                 strata_set_env_default("STRATA_LA_LEARN", "1");
+                g_la_learn_defaulted = true;
                 std::fprintf(stderr, "strata generate: latent experts: the learned look-ahead on by default (STRATA_LA_LEARN=0 turns it off)\n");
             }
             // The residency profile learns too (serve mode): the engine saves what its adaptive tier learned as profile-learned.bin beside the
@@ -8675,6 +8678,17 @@ int main(int argc, char** argv) {
     // Plan v0.3 P4: with a PROFILE-filled cache the residency is static, so the hit decision moves onto the
     // device and the token graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
     std::vector<int32_t> host_res;
+    // Nothing to read, decided from the residency before any verifier is built (a feature with nothing to do takes no memory):
+    //  host_all_vram: every expert is in VRAM (the table below is filled), so no expert can miss and nothing is copied over PCIe;
+    //  experts_in_ram: every expert is in the RAM arena, or in the RAM complement of the files (all_in_ram): nothing is read from the files;
+    //  la_idle: then nothing reads the look-ahead's picks (no ring, and the learner was not asked for by the user), so its learner is not taken.
+    bool host_all_vram = false;
+    // (the RAM arena, or a complete RAM complement of the files: read live, the complement is sized after the table)
+    auto experts_in_ram = [&]() { return srcp != nullptr && srcp->all_in_ram(); };
+    const bool ring_asked = [] { const char* v = std::getenv("STRATA_RING"); return v != nullptr && std::atoi(v) != 0; }();
+    // (STRATA_MTP_LA=1, the drafter's learner, runs only on the main learner: asking for it asks for the learner too)
+    const bool learner_asked = (!g_la_learn_defaulted && [] { const char* v = std::getenv("STRATA_LA_LEARN"); return v != nullptr && std::atoi(v) != 0; }()) ||
+                               [] { const char* v = std::getenv("STRATA_MTP_LA"); return v != nullptr && std::atoi(v) == 1; }();
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
@@ -8696,6 +8710,7 @@ int main(int argc, char** argv) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
+        host_all_vram = resident == (int64_t) host_res.size();   // every expert has a VRAM slot: the table holds no miss
         if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
             res_put(d_res) != cudaSuccess) {
@@ -9530,16 +9545,19 @@ int main(int argc, char** argv) {
                          o.resident_budget > 0 ? "A larger --resident-budget-gib (the lend region comes after the ranked experts), or a smaller --prefill,"
                                                : "A smaller --prefill, or auto,");
         if (resident_ok) {
+            // every expert in VRAM: no swap round ever runs (the rounds are off then, see !all_experts_resident below), so the exchange
+            // buffers (up to 96 blobs of page-locked RAM) are not taken
+            const bool swaps_idle = host_all_vram;
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
             // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
-                                                        std::min<int64_t>(o.adapt_swaps, 96)))
+            if (o.adapt_async && !swaps_idle && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
+                                                                       std::min<int64_t>(o.adapt_swaps, 96)))
                 adapt_async_off(err.c_str());
             // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
             // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
-            if (o.adapt_async && !src.exchange_pinned())
+            if (o.adapt_async && !swaps_idle && !src.exchange_pinned())
                 adapt_async_off("the exchange buffers could not be page-locked");
-            if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
+            if (o.adapt_every > 0 && o.adapt_swaps > 0 && !swaps_idle &&
                 !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
                 std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
                 return 1;
@@ -10304,13 +10322,18 @@ int main(int argc, char** argv) {
                     if (nm.rfind("predictor-", 0) == 0 && f.path().extension() == ".bin") { saved = true; break; }
                 }
             strata::core::Verifier::la_learn_set_saved(saved);
-            if (std::getenv("STRATA_LA_LEARN") == nullptr)
+            // (not when nothing reads the picks: the verifier says so, see VerifyHits::lookahead_idle)
+            if (std::getenv("STRATA_LA_LEARN") == nullptr && !((host_all_vram || experts_in_ram()) && !ring_asked))
                 std::fprintf(stderr, "strata serve: look-ahead learner (auto): %s\n",
                              saved ? "on - a learned predictor is kept and loaded" : "on - no learned predictor kept: it learns from scratch (STRATA_LA_LEARN=0 turns it off)");
         }
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
+        // the look-ahead has no reader when no expert can miss or none is read from the files, and no ring is asked for (see host_all_vram)
+        const bool la_idle = (host_all_vram || experts_in_ram()) && !ring_asked && !learner_asked;
+        vh.all_in_vram = host_all_vram;
+        vh.lookahead_idle = la_idle;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
         // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
         if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("STRATA_ROUTE_RESIDENT") != nullptr &&
@@ -10469,6 +10492,8 @@ int main(int argc, char** argv) {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
                     strata::core::VerifyHits vs;
+                    vs.all_in_vram = host_all_vram;   // (the same residency for every stage: the table is the whole model's)
+                    vs.lookahead_idle = la_idle;
                     vs.d_res = gs.d_res;
                     vs.h_res = host_res.empty() ? nullptr : host_res.data();
                     vs.cache_base = gs.cache.device_slot(0);
@@ -10528,6 +10553,8 @@ int main(int argc, char** argv) {
                                    last ? nullptr : hand_b[(size_t) st]);
                 const strata::core::OnDevice on(gs.dev);
                 strata::core::VerifyHits vs;
+                vs.all_in_vram = host_all_vram;
+                vs.lookahead_idle = la_idle;
                 vs.d_res = gs.d_res;
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
                 vs.cache_base = gs.cache.device_slot(0);
@@ -11413,7 +11440,8 @@ int main(int argc, char** argv) {
         // Decided from what this start set up, no threshold.  (Qwen4 with every expert in RAM: about 6% of decode, 13 Dec.)
         {
             const bool ring_reads = fs_swap != nullptr && fs_swap->ring;
-            const bool warm_reads = drive.d.gpu_pred_warm && !all_experts_resident && !src.all_in_ram();
+            // (experts_in_ram: the RAM arena counts too - its experts are never read from the files, and the arena does not warm them)
+            const bool warm_reads = drive.d.gpu_pred_warm && !all_experts_resident && !experts_in_ram();
             if (strata::kernels::route_pred_active() && !ring_reads && !warm_reads && !strata::kernels::la_learn_active()) {
                 strata::kernels::route_pred_park(true);
                 drive.d.gpu_pred_warm = false;
@@ -20091,6 +20119,8 @@ int main(int argc, char** argv) {
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
+        vh.all_in_vram = host_all_vram;   // (the --spec path: the same residency table, see the serve path)
+        vh.lookahead_idle = (host_all_vram || experts_in_ram()) && !ring_asked && !learner_asked;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;

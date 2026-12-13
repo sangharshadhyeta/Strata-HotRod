@@ -144,6 +144,8 @@ static bool la_learn_env_on() {
     static const int mode = [] { const char* e = std::getenv("STRATA_LA_LEARN"); return e == nullptr ? 2 : (e[0] == '0' ? 0 : 1); }();
     return mode != 0;   // auto (2) and =1: on; =0: off (g_la_saved only decides whether a file is loaded)
 }
+// the engine found nothing to read the look-ahead's picks (VerifyHits::lookahead_idle): the learner was not allocated (Verifier::init)
+static bool la_learn_idle_ = false;
 static bool la_learn_timing_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_LA_LEARN_TIMING"); return e != nullptr && e[0] == '1'; }();
     return on;
@@ -3350,7 +3352,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if ((std::getenv("STRATA_LA_EDGE_SKIP") != nullptr && std::atoi(std::getenv("STRATA_LA_EDGE_SKIP")) != 0) && strata::kernels::route_pred_active())
         strata::kernels::route_pred_edge_skip_alloc();
     // STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned correction, its buffers allocated before any graph capture
-    if (la_learn_env_on() && g.n_expert == 512 && strata::kernels::route_pred_active()) {
+    // hits.lookahead_idle (the engine's call from the residency: every expert in VRAM, or in VRAM or RAM, and no ring): nothing reads the picks,
+    // so the learner's VRAM (about 100-170 MiB) is not taken.  It is taken when the look-ahead has a reader, or when the user turned it on (=1).
+    la_learn_idle_ = hits.lookahead_idle;
+    if (la_learn_idle_ && la_learn_env_on() && strata::kernels::route_pred_active())
+        std::fprintf(stderr, "strata verify: look-ahead learner not allocated: nothing reads its picks (every expert in VRAM or RAM, no ring)\n");
+    if (la_learn_env_on() && g.n_expert == 512 && strata::kernels::route_pred_active() && !la_learn_idle_) {
         std::string lm;
         // the learner's visits: every step of the full schedule (no loop: one per layer, visit == layer)
         const auto full = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, 0, g.n_layers);
@@ -3766,7 +3773,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        // the PCIe share's staging: taken only when an expert can miss (VerifyHits::all_in_vram: every expert in VRAM, nothing to copy)
+        staging_ = hits.all_in_vram ? nullptr : b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
@@ -3927,7 +3935,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = kStagingBlobs;
+    sink_.staging_cap = staging_ != nullptr ? kStagingBlobs : 0;
     (void) TS;
     // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
     // streams get the device's highest priority (HIP: the default priority, as the drafter's)
@@ -4200,7 +4208,7 @@ std::vector<strata::kernels::LoopStep> Verifier::cyc_owner_steps() const {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::la_learn_on() { return la_learn_env_on(); }
+bool Verifier::la_learn_on() { return la_learn_env_on() && !la_learn_idle_; }
 // the learner's visit of (layer, pass): its position in the full schedule (no loop: the layer); -1 when there is none
 int Verifier::la_visit(int64_t layer, int pass) const {
     if (pass < 0 || layer < 0 || layer >= la_visit_L_) return -1;
@@ -5772,7 +5780,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!stage_mark(cs, kStVram, err)) return false;
             wait_flag_ge(m_flagB_, ring, cs);                  // the PCIe share is in staging (DMA) or mapped
             if (!stage_mark(cs, kStPcieWait, err)) return false;
-            if (sink_.pcie_mode == 2) {                        // stage it with a copy kernel, then point at staging (G == 1 here)
+            if (sink_.pcie_mode == 2 && staging_ != nullptr) { // stage it with a copy kernel, then point at staging (G == 1 here)
                 uint8_t* stage = staging_ + (size_t) (grp * kStagingBlobs) * lay.max_blob;
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) kStagingBlobs, cs);
                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
@@ -5822,7 +5830,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // group of the next layer, whose fork comes after this layer's PCIe groups on cs.
             // (E7) with a device plan (dplan_s) the fork is recorded after the plan copy above, so the PCIe share's plan is on the stream; the
             // host's flag B is waited with the same skip word as the main path below (a device-planned group may not raise it)
-            const bool pf_early = pf_cs_ != nullptr && sink_.pcie_mode == 2 && !prof_on_;
+            const bool pf_early = pf_cs_ != nullptr && sink_.pcie_mode == 2 && staging_ != nullptr && !prof_on_;
             if (pf_early) {
                 cudaEventRecord(ev_pf_fork_, cs);
                 cudaStreamWaitEvent(pf_cs_, ev_pf_fork_, 0);
@@ -5844,7 +5852,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!stage_mark(cs, kStPcieWait, err)) return false;   // pcie-wait: the PCIe share's flag
             if (pf_early) {
                 cudaStreamWaitEvent(cs, ev_pf_join_, 0);           // STRATA_PCIE_EARLY: the fetch ran beside the VRAM groups
-            } else if (sink_.pcie_mode == 2) {                     // stage it with a copy kernel, then point at staging
+            } else if (sink_.pcie_mode == 2 && staging_ != nullptr) {   // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
@@ -7939,8 +7947,8 @@ void Verifier::set_plan_slot(int grp) {
     sink_.start2 = base + ptr_off + 4 * cap;
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.staging_cap = per;
+    sink_.staging = staging_ != nullptr ? (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob) : 0ull;
+    sink_.staging_cap = staging_ != nullptr ? per : 0;
 }
 
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
@@ -7970,6 +7978,11 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
+    if (stage == nullptr) {   // staging is not taken only when every expert is in VRAM (VerifyHits::all_in_vram): a copy now would be a wrong plan
+        std::fprintf(stderr, "strata DMA: an expert copy with no PCIe staging (every expert was taken to be in VRAM)\n");
+        std::fflush(stderr);
+        std::abort();
+    }
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
     // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
     // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never

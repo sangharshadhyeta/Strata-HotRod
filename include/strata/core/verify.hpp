@@ -113,6 +113,10 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+    /// every expert is in VRAM (no miss can reach the PCIe share): the PCIe staging is not allocated.  false when unknown.
+    bool all_in_vram = false;
+    /// nothing reads the look-ahead's picks (every expert in VRAM or in RAM, no ring, no learner asked for by the user): the learner is not allocated
+    bool lookahead_idle = false;
 };
 
 namespace subfit_learn {
