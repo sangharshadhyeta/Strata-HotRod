@@ -301,13 +301,13 @@ class Server(TempFolder):
 
 # The engine's cold-expert frames (SPEC section E).  The golden frame is the output of src/core/capture_cold_test.cpp (the C++
 # packer, built with g++ alone): the same record, byte for byte, as encode_record writes it.
-COLD_GOLDEN = ("7d000000ef312eee05680000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227374616e64696e223a"
-               "2d312c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b2278222c226632222c345d2c5b2279222c226632222c"
-               "345d5d7d003c00c000380000ff7b00680000003c")
+COLD_GOLDEN = ("92000000a2f58191057d0000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227374616e64696e223a"
+               "2d312c227374616e64696e5f72756c65223a226f6666222c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b22"
+               "78222c226632222c345d2c5b2279222c226632222c345d5d7d003c00c000380000ff7b00680000003c")
 
 
 class ColdFrames(unittest.TestCase):
-    META = {"layer": 3, "expert": 17, "token": 0, "standin": -1, "n_embd": 4, "n_out": 4}
+    META = {"layer": 3, "expert": 17, "token": 0, "standin": -1, "standin_rule": "off", "n_embd": 4, "n_out": 4}
     X = bytes([0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x00])   # fp16 1.0, -2.0, 0.5, 0.0 (little-endian)
     Y = bytes([0xFF, 0x7B, 0x00, 0x68, 0x00, 0x00, 0x00, 0x3C])   # fp16 65504, 2048, 0.0, 1.0
 
@@ -333,6 +333,7 @@ class ColdFrames(unittest.TestCase):
         self.assertEqual(meta["layer"], 3)
         self.assertEqual(meta["expert"], 17)
         self.assertEqual(meta["standin"], -1)
+        self.assertEqual(meta["standin_rule"], "off")       # the golden frame: stand-in rule off (no stand-in)
         self.assertEqual(arrays["x"], ("f2", self.X))      # the hook takes (dtype, data)
         self.assertEqual(arrays["y"], ("f2", self.Y))
 

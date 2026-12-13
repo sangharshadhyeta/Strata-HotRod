@@ -5969,6 +5969,10 @@ void FileExpertSource::pin_segs_build(uint64_t bytes, uint64_t reserve) {
 
 // ================================ THE ADAPTER ================================
 
+// SPEC-capture E: the device stand-in candidates of the pool's ids (the same [n][k] layout as ids; nullptr = the stand-in rule is off or
+// not captured this call).  Set and cleared by the verifier around each pool call, as expert_dispatch_set_weights is.
+thread_local const int32_t* t_cold_standin = nullptr;
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -6096,7 +6100,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     }
     if (cold_fs != nullptr)   // E: the SSD-read experts' inputs and outputs (y before the router weight; host only, after the pool)
         for (int64_t i = 0; i < k; ++i)
-            if (cold_one[(size_t) i]) cold_capture_sample(d.layers, ids[i], 0, x_f, n_embd, out + (size_t) i * (size_t) n_embd, n_embd);
+            if (cold_one[(size_t) i])
+                cold_capture_sample(d.layers, ids[i], 0, t_cold_standin != nullptr ? t_cold_standin[i] : -1, t_cold_standin != nullptr,
+                                    x_f, n_embd, out + (size_t) i * (size_t) n_embd, n_embd);
     ++d.layers;
     d.experts += k;
 }
@@ -7123,6 +7129,7 @@ float tail_weight_layer_mult(int64_t layer) {
 }
 void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank_threshold(rank) > 0 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
+void expert_dispatch_set_standin(const int32_t* s) { t_cold_standin = s; }
 void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
 
 namespace {
@@ -8222,7 +8229,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (cold_fs != nullptr)   // E: the SSD-read entries, computed above: x = the token's input row, y = its output row (before the router weight)
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (cold_of[(size_t) i])
-                cold_capture_sample(d.layers, ids[i], i / k, x_f + (size_t) (i / k) * (size_t) Hin, Hin, out + (size_t) i * (size_t) Hout, Hout);
+                cold_capture_sample(d.layers, ids[i], i / k, t_cold_standin != nullptr ? t_cold_standin[i] : -1, t_cold_standin != nullptr,
+                                    x_f + (size_t) (i / k) * (size_t) Hin, Hin, out + (size_t) i * (size_t) Hout, Hout);
     if (native && !latent && sample_want(d.layers)) {   // STRATA_LAYER_LEARN=sample: one skipped expert of this window, also computed exactly (a separate pool call; the window's own work is untouched)
         for (int64_t i = 0; i < n_tok * k; ++i) {
             if (kind[i] != -2) continue;

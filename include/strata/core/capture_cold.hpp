@@ -22,13 +22,17 @@ namespace strata::core {
 bool cold_capture_on();
 
 /// One cold-expert entry the CPU computed: `x` (n_x floats, the input row) and `y` (n_y floats, the output before the router
-/// weight).  Samples 1 in STRATA_CAPTURE_COLD_EVERY of the calls; a sampled one is packed and put in the ring (never waits).
+/// weight).  `standin` is the resident expert the device stand-in rule would have substituted for this pick (-1: none: a
+/// refused candidate, a rank the rule does not reach, or the pick was itself a substitute); `standin_rule_on` is false when the
+/// stand-in rule is off altogether (then `standin` is -1 and the record says "standin_rule":"off").
+/// Samples 1 in STRATA_CAPTURE_COLD_EVERY of the calls; a sampled one is packed and put in the ring (never waits).
 /// Host only: no CUDA call, and it is run from the CPU path after the expert's computation.
-void cold_capture_sample(int64_t layer, int64_t expert, int64_t token, const float* x, int64_t n_x, const float* y, int64_t n_y);
+void cold_capture_sample(int64_t layer, int64_t expert, int64_t token, int64_t standin, bool standin_rule_on, const float* x,
+                         int64_t n_x, const float* y, int64_t n_y);
 
 /// The frame for one sample, exactly as serve/capture_format.py's encode_record writes it.  x and y are fp16 bit patterns.
-std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t token, int64_t standin, const uint16_t* x,
-                                     int64_t n_x, const uint16_t* y, int64_t n_y);
+std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t token, int64_t standin, bool standin_rule_on,
+                                     const uint16_t* x, int64_t n_x, const uint16_t* y, int64_t n_y);
 
 /// IEEE binary16 bits of a float (round to nearest even).
 uint16_t cold_to_half(float f);

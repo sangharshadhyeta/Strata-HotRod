@@ -127,14 +127,17 @@ uint16_t cold_to_half(float f) {
     return bits;
 }
 
-std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t token, int64_t standin, const uint16_t* x,
-                                     int64_t n_x, const uint16_t* y, int64_t n_y) {
+std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t token, int64_t standin, bool standin_rule_on,
+                                     const uint16_t* x, int64_t n_x, const uint16_t* y, int64_t n_y) {
+    // no stand-in rule: there is no stand-in, whatever the caller passed (-1, and the record says "off")
+    const long long sv = standin_rule_on ? (long long) standin : -1LL;
     char json[320];
     const int jn = std::snprintf(json, sizeof json,
-                                 "{\"layer\":%lld,\"expert\":%lld,\"token\":%lld,\"standin\":%lld,\"n_embd\":%lld,\"n_out\":%lld,"
+                                 "{\"layer\":%lld,\"expert\":%lld,\"token\":%lld,\"standin\":%lld,\"standin_rule\":\"%s\","
+                                 "\"n_embd\":%lld,\"n_out\":%lld,"
                                  "\"arrays\":[[\"x\",\"f2\",%lld],[\"y\",\"f2\",%lld]]}",
-                                 (long long) layer, (long long) expert, (long long) token, (long long) standin, (long long) n_x,
-                                 (long long) n_y, (long long) n_x, (long long) n_y);
+                                 (long long) layer, (long long) expert, (long long) token, sv, standin_rule_on ? "device" : "off",
+                                 (long long) n_x, (long long) n_y, (long long) n_x, (long long) n_y);
     std::vector<uint8_t> body;
     body.reserve(1 + 4 + (size_t) jn + 2 * ((size_t) n_x + (size_t) n_y));
     body.push_back(kKindE);
@@ -150,14 +153,16 @@ std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t toke
     return frame;
 }
 
-void cold_capture_sample(int64_t layer, int64_t expert, int64_t token, const float* x, int64_t n_x, const float* y, int64_t n_y) {
+void cold_capture_sample(int64_t layer, int64_t expert, int64_t token, int64_t standin, bool standin_rule_on, const float* x,
+                         int64_t n_x, const float* y, int64_t n_y) {
     ColdConfig& c = config();
     if (!c.on) return;
     if (c.seen.fetch_add(1, std::memory_order_relaxed) % c.every != 0) return;
     std::vector<uint16_t> xh((size_t) n_x), yh((size_t) n_y);
     for (int64_t i = 0; i < n_x; ++i) xh[(size_t) i] = cold_to_half(x[i]);
     for (int64_t i = 0; i < n_y; ++i) yh[(size_t) i] = cold_to_half(y[i]);
-    const std::vector<uint8_t> frame = cold_pack_frame(layer, expert, token, -1, xh.data(), n_x, yh.data(), n_y);
+    const std::vector<uint8_t> frame =
+        cold_pack_frame(layer, expert, token, standin, standin_rule_on, xh.data(), n_x, yh.data(), n_y);
     c.ring->put(frame.data(), frame.size());   // never waits: a full ring drops the sample (CaptureRing counts it)
 }
 

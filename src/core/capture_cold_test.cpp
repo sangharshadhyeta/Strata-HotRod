@@ -61,7 +61,7 @@ int main() {
 
     const uint16_t xs[4] = {0x3C00, 0xC000, 0x3800, 0x0000};
     const uint16_t ys[4] = {0x7BFF, 0x6800, 0x0000, 0x3C00};
-    std::vector<uint8_t> f = strata::core::cold_pack_frame(3, 17, 0, -1, xs, 4, ys, 4);
+    std::vector<uint8_t> f = strata::core::cold_pack_frame(3, 17, 0, -1, false, xs, 4, ys, 4);   // golden: stand-in rule off
     const uint32_t body_len = u32(f, 0), crc = u32(f, 4);
     check(f.size() == 8 + body_len, "frame length = 8 + body length");
     check(crc == crc32_ref(f.data() + 8, body_len), "frame crc is the body's crc32");
@@ -70,7 +70,7 @@ int main() {
     const uint32_t jn = u32(f, 9);
     const std::string json((const char*) f.data() + 13, jn);
     const std::string want_json =
-        "{\"layer\":3,\"expert\":17,\"token\":0,\"standin\":-1,\"n_embd\":4,\"n_out\":4,\"arrays\":[[\"x\",\"f2\",4],[\"y\",\"f2\",4]]}";
+        "{\"layer\":3,\"expert\":17,\"token\":0,\"standin\":-1,\"standin_rule\":\"off\",\"n_embd\":4,\"n_out\":4,\"arrays\":[[\"x\",\"f2\",4],[\"y\",\"f2\",4]]}";
     check(json == want_json, "meta json");
     const size_t xo = 13 + jn;
     check(f.size() == xo + 16, "x then y bytes after the json");
@@ -82,8 +82,22 @@ int main() {
     // a float row through the float entry point: sample is taken only when STRATA_CAPTURE is on (off here: no write, no crash)
     const float x[3] = {1.0f, -2.0f, 0.5f};
     const float y[3] = {2049.0f, 0.0f, 1.0f};
-    strata::core::cold_capture_sample(0, 0, 0, x, 3, y, 3);
+    strata::core::cold_capture_sample(0, 0, 0, -1, false, x, 3, y, 3);
     check(!strata::core::cold_capture_on(), "off without STRATA_CAPTURE=1 and STRATA_CAPTURE_FD");
+
+    // the stand-in field: a rule-on record carries the stand-in id and says "device"; a rule-off record says "off" and
+    // is -1 whatever the caller passed (the stand-in is the device rule's: with the rule off there is none)
+    const std::vector<uint8_t> on42 = strata::core::cold_pack_frame(3, 17, 0, 42, true, xs, 4, ys, 4);
+    const uint32_t jn_on = u32(on42, 9);
+    const std::string json_on((const char*) on42.data() + 13, jn_on);
+    check(json_on.find("\"standin\":42,\"standin_rule\":\"device\"") != std::string::npos, "rule on: standin 42 and \"device\"");
+    const std::vector<uint8_t> off42 = strata::core::cold_pack_frame(3, 17, 0, 42, false, xs, 4, ys, 4);
+    const std::string json_off((const char*) off42.data() + 13, u32(off42, 9));
+    check(json_off.find("\"standin\":-1,\"standin_rule\":\"off\"") != std::string::npos, "rule off: standin forced to -1 and \"off\"");
+    check(off42 == f, "rule off with any standin equals the golden frame byte for byte");
+    const std::vector<uint8_t> neg = strata::core::cold_pack_frame(3, 17, 0, -1, true, xs, 4, ys, 4);
+    check(std::string((const char*) neg.data() + 13, u32(neg, 9)).find("\"standin\":-1,\"standin_rule\":\"device\"") != std::string::npos,
+          "rule on, no candidate: standin -1 and \"device\"");
 
     // the ring: whole records, in order, a full ring drops and counts
     strata::core::CaptureRing ring(f.size() * 2);

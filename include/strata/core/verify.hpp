@@ -1098,6 +1098,7 @@ private:
     int dbg_T_ = 0; int64_t dbg_pos0_ = 0;
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
+    int32_t* h_cand_ = nullptr;  int32_t* m_cand_ = nullptr;    // T * k, STRATA_CAPTURE only (null when off): the stand-in rule's candidate per pick
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
