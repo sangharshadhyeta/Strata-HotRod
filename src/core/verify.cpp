@@ -5638,8 +5638,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (sp_on_ && lrn_gate_ != nullptr && tb == 0)
             strata::kernels::subfit_probe_pre(ids_, lrn_rec_, lrn_gate_, (int) l, K, sp_.pre, sp_.clean, sp_.flag, cs);
         static const float route_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();
-        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr && !lp_exact)
-            route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
+        if (route_prior > 0.0f && native_router_topk_supported((int) NE, (int) K) && hits_.d_res != nullptr && !lp_exact)
+            route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, (int) NE,
+                              (int) K, cs);
         if (post_own) {
             try {
                 strata::kernels::RoutePostArgs pa{};
