@@ -4317,6 +4317,39 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // The mode by fit: the RAM arena (every expert loaded into RAM once) when the experts fit in this process's RAM room with the
+        // memory floor kept free, the tiered mode (--mmap-experts: the hottest in a RAM tier sized from the room, the rest read from the
+        // drive) when they do not.  The room is the engine's own reading (host_ram_room_bytes: MemAvailable or the cgroup limit, whichever
+        // is lower, less the kernel's reclaim reserve); nothing here is a fixed size.  --mmap-experts or --shared-expert-arena given: kept as
+        // asked; STRATA_FIT_AUTO=0: the arena whatever the room (the old behaviour, which refuses a load that cannot fit).
+        if (!o.mmap_experts && o.shared_expert_arena.empty() && !multi_gpu &&
+            [] { const char* v = std::getenv("STRATA_FIT_AUTO"); return v == nullptr || std::atoi(v) != 0; }()) {
+            const auto& lay0 = strata::kernels::cpu::expert_layout();
+            std::string room_note;
+            const uint64_t room = strata::core::host_ram_room_bytes(0, &room_note);
+            const uint64_t floor_b = (uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20;
+            const uint64_t need = lay0.total + (uint64_t) lay0.max_blob + floor_b;
+            if (room > 0 && lay0.total > 0 && need > room) {
+                o.mmap_experts = true;
+                // the same RAM-tier settings files mode takes when no budget is given (see the files-mode default above)
+                if (!o.resident_budget_given && !o.resident_cpu_experts && !o.expert_profile.empty()) {
+                    o.resident_budget_auto = true;
+                    o.resident_cpu_experts = true;
+                    o.resident_headroom = 4ull << 30;
+                    o.resident_pin = false;
+                    if (const char* v = std::getenv("STRATA_RESIDENT_PIN"); v != nullptr && std::string(v) == "1") o.resident_pin = true;
+                    if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
+                        o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+                }
+                std::fprintf(stderr, "strata generate: mode by fit: the experts (%.2f GiB) and the memory floor (%.2f GiB) do not fit in the RAM room "
+                                     "(%.2f GiB%s): the tiered mode (the hottest experts in RAM, the rest from the drive; STRATA_FIT_AUTO=0 keeps the "
+                                     "arena)\n", (double) lay0.total / 1073741824.0, (double) floor_b / 1073741824.0, (double) room / 1073741824.0,
+                             room_note.c_str());
+            } else if (room > 0 && lay0.total > 0) {
+                std::fprintf(stderr, "strata generate: mode by fit: the experts (%.2f GiB) fit in the RAM room (%.2f GiB): every expert in RAM, "
+                                     "nothing read from the drive at decode\n", (double) lay0.total / 1073741824.0, (double) room / 1073741824.0);
+            }
+        }
         // the latent MoE (native_experts.txt v6, latent-experts branch): the experts' rows are `expert_embd` wide, not n_embd wide, and a
         // layer also needs its D/U projections and the expert group labels, which the session-level LatentTab loads before the expert
         // cache is sized (below).  Decode (verify windows) and the chunked prompt path (prefill.cpp: D over the chunk by one GEMM, the experts
