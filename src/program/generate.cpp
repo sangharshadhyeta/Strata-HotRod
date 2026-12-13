@@ -1768,6 +1768,15 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
 }
+// The learned profile (profile-learned.bin) is taken when it exists and has the shipped one's dims, unless the restart that drops it is in
+// force (STRATA_PROFILE_DROPPED, set by the identity check at the model's identity).  g_learned_profile_taken: the file in use is the learned one.
+static bool g_learned_profile_taken = false;
+static bool learned_profile_usable(const std::filesystem::path& learned, const std::filesystem::path& shipped, std::error_code& pec) {
+    if (std::getenv("STRATA_PROFILE_DROPPED") != nullptr) return false;
+    if (!std::filesystem::exists(learned, pec) || !profile_dims_match(learned, shipped)) return false;
+    g_learned_profile_taken = true;
+    return true;
+}
 // online-tune.txt is keyed by its first line, "online-tune 2 fingerprint <hex> layers <n> experts <m>": the model identity (learned_identity) and
 // its shape.  A file without that exact line (the older format, or another model or shape) is not loaded; the tuner starts fresh.
 static std::string online_tune_key_line() {
@@ -3913,7 +3922,7 @@ int main(int argc, char** argv) {
         const fs::path shipped = o.expert_profile;
         const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
         o.expert_profile_save = learned.string();
-        if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+        if (learned_profile_usable(learned, shipped, pec)) {
             o.expert_profile = learned.string();
             std::fprintf(stderr, "strata generate: the learned residency profile %s is used (saved on the way; STRATA_LEARN_PROFILE=0 turns it off)\n",
                          learned.string().c_str());
@@ -4481,7 +4490,7 @@ int main(int argc, char** argv) {
                 const fs::path shipped = o.expert_profile;
                 const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
                 o.expert_profile_save = learned.string();
-                if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+                if (learned_profile_usable(learned, shipped, pec)) {
                     o.expert_profile = learned.string();
                     std::fprintf(stderr, "strata generate: latent experts: the learned residency profile %s is used (saved on the way; STRATA_LATENT_LEARN_PROFILE=0 turns it off)\n",
                                  learned.string().c_str());
@@ -4498,7 +4507,7 @@ int main(int argc, char** argv) {
             const fs::path shipped = o.expert_profile;
             const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
             o.expert_profile_save = learned.string();
-            if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+            if (learned_profile_usable(learned, shipped, pec)) {
                 o.expert_profile = learned.string();
                 std::fprintf(stderr, "strata generate: STRATA_LEARN_PROFILE: the learned residency profile %s is used (saved on the way)\n", learned.string().c_str());
             } else {
@@ -8382,6 +8391,32 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: the model identity is unknown (%s): the learned state files are neither loaded nor saved\n", fe.c_str());
         }
     }
+    // The learned profile in use (taken before the model's files were opened, so it is checked here, at the identity): its <profile>.key sidecar
+    // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the process starts again
+    // without the learned profile (STRATA_PROFILE_DROPPED), which rebuilds the ranking from the shipped one; one line says so.
+    if (g_learned_profile_taken && model_fp) {
+        std::string key_text;
+        if (std::ifstream kf(o.expert_profile + ".key"); kf) {
+            std::stringstream ks;
+            ks << kf.rdbuf();
+            key_text = ks.str();
+            if (key_text != strata::core::learned_key_line("profile-learned 1")) {
+                std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (its key differs): restarting without it, the ranking is rebuilt\n",
+                             o.expert_profile.c_str());
+                std::fflush(nullptr);
+#if !defined(_WIN32)
+                setenv("STRATA_PROFILE_DROPPED", "1", 1);
+                std::vector<char*> cav;
+                for (auto& s : g_start_argv) cav.push_back(const_cast<char*>(s.c_str()));
+                cav.push_back(nullptr);
+                if (!cav.empty()) execv("/proc/self/exe", cav.data());
+                std::fprintf(stderr, "strata generate: the restart could not be started (exec failed): the learned profile is kept\n");
+#else
+                std::fprintf(stderr, "strata generate: restart the engine to rebuild the ranking, or delete %s\n", o.expert_profile.c_str());
+#endif
+            }
+        }
+    }
     if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0') {
         if (model_fp)
             strata::kernels::la_learn_set_model(*model_fp);   // the LAL1 learner's key too: the same value the later call sets
@@ -12059,12 +12094,21 @@ int main(int argc, char** argv) {
                     std::stringstream tss;
                     tss << tf.rdbuf();
                     const std::string saved = tss.str();
-                    if (!saved.empty() && !online_tune_keyed(saved)) {
-                        std::fprintf(stderr, "strata serve: online tuner: %s is not for this model (another identity or shape, or the older format): starting fresh\n",
-                                     tuner_path.c_str());
-                    } else if (online_tuner.load(saved) > 0)
-                        std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
-                                     online_tuner.settled() ? "settled" : "tuning");
+                    if (!saved.empty() && online_tune_keyed(saved)) {
+                        if (online_tuner.load(saved) > 0)
+                            std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
+                                         online_tuner.settled() ? "settled" : "tuning");
+                    } else if (!saved.empty() && saved.rfind("online-tune ", 0) == 0) {
+                        std::fprintf(stderr, "strata serve: online tuner: %s is for another model or shape: starting fresh\n", tuner_path.c_str());
+                    } else if (!saved.empty()) {   // the older format (no key line): only the Qwen3.8 shape wrote it
+                        if (!strata::core::learned_legacy_shape(strata::core::learned_identity()))
+                            std::fprintf(stderr, "strata serve: online tuner: %s is the old format for another shape: starting fresh\n", tuner_path.c_str());
+                        else if (online_tuner.load(saved) > 0) {
+                            std::fprintf(stderr, "strata serve: legacy %s imported for this model; re-saved keyed\n", tuner_path.c_str());
+                            std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
+                                         online_tuner.settled() ? "settled" : "tuning");
+                        }
+                    }
                 }
                 std::fprintf(stderr, "strata serve: online tuner on%s: it compares settings on the decode windows it runs and keeps what is more than 3%% "
                                      "faster (STRATA_ONLINE_TUNE=0 turns it off)\n", burst ? " (burst)" : "");
