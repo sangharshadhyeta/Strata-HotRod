@@ -7695,6 +7695,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
+    // The hit kernels behind this path (moe_hit_grouped_s2, s2_expert_grouped.cu) read the canonical Q2_0 blob at the
+    // compile-time Qwen3.8 shape (H 2560, FF 640) and check no format: a native pack here would be read as Q2_0 and
+    // corrupt silently.  Native packs run their experts in verify windows only; refuse loudly if a path ever routes one here.
+    if (strata::kernels::cpu::expert_layout().native) {
+        d.failed = true;
+        d.fail = "the token-graph expert hit path takes only a canonical Q2_0 pack, not a native (GGUF) pack";
+        d.fail_layer = d.layers;
+        return;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
 
     if (phase == HitPhase::Launch) {
