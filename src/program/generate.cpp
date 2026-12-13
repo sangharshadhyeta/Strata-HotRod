@@ -152,6 +152,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <iomanip>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -18002,6 +18003,18 @@ int main(int argc, char** argv) {
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
+            // per draft position p (index p-1), counted as upstream does: p is reached when every draft before it was accepted
+            // and accepted when the verifier kept it.  Sized by the session's --spec (its drafts per window: --spec - 1), grown
+            // if a window is longer.
+            std::vector<int64_t> pos_reached(static_cast<size_t>(std::max(o.spec - 1, 0))), pos_accepted(pos_reached.size());
+            auto count_draft_positions = [&](int drafts, int acc) {
+                if (pos_reached.size() < static_cast<size_t>(drafts)) {
+                    pos_reached.resize(static_cast<size_t>(drafts), 0);
+                    pos_accepted.resize(static_cast<size_t>(drafts), 0);
+                }
+                for (int j = 0; j < std::min(acc + 1, drafts); ++j) ++pos_reached[static_cast<size_t>(j)];
+                for (int j = 0; j < acc; ++j) ++pos_accepted[static_cast<size_t>(j)];
+            };
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
             consumed.reserve((size_t) (n + max_new + S));
@@ -18546,6 +18559,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+                    count_draft_positions(A.T - 1, a);
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -19151,6 +19165,7 @@ int main(int argc, char** argv) {
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
+                    count_draft_positions(T - 1, a);
                 }
                 const bool tuner_ok = !merged && !first_window;   // a steady-state decode window: the online tuner times it
                 first_window = false;
@@ -19608,6 +19623,22 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            if (draft_offered > 0) {   // the same drafts by position: "p accepted/reached (percent)", then the pooled share
+                std::ostringstream pos_line;
+                pos_line << std::fixed << std::setprecision(0) << "strata serve: draft positions (accepted/reached):";
+                int64_t acc_all = 0, reached_all = 0;
+                for (size_t j = 0; j < pos_reached.size(); ++j) {
+                    if (pos_reached[j] == 0) continue;
+                    const double pct = 100.0 * (double) pos_accepted[j] / (double) pos_reached[j];
+                    pos_line << (j == 0 ? " " : ", ") << (j + 1) << " " << pos_accepted[j] << "/" << pos_reached[j]
+                             << " (" << pct << "%)";
+                    acc_all += pos_accepted[j];
+                    reached_all += pos_reached[j];
+                }
+                if (reached_all > 0)
+                    pos_line << ", mean per reached position " << 100.0 * (double) acc_all / (double) reached_all << "%";
+                std::fprintf(stderr, "%s\n", pos_line.str().c_str());
+            }
             if (latent_serve) {
                 unsigned long long gs[2];
                 strata::kernels::route_group_stats(gs);
