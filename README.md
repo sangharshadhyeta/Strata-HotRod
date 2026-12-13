@@ -22,7 +22,7 @@ pull requests are welcome.</p>
 <h2 align="center">111 GB of model. 30 GB of RAM. 12 GB of VRAM. Zero cloud.</h2>
 
 <p align="center"><b>A 125-billion-parameter AI on one gaming card, streaming from your SSD.</b><br>
-<b>And Qwen4-35B-A3B on the same card and the same binary at about 100 tokens/s.</b><br>
+<b>And Qwen4-35B-A3B on the same card and the same binary at 110-140 tokens/s.</b><br>
 Nothing leaves your PC.</p>
 
 <p align="center">
@@ -35,7 +35,7 @@ Nothing leaves your PC.</p>
   <img alt="12 GB VRAM" src="https://img.shields.io/badge/12%20GB-VRAM-76b900?style=for-the-badge">
   <img alt="IQ3_S, 78 GB: 50-70 tokens/s (131K context)" src="https://img.shields.io/badge/IQ3__S%2078%20GB-50--70%20TOK%2FS-e8590c?style=for-the-badge">
   <img alt="UD-Q4_K_XL, 111 GB: 21-25 tokens/s (13 Dec, serving features on)" src="https://img.shields.io/badge/Q4__K__XL%20111%20GB-21--25%20TOK%2FS-e8590c?style=for-the-badge">
-  <img alt="Qwen4-35B-A3B UD-Q4_K_XL with MTP drafts: 97-106 tokens/s, peaks near 120 (13 Dec, 262K context)" src="https://img.shields.io/badge/QWEN4%2035B--A3B-~100%20TOK%2FS-7048e8?style=for-the-badge">
+  <img alt="Qwen4-35B-A3B UD-Q4_K_XL with MTP drafts: 110-138 tokens/s, up to 140 (13 Dec, 262K context)" src="https://img.shields.io/badge/QWEN4%2035B--A3B-110--140%20TOK%2FS-7048e8?style=for-the-badge">
 </p>
 
 <p align="center">
@@ -62,7 +62,7 @@ Nothing leaves your PC.</p>
 <tr>
 <td align="center" width="20%"><h2>🧊 78 - 111 GB</h2>of Qwen3.8 on a <b>30 GB</b> PC (IQ3_S and UD-Q4_K_XL)</td>
 <td align="center" width="20%"><h2>🔥 50-70 / 21-25</h2>tokens/s on one RTX 3060: Qwen3.8 IQ3_S (131K context, short answers) / UD-Q4_K_XL (262K)</td>
-<td align="center" width="20%"><h2>🚀 97-106</h2>tokens/s for <a href="#qwen4-35b-a3b"><b>Qwen4-35B-A3B</b></a> with MTP drafts (peaks near 120, 262K context)</td>
+<td align="center" width="20%"><h2>🚀 110-140</h2>tokens/s for <a href="#qwen4-35b-a3b"><b>Qwen4-35B-A3B</b></a> with MTP drafts (13 Dec, 262K context)</td>
 <td align="center" width="20%"><h2>🐋 341 GB</h2>DeepSeek-V4.1-Flash: see the <a href="https://github.com/sangharshadhyeta/Strata-HotRod/tree/ds-v41"><b>ds-v41</b> branch</a></td>
 <td align="center" width="20%"><h2>⚡ 0.4 s</h2>to pick up a 45K-token conversation (next turn, from the saved state)</td>
 </tr>
@@ -96,7 +96,7 @@ architecture is read from the model file.
 
 | Model | Files | Status on this branch | Measured |
 |---|---|---|---|
-| **Qwen4-35B-A3B** (arch `qwen4exp`: 40 layers, 256 experts, top-8) | Unsloth UD-Q4_K_XL, 2 shards | First-class, experimental. Needs `STRATA_QWEN4_EXPERIMENTAL=1`. Routing features are off ([status](#qwen4-status)). | MTP drafts: 97-106 tok/s, peaks near 120; lookup drafts: 71-76 tok/s, 262K context (13 Dec). | 13 Dec 2026: 97-106 tok/s with the MTP draft head (peaks near 120); 71-76 tok/s with lookup drafts. Short coding prompt, one request. |
+| **Qwen4-35B-A3B** (arch `qwen4exp`: 40 layers, 256 experts, top-8) | Unsloth UD-Q4_K_XL, 2 shards | First-class. Starts like any model. On: stand-ins and their learners, GPU look-ahead, MTP drafts with MTP slots, fused top-8 router, mode by fit (all in RAM when it fits, else tiered), RAM tier, adaptive swaps, route prior (opt-in), low-rank copies (opt-in), HC up-projection and multi-token stream kernels. Not on Qwen4: the loop adapter and DFlash ([status](#qwen4-status)). | MTP drafts: 110-138 tok/s, up to 140; lookup drafts: 71-76 tok/s, 262K context (13 Dec). | 13 Dec 2026: 110-138 tok/s with the MTP draft head (up to 140), decode over whole answers as the engine reports it; 71-76 tok/s with lookup drafts. Short coding prompt, one request. |
 | **Qwen3.8-Flash-Next** | IQ3_S (setup) or UD-Q4_K_XL | Full feature set: stand-ins, learners, MTP, adaptive tier, `--kv-grow`. | IQ3_S: 50-70 tok/s, 131K context (24 Oct). UD-Q4_K_XL: 21-25 tok/s (13 Dec, serving features on; the same as the main branch that day). |
 
 Speed figures are for one RTX 3060-class 12 GB card, 31 GB RAM, NVMe, and a 262,144-token context unless noted.
@@ -108,16 +108,24 @@ Speed figures are for one RTX 3060-class 12 GB card, 31 GB RAM, NVMe, and a 262,
 Qwen4-35B-A3B runs on the same `strata` binary. It has 2048 hidden width, 40 trunk layers (10 attention, 30 GDN),
 256 experts with top-8 routing, 4 hyper-connection streams and PLE. This page uses the Unsloth UD-Q4_K_XL GGUF.
 
-**The gate.** The engine refuses a Qwen4 file unless `STRATA_QWEN4_EXPERIMENTAL` is set to a value that starts with `1`
-(`src/program/generate.cpp`, the check near line 4582). Without it, the engine stops with "this build's kernels run the
-compiled shape (...) only" and lists the kernels that still take Qwen3.8's shape. With it, the engine runs the Qwen4 shape
-anyway. Nothing else changes.
+**No gate.** Qwen4 starts like any model. A start-up shape check refuses only a model whose shape some compiled kernel
+lacks. Old configs that still set `STRATA_QWEN4_EXPERIMENTAL` are accepted; the variable is ignored.
 
-**Measured on 13 Dec 2026** (RTX 3060-class 12 GB, 31 GB RAM, NVMe, 262,144 context, short coding prompt):
+**Measured on 13 Dec 2026** (RTX 3060-class 12 GB, 31 GB RAM, NVMe, 262,144 context; prompts with exact answers - a
+Fibonacci list, 2^40, an 80-number sum - each answer checked):
 
-- with the MTP draft head (`--mtp <dir> --spec 4`): 97-106 tok/s per request, peaks near 120;
+- with the MTP draft head (`--mtp <dir> --spec 4`): 110-138 tok/s, up to 140 (decode over whole answers, as the engine reports it);
 - with lookup drafts (`--spec 4`, no `--mtp`): 71-76 tok/s;
 - the VRAM expert cache serves 92-95% of routed experts; the rest come from RAM over PCIe or from the CPU.
+
+The upstream Strata engine's own Qwen4 path ran at about 68 tok/s plain and about 70 with MTP drafts on the same PC
+(262K context, per request including the prompt read). This branch runs 104-131 tok/s per request on that basis, about
+1.5-1.9x. The upstream path is the baseline here; its authors' work is the starting point.
+
+**Smaller PC (simulated: 16 GB RAM limit, about 8 GB of VRAM).** Qwen4 runs tiered by fit: hot experts in RAM, the rest read
+from the SSD. 50-95 tok/s with stand-ins (r3: ranks 3+), 20-30 tok/s without. Caveat: on this setup the stand-ins have
+changed a single digit of a memorised sequence in some answers (for example one Fibonacci number in roughly one answer in
+eight). A weight-limited stand-in setting (`STRATA_ROUTE_WMAX`) is being measured. With stand-ins off, answers were exact.
 
 </div>
 
@@ -165,7 +173,7 @@ Through the server (below) is the normal way. The engine itself reads `GEN` line
 (`serve/server.py`, the `StrataEngine` class), so a direct run is for checks only:
 
 ```bash
-STRATA_QWEN4_EXPERIMENTAL=1 build/strata --serve --pack <qwen4-pack-dir> \
+build/strata --serve --pack <qwen4-pack-dir> \
   --native <path-to-gguf>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   --expert-cache auto --prefill auto:4096 --max-context 262144 --kv int8 \
   --expert-profile <profile.bin> --mtp <mtp-rt-dir> --spec 4
@@ -194,7 +202,6 @@ engine options in `args` without `--serve`; the server adds it. Save this as `qw
           "--native", "<path-to-gguf>/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "--expert-cache", "auto", "--prefill", "auto:4096", "--max-context", "262144", "--kv", "int8",
           "--expert-profile", "<profile.bin>", "--mtp", "<mtp-rt-dir>", "--spec", "4"],
- "env": {"STRATA_QWEN4_EXPERIMENTAL": "1"},
  "tokenizer": "<qwen4-pack-dir>/tokenizer",
  "model_name": "qwen4-35b-a3b"
 }
@@ -226,13 +233,14 @@ last run's lowest free VRAM plus this line.
 
 - **Works:** load, decode with the MTP draft head or with lookup drafts, the VRAM expert cache, the RAM and CPU paths for
   experts that are not on the card, the 262,144 context with `--kv int8`.
-- **Off on Qwen4 today.** Stand-ins, the learned mask, the GPU look-ahead and the route prior are gated to 512 experts and
-  top-10. Qwen4 has 256 experts and top-8, so these stay off. The gate is in `src/core/verify.cpp` (the stand-in margin
-  near line 3360, the look-ahead learner near line 3377). They are being ported one by one. Do not expect them to work on Qwen4 yet.
-- **Also left off on Qwen4** (an older measurement, `docs/DETAILS.md` near line 2267): `STRATA_QFUSE`,
-  `STRATA_B6_MMVQ_ROWS`, `STRATA_EXP_MODE`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`, `STRATA_HC_UPMIX`, `HC_Q8`.
-- **Still Qwen3.8-shaped** in the compiled kernels (attention, fused residual, PLE, MoE router, GDN tensors). The
-  `STRATA_QWEN4_EXPERIMENTAL` gate names them. The measured speed above was taken with the gate on.
+- **On Qwen4:** stand-ins and their learners (stand-in learner, subfit, learned mask), GPU look-ahead with a per-model
+  learner, MTP drafts with MTP slots, fused top-8 router, mode by fit (all in RAM when it fits, else tiered), RAM tier,
+  adaptive swaps, route prior (opt-in), low-rank copies (opt-in), HC up-projection and multi-token stream kernels (on by default).
+- **Not on Qwen4:** the loop adapter and DFlash (Qwen3.8 only for now).
+- **Speed switches checked on Qwen4 (13 Dec):** all seven earlier left off (`STRATA_QFUSE`, `STRATA_B6_MMVQ_ROWS`,
+  `STRATA_EXP_MODE`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`, `STRATA_HC_UPMIX`, `STRATA_HC_Q8`) run correctly or fall back
+  with a note; `STRATA_HC_UPMIX` and `STRATA_GR_UP75` are on by default (=0 turns them off).
+- **Shape check:** the start-up check refuses a model whose shape a compiled kernel lacks. Qwen4 starts like any model.
 - **Not tested:** other quantizations, a second card, several requests at once, prompts near the full 262,144 window.
 
 </div>
@@ -253,7 +261,7 @@ last run's lowest free VRAM plus this line.
 **Stand-ins.** A missed expert is replaced by a resident one only when `router weight × logit gap ≤ budget`.
 The budget is spent unevenly across layers from a measured per-layer error map, an idea taken from RCO. Fitting the
 substitute to the layer's own output on calibration text is GSQ-inspired and has not shown a gain yet. The picking rule is
-this fork's own. Works at 512, 384, 257, 130 and 96 experts per layer. Qwen3.8 only: off on Qwen4 ([status](#qwen4-status)).
+this fork's own. Works at 512, 384, 257, 256, 130 and 96 experts per layer (Qwen4 has 256; [status](#qwen4-status)).
 
 **Looping.** The core layers run twice through a loop adapter (`--loop-adapter`), the recurrent core and adapter of [Alexey Fateev (alesha-pro)](https://github.com/alesha-pro/Strata), ported onto this engine. Off by default; the About page sets it:
 
@@ -317,7 +325,7 @@ in these runs was read and checked.
 
 <div align="justify">
 
-The 111 GB UD-Q4_K_XL runs at 21–25 tokens/s with the serving features on (13 Dec, 262K context; 15–22 on 14 Nov with the learners still cold). Qwen4-35B-A3B runs at 97–106 tokens/s with MTP drafts (13 Dec, see [Qwen4](#qwen4-35b-a3b)). DeepSeek-V4.1-Flash (341 GB) ran at about 5
+The 111 GB UD-Q4_K_XL runs at 21–25 tokens/s with the serving features on (13 Dec, 262K context; 15–22 on 14 Nov with the learners still cold). Qwen4-35B-A3B runs at 110–138 tokens/s with MTP drafts, up to 140 (13 Dec, see [Qwen4](#qwen4-35b-a3b)). DeepSeek-V4.1-Flash (341 GB) ran at about 5
 tokens/s on 31 Oct, and 7.5–8 over a whole answer on 13 Nov. These rest on fewer runs than the 78 GB result.
 
 </div>
@@ -777,7 +785,7 @@ Every option: [docs/DETAILS.md](docs/DETAILS.md) (upstream's reference; it cover
 - Any other model or size (Q2_0, IQ2_XS, IQ3_XXS, Coder, Swift, Unsloth's files).
 - Several requests at once.
 - Two graphics cards beyond one community run (2x RTX 3060 12 GB, issue #2: the peer tier, +2 to +4 tok/s decode, long-prompt reads 25-30% faster; see docs/SECOND_GPU.md).
-- Qwen4-35B-A3B on any card other than the reference PC, with other quantizations, or with its routing features on (they are off, see [Qwen4 status](#qwen4-status)).
+- Qwen4-35B-A3B on any card other than the reference PC, or with other quantizations (the smaller-PC figures are a simulation, see [Qwen4](#qwen4-35b-a3b)).
 - A prompt that fills the whole 262K window on the reference PC (the longest served here: 114K tokens; a community run served 196K in the 262K window on 64 GB, issue #2).
 
 </div>
