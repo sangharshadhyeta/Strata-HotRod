@@ -1607,6 +1607,9 @@ public:
     void close();
 
     bool mapped() const { return base_ != nullptr; }
+    /// the arena holds every expert (open() loads them all, or fails): a decode reads nothing from the files, so the look-ahead's guesses and
+    /// the warm have nothing to queue (the meaning FileExpertSource::all_in_ram has once its complement is complete)
+    bool all_in_ram() const override { return mapped(); }
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
