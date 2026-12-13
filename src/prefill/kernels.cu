@@ -3,6 +3,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/moe_combine.cuh"
 #include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -251,20 +252,15 @@ __global__ void __launch_bounds__(GRW_BLOCK, GRW_MIN_BLOCKS) gr_hc_tok_kernel(
             const int g = tid + k * GRW_BLOCK;
             float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (g < n4) {
-                if constexpr (COMBINE) {   // moe_combine's order: the experts in slot order from 0, then the shared expert
-                    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    for (int64_t e = 0; e < K; ++e) {
-                        const float we = moe_w[t * K + e];
-                        const int64_t r = slot[t * K + e];
-                        const float4 v = reinterpret_cast<const float4*>(Dm + r * n_e)[g];
-                        s.x = fmaf(we, v.x, s.x);
-                        s.y = fmaf(we, v.y, s.y);
-                        s.z = fmaf(we, v.z, s.z);
-                        s.w = fmaf(we, v.w, s.w);
-                    }
-                    const float gate = sigm(sg[t]);
+                if constexpr (COMBINE) {   // moe_combine's order, the same template as moe_combine4 (SEED_PRODUCT = false, GATED)
                     const float4 sv = reinterpret_cast<const float4*>(shared + t * n_e)[g];
-                    b = make_float4(s.x + sv.x * gate, s.y + sv.y * gate, s.z + sv.z * gate, s.w + sv.w * gate);
+                    b = strata::kernels::moe_sum::combine4<false, true>(
+                        K,
+                        [&](int64_t e) {
+                            return strata::kernels::moe_sum::load_row4(reinterpret_cast<const float4*>(Dm), n4,
+                                                                        strata::kernels::moe_sum::row_of(slot + t * K, 0, e), g, nullptr);
+                        },
+                        moe_w + t * K, sv, sigm(sg[t]));
                 } else {
                     b = reinterpret_cast<const float4*>(bo + t * n_e)[g];
                 }
@@ -2471,28 +2467,16 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
                                     const float* __restrict__ row_sd, int64_t n_e) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
     if (i >= T * (n_e / 4)) return;
-    const int64_t t = i / (n_e / 4), d = (i % (n_e / 4)) * 4;
-    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 v[KC];
-    float ww[KC];
-#pragma unroll
-    for (int k = 0; k < KC; ++k) {
-        ww[k] = w[t * KC + k];
-        const int64_t r = slot[t * KC + k];
-        v[k] = *reinterpret_cast<const float4*>(Dm + r * n_e + d);
-        if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
-            const float sd = row_sd[r];
-            v[k] = make_float4(v[k].x * sd, v[k].y * sd, v[k].z * sd, v[k].w * sd);
-        }
-    }
-#pragma unroll
-    for (int k = 0; k < KC; ++k) {
-        s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
-        s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
-    }
-    const float g = sigm(sg[t]);
-    const float4 sh = shared[i];
-    bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
+    const int64_t n4 = n_e / 4;
+    const int64_t t = i / n4, c4 = i % n4;
+    // the zero-seeded FMA chain over the slot order, shared gated by sigm(sg[t]) (moe_sum::combine4, SEED_PRODUCT = false)
+    bo[i] = strata::kernels::moe_sum::combine4<false, true>(
+        KC,
+        [&](int64_t k) {
+            return strata::kernels::moe_sum::load_row4(reinterpret_cast<const float4*>(Dm), n4,
+                                                        strata::kernels::moe_sum::row_of(slot + t * KC, 0, k), c4, row_sd);
+        },
+        w + t * KC, shared[i], sigm(sg[t]));
 }
 
 // ---------------------------------------------------------------- QSA helpers

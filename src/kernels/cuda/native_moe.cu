@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/moe_combine.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -82,35 +83,22 @@ __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float*
                                  const float4* __restrict__ shared4, float4* __restrict__ output4,
                                  int64_t n4, MoeLearnTap tap) {
     const int64_t tk = blockIdx.y;
-    parts4 += tk * K * n4;
-    weights += tk * K;
     shared4 += tk * n4;
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const int ys_r = lrn_ys_rank(tap, (int) tk), ye_r = lrn_ye_rank(tap, (int) tk);
-    const float w0 = __ldg(weights + 0);
-    const float4 p0 = parts4[c4];
-    lrn_put4(tap, ys_r, ye_r, (int) tk, 0, n4 * 4, c4, p0);
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
-#pragma unroll
-    for (int expert = 1; expert < K; ++expert) {
-        const float w = __ldg(weights + expert);
-        const float4 p = parts4[int64_t(expert) * n4 + c4];
-        lrn_put4(tap, ys_r, ye_r, (int) tk, expert, n4 * 4, c4, p);
-        // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
-        // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
-        // scalar one, native_multi_parity)
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
-    }
-    const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    // the order is moe_combine's (moe_combine.cuh, SEED_PRODUCT): the first product rounded, then one FMA per expert in order.
+    // Left to the compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from
+    // the scalar one, native_multi_parity), so the FMAs stay explicit in the shared template.
+    const float4 sum = moe_sum::combine4<true, false>(
+        K,
+        [&](int64_t expert) {
+            const float4 p = moe_sum::load_row4(parts4, n4, tk * K + expert, c4, nullptr);
+            lrn_put4(tap, ys_r, ye_r, (int) tk, (int) expert, n4 * 4, c4, p);
+            return p;
+        },
+        weights + tk * K, shared4[c4], 0.0f);   // gate: unused (GATED = false), the shared row is already scaled
     output4[c4] = sum;
 }
 // One expert's part of a row at the c4-th group of four floats.  A reused pick (rmap[expert] >= 0: a later pass of a loop keep type) takes its
@@ -159,25 +147,15 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
     const int32_t* const rmap = reuse_map != nullptr ? reuse_map + tk * K : nullptr;
     const uint16_t* const rrec = reuse_rec != nullptr ? reuse_rec + tk * K * n4 * 4 : nullptr;
     const int ys_r = lrn_ys_rank(tap, (int) tk), ye_r = lrn_ye_rank(tap, (int) tk);
-    const float w0 = __ldg(weights + 0);
-    float4 p0 = hits_part4(parts4, hits4, rmap, rrec, 0, (mask & 1) != 0, n4, c4);
-    lrn_put4(tap, ys_r, ye_r, (int) tk, 0, n4 * 4, c4, p0);
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
-#pragma unroll
-    for (int expert = 1; expert < K; ++expert) {
-        const float w = __ldg(weights + expert);
-        float4 p = hits_part4(parts4, hits4, rmap, rrec, expert, ((mask >> expert) & 1) != 0, n4, c4);
-        lrn_put4(tap, ys_r, ye_r, (int) tk, expert, n4 * 4, c4, p);
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
-    }
-    const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    // the same order as combine_k10_vec4 (moe_combine.cuh, SEED_PRODUCT); only the parts differ (reuse, hit rows)
+    const float4 sum = moe_sum::combine4<true, false>(
+        K,
+        [&](int64_t expert) {
+            const float4 p = hits_part4(parts4, hits4, rmap, rrec, (int) expert, ((mask >> expert) & 1) != 0, n4, c4);
+            lrn_put4(tap, ys_r, ye_r, (int) tk, (int) expert, n4 * 4, c4, p);
+            return p;
+        },
+        weights, shared4[c4], 0.0f);   // gate: unused (GATED = false), the shared row is already scaled
     output4[c4] = sum;
 }
 // The vec4 combine's instantiations: K = the model's experts per token, 10 (Qwen3.8 QFN, unchanged) or 8 (Qwen4-35B-A3B).
