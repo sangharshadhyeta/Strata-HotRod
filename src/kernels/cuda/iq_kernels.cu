@@ -4199,7 +4199,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
 }
 
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
-int exp_mode() {
+int exp_mode_parsed() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
     if (m >= 0) return m;
@@ -4233,6 +4233,23 @@ int exp_mode() {
         per_dev[dev] = 1 + ((major == 7 && minor == 0 && sm70 != nullptr && std::atoi(sm70) != 0) || p100 || p40 ? 8 : turing ? 4 : kExpModeDefault);
     }
     return per_dev[dev] - 1;
+#endif
+}
+// Mode 1 is the 64-lane wavefront layout (row_dot64): on CUDA that is __trap(), so there it falls back to the CUDA layout
+// (mode 0), once noted on stderr. Only the AMD gate/up and down paths take mode 1 (the types listed there), and the other
+// types already ran the CUDA layout under it: their grids (ggu, gd) do not depend on the mode. HIP keeps mode 1.
+int exp_mode() {
+#if defined(__HIPCC__)
+    return exp_mode_parsed();
+#else
+    const int m = exp_mode_parsed();
+    if (m != 1) return m;
+    static const bool noted = [] {
+        std::fprintf(stderr, "strata: STRATA_EXP_MODE=1 (the 64-lane AMD layout) is gfx906's only; CUDA runs the CUDA layout (mode 0)\n");
+        return true;
+    }();
+    (void) noted;
+    return 0;
 #endif
 }
 #endif
