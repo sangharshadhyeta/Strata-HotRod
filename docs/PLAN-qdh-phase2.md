@@ -278,6 +278,29 @@ part of the direction may still be token reuse (the next control: the same thoug
 numbers in digits against numbers in words); one real reply; on real text the scores are small beside the +-0.5 of the
 fitted cases; only the 35B so far.
 
+**The control and what followed (14 Dec, later).**
+- *No number token in common* (80 new items: the facts with numbers in digits once and in words the other time; trace
+  `q4_pairs2.rtr2`). The earlier direction, applied with no refit: "already had" above "new" in 100% of items at layers
+  10, 20, 30; mean scores +0.28 / +0.29 / +0.32 for the redo in the other notation, -0.37 / -0.37 / -0.45 for new work,
+  +0.46 / +0.37 / +0.41 for a redo in the same notation. So it is the thought, not reused tokens. A fresh fit holds on
+  an unseen kind of task (100%); the two independently fitted directions have cosine about 0.7; the score is nearly
+  centred between the two classes (midpoint within 0.27 of a gap).
+- *The experts already split on it.* From the router's own picks in the same recording: the shares of the experts
+  separate "already had" from "new" on an unseen kind of task in 100% of items at layers 10-30 (85% at layer 5, 97% at
+  39). Examples: layer 30 expert 5, 4.6% of picks in new work against 1.1%, in every item; layer 39 expert 89, 3.0%
+  against 0.3% (98% of items); layer 20 expert 59, 4.8% against 2.2% (every item); layer 10 expert 57, 0.8% when the
+  thought was already had against 0.1%. The model has experts for new work and experts for going over old ground, and
+  its router is already choosing between them.
+- *What this makes possible - the router that knows its state, as one term.* The router's score is the state times a
+  matrix. Adding `alpha * b w^T` to that matrix per layer (w = the measured direction, b = the measured split of the
+  experts, alpha one strength) gives `score_e + alpha * b_e * (w . x)`: when the state says "already had", the experts
+  that do new work are raised. alpha = 0 is today's router bit for bit; the model's files are untouched (a side file);
+  no donor is needed, and the donor's experts are the next place to look when the host's are not enough. Being built as
+  an opt-in (`STRATA_ROUTER_DELTA`, branch `qdh-controller`); w and b are being computed for all 40 layers.
+- *Not shown yet:* that the term changes what the model does (the causal test: the re-check of case (b), then the QFN
+  loop with QFN's own direction and split); natural text instead of templated cases; what it costs on ordinary answers
+  (the panel).
+
 **What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
 outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
 
