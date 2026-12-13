@@ -1997,10 +1997,27 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+def patch_llama_cpp(llama: Path) -> None:
+    """Our one change to the pinned llama.cpp (13 Dec): Qwen4-35B-A3B's GGUF declares the pre-tokenizer "qwen4"; its
+    vocabulary (248,320 tokens) and merges (247,587) are identical to Qwen3.5/3.8's "qwen35", so the vision encoder's
+    vocabulary load maps it to the same pre-tokenizer.  Idempotent: a source that already names "qwen4" is left alone."""
+    f = llama / "src" / "llama-vocab.cpp"
+    try:
+        src = f.read_text(encoding="utf-8")
+    except OSError:
+        return
+    old = 'tokenizer_pre == "qwen35") {'
+    if '"qwen4"' in src or old not in src:
+        return
+    f.write_text(src.replace(old, 'tokenizer_pre == "qwen35" ||\n                    tokenizer_pre == "qwen4") {', 1),
+                 encoding="utf-8")
+
+
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = ROOT / "third_party" / "llama.cpp"
     if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
+        patch_llama_cpp(llama)
         return llama
     z = ROOT / "third_party" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
     download(LLAMA_CPP_ZIP, z, "llama.cpp source")
@@ -2035,6 +2052,7 @@ def get_llama_cpp():
     shutil.rmtree(tmp, ignore_errors=True)
     z.unlink(missing_ok=True)
     z.with_name(z.name + ".done").unlink(missing_ok=True)
+    patch_llama_cpp(llama)
     return llama
 
 
