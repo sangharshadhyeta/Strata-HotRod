@@ -3236,7 +3236,14 @@ static bool la_cfg_shape_ok() {
 }
 // the model's identity (the session fingerprint, serve's session_identity): every LAL1 file carries it and a file of another model is refused
 static uint64_t g_la_fp = 0;
-void la_learn_set_model(uint64_t fp) { g_la_fp = fp; }
+// Set once early (generate.cpp, before the predictor loads) and again at the learner's open: the same value is a no-op; a different
+// one is said loudly, since the LAL1 and LAM2 files of the old identity would no longer match.
+void la_learn_set_model(uint64_t fp) {
+    if (g_la_fp != 0 && g_la_fp != fp)
+        std::fprintf(stderr, "strata: the model identity changed (%016llx -> %016llx): the predictor and learner files are keyed to the new one\n",
+                     (unsigned long long) g_la_fp, (unsigned long long) fp);
+    g_la_fp = fp;
+}
 uint64_t la_learn_model() { return g_la_fp; }
 bool la_learn_shape_ok(int64_t ne, int64_t k) { return g_la != nullptr && g_la->NE == ne && g_la->K == k; }
 

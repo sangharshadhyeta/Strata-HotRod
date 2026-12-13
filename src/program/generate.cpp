@@ -8306,6 +8306,48 @@ int main(int argc, char** argv) {
     // CS-T: routing-aware prefetch of the file tier (the GGUF in place): the next layer's router on this layer's MoE
     // input predicts its experts and their pages are warmed meanwhile.  It only warms pages; STRATA_LOOKAHEAD=0 is
     // the A/B arm, STRATA_LOOKAHEAD_K the experts per token (default 10).
+    // The model's files (session_identity's model fingerprint): what the loaders resolved - the CLI inputs, the pack's files, the MTP
+    // files and - from the expert source itself - every file its experts were read from.  Used by the early identity below and by
+    // session_identity (the disk sessions), so both sample the same files.
+    auto model_input_files = [&]() {
+        strata::core::SessionInputs in;
+        in.native_shards = o.native_shards;
+        in.native_dense = o.native_dense_gguf;
+        in.native_head = o.native_head_shards;
+        in.embedding = o.embd_gguf;
+        in.ple = o.ple_gguf;
+        in.pack = o.pack;
+        in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+        if (srcp != nullptr) in.experts = srcp->model_inputs();
+        std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
+        // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
+        if (!o.pack.empty()) {
+            for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
+            for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
+                files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
+            if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
+        }
+        if (!o.mtp.empty()) {
+            for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
+            files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
+        }
+        return files;
+    };
+    // The model identity, before the first predictor load: a LAM2 predictor file (STRATA_LA_MODEL) is keyed to it, and its GPU load runs
+    // in Verifier::init (below), its CPU load just after this.  model_fp is the value session_identity uses too (computed once).  Cost: the
+    // head and the tail (1 MiB each) of every model file, read once, hashed as samples; only when STRATA_LA_MODEL is set.
+    std::optional<uint64_t> model_fp;
+    if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0') {
+        uint64_t fp = 0;
+        std::string fe;
+        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
+            model_fp = fp;
+            strata::kernels::la_learn_set_model(fp);   // the LAL1 learner's key too: the same value the later call sets
+        } else {
+            std::fprintf(stderr, "strata: STRATA_LA_MODEL %s: the model identity is unknown (%s): a LAM2 predictor file is refused\n", lam,
+                         fe.c_str());
+        }
+    }
     strata::core::RouterLookahead lookahead;
     // #1348, one prefetch design: with the Foresight swap space on (STRATA_FS_SLOTS) the look-ahead also runs on the pinned-RAM
     // tiers, where there are no pages to warm, and feeds its predictions to the swap space (STRATA_FS_AHEAD=0: not)
@@ -11119,33 +11161,14 @@ int main(int argc, char** argv) {
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
-        std::optional<uint64_t> model_fp, config_fp;
+        // model_fp: declared above with the early identity (computed once, when STRATA_LA_MODEL is set; here otherwise)
+        std::optional<uint64_t> config_fp;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
                                     const std::function<void()>& next_file) -> bool {
             if (!model_fp) {
-                // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
-                // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
-                strata::core::SessionInputs in;
-                in.native_shards = o.native_shards;
-                in.native_dense = o.native_dense_gguf;
-                in.native_head = o.native_head_shards;
-                in.embedding = o.embd_gguf;
-                in.ple = o.ple_gguf;
-                in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
-                if (srcp != nullptr) in.experts = srcp->model_inputs();
-                std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
-                // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
-                if (!o.pack.empty()) {
-                    for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
-                    for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
-                        files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
-                    if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
-                }
-                if (!o.mtp.empty()) {
-                    for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
-                    files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
-                }
+                // what the loaders actually resolved: model_input_files (the CLI inputs, the pack, the MTP files and every file the
+                // experts were read from)
+                std::vector<strata::core::SessionModelFile> files = model_input_files();
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
