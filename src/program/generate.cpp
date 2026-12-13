@@ -41,6 +41,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/core/peer_retry.hpp"
 #include "strata/core/online_tuner.hpp"
+#include "strata/core/learned_identity.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1766,6 +1767,19 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     };
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
+}
+// online-tune.txt is keyed by its first line, "online-tune 2 fingerprint <hex> layers <n> experts <m>": the model identity (learned_identity) and
+// its shape.  A file without that exact line (the older format, or another model or shape) is not loaded; the tuner starts fresh.
+static std::string online_tune_key_line() {
+    const strata::core::LearnedIdentity& id = strata::core::learned_identity();
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) id.fp);
+    return "online-tune 2 fingerprint " + std::string(hex) + " layers " + std::to_string((long long) id.n_layers) + " experts " +
+           std::to_string((long long) id.n_expert) + "\n";
+}
+static bool online_tune_keyed(const std::string& text) {
+    const std::string key = online_tune_key_line();
+    return text.compare(0, key.size(), key) == 0;
 }
 // STRATA_LA_LEARN set by the engine's own default (a latent pack, below), not by the user: the learner is then not an explicit request
 static bool g_la_learn_defaulted = false;
@@ -8352,33 +8366,38 @@ int main(int argc, char** argv) {
         }
         return files;
     };
-    // The model identity, before the first predictor load: a LAM2 predictor file (STRATA_LA_MODEL) is keyed to it, and its GPU load runs
-    // in Verifier::init (below), its CPU load just after this.  model_fp is the value session_identity uses too (computed once).  Cost: the
-    // head and the tail (1 MiB each) of every model file, read once, hashed as samples; only when STRATA_LA_MODEL is set.
+    // The model identity, computed once for every learned file (learned_identity.hpp): the fingerprint the LAM2 / LRC2 / LAL1 files and the
+    // disk sessions are keyed to, and the model's layers and experts that the learned-state files check their own shape against.  It is set
+    // before any learned file is loaded (the online tuner, the layer histogram, the slot share and layer shadow files, all below or lazily in
+    // the decode).  model_fp is the value session_identity uses too.  Cost: the head and the tail (1 MiB each) of every model file, read once,
+    // hashed as samples.  Unknown (a model file is missing): the learned files are neither loaded nor saved.
     std::optional<uint64_t> model_fp;
-    if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0') {
+    {
         uint64_t fp = 0;
         std::string fe;
         if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
             model_fp = fp;
-            strata::kernels::la_learn_set_model(fp);   // the LAL1 learner's key too: the same value the later call sets
+            strata::core::learned_identity_set(fp, g.n_layers, g.n_expert);
         } else {
-            std::fprintf(stderr, "strata: STRATA_LA_MODEL %s: the model identity is unknown (%s): a LAM2 predictor file is refused\n", lam,
-                         fe.c_str());
+            std::fprintf(stderr, "strata: the model identity is unknown (%s): the learned state files are neither loaded nor saved\n", fe.c_str());
         }
     }
-    // The low-rank copies' identity (an LRC2 file is loaded only with it): the same fingerprint, computed only when STRATA_LOWRANK=1
+    if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0') {
+        if (model_fp)
+            strata::kernels::la_learn_set_model(*model_fp);   // the LAL1 learner's key too: the same value the later call sets
+        else
+            std::fprintf(stderr, "strata: STRATA_LA_MODEL %s: the model identity is unknown: a LAM2 predictor file is refused\n", lam);
+    }
+    // The low-rank copies' identity (an LRC2 file is loaded only with it), from the same value; printed as an INFO key when STRATA_LOWRANK=1
     if (const char* lr = std::getenv("STRATA_LOWRANK"); lr != nullptr && lr[0] == '1') {
-        uint64_t fp = 0;
-        std::string fe;
-        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
-            strata::core::lowrank_set_model(fp);
+        if (model_fp) {
+            strata::core::lowrank_set_model(*model_fp);
             // the identity as an INFO key (serve/lowrank_maint.py passes it to tools/lowrank_fit.py as --model-fp).  The 0x prefix keeps the
             // server's INFO reader from taking an all-digit value for a number.
-            std::printf("INFO model_identity=0x%016llx\n", (unsigned long long) fp);
+            std::printf("INFO model_identity=0x%016llx\n", (unsigned long long) *model_fp);
             std::fflush(stdout);
         } else
-            std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown (%s): an LRC2 copy file is refused\n", fe.c_str());
+            std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown: an LRC2 copy file is refused\n");
     }
     strata::core::RouterLookahead lookahead;
     // #1348, one prefetch design: with the Foresight swap space on (STRATA_FS_SLOTS) the look-ahead also runs on the pinned-RAM
@@ -12035,11 +12054,15 @@ int main(int argc, char** argv) {
                 online_tuner.add_knob("tail_skip", {0.0, (double) std::max(tr, 1)}, 1, tr > 0);
                 tuner_on = true;
                 tuner_path = o.pack.empty() ? std::string() : (std::filesystem::path(o.pack) / "online-tune.txt").string();
-                if (!tuner_path.empty()) {
+                if (!tuner_path.empty() && strata::core::learned_identity().known) {
                     std::ifstream tf(tuner_path);
                     std::stringstream tss;
                     tss << tf.rdbuf();
-                    if (online_tuner.load(tss.str()) > 0)
+                    const std::string saved = tss.str();
+                    if (!saved.empty() && !online_tune_keyed(saved)) {
+                        std::fprintf(stderr, "strata serve: online tuner: %s is not for this model (another identity or shape, or the older format): starting fresh\n",
+                                     tuner_path.c_str());
+                    } else if (online_tuner.load(saved) > 0)
                         std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
                                      online_tuner.settled() ? "settled" : "tuning");
                 }
@@ -12059,8 +12082,8 @@ int main(int argc, char** argv) {
             }
         };
         auto tuner_save = [&](bool force) {
-            if (!tuner_on || tuner_path.empty()) return;
-            const std::string text = online_tuner.save();
+            if (!tuner_on || tuner_path.empty() || !strata::core::learned_identity().known) return;
+            const std::string text = online_tune_key_line() + online_tuner.save();
             if (!force && text == tuner_saved) return;
             std::ofstream tf(tuner_path, std::ios::trunc);
             if (tf) { tf << text; tuner_saved = text; }
