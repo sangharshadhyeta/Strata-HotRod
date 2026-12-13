@@ -6,7 +6,9 @@
 //      format arithmetic;
 //   2. a v6 pack parses: widths, per-layer formats, offsets, totals; the layout says it is latent;
 //   3. every refusal: v6 without its widths, widths in another version's header, v5 (Hadamard-folded experts: no kernels
-//      here), v7, a blob that is not the formats' size, a zero width;
+//      here), v8, a blob that is not the formats' size, a zero width;
+//   3b. v7 (the model's shape in the header): loads for its own model, and is refused for another model's shape or expert count;
+//      a v6 pack is refused for a model other than the Qwen3.8 shape it is;
 //   4. a v6 pack at the model's own widths is not latent, and the layout is rebuilt on every load (an ordinary pack after a
 //      latent one is not latent).
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -47,6 +49,12 @@ void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std:
 bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& err) {
     err.clear();
     return strata::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err);
+}
+
+// the same, for a model of another shape (its n_embd and expert FFN width)
+bool load_model(const fs::path& dir, int64_t n_layers, int64_t n_expert, int64_t model_embd, int64_t model_ff, std::string& err) {
+    err.clear();
+    return strata::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err, model_embd, model_ff);
 }
 
 // the five-column form (no GGUF offsets: NVFP4 and latent packs carry none) with the header the original packer writes
@@ -105,9 +113,34 @@ int main(int argc, char** argv) {
     write_text(d.path / "native_experts.txt", manifest(5, widths, blob));
     ok = load(d.path, 2, 512, err);
     check(!ok && err.find("v5") != std::string::npos, "v5 (Hadamard-folded experts) is refused by name");
-    write_text(d.path / "native_experts.txt", manifest(7, widths, blob));
+    write_text(d.path / "native_experts.txt", manifest(8, widths, blob));
     ok = load(d.path, 2, 512, err);
-    check(!ok && err.find("v7") != std::string::npos, "v7 is refused");
+    check(!ok && err.find("v8") != std::string::npos, "v8 is refused");
+    // v7 (the model's shape in the header): a Qwen4-shaped latent pack, 256 experts of 1280 inside 512, for a 2048/512 model
+    NativeFmt q4;
+    if (strata::kernels::cpu::native_fmt(40, 40, 1280, 512, q4, err)) {
+        const std::string w7 = " (n_expert 256) (expert_embd 1280, expert_ff 512, model_embd 2048, model_ff 512)";
+        write_text(d.path / "native_experts.txt", manifest(7, w7, (int64_t) q4.bytes, 2, 256));
+        ok = load_model(d.path, 2, 256, 2048, 512, err);
+        check(ok && L.version == 7 && L.latent && L.expert_embd == 1280 && L.expert_ff == 512 && L.model_embd == 2048 && L.n_expert == 256,
+              "v7: a Qwen4-shaped latent pack loads for its own model" + (ok ? "" : ": " + err));
+        ok = load_model(d.path, 2, 256, 2560, 640, err);
+        check(!ok && err.find("model of") != std::string::npos, "v7 for 2048/512 is refused for a 2560/640 model");
+        ok = load_model(d.path, 2, 512, 2048, 512, err);
+        check(!ok && err.find("experts per layer") != std::string::npos, "v7 with 256 experts is refused for a 512-expert model");
+        write_text(d.path / "native_experts.txt", manifest(7, " (expert_embd 1280, expert_ff 512)", (int64_t) q4.bytes, 2, 256));
+        ok = load_model(d.path, 2, 256, 2048, 512, err);
+        check(!ok && err.find("model_embd") != std::string::npos, "v7 without its model shape is refused");
+    }
+    write_text(d.path / "native_experts.txt", manifest(6, widths, blob));
+    ok = load_model(d.path, 2, 512, 2048, 512, err);
+    check(!ok && err.find("v6") != std::string::npos, "a v6 (Qwen3.8) pack is refused for another model's shape");
+    NativeFmt f512;
+    if (strata::kernels::cpu::native_fmt(40, 40, 1792, 512, f512, err)) {
+        write_text(d.path / "native_experts.txt", manifest(6, " (expert_embd 1792, expert_ff 512)", (int64_t) f512.bytes));
+        ok = load(d.path, 2, 512, err);
+        check(!ok && err.find("FFN width") != std::string::npos, "a latent pack whose FFN width is not the model's is refused");
+    }
     write_text(d.path / "native_experts.txt", manifest(6, widths, blob - 1));
     ok = load(d.path, 2, 512, err);
     check(!ok && err.find("blob is") != std::string::npos, "a blob that is not the formats' size is refused");

@@ -9,6 +9,10 @@
 namespace strata {
 namespace core {
 
+/// The most D/U groups a latent pack may have: the prompt path's group block table is this + 1 entries, and LatentTab refuses a D/U file
+/// with more (a file of 1..64 groups; latent_dense_identify).  Not a model's shape: a pack's group count is read off its D/U file.
+inline constexpr int kLatentMaxGroups = 64;
+
 inline uint8_t*& latent_shared_d() { static uint8_t* p = nullptr; return p; }
 inline uint8_t*& latent_shared_u() { static uint8_t* p = nullptr; return p; }
 

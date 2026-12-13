@@ -5016,7 +5016,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t Kin = latent ? (int64_t) ELL : (int64_t) N;   // the experts' input width
                     const int64_t Nout = Kin;                                  // and their output width (latent: U brings it to N)
                     const int32_t* lat_lab = latent ? lsh.labels_host + (size_t) l * (size_t) m.g->n_expert : nullptr;
-                    int32_t lat_goff[65] = {};   // the latent layer's group blocks: rows [lat_goff[g], lat_goff[g + 1])
+                    int32_t lat_goff[core::kLatentMaxGroups + 1] = {};   // the latent layer's group blocks: rows [lat_goff[g], lat_goff[g + 1])
                     const bool use_mmq = mmq_plan(dm).any && mmq_plan(dm).layer[(size_t) l];
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
@@ -6242,7 +6242,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             slot2_h.assign((size_t) (T * K), 0);
                             const int32_t* ids_p = m.grp_host != nullptr ? m.grp_host : m.ids_host.data();
                             const int32_t* slot_p = m.grp_host != nullptr ? m.grp_host + m.grp_tk : m.slot_host.data();
-                            if (LG > 64) { err = "prefill: a latent pack with more than 64 groups"; return false; }
+                            if (LG > core::kLatentMaxGroups) { err = "prefill: a latent pack with more than " + std::to_string(core::kLatentMaxGroups) + " groups"; return false; }
                             int64_t cnt[65] = {};
                             for (int64_t i = 0; i < T * K; ++i) ++cnt[lat_lab[ids_p[(size_t) i]] + 1];
                             for (int g = 0; g < LG; ++g) cnt[g + 1] += cnt[g];

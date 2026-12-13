@@ -411,8 +411,10 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     return false;
 #else
     L.native = true;
-    int64_t expert_embd = m_embd, expert_ff = m_ff;   // v6 (latent A-only) says its own widths in the header
+    int64_t expert_embd = m_embd, expert_ff = m_ff;   // v6 / v7 (latent A-only) say their own widths in the header
     bool header_widths = false;
+    int64_t hdr_model_embd = 0, hdr_model_ff = 0;     // v7: the model the pack was built for (absent before v7)
+    bool header_model = false;
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
@@ -451,6 +453,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                     expert_ff = std::atoll(line.c_str() + ef + 10);
                     header_widths = true;
                 }
+                // v7: "model_embd 2048, model_ff 512": the model's own n_embd and expert FFN width, the shape the pack was built for
+                const size_t me = line.find("model_embd ");
+                const size_t mf = line.find("model_ff ");
+                if (me != std::string::npos && mf != std::string::npos) {
+                    hdr_model_embd = std::atoll(line.c_str() + me + 11);
+                    hdr_model_ff = std::atoll(line.c_str() + mf + 9);
+                    header_model = true;
+                }
             }
             continue;
         }
@@ -462,12 +472,22 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             return false;
         }
         NativeFmt f;
-        if (L.version == 6 && !header_widths) {   // the widths come before the first line: a v6 pack without them is not one
-            err = "native_experts.txt is v6 but its header has no 'expert_embd N, expert_ff M' (a latent A-only pack says them)";
+        // the header comes before the first line: a latent pack without its widths is not one (v6 and v7 both carry them)
+        const bool latent_version = L.version == 6 || L.version == 7;
+        if (latent_version && !header_widths) {
+            err = "native_experts.txt is v" + std::to_string(L.version) + " but its header has no 'expert_embd N, expert_ff M' (a latent A-only pack says them)";
             return false;
         }
-        if (header_widths && L.version != 6) {
-            err = "native_experts.txt gives expert_embd/expert_ff in a v" + std::to_string(L.version) + " header; only v6 does";
+        if (header_widths && !latent_version) {
+            err = "native_experts.txt gives expert_embd/expert_ff in a v" + std::to_string(L.version) + " header; only v6 and v7 do";
+            return false;
+        }
+        if (L.version == 7 && !header_model) {
+            err = "native_experts.txt is v7 but its header has no 'model_embd N, model_ff M' (the model the latent pack was built for)";
+            return false;
+        }
+        if (header_model && L.version != 7) {
+            err = "native_experts.txt gives model_embd/model_ff in a v" + std::to_string(L.version) + " header; only v7 does";
             return false;
         }
         if (expert_embd <= 0 || expert_ff <= 0) {
@@ -534,6 +554,29 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     }
     L.total = at;
     if (header_widths) {
+        // A latent pack must be this model's: its expert FFN width is the model's (the A and U stages and the CPU share read it at
+        // that stride), its expert count is the model's (the labels, the router's logits and the group table are sized by it), and
+        // its shape is the one it says (v7) or the compiled Qwen3.8 shape (v6, which has no shape in its header).
+        const std::string here = std::to_string(m_embd) + "/" + std::to_string(m_ff);
+        std::string bad;
+        if (header_model) {
+            if (hdr_model_embd != m_embd || hdr_model_ff != m_ff)
+                bad = "native_experts.txt is for a model of " + std::to_string(hdr_model_embd) + "/" + std::to_string(hdr_model_ff) +
+                      " (n_embd/expert FFN), this model is " + here + ": a latent pack is built for one model";
+        } else if (m_embd != (int64_t) H || m_ff != (int64_t) FF) {
+            bad = "native_experts.txt is v" + std::to_string(L.version) + " (no model shape in its header: it is the Qwen3.8 2560/640 pack), "
+                  "this model is " + here + ": a latent pack for another model needs a v7 header (model_embd, model_ff)";
+        }
+        if (bad.empty() && expert_ff != m_ff)
+            bad = "native_experts.txt: the latent experts' FFN width is " + std::to_string(expert_ff) + ", this model's is " + std::to_string(m_ff);
+        if (bad.empty() && L.n_expert != n_expert)
+            bad = "native_experts.txt has " + std::to_string(L.n_expert) + " experts per layer, this model has " + std::to_string(n_expert);
+        if (bad.empty() && (expert_embd <= 0 || expert_embd % 32 != 0))
+            bad = "native_experts.txt: the latent width " + std::to_string(expert_embd) + " is not a positive multiple of 32";
+        if (!bad.empty()) {
+            err = bad;
+            return false;
+        }
         L.expert_embd = expert_embd;
         L.expert_ff = expert_ff;
         L.latent = expert_embd != m_embd || expert_ff != m_ff;

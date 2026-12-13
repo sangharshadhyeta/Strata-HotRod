@@ -114,6 +114,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 is Hadamard-folded experts (another engine's format; this one has no kernels for it and refuses it by name).
 /// v6 = latent A-only packs (`expert_embd` / `expert_ff` in the header, the five-column NVFP4 line form).
-inline constexpr int kExpertLayoutVersion = 6;
+/// v7 = v6 plus the model the pack was built for (`model_embd N, model_ff M` in the header): a latent pack is refused for any other
+/// model's shape.  A v6 pack has no model shape: it is the Qwen3.8 2560/640 pack and loads only for that shape.
+inline constexpr int kExpertLayoutVersion = 7;
 
 }  // namespace strata::kernels::cpu
