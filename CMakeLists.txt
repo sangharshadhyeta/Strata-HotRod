@@ -375,6 +375,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(paired_test_test tests/core/paired_test_test.cpp)
   target_include_directories(paired_test_test PRIVATE include)
   add_test(NAME paired_test_test COMMAND paired_test_test)
+
+  # the stateful router term's host reference (STRATA_ROUTER_STATE, not wired yet): decayed pick record, term identity at weight 0
+  add_executable(router_state_test tests/core/router_state_test.cpp)
+  target_include_directories(router_state_test PRIVATE include)
+  add_test(NAME router_state_test COMMAND router_state_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
