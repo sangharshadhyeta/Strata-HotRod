@@ -2630,6 +2630,44 @@ void route_detail_read(unsigned long long* out16) {
     cudaMemcpy(out16, g_detail, 48 * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
 }
 
+// ---- STRATA_ROUTE_WEIGHT_STATS (measurement): the router's own weights per rank, read right after the router writes them (before any
+// mask, prior or stand-in).  One block of 32 threads per token row; the ranks are strided over the lanes, so any k works.  The buffer layout
+// is the header's; a weight outside [0, 1] (or NaN) counts as its nearest end (0 for NaN).
+static unsigned long long* g_wstat = nullptr;
+static size_t g_wstat_n = 0;
+static int g_wstat_k = 0;
+__global__ void route_wstat_k(const float* __restrict__ w, int k, unsigned long long* __restrict__ st) {
+    const int t = (int) blockIdx.x;
+    if (threadIdx.x == 0) atomicAdd(st, 1ull);
+    for (int r = (int) threadIdx.x; r < k; r += (int) blockDim.x) {
+        float v = w[(size_t) t * (size_t) k + (size_t) r];
+        v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+        atomicAdd(st + 1 + r, (unsigned long long) ((double) v * kRouteWeightFixed));
+        const int b = min((int) (v * (float) kRouteWeightBins), kRouteWeightBins - 1);
+        atomicAdd(st + 1 + k + (size_t) r * kRouteWeightBins + b, 1ull);
+    }
+}
+void route_weight_stats_alloc(int k) {
+    if (g_wstat != nullptr || k <= 0) return;
+    const size_t n = 1 + (size_t) k + (size_t) k * kRouteWeightBins;
+    if (cudaMalloc((void**) &g_wstat, n * sizeof(unsigned long long)) != cudaSuccess) { g_wstat = nullptr; return; }
+    cudaMemset(g_wstat, 0, n * sizeof(unsigned long long));
+    g_wstat_n = n;
+    g_wstat_k = k;
+    note_scratch_dev();
+}
+size_t route_weight_stats_size() { return g_wstat != nullptr && scratch_here() ? g_wstat_n : 0; }
+void route_weight_stats_record(const float* w, int n_tok, int k, void* stream) {
+    if (g_wstat == nullptr || k != g_wstat_k || n_tok < 1 || w == nullptr || !scratch_here()) return;
+    route_wstat_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(w, k, g_wstat);
+}
+bool route_weight_stats_take(unsigned long long* out, size_t n) {
+    if (g_wstat == nullptr || out == nullptr || n != g_wstat_n || !scratch_here()) return false;
+    if (cudaMemcpy(out, g_wstat, n * sizeof(unsigned long long), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    cudaMemset(g_wstat, 0, n * sizeof(unsigned long long));
+    return true;
+}
+
 // ---- the router's wanted-expert counter (step 3 of SPEC.md 13.20): n_layers * n_expert floats on the device, filled by
 // route_resident_k, drained into the host usage table before each swap round.
 static float* g_want = nullptr;

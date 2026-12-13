@@ -3345,6 +3345,11 @@ std::string Verifier::standin_learn_report() {
 
 static void la_loop_set_pairs(int64_t n_layers, int64_t qsa_interval);   // (defined with loop_slot_counting_on, below)
 
+// STRATA_ROUTE_WEIGHT_STATS: the switch, the model's k (the buffer's), and the first stand-in rank the stats line's tail starts at when the
+// stand-ins are off (the default config's 3-9 window starts at 3).
+static bool g_wstat_on = false;
+static int g_wstat_k = 0;
+constexpr int kWeightStatsLoOff = 3;
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -3369,6 +3374,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         strata::kernels::route_rows_alloc(g.n_layers, (int) ss.k);
     if (route_resident_cfg().margin > 0.0f && std::getenv("STRATA_TRACE_ADAPT") != nullptr)
         strata::kernels::route_detail_alloc();
+    // STRATA_ROUTE_WEIGHT_STATS=1 (measurement, default off): the buffer for the router's weights, before any capture; off: nothing here or in the windows
+    if (const char* ws = std::getenv("STRATA_ROUTE_WEIGHT_STATS"); ws != nullptr && std::atoi(ws) != 0) {
+        strata::kernels::route_weight_stats_alloc((int) ss.k);
+        g_wstat_k = (int) ss.k;
+        g_wstat_on = strata::kernels::route_weight_stats_size() > 0;
+    }
     // STRATA_RING_GPU (default on with the ring): the look-ahead as a graph node, its table (allocated here, before any graph capture)
     // STRATA_LOOKAHEAD_GPU (default on; =0 off): the same table without the ring - the GPU look-ahead warms the file tier
     // (20 Oct A/B: 48.1 -> 47.2 ms a decode window, the host's per-layer time 15.8 -> 12.6 ms: the CPU's router recompute is gone)
@@ -5612,6 +5623,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // a later pass counts the picks that a pass-1 substitute served.  Both are device launches only (no host round trip).
         if (lp_first) strata::kernels::loop_pick_save(ids_ + tb * K, lp_or, n, tb, cs);
         if (lp_later) strata::kernels::loop_pick_count(ids_ + tb * K, lp_or, lp_sb, n, tb, lp_cnt_, cs);
+        // STRATA_ROUTE_WEIGHT_STATS (measurement): the router's own weights of this group, before the prior, the mask and the stand-ins move a pick
+        if (g_wstat_on) strata::kernels::route_weight_stats_record(w_ + tb * K, (int) n, (int) K, cs);
         // type 4: the later pass's entries that pass 1 served real (the pass-1 rank to reuse, or -1); the stand-ins and the mask keep them real
         if (lp_later && strata::kernels::loop_keeps(lp_type)) strata::kernels::loop_reuse_mark(ids_ + tb * K, lp_or, lp_sb, (int) n, (int) tb, lp_ru, lp_cnt_, cs);
         // the look-ahead node: on la_cs_ (above) or the shared stream (STRATA_LOOKAHEAD_GPU_FORK=1), else here on cs
@@ -8572,6 +8585,61 @@ void Verifier::route_window_done(int kept, double secs) {
     ++c.kn[c.win_kind];
     c.ktok[c.win_kind] += kept;
     c.ksec[c.win_kind] += secs;
+}
+
+// STRATA_ROUTE_WEIGHT_STATS (measurement, default off): the router's own weights per rank before any stand-in, as the request's end lines.
+// Takes and resets the device counts.  false (out unset) when the switch is off or no row was counted.  The tail is the ranks at and above the
+// stand-ins' floor; with the stand-ins off the floor is kWeightStatsLoOff (the default config's first stand-in rank).
+bool Verifier::route_weight_stats_take(std::string& out) {
+    out.clear();
+    if (!g_wstat_on) return false;
+    const int k = g_wstat_k, bins = strata::kernels::kRouteWeightBins;
+    const double one = strata::kernels::kRouteWeightFixed;
+    const size_t n = strata::kernels::route_weight_stats_size();
+    std::vector<unsigned long long> h(n);
+    if (n == 0 || !strata::kernels::route_weight_stats_take(h.data(), n)) return false;
+    const unsigned long long rows = h[0];
+    if (rows == 0) return false;
+    const int fl = route_resident_cfg().margin > 0.0f ? strata::kernels::route_cfg_floor() : -1;
+    const int lo = fl >= 0 ? fl : kWeightStatsLoOff;
+    const double denom = (double) rows;
+    // the p-th percentile of a histogram over the bins: the middle of the bin where the cumulative count reaches p * rows
+    auto pct = [&](const unsigned long long* hist, double p) {
+        const double target = p * denom;
+        unsigned long long cum = 0;
+        for (int b = 0; b < bins; ++b) {
+            cum += hist[b];
+            if ((double) cum >= target) return ((double) b + 0.5) / (double) bins;
+        }
+        return 1.0;
+    };
+    char line[256];
+    std::snprintf(line, sizeof line, "strata serve: route weights (router, before stand-ins) over %llu token-layer rows:", rows);
+    out += line;
+    for (int r = 0; r < k; ++r) {
+        const unsigned long long* hist = h.data() + 1 + k + (size_t) r * bins;
+        std::snprintf(line, sizeof line, " rank %d mean %.4f (p10 %.4f, p90 %.4f);", r,
+                      (double) h[1 + r] / (one * denom), pct(hist, 0.1), pct(hist, 0.9));
+        out += line;
+    }
+    out += "\n";
+    if (lo >= k) {
+        std::snprintf(line, sizeof line, "strata serve: weight of ranks >= %d: none (the router picks %d)\n", lo, k);
+        out += line;
+        return true;
+    }
+    std::vector<unsigned long long> tail(bins, 0);
+    unsigned long long tail_sum = 0;
+    for (int r = lo; r < k; ++r) {
+        tail_sum += h[1 + r];
+        const unsigned long long* hist = h.data() + 1 + k + (size_t) r * bins;
+        for (int b = 0; b < bins; ++b) tail[b] += hist[b];
+    }
+    const double tail_n = denom * (double) (k - lo);
+    std::snprintf(line, sizeof line, "strata serve: weight of ranks >= %d: mean %.4f, p90 %.4f (%d ranks x %llu rows)\n", lo,
+                  (double) tail_sum / (one * tail_n), pct(tail.data(), 0.9), k - lo, rows);
+    out += line;
+    return true;
 }
 
 // STRATA_FRAGILE_CTRL_EVERY / STRATA_MASK_CTRL: this request's control windows against the other decode windows (count, tokens per second), for

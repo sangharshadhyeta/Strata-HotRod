@@ -19710,6 +19710,10 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            {   // STRATA_ROUTE_WEIGHT_STATS: this request's router weights before stand-ins (the lines come with their prefix; none when off)
+                std::string wline;
+                if (strata::core::Verifier::route_weight_stats_take(wline)) std::fputs(wline.c_str(), stderr);
+            }
             strata::core::Verifier::route_class_end();   // STRATA_FRAGILE_BRAKE: this request's size class learns its start and clean level
             {   // STRATA_FRAGILE_CTRL_EVERY / STRATA_MASK_CTRL: this request's control windows against the others (one line when any ran)
                 std::string ctl_line;

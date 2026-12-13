@@ -375,6 +375,8 @@ public:
     void route_shift_cap_window(const int* bucket, const float* p, int T, bool audit);
     static bool route_shift_take(std::string& cap_line, std::string& cal_line);
     static bool route_control_take(std::string& out);
+    /// STRATA_ROUTE_WEIGHT_STATS: the router's own weights per rank before any stand-in, as the request's end lines (false: off, or no row counted; resets).
+    static bool route_weight_stats_take(std::string& out);
     /// STRATA_FRAGILE_BRAKE: at a request's end, its size class learns its start fraction and clean level (route_class_end; the tune file is
     /// written); route_class_state gives the request's class and that class's start and clean level.
     static void route_class_end();

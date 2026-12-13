@@ -440,4 +440,14 @@ void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, int n_exp
                  unsigned int want_cap, unsigned long long* stats, void* stream);
 void route_detail_alloc();
 void route_detail_read(unsigned long long* out16);   // 48 entries: [16..21] replaced-pick weight buckets (<1%,<2,<5,<10,<20,>=20), [22..26] substitute rank in the router ranking (<20,<40,<80,<160,>=160), [27..32] score gap (<0.5,<1,<2,<4,<8,>=8), [33..42] summed weight per rank x1e6
+// STRATA_ROUTE_WEIGHT_STATS (measurement, default off): the router's own weights per rank, before any stand-in moves a pick.
+// The device buffer has 1 + k + k * kRouteWeightBins u64 entries: [0] token-layer rows counted, [1 + r] rank r's weight sum in fixed point
+// (kRouteWeightFixed = 1.0), [1 + k + r * kRouteWeightBins + b] rank r's histogram over [0, 1].  Allocated once (before any capture) for the
+// model's k; record launches one kernel on the stream (no node when off, nothing allocated); take copies and zeroes the buffer.
+constexpr int kRouteWeightBins = 256;
+constexpr double kRouteWeightFixed = 4294967296.0;
+void route_weight_stats_alloc(int k);
+size_t route_weight_stats_size();   // 0: not allocated
+void route_weight_stats_record(const float* w, int n_tok, int k, void* stream);
+bool route_weight_stats_take(unsigned long long* out, size_t n);
 }

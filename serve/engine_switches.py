@@ -300,6 +300,9 @@ ROWS = [
     ("STRATA_MTP_ISOLATE", "Debug: drafter's own window buffer", "toggle", False,
      "Debug only. On: the drafter writes its window rows to its own buffer, not the main model's residuals (STRATA_MTP_ISOLATE=1). "
      "Off (default): the drafter uses the main model's buffer.", env_on_off()),
+    ("STRATA_ROUTE_WEIGHT_STATS", "Debug: router weights before stand-ins", "toggle", False,
+     "Debug only. On: each request's end prints the router's own weight per rank (mean, p10, p90) and the weight of the ranks at and above "
+     "the stand-in floor, before any stand-in moves a pick (STRATA_ROUTE_WEIGHT_STATS=1). Off (default): nothing is counted.", env_on_off()),
 ]
 
 
