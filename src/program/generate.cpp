@@ -1781,8 +1781,10 @@ static std::string standin_tune_path(const Options& o) {
 //     second point (c_b, us_b);  t(c) = a + b / c is fitted from the two points (a: per-token compute, b: the per-chunk fixed cost);
 //   - the chunk settles at the smallest c (multiples of 256, never below 3/4 of the smaller sample or 512) with t(c) <= (1 + eps) t(c_a), eps =
 //     STRATA_PREFILL_CHUNK_COST (default 0.05);
-//   - the result is kept in <pack>/prefill-chunk.txt keyed by GPU name, VRAM and RAM; at the next start it caps the auto chunk (the arena is sized at
-//     load).  An explicit --prefill N is never touched; STRATA_PREFILL_CHUNK_LEARN=0 turns it off; delete the file to search anew.
+//   - the result is kept in <pack>/prefill-chunk.txt keyed by GPU name, VRAM, RAM, the model's identity (session_model_fingerprint) and shape; at the next
+//     start it caps the auto chunk (the arena is sized at load).  Every pack may learn (STRATA_PREFILL_CHUNK_LEARN=1; latent packs by default).  An
+//     explicit --prefill N is never touched; STRATA_PREFILL_CHUNK_LEARN=0 turns it off; delete the file to search anew.  A legacy line (no identity in
+//     its key) is imported once, and the file keeps it.
 // STRP header: "STRP", u32 version, u32 layers, u32 experts, ...  A learned profile (profile-learned.bin) is used in place of the shipped one when it is
 // for the same layers x experts: the file formats differ by model (an older shipped profile has 4 bytes an entry, the saved one 8), so the sizes may not match.
 static bool profile_dims_match(const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -1848,7 +1850,14 @@ static bool chunk_learn_wait_rule() {   // STRATA_PREFILL_CHUNK_RULE=model: the 
     const char* v = std::getenv("STRATA_PREFILL_CHUNK_RULE");
     return v == nullptr || std::string(v) != "model";
 }
-static std::string chunk_learn_key(const Options& o) {
+// The model's identity (session_model_fingerprint, the same value online-tune.txt and the other learned files key on) joins the key beside the
+// shape (g_model_key: layers, experts, hidden, ffn).  16 hex digits: the 64-bit fingerprint.  fp = "" gives the legacy key (no identity).
+static std::string chunk_learn_fp_part() {
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) strata::core::learned_identity().fp);
+    return " fp" + std::string(hex);
+}
+static std::string chunk_learn_key(const Options& o, const std::string& fp) {
     cudaDeviceProp pr{};
     std::string name = "unknown";
     int dev = 0;
@@ -1862,7 +1871,7 @@ static std::string chunk_learn_key(const Options& o) {
     // draft take that cache (vram_reserve_key's terms): a chunk learned under one of them is not used under another
     std::string kv = o.kv;
     for (char& c : kv) if (c == ' ' || c == '\t') c = '_';
-    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB" + g_model_key + "/ctx" +
+    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB" + g_model_key + fp + "/ctx" +
            std::to_string((long long) o.max_context) + "/kv" + std::to_string((long long) o.kv_resident) + kv + "/b" +
            std::to_string((long long) o.batch) +
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
@@ -1879,7 +1888,8 @@ static std::string chunk_learn_key(const Options& o) {
                 : std::string());
 }
 static bool chunk_learn_eligible(const Options& o) {
-    // a latent pack: on by default (measured on the 145B latent model); any other model: opt-in until it has been measured there (STRATA_PREFILL_CHUNK_LEARN=1)
+    // every pack can learn: a latent pack is on by default (measured on the 145B latent model); any other pack (the native Qwen packs included) is
+    // off by default and learns with STRATA_PREFILL_CHUNK_LEARN=1 (the user's switch once it has been measured there)
     const char* v = std::getenv("STRATA_PREFILL_CHUNK_LEARN");
     const bool want = v != nullptr ? std::atoi(v) != 0 : strata::kernels::cpu::expert_layout().latent;
     return o.serve && o.prefill_auto && !o.pack.empty() && want;
@@ -1887,6 +1897,11 @@ static bool chunk_learn_eligible(const Options& o) {
 static void chunk_learn_load(ChunkLearn& L, const Options& o) {
     L = ChunkLearn{};
     if (!chunk_learn_eligible(o)) return;
+    // the line is the model's own: without the identity (session_model_fingerprint failed) nothing is loaded or saved, as for the other learned files
+    if (!strata::core::learned_identity().known) {
+        std::fprintf(stderr, "strata serve: the model identity is unknown: the prompt chunk is not learned on this start\n");
+        return;
+    }
     L.path = o.pack + "/prefill-chunk.txt";
     // whole or nothing: a damaged file is not learned over and not written (the engine never deletes it; delete it to search anew)
     std::map<std::string, std::string> lines;
@@ -1898,9 +1913,18 @@ static void chunk_learn_load(ChunkLearn& L, const Options& o) {
         }
     }
     L.on = true;
-    L.key = chunk_learn_key(o);
+    L.key = chunk_learn_key(o, chunk_learn_fp_part());
     if (const char* v = std::getenv("STRATA_PREFILL_CHUNK_COST")) L.eps = std::min(0.5, std::max(0.01, std::atof(v)));
-    const auto it = lines.find(L.key);
+    auto it = lines.find(L.key);
+    if (it == lines.end()) {
+        // a legacy line (written before the identity joined the key: the same machine and shape, no fingerprint) is imported once: its value is
+        // taken under the keyed line, and the legacy line stays in the file (never deleted)
+        const auto legacy = lines.find(chunk_learn_key(o, ""));
+        if (legacy != lines.end()) {
+            it = legacy;
+            std::fprintf(stderr, "strata serve: prompt chunk: a legacy line of this machine and shape is imported for this model (%s); the file's legacy line is kept\n", L.key.c_str());
+        }
+    }
     if (it != lines.end()) {
         std::string k;
         cl_pure::Entry e;

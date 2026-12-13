@@ -101,6 +101,10 @@ ROWS = [
      "(Qwen3.8 reads clean without it and decodes about a third faster).", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
+    ("STRATA_PREFILL_CHUNK_LEARN", "Learn prompt chunk", "toggle", None,
+     "Learns this machine's prompt chunk size from its own prompt reads and caps the auto chunk at the next start. Works on every pack "
+     "(the learned chunk is kept per model): latent packs have it on by default, other packs off; 1 turns it on, 0 turns it off.",
+     env_on_off()),
     ("STRATA_SWAP2_MAX", "Second swaps", "number", 2.0, "Extra expert swaps per layer and step; 0 turns them off.", num(0, True)),
     ("STRATA_SWAP2_GAP", "Second-swap gap", "number", 1.0, "How much better an expert must be to take a second swap.", num()),
     ("STRATA_PCIE_BALANCE", "PCIe balancing", "toggle", True, "Share the PCIe link between prompt and expert copies.",
