@@ -15,8 +15,7 @@
 
 namespace strata::core {
 namespace {
-constexpr int64_t kMaxTopK = 10;   // the widest routing of a supported model (Qwen3.8); Qwen4 routes 8
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * kMaxTopK;
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * kRemoteMaxTopK;
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.
@@ -261,8 +260,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
-    // k: the routing width of the model (Qwen3.8 10, Qwen4 8); the buffers are sized for the widest (kMaxTopK) and n <= CAP is checked
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k < 1 || k > kMaxTopK || layer < 0 ||
+    // k: the routing width of the model (Qwen3.8 10, Qwen4 8); the buffers are sized for the widest (kRemoteMaxTopK) and n <= CAP is checked
+    if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k < 1 || k > kRemoteMaxTopK || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
