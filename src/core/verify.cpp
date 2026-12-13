@@ -5551,19 +5551,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
-                if (native_router_enabled() && fused_router_experts(NE) && K == 10)
-                    native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                if (native_router_enabled() && native_router_topk_supported((int) NE, (int) K))
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
                 else
                     router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router (loop): " + std::string(e.what()); return false; }
-        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && fused_router_experts(NE) && K == 10) {
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && native_router_topk_supported((int) NE, (int) K)) {
             try {
-                // STRATA_ROUTER_FUSED=1: the GEMV and the top-10 in one launch (native_router.cu).  Taken only without the _aux
-                // (STRATA_LFUSE shared-gate) row, which needs the GEMV launch of its own; n <= 4 rows (shared memory).
+                // STRATA_ROUTER_FUSED=1: the GEMV and the top-k in one launch (native_router.cu), for each compiled (experts, k) pair.
+                // Taken only without the _aux (STRATA_LFUSE shared-gate) row, which needs the GEMV launch of its own; n <= 4 rows (shared memory).
                 if (w_sgi == nullptr && native_router_fused_on() &&
-                    native_router_fused_supported(N, NE, n, mixed_ + tb * N, N, w_router->data)) {
-                    native_router_gemv_top10_fused(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                                   ids_ + tb * K, w_ + tb * K, N, NE, n, cs);
+                    native_router_fused_topk_supported(N, NE, (int) K, n, mixed_ + tb * N, N, w_router->data)) {
+                    native_router_gemv_topk_fused(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                  ids_ + tb * K, w_ + tb * K, N, NE, (int) K, n, cs);
                 } else {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
@@ -5572,7 +5572,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
                 }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
@@ -5585,8 +5585,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
 #endif
         } else if (dec_batch && !g_no_batch_router && n > 1 && w_router != nullptr && w_sgi == nullptr &&
-                   !(fused_router_experts(NE) && K == 10)) {
-            // Any router shape the fused 512x10 kernels do not take (Qwen4: 256 experts, top-8): the existing window router
+                   !(NE == 512 && K == 10)) {
+            // Every shape but the Flash-Next pinned 512 x 10 (its per-token path with native routing off, as before; with native routing
+            // on the branch above takes every compiled (experts, k) pair): the existing window router
             // (layer.cpp moe_route_window, until now gfx906-only here) - the window's logits in one column-batched BF16
             // projection and its top-k in one launch, each row bitwise moe_route's own (it falls back to moe_route per row
             // where the native BF16 projection is off).  Row strides are the runtime NE and K.

@@ -63,6 +63,12 @@ void native_router_fused_init();
 bool native_router_fused_supported(int64_t n_in, int64_t n_out, int n_tok, const void* x, int64_t ldx, const void* w);
 void native_router_gemv_top10_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
                                     int64_t n_in, int64_t n_out, int n_tok, void* stream);
+/// The same fused GEMV + top-k for any compiled (experts, k) pair of native_router_topk_supported (512 / 10 and 256 / 8): the
+/// logits [n_tok][n_out] (bit-identical to bf16_gemv_fp32_mmvf_multi), ids and weights [n_tok][k] (as native_router_topk).
+/// Shape-decided: `supported` is false for any other (n_out, k), so the caller keeps its two-launch path.
+bool native_router_fused_topk_supported(int64_t n_in, int64_t n_out, int k, int n_tok, const void* x, int64_t ldx, const void* w);
+void native_router_gemv_topk_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
+                                   int64_t n_in, int64_t n_out, int k, int n_tok, void* stream);
 /// The stand-in's ONE floor, in host-mapped memory the router kernel reads at every launch, so a captured graph follows a change
 /// the host makes between windows (nothing moves it today; a controller that follows the drive's load, SPEC 19.8, would).
 /// `lo` is the first rank that may be replaced (a HIGHER number replaces less, so it is the more careful); `hi` the last (9);

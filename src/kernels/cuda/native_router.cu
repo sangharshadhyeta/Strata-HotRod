@@ -245,10 +245,13 @@ constexpr int kFusedRows = 16;
 constexpr int kFusedThreads = 32 * kFusedRows;
 constexpr int kFusedMaxTok = 4;               // the shared-memory staging bound (n_tok * n_in * 4 bytes, under 48 KB)
 static unsigned int* g_fused_done = nullptr;  // the CTA counter: the last CTA to finish resets it to 0 (allocated at init)
+// NE experts (the GEMV's output rows: NE / kFusedRows CTAs) and K picks per token: the compiled pairs of native_router_topk_supported.
+template <int NE, int K>
 __launch_bounds__(kFusedThreads, 1)
-__global__ void router_gemv_top10_fused_k(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                          int n_in, int n_tok, unsigned int* __restrict__ done) {
+__global__ void router_gemv_topk_fused_k(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                         float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                         int n_in, int n_tok, unsigned int* __restrict__ done) {
+    static_assert(NE % kFusedRows == 0 && K <= 32, "whole CTAs of rows; at most 32 picks");
     extern __shared__ float2 sx[];   // [n_tok][n_in / 2]: the activations, read once per CTA
     __shared__ bool last;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -290,7 +293,7 @@ __global__ void router_gemv_top10_fused_k(const float* __restrict__ x, int64_t l
             if (lane == s) keep = total;
         }
         const float out = warp_sum(keep);
-        if (k < n_tok && lane == 0) logits[(size_t) k * 512 + row] = out;
+        if (k < n_tok && lane == 0) logits[(size_t) k * NE + row] = out;
     }
     __threadfence();                 // this CTA's logits are visible device-wide before the counter moves
     __syncthreads();
@@ -299,7 +302,7 @@ __global__ void router_gemv_top10_fused_k(const float* __restrict__ x, int64_t l
     if (!last) return;
     // the last CTA: one warp per token, the route_multi selection on the 512 logits every CTA wrote
     if (tid == 0) *done = 0u;        // the next launch starts from zero
-    if (warp < n_tok) route_warp_top10(logits + (size_t) warp * 512, ids + (size_t) warp * 10, weights + (size_t) warp * 10, lane);
+    if (warp < n_tok) route_warp_topk<NE, K>(logits + (size_t) warp * NE, ids + (size_t) warp * K, weights + (size_t) warp * K, lane);
 }
 // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
@@ -395,21 +398,39 @@ void native_router_fused_init() {   // before any graph capture: the CTA counter
     if (cudaMalloc((void**) &g_fused_done, sizeof(unsigned int)) != cudaSuccess) { cudaGetLastError(); g_fused_done = nullptr; return; }
     cudaMemset(g_fused_done, 0, sizeof(unsigned int));
 }
+bool native_router_fused_topk_supported(int64_t n_in, int64_t n_out, int k, int n_tok, const void* x, int64_t ldx, const void* w) {
+    // (n_out, k) a compiled pair, n_in even and staged in shared memory for up to kFusedMaxTok rows (under 48 KB), aligned
+    return g_fused_done != nullptr && n_out >= 0 && n_out <= INT32_MAX && native_router_topk_supported((int) n_out, k) && n_tok >= 1 &&
+           n_tok <= kFusedMaxTok && n_in > 0 && (n_in & 1) == 0 && n_in <= 3072 && (ldx & 1) == 0 && x != nullptr && w != nullptr &&
+           (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (reinterpret_cast<uintptr_t>(w) & 3u) == 0;
+}
 bool native_router_fused_supported(int64_t n_in, int64_t n_out, int n_tok, const void* x, int64_t ldx, const void* w) {
-    // n_out 512 (the 512 x 10 router), n_in even and staged in shared memory for up to kFusedMaxTok rows (under 48 KB), aligned
-    return g_fused_done != nullptr && n_out == 512 && n_tok >= 1 && n_tok <= kFusedMaxTok && n_in > 0 && (n_in & 1) == 0 &&
-           n_in <= 3072 && (ldx & 1) == 0 && x != nullptr && w != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0 &&
-           (reinterpret_cast<uintptr_t>(w) & 3u) == 0;
+    return native_router_fused_topk_supported(n_in, n_out, 10, n_tok, x, ldx, w) && n_out == 512;   // the 512 x 10 router
+}
+// The compiled (experts, k) pairs of the fused kernel: the same pairs as native_router_topk_supported, each one instance.
+template <class F>
+static void with_fused_shape(int n_out, int k, F&& f) {
+    if (n_out == 512 && k == 10) f(std::integral_constant<int, 512>{}, std::integral_constant<int, 10>{});
+    else if (n_out == 256 && k == 8) f(std::integral_constant<int, 256>{}, std::integral_constant<int, 8>{});
+    else throw std::invalid_argument("native router (fused): no instance for " + std::to_string(n_out) + " experts, top-" + std::to_string(k));
+}
+void native_router_gemv_topk_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
+                                   int64_t n_in, int64_t n_out, int k, int n_tok, void* stream) {
+    if (!stream || !native_router_fused_topk_supported(n_in, n_out, k, n_tok, x, ldx, w))
+        throw std::invalid_argument("native router (fused): needs a stream, init, a compiled (experts, k), 1..4 rows and aligned spans");
+    const size_t shared = (size_t) n_tok * (size_t) n_in * sizeof(float);   // [n_tok][n_in / 2] float2
+    with_fused_shape((int) n_out, k, [&](auto nc, auto kc) {
+        constexpr int NE = decltype(nc)::value, K = decltype(kc)::value;
+        router_gemv_topk_fused_k<NE, K><<<(unsigned) (NE / kFusedRows), kFusedThreads, shared, static_cast<cudaStream_t>(stream)>>>(
+            x, ldx, w, logits, ids, weights, (int) n_in, n_tok, g_fused_done);
+    });
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_router_gemv_top10_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
                                     int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (!stream || g_fused_done == nullptr || n_out != 512 || n_tok < 1 || n_tok > kFusedMaxTok)
-        throw std::invalid_argument("native router (fused): needs a stream, init, 512 outputs and 1..4 rows");
-    const size_t shared = (size_t) n_tok * (size_t) n_in * sizeof(float);   // [n_tok][n_in / 2] float2
-    router_gemv_top10_fused_k<<<(unsigned) (512 / kFusedRows), kFusedThreads, shared, static_cast<cudaStream_t>(stream)>>>(
-        x, ldx, w, logits, ids, weights, (int) n_in, n_tok, g_fused_done);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (n_out != 512) throw std::invalid_argument("native router (fused): needs 512 outputs (the 512 x 10 router)");
+    native_router_gemv_topk_fused(x, ldx, w, logits, ids, weights, n_in, n_out, 10, n_tok, stream);
 }
 bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
