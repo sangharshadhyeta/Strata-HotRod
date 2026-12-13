@@ -5907,7 +5907,7 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
-    const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (serve: STRATA_PF_ZERO_BORROW may turn it off, below)
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -10241,6 +10241,34 @@ int main(int argc, char** argv) {
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         if (share_pool && stages.empty() && !multi_gpu && share_has_work && !share_default_ok()) share_has_work = false;   // H11
         strata::prefill::Prefill::arm_cpu_share(share_pool, share_pool && stages.empty() && !multi_gpu && share_has_work);
+        // STRATA_PF_ZERO_BORROW=1 (serve; default off): the CLI's zero-borrow path for the serve prompt paths. With every expert
+        // in VRAM (host_all_vram) the prompt streams none of them, so the prompt path takes its own buffers for the largest
+        // chunk that fits the free memory (768 MiB kept, a 16-slot ring) and no cache slot is lent: pf_borrow goes off, pf_parts
+        // stays empty, and every read's lend() returns with nothing lent and nothing refilled. Nothing fits: the loan path runs.
+        if (pf_zero_borrow_on() && pf_borrow && host_all_vram && !multi_gpu && stages.empty() && !peer.valid() && d_res != nullptr &&
+            o.prefill_chunk > 0) {
+            size_t fb = 0, tb = 0;
+            const bool have_mem = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+            if (!have_mem) (void) cudaGetLastError();
+            auto fits = [&](int64_t c) -> bool {
+                return have_mem && c > 0 &&
+                       fb > strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) + kZeroBorrowHeadroom;
+            };
+            strata::prefill::Prefill::set_ring_override(kZeroBorrowRing);   // before the sizing: the ring is counted in it
+            // serve does not know the prompt length here: the largest chunk that fits, halving as the CLI's fixed chunk does
+            int64_t picked = 0;
+            for (int64_t c = o.prefill_chunk; c >= 256 && picked == 0; c /= 2)   // 256: the smallest chunk tried (the floor of the chunk halving elsewhere in this file)
+                if (fits(c)) picked = c;
+            if (picked > 0) {
+                std::fprintf(stderr, "strata serve: STRATA_PF_ZERO_BORROW: all experts resident (%.2f GiB free): owned prompt chunk %lld tokens (0 borrowed slots, 0 refill)\n",
+                             (double) fb / 1073741824.0, (long long) picked);
+                o.prefill_chunk = picked;
+                o.prefill_auto = false;   // a fixed owned chunk: the auto scan does not re-size it
+                pf_borrow = false;
+            } else {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
