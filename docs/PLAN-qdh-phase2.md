@@ -172,6 +172,23 @@ when does the cycle show? (ii) The same question at the serving temperature. (ii
 fires (stand-ins off and the mask lifted for the rest of the request - existing switches, no new code): does the loop
 break? (iv) Only then the donor row as response 2b.
 
+## 3d. The architectural answer to looping (owner's question, 14 Dec; design reasoning, not yet measured)
+
+A loop is not a fault in one component: it follows from four properties of the architecture, and each has an
+architectural answer. The donor is not among them.
+
+| Property of today's models | Why it allows a loop | Architectural answer | In QDH terms |
+| --- | --- | --- | --- |
+| The only state is the text so far | when the text repeats, the internal state repeats: round n and round n+1 of a loop look the same to the model, so it has nothing to tell them apart with | a state that advances with the work done and is not a function of the emitted tokens alone | a history input to the router (the owner's note: the n-gram table as a vector space): the same hidden state after N repetitions no longer gives the same route |
+| Open loop: nothing inside judges the output | the model is trained to continue text, not to make progress | a controller inside the model that sees progress and steers | unified predictive routing: it plans the route ahead and refuses a planned route that is a cycle |
+| The same computation for every token | when stuck, it cannot think differently, only again | computation that varies with difficulty | the variable number of experts per token chosen by a trained router (owner's note); the response of §3c level 2 is its first hand-built case |
+| A token is final the moment it is written | one bad token is fed back at once | propose, check, then commit | the draft-and-verify window exists; today it checks only that the draft equals the model's own next token, not that the window makes progress |
+
+The first row is the root: the route is a function of the current hidden state only, so a state that comes back brings
+the same experts back. Giving the router a memory of where it has been breaks the fixed point in the architecture
+itself, needs no donor, and holds for a host that fits in memory and uses no stand-ins. The other three rows make use of
+it. All four are learned parts in the end (§3c level 3); a hand-set version of each is how it is tested first.
+
 ## 4. Steps, each with a stop/go bar
 
 | # | Step | Needs | Go when |
