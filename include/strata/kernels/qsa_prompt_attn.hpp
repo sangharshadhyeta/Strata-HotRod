@@ -30,6 +30,14 @@ namespace strata::kernels {
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// STRATA_PF_QSA_FUSE_GATE (prefill): `qsa_prompt_attn_batch` with the layer's output gate in its epilogue:
+/// o16[t * ld16 + h * head_dim + d] = fp16(attn * sigmoid(qf[t, h, head_dim + d])), qf = q | gate per head (n_head * 2 *
+/// head_dim per token). The bits `qsa_prompt_attn_batch` followed by `prefill::gate_attn` gives. Only the int8-KV kernel on
+/// sm_80+ (the one `qsa_prompt_attn_batch` runs there); false (nothing launched) elsewhere, and the caller runs the two steps.
+bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
+                                 void* stream);
+
 /// STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): `qsa_decode_attn_batch`'s decode
 /// attention through the int8 tensor-core kernel above with each query's cells split among up to 20 blocks, merged with
 /// the log-sum-exp rescale, its partials in `scratch` (`scratch_floats` available).  False (nothing
