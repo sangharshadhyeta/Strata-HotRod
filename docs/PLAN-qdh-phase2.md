@@ -238,6 +238,21 @@ holds real progress and a true revisit side by side, so it is the test for any c
    number and the remainder move on in the division and go back in the re-check). Whether such a quantity can be read
    without knowing the task is not known.
 
+**The donor's place in this (owner, 14 Dec).** When the router knows the direction has been taken and a new one is
+needed, it looks first among the host's own experts; when the host cannot offer a new direction, it looks for one in
+the donor's experts. So a donor expert is not judged by how well it reproduces the host (the first probe's question)
+but by *what it adds*: the part of its mapped output that the host's own experts do not span. The expert probe now
+measures that share beside the likeness. This also gives the trigger of step 6 its real condition - "a new direction is
+needed and the host has none" - and it keeps the design working with no donor: then the search simply ends at the host.
+
+**Being tested now (the one test that is not an instrument of ours).** 240 paired cases (5 kinds of task, 16 items each):
+a first working, then a continuation that is new work, or the same thought in other words, or new work that reuses the
+same names and numbers. The 35B's state is recorded on each. Question: is there one direction in the state that
+separates "already had" from "new", holding on kinds of task it was not fitted on, and treating reused names with new
+content as new? If yes, it is the model's own knowledge and the router is already being handed it. If no, the model
+does not carry it and it has to be learned in. (`/root/.claude/jobs/743230e4/tmp/thought/`, trace under
+`/mnt/nvme/strata-data/qdh/thought/`.)
+
 **What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
 outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
 
