@@ -846,12 +846,16 @@ static int route_k_checked() {
         throw std::invalid_argument("route_cfg_set_experts(n_expert, top_k) was not called: the model's expert count and k are needed before a route launch");
     return g_cfg_host->k;
 }
-// Runs f with the config's k as a compile-time constant (the kernels are template<int K>; K = 10 is the 512 x 10 code).
+// Runs f with the config's k as a compile-time constant (the kernels are template<int K>; K = 10 is the 512 x 10 code).  Only the
+// compiled instances run: any other k is refused with a message (until 13 Dec every k but 10 silently ran the k = 8 code).
 template<class F>
 static void with_route_k(F&& f) {
-    if (route_k_checked() == 10) f(std::integral_constant<int, 10>{});
-    else f(std::integral_constant<int, 8>{});
+    const int k = route_k_checked();
+    if (k == 10) f(std::integral_constant<int, 10>{});
+    else if (k == 8) f(std::integral_constant<int, 8>{});
+    else throw std::invalid_argument("the route kernels have no instance for top-" + std::to_string(k) + " routing (compiled: 8, 10)");
 }
+bool route_k_supported(int k) { return k == 10 || k == 8; }   // the instances with_route_k runs
 int route_cfg_k() { return route_k_checked(); }
 int route_cfg_floor() { return g_cfg_host == nullptr ? -1 : g_cfg_host->lo; }
 void route_cfg_set_floor(int lo) {
@@ -1442,6 +1446,7 @@ struct PostArgs {
     float* weights;
     int n_tok;
     int ne;                  // the routed experts per token (the logits stride of the mask's scan; g_mask_ne)
+    int lne;                 // the logits row stride of the label copy: the model's expert count (route config ne, set for every model)
     int layer;
     int row_base;
     const uint8_t* mask;
@@ -1489,7 +1494,7 @@ __global__ void route_post_k(PostArgs a) {
     if (t >= a.n_tok) return;
     const int lane = (int) threadIdx.x;
     if (a.label != nullptr)
-        for (int i = lane; i < 512; i += 32) a.label[(size_t) t * 512 + i] = a.logits[(size_t) t * 512 + i];
+        for (int i = lane; i < a.lne; i += 32) a.label[(size_t) t * a.lne + i] = a.logits[(size_t) t * a.lne + i];   // row stride: the model's expert count
     if (a.mask != nullptr)
         route_mask_warp<K>(a.logits, a.ids, a.weights, a.mask, t, a.mask_lo, a.mask_edge, a.row_shift, a.mstats, a.mev, a.layer, a.row_base,
                         a.layer == 0, a.mres, a.mring, a.mcheap, a.cost, a.mctrl, a.cost_lo, a.fctrl, a.ne, a.cap, a.cap_stats, a.sub, a.lp);
@@ -1977,7 +1982,7 @@ void native_route_post(const RoutePostArgs& r, void* stream) {
     PostArgs a{};
     a.logits = r.logits; a.ids = r.ids; a.weights = r.weights; a.n_tok = r.n_tok; a.layer = r.layer; a.row_base = r.row_base;
     a.mask = mask_on ? r.mask : nullptr;
-    a.mask_lo = g_mask_lo; a.mask_edge = g_mask_edge; a.cost_lo = g_mask_cost_lo; a.ne = (int) g_mask_ne; a.mctrl = g_mask_ctrl_dev; a.mstats = g_mask_stats;
+    a.mask_lo = g_mask_lo; a.mask_edge = g_mask_edge; a.cost_lo = g_mask_cost_lo; a.ne = (int) g_mask_ne; a.lne = g_cfg_host != nullptr ? (int) g_cfg_host->ne : 0; a.mctrl = g_mask_ctrl_dev; a.mstats = g_mask_stats;
     a.cost = g_mask_cost; a.mev = r.mev; a.mres = r.mres; a.mring = r.mring; a.mcheap = r.mcheap; a.row_shift = r.row_shift;
     a.res = res_on ? r.res : nullptr;
     a.rstats = r.rstats; a.want = r.want; a.rows = r.n_tok <= 8 ? r.rows : nullptr; a.repl = r.n_tok <= 8 ? r.repl : nullptr;

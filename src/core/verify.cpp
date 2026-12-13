@@ -5596,7 +5596,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } catch (const std::exception& e) { err = "verify mask: " + std::string(e.what()); return false; }
             }
         }
-        if (route_resident_cfg().margin > 0.0f && NE <= 512 && K == 10 && hits_.d_res != nullptr && !lp_exact) {   // any expert count up to 512 (RouteCfg::ne)
+        if (route_resident_cfg().margin > 0.0f && NE <= 512 && strata::kernels::route_k_supported((int) K) && hits_.d_res != nullptr && !lp_exact) {   // any expert count up to 512 (RouteCfg::ne), any compiled top-k
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
                 native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,

@@ -94,6 +94,8 @@ void route_cfg_set_experts(int n_expert, int top_k);
 /// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
 /// Throws until route_cfg_set_experts has been called. The look-ahead and the learner accept only 512 x 10 (they refuse otherwise).
 int route_cfg_k();
+/// True when the route kernels have a compiled instance for top-k routing (with_route_k refuses any other k).
+bool route_k_supported(int k);
 /// latent-experts branch (latent packs): the device table of group labels [n_layers][512] and the stand-in rule (mode 0: counted only, 1: a stand-in
 /// must be of the missing expert's group).  Before graph capture.  route_group_stats: [0] stand-ins taken, [1] in another group (labels set).
 void route_group_set(const int32_t* labels_dev, int mode, float bonus = 0.0f);   ///< mode 2: a same-group resident candidate gets `bonus` logits (soft preference)
