@@ -575,6 +575,24 @@ void Dflash2Drafter::prompt_note(int64_t pos0, int64_t count) {
     prompt_captured_ += b - a;
 }
 
+bool Dflash2Drafter::prompt_rows(const float* rows, int64_t pos0, int64_t count, std::string& err) {
+    if (!prompt_context_on() || prompt_taps_ == nullptr) return true;
+    const int64_t a = std::max<int64_t>(pos0, prompt_base_), b = std::min<int64_t>(pos0 + count, prompt_base_ + window_);
+    if (b <= a) return true;
+    // the verifier's buffer and the prompt window share the row layout ([position][taps][n_embd]); the verifier's last window is complete
+    // (device sync: its tap rows are queued on its own stream)
+    const OnDevice on_device(device_);
+    const size_t tap_n = taps_.size() * (size_t) N_;
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(prompt_taps_ + (size_t) (a - prompt_base_) * tap_n, rows + (size_t) (a - pos0) * tap_n, (size_t) (b - a) * tap_n * sizeof(float),
+                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        err = "dflash2: the verify window's taps could not be copied to the prompt's context";
+        return false;
+    }
+    prompt_note(a, b - a);
+    return true;
+}
+
 std::vector<int> Dflash2Drafter::block_input_layers() const {
     std::vector<int> layers;
     for (int t : taps_) layers.push_back(t + 1);
@@ -603,14 +621,15 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const OnDevice on_device(device_);
     const bool first_draft = debug_draft_pos_ < 0;
     const int64_t ingested_before = prompt_ingested_;
+    const int64_t tapped_from = prompt_hi_ > prompt_lo_ ? prompt_lo_ : -1;   // the first recorded prompt row (-1: none; a cached prefix's rows are not read with taps)
     if (!ingest_prompt(pos0, err)) return false;   // the prompt's rows first: the ring is in position order
     if (first_draft) {
         debug_draft_pos_ = pos0;
         if (debug_on()) {
             std::fprintf(stderr, "strata dflash2 debug: request: prompt window from %lld, rows captured %lld, rows ingested %lld, "
-                                 "first context position %lld, first draft position %lld\n",
+                                 "first tapped row %lld, first context position %lld, first draft position %lld\n",
                          (long long) prompt_base_, (long long) prompt_captured_, (long long) (prompt_ingested_ - ingested_before),
-                         (long long) (have_ctx_ == 0 ? pos0 : first_pos_), (long long) pos0);
+                         (long long) tapped_from, (long long) (have_ctx_ == 0 ? pos0 : first_pos_), (long long) pos0);
             // scale check: the RMS of each tap of the last prompt row (prefill's copy) and of the first draft's window row 0 (the verifier's)
             const size_t tap_n = taps_.size() * (size_t) N_;
             if (prompt_ingested_ > 0 && prompt_taps_ != nullptr && pos0 - 1 >= prompt_base_) {

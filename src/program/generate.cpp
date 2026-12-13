@@ -16807,6 +16807,10 @@ int main(int argc, char** argv) {
                         e = "non-finite logits (#879)";
                         return false;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    // --draft dflash2: this window's taps are the prompt's context (the rows in the prompt window; STRATA_DF2_PROMPT=0 skips them)
+                    if (use_df2 && !df2.prompt_rows(ver.tap_dev(), q, T, e)) return false;
+#endif
                     // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every
                     // token is committed and nxt[t] is the prompt's own next token), appended to <path>; the last
                     // column is the log-probability of STRATA_LOGPOS_EXTRA (default 248046, <|im_end|>), so the

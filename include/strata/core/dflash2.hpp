@@ -54,8 +54,8 @@ public:
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
-    /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; prompt_captured_ = 0; debug_rounds_ = 0; }
+    /// A new request: the ring is empty again.  (The prompt's counters belong to prompt_begin: the request's reads come before its first reset.)
+    void reset() { have_ctx_ = 0; debug_rounds_ = 0; }
     /// STRATA_DF2_DEBUG=1 (opt-in): per request, the prompt rows captured and ingested, the first context and draft positions, and the
     /// accepted count of the first kDebugRounds rounds (debug_accept).  Off: nothing is printed.
     static bool debug_on();
@@ -70,6 +70,10 @@ public:
     /// (only a run that continues the recorded rows is kept); draft() ingests the recorded rows that end at its pos0, then its own rows.
     void prompt_begin(int64_t n);
     void prompt_note(int64_t pos0, int64_t count);
+    /// A verify window's taps (`rows`: the verifier's tap buffer, rows [0, count) for positions pos0 ...) that fall in the prompt window are
+    /// copied into prompt_taps() and recorded like a prefill run (prompt_note).  The prompt's short parts and last tokens are read through the
+    /// verify windows (the prefill takes only the long parts), so this is how their rows reach the ring.
+    bool prompt_rows(const float* rows, int64_t pos0, int64_t count, std::string& err);
     /// STRATA_DF2_PROMPT (default on; 0 = off, the A/B): with it off the prompt's taps are not used and a merged window is not drafted.
     static bool prompt_context_on();
     /// Ingests the recorded prompt rows when they end at pos0 (the first draft's window); nothing when they do not.  draft() calls it too.
