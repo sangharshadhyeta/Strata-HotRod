@@ -565,7 +565,8 @@ inline uint64_t lm_map_budget() {
 // STRATA_PREFILL_LM_MAP_AUTO (opt-in, =1; off: the static budget, as before. 24 Oct: the per-prompt "off" keeps the memory plan, so it lacks the static =0 gain: 8.5K 17.8 s vs 11.8 s - a per-prompt plan is needed first).  Whether a layer-major prompt fills and reads the
 // expert map is decided per prompt by what this machine measured: per prompt-size bucket b (floor(log2 n), n >= 1024), the
 // time per token of the prompts that used the map ("with") and of those that did not ("without"), kept in lm-map.json beside
-// ram-reserve.json under the model fingerprint.  Both arms with two prompts: the faster arm, the other arm on 1 prompt in 8;
+// ram-reserve.json under the model fingerprint (lm_map_path, generate.cpp; ram-reserve.json itself is ram_reserve_path there: the
+// learned RAM gap and margin, read and written by the serve loop's RAM tier and guard).  Both arms with two prompts: the faster arm, the other arm on 1 prompt in 8;
 // before that, the arm with fewer prompts (the map on a tie).  The carve is the same for both arms.
 inline bool lm_map_auto_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PREFILL_LM_MAP_AUTO"); return v != nullptr && std::atoi(v) != 0; }();
