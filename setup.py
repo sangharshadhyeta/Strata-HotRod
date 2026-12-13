@@ -2418,8 +2418,6 @@ SHARED_SETTINGS = {
 }
 # the stand-in ranks: from the rank after the first three (exact) up to the model's last rank (3-9 on top-10, 3-7 on top-8)
 STANDIN_FIRST_RANK = 3
-# VRAM kept free for other programs (--vram-reserve-mib) in the shared args: the measured Flash-Next value
-SHARED_VRAM_RESERVE_MIB = 768
 # the shared args of the pack path: the adaptive cache's cadence and the elastic K/V (--kv-grow is the engine's default too)
 SHARED_ARGS = [("--adapt-every", "1"), ("--adapt-swaps", "64"), ("--kv-grow", None), ("--spec-min-p", "0.5")]
 
@@ -2437,21 +2435,15 @@ def shared_serving_env(shape: dict, intel: bool = False) -> dict:
     return env
 
 
-def shared_serving_args(args: list, reserve_given: bool = False) -> list:
-    """The pack path's shared args added to `args` (the list is changed in place and returned): the args the Hot Rod config
-    carries, the prompt chunk cap of auto, and the VRAM kept free (the larger of the shared value and an earlier one)."""
+def shared_serving_args(args: list) -> list:
+    """The pack path's shared args added to `args` (changed in place and returned): the adaptive cadence, the elastic K/V,
+    the speculative floor and the prompt chunk cap of auto.  --vram-reserve-mib is not one of them: it is written only when
+    the person gives it (#493)."""
     for flag, value in SHARED_ARGS:
         if flag not in args:                           # a value the person or the model's flow set stays
             args.extend([flag] if value is None else [flag, value])
     if "--prefill" in args and args[args.index("--prefill") + 1] == "auto":
         args[args.index("--prefill") + 1] = "auto:16384"   # every chunk streams the experts again: 16K chunks (19 Oct)
-    if reserve_given:                                  # --vram-reserve-mib N as the person gave it: kept as given
-        return args
-    if "--vram-reserve-mib" in args:                   # the vision encoder's reserve (or an earlier one): the larger
-        i = args.index("--vram-reserve-mib") + 1
-        args[i] = str(max(int(args[i]), SHARED_VRAM_RESERVE_MIB))
-    else:
-        args.extend(["--vram-reserve-mib", str(SHARED_VRAM_RESERVE_MIB)])
     return args
 
 
@@ -7291,7 +7283,7 @@ def main() -> int:
     intel_card = hip and not str(gpu.get("arch") or "").startswith("gfx")
     if (senv := shared_serving_env(shape, intel_card)):
         cfg["env"] = {**(cfg.get("env") or {}), **senv}
-        args = shared_serving_args(args, reserve_given=a.vram_reserve_mib is not None)
+        args = shared_serving_args(args)
         cfg["args"] = args
         # no --pcie-frac: any --pcie-frac (0 included) turns STRATA_PCIE_BALANCE off, and the balance sets each layer's PCIe share from
         # measured costs. On the RTX 3060 PC (8 Nov, against --pcie-frac 0): 34.3 vs 31.5 tok/s at 60-120K prompts, 32.9 vs 32.2 at
