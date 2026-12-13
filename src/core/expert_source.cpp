@@ -5888,6 +5888,9 @@ std::atomic<int> g_tail_weight_from{2};
 int tail_weight_from() { return g_tail_weight_from.load(std::memory_order_relaxed); }
 namespace {
 constexpr int kLayerMultCap = 256;
+// The per-expert tables (skip counts, shadow candidates) hold this many experts.  The LSK1 file keeps its 512 columns whatever the model
+// (the on-disk format is unchanged).  A model with more experts than this skips the out-of-range ones in these tables (warned once); no id is masked or wrapped.
+constexpr int kMaxExperts = 512;
 std::atomic<uint32_t> g_mult_gen{1};   // bumped whenever the multiplier table really changes: whoever pushes it somewhere (the stand-in budgets) asks only when this moved
 std::atomic<int> g_mult_layers{0};   // how many layers the multiplier table covers (set by the table loader and by the live refresh)
 std::atomic<bool> g_earn{false}, g_earned{false};   // earn mode: no layer skips (multiplier 0) until the first complete table has been loaded
@@ -5913,7 +5916,7 @@ constexpr double kBinLo = 1e-4, kBinSpan = 5000.0;   // bins: log-spaced from 1e
 std::atomic<uint32_t> g_lhist[kLayerMultCap][kBins];
 std::atomic<uint64_t> g_lwsum[kLayerMultCap][kBins];   // sum of the weights x 1e6
 std::atomic<float> g_lshape[kLayerMultCap];            // from a table (0 = none)
-std::atomic<uint32_t> g_skipcnt[kLayerMultCap][512];     // per (layer, expert): how often the weight rule skipped it (the picks a low-rank copy would serve); fed like the histogram, saved beside it
+std::atomic<uint32_t> g_skipcnt[kLayerMultCap][kMaxExperts];     // per (layer, expert): how often the weight rule skipped it (the picks a low-rank copy would serve); fed like the histogram, saved beside it
 std::atomic<bool> g_live_on{false};
 std::atomic<float> g_live_share{0.0f};   // > 0: the share of the missed picks to skip (system-driven); 0: the flat threshold's own skip count
 std::atomic<uint32_t> g_live_win{0};
@@ -6041,8 +6044,8 @@ std::mutex g_sh_mu;
 LearnLayer g_sh[kLayerMultCap];
 std::atomic<int> g_sh_on{-1};
 bool g_sh_loaded = false;
-float g_sh_w[512];                  // the router weight of the missed candidate of this window (set where the skip would be decided)
-uint32_t g_sh_cand[512];            // the window stamp it was set in
+float g_sh_w[kMaxExperts];          // the router weight of the missed candidate of this window (set where the skip would be decided)
+uint32_t g_sh_cand[kMaxExperts];    // the window stamp it was set in
 uint32_t g_sh_stamp = 0;
 bool g_sh_rec = false;              // this window's candidates are to be recorded after the CPU's run
 // F-05: a state file is written whole or not at all.  The bytes go to <path>.tmp, every write is checked, the stream is flushed, and only then the
@@ -6299,7 +6302,7 @@ void slot_load_locked() {
 
 bool skipcnt_on() { static const bool on = [] { const char* e = std::getenv("STRATA_LOWRANK"); return e != nullptr && e[0] == '1'; }(); return on; }   // only the copy sidecar reads the per-expert skip counts
 void layer_skip_note(int64_t layer, int expert) {
-    if (!skipcnt_on() || layer < 0 || layer >= kLayerMultCap || expert < 0 || expert >= 512) return;
+    if (!skipcnt_on() || layer < 0 || layer >= kLayerMultCap || expert < 0 || expert >= kMaxExperts) return;
     g_skipcnt[layer][expert].fetch_add(1, std::memory_order_relaxed);
 }
 void layer_live_note(int64_t layer, float w) {
@@ -6323,13 +6326,13 @@ bool layer_live_save() {
     if (!ok) std::fprintf(stderr, "strata serve: layer live: could not write %s (the file is unchanged)\n", g_live_path.c_str());
     if (skipcnt_on()) {   // the skip counts: <dir>/layer-skips.bin, "LSK1", layers, 512, u32 [layers][512]
         const std::string sp = (std::filesystem::path(g_live_path).parent_path() / "layer-skips.bin").string();
-        const uint32_t m2 = 0x314b534cu, nl2 = (uint32_t) g_live_layers, ne2 = 512;
-        std::vector<uint32_t> row(512);
+        const uint32_t m2 = 0x314b534cu, nl2 = (uint32_t) g_live_layers, ne2 = kMaxExperts;   // the file's 512 columns (kMaxExperts): the same header and layout as before
+        std::vector<uint32_t> row((size_t) kMaxExperts);
         const bool ok2 = write_file_atomic(sp, [&](FILE* g) {
             if (!put_bytes(g, &m2, 4, 1) || !put_bytes(g, &nl2, 4, 1) || !put_bytes(g, &ne2, 4, 1)) return false;
             for (int l = 0; l < g_live_layers; ++l) {
-                for (int e = 0; e < 512; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
-                if (!put_bytes(g, row.data(), 4, 512)) return false;
+                for (int e = 0; e < kMaxExperts; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
+                if (!put_bytes(g, row.data(), 4, (size_t) kMaxExperts)) return false;
             }
             return true;
         });
@@ -6370,7 +6373,7 @@ void layer_live_refresh(int n_layers, double tau) {
     const uint32_t win = g_live_win.fetch_add(1, std::memory_order_relaxed);
     if ((win & (g_live_settled.load(std::memory_order_relaxed) ? 1023u : 63u)) != 0) return;
     if (win > 0 && (win & 4095u) == 0)   // forget slowly: halve the counts every 4096 windows
-        if (skipcnt_on()) for (int l = 0; l < n_layers; ++l) for (int e = 0; e < 512; ++e) g_skipcnt[l][e].store(g_skipcnt[l][e].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
+        if (skipcnt_on()) for (int l = 0; l < n_layers; ++l) for (int e = 0; e < kMaxExperts; ++e) g_skipcnt[l][e].store(g_skipcnt[l][e].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
     if (win > 0 && (win & 4095u) == 0)
         for (int l = 0; l < n_layers; ++l) for (int b = 0; b < kBins; ++b) {
             g_lhist[l][b].store(g_lhist[l][b].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
@@ -6977,6 +6980,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    {   // the per-expert tables hold kMaxExperts experts: a model with more skips the rest in them (once, with a note)
+        static std::atomic<bool> expert_cap_warned{false};
+        if (d.n_expert > kMaxExperts && !expert_cap_warned.exchange(true))
+            std::fprintf(stderr, "strata: model has %lld experts, more than the %d the skip/shadow tables hold: the experts past %d are not tracked there\n", (long long) d.n_expert, kMaxExperts, kMaxExperts);
+    }
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -7259,12 +7267,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (live_note && !resident && minr[q] >= tail_w_from) layer_live_note(d.layers, maxw[q]);   // the live thresholds' histogram: the weight of a missed expert the rule looks at
                 const bool cut = cut_rank > 0 && minr[q] >= cut_rank;                          // STRATA_RANK_CUTOFF: skipped even when resident
                 const bool tail = tail_rank > 0 && minr[q] >= tail_rank && !resident;          // STRATA_ROUTE_TAIL_SKIP: a missed expert only
-                if (learning && n_tok <= 8 && !resident && minr[q] >= tail_w_from) { g_sh_cand[(size_t) e & 511] = g_sh_stamp; g_sh_w[(size_t) e & 511] = maxw[q]; }
+                const bool sh_in = (size_t) e < (size_t) kMaxExperts;   // the shadow tables: an out-of-range expert is not tracked (no mask)
+                if (learning && n_tok <= 8 && !resident && minr[q] >= tail_w_from && sh_in) { g_sh_cand[(size_t) e] = g_sh_stamp; g_sh_w[(size_t) e] = maxw[q]; }
                 const bool wtail = wt_on && !learning && !resident && minr[q] >= tail_w_from && maxw[q] < tail_w;   // STRATA_TAIL_WEIGHT: a missed expert whose every pick weighs less than tau
                 if (!resident && pf_funnel_on()) (cut || tail || wtail ? pf_rk_skip : pf_rk_read)[minr[q] < 3 ? 0 : minr[q] < 7 ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
                 if (!cut && !tail && !wtail) continue;
                 skip_d[q] = true;
-                if (!resident) { --nmiss; if (live_note) layer_skip_note(d.layers, (int) e); if (learn_mode() == 1) g_sh_w[(size_t) e & 511] = maxw[q]; }   // which missed experts get skipped: what a copy of the real expert would serve
+                if (!resident) { --nmiss; if (live_note) layer_skip_note(d.layers, (int) e); if (learn_mode() == 1 && sh_in) g_sh_w[(size_t) e] = maxw[q]; }   // which missed experts get skipped: what a copy of the real expert would serve
                 ++d.tail_experts;
             }
         }
@@ -7643,7 +7652,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const float* used = out + (size_t) i * Hout;
             double sk = 0, us = 0;
             for (int64_t j = 0; j < Hout; ++j) { const double ex = sh_exact[(size_t) j], dd = (double) used[j] - ex; sk += ex * ex; us += dd * dd; }
-            learn_add(d.layers, sk, us, g_sh_w[(size_t) e & 511]);
+            if ((size_t) e < (size_t) kMaxExperts) learn_add(d.layers, sk, us, g_sh_w[(size_t) e]);   // out of the tables' range: no update (no mask)
             break;
         }
     }
@@ -7652,8 +7661,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native && !latent)
             for (int64_t i = 0; i < n_tok * k; ++i) {
                 const int64_t e = ids[i];
-                if (kind[i] == -1 && e >= 0 && e < d.n_expert && g_sh_cand[(size_t) e & 511] == g_sh_stamp)
-                    learn_note(d.layers, (int) e, x_f + (size_t) (i / k) * Hin, out + (size_t) i * Hout, Hout, g_sh_w[(size_t) e & 511]);
+                if (kind[i] == -1 && e >= 0 && e < d.n_expert && e < kMaxExperts && g_sh_cand[(size_t) e] == g_sh_stamp)
+                    learn_note(d.layers, (int) e, x_f + (size_t) (i / k) * Hin, out + (size_t) i * Hout, Hout, g_sh_w[(size_t) e]);
             }
     }
     if (d.remote_count > 0) {
