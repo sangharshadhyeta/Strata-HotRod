@@ -789,6 +789,7 @@ bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_
 float layer_budget_shape(int64_t layer);   ///< per-layer stand-in budget multiplier from the measured cost of a drop in each settled layer (the weight shape where not settled)
 void slot_share_apply(float* usage, const float* before, int n_layers, int n_expert);   ///< STRATA_SLOT_SHARE=1: scale a swap round's newly drained usage per layer by its share of non-skippable misses (ratios)
 bool slot_share_on();
+bool lookahead_promote_vram_on();   ///< STRATA_LOOKAHEAD_PROMOTE_VRAM=1 (default off): the look-ahead's confident predictions in the RAM tier are claims in the VRAM swap round
 bool cross_swap_on();   ///< STRATA_CROSS_SWAP (on by default, =0 off): the adaptive tier may move a slot between layers (see generate.cpp)
 int slot_share_factors(int n_layers, float* f);
 void layout_weights_init(const std::string& path, int n_layers, std::vector<float>& w);   ///< the saved per-layer layout weights (ratios, mean 1; ones when none); remembers them as the ones this layout uses
@@ -1288,6 +1289,17 @@ public:
     uint64_t la_conf_gated() const { return la_conf_gated_.load(std::memory_order_relaxed); }
     /// The measured use rate of a la_conf cell (used / resolved candidates; 0 until one resolved, or the rule is off).
     double la_conf_rate(int cell) const;
+    /// STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in, see lookahead_promote_vram_on): the look-ahead's claim on a candidate for the VRAM swap round.
+    /// la_claim_note keeps the (distance, rank) cell of the last guess made for (layer, expert) (the guess was not in VRAM; la_conf_note tags it).
+    /// la_vram_claim: the claim of one candidate in the RAM tier, in usage units (p / (1 - decay): the steady usage of an expert used with
+    /// probability p), 0 when there is none.  p is the cell's measured use rate; the claim pays when p * D >= (1 - p) * C, D the measured demand
+    /// stall per demanded blob (us) and C the measured copy time per expert (us, the caller's).  `why` says what decided it.
+    enum class VramClaim : uint8_t { none, claimed, not_in_ram, not_paid, unmeasured };
+    static constexpr int kVramClaimKinds = static_cast<int>(VramClaim::unmeasured) + 1;   ///< the outcomes above, for per-outcome counters
+    void la_claim_note(int64_t layer, int64_t expert, int cell);
+    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, float decay, VramClaim* why) const;
+    /// Forgets every claim (the swap round has read them).
+    void la_claim_clear();
     /// STRATA_LA_STANDIN_READ (la_sr_*): a stand-in-rank guess queued from spare capacity is tagged for its (layer, expert) until that layer
     /// resolves; la_sr_resolve (the layer's routed ids and its residency row) counts each tag used (routed and resident) or wasted.
     bool la_sr_tagged(int64_t layer, int64_t expert) const;
@@ -1477,6 +1489,7 @@ private:
     std::atomic<uint64_t> la_conf_ra_us_{0}, la_conf_ra_n_{0};                   ///< read-ahead reads: wall time (us) and count
     std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< the "decode waited" time (us) and the demand blobs it covered (one per staged_blob wait, the read count of a prefetch wait)
     std::atomic<uint64_t> la_conf_gated_{0};                                     ///< guesses not read ahead by the rule
+    std::unique_ptr<std::atomic<uint8_t>[]> la_claim_cell_;                      ///< STRATA_LOOKAHEAD_PROMOTE_VRAM: per (layer, expert), cell + 1 of its last guess (0: none); allocated only when on
     // STRATA_LA_STANDIN_READ (la_sr_*): allocated at the first mark (nothing when the rule queues nothing)
     std::once_flag la_sr_once_;
     std::unique_ptr<std::atomic<uint8_t>[]> la_sr_tag_;                          ///< per (layer, expert): 1 = queued from spare capacity, not resolved yet

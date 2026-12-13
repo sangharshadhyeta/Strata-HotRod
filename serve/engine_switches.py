@@ -90,6 +90,8 @@ ROWS = [
      env_on_off()),
     ("STRATA_LOOKAHEAD_PROMOTE", "Look-ahead promotion", "toggle", True,
      "Move experts the look-ahead keeps finding onto the card.", env_on_off()),
+    ("STRATA_LOOKAHEAD_PROMOTE_VRAM", "Look-ahead promotion to VRAM", "toggle", False,
+     "Let the look-ahead's confident predictions that are already in system RAM claim a card slot in the adaptive tier's swap rounds, so they are read from the card. Off: the rounds count only the routing, as before.", env_on_off()),
     ("STRATA_READ_AHEAD", "Read-ahead", "toggle", True, "Read from the drive before the data is asked for.", env_on_off()),
     ("STRATA_PREFILL_CHECKPOINT_ALIAS", "Loop checkpoint alias", "toggle", True,
      "With a loop adapter on one GPU, the loop's residual checkpoints share the prompt's scratch, so the prompt chunk can grow; "

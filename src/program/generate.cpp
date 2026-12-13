@@ -12320,6 +12320,13 @@ int main(int argc, char** argv) {
         const int swap2_max = strata::kernels::route_swap2_max();   // default 2 (SPEC 20 9n); STRATA_SWAP2_MAX=0 off
         // what the adaptive tier has DONE since the start (always on: a feature that silently stops working is worse than one never built; the per-request line below reports the difference)
         int64_t life_rounds = 0, life_swaps = 0, life_quality = 0;
+        // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; null when off, and then nothing below changes): the look-ahead's claims in the same-layer candidate list.
+        // life_la_*: the swaps they drove (issued), the ones whose expert was routed in the window after (hits), the candidates offered, and the claim
+        // evaluations by outcome (indexed by FileExpertSource::VramClaim).  la_track: the issued swaps' flat indices and the drained usage before the next drain.
+        strata::core::FileExpertSource* vclaim_src = strata::core::lookahead_promote_vram_on() && srcp != nullptr ? dynamic_cast<strata::core::FileExpertSource*>(srcp) : nullptr;
+        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_offered = 0;
+        int64_t life_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
+        std::vector<std::pair<size_t, float>> la_track;
         const float swap2_min = [] { const char* v = std::getenv("STRATA_SWAP2_MIN"); return v ? (float) std::atof(v) : 3.0f; }();
         const float swap2_cold = [] { const char* v = std::getenv("STRATA_SWAP2_COLD"); return v ? (float) std::atof(v) : 1.0f; }();
         std::vector<float> usage2(swap2_max > 0 ? (size_t) (g.n_layers * g.n_expert) : 0, 0.0f);
@@ -12358,7 +12365,11 @@ int main(int argc, char** argv) {
         };
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            // STRATA_LOOKAHEAD_PROMOTE_VRAM: a look-ahead swap is a hit when the routing drained now counts its expert (the drain only adds counts)
+            for (auto& t : la_track) t.second = drive.d.usage[t.first];
             drain_want();
+            for (const auto& t : la_track) if (drive.d.usage[t.first] > t.second) ++life_la_hits;
+            la_track.clear();
             if (cross_on) {
                 const auto tn = Clock::now();
                 const double wms = std::chrono::duration<double, std::milli>(tn - cross_t_last).count();
@@ -12405,7 +12416,7 @@ int main(int argc, char** argv) {
                 std::error_code ec;
                 std::filesystem::rename(tmp, res_file, ec);
             }
-            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; };
+            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; bool la = false; };   // la: the incoming expert was valued by a look-ahead claim
             [[maybe_unused]] auto ol = [](const Swap& s) -> int32_t { return s.out_layer >= 0 ? s.out_layer : s.layer; };   // the layer the victim belongs to
             // a DOUBLE-SLOT swap has a second victim: the expert in the next slot, evicted the same way (its memory is what the big expert runs on into)
             [[maybe_unused]] auto evict2 = [&](const Swap& s) {
@@ -12423,6 +12434,16 @@ int main(int argc, char** argv) {
                     for (const auto& li : lp.lent) lent_mask[(size_t) li.first] = 1;
                 }
             std::vector<std::pair<float, int32_t>> cand, vict;
+            // STRATA_LOOKAHEAD_PROMOTE_VRAM: the copy price per expert (us, measured by the cross-layer copies' CUDA events; 0 until measured) and the claim of a candidate
+            const double la_copy_us = cross_copy_ms * 1000.0;
+            std::vector<char> la_flag;   // per (layer, expert): 1 = this round's candidate list holds it with a claim
+            if (vclaim_src != nullptr) la_flag.assign((size_t) (g.n_layers * g.n_expert), 0);
+            auto vclaim_claim = [&](int64_t l, int32_t e) -> float {
+                strata::core::FileExpertSource::VramClaim why = strata::core::FileExpertSource::VramClaim::none;
+                const float c = vclaim_src->la_vram_claim(l, e, la_copy_us, o.adapt_decay, &why);
+                ++life_la_why[(int) why];
+                return c;
+            };
             for (int64_t l = 0; l < (adapt_layer_limit >= 0 ? std::min<int64_t>(adapt_layer_limit, g.n_layers) : g.n_layers); ++l) {
                 cand.clear();
                 vict.clear();
@@ -12433,7 +12454,14 @@ int main(int argc, char** argv) {
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[(size_t) (l * g.n_expert + e)])) cand.emplace_back(u[e] * (kbias != nullptr ? kbias[e] : 1.0f), e); }
+                    if (r[e] < 0) {
+                        const bool okc = !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[(size_t) (l * g.n_expert + e)]);
+                        const float claim = vclaim_src != nullptr && okc ? vclaim_claim(l, e) : 0.0f;   // a predicted expert's claim, in usage units (0: none)
+                        if (okc && (u[e] >= 2.0f || claim > 0.0f)) {
+                            cand.emplace_back((u[e] + claim) * (kbias != nullptr ? kbias[e] : 1.0f), e);
+                            if (claim > 0.0f) { la_flag[(size_t) (l * g.n_expert + e)] = 1; ++life_la_offered; }
+                        }
+                    }
                     else vict.emplace_back(u[e] * (kbias != nullptr ? kbias[e] : 1.0f), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -12444,6 +12472,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + cand[i].second)]) swaps.back().la = true;
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
@@ -12588,7 +12617,7 @@ int main(int argc, char** argv) {
                             const int budget = std::max(allow / 2, allow - (int) swaps.size());
                             std::vector<char> used((size_t) (NL * NE), 0);
                             for (const Swap& s : swaps) { used[(size_t) (s.layer * NE + s.in)] = 1; used[(size_t) (ol(s) * NE + s.out)] = 1; if (s.out2 >= 0) used[(size_t) (s.out2_layer * NE + s.out2)] = 1; }
-                            struct CV { float v; int32_t layer, e; };
+                            struct CV { float v; int32_t layer, e; bool la = false; };
                             std::vector<CV> cc, vv;
                             for (int64_t l = 0; l < NL; ++l) {
                                 const double dev = (double) cnt[(size_t) l] - target[(size_t) l];
@@ -12600,7 +12629,9 @@ int main(int argc, char** argv) {
                                     const size_t ix = (size_t) (l * NE + e);
                                     if (used[ix]) continue;
                                     if (recv && r[e] < 0) {
-                                        if (u[e] >= 2.0f && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[ix])) cc.push_back({u[e] * fac[(size_t) l], (int32_t) l, e});
+                                        const bool okc = !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[ix]);
+                                        const float claim = vclaim_src != nullptr && okc ? vclaim_claim(l, e) : 0.0f;
+                                        if (okc && (u[e] >= 2.0f || claim > 0.0f)) { cc.push_back({(u[e] + claim) * fac[(size_t) l], (int32_t) l, e, claim > 0.0f}); if (claim > 0.0f) ++life_la_offered; }
                                     } else if (donor && r[e] >= 0) {
                                         vv.push_back({u[e] * fac[(size_t) l], (int32_t) l, e});
                                     }
@@ -12644,6 +12675,7 @@ int main(int argc, char** argv) {
                                 if (best == nullptr && cross_rej[1] > rej1_before) unplaced.push_back(&c);
                                 if (best != nullptr) {
                                     Swap sw{c.v - best->v, c.layer, c.e, best->e};
+                                    sw.la = c.la;
                                     sw.out_layer = best->layer;
                                     swaps.push_back(sw);
                                     --cnt[(size_t) best->layer]; ++cnt[(size_t) c.layer];
@@ -12680,6 +12712,7 @@ int main(int argc, char** argv) {
                                     const int32_t i1 = owner[(size_t) best_s], i2 = owner[(size_t) best_s + 1];
                                     const int l1 = i1 / (int) NE, l2 = i2 / (int) NE;
                                     Swap sw{c.v - best_cost, c.layer, c.e, i1 % (int) NE};
+                                    sw.la = c.la;
                                     sw.out_layer = l1; sw.out2_layer = l2; sw.out2 = i2 % (int) NE;
                                     swaps.push_back(sw);
                                     xcache.set_spill((int32_t) best_s, true);
@@ -12701,6 +12734,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (vclaim_src != nullptr) vclaim_src->la_claim_clear();   // the round has read the claims; the next dispatches write new ones
             if (swap2_max > 0) {   // SWAP2: after the demand swaps, into cold slots only
                 strata::kernels::route_repl_drain(usage2.data(), usage2.size());
                 std::vector<char> taken((size_t) (g.n_layers * g.n_expert), 0);
@@ -12758,6 +12792,9 @@ int main(int argc, char** argv) {
             }
             ++life_rounds;
             life_swaps += (int64_t) swaps.size();
+            if (vclaim_src != nullptr)
+                for (const Swap& s : swaps)
+                    if (s.la) { ++life_la_swaps; la_track.emplace_back((size_t) (s.layer * g.n_expert + s.in), 0.0f); }
             // STRATA_TRACE_ADAPT: what each serve swap round saw and did (default off, one getenv)
             static const bool trace_serve_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
             if (trace_serve_adapt) {
@@ -19681,6 +19718,7 @@ int main(int argc, char** argv) {
             {
                 static int64_t prev_rounds = 0, prev_swaps = 0, prev_quality = 0, prev_pred = 0, prev_skip = 0, prev_evict = 0;
                 static int64_t prev_promo = 0, prev_promo_hits = 0, prev_promo_skips = 0;
+                static int64_t prev_la_swaps = 0, prev_la_hits = 0, prev_la_offered = 0, prev_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
                 // the GPU look-ahead (STRATA_LOOKAHEAD_GPU, the ring) counts its own picks: the CPU thread's counter stays at 0 then
                 const int64_t la_pred = drive.d.gpu_pred != nullptr ? drive.d.pred_fed
                                       : drive.d.lookahead != nullptr ? drive.d.lookahead->predicted() : 0;
@@ -19695,10 +19733,27 @@ int main(int argc, char** argv) {
                     std::snprintf(promo_txt, sizeof promo_txt, ", promoted %lld, promotion hits %lld, promotion skips (no place) %lld",
                                   (long long) (promo_n - prev_promo), (long long) (promo_hit - prev_promo_hits),
                                   (long long) (promo_skip - prev_promo_skips));
-                std::fprintf(stderr, "strata serve: work done: swap rounds %lld (%lld swaps, %lld quality), ram evictions %lld, look-ahead %lld predicted experts (%lld layers skipped)%s%s\n",
+                // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; empty when off): the swaps the look-ahead's claims drove, the ones whose expert was routed after,
+                // the copy time they cost (the measured time per copied expert), and what kept the rest out: not in RAM, not paid, unmeasured, outbid
+                char vram_txt[200] = "";
+                if (vclaim_src != nullptr) {
+                    const int64_t d_sw = life_la_swaps - prev_la_swaps, d_hit = life_la_hits - prev_la_hits;
+                    int64_t d_why[strata::core::FileExpertSource::kVramClaimKinds];
+                    for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) d_why[k] = life_la_why[k] - prev_la_why[k];
+                    const int64_t outbid = std::max<int64_t>(0, (life_la_offered - prev_la_offered) - d_sw);   // offered by a claim, not issued
+                    const int64_t skipped = d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram] + d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid] +
+                                            d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured] + outbid;
+                    std::snprintf(vram_txt, sizeof vram_txt, ", promoted to VRAM: %lld (hits %lld, copy ms %.1f, skipped %lld: not in RAM %lld, did not pay %lld, unmeasured %lld, outbid %lld)",
+                                  (long long) d_sw, (long long) d_hit, (double) d_sw * cross_copy_ms, (long long) skipped,
+                                  (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram], (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid],
+                                  (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured], (long long) outbid);
+                    prev_la_swaps = life_la_swaps; prev_la_hits = life_la_hits; prev_la_offered = life_la_offered;
+                    for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) prev_la_why[k] = life_la_why[k];
+                }
+                std::fprintf(stderr, "strata serve: work done: swap rounds %lld (%lld swaps, %lld quality), ram evictions %lld, look-ahead %lld predicted experts (%lld layers skipped)%s%s%s\n",
                              (long long) (life_rounds - prev_rounds), (long long) (life_swaps - prev_swaps), (long long) (life_quality - prev_quality),
                              (long long) (ram_ev - prev_evict),
-                             (long long) (la_pred - prev_pred), (long long) (la_skip - prev_skip), promo_txt, drive.d.lookahead == nullptr ? " [look-ahead off]" : "");
+                             (long long) (la_pred - prev_pred), (long long) (la_skip - prev_skip), promo_txt, vram_txt, drive.d.lookahead == nullptr ? " [look-ahead off]" : "");
                 prev_rounds = life_rounds; prev_swaps = life_swaps; prev_quality = life_quality; prev_pred = la_pred; prev_skip = la_skip;
                 prev_evict = ram_ev; prev_promo = promo_n; prev_promo_hits = promo_hit; prev_promo_skips = promo_skip;
             }

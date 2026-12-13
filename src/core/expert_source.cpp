@@ -2922,7 +2922,43 @@ void FileExpertSource::la_conf_setup(int n_dists, int n_ranks) {
     la_conf_tag_.reset(new std::atomic<uint64_t>[(size_t) n_layers_ * (size_t) n_expert_]());
     la_conf_seen_.reset(new std::atomic<uint64_t>[(size_t) cells]());
     la_conf_used_.reset(new std::atomic<uint64_t>[(size_t) cells]());
+    if (lookahead_promote_vram_on()) la_claim_cell_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
     la_conf_cells_ = cells;   // last: la_conf_ready() turns true with the arrays in place
+}
+
+bool lookahead_promote_vram_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_LOOKAHEAD_PROMOTE_VRAM"); return v != nullptr && std::atoi(v) == 1; }();
+    return on;
+}
+
+// STRATA_LOOKAHEAD_PROMOTE_VRAM: a guess's cell is kept per (layer, expert) (the last guess wins; the cell is the one the rule measures)
+void FileExpertSource::la_claim_note(int64_t layer, int64_t expert, int cell) {
+    if (!la_claim_cell_ || !la_conf_ready() || cell < 0 || cell >= la_conf_cells_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_claim_cell_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store((uint8_t) (cell + 1), std::memory_order_relaxed);
+}
+
+// The claim of one candidate (see the header).  Racy reads of the counters (heuristic, as the rest of the rule).
+float FileExpertSource::la_vram_claim(int64_t layer, int64_t expert, double copy_us, float decay, VramClaim* why) const {
+    if (why != nullptr) *why = VramClaim::none;
+    if (!la_claim_cell_ || !la_conf_ready() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return 0.0f;
+    const int cell = (int) la_claim_cell_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].load(std::memory_order_relaxed) - 1;
+    if (cell < 0 || cell >= la_conf_cells_) return 0.0f;
+    if (!in_ram_tier(layer, expert)) { if (why != nullptr) *why = VramClaim::not_in_ram; return 0.0f; }
+    const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+    if (s == 0 || ran == 0 || dn == 0 || !(copy_us > 0.0)) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+    const double p = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed) / (double) s;   // the cell's use rate
+    const double D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;             // a used one: the demand stall it saves (us)
+    if (!(p * D >= (1.0 - p) * copy_us)) { if (why != nullptr) *why = VramClaim::not_paid; return 0.0f; }
+    if (why != nullptr) *why = VramClaim::claimed;
+    const double keep = 1.0 - (double) decay;   // the usage of an expert used with probability p, at the round's decay: p / (1 - decay)
+    return keep > 0.0 ? (float) (p / keep) : 0.0f;
+}
+
+void FileExpertSource::la_claim_clear() {
+    if (!la_claim_cell_) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    for (size_t i = 0; i < n; ++i) la_claim_cell_[i].store(0, std::memory_order_relaxed);
 }
 
 void FileExpertSource::la_conf_note(int64_t layer, int64_t expert, int cell) {
@@ -7436,6 +7472,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (d.layers == 0) ++g_warm4_pass;   // a new window: the dist-4 marks of the last one are stale
         // STRATA_LA_CONFIDENT: each candidate is tagged in its (distance, rank) cell; a cell that has not paid is not read ahead
         FileExpertSource* conf_src = la_conf_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+        const bool vram_claim_on = lookahead_promote_vram_on();   // STRATA_LOOKAHEAD_PROMOTE_VRAM (default off: nothing below runs)
         if (conf_src != nullptr) conf_src->la_conf_setup((int) (sizeof kWarmDist / sizeof kWarmDist[0]), (int) d.gpu_pred_k);
         // STRATA_LA_STANDIN_READ: the open rule's stand-in-rank guesses of this window, read from spare capacity after the exact reads
         const bool sr_on = standin_read_on();
@@ -7476,6 +7513,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (conf_src != nullptr) {   // the cell (distance index, rank): tagged for the resolve, read ahead only while it pays
                         const int cell = di * (int) d.gpu_pred_k + (int) r;
                         conf_src->la_conf_note(target, e, cell);
+                        if (vram_claim_on) conf_src->la_claim_note(target, e, cell);   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the claim's cell (the swap round reads it)
                         // (a stand-in-rank guess under the open rule is not gated here: it is read only from spare capacity, below)
                         if (!conf_src->la_conf_open(cell) && !(sr_on && tail_read && tail_mode == 2 && r >= tail_lo)) continue;
                     }
