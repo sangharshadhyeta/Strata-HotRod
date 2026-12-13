@@ -7151,7 +7151,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // (token, the expert's group) - published to host memory by the GPU, with a doorbell - not the hidden state; its output rows are
     // `Hout` (the latent width) floats; the GPU does U afterwards.  Everything is read off the pack (the layout, the session's LatentTab).
     const bool latent = native && lay.latent;
-    const int64_t Hout = latent ? lay.expert_embd : (int64_t) H;
+    // the hidden width of this model's rows: the GPU publishes the activations and reads the result rows at the model's n_embd
+    // (2048 on Qwen4), not the canonical pack's compile-time H (2560): a native pack's layer format carries it
+    const int64_t Hin = native ? (int64_t) lay.fmt[(size_t) d.layers].n_embd : (int64_t) H;
+    const int64_t Hout = latent ? lay.expert_embd : Hin;
     const strata::core::LatentShared& lat = strata::core::latent_shared_info();
     const int lat_G = latent ? lat.groups : 1;
     if (latent) {
@@ -7520,11 +7523,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t t = 0; t < n_tok; ++t) {
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
-                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_any(x_f + (size_t) t * Hin, (int) Hin, d.act_multi[(size_t) t]);
             else if (native)
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * Hin, d.nact_multi.data() + (size_t) t * kNativeActBytes);
             else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_q8_1(x_f + (size_t) t * Hin, (int) Hin, d.act_multi[(size_t) t]);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
@@ -7557,7 +7560,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else g_ls_not_counted.fetch_add(1, std::memory_order_relaxed);
             }
             if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero - or its low-rank copy's output (STRATA_LOWRANK=1, native only)
-                if (!(native && !latent && lowrank_apply(d.layers, (int) e, x_f + (size_t) t * H, row, Hout)))
+                if (!(native && !latent && lowrank_apply(d.layers, (int) e, x_f + (size_t) t * Hin, row, Hout)))
                     std::memset(row, 0, (size_t) Hout * sizeof(float));
                 ++d.tail_skipped;
                 continue;
@@ -7630,7 +7633,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             sh_exact.assign((size_t) Hout, 0.0f);
             static thread_local std::vector<uint8_t> sh_act;
             sh_act.assign(kNativeActBytes, 0);
-            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, sh_act.data());
+            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * Hin, sh_act.data());
             ExpertJobMulti sj;
             sj.blob = b; sj.nt = 1; sj.act[0] = nullptr; sj.nact[0] = sh_act.data(); sj.out[0] = sh_exact.data();
             d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], &sj, 1);
@@ -7647,7 +7650,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n_tok * k; ++i) {
                 const int64_t e = ids[i];
                 if (kind[i] == -1 && e >= 0 && e < d.n_expert && g_sh_cand[(size_t) e & 511] == g_sh_stamp)
-                    learn_note(d.layers, (int) e, x_f + (size_t) (i / k) * H, out + (size_t) i * Hout, Hout, g_sh_w[(size_t) e & 511]);
+                    learn_note(d.layers, (int) e, x_f + (size_t) (i / k) * Hin, out + (size_t) i * Hout, Hout, g_sh_w[(size_t) e & 511]);
             }
     }
     if (d.remote_count > 0) {
