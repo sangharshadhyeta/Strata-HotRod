@@ -102,7 +102,9 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
-    int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    // The model geometry comes only from the pack's cfg lines: 0 means the key was missing and the load check refuses the pack (no model's
+    // shape is assumed here).  rank_ and mask_token_ are the selector's and the vocabulary's, not a model's.
+    int N_ = 0, L_ = 0, NH_ = 0, NKV_ = 0, HD_ = 0, I_ = 0, window_ = 0, group_ = 0, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     /// the dynamic convolutions' row of parameters: two convolutions of two taps over N / group groups each
     int conv_stride() const { return 4 * (N_ / group_); }

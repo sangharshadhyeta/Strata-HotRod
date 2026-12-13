@@ -119,6 +119,7 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <cctype>
 #include <cerrno>
 #include <sys/stat.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
@@ -2028,7 +2029,13 @@ static std::string vram_reserve_key_for(const Options& o, int batch, bool with_c
            (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? " nodraft" : " draft") +
            // --draft dflash2 (the gate's: a pack on the command line and a drafter that is on): its pack, ring and head take VRAM of their own
-           (o.draft == "dflash2" && !o.draft_model.empty() ? " df2" : std::string()) +
+           (o.draft == "dflash2" && !o.draft_model.empty() ? " df2:" + [&] {
+               // the drafter's name: its pack's file name (the key is read back by its quotes and spaces, so the characters are kept plain)
+               std::string nm = o.draft_model.substr(o.draft_model.find_last_of('/') == std::string::npos ? 0 : o.draft_model.find_last_of('/') + 1);
+               for (char& c : nm)
+                   if (!std::isalnum((unsigned char) c) && c != '.' && c != '-' && c != '_') c = '_';
+               return nm;
+           }() : std::string()) +
            // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
            [] {
                const char* fv = std::getenv("STRATA_FS_SLOTS");

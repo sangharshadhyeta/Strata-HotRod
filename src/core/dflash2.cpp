@@ -126,6 +126,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
     uint32_t hdr[3];
+    int block_cfg = 0;   // the pack's "block" cfg (the rows of a round): the kernels take kRows, so any other value is refused
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
     std::string index(hdr[2], ' ');
     if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
@@ -151,6 +152,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "eps") eps_ = (float) std::atof(c);
             else if (key == "conv_group") group_ = std::atoi(c);
             else if (key == "rank") rank_ = std::atoi(c);
+            else if (key == "block") block_cfg = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
             else if (key == "taps") {
@@ -168,7 +170,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     // GEMM tiles (hidden at most 3072), the convolution group dividing the hidden width, selector rank 256.
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 || (HD_ != 128 && HD_ != 256) || NKV_ < 1 || NH_ % NKV_ || (NH_ / NKV_) % 4 ||
         rank_ != 256 || N_ < 512 || N_ > 3072 || N_ % 512 || I_ <= 0 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
-        window_ + 16 > kRing) {
+        window_ <= 0 || window_ + 16 > kRing || block_cfg != kRows) {
         err = "dflash2: unsupported pack geometry (head dim 128 or 256, query heads a multiple of 4 per K/V head, 512-wide GEMM tiles, selector rank 256)";
         return false;
     }
@@ -306,6 +308,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (head == nullptr || !head->loaded()) { err = "dflash2: the drafter needs the native head (--native)"; return false; }
     const WeightRef* we = wt.find("token_embd.weight");
     if (we == nullptr) { err = "dflash2: token_embd.weight is missing"; return false; }
+    // the taps are the target's hidden rows (n_embd wide): the pack's hidden width must be the target's
+    if ((int64_t) we->ne0 != (int64_t) N_) { err = "dflash2: the pack's hidden width " + std::to_string(N_) + " is not the model's " + std::to_string((long long) we->ne0); return false; }
     EmbedFn embed = [we](const int32_t* tok, int n, float* out, cudaStream_t cs) {
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok, n, out, cs);
