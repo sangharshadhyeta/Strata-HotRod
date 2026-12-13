@@ -31,6 +31,7 @@ constexpr int N = 32, R = 16, NL = 2;
 
 Config cfg() {
     Config c;
+    c.experts = 512;   // the table's expert count (the Qwen3.8 shape)
     c.n = N;
     c.rank = R;
     c.n_layers = NL;
@@ -119,7 +120,7 @@ void test_noise_uses_nothing() {
 }
 
 void test_packer_regions_and_persistence() {
-    UploadPacker P(NL);
+    UploadPacker P(NL, 512);
     Changes ch;
     ch.lut.push_back(LutChange{1, 7, kAny, 5});
     ch.lut.push_back(LutChange{1, kAny, kAny, 6});
@@ -132,7 +133,7 @@ void test_packer_regions_and_persistence() {
     CHECK(lw[1].index == (size_t) NL * 512 * 512 + (size_t) NL * 512 + 1, "the layer slot's index is in the layer region");
     CHECK(lw[2].index == ((size_t) 0 * 512 + 2) * 512 + 3, "the pair's index is unchanged");
     CHECK(P.fit_n()[1] == 2 && P.fit_n()[0] == 1, "fitted counts per layer include the expert and layer slots");
-    CHECK(table_size(NL) == (size_t) NL * 512 * 512 + (size_t) NL * 512 + (size_t) NL, "table size");
+    CHECK(table_size(NL, 512) == (size_t) NL * 512 * 512 + (size_t) NL * 512 + (size_t) NL, "table size");
 
     Learner L(cfg());
     Map m(1, 17, 0.7f);

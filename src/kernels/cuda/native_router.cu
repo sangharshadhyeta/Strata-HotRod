@@ -416,7 +416,7 @@ __device__ __forceinline__ bool fragile_held(const uint32_t* fctrl, int row) {
     return row < 32 ? ((b >> row) & 1u) != 0u : b == 0xFFFFFFFFu;
 }
 // SPEC-substitute-fit stage 2: the fitted slot of pair (e, s) in this layer's LUT, or -1 (no table, or no fit).
-__device__ __forceinline__ int sub_slot(const SubfitRoute& sub, int e, int s, int ne = 512) {
+__device__ __forceinline__ int sub_slot(const SubfitRoute& sub, int e, int s, int ne) {
     if (sub.lut == nullptr || e < 0 || e >= ne || s < 0 || s >= ne) return -1;
     int slot = (int) sub.lut[e * ne + s];                              // the ladder: the pair,
     if (slot < 0 && sub.elut != nullptr) slot = (int) sub.elut[e];      // else the (layer, expert) group,

@@ -2592,15 +2592,15 @@ uint64_t g_sub_learn_req = 0;                                         // the lea
 std::unique_ptr<strata::core::subfit_shadow::Queue> g_shadow;
 std::string g_subfit_pack;                                            // --pack (Verifier::subfit_set_pack)
 uint64_t g_shadow_taken = 0, g_shadow_listed = 0, g_shadow_nomatch = 0;   // this request: fed to the learner, listed, pick not found
-strata::core::subfit_shadow::Eval make_shadow_eval(int64_t layers) {
+strata::core::subfit_shadow::Eval make_shadow_eval(int64_t layers, int64_t experts) {
     // a read-only view of the pack's experts.bin of its own (opened on the worker's first call; the engine's source is not touched)
     auto src = std::make_shared<strata::core::FileExpertSource>();
     auto state = std::make_shared<int>(0);   // 0 not tried, 1 open, -1 failed
     const std::string pack = g_subfit_pack;
-    return [src, state, pack, layers](int layer, int s, const float* x, float* ys) -> bool {
+    return [src, state, pack, layers, experts](int layer, int s, const float* x, float* ys) -> bool {
         if (*state == 0) {
             std::string err;
-            *state = (!pack.empty() && src->open(pack, layers, 512, err)) ? 1 : -1;
+            *state = (!pack.empty() && src->open(pack, layers, experts, err)) ? 1 : -1;
             if (*state < 0) std::fprintf(stderr, "strata subfit: shadow samples off (%s)\n", pack.empty() ? "no pack" : err.c_str());
         }
         if (*state < 0) return false;
@@ -2614,9 +2614,10 @@ strata::core::subfit_shadow::Eval make_shadow_eval(int64_t layers) {
         return true;
     };
 }
-void make_sub_learn(int64_t dim, int64_t layers) {
-    if (g_sub_learn || dim <= 0 || layers <= 0) return;
+void make_sub_learn(int64_t dim, int64_t layers, int64_t experts) {
+    if (g_sub_learn || dim <= 0 || layers <= 0 || experts <= 0) return;
     strata::core::subfit_learn::Config cfg;
+    cfg.experts = (int) experts;
     cfg.n = (int) dim;
     cfg.n_layers = (int) layers;
     cfg.rank = strata::core::subfit_learn::rank_env(std::getenv("STRATA_SUBFIT_RANK"));
@@ -2626,7 +2627,7 @@ void make_sub_learn(int64_t dim, int64_t layers) {
     cfg.gain_revoke = strata::core::subfit_learn::gain_env(std::getenv("STRATA_SUBFIT_GAIN_REVOKE"), cfg.gain_fit - 0.10);
     if (const char* v = std::getenv("STRATA_SUBFIT_PAIR_MIN_SEEN")) cfg.pair_min_seen = std::max(1, std::atoi(v));
     g_sub_learn = std::make_unique<strata::core::subfit_learn::Learner>(cfg);
-    g_sub_packer = std::make_unique<strata::core::subfit_learn::UploadPacker>(cfg.n_layers);
+    g_sub_packer = std::make_unique<strata::core::subfit_learn::UploadPacker>(cfg.n_layers, cfg.experts);
 }
 bool standin_learn_observe_env() {
     const char* e = std::getenv("STRATA_STANDIN_LEARN");
@@ -2673,15 +2674,17 @@ struct Verifier::StandinLearnState {
     uint64_t tick = 0;
     bool table_ready = false;    // the device table holds the pairs' scales (filled at the first decode window)
     int64_t dim = 0, layers = 0;
+    int64_t experts = 0;         // the model's routed experts per layer: the pair tables' side (lrn_c_, lrn_pe_, the samples)
+    int64_t k = 0;               // the router's top-k: the per-row sample and probe layout
     long long samples_req = 0;   // this request's samples (the stats line takes them)
     // STRATA_SUBFIT_LOG: this request's probe windows, those with no candidate, and the probe records written; the rng picks one candidate
     long long probe_win = 0, probe_none = 0, probe_recs = 0;
     std::mt19937_64 rng{0x51u};
     // STRATA_STANDIN_BALANCE
     bool bal_on = false;
-    std::vector<int8_t> bal_state;     // [layers][512]: -1 given up first, 0 as it was, +1 kept
-    std::vector<uint8_t> bal_opp;      // [layers][512]: rounds on the other side of the current state
-    std::vector<float> miss_dec, miss_last;   // [layers][512]: decayed demand misses; the counts at the last round
+    std::vector<int8_t> bal_state;     // [layers][experts]: -1 given up first, 0 as it was, +1 kept
+    std::vector<uint8_t> bal_opp;      // [layers][experts]: rounds on the other side of the current state
+    std::vector<float> miss_dec, miss_last;   // [layers][experts]: decayed demand misses; the counts at the last round
     int tok_since = 0;                 // committed decode tokens since the last round
     long long bal_rounds = 0;
 };
@@ -2689,7 +2692,8 @@ struct Verifier::StandinLearnState {
 // The risk factor of the layer's ready pairs: err = sqrt((ee - 2c num + c^2 den) / ee), factor = err / mean err (no clip); 1 otherwise.
 void Verifier::standin_learn_pe_layer(int64_t l) {
     StandinLearnState& st = *lrn_st_;
-    std::vector<float> host((size_t) 512 * 512, 1.0f);
+    const int64_t ne = st.experts;
+    std::vector<float> host((size_t) ne * ne, 1.0f);
     std::vector<std::pair<int64_t, double>> errs;
     double sum = 0.0;
     for (const auto& kv : st.pairs) {
@@ -2698,7 +2702,7 @@ void Verifier::standin_learn_pe_layer(int64_t l) {
         if (!es.ready) continue;
         const double err = es.err;
         const int64_t e = (int64_t) ((kv.first >> 20) & 0xFFFFFu), s = (int64_t) (kv.first & 0xFFFFFu);
-        errs.emplace_back(e * 512 + s, err);
+        errs.emplace_back(e * ne + s, err);
         sum += err;
     }
     if (!errs.empty() && sum > 0.0) {
@@ -2709,7 +2713,7 @@ void Verifier::standin_learn_pe_layer(int64_t l) {
         }
     }
     const OnDevice on(device_);
-    if (cudaMemcpy(lrn_pe_ + (size_t) l * 512 * 512, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+    if (cudaMemcpy(lrn_pe_ + (size_t) l * ne * ne, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
         (void) cudaGetLastError();
 }
 
@@ -2725,7 +2729,7 @@ bool Verifier::standin_balance_commit(int n_tok, const std::vector<float>& use, 
     st.tok_since += n_tok;
     if (st.tok_since < kLrnBalRound) return false;
     st.tok_since = 0;
-    const int64_t nl = st.layers, cnt = nl * 512;
+    const int64_t nl = st.layers, ne = st.experts, cnt = nl * ne;
     if ((int64_t) use.size() < cnt || (int64_t) miss.size() < cnt) return false;
     if ((int64_t) st.bal_state.size() != cnt) {
         st.bal_state.assign((size_t) cnt, 0);
@@ -2740,7 +2744,7 @@ bool Verifier::standin_balance_commit(int n_tok, const std::vector<float>& use, 
         // (8 Nov live: the hit rate slid 96.1 -> 94.8% while such experts were given up)
         const sdp::Est es = st.est(kv.first, kv.second);
         if (!es.own_expert) continue;
-        const int64_t i = (int64_t) (kv.first >> 40) * 512 + (int64_t) ((kv.first >> 20) & 0xFFFFFu);
+        const int64_t i = (int64_t) (kv.first >> 40) * ne + (int64_t) ((kv.first >> 20) & 0xFFFFFu);
         if (i < cnt && (best[(size_t) i] < 0.0 || es.err < best[(size_t) i])) best[(size_t) i] = es.err;
     }
     for (int64_t i = 0; i < cnt; ++i) {
@@ -2749,7 +2753,7 @@ bool Verifier::standin_balance_commit(int n_tok, const std::vector<float>& use, 
         st.miss_last[(size_t) i] = miss[(size_t) i];
     }
     keep.assign((size_t) cnt, 1.0f);
-    sdp::balance_step(st.bal_state, st.bal_opp, best, use, st.miss_dec, nl);
+    sdp::balance_step(st.bal_state, st.bal_opp, best, use, st.miss_dec, nl, ne);
     for (int64_t i = 0; i < cnt; ++i) {
         const int8_t s = st.bal_state[(size_t) i];
         keep[(size_t) i] = s > 0 ? 4.0f : s < 0 ? 0.25f : 1.0f;
@@ -2763,18 +2767,18 @@ bool Verifier::standin_balance_commit(int n_tok, const std::vector<float>& use, 
 // Sets the device table from the host pairs: 1 everywhere, the ready pairs' c.  Called once the table exists (the first decode window).
 void Verifier::standin_learn_fill_table() {
     StandinLearnState& st = *lrn_st_;
-    const int64_t nl = st.layers;
-    std::vector<float> host((size_t) nl * 512 * 512, 1.0f);
+    const int64_t nl = st.layers, ne = st.experts;
+    std::vector<float> host((size_t) nl * ne * ne, 1.0f);
     const bool pool = standin_pool_apply_env();
     for (const auto& kv : st.pairs) {
         const StandinLearnState::Pair& p = kv.second;
         const int64_t l = (int64_t) (kv.first >> 40), e = (int64_t) ((kv.first >> 20) & 0xFFFFFu), s = (int64_t) (kv.first & 0xFFFFFu);
-        if (l >= nl || e >= 512 || s >= 512) continue;
+        if (l >= nl || e >= ne || s >= ne) continue;
         if (pool) {
             const sdp::Est es = st.est(kv.first, p);
-            if (es.ready) host[((size_t) l * 512 + (size_t) e) * 512 + (size_t) s] = (float) es.c;
+            if (es.ready) host[((size_t) l * ne + (size_t) e) * ne + (size_t) s] = (float) es.c;
         } else if (p.n >= kLrnReady) {
-            host[((size_t) l * 512 + (size_t) e) * 512 + (size_t) s] = p.c;
+            host[((size_t) l * ne + (size_t) e) * ne + (size_t) s] = p.c;
         }
     }
     const OnDevice on(device_);
@@ -2805,7 +2809,7 @@ void Verifier::standin_learn_begin_window(bool decode, bool exact) {
         gate[4] = exact ? 1 : 0;   // STRATA_SUBFIT_APPLY=flip: this is a flip re-check's exact window (the router corrects fitted stand-ins in it)
     }
     // STRATA_SUBFIT_LEARN: the live learner exists from the first decode window (the stand-in learner's dims are known)
-    if (x_on_ && decode && subfit_learn_env_on()) make_sub_learn(st.dim, st.layers);
+    if (x_on_ && decode && subfit_learn_env_on()) make_sub_learn(st.dim, st.layers, st.experts);
     if (sub_on_ && !sub_started_ && g_sub_learn) subfit_tables_start();   // SPEC-substitute-fit stage 2: A and the fits, before the window
     // STRATA_SUBFIT_LOG: the sample file opens here (the dims are known now); one decode window in sp_every_ is a probe window (gate[3])
     sp_win_ = false;
@@ -2891,7 +2895,7 @@ void Verifier::standin_learn_settle(bool exact_ok) {
     if (!st.pend.valid) return;
     st.pend.valid = false;
     if (!exact_ok) return;
-    const int64_t D = st.dim, n_exp = 512;
+    const int64_t D = st.dim, n_exp = st.experts;
     std::vector<float> ye((size_t) D);
     {
         const OnDevice on(device_);
@@ -2927,7 +2931,7 @@ void Verifier::standin_learn_settle(bool exact_ok) {
 void Verifier::standin_learn_add_sums(int64_t l, int64_t e, int64_t s, double sxy, double sxx, double syy) {
     if (lrn_st_ == nullptr) return;
     StandinLearnState& st = *lrn_st_;
-    const int64_t n_exp = 512;
+    const int64_t n_exp = st.experts;
     if (!std::isfinite(sxy) || !std::isfinite(sxx) || !std::isfinite(syy) || !(sxx > 0.0)) return;
     if (l < 0 || l >= st.layers || e < 0 || e >= n_exp || s < 0 || s >= n_exp) return;
     const uint64_t key = lrn_key(l, e, s);
@@ -2945,7 +2949,7 @@ void Verifier::standin_learn_add_sums(int64_t l, int64_t e, int64_t s, double sx
                     const int64_t oe = (int64_t) ((old->first >> 20) & 0xFFFFFu), os = (int64_t) (old->first & 0xFFFFFu);
                     const float one = 1.0f;
                     const OnDevice on(device_);
-                    if (cudaMemcpy(lrn_c_ + ((size_t) l * 512 + (size_t) oe) * 512 + (size_t) os, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess)
+                    if (cudaMemcpy(lrn_c_ + ((size_t) l * n_exp + (size_t) oe) * n_exp + (size_t) os, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess)
                         (void) cudaGetLastError();
                 }
                 st.pairs.erase(old);
@@ -2970,21 +2974,21 @@ void Verifier::standin_learn_add_sums(int64_t l, int64_t e, int64_t s, double sx
             p.c = c;
             if (st.table_ready) {
                 const OnDevice on(device_);
-                if (cudaMemcpy(lrn_c_ + ((size_t) l * 512 + (size_t) e) * 512 + (size_t) s, &c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess)
+                if (cudaMemcpy(lrn_c_ + ((size_t) l * n_exp + (size_t) e) * n_exp + (size_t) s, &c, sizeof c, cudaMemcpyHostToDevice) != cudaSuccess)
                     (void) cudaGetLastError();
             }
         }
     } else if (pool && st.table_ready) {
         // the pooled c of every pair in the layer may have moved (the layer and (layer, e) groups): the layer's slab, one upload
-        std::vector<float> slab((size_t) 512 * 512, 1.0f);
+        std::vector<float> slab((size_t) n_exp * n_exp, 1.0f);
         for (const auto& kv : st.pairs) {
             if ((int64_t) (kv.first >> 40) != l) continue;
             const sdp::Est es = st.est(kv.first, kv.second);
             if (!es.ready) continue;
-            slab[((size_t) ((kv.first >> 20) & 0xFFFFFu)) * 512 + (size_t) (kv.first & 0xFFFFFu)] = (float) es.c;
+            slab[((size_t) ((kv.first >> 20) & 0xFFFFFu)) * n_exp + (size_t) (kv.first & 0xFFFFFu)] = (float) es.c;
         }
         const OnDevice on(device_);
-        if (cudaMemcpy(lrn_c_ + (size_t) l * 512 * 512, slab.data(), slab.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+        if (cudaMemcpy(lrn_c_ + (size_t) l * n_exp * n_exp, slab.data(), slab.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
             (void) cudaGetLastError();
     }
     if (st.bal_on && lrn_pe_ != nullptr) standin_learn_pe_layer(l);
@@ -3001,7 +3005,7 @@ bool Verifier::standin_learn_open(const std::string& path, std::string& msg) {
     for (size_t k; (k = std::fread(chunk, 1, sizeof chunk, f)) > 0;) buf.insert(buf.end(), chunk, chunk + k);
     std::fclose(f);
     std::vector<sdp::Loaded> recs;
-    if (!sdp::parse_table(buf.data(), buf.size(), st.layers, recs)) { msg = "not this model's state"; return false; }
+    if (!sdp::parse_table(buf.data(), buf.size(), st.layers, st.experts, recs)) { msg = "not this model's state (layers or experts differ)"; return false; }
     if ((int64_t) st.count.size() < st.layers) st.count.resize((size_t) st.layers, 0);
     size_t got = 0;
     for (const sdp::Loaded& r : recs) {
@@ -3014,7 +3018,7 @@ bool Verifier::standin_learn_open(const std::string& path, std::string& msg) {
         ++got;
     }
     // the groups are rebuilt from the pairs (the file keeps no groups; samples of pairs the LRU dropped before the save are not in them)
-    sdp::rebuild_groups(st.pairs, st.layer_g, st.exp_g);
+    sdp::rebuild_groups(st.pairs, st.layer_g, st.exp_g, st.experts);
     if (st.table_ready) standin_learn_fill_table();
     msg = std::to_string(got) + " pairs";
     return true;
@@ -3027,7 +3031,7 @@ bool Verifier::standin_learn_save(const std::string& path, std::string& msg) con
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) { msg = "cannot open"; return false; }
-    const uint32_t hd[4] = {kLrnMagic, (uint32_t) st.layers, 512u, (uint32_t) st.pairs.size()};
+    const uint32_t hd[4] = {kLrnMagic, (uint32_t) st.layers, (uint32_t) st.experts, (uint32_t) st.pairs.size()};
     bool ok = std::fwrite(hd, 4, 4, f) == 4;
     for (const auto& kv : st.pairs) {
         const StandinLearnState::Pair& p = kv.second;
@@ -3057,10 +3061,10 @@ void Verifier::subfit_shadow_collect(int l0, int e0, int s0) {
     StandinLearnState& st = *lrn_st_;
     const std::vector<int32_t> list = std::move(st.pend.shadow);
     st.pend.shadow.clear();
-    const int64_t D = st.dim, L = st.layers, K = 10;
+    const int64_t D = st.dim, L = st.layers, K = st.k;
     if (!g_shadow) {
         g_shadow = std::make_unique<strata::core::subfit_shadow::Queue>();
-        g_shadow->set_eval(make_shadow_eval(L));
+        g_shadow->set_eval(make_shadow_eval(L, st.experts));
         g_shadow->set_paused(true);   // made inside a request: evaluated after it
     }
     std::vector<int32_t> ids((size_t) (L * K));
@@ -3073,7 +3077,7 @@ void Verifier::subfit_shadow_collect(int l0, int e0, int s0) {
     }
     for (size_t i = 0; i + 3 < list.size(); i += 4) {
         const int l = list[i], e = list[i + 2], s = list[i + 3];
-        if (l < 0 || l >= L || e < 0 || e >= 512 || s < 0 || s >= 512) continue;
+        if (l < 0 || l >= L || e < 0 || e >= st.experts || s < 0 || s >= st.experts) continue;
         ++g_shadow_listed;
         if (l == l0 && e == e0 && s == s0) continue;   // the primary sample
         int k = -1;
@@ -3109,7 +3113,7 @@ void Verifier::subfit_probe_collect() {
     if (!sp_win_ || !sp_on_ || lrn_st_ == nullptr) return;
     sp_win_ = false;
     StandinLearnState& st = *lrn_st_;
-    const int64_t L = st.layers, N = st.dim, K = 10;
+    const int64_t L = st.layers, N = st.dim, K = st.k;
     ++st.probe_win;
     if (!g_subfit || !g_subfit->is_open() || L <= 0 || N <= 0) return;
     std::vector<int32_t> flag((size_t) L * K), pre((size_t) L * K);
@@ -3155,7 +3159,7 @@ bool Verifier::subfit_learn_open(const std::string& path, uint64_t fp, std::stri
         msg = "not on";
         return false;
     }
-    make_sub_learn(lrn_st_->dim, lrn_st_->layers);
+    make_sub_learn(lrn_st_->dim, lrn_st_->layers, lrn_st_->experts);
     if (!g_sub_learn) {
         msg = "no dims";
         return false;
@@ -3189,15 +3193,16 @@ strata::kernels::SubfitRoute Verifier::subfit_route_(int64_t l, int tb) const {
         r.list_cap = shd_cap_;
         r.salt = shd_salt_;
     }
-    if (!sub_on_ || sub_tab_.lut == nullptr) return r;
+    if (!sub_on_ || sub_tab_.lut == nullptr || lrn_st_ == nullptr) return r;
+    const size_t ne = (size_t) lrn_st_->experts, K = (size_t) lrn_st_->k;
     {
-        const size_t L = (size_t) sub_tab_.layers, pair_n = L * 512 * 512;
-        r.elut = sub_tab_.lut + pair_n + (size_t) l * 512;   // the ladder: the (layer, expert) slots, then the layer's slot
-        r.llut = sub_tab_.lut + pair_n + L * 512 + (size_t) l;
+        const size_t L = (size_t) sub_tab_.layers, pair_n = L * ne * ne;
+        r.elut = sub_tab_.lut + pair_n + (size_t) l * ne;   // the ladder: the (layer, expert) slots, then the layer's slot
+        r.llut = sub_tab_.lut + pair_n + L * ne + (size_t) l;
     }
-    r.orig = sub_orig_ + (size_t) tb * 10;
-    r.flag = sub_flag_ + (size_t) tb * 10;
-    r.lut = sub_tab_.lut + (size_t) l * 512 * 512;
+    r.orig = sub_orig_ + (size_t) tb * K;
+    r.flag = sub_flag_ + (size_t) tb * K;
+    r.lut = sub_tab_.lut + (size_t) l * ne * ne;
     r.resid = sub_tab_.resid;
     r.mode = sub_mode_;
     r.gate = lrn_gate_;
@@ -3822,24 +3827,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         mlr_kl_ = b.take<float>(mlr_on ? 1 : 0);
         if (!mlr_on) { mlr_logit0_ = nullptr; mlr_kl_ = nullptr; }
         // STRATA_STANDIN_LEARN (opt-in): the whole model on one GPU, the flip re-check and route-resident on; else nothing is taken
+        // (the pair tables are [layer][expert][stand-in] at the model's expert count: any count the route config takes, any compiled k)
         const bool lrn_on = standin_learn_env() && route_resident_cfg().fragile_on && route_resident_cfg().margin > 0.0f && lb_ == 0 &&
-                            le_ >= g.n_layers && g.n_expert == 512 && ss.k == 10;
-        lrn_c_ = b.take<float>(lrn_on ? (uint64_t) g.n_layers * 512 * 512 : 0);
+                            le_ >= g.n_layers && g.n_expert >= 1 && g.n_expert <= strata::core::subfit_learn::kMaxExperts &&
+                            strata::kernels::route_k_supported((int) ss.k);
+        const uint64_t NEx = (uint64_t) g.n_expert;   // the pair tables' side (the router's expert count, not a fixed 512)
+        lrn_c_ = b.take<float>(lrn_on ? (uint64_t) g.n_layers * NEx * NEx : 0);
         lrn_rec_ = b.take<int32_t>(lrn_on ? T * 4 : 0);
         lrn_ys_ = b.take<float>(lrn_on ? T * N : 0);
         lrn_ye_ = b.take<float>(lrn_on ? N : 0);
         lrn_gate_ = b.take<int32_t>(lrn_on ? 8 : 0);
-        // STRATA_SUBFIT_LOG=1 (opt-in): the stand-in rows' layer inputs and row 0's probe buffers (K = 10); nothing else is taken
+        // STRATA_SUBFIT_LOG=1 (opt-in): the stand-in rows' layer inputs and row 0's probe buffers (K = the router's k); nothing else is taken
         const bool sp_on = lrn_on && subfit_log_env_on();
         const uint64_t spL = (uint64_t) g.n_layers;
         // STRATA_SUBFIT_LEARN=1 (opt-in, stage 2): the layer input of each stand-in row too (the learner's x); off: nothing extra is taken
         x_on_ = lrn_on && (sp_on || subfit_learn_env_on());
         lrn_x_ = b.take<float>(x_on_ ? (uint64_t) T * N : 0);
         sp_.x = b.take<float>(sp_on ? spL * N : 0);
-        sp_.y = b.take<float>(sp_on ? spL * 10 * N : 0);
-        sp_.w = b.take<float>(sp_on ? spL * 10 : 0);
-        sp_.flag = b.take<int32_t>(sp_on ? spL * 10 : 0);
-        sp_.pre = b.take<int32_t>(sp_on ? spL * 10 : 0);
+        sp_.y = b.take<float>(sp_on ? spL * K * N : 0);
+        sp_.w = b.take<float>(sp_on ? spL * K : 0);
+        sp_.flag = b.take<int32_t>(sp_on ? spL * K : 0);
+        sp_.pre = b.take<int32_t>(sp_on ? spL * K : 0);
         sp_.clean = b.take<int32_t>(sp_on ? spL : 0);
         sp_on_ = sp_on;
         sp_every_ = strata::core::subfit::probe_every_env(std::getenv("STRATA_SUBFIT_PROBE_EVERY"));
@@ -3847,14 +3855,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!x_on_) lrn_x_ = nullptr;
         // SPEC-substitute-fit stage 2: the apply's orig / flag rows and the device tables, only with STRATA_SUBFIT_APPLY set (not off)
         const bool sub_on = lrn_on && subfit_apply_env_on();
-        sub_orig_ = b.take<int16_t>(sub_on ? T * 10 : 0);
-        sub_flag_ = b.take<uint8_t>(sub_on ? T * 10 : 0);
+        sub_orig_ = b.take<int16_t>(sub_on ? T * K : 0);
+        sub_flag_ = b.take<uint8_t>(sub_on ? T * K : 0);
         sub_on_ = false;
         sub_mode_ = 0;
         if (sub_on && strata::kernels::route_shift_cap_alloc()) {
             const int rk = strata::core::subfit_learn::rank_env(std::getenv("STRATA_SUBFIT_RANK"));
-            if (cudaMemset(sub_orig_, 0xff, (size_t) T * 10 * sizeof(int16_t)) == cudaSuccess && cudaMemset(sub_flag_, 0, (size_t) T * 10) == cudaSuccess &&
-                strata::kernels::subfit_tables_alloc(sub_tab_, (int) g.n_layers, strata::core::subfit_learn::kMaxFitted, (int) N, rk)) {
+            if (cudaMemset(sub_orig_, 0xff, (size_t) T * K * sizeof(int16_t)) == cudaSuccess && cudaMemset(sub_flag_, 0, (size_t) T * K) == cudaSuccess &&
+                strata::kernels::subfit_tables_alloc(sub_tab_, (int) g.n_layers, strata::core::subfit_learn::kMaxFitted, (int) N, rk, (int) g.n_expert)) {
                 sub_on_ = true;
                 sub_mode_ = subfit_apply_mode_env();
                 if (sub_tab_.host_bytes > 0)
@@ -3871,19 +3879,21 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                                 ? strata::core::subfit_shadow::per_cut_env(std::getenv("STRATA_SUBFIT_SHADOW")) : 0;
         shd_list_ = b.take<int32_t>(shd_cap > 0 ? T * (uint64_t) shd_cap * 4 : 0);
         shd_n_ = b.take<uint32_t>(shd_cap > 0 ? T : 0);
-        shd_ids_ = b.take<int32_t>(shd_cap > 0 ? spL * 10 : 0);
+        shd_ids_ = b.take<int32_t>(shd_cap > 0 ? spL * K : 0);
         shd_x_ = b.take<float>(shd_cap > 0 ? spL * N : 0);
-        shd_y_ = b.take<float>(shd_cap > 0 ? spL * 10 * N : 0);
+        shd_y_ = b.take<float>(shd_cap > 0 ? spL * K * N : 0);
         shd_cap_ = shd_cap;
         shd_on_ = shd_cap > 0;
         if (!shd_on_) { shd_list_ = nullptr; shd_n_ = nullptr; shd_ids_ = nullptr; shd_x_ = nullptr; shd_y_ = nullptr; }
-        lrn_pe_ = b.take<float>(lrn_on && standin_balance_env() ? (uint64_t) g.n_layers * 512 * 512 : 0);
+        lrn_pe_ = b.take<float>(lrn_on && standin_balance_env() ? (uint64_t) g.n_layers * NEx * NEx : 0);
         if (!(lrn_on && standin_balance_env())) lrn_pe_ = nullptr;
         if (!lrn_on) { lrn_c_ = nullptr; lrn_rec_ = nullptr; lrn_ys_ = nullptr; lrn_ye_ = nullptr; lrn_gate_ = nullptr; }
         if (lrn_on) {
             lrn_st_ = std::make_shared<StandinLearnState>();
             lrn_st_->dim = (int64_t) N;
             lrn_st_->layers = g.n_layers;
+            lrn_st_->experts = g.n_expert;
+            lrn_st_->k = ss.k;
             lrn_st_->layer_g.assign((size_t) g.n_layers, sdp::Sums{});
             lrn_st_->bal_on = standin_balance_env();
         } else {
@@ -5570,11 +5580,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 pa.rring = n <= 8 ? strata::kernels::route_ring_layer(l, g.n_expert) : nullptr;
                 pa.rcheap = n <= 8 ? strata::kernels::route_cheap_layer(l, g.n_expert) : nullptr;
                 pa.bstats = rr_stats_ != nullptr ? rr_stats_ + 9 : nullptr;
-                pa.pair_c = lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * 512 * 512 : nullptr;
+                pa.pair_c = lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * NE * NE : nullptr;
                 pa.lrn_rec = lrn_rec_ != nullptr ? lrn_rec_ + (size_t) tb * 4 : nullptr;
                 pa.sub = &sub_r;
                 pa.lp = &lp_pick;   // --loop-adapter type 3 (off: lp_pick.on is false)
-                pa.pair_pe = lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * 512 * 512 : nullptr;
+                pa.pair_pe = lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * NE * NE : nullptr;
                 pa.label = lab_dev;
                 strata::kernels::native_route_post(pa, cs);
             } catch (const std::exception& e) { err = "verify route-post: " + std::string(e.what()); return false; }
@@ -5608,9 +5618,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       n <= 8 ? strata::kernels::route_cheap_layer(l, g.n_expert) : nullptr,
                                       rr_stats_ != nullptr ? rr_stats_ + 9 : nullptr,   // STRATA_ROUTE_BUDGET counters [9..11], STRATA_ROUTE_BUDGET_TAIL [12..13]
                                       n <= 8 && row_shift_ != nullptr ? row_shift_ + tb : nullptr,   // STRATA_FRAGILE_RECHECK: this group's rows
-                                      lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * 512 * 512 : nullptr,   // STRATA_STANDIN_LEARN: the layer's corrections (=observe: none applied)
+                                      lrn_c_ != nullptr && !standin_learn_observe_env() ? lrn_c_ + (size_t) l * NE * NE : nullptr,   // STRATA_STANDIN_LEARN: the layer's corrections (=observe: none applied)
                                       lrn_rec_ != nullptr ? lrn_rec_ + (size_t) tb * 4 : nullptr, (int) l,
-                                      lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * 512 * 512 : nullptr,
+                                      lrn_pe_ != nullptr ? lrn_pe_ + (size_t) l * NE * NE : nullptr,
                                       n <= 8 ? mev_ : nullptr, (int) tb, nullptr, &sub_r, &lp_pick);   // (STRATA_MASK=learn: this layer's replaced picks, by row; SPEC-substitute-fit: sub_r; --loop-adapter: lp_pick)
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
@@ -6002,13 +6012,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             aa.ids = ids_ + (size_t) tb * K;
             aa.orig = sub_orig_ + (size_t) tb * K;
             aa.flag = sub_flag_ + (size_t) tb * K;
-            aa.lut = sub_tab_.lut + (size_t) l * 512 * 512;
+            aa.lut = sub_tab_.lut + (size_t) l * NE * NE;
             aa.A = sub_tab_.A + (size_t) l * sub_tab_.r * sub_tab_.N;
             aa.B = sub_tab_.B;
             aa.c = sub_tab_.c;
             aa.nfit = sub_tab_.nfit + l;
-            aa.elut = sub_tab_.lut + (size_t) sub_tab_.layers * 512 * 512 + (size_t) l * 512;
-            aa.llut = sub_tab_.lut + (size_t) sub_tab_.layers * 512 * 512 + (size_t) sub_tab_.layers * 512 + (size_t) l;
+            aa.elut = sub_tab_.lut + (size_t) sub_tab_.layers * NE * NE + (size_t) l * NE;
+            aa.llut = sub_tab_.lut + (size_t) sub_tab_.layers * NE * NE + (size_t) sub_tab_.layers * NE + (size_t) l;
+            aa.ne = (int) NE;
             aa.r = sub_tab_.r;
             aa.N = (int) N;
             aa.K = (int) K;

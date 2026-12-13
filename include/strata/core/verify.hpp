@@ -433,7 +433,7 @@ public:
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
     /// per layer, experts ranked by use x best err / (decayed demand misses + 1); the top decile gets factor 4 (kept), the bottom decile 0.25
-    /// (given up first), one step a round, back to 1 only after 2 rounds on the other side.  Writes keep (flat [layers][512]).  True when a round ran.
+    /// (given up first), one step a round, back to 1 only after 2 rounds on the other side.  Writes keep (flat [layers][experts]).  True when a round ran.
     static bool standin_balance_on();
     bool standin_balance_commit(int n_tok, const std::vector<float>& use, const std::vector<float>& miss, std::vector<float>& keep);
 private:
@@ -1142,12 +1142,12 @@ private:
     int32_t* dyn_top1_ = nullptr;      ///< STRATA_FRAGILE_RECHECK: the head's top-1 id per row (T ints; off: none); flips are judged on it
     float* row_shift_ = nullptr;       ///< STRATA_FRAGILE_RECHECK: per row, the stand-ins' moves this stage's layers made (T floats; off: none)
     // STRATA_STANDIN_LEARN (opt-in, whole model on one GPU, needs STRATA_FRAGILE_RECHECK; null when off): the stand-in corrections
-    float* lrn_c_ = nullptr;           ///< device [n_layers][512][512]: the learned weight scale per (layer, true expert e, stand-in s); 1 until ready
+    float* lrn_c_ = nullptr;           ///< device [n_layers][experts][experts]: the learned weight scale per (layer, true expert e, stand-in s); 1 until ready
     int32_t* lrn_rec_ = nullptr;       ///< device [T][4]: each row's first stand-in (layer, rank, true expert, stand-in); layer -1 none (reset per decode window)
     float* lrn_ys_ = nullptr;          ///< device [T][N]: the cut window's stand-in down output per row (y_s)
     float* lrn_ye_ = nullptr;          ///< device [N]: the exact re-run's true-expert down output (y_e) at the pending layer
     int32_t* lrn_gate_ = nullptr;      ///< device [4]: mode (0 off, 1 capture y_s, 2 capture y_e), layer, rank
-    float* lrn_pe_ = nullptr;          ///< device [n_layers][512][512] (STRATA_STANDIN_BALANCE): the risk factor per pair (1 until ready)
+    float* lrn_pe_ = nullptr;          ///< device [n_layers][experts][experts] (STRATA_STANDIN_BALANCE): the risk factor per pair (1 until ready)
     strata::kernels::MaskEvs* mev_ = nullptr;   ///< STRATA_MASK=learn: device, the replaced picks of each decode row (native_router.hpp)
     float* mlr_logit0_ = nullptr;               ///< STRATA_MASK=learn: device [vocab] the cut row's first-pass logits (head stage)
     float* mlr_kl_ = nullptr;                   ///< STRATA_MASK=learn: device [1] the re-check's KL

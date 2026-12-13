@@ -100,7 +100,7 @@ static void test_rebuild_groups() {
     pairs[sdp::pair_key(0, 6, 1)] = c;
     std::vector<sdp::Sums> layer(3);
     std::unordered_map<uint64_t, sdp::Sums> exp;
-    sdp::rebuild_groups(pairs, layer, exp);
+    sdp::rebuild_groups(pairs, layer, exp, 512);
     CHECK(layer[0].n == 52, "layer 0 raw samples 52: got %lld", (long long) layer[0].n);
     CHECK(layer[1].n == 0 && layer[2].n == 0, "layers without pairs stay empty");
     CHECK(exp.count(sdp::expert_key(0, 5)) && exp[sdp::expert_key(0, 5)].n == 45, "expert (0,5) has 45 samples");
@@ -144,21 +144,21 @@ static void test_old_table_loads() {
     const uint64_t kbad = sdp::pair_key(3, 512, 1);
     std::vector<uint8_t> buf = make_old_table(47, {{k1, p}, {kbad, bad}, {k2, p}}, 3);
     std::vector<sdp::Loaded> out;
-    CHECK(sdp::parse_table(buf.data(), buf.size(), 47, out), "old-format table parses");
+    CHECK(sdp::parse_table(buf.data(), buf.size(), 47, 512, out), "old-format table parses");
     CHECK(out.size() == 2, "out-of-range record skipped: got %zu records", out.size());
     CHECK(!out.empty() && out[0].key == k1 && out[0].p.n == 1 && std::fabs(out[0].p.c - 1.25f) < 1e-6 && std::fabs(out[0].p.num - p.num) < 1e-12,
           "fields round-trip");
     // a different model's layer count is refused
     std::vector<sdp::Loaded> out2;
-    CHECK(!sdp::parse_table(buf.data(), buf.size(), 48, out2), "a table of another layer count is refused");
+    CHECK(!sdp::parse_table(buf.data(), buf.size(), 48, 512, out2), "a table of another layer count is refused");
     // a file cut short keeps its whole records
     std::vector<uint8_t> cut(buf.begin(), buf.end() - 10);
     std::vector<sdp::Loaded> out3;
-    CHECK(sdp::parse_table(cut.data(), cut.size(), 47, out3) && out3.size() == 1, "truncated last record is skipped (got %zu)", out3.size());
+    CHECK(sdp::parse_table(cut.data(), cut.size(), 47, 512, out3) && out3.size() == 1, "truncated last record is skipped (got %zu)", out3.size());
     // not a table at all
     std::vector<uint8_t> junk(64, 0x11);
     std::vector<sdp::Loaded> out4;
-    CHECK(!sdp::parse_table(junk.data(), junk.size(), 47, out4), "junk is refused");
+    CHECK(!sdp::parse_table(junk.data(), junk.size(), 47, 512, out4), "junk is refused");
 }
 
 // The balance step: 12 experts in one layer, values from their errs; top decile +1, bottom -1; the two-round rule.
@@ -169,7 +169,7 @@ static void test_balance_step() {
     for (int e = 0; e < 12; ++e) best[(size_t) e] = 0.1 + 0.01 * e;   // expert 11 has the largest err (value)
     std::vector<int8_t> state(512, 0);
     std::vector<uint8_t> opp(512, 0);
-    sdp::balance_step(state, opp, best, use, miss, layers);
+    sdp::balance_step(state, opp, best, use, miss, layers, 512);
     CHECK(state[11] == 1 && state[0] == -1, "round 1: the top expert kept (%d), the bottom given up (%d)", state[11], state[0]);
     CHECK(state[5] == 0, "middle experts unchanged");
     int plus = 0, minus = 0;
@@ -177,16 +177,16 @@ static void test_balance_step() {
     CHECK(plus == 1 && minus == 1, "one kept and one given up in a 12-expert layer (k = 1): %d %d", plus, minus);
     // the values reversed: expert 11 is now the bottom. Its +1 holds for one more round (op 1), then goes to 0 (op 2)
     for (int e = 0; e < 12; ++e) best[(size_t) e] = 0.1 + 0.01 * (11 - e);
-    sdp::balance_step(state, opp, best, use, miss, layers);
+    sdp::balance_step(state, opp, best, use, miss, layers, 512);
     CHECK(state[11] == 1, "after 1 opposite round the state holds (+1)");
-    sdp::balance_step(state, opp, best, use, miss, layers);
+    sdp::balance_step(state, opp, best, use, miss, layers, 512);
     CHECK(state[11] == 0, "after 2 opposite rounds the state goes to 0 (got %d)", state[11]);
     // fewer than 10 ranked experts: no decision
     std::vector<double> few(512, -1.0);
     for (int e = 0; e < 9; ++e) few[(size_t) e] = 0.5;
     std::vector<int8_t> st2(512, 0);
     std::vector<uint8_t> op2(512, 0);
-    sdp::balance_step(st2, op2, few, use, miss, layers);
+    sdp::balance_step(st2, op2, few, use, miss, layers, 512);
     bool any = false;
     for (const int8_t s : st2) any = any || s != 0;
     CHECK(!any, "9 ranked experts make no decision");
@@ -203,12 +203,12 @@ static int test_live(const char* path) {
     std::memcpy(hd, buf.data(), 16);
     const int64_t layers = (int64_t) hd[1];
     std::vector<sdp::Loaded> recs;
-    CHECK(sdp::parse_table(buf.data(), buf.size(), layers, recs), "live table parses (layers %lld, declared %u)", (long long) layers, hd[3]);
+    CHECK(sdp::parse_table(buf.data(), buf.size(), layers, 512, recs), "live table parses (layers %lld, declared %u)", (long long) layers, hd[3]);
     std::unordered_map<uint64_t, sdp::Pair> pairs;
     for (const auto& r : recs) pairs[r.key] = r.p;
     std::vector<sdp::Sums> layer_g((size_t) layers);
     std::unordered_map<uint64_t, sdp::Sums> exp_g;
-    sdp::rebuild_groups(pairs, layer_g, exp_g);
+    sdp::rebuild_groups(pairs, layer_g, exp_g, 512);
     int own = 0, pooled = 0;
     std::vector<double> best((size_t) layers * 512, -1.0);
     for (const auto& kv : pairs) {
@@ -227,7 +227,7 @@ static int test_live(const char* path) {
     std::vector<float> use((size_t) layers * 512, 1.0f), miss((size_t) layers * 512, 0.0f);
     std::vector<int8_t> state((size_t) layers * 512, 0);
     std::vector<uint8_t> opp((size_t) layers * 512, 0);
-    sdp::balance_step(state, opp, best, use, miss, layers);
+    sdp::balance_step(state, opp, best, use, miss, layers, 512);
     int layers_ranked = 0, bad = 0;
     for (int64_t l = 0; l < layers; ++l) {
         int ranked = 0, plus = 0, minus = 0;

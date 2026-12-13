@@ -31,8 +31,8 @@ __global__ void k_subfit_apply(SubfitApplyArgs a) {
         const int s = a.ids[idx];
         const int fl = a.flag[idx];
         int slot = -1;
-        if (nfit > 0 && e >= 0 && e < 512 && s >= 0 && s < 512) {
-            slot = a.lut[e * 512 + s];                                  // the ladder: the pair,
+        if (nfit > 0 && e >= 0 && e < a.ne && s >= 0 && s < a.ne) {
+            slot = a.lut[e * a.ne + s];                                 // the ladder: the pair,
             if (slot < 0 && a.elut != nullptr) slot = a.elut[e];        // else the (layer, expert) group,
             if (slot < 0 && a.llut != nullptr) slot = a.llut[0];        // else the layer's group
         }
@@ -88,7 +88,7 @@ void subfit_apply(const SubfitApplyArgs& a, void* stream) {
     if (a.parts == nullptr || a.x == nullptr || a.ids == nullptr || a.orig == nullptr || a.flag == nullptr || a.lut == nullptr ||
         a.A == nullptr || a.B == nullptr || a.c == nullptr || a.nfit == nullptr || a.n <= 0)
         return;
-    if (a.K < 1 || a.K > kMaxK || a.r < 1 || a.r > kMaxR) return;
+    if (a.K < 1 || a.K > kMaxK || a.N < 1 || a.r < 1 || a.r > kMaxR || a.ne < 1) return;
     k_subfit_apply<<<(unsigned) a.n, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(a);
 }
 
@@ -124,13 +124,15 @@ static bool fill_table(void* dev, void* host_ptr, int byte, size_t bytes) {
     return cudaMemset(dev, byte, bytes) == cudaSuccess;
 }
 
-bool subfit_tables_alloc(SubfitTables& t, int layers, int slots, int N, int r) {
+bool subfit_tables_alloc(SubfitTables& t, int layers, int slots, int N, int r, int experts) {
     subfit_tables_free(t);
     t.layers = layers;
     t.slots = slots;
     t.N = N;
     t.r = r;
-    const size_t lut_n = (size_t) layers * 512 * 512 + (size_t) layers * 512 + (size_t) layers, a_n = (size_t) layers * r * N, b_n = (size_t) slots * N * r;
+    t.experts = experts;
+    const size_t L = (size_t) layers, ne = (size_t) experts;
+    const size_t lut_n = L * ne * ne + L * ne + L, a_n = (size_t) layers * r * N, b_n = (size_t) slots * N * r;
     const size_t bytes[6] = {lut_n * sizeof(int16_t), a_n * sizeof(uint16_t), b_n * sizeof(uint16_t), (size_t) slots * sizeof(float),
                              (size_t) slots * sizeof(float), (size_t) layers * sizeof(int32_t)};
     const int fill[6] = {0xff, 0, 0, 0, 0, 0};   // the LUT is int16 -1, the rest zero

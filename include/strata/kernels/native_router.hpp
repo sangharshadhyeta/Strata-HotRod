@@ -122,8 +122,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                            const SubfitRoute* sub = nullptr, const LoopPick* lp = nullptr);
 /// SPEC-recheck-gated (C): margin_out = nullptr or the device array [rows] (row_base + t); layers 0-3 min their router's top-1 minus top-2
 /// raw logit into it (the caller sets it to a large value before the window).  Other layers leave it alone.
-/// STRATA_STANDIN_BALANCE: pair_pe = the layer's [512][512] risk factor (clip(err / mean err, 0.25, 4) of a ready pair, 1 otherwise), or nullptr.
-/// STRATA_STANDIN_LEARN: pair_c = the layer's [512][512] correction (nullptr: none); lrn_rec = nullptr or the rows' [n][4] first-stand-in
+/// STRATA_STANDIN_BALANCE: pair_pe = the layer's [ne][ne] risk factor (clip(err / mean err, 0.25, 4) of a ready pair, 1 otherwise), or nullptr.
+/// STRATA_STANDIN_LEARN: pair_c = the layer's [ne][ne] correction (nullptr: none); lrn_rec = nullptr or the rows' [n][4] first-stand-in
 /// records (layer, rank, true expert, stand-in; layer -1 until set, the host resets them per window); layer = this layer's index.
 /// The learner's y_s / y_e are copied by the combine kernels (learn_tap.hpp), not by a launch of their own.
 /// STRATA_FRAGILE_RECHECK: nullptr or n_tok floats, zeroed by the caller before the window; each replaced pick adds its router
