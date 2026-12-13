@@ -139,6 +139,14 @@ def default_text(key: str) -> str:
     return str(d)
 
 
+def default_label(key: str) -> str:
+    """The default in a word or two, for a dial's detent (the help line keeps default_text in full)."""
+    s = SWITCHES[key]
+    if "write" in s and s["default"] is None:
+        return "engine"
+    return default_text(key)
+
+
 def _option(key: str, v, options) -> object:
     """The option `v` names (a bool only matches a bool: 0 is not False), or a ValueError listing them."""
     for value, _ in options:
@@ -257,7 +265,7 @@ def view(cfg: dict, path: str | Path) -> dict:
         if v == s["default"] and v not in [o for o, _ in opts] and s["kind"] != "toggle":
             v = None                                   # the engine's own default, written out (setup writes "auto" or "on")
         item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
-                "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
+                "default_text": default_text(k), "default_label": default_label(k), "help": f"{s['help']} Default: {default_text(k)}.",
                 "options": [[o, label] for o, label in opts]}
         item["group"] = s.get("group", "")
         if s.get("ranks"):

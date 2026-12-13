@@ -1097,7 +1097,8 @@ function rotaryPositions(s) {
     p.push(["custom", "Custom"]);
     return p;
   }
-  const first = s.kind === "count" ? [null, String(s.default)] : [null, capital(s.default_text)];
+  // the dial's first detent: the short label (the help line keeps the full default text)
+  const first = s.kind === "count" ? [null, String(s.default)] : [null, capital(s.default_label || s.default_text)];
   return [first, ...s.options.map(([v, label]) => [v, s.kind === "count" ? String(v) : label])];
 }
 // the detent the saved value is at
