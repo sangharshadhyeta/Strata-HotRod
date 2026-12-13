@@ -58,6 +58,20 @@ public:
     void reset() { have_ctx_ = 0; }
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    /// The prompt's context (upstream: the prompt's taps feed the ring before the first draft).  The prefill copies the block input of
+    /// block_input_layers() for the prompt's last window() positions into prompt_taps() ([window][layers][n_embd], allocated by load).
+    /// prompt_begin(n) starts a prompt of n tokens; prompt_note(pos0, count) records the rows a prefill run of [pos0, pos0 + count) wrote
+    /// (only a run that continues the recorded rows is kept); draft() ingests the recorded rows that end at its pos0, then its own rows.
+    void prompt_begin(int64_t n);
+    void prompt_note(int64_t pos0, int64_t count);
+    /// STRATA_DF2_PROMPT (default on; 0 = off, the A/B): with it off the prompt's taps are not used and a merged window is not drafted.
+    static bool prompt_context_on();
+    /// Ingests the recorded prompt rows when they end at pos0 (the first draft's window); nothing when they do not.  draft() calls it too.
+    bool ingest_prompt(int64_t pos0, std::string& err);
+    float* prompt_taps() const { return prompt_taps_; }
+    int64_t prompt_base() const { return prompt_base_; }
+    /// The layers whose block input the taps read: the pack's tap ids + 1 (verify's set_taps rule: a tap id names the block input of the layer after it).
+    std::vector<int> block_input_layers() const;
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
@@ -147,6 +161,9 @@ private:
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     int64_t first_pos_ = 0;         ///< the position of the first ring row since reset(): the attention never reads an earlier slot
+    float* prompt_taps_ = nullptr;  ///< the prefill's prompt taps: [window][taps][n_embd] (owned), row p - prompt_base_ = position p
+    int64_t prompt_base_ = 0;       ///< the first position of the prompt window (max(0, n - window))
+    int64_t prompt_lo_ = 0, prompt_hi_ = 0;   ///< the recorded run of prompt rows [lo, hi) not yet ingested
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
 };

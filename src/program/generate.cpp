@@ -17062,6 +17062,9 @@ int main(int argc, char** argv) {
             }();
             strata::program::ReadMode read_mode_now = strata::program::ReadMode::kInterleave;   // this request's read policy (set before its segments are read)
             bool batch_fatal = false;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.prompt_begin(n);   // --draft dflash2: this prompt's window of taps (the prefill's reads fill it, see df2_taps below)
+#endif
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
@@ -17180,7 +17183,19 @@ int main(int argc, char** argv) {
                     else if (!planned && chunk_learn.settled && chunk_learn.chosen >= 256 && chunk_learn.chosen < sp.chunk())
                         sp.force_chunk(chunk_learn.chosen, false, false);   // settled: used from this read on (the arena follows at the next start)
                     sp.set_wait_probe(chunk_learn.on && chunk_learn.wait && !chunk_learn.settled);
+#if defined(STRATA_HAVE_DFLASH2)
+                    const bool df2_taps = use_df2 && stages.empty();   // the prompt taps of this read (single stage; prompt_begin at the read's start)
+                    if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
+#endif
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (df2_taps) {
+                        int64_t wl = 0, wh = 0;   // the rows this read wrote (before the sink is cleared)
+                        sp.prompt_taps_written(wl, wh);
+                        sp.set_prompt_taps({}, 0, 0, nullptr);
+                        if (ok && wh > wl) df2.prompt_note(wl, wh - wl);
+                    }
+#endif
                     if (chunk_learn.on && chunk_learn.wait && !chunk_learn.settled) {
                         const auto w = sp.last_wait();
                         chunk_learn.rd_wait += w.wait_ms; chunk_learn.rd_gpu += w.gpu_ms;
@@ -17415,6 +17430,10 @@ int main(int argc, char** argv) {
                         std::string read_err;
                         in_prompt_read = true;
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+#if defined(STRATA_HAVE_DFLASH2)
+                        const bool df2_taps = use_df2 && stages.empty();   // this read's prompt taps (set here, noted after the join)
+                        if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
+#endif
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -17470,6 +17489,14 @@ int main(int argc, char** argv) {
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         sp.stop_at_chunk = nullptr;
                         in_prompt_read = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (df2_taps) {   // the rows the read wrote (all of them, or up to a stop): what the prefill copied, before the sink is cleared
+                            int64_t wl = 0, wh = 0;
+                            sp.prompt_taps_written(wl, wh);
+                            sp.set_prompt_taps({}, 0, 0, nullptr);
+                            if (read_ok && wh > wl) df2.prompt_note(wl, wh - wl);
+                        }
+#endif
                         if (!pump_ok || !pipe_drain()) {
                             batch_fatal = true;
                             e = "a pipelined batch window failed";
@@ -19464,10 +19491,15 @@ int main(int argc, char** argv) {
                 bool drafted = true;
                 if (use_df2) {
                     // the DFlash2 block, as the CLI loop: the committed window rows 0..a (their taps, at positions p .. p + a) and the anchor
-                    // outv[a] (at p + a + 1); its seven picks are the next window's drafts.  A merged window's rows are prompt rows, which the
-                    // drafter does not ingest: the ring starts at the next decode window (a cold, one-token window).
+                    // outv[a] (at p + a + 1); its seven picks are the next window's drafts.  A merged window's rows are the prompt's last tokens:
+                    // their taps are ingested like any committed rows, after the prompt's own taps (the prefill's, draft() ingests them first).
+                    // A merged window longer than the block puts its rows into the ring alone: the first window then decodes one token, cold.
                     df2_warm = false;
-                    if (!(eos || produced_n >= max_new) && !merged) {
+                    // (a merged window's rows enter the ring only with the prompt context on: STRATA_DF2_PROMPT=0 keeps the cold start)
+                    const bool rows_in = !(eos || produced_n >= max_new) && (!merged || strata::core::Dflash2Drafter::prompt_context_on());
+                    if (rows_in && merged && a + 1 > strata::core::Dflash2Drafter::kRows)
+                        drafted = df2.ingest_prompt(p, err) && df2.context(ver.tap_dev(), a + 1, p, err);
+                    else if (rows_in) {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
@@ -20583,7 +20615,22 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+#if defined(STRATA_HAVE_DFLASH2)
+        // --draft dflash2 (one GPU): the prompt's block-input taps for the drafter's window, copied by this read (prefill.cpp set_prompt_taps)
+        const bool df2_taps = use_df2 && !multi_gpu;
+        if (use_df2) df2.prompt_begin(n_prompt);
+        if (df2_taps) prefill.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n_prompt, df2.prompt_taps());
+#endif
+        const bool prompt_ok = prefill.run(o.tokens.data(), n_batched, 0, err);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_taps) {
+            int64_t wl = 0, wh = 0;   // the rows the read wrote (read before the sink is cleared)
+            prefill.prompt_taps_written(wl, wh);
+            prefill.set_prompt_taps({}, 0, 0, nullptr);
+            if (prompt_ok && wh > wl) df2.prompt_note(wl, wh - wl);
+        }
+#endif
+        if (!prompt_ok) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }

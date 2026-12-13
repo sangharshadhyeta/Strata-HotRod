@@ -1,5 +1,8 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/kernels/dflash2.hpp"   // df2_tap_rows: the DFlash2 prompt taps (set_prompt_taps)
+#endif
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/verify.hpp"   // loop_visit_policy (E10): the pick policy of a visit, the table the decode path reads too
 #include "strata/kernels/native_router.hpp"   // kStandinWmaxDefault: the stand-ins' weight limit, the same default as decode's
@@ -3069,6 +3072,13 @@ int64_t Prefill::ring_max_slots() {
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_lookahead(core::RouterLookahead* la) { lookahead_ = la; }
+void Prefill::set_prompt_taps(std::vector<int> layers, int64_t lo, int64_t hi, float* dev) {
+    ptap_layers_ = std::move(layers);
+    ptap_lo_ = lo;
+    ptap_hi_ = hi;
+    ptap_dev_ = dev;
+    ptap_w_lo_ = ptap_w_hi_ = 0;
+}
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
@@ -4491,6 +4501,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo, N);
                 }
 
+#if defined(STRATA_HAVE_DFLASH2)
+                // DFlash2 prompt taps (set_prompt_taps): the block input this half's attention reads, for a tapped layer, of the rows of this
+                // chunk that fall in [ptap_lo_, ptap_hi_).  The same copy as the verifier's tap (verify.cpp, df2_tap_rows), one stream.
+                if (half == 0 && !ptap_layers_.empty() && !mj) {
+                    const auto slot = std::find(ptap_layers_.begin(), ptap_layers_.end(), (int) l);
+                    const int64_t r0 = std::max<int64_t>(ptap_lo_ - p0, 0), r1 = std::min<int64_t>(ptap_hi_ - p0, T);
+                    if (slot != ptap_layers_.end() && r1 > r0) {
+                        const int64_t nt = (int64_t) ptap_layers_.size(), row0 = p0 + r0 - ptap_lo_;
+                        strata::kernels::df2_tap_rows(m.mixed + (size_t) r0 * (size_t) N,
+                                                      ptap_dev_ + (size_t) (row0 * nt + (slot - ptap_layers_.begin())) * (size_t) N, nt * N, N, 1,
+                                                      (int) (r1 - r0), m.cs);
+                        if (slot == ptap_layers_.begin()) {   // the rows written (chunks run in position order: one run of them)
+                            if (ptap_w_hi_ <= ptap_w_lo_) ptap_w_lo_ = p0 + r0;
+                            ptap_w_hi_ = p0 + r1;
+                        }
+                    }
+                }
+#endif
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);

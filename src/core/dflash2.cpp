@@ -49,7 +49,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
-    fr(dvocab_); fr(dhead_);
+    fr(dvocab_); fr(dhead_); fr(prompt_taps_);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -257,6 +257,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) kernels::kDf2MaxChunks * NH_ * 8 * (HD_ + 2)) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+    // the prompt's taps (the prefill writes them; see prompt_begin): one window of rows, allocated only with the drafter loaded (--draft dflash2)
+    ok = ok && dev(&prompt_taps_, (size_t) window_ * nt * (size_t) N_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
@@ -538,10 +540,48 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     return true;
 }
 
+void Dflash2Drafter::prompt_begin(int64_t n) {
+    prompt_base_ = std::max<int64_t>(0, n - window_);
+    prompt_lo_ = prompt_hi_ = prompt_base_;
+}
+
+bool Dflash2Drafter::prompt_context_on() {
+    // STRATA_DF2_PROMPT=0: the prompt's taps are not fed to the ring and a merged window is not drafted (the drafter starts cold, as before; the A/B)
+    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_PROMPT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+void Dflash2Drafter::prompt_note(int64_t pos0, int64_t count) {
+    if (!prompt_context_on()) return;
+    const int64_t a = std::max<int64_t>(pos0, prompt_base_), b = std::min<int64_t>(pos0 + count, prompt_base_ + window_);
+    if (b <= a) return;
+    if (prompt_hi_ != a) prompt_lo_ = a;   // a run that does not continue the recorded rows starts a new one (the gap is never fed)
+    prompt_hi_ = b;
+}
+
+std::vector<int> Dflash2Drafter::block_input_layers() const {
+    std::vector<int> layers;
+    for (int t : taps_) layers.push_back(t + 1);
+    return layers;
+}
+
+bool Dflash2Drafter::ingest_prompt(int64_t pos0, std::string& err) {
+    if (prompt_hi_ <= prompt_lo_ || prompt_hi_ != pos0 || prompt_taps_ == nullptr) return true;   // nothing recorded, or not the rows before pos0
+    const int64_t lo = prompt_lo_, hi = prompt_hi_;
+    prompt_lo_ = prompt_hi_ = pos0;   // consumed
+    const size_t tap_n = taps_.size() * (size_t) N_;
+    if (!context(prompt_taps_ + (size_t) (lo - prompt_base_) * tap_n, hi - lo, lo, err)) return false;
+    if (lo > std::max<int64_t>(0, pos0 - window_))   // the window's earlier rows were not read with taps (a cached prefix, or a verify-window read)
+        std::fprintf(stderr, "strata dflash2: the prompt's context is positions %lld..%lld before the first draft at %lld; the rows before %lld have no taps\n",
+                     (long long) lo, (long long) (hi - 1), (long long) pos0, (long long) lo);
+    return true;
+}
+
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
+    if (!ingest_prompt(pos0, err)) return false;   // the prompt's rows first: the ring is in position order
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
     if (!prof_ && !exec_[n_new]) {

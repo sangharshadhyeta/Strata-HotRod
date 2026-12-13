@@ -150,6 +150,8 @@ ROWS = [
     ("STRATA_DF2_CAUSAL", "DFlash2 causal block", "toggle", None, "The DFlash2 block's attention mask: on, each block row sees only the block rows up to its own "
      "(the Qwen4 drafter). Off, every block row sees the whole block. Unset: the drafter pack decides (its causal line; the Qwen4 drafter is causal).",
      env_on_off()),
+    ("STRATA_DF2_PROMPT", "DFlash2 prompt context", "toggle", True, "With --draft dflash2: the prompt's last tokens' taps (read by the prompt pass) "
+     "feed the drafter before its first draft. Off: the drafter starts cold, as before the prompt context.", env_on_off()),
     ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
     # learning
     ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
