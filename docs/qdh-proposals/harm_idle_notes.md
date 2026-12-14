@@ -337,3 +337,71 @@ when called. Each is a host sync between windows: allowed by rule 5, but it is a
 path (read, not run); the prompt path's behaviour when re-run on a session with an existing prefix; the VRAM cost of option (a);
 the GDN state under option (b); whether the request queue can be read between prompt windows; every value of the per-window
 `mev` read cost (not measured).
+
+---
+
+## As built, round 2 (14 Dec, owner decision: replay in place; branch `qdh-harm-idle2`)
+
+**Owner decision applied:** one teacher-forced exact pass over the finished request's tokens, run when no request is in flight,
+through the existing exact prompt path, in place: its K/V gets the exact values for the same tokens. The recurrent (GDN) state is
+snapshotted before the pass and restored if the pass is abandoned because a request arrived.
+
+**What is built (not built, not run: rule of this round).** Opt-in `STRATA_HARM_IDLE`, off = nothing allocated, nothing called.
+
+| Piece | File:line | What it does |
+| --- | --- | --- |
+| Switch row | `serve/engine_switches.py` (the row after `STRATA_FRAGILE_BRAKE`, ~line 225) | toggle, default off. Compiles as data (ast parse). **Inert until the driver below is wired.** |
+| Switch and bounds | `include/strata/core/harm_idle.hpp:20-45` | `harm_idle_on()` (read once), `harm_idle_row_cap()` (`STRATA_HARM_IDLE_ROWS`, default 4096, clamp 64..65536; 16 B per row: 64 KiB at the default) |
+| Per-request record | `include/strata/core/harm_idle.hpp:49-75` (`HarmIdleStore`, `HarmIdleRow{pos, standin_top1, arm}`) | bounded host store; `push` past the cap counts `dropped()` and stores nothing; `clear()` at request start (not yet called) |
+| Exact argmax in memory | `include/strata/core/harm_idle.hpp:82-88` (`harm_idle_argmax`), `src/core/verify.cpp:8362-8394` (`Verifier::window_exact_top1`, decl `verify.hpp` after `window_logprobs`) | the same head-logits read and tie rule as `window_logprobs` (`verify.cpp:8293`), written to `int32_t top1[T]`, no file. `window_logprobs` itself is untouched. |
+| Flip verdict sibling | `src/core/verify.cpp:8396-8407` (`Verifier::route_harm_idle_settle(arm, flipped)`, decl `verify.hpp` after `window_exact_top1`) | a sibling of `route_fragile_settle` (`verify.cpp` ~9290). It increments `auto_rc[arm]` / `auto_fl[arm]` (the budget test's per-arm counts) and its own `ho_rc` / `ho_fl` (new fields, `verify.cpp:401`). It does **not** touch `fragile_pend*`, `req_rc`, `req_fl` (those belong to a live cut and to the per-request brake; the idle pass runs after the request, so `req_*` would leak into the next one). |
+
+**Not built (and why), so the first test can see the gap:**
+
+1. **The driver: nothing calls the store, `window_exact_top1` or `route_harm_idle_settle` yet.** The replay needs the prompt path's
+   window loop (`generate.cpp:16787` `read_windows`), which is a lambda local to the request handler; the request-end block
+   (`generate.cpp:20470-20530`) and the idle wait (`generate.cpp:15253`, `next_line` blocks) are outside that scope. Wiring it means
+   hoisting `read_windows` (and its `drive`, `win_pool_fn`, `ver`, `cur` captures) into a callable form that the idle loop can
+   reach, and that refactor touches the batch and pipelined paths. Not done blind.
+2. **Per-window record (round-1 item 1).** The stand-in argmax per row is `dyn_top1_` (`verify.cpp:3903`), read by
+   `route_fragile_gaps` (`verify.cpp:9127`) only when the re-check wants it. Under `STRATA_HARM_IDLE` it must be read every decode
+   window, between windows (one extra device-to-host copy of T ints per window), and pushed into `HarmIdleStore` with the window's
+   arm (`auto_win_arm`, `verify.cpp:9044`) and the positions. The replaced picks (`mev`, `route_recheck_picks` `verify.cpp:11621`)
+   are not recorded: the flip-only settle does not need them; the mask learner's counters (`fm/nm`, `fs/fsn`) would, and they are
+   not fed by this round.
+3. **The mask learner and the subfit learner are not fed.** The mask learner's KL needs the stand-in logits of the cut row (not kept);
+   its flip-only form would need `mask_learn_settle` (`verify.cpp` ~11663) sibling and the picks in (2). The subfit sibling needs
+   the exact layer input `x` at the substituted layers from the replay (the existing `subfit_shadow_xi`, gate value 2), i.e. the
+   driver in (1).
+4. **Snapshot and restore are not called.** The existing code is `conversation_snapshot_save` / `conversation_snapshot_restore`
+   (`include/strata/core/conversation_snapshot.hpp`, defined `src/core/conversation_state.cpp:306` and `:419`). They copy the K/V of
+   `upto` tokens for every owned QSA layer (`conversation_kv_save/restore`, `conversation_snapshot.cpp:147` / `:254`), plus the
+   running state (GDN, PLE, tails, dead, block_pos) and the checkpoints (`conversation_checkpoint_restore`). Cost: a device-to-host
+   copy of the K/V for L tokens at save, and the reverse at restore, plus the GDN bytes (`conversation_state_sizes`,
+   `conversation_state.cpp:108`). The size is known before the copy (`conversation_snapshot_bytes`, `conversation_state.cpp:254`).
+   The save is host RAM, so it must pass the RAM admission the parking code uses (`generate.cpp:11624`). A cheaper form that
+   restores only the GDN state and the positions would leave the replayed K/V for positions 0..q exact (not the stand-in ones), and
+   the next turn would then see different K/V than without the pass: so the full K/V restore is needed for "same answer".
+5. **Mid-pass check.** `read_windows` polls only `stop_req` (`generate.cpp:16801`). A new request is visible in `in_lines`
+   (`generate.cpp:13854`, `try_next_line` at `generate.cpp:14350`). The check between windows is `try_next_line`-style under
+   `in_mu`; not added.
+6. **Log line** (pass start, abandon, finish, K/V length before and after, positions checked, flips, pass time, snapshot bytes):
+   not added; the counters it would print are `ho_rc`, `ho_fl`, and the store's `size()` / `dropped()` / `bytes()`.
+
+**Latency bound (stated, designed, not measured).** A request that arrives during the pass waits for, at most: (a) the prompt window
+in progress when it arrived (`S` tokens of exact prefill; the window is the unit of the check, so at most one window's time), then
+(b) the restore of the snapshot (a host-to-device copy of the K/V for L tokens plus the GDN state, the size from
+`conversation_snapshot_bytes`). So the bound is `t_window(S) + t_restore(L)`. The restore is a real cost on the new request's path:
+it is not zero. The owner's "one window" bound is only the replay part; the restore must be counted too, and the first test must
+time it (log line 6).
+
+**The K/V length and positions.** The replay starts from a zeroed session at position 0 (the existing "zeroed session" case in
+the prompt path, `generate.cpp:16642`, sets `pp_exact = true`), so each position's K/V and the GDN state are rebuilt exactly. On
+completion the session is exact at L and the next turn reuses it (the owner's intent). On abandon the snapshot is restored, which
+returns the K/V length and the positions to L with the stand-in values.
+
+**What could not be verified (no build, no run, no GPU):** that `window_exact_top1` compiles on the CUDA and Metal branches (it
+mirrors `window_logprobs` line for line, not compiled); that `route_harm_idle_settle` compiles inside the class (declared static in
+`verify.hpp`, defined without `static`; same pattern as `route_fragile_settle`); the RAM cost of the snapshot for a long request; the
+restore's time; the prompt path re-run on a session with an existing prefix (not checked). The header compiles alone
+(`g++ -fsyntax-only` on `harm_idle.hpp`); nothing else was compiled.
