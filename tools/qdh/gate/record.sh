@@ -42,7 +42,7 @@ envjson STRATA_LEARN_PROFILE=0 STRATA_ROUTER_TRACE_PREFILL=1 STRATA_ROUTER_TRACE
 start35 "" gen_q4
 if [ "$READY_OK" = 1 ]; then
   stamp "gen q4 start"
-  /usr/bin/python3 -I "$RP" gen --model-tag q4 --prompts "$PROMPTS" --out "$OUT/gen_q4.jsonl" --url "$URL" --max-tokens 3000 \
+  /usr/bin/python3 -I "$RP" gen --model-tag q4 --prompts "$PROMPTS" --out "$OUT/gen_q4.jsonl" --url "$URL" --key-file "$(key_file)" --max-tokens 3000 \
     > "$OUT/gen_q4.log" 2>&1
   stamp "gen q4 exit $?; $(wc -l < "$OUT/gen_q4.jsonl" 2>/dev/null) replies; trace $(ls -la "$OUT/q4_gen.rtr2" 2>/dev/null | awk '{print $5}') bytes"
 fi
@@ -52,7 +52,7 @@ stamp "G2: gen on QFN (first 30 prompts, max_tokens 1500)"
 envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
 startqfn "" gen_qfn make_qfn_full_cfg.py
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" gen --model-tag qfn --prompts "$PROMPTS" --out "$OUT/gen_qfn.jsonl" --url "$URL" \
+  /usr/bin/python3 -I "$RP" gen --model-tag qfn --prompts "$PROMPTS" --out "$OUT/gen_qfn.jsonl" --url "$URL" --key-file "$(key_file)" \
     --max-tokens 1500 --limit 30 > "$OUT/gen_qfn.log" 2>&1
   stamp "gen qfn exit $?; $(wc -l < "$OUT/gen_qfn.jsonl" 2>/dev/null) replies"
 fi
@@ -81,7 +81,7 @@ print(json.dumps(env))
 PY
 startqfn "" replay_qfn make_qfn_full_cfg.py
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --out "$OUT/replay_log_qfn.txt" > "$OUT/replay_qfn.log" 2>&1
+  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_qfn.txt" > "$OUT/replay_qfn.log" 2>&1
   stamp "replay qfn exit $?"
 fi
 stop_server
@@ -96,7 +96,7 @@ print(json.dumps(env))
 PY
 start35 "" replay_q4
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --out "$OUT/replay_log_q4.txt" > "$OUT/replay_q4.log" 2>&1
+  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_q4.txt" > "$OUT/replay_q4.log" 2>&1
   stamp "replay q4 exit $?"
 fi
 stop_server

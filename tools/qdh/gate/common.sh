@@ -87,6 +87,17 @@ offline_py() {
   return $rc
 }
 
+# api_key: the server's key (lan_server.info, rewritten at each start: read it after READY). KEY is set by the start helpers.
+api_key() {
+  python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['api_key'])" "$T/lan_server.info"
+}
+# key_file: the key as record_pair.py reads it ({"api_key": ...}), in $T (not in the logs), mode 600
+key_file() {
+  python3 -I -c "import json,sys; json.dump({'api_key': sys.argv[1]}, open(sys.argv[2], 'w'))" "$KEY" "$T/gate_key.json"
+  chmod 600 "$T/gate_key.json"
+  echo "$T/gate_key.json"
+}
+
 stop_server() {
   stamp "stop 8095"
   bash "$T/stop_8095.sh" 2>&1
@@ -103,7 +114,7 @@ start35() {
   Q4_NOFLAG=1 bash start_8095_q4model.sh > "$OUT/start_$2.txt" 2>&1
   unset Q4TREE
   grep -a -E '^(READY|NOT READY)' "$OUT/start_$2.txt" | head -1
-  if grep -q '^READY' "$OUT/start_$2.txt"; then READY_OK=1; else READY_OK=0; stamp "NOT READY: arm $2 skipped"; fi
+  if grep -q '^READY' "$OUT/start_$2.txt"; then READY_OK=1; KEY=$(api_key); else READY_OK=0; stamp "NOT READY: arm $2 skipped"; fi
 }
 
 # startqfn TREE TAG CFGSCRIPT: QFN on 8095 (start_8095_qfn.sh). TREE = the binary tree ("" = default Strata-q4).
@@ -116,7 +127,7 @@ startqfn() {
   bash start_8095_qfn.sh > "$OUT/start_$2.txt" 2>&1
   unset QFN_TREE QFN_CFG_SCRIPT
   grep -a -E '^(READY|NOT READY)' "$OUT/start_$2.txt" | head -1
-  if grep -q '^READY' "$OUT/start_$2.txt"; then READY_OK=1; else READY_OK=0; stamp "NOT READY: arm $2 skipped"; fi
+  if grep -q '^READY' "$OUT/start_$2.txt"; then READY_OK=1; KEY=$(api_key); else READY_OK=0; stamp "NOT READY: arm $2 skipped"; fi
 }
 
 # qdh_lines TAG: the engine's own qdh lines written since the start (LOGN), copied to $OUT/qdh_$TAG.txt

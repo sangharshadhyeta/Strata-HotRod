@@ -91,7 +91,8 @@ import json, sys
 print(json.dumps({"model": "x", "temperature": 0, "max_tokens": int(sys.argv[2]), "stream": False,
                   "messages": [{"role": "user", "content": open(sys.argv[1], encoding="utf-8").read()}]}))
 PY
-  curl -s -m 1800 localhost:8095/v1/chat/completions -H 'Content-Type: application/json' --data-binary @"$1.req.json" > "$1"
+  curl -s -m 1800 localhost:8095/v1/chat/completions -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $KEY" --data-binary @"$1.req.json" > "$1"
   stamp "answer: $(head -c 240 "$1" | tr '\n' ' ')"
 }
 
@@ -134,8 +135,9 @@ PY
 envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/spec_d_router_w01.spec" > "$T/q4_extra_env.json"
 start35 "$BIN_STAGE" small_d
 if [ "$READY_OK" = 1 ]; then
-  python3 -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --questions "$OUT/small/slice.jsonl" \
-    --max-tokens "${MAXTOK:-2000}" --split all --json "$OUT/small/results_d.json" > "$OUT/small/research_d.log" 2>&1
+  "$VENV_PY" -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --api-key "$KEY" \
+    --questions "$OUT/small/slice.jsonl" --max-tokens "${MAXTOK:-2000}" --split all \
+    --json "$OUT/small/results_d.json" > "$OUT/small/research_d.log" 2>&1
   stamp "research_run exit $?"
   switch_check small_d
 fi

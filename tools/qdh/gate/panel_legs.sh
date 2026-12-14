@@ -2,7 +2,8 @@
 # QDH gate, stage 6: one leg of the three-leg panel (tools/research_run.py on data/qdh_panel/panel.jsonl, all 144
 # items, max_tokens 6000, split all). Usage: LEG=host|donor|hybrid [SPEC=<spec file>] panel_legs.sh
 #   host   : the 35B on the DEFAULT serving binary and config (Q4TREE unset), extra env {"STRATA_LEARN_PROFILE":"0"}.
-#   donor  : QFN served by start_8095_qfn.sh, its default config (make_qfn_cfg.py) and default binary, STRATA_LEARN_PROFILE 0.
+#   donor  : QFN served by start_8095_qfn.sh with make_qfn_full_cfg.py (QFN's served config, as the earlier donor-alone runs)
+#            and the default binary, STRATA_LEARN_PROFILE 0.
 #   hybrid : the 35B on the STAGE binary ($BIN_STAGE), with STRATA_QDH_ROW=$SPEC (required), STRATA_LEARN_PROFILE 0.
 # Results: /mnt/nvme/strata-data/qdh/panel/results-<leg>.json (research_run --json). Output dir: gate/panel_legs/<leg>/.
 # Restore serving at the end (finish). Downtime on 8095: one engine start (up to ~15 min for the 35B load) plus the
@@ -24,9 +25,9 @@ case "$LEG" in
     start35 "" host
     ;;
   donor)
-    stamp "leg donor: QFN, default config (make_qfn_cfg.py) and default binary"
+    stamp "leg donor: QFN, served config (make_qfn_full_cfg.py) and default binary"
     envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
-    startqfn "" donor make_qfn_cfg.py
+    startqfn "" donor make_qfn_full_cfg.py
     ;;
   hybrid)
     : "${SPEC:?SPEC=<spec file> is required for the hybrid leg}"
@@ -40,7 +41,7 @@ esac
 
 if [ "$READY_OK" = 1 ]; then
   if [ "$LEG" = hybrid ]; then switch_check hybrid; fi
-  python3 -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 \
+  "$VENV_PY" -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --api-key "$KEY" \
     --questions "$STAGE/data/qdh_panel/panel.jsonl" --max-tokens 6000 --split all \
     --json "$QDH/panel/results-$LEG.json" > "$OUT/research_$LEG.log" 2>&1
   stamp "research_run exit $? ; results $QDH/panel/results-$LEG.json"
