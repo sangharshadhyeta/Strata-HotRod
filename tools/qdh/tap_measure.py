@@ -26,6 +26,9 @@ Numbers per layer (one TSV row per layer; see COLUMNS):
   ov_chance    K / NE
   ov_mix_d1, ov_mix_d4, ov_mix_d16   top-K(W xmix) against the recorded picks of the token 1, 4, 16 positions earlier
                in the same request (rows without that earlier token are skipped)
+  ov_pick_dN   baseline: |own recorded picks & picks N positions earlier| / K (how much the route itself persists)
+  ov_rest_dN   baseline: |top-K(W rest) & picks N positions earlier| / K
+               ov_mix_dN, ov_pick_dN and ov_rest_dN are averaged over the same rows (record and earlier row present)
 
 Usage
   tap_measure.py --dir EXTRACT_DIR --gguf FIRST.gguf --cases pairs2.jsonl --out OUT.tsv [--layers 0 1 2 ...]
@@ -192,6 +195,13 @@ def topk_mask(s, K):
     return m
 
 
+def picks_mask(idx, NE):
+    """[n, NE] bool mask of the expert indices idx [n, K] (picks are distinct)."""
+    m = np.zeros((idx.shape[0], NE), bool)
+    m[np.arange(idx.shape[0])[:, None], idx] = True
+    return m
+
+
 # ---------------------------------------------------------------- one layer
 def measure_layer(d, l, W, K, tok, ids_all, prev, items, kind_of, cases_variant, meta, seed):
     X = np.load(os.path.join(d, "x_%02d.npy" % l), mmap_mode="r")
@@ -214,7 +224,8 @@ def measure_layer(d, l, W, K, tok, ids_all, prev, items, kind_of, cases_variant,
         groups["cont_" + vn] = np.zeros(4)
     fam_sum = {f: np.zeros((len(cases_variant), H if f in ("xmix", "x") else NE)) for f in FAMILIES}
     fam_cnt = {f: np.zeros(len(cases_variant)) for f in FAMILIES}
-    ov = {k: [0.0, 0] for k in ["mix_top", "rest_top"] + ["mix_d%d" % o for o in OFFSETS]}
+    ov = {k: [0.0, 0] for k in ["mix_top", "rest_top"]
+          + ["%s_d%d" % (p, o) for o in OFFSETS for p in ("mix", "pick", "rest")]}
 
     for a in range(0, n, BLOCK):
         b = min(n, a + BLOCK)
@@ -268,15 +279,20 @@ def measure_layer(d, l, W, K, tok, ids_all, prev, items, kind_of, cases_variant,
             rest_sel = rest_mask[hr[:, None], own].sum(1) / K
             ov["mix_top"][0] += mix_sel.sum(); ov["mix_top"][1] += len(hr)
             ov["rest_top"][0] += rest_sel.sum(); ov["rest_top"][1] += len(hr)
+            own_m = picks_mask(own, NE)
             for o in OFFSETS:
                 pr = prev[o][gi[hr]]
                 good = pr >= 0
                 if not good.any():
                     continue
                 pk = ids_all[pr[good]].astype(np.int64)
+                pk_m = picks_mask(pk, NE)
                 sel = mix_mask[hr[good][:, None], pk].sum(1) / K
-                ov["mix_d%d" % o][0] += sel.sum()
-                ov["mix_d%d" % o][1] += int(good.sum())
+                pick = (own_m[good] & pk_m).sum(1) / K
+                rest_sel = rest_mask[hr[good][:, None], pk].sum(1) / K
+                for name, v in (("mix", sel), ("pick", pick), ("rest", rest_sel)):
+                    ov["%s_d%d" % (name, o)][0] += v.sum()
+                    ov["%s_d%d" % (name, o)][1] += int(good.sum())
     # finish
     out = {}
     for g, acc in groups.items():
@@ -302,7 +318,9 @@ def column_names(variants):
         cols += ["size_cont_%s" % v, "cos_cont_%s" % v, "sratio_cont_%s" % v]
     for f in FAMILIES:
         cols += ["sep_%s_redonew" % f, "sep_%s_sametok" % f, "sep_%s_null" % f, "sep_%s_nitems" % f]
-    cols += ["ov_mix_top", "ov_rest_top", "ov_chance"] + ["ov_mix_d%d" % o for o in OFFSETS]
+    cols += ["ov_mix_top", "ov_rest_top", "ov_chance"]
+    for o in OFFSETS:
+        cols += ["ov_mix_d%d" % o, "ov_pick_d%d" % o, "ov_rest_d%d" % o]
     return cols
 
 
@@ -327,7 +345,8 @@ def layer_row(l, kind, res, variants, K, NE):
     row["ov_rest_top"] = res["ov"]["rest_top"]
     row["ov_chance"] = K / float(NE)
     for of in OFFSETS:
-        row["ov_mix_d%d" % of] = res["ov"]["mix_d%d" % of]
+        for name in ("mix", "pick", "rest"):
+            row["ov_%s_d%d" % (name, of)] = res["ov"]["%s_d%d" % (name, of)]
     return row
 
 
@@ -340,7 +359,8 @@ def fmt(v):
 def print_summary(rows, cols):
     keys = ["size_have", "sratio_have", "cos_have"] + ["sep_%s_redonew" % f for f in FAMILIES] + \
            ["sep_%s_null" % f for f in ("xmix", "s_mix")] + \
-           ["ov_mix_top", "ov_rest_top", "ov_chance"] + ["ov_mix_d%d" % o for o in OFFSETS]
+           ["ov_mix_top", "ov_rest_top", "ov_chance"] + \
+           ["ov_%s_d%d" % (name, o) for o in OFFSETS for name in ("mix", "pick", "rest")]
     kinds = sorted(set(r["kind"] for r in rows))
     print()
     print("summary: mean over layers by kind (attention = a layer with attn_q / attn_qkv tensors)")

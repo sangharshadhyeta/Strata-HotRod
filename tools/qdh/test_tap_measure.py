@@ -174,7 +174,7 @@ def naive_reference(fx):
         def topk(v):
             return set(np.argsort(-v)[:K].tolist())
         ov_m, ov_r = [], []
-        ov_d = {1: [], 4: [], 16: []}
+        ov_d = {dd: {"mix": [], "pick": [], "rest": []} for dd in (1, 4, 16)}
         index = {(int(tok[i, 0]), int(tok[i, 4])): i for i in range(n)}
         for r in range(n):
             if not have[r]:
@@ -185,11 +185,15 @@ def naive_reference(fx):
             for dd in ov_d:
                 j = index.get((int(tok[r, 0]), int(tok[r, 4]) - dd))
                 if j is not None:
-                    ov_d[dd].append(len(topk(W @ xm[r]) & set(ids[j].tolist())) / K)
+                    earlier = set(ids[j].tolist())
+                    ov_d[dd]["mix"].append(len(topk(W @ xm[r]) & earlier) / K)
+                    ov_d[dd]["pick"].append(len(picks & earlier) / K)
+                    ov_d[dd]["rest"].append(len(topk(W @ rest[r]) & earlier) / K)
         g["ov_mix_top"] = np.mean(ov_m)
         g["ov_rest_top"] = np.mean(ov_r)
         for dd in ov_d:
-            g["ov_mix_d%d" % dd] = np.mean(ov_d[dd])
+            for name in ("mix", "pick", "rest"):
+                g["ov_%s_d%d" % (name, dd)] = np.mean(ov_d[dd][name])
         out[l] = g
     return out
 
@@ -224,7 +228,9 @@ class TapMeasureTests(unittest.TestCase):
 
     def test_overlap_numbers_match_naive_reference(self):
         for l in range(N_LAYERS):
-            for k in ["ov_mix_top", "ov_rest_top", "ov_mix_d1", "ov_mix_d4", "ov_mix_d16"]:
+            for k in ["ov_mix_top", "ov_rest_top"] + \
+                    ["ov_%s_d%d" % (name, o) for o in (1, 4, 16) for name in ("mix", "pick", "rest")]:
+                self.assertIn(k, self.res[l])
                 self.assertAlmostEqual(self.res[l][k], self.ref[l][k], places=6, msg="layer %d %s" % (l, k))
         self.assertAlmostEqual(self.res[0]["ov_chance"], K / NE)
 
