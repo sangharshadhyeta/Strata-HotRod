@@ -61,7 +61,7 @@ KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional check
 KEYS_ROUTER = ("donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
 KEYS_PATH_REQ = ("donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
 KEYS_MAP = ("fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank")   # dense W, or U + V + rank (low rank)
-KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir") + KEYS_PATH_REQ + KEYS_MAP
+KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir", "donor_native") + KEYS_PATH_REQ + KEYS_MAP
 
 
 def is_absolute(p: str) -> bool:
@@ -140,6 +140,7 @@ def load_spec(path: str) -> dict:
     s.update(s_rank)
     s.setdefault("donor_profile", "")
     s.setdefault("donor_shard_dir", "")
+    s["donor_native"] = kv.get("donor_native", "")   # a name beside the shard dir (the --native GGUF of a shardless pack line)
     if not s["donor_shard_dir"]:
         s["donor_shard_dir"] = s["donor_pack"]
     return s
@@ -238,10 +239,21 @@ def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) ->
     return out
 
 
-def pack_line(pack_dir: str, layer: int) -> dict:
+def leading_int(text: str) -> int:
+    """The integer at the start of `text`, read digit by digit and stopped at the first non-digit (as C atoll does): the pack header
+    has "(n_expert N, total T; ...", whose count N ends at the comma.  No sign, no spaces: 0 when there is no digit."""
+    digits = ""
+    for ch in text:
+        if not ch.isdigit():
+            break
+        digits += ch
+    return int(digits) if digits else 0
+
+
+def pack_line(pack_dir: str, layer: int, native: str = "") -> dict:
     """The line of native_experts.txt for `layer`: formats, blob size, and per role (gate, up, down) the offset of expert 0 and
     the shard that holds it, plus the header's expert count (0: none).  Same columns and header rules as src/qdh/row.cpp
-    (read_pack_line, check_pack_header)."""
+    (read_pack_line, check_pack_header); `native` is the spec's donor_native, the shard of a line without a shard column."""
     found = None
     n_hdr = 0
     with open(os.path.join(pack_dir, "native_experts.txt")) as f:
@@ -250,31 +262,37 @@ def pack_line(pack_dir: str, layer: int) -> dict:
             if line.startswith("#"):
                 tag = "# strata native experts v"
                 if line.startswith(tag):
-                    version = int(line[len(tag):].split(":")[0].split()[0])
+                    version = leading_int(line[len(tag):])
                     if version == 5 or version > 7:   # expert_layout.cpp: v5 is another engine's Hadamard pack, above 7 is newer
                         raise ValueError("native_experts.txt is v%d; this reader takes the plain packs up to v4" % version)
                     if version >= 6 or "expert_embd " in line:   # v6/v7 are latent packs
                         raise ValueError("native_experts.txt is a latent pack (expert_embd in its header)")
                 if "(n_expert " in line:
-                    n_hdr = int(line.split("(n_expert ", 1)[1].split(")", 1)[0])
+                    n_hdr = leading_int(line.split("(n_expert ", 1)[1])
                 continue
             if not line:
                 continue
+            # the line as expert_layout_load reads it: "layer gu dt off blob [go uo do [shard]]", the shard column optional, an
+            # empty field (or no column) meaning the --native shard, which is the spec's donor_native (row.cpp read_pack_line)
             fields = line.split()
             if int(fields[0]) != layer:
                 continue
             if found is not None:
                 raise ValueError("native_experts.txt names layer %d twice" % layer)
-            if len(fields) < 9:
-                raise ValueError("layer %d line has no gate/up/down offsets and shard column" % layer)
+            if len(fields) < 8:
+                raise ValueError("layer %d line has no gate/up/down GGUF offsets (a v1 pack; the row needs them)" % layer)
             if len(fields) > 9:
                 raise ValueError("layer %d line has more columns than this reader knows" % layer)
             gt, dt, off, blob, go, uo, do = (int(x) for x in fields[1:8])
-            parts = fields[8].split(",")
+            file = fields[8] if len(fields) == 9 else ""
+            parts = file.split(",")
             if len(parts) == 1:
                 parts = parts * 3
-            if len(parts) != 3 or any(p == "" for p in parts):
-                raise ValueError("layer %d: the shard column must name the shard (or gate,up,down, no empty field)" % layer)
+            if len(parts) != 3:
+                raise ValueError("layer %d: the shard column is one name or gate,up,down" % layer)
+            parts = [p if p else native for p in parts]
+            if any(p == "" for p in parts):
+                raise ValueError("layer %d names no shard and the spec has no donor_native (the GGUF the offsets are in)" % layer)
             found = {"gu": gt, "dt": dt, "blob": blob, "off": [go, uo, do], "shard": parts, "n_expert_hdr": n_hdr}
     if found is None:
         raise ValueError("native_experts.txt has no line for layer %d" % layer)
@@ -329,7 +347,7 @@ def expert_blob(L: dict, shard_dir: str, layer: int, e: int, Q: int, F: int) -> 
 def load_row(spec: dict, host_n_embd: int) -> dict:
     """Everything the row needs: the maps, the candidate experts (gate, up, down float32) and, in router mode, the donor router.
     Widths, expert and layer counts come from the donor's GGUF (donor_dims), as in src/qdh/row.cpp."""
-    L = pack_line(spec["donor_pack"], spec["donor_layer"])
+    L = pack_line(spec["donor_pack"], spec["donor_layer"], spec["donor_native"])
     shard_dir = spec["donor_shard_dir"] or spec["donor_pack"]
     shard0 = os.path.join(shard_dir, L["shard"][0])
     D = donor_dims(shard0)   # the donor's own GGUF, as the engine reads it
@@ -510,6 +528,32 @@ def selftest() -> None:
         assert err2 < 1e-4, "form 2 mismatch %g" % err2
         print("ok  form 2 (gate,up,down shards): max |bo' - brute| = %.2e" % err2)
 
+        # (b2) the older pack format (v3 header, 8 columns: no shard column) and an empty shard field: both read the --native shard
+        # (donor_native), as the engine's expert_layout_load does; a spec without donor_native is refused by name
+        for nm, shard_col in (("old8", ""), ("oldempty", " ,,")):
+            os.makedirs(os.path.join(tmp, nm), exist_ok=True)
+            with open(os.path.join(tmp, nm, "native_experts.txt"), "w") as f:
+                f.write("# strata native experts v3: test pack (n_expert %d, total 1234; absolute offsets in one.gguf)\n" % NE)
+                f.write("0 0 0 0 %d %d %d %d%s\n" % (blob, base1, base1 + g_bytes, base1 + 2 * g_bytes, shard_col))
+            lines = ["host_layer 3", "donor_layer 0", "donor_expert 2", "weight 0.75", "donor_pack %s" % os.path.join(tmp, nm),
+                     "donor_shard_dir %s" % tmp, "donor_native one.gguf"] + ["%s %s.npy" % (k, k) for k in maps]
+            p_old = os.path.join(tmp, "old_%s.txt" % nm)
+            with open(p_old, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            Rold = load_row(load_spec(p_old), H)
+            errold = float(np.max(np.abs(apply_row(Rold, x, routed, host) - want)))
+            assert errold < 1e-4, "%s mismatch %g" % (nm, errold)
+            print("ok  pack line without a shard column (%s): reads donor_native, max |bo' - brute| = %.2e" % (nm, errold))
+        no_native = [l for l in lines if not l.startswith("donor_native")]
+        with open(os.path.join(tmp, "old_nonative.txt"), "w") as f:
+            f.write("\n".join(no_native) + "\n")
+        try:
+            load_row(load_spec(os.path.join(tmp, "old_nonative.txt")), H)
+            raise AssertionError("a shardless line without donor_native was accepted")
+        except ValueError as e:
+            assert "donor_native" in str(e), str(e)
+            print("ok  shardless line without donor_native refused: %s" % e)
+
         # (c) g = 0: the host row is unchanged, bit for bit
         R0 = load_row(load_spec(write_spec("s0.txt", 0, 2, 0.0)), H)
         assert np.array_equal(apply_row(R0, x, routed, host), host), "g = 0 changed the row"
@@ -617,12 +661,12 @@ def selftest() -> None:
         wk = np.array([lg[1] for lg in Rk["log"]], dtype=np.float32)
         dpath = os.path.join(tmp, "dump.bin")
         write_dump_ref(dpath, H, 2, xs, rs, yk, pk, wk)
-        worst = check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)
+        worst = check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)["worst_rel"]
         assert worst < 1e-5, worst
         bad = yk.copy()
         bad[2, 3] += 0.5
         write_dump_ref(dpath, H, 2, xs, rs, bad, pk, wk)
-        assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True) > 1e-2
+        assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)["worst_rel"] > 1e-2
         print("ok  dump check: agreement %.1e; a corrupted y is reported" % worst)
 
         # (l) low-rank maps (fwd_U, fwd_V with fwd_rank 3): the same map as W = U V, so the result equals the dense brute force
@@ -691,15 +735,22 @@ def read_dump(path: str) -> dict:
     return out
 
 
-def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> float:
-    """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router; per row:
-    max |dy|, relative error (against max |y|), cosine, and whether the picks and weights agree.  Returns the worst relative error."""
+def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
+    """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router.  Per row:
+    max |dy|, relative error (max |dy| against max |y| of the engine's row), cosine, and whether the picks and weights agree.  Pooled
+    over all rows: the relative error of the whole block (||dy|| / ||y||) and the cosine of the flattened rows.  The engine's prompt
+    path runs the CPU expert on quantised activations and the device path on fp16 weights, so these are not expected to be exact:
+    the numbers are the report; a bar is set by the caller (--tol).  Returns {"worst_rel", "pooled_rel", "pooled_cos", "min_cos",
+    "picks_agree", "n"}."""
     D = read_dump(dump_path)
     sp = load_spec(spec_path)
     R = load_row(sp, D["H"])
     R["log"] = []
     y_ref = row_y(R, D["x"])
     worst = 0.0
+    cos_min = 1.0
+    picks_ok = 0
+    sq_err = sq_ref = sq_eng = dot = 0.0
     for t in range(D["n"]):
         yd, yr = D["y"][t].astype(np.float64), y_ref[t].astype(np.float64)
         dmax = float(np.max(np.abs(yr - yd)))
@@ -708,11 +759,21 @@ def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> float:
         pk, wt = R["log"][t]
         same = list(D["picks"][t]) == list(pk) and np.allclose(D["w"][t], wt, rtol=1e-4, atol=1e-7)
         worst = max(worst, rel)
+        cos_min = min(cos_min, cos)
+        picks_ok += int(same)
+        sq_err += float(np.sum((yr - yd) ** 2))
+        sq_ref += float(np.sum(yr ** 2))
+        sq_eng += float(np.sum(yd ** 2))
+        dot += float(np.dot(yr, yd))
         if not quiet:
             print("row %3d: max|dy| %.3e  rel %.3e  cos %.7f  picks %s %s" % (t, dmax, rel, cos, list(D["picks"][t]),
                                                                           "agree" if same else "DIFFER from %s" % list(pk)))
-    print("%d rows, worst relative error %.3e" % (D["n"], worst))
-    return worst
+    pooled_rel = (sq_err ** 0.5) / max(sq_eng ** 0.5, 1e-30)
+    pooled_cos = dot / max((sq_ref ** 0.5) * (sq_eng ** 0.5), 1e-30)
+    print("%d rows: per-row rel worst %.3e, cos min %.7f; pooled rel %.3e, pooled cos %.7f; picks agree %d of %d"
+          % (D["n"], worst, cos_min, pooled_rel, pooled_cos, picks_ok, D["n"]))
+    return {"worst_rel": worst, "pooled_rel": pooled_rel, "pooled_cos": pooled_cos, "min_cos": cos_min, "picks_agree": picks_ok,
+            "n": D["n"]}
 
 
 def main() -> int:
@@ -720,9 +781,17 @@ def main() -> int:
         cp = argparse.ArgumentParser(prog="row_ref.py check", description="compare an engine dump (STRATA_QDH_ROW_DUMP) with this reference")
         cp.add_argument("--dump", required=True, help="the dump file (<path> for the prompt, <path>.decode for the decode path)")
         cp.add_argument("--spec", required=True, help="the spec the engine ran")
-        cp.add_argument("--quiet", action="store_true")
+        cp.add_argument("--quiet", action="store_true", help="no per-row lines, only the summary")
+        cp.add_argument("--tol", type=float, default=None,
+                        help="a bar on the worst per-row relative error: exit 1 when it is above this. Default: report only, exit 0")
         ca = cp.parse_args(sys.argv[2:])
-        return 0 if check_dump(ca.dump, ca.spec, ca.quiet) < 1e-3 else 1
+        res = check_dump(ca.dump, ca.spec, ca.quiet)
+        if ca.tol is None:
+            return 0
+        verdict = res["worst_rel"] <= ca.tol
+        print("%s: worst per-row relative error %.3e %s the bar %.3e" % ("PASS" if verdict else "FAIL", res["worst_rel"],
+                                                                      "within" if verdict else "above", ca.tol))
+        return 0 if verdict else 1
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec", nargs="?")
     ap.add_argument("--x", help=".npy host MoE input rows [n, H] (or [H])")

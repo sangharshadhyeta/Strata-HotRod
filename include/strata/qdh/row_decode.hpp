@@ -60,6 +60,11 @@ public:
     /// the row is off.  Reads the device counters (and, with the dump on, copies the dump slots out): call between windows only.
     std::string report();
 
+    /// With the dump on: writes the dump slots taken so far to <path>.decode when there are new ones (one 4-byte read of the slot counter,
+    /// then a copy only when it grew).  Called between windows (Verifier::run / run_slot_rows, before the window is staged, and report()),
+    /// so the file appears during serving, not only at the request's end.  Nothing when the dump is off, full, or has failed once.
+    void poll_dump();
+
 private:
     void release();
     void copy_dump_out(uint32_t have);   ///< the first `have` dump slots to <path>.decode (between windows)
@@ -88,6 +93,7 @@ private:
     int64_t dump_slots_ = 0;
     std::string dump_path_;
     uint32_t dump_written_ = 0;           ///< rows written to the dump file so far
+    bool dump_failed_ = false;            ///< a write failed: reported once, not retried every window
     uint32_t last_[4] = {0, 0, 0, 0};     ///< the counters at the last report()
 };
 

@@ -296,9 +296,21 @@ void DecodeRow::copy_dump_out(uint32_t have) {
     std::string err;
     if (!write_dump_file(dump_path_, H_, K_, (int64_t) n, x.data(), r.data(), y.data(), p.data(), w.data(), err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
+        dump_failed_ = true;
         return;
     }
     dump_written_ = have;
+}
+
+void DecodeRow::poll_dump() {
+    if (!open_ || dump_n_ == nullptr || dump_slots_ == 0 || dump_failed_ || dump_written_ >= (uint32_t) dump_slots_) return;
+    uint32_t taken = 0;
+    if (cudaMemcpy(&taken, dump_n_, sizeof taken, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const uint32_t have = taken < (uint32_t) dump_slots_ ? taken : (uint32_t) dump_slots_;   // the counter may pass the slots; they are not kept
+    if (have > dump_written_) copy_dump_out(have);
 }
 
 std::string DecodeRow::report() {
@@ -310,15 +322,7 @@ std::string DecodeRow::report() {
     }
     const uint32_t applied = c[0] - last_[0], seen = c[1] - last_[1], picks = c[2] - last_[2], missed = c[3] - last_[3];
     for (int i = 0; i < 4; ++i) last_[i] = c[i];
-    if (dump_n_ != nullptr && dump_slots_ > 0) {   // the dump: the slots taken so far (the counter may pass the slots; they are not written)
-        uint32_t taken = 0;
-        if (cudaMemcpy(&taken, dump_n_, sizeof taken, cudaMemcpyDeviceToHost) == cudaSuccess) {
-            const uint32_t have = taken < (uint32_t) dump_slots_ ? taken : (uint32_t) dump_slots_;
-            if (have > dump_written_) copy_dump_out(have);
-        } else {
-            (void) cudaGetLastError();
-        }
-    }
+    poll_dump();   // the dump: the slots taken so far
     char buf[224];
     if (router_)
         std::snprintf(buf, sizeof buf,

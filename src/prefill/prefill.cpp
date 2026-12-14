@@ -566,7 +566,9 @@ inline bool qdh_prompt_apply(strata::qdh::QdhRow& row, strata::qdh::PromptDump& 
     cudaStreamSynchronize(cs);
     cudaFree(routed);
     cudaFree(zero);
-    if (row.router_mode())   // the donor router's picks so far: a pick outside the candidate set is counted as missed (weight 0)
+    // the donor router's picks so far (a pick outside the candidate set is counted as missed, weight 0): printed with the dump only,
+    // one line per prompt chunk otherwise would flood the log; the request's counters are on the decode line
+    if (row.router_mode() && dump.on())
         std::fprintf(stderr, "strata qdh: prompt row (donor router): picks %llu, missed %llu so far\n", (unsigned long long) row.picks(),
                      (unsigned long long) row.missed());
     return true;
