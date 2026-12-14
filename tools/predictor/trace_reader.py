@@ -8,12 +8,16 @@ RTR2 (engine with STRATA_ROUTER_TRACE_PREFILL=1): u32 'RTR2', then the same reco
   request  u32 request | u16 0xFFFE | u16 0 | u32 n_prompt          (written at the start of each prompt; decode windows after it belong to it)
   prefill  u32 request | u16 0xFFFD | u16 layer | u16 n_tok | u8 k | u8 0, then per sampled prompt token:
            i32 pos (absolute position in the conversation) | i32 token id | u16[2560] bf16 router input | i16[k] ids (the router's own top-k)
+  mixpart  (STRATA_ROUTER_TRACE_MIXPART=1) u32 request | u16 0xFFFC | u16 layer | u16 n_tok | u8 0 | u8 0, then per token:
+           i32 pos | i32 token id | u16[2560] bf16: the mixing half's part of that router input.  Written right after its prefill record;
+           iter_records attaches it to that record as the key "xmix" (absent when there is none, and in every file written without the switch).
+           A mixpart record that does not follow its prefill record is skipped by size.
 """
 import struct, sys
 import numpy as np
 
 H = 2560
-MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
+MARK_TOKENS, MARK_REQUEST, MARK_PREFILL, MARK_MIXPART = 0xFFFF, 0xFFFE, 0xFFFD, 0xFFFC
 
 
 def _is_rtr2(buf):
@@ -21,6 +25,22 @@ def _is_rtr2(buf):
     if magic not in (b"RTR1", b"RTR2"):
         raise ValueError("bad magic %r: not a router trace" % magic)
     return magic == b"RTR2"
+
+
+def _mixpart_at(buf, off, size, req, lay, n, hidden, want_x):
+    """The MIXPART record at `off`, when it is the one of this prefill record (same request, layer and row count).  Returns
+    (end offset, xmix uint16 [n, hidden] or None, pos, tok), or None when there is none (or it is cut off)."""
+    if off + 12 > size:
+        return None
+    mreq, mark, mlay, mn, _, _ = struct.unpack_from("<IHHHBB", buf, off)
+    if mark != MARK_MIXPART or mreq != req or mlay != lay or mn != n:
+        return None
+    dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (hidden,))])
+    end = off + 12 + n * dt.itemsize
+    if end > size:
+        return None
+    rows = np.frombuffer(buf[off + 12:end].tobytes(), dtype=dt)
+    return end, (rows["x"].copy() if want_x else None), rows["pos"].copy(), rows["tok"].copy()
 
 
 def iter_records(path, want_x=True, hidden=H):
@@ -31,6 +51,7 @@ def iter_records(path, want_x=True, hidden=H):
       tokens:  tok int32 [n_tok]
       request: n_prompt
       prefill: layer, n_tok, k, pos int32 [n_tok], tok int32 [n_tok], ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
+              plus xmix uint16 [n_tok, H] when a MIXPART record follows it (with want_x; the key is absent otherwise)
     A record cut off by the end of a still-growing file ends the iteration."""
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     rtr2 = _is_rtr2(buf)
@@ -55,9 +76,22 @@ def iter_records(path, want_x=True, hidden=H):
             if off + 12 + n * dt.itemsize > size:
                 return
             rows = np.frombuffer(buf[off + 12:off + 12 + n * dt.itemsize].tobytes(), dtype=dt)
-            yield dict(kind="prefill", request=req, layer=lay, n_tok=n, k=kk, pos=rows["pos"].copy(), tok=rows["tok"].copy(),
+            rec = dict(kind="prefill", request=req, layer=lay, n_tok=n, k=kk, pos=rows["pos"].copy(), tok=rows["tok"].copy(),
                        ids=rows["ids"].copy(), x=rows["x"].copy() if want_x else None)
             off += 12 + n * dt.itemsize
+            mp = _mixpart_at(buf, off, size, req, lay, n, hidden, want_x)
+            if mp is not None:
+                off, xmix, mpos, mtok = mp
+                if want_x and np.array_equal(mpos, rec["pos"]) and np.array_equal(mtok, rec["tok"]):
+                    rec["xmix"] = xmix
+            yield rec
+        elif layer == MARK_MIXPART and rtr2:            # not directly after its prefill record: skipped by size
+            if off + 12 > size:
+                return
+            n = struct.unpack_from("<H", buf, off + 8)[0]
+            if off + 12 + n * (8 + 2 * hidden) > size:
+                return
+            off += 12 + n * (8 + 2 * hidden)
         else:
             dt = np.dtype([("x", "<u2", (hidden,)), ("ids", "<i2", (k,))])
             if off + 8 + nt * dt.itemsize > size:

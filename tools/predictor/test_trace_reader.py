@@ -155,6 +155,71 @@ def test_bad_magic_is_refused():
         raise AssertionError("bad magic was accepted")
 
 
+def write_rtr2_mixpart(path, truncate_last=False):
+    """Request 1: prefill of layer 0 (2 tokens, with a MIXPART record after it), prefill of layer 1 (no MIXPART), a MIXPART record for
+    layer 5 that follows no prefill record (an orphan: skipped by size), then a decode window of 1 row.  With truncate_last the file ends
+    inside the layer 0 MIXPART record (as a file still being written does)."""
+    with open(path, "wb") as f:
+        f.write(b"RTR2")
+        f.write(struct.pack("<IHHI", 1, 0xFFFE, 0, 2))
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFD, 0, 2, K, 0))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(10 + j).tobytes())
+            f.write(np.arange(K, dtype=np.int16).tobytes())
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFC, 0, 2, 0, 0))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(200 + j).tobytes())
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFD, 1, 2, K, 0))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(20 + j).tobytes())
+            f.write(np.arange(K, dtype=np.int16).tobytes())
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFC, 5, 1, 0, 0))          # orphan: no prefill record of layer 5 before it
+        f.write(struct.pack("<ii", 0, 9))
+        f.write(bf16_row(999).tobytes())
+        f.write(struct.pack("<IHBB", 0, 0xFFFF, 1, 0))
+        f.write(np.array([55], np.int32).tobytes())
+        f.write(struct.pack("<IHBB", 1, 0, 1, K))
+        f.write(bf16_row(90).tobytes())
+        f.write(np.array([9] * K, np.int16).tobytes())
+    if truncate_last:   # cut 5 bytes into layer 0's MIXPART record's first row
+        cut = 4 + 12 + 12 + 2 * (8 + 2 * H + 2 * K) + 12 + 5
+        with open(path, "r+b") as f:
+            f.truncate(cut)
+
+
+def test_mixpart_attaches_xmix_to_its_prefill_record():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_mixpart(p)
+        kinds = [r["kind"] for r in iter_records(p)]
+        assert kinds == ["request", "prefill", "prefill", "tokens", "decode"], kinds
+        pf = [r for r in iter_records(p) if r["kind"] == "prefill"]
+        assert "xmix" in pf[0] and "xmix" not in pf[1]
+        assert pf[0]["xmix"].shape == (2, H) and pf[0]["xmix"].dtype == np.uint16
+        assert (pf[0]["xmix"][0] == bf16_row(200)).all() and (pf[0]["xmix"][1] == bf16_row(201)).all()
+        assert (pf[0]["x"][0] == bf16_row(10)).all()                     # the router input itself is unchanged
+        assert pf[0]["pos"].tolist() == [0, 1] and pf[0]["tok"].tolist() == [100, 101]
+        no_x = [r for r in iter_records(p, want_x=False) if r["kind"] == "prefill"]
+        assert all("xmix" not in r for r in no_x) and no_x[0]["n_tok"] == 2
+        r = read_trace(p, want_x=False)
+        assert r["records"] == 1 and r["tok"].tolist() == [55]          # the MIXPART records are not decode rows
+
+
+def test_mixpart_truncated_is_dropped_and_old_file_has_no_xmix():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_mixpart(p, truncate_last=True)
+        recs = list(iter_records(p))
+        assert [r["kind"] for r in recs] == ["request", "prefill"], [r["kind"] for r in recs]
+        assert "xmix" not in recs[1] and recs[1]["layer"] == 0          # the prefill record before a cut MIXPART is read, without xmix
+        q = os.path.join(d, "old.bin")
+        write_rtr2(q)
+        assert all("xmix" not in r for r in iter_records(q) if r["kind"] == "prefill")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

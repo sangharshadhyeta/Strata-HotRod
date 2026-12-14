@@ -365,6 +365,10 @@ ROWS = [
     ("STRATA_NO_COPY_ROWS", "Debug: whole-window copy of CPU rows", "toggle", False,
      "Debug only. On: a verify window copies the whole block of CPU-computed expert rows again instead of only the rows the CPU made "
      "(STRATA_NO_COPY_ROWS=1). Off (default): only the CPU's rows cross PCIe.", env_on_off()),
+    ("STRATA_ROUTER_TRACE_MIXPART", "Trace: mixing part of the prompt's MoE input", "toggle", False,
+     "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: each prompt "
+     "layer's record also holds the part of the MoE input that came from the attention or recurrent half's own write (a MIXPART "
+     "record; tools/predictor/trace_reader.py gives it as xmix). Off (default): nothing allocated, saved or launched.", env_on_off()),
     ("STRATA_VEC4_K8", "Debug: K=8 generic combine", "toggle", False,
      "Debug only. On: the K=8 expert combine uses the generic kernel again instead of the vec4 one (STRATA_VEC4_K8=0). "
      "Off (default): the vec4 combine for K=8.", env_on_off(on="0", off="1")),

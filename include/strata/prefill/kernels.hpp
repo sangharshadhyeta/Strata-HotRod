@@ -24,6 +24,10 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int64_t n_e = 2560);
+/// STRATA_ROUTER_TRACE_MIXPART (measurement): the mixing half's share of gr_mix_r's row, bf16: mix16[t, d] = mean_c rs[t, c] w[c, d]
+/// sigmoid(gated[t, c, d]) 2 sigmoid(inj[t, c] / hc) bo[t, d].  bo, inj: the mixing half's output and inject as its write read them.
+void gr_mix_part(const float* bo, const float* inj, const float* rs, const float* w_norm, const float* gated, uint16_t* mix16,
+                 int64_t T, void* stream, int64_t n_e);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its

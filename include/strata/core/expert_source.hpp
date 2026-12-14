@@ -839,6 +839,12 @@ int64_t router_trace_prefill_every();
 void router_trace_request(int64_t n_prompt);
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
                           int64_t k, int64_t n_embd = strata::kernels::cpu::H);
+/// STRATA_ROUTER_TRACE_MIXPART=1 (with the prompt trace; measurement): the mixing half's part of the same tokens' MoE input, as one MIXPART
+/// record (marker 0xFFFC, the prefill header with k 0, then per token pos, tok, u16[n_embd] bf16) written right after the layer's prefill record.
+/// router_trace_mixpart_on() is false otherwise and router_trace_mixpart is a no-op.
+bool router_trace_mixpart_on();
+void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok,
+                          int64_t n_embd = strata::kernels::cpu::H);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);

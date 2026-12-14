@@ -179,6 +179,25 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
+// STRATA_ROUTER_TRACE_MIXPART (measurement only): the mixing half's share of gr_mix_r's row.  gr_write adds bo * 2 sigm(inj / HC) to
+// each stream, and gr_mix_r is linear in the streams for fixed row scales rs and gate g, so with the same rs and g:
+// mixed = share(bo, inj) + the same sum over the streams before that write.  bo and inj are the mixing half's own (saved before its write).
+__global__ void mix_part_kernel(const float* __restrict__ bo, const float* __restrict__ inj, const float* __restrict__ rs,
+                                const float* __restrict__ w, const float* __restrict__ g, uint16_t* __restrict__ mix16,
+                                int64_t T, int n_e) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * n_e) return;
+    const int64_t t = i / n_e, d = i % n_e;
+    float s = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);   // gr_write_kernel's scale, bit for bit
+        const float x = bo[i] * sc * rs[t * HC + c] * w[c * n_e + d];   // gr_mix_r_kernel's factors, with R's term replaced by the write's
+        s = fmaf(x, sigm(g[t * (n_e * HC) + c * n_e + d]), s);
+    }
+    s /= (float) HC;
+    mix16[i] = act16(s);
+}
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
@@ -2927,6 +2946,11 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     gr_mix_r_kernel<<<blocks_for(T * n_e), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                             mixed_h, mixed16_lo, (int) n_e);
     check("gr_mix_r");
+}
+void gr_mix_part(const float* bo, const float* inj, const float* rs, const float* w_norm, const float* gated, uint16_t* mix16,
+                 int64_t T, void* stream, int64_t n_e) {
+    mix_part_kernel<<<blocks_for(T * n_e), 256, 0, (cudaStream_t) stream>>>(bo, inj, rs, w_norm, gated, mix16, T, (int) n_e);
+    check("gr_mix_part");
 }
 // The compiled instances of the fused up projection, as (residual width, hc_lr) pairs: Qwen3.8 and Qwen4-35B-A3B. The
 // tiles divide both shapes (gr_upmix_launch's static_asserts). um_instance: 1 = Qwen3.8, 2 = Qwen4, 0 = no instance.

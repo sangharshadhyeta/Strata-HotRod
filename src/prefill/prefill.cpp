@@ -505,6 +505,9 @@ inline bool pf_qsa_fuse_nr() {
 // normed rows it reads (gr_hc_tok_kernel with INJ), not by a GEMM over them: on a half whose norm runs on its own (the
 // first half of each layer-major visit, or a half the previous write did not norm) by gr_norm_rs_tok; on a token-major
 // half the write that norms it (gr_write_norm_rs_tok, into m.inj_nx, swapped in).  Rounding-level (another sum order).
+// STRATA_ROUTER_TRACE_MIXPART=1 (measurement, with the prompt trace): the mixing half's share of each layer's MoE input is formed beside it
+// (gr_mix_part).  Off: nothing is allocated, saved or launched.
+inline bool mix_part_on() { return strata::core::router_trace_mixpart_on(); }
 inline bool pf_hc_fold() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_FOLD"); return e && e[0] == '1'; }();
     return v;
@@ -1537,6 +1540,9 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
+    float *mix_bo = nullptr, *mix_inj = nullptr;   // MIXPART only: the mixing half's output and inject, saved before its write
+    uint16_t* mix_part16 = nullptr;                 // MIXPART only: the mixing half's share of this layer's MoE input (bf16)
+    bool mix_done = false;                          // MIXPART: this layer's share was formed (false: refused, or not asked)
     bool f16_io = false;   // HIP, STRATA_HIP_PROMPT_F16=1: this stage's 16-bit GEMMs run FP16 in and out (set in init)
     bool xn_f16 = false;   // Turing, BF16 on FP16 tensor cores: xn16 written as the FP16 values the GEMM would convert
     uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
@@ -2177,6 +2183,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (checkpoint_alias_on()) m.R_mprev = m.gated;   // the checkpoint alias: R_mprev lives in the FFN scratch (see checkpoint_alias_on)
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
+    if (mix_part_on()) { m.mix_bo = o.take<float>(T * N, ok); m.mix_inj = o.take<float>(T * HC, ok); m.mix_part16 = o.take<uint16_t>(T * N, ok); }
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
     if (bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
@@ -3038,6 +3045,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     }
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
     f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+    if (mix_part_on()) { f(T * N); f(T * HC); o.take<uint16_t>(T * N, ok); }   // MIXPART: mix_bo, mix_inj, mix_part16 (carve's order)
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
@@ -4587,6 +4595,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
+                if (half == 1) {   // STRATA_ROUTER_TRACE_MIXPART: the mixing half's share of the MoE input just formed (gr_mix_part; see mix_part_on)
+                    m.mix_done = false;
+                    if (m.mix_part16 != nullptr) {
+                        static bool refused_once = false;
+                        const char* why = nullptr;
+                        if (loop_on) why = "the looped core keeps its checkpoints in the gate buffer";
+                        else if (gr_unfused()) why = "STRATA_GR_UNFUSED reads the streams without the row scales";
+                        else if (upmixed && wu == &wu_q8) why = "the Q8_0 up projection is a released scratch view";
+                        if (why != nullptr) {
+                            if (!refused_once) std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_MIXPART: the mixing part is not recorded (%s)\n", why);
+                            refused_once = true;
+                        } else {
+                            // the fused up projection (STRATA_HC_UPMIX) does not write the gate: the same projection as the unfused path, for the share only
+                            if (upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                            gr_mix_part(m.mix_bo, m.mix_inj, m.grs, (const float*) wn->data, m.gated, m.mix_part16, T, m.cs, N);
+                            m.mix_done = true;
+                        }
+                    }
+                }
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
@@ -4934,6 +4961,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int64_t S = (int64_t) sel.size();
                             std::vector<int32_t> rpos((size_t) S), rtok((size_t) S), rids((size_t) (S * K));
                             std::vector<uint16_t> rx((size_t) (S * N));
+                            // MIXPART: the mixing half's share of the same rows, when it was formed for this layer (mix_done); refused: not written
+                            const bool mixpart = m.mix_done && strata::core::router_trace_mixpart_on();
+                            std::vector<uint16_t> rxm(mixpart ? (size_t) (S * N) : 0);
                             cudaStreamSynchronize((cudaStream_t) m.cs);
                             for (int64_t j = 0; j < S; ++j) {
                                 const int64_t t = sel[(size_t) j];
@@ -4941,8 +4971,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 rtok[(size_t) j] = (int32_t) tokens[c0 + t];
                                 cudaMemcpy(rx.data() + j * N, m.mixed_bf + t * N, (size_t) N * 2, cudaMemcpyDeviceToHost);
                                 cudaMemcpy(rids.data() + j * K, m.ids + t * K, (size_t) K * 4, cudaMemcpyDeviceToHost);
+                                if (mixpart) cudaMemcpy(rxm.data() + j * N, m.mix_part16 + t * N, (size_t) N * 2, cudaMemcpyDeviceToHost);
                             }
                             strata::core::router_trace_prefill(l, rpos.data(), rtok.data(), rx.data(), rids.data(), S, K, N);
+                            if (mixpart) strata::core::router_trace_mixpart(l, rpos.data(), rtok.data(), rxm.data(), S, N);
                         }
                     }
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
@@ -6514,6 +6546,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (combine_pend && !cf_tok) {
                     moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr, K, N);
                     combine_pend = false;
+                }
+                if (half == 0 && m.mix_part16 != nullptr) {   // MIXPART: the mixing write's operands, saved before the write (the next half's
+                    // inject takes over m.inj, and the MoE combine m.bo)
+                    cudaMemcpyAsync(m.mix_bo, m.bo, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, m.cs);
+                    cudaMemcpyAsync(m.mix_inj, m.inj, (size_t) T * HC * 4, cudaMemcpyDeviceToDevice, m.cs);
                 }
                 if (wnn && cv_fused) {
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy

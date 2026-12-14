@@ -7126,7 +7126,11 @@ namespace {
 // conversation from its prefill.  Request record (at each Prefill::run): u32 request | u16 0xFFFE | u16 0 | u32 n_prompt.  Prefill record (per MoE
 // layer and prompt chunk, the chunk's sampled tokens: absolute positions divisible by STRATA_ROUTER_TRACE_PREFILL_EVERY, default 4):
 // u32 request | u16 0xFFFD | u16 layer | u16 n_tok | u8 k | u8 0, then per token: i32 pos | i32 token id | u16[H] bf16 router input | i16[k] ids.
-// Decode records keep their layout; tools/predictor/trace_reader.py reads both files.
+// STRATA_ROUTER_TRACE_MIXPART=1 (measurement, with the prompt trace): after a layer's prefill record, one MIXPART record of the same request,
+// layer and tokens: u32 request | u16 0xFFFC | u16 layer | u16 n_tok | u8 0 | u8 0, then per token: i32 pos | i32 token id | u16[H] bf16, the mixing
+// half's part of that router input (the share of the MoE sum that came from the mixing half's own write, see gr_mix_part).
+// Decode records keep their layout; tools/predictor/trace_reader.py reads both files.  A reader that predates MIXPART records does not skip
+// them (they are not in files written without the switch).
 struct RouterTrace {
     std::mutex mu;
     FILE* f = nullptr;
@@ -7306,6 +7310,32 @@ void router_trace_tokens(const int32_t* tokens, int64_t n_tok) {
 }
 
 bool router_trace_prefill_on() { return router_trace_on() && router_trace_prefill_env(); }
+
+bool router_trace_mixpart_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROUTER_TRACE_MIXPART"); return e != nullptr && e[0] == '1'; }();
+    return on && router_trace_prefill_on();
+}
+
+void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok, int64_t n_embd) {
+    if (!router_trace_mixpart_on() || pos == nullptr || tok == nullptr || x_bf16 == nullptr || n_tok < 1 || n_tok > 65535) return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    const uint32_t req = t.request;
+    const uint16_t marker = 0xFFFCu, l16 = (uint16_t) layer, nt = (uint16_t) n_tok;
+    const uint8_t zero = 0;
+    std::fwrite(&req, 4, 1, t.f);
+    std::fwrite(&marker, 2, 1, t.f);
+    std::fwrite(&l16, 2, 1, t.f);
+    std::fwrite(&nt, 2, 1, t.f);
+    std::fwrite(&zero, 1, 1, t.f);
+    std::fwrite(&zero, 1, 1, t.f);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+        std::fwrite(x_bf16 + j * n_embd, 2, (size_t) n_embd, t.f);
+    }
+}
 
 int64_t router_trace_prefill_every() {
     static const int64_t every = [] {
