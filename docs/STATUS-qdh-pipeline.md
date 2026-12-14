@@ -25,6 +25,16 @@ read by the lead from a run's own output; anything not run says so.*
    (The first host panel leg was started before this rule, unlocked: 79 of 144 answered before the main session's
    build stopped the server; kept as `panel/results-host-partial1.json`, rerun under the lock.)
 
+**Family differences the code must handle by shape/metadata (list kept here):**
+| Difference | Seen in | Handled where | Checked |
+| --- | --- | --- | --- |
+| Draft-head (MTP) block counted in block_count (35B: 41 = 40 + 1 nextn) | GGUF metadata | `geometry_from_gguf` (family_layout.hpp:81), subfit_fit read_shape, fit tools: block_count - nextn_predict_layers | read |
+| Width / experts / top-k / expert FFN width | GGUF metadata | all QDH tools and the row read them | read |
+| Router tensor stored F32 (no ggml to_float) | both GGUFs | row v2 fix 1b69aa820 (copy for F32) | first gate run refused it; fix built in run 2 |
+| Pack line format: shard column present (v4) or absent (v3, offsets into the --native shard) | 35B pack v3, QFN pack v4 | row v2 fix 1486007d0 (`donor_native`), row_ref.py | parse-only check by agent |
+| Hyper-connection inject weights fused into the down tensor (40-layer model: 260 rows) vs separate `hc_ffn_inject` (48-layer model) | weights analysis (coordinator) | being verified by a reading agent | open |
+| Residual streams (4 in both) | GGUF tensors | the row works on one layer's MoE input/output, not on the streams | read |
+
 ## 1. Plan and order
 
 | # | Stage (METHOD "works" table) | Branch / worktree | Order |
@@ -106,6 +116,26 @@ Decisions taken by the lead (reasons):
   qdh_row_apply.cu, verify.cpp, prefill.cpp, subfit_fit.cpp; binaries in /mnt/nvme/strata-data/qdh/bin-stage/build-cuda
   (strings check: the new switches are in it). Serving restored, health ok. **subfit_fit compiles.**
 - Queued 22:30: row_gate -> record -> host panel leg.
+- **row_gate run 1 (22:26-22:38, gate/row_gate_run1/):**
+  - fixed mode opened on the decode path at weight 0 ("decode row on layer 0 (weight 0.000, 4 rows per window,
+    device memory 29.6 MB)") and at weight 1 (30.1 MB). At weight 1 on layer 0 with the input-fitted map the 32-token
+    answer was garbage ("zezestysty..."): degeneration, expected of a wrong map at full weight, not yet separated from
+    a kernel fault (the dump check could not run, below).
+  - router mode refused on every arm (F32 router, no to_float); QFN-as-host refused (35B pack line has no shard
+    column); row_ref could not parse the QFN pack header; the decode dump was never written (its write sat in the
+    stand-in learner's report, which this config never calls). All four fixed on qdh-row2 (1b69aa820..29aeaf19d),
+    lead-reviewed (unset path: one `fputs("")` at the request end, the dump poll behind the row pointer).
+  - raw scores (quant_quality, teacher-forced): the regime was not repeatable - unset vs unset top-1 91.9%, KL 0.066,
+    logp(target) different at 4993 of 4995 positions; weight 0 vs unset 90.9% / 0.076, inside that noise. So
+    "weight 0 = identical" was NOT shown. Main suspect: `layer-live.bin` (the live layer thresholds) is loaded and saved
+    in the learned folder across runs, so the second run starts from the first's state (side finding: the quant
+    runs on the serving config wrote test data into that learned file). Run 2 uses an exact regime (stand-ins, mask,
+    learners, layer-live, tuner off) and a bit-check per position.
+  - speed with the row refused (= the stage binary as host alone), 16 mid-length panel items: mean 102.2 tok/s,
+    median 103.5, no errors.
+- subfit_fit test needs `STRATA_FRAGILE_RECHECK=1` for probe (tag 2) samples (verify.cpp:3951: the learner buffers are
+  only taken with fragile_on) - METHOD W8's "probes need no re-check" is wrong; learned folders snapshotted and
+  restored by the script.
 
 ## 3. Merges
 
