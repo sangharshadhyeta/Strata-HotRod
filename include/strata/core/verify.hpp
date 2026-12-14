@@ -436,6 +436,9 @@ public:
     void mask_learn_settle(bool exact_ok, int32_t exact_top1);
     void mask_learn_window(int T, int kept, bool cut);
     std::string standin_learn_report();
+    /// QDH M5 (STRATA_QDH_ROW on the window path): the request's counter line, "" when the decode row is off.  Called at the request's end
+    /// whatever the stand-in learner's state (the line and the dump file do not depend on it).
+    std::string qdh_row_report();
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
     /// per layer, experts ranked by use x best err / (decayed demand misses + 1); the top decile gets factor 4 (kept), the bottom decile 0.25

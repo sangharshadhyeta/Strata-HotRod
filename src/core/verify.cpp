@@ -3344,6 +3344,10 @@ std::string Verifier::subfit_learn_report() {
     return std::string(buf) + b2;
 }
 
+// QDH M5: the donor row's counter line for the request (rows applied / seen, and in router mode the picks and misses), "" when the row is
+// off.  Its own function, not part of the stand-in line: the row runs without the stand-in learner.
+std::string Verifier::qdh_row_report() { return g_qdh_dec ? g_qdh_dec->report() : std::string(); }
+
 std::string Verifier::standin_learn_report() {
     if (lrn_st_ == nullptr) return "";
     StandinLearnState& st = *lrn_st_;
@@ -3374,7 +3378,6 @@ std::string Verifier::standin_learn_report() {
         st.probe_none = 0;
         st.probe_recs = 0;
     }
-    if (g_qdh_dec) out += g_qdh_dec->report();   // QDH M5: the donor row's rows applied / seen this request (between windows)
     if (st.bal_on) {
         int kept = 0, soft = 0;
         for (const int8_t s : st.bal_state) {
@@ -7719,6 +7722,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     // QDH phase 2, M5: the donor row's device state, allocated here (host code, before any window of this call is captured)
     qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
+    if (g_qdh_dec) g_qdh_dec->poll_dump();   // QDH M5: the dump slots taken by the last window (between windows: the last window has ended)
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -10409,6 +10413,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());   // QDH M5 (host, before capture)
+    if (g_qdh_dec) g_qdh_dec->poll_dump();   // QDH M5: the dump slots taken by the last window
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;

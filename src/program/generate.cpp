@@ -20492,6 +20492,7 @@ int main(int argc, char** argv) {
                 std::string lm;
                 if (!strata::core::mask_learn_save(mask_learn_file, lm)) std::fprintf(stderr, "strata serve: mask learn: cannot save %s (%s)\n", mask_learn_file.c_str(), lm.c_str());
             }
+            std::fputs(ver.qdh_row_report().c_str(), stderr);   // QDH M5 (STRATA_QDH_ROW): the donor row's counters; "" when off
             if (ver.standin_learn_active()) {   // STRATA_STANDIN_LEARN: the pairs are saved, and the request's stats line
                 std::string lm;
                 if (!standin_learn_file.empty() && !ver.standin_learn_save(standin_learn_file, lm))
