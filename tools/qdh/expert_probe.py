@@ -33,6 +33,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -48,15 +49,18 @@ def router_of(deq, layer: int, hidden: int) -> np.ndarray:
     return np.ascontiguousarray(W, dtype=np.float32)
 
 
-def top_picks(W: np.ndarray, x: np.ndarray, n: int) -> np.ndarray:
-    """[N, n] the n experts with the largest router logits on rows x (softmax order = logit order)."""
+def top_picks(W: np.ndarray, x: np.ndarray, n: int, bias: np.ndarray = None) -> np.ndarray:
+    """[N, n] the n experts with the largest router logits on rows x (softmax order = logit order).  bias: the model's expert
+    selection bias (exp_probs_b) when it has one: the selection adds it, the weights do not (routed_out)."""
     lg = x @ W.T
+    if bias is not None:
+        lg = lg + bias[None, :]
     return np.argsort(-lg, axis=1, kind="stable")[:, :n].astype(np.int64)
 
 
-def pick_match(recorded: np.ndarray, W: np.ndarray, x: np.ndarray) -> float:
+def pick_match(recorded: np.ndarray, W: np.ndarray, x: np.ndarray, bias: np.ndarray = None) -> float:
     """Share of rows where the recorded picks (all k) are exactly the router's top-k on x (id equality)."""
-    top = top_picks(W, x, recorded.shape[1])
+    top = top_picks(W, x, recorded.shape[1], bias)
     return float(np.mean(np.all(np.sort(top, 1) == np.sort(recorded, 1), axis=1)))
 
 
@@ -221,6 +225,283 @@ def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_
     return out_json
 
 
+
+# ---------------------------------------------------------------- step M2b: the return map fitted on the EXPERT outputs
+def gate_of(info: dict) -> dict:
+    """The routing rule of a model as lt.moe_routed takes it (from align.model_info)."""
+    return {"func": info["gating"], "norm": info["norm_w"], "scale": info["scale"]}
+
+
+def routed_out(deq, layer: int, X: np.ndarray, IDS, W: np.ndarray, gate: dict, n: int = None, bias: np.ndarray = None):
+    """The routed MoE output of rows X (float32 [m, H]), no shared expert.  n None: the recorded picks IDS (the host side).  n set:
+    the router's own top-n on X (the donor side; its selection bias applies to the picks only).  Weights from the model's gating
+    rule over the picks (lt.moe_routed, one expert dequantised at a time).  Returns float32 numpy [m, H]."""
+    ids = IDS if n is None else top_picks(W, X, n, bias)
+    out, _ = lt.moe_routed(deq, layer, X, np.asarray(ids, np.int64), W, mix=True, gate=gate)
+    return out.numpy().astype(np.float32)
+
+
+def metrics_rows(H: np.ndarray, P: np.ndarray) -> dict:
+    """Held-out metrics of predictions P against targets H (rows): R2 pooled about the target mean, mean row cosine, and the pooled
+    relative error ||H - P|| / ||H||."""
+    sse = float(((H - P) ** 2).sum())
+    sst = float(((H - H.mean(0)) ** 2).sum())
+    num = (H * P).sum(1)
+    den = np.linalg.norm(H, axis=1) * np.linalg.norm(P, axis=1) + 1e-12
+    return {"r2": 1.0 - sse / sst if sst > 0 else float("nan"), "cos": float((num / den).mean()),
+            "rel_err": float(np.sqrt(sse / max(float((H ** 2).sum()), 1e-300)))}
+
+
+def fit_return_maps(rep: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, codes: np.ndarray, pairs: list, n: int, rank: int,
+                    out: str, chunk: int, deqA, deqB, routerA, routerB, biasA, biasB, gA: dict, gB: dict) -> dict:
+    """The return map of each pair, streamed in blocks of `chunk` tokens (the expert closures and routers are given: the GGUF entry
+    point return_map builds them, the selftest gives synthetic ones).
+      h  = host routed output at a (recorded picks, host gating and experts), stored in a memory-mapped scratch file
+      y  = donor top-n mixture at b on the donor's own recorded input (donor router, gating and experts), likewise
+      fit (align.stream_fit on the statistics of y -> h, held out by request): the bwd map, written as bwd_W [donor width, host
+           width], bwd_in_mean [donor width], bwd_out_mean [host width] (float32) and bwd_U / bwd_V for `rank` when given
+      end to end: q = fwd(x_host) with the pair's fwd map (align report), the donor's top-n experts on q, b = bwd(y_q), against h on
+           the held-out requests; the nulls: zero vector, mean vector (the train mean of h), and the same b against another row's h."""
+    t0 = time.time()
+    ha, hb = rep["a"]["H"], rep["b"]["H"]
+    N = len(codes)
+    results = []
+    for pr in pairs:
+        a, b = pr["a_layer"], pr["b_layer"]
+        WrA, WrB = routerA(a), routerB(b)
+        biA, biB = biasA(a), biasB(b)
+        scratch = os.path.join(out, "scratch_a%02d_b%02d_n%d" % (a, b, n))
+        os.makedirs(scratch, exist_ok=True)
+        Hm = np.lib.format.open_memmap(os.path.join(scratch, "h.npy"), mode="w+", dtype=np.float32, shape=(N, ha))
+        Ym = np.lib.format.open_memmap(os.path.join(scratch, "y.npy"), mode="w+", dtype=np.float32, shape=(N, hb))
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            XA = align.bf16_to_f32(align.gather(recA, a, idxA[a][s:e], "x"))
+            IDA = align.gather(recA, a, idxA[a][s:e], "ids").astype(np.int64)
+            Hm[s:e] = routed_out(deqA, a, XA, IDA, WrA, gA)
+            XB = align.bf16_to_f32(align.gather(recB, b, idxB[b][s:e], "x"))
+            Ym[s:e] = routed_out(deqB, b, XB, None, WrB, gB, n=n, bias=biB)
+        Hm.flush()
+        Ym.flush()
+        print("pair host L%d <-> donor L%d: host output and donor top-%d output written (%.0fs)" % (a, b, n, time.time() - t0), flush=True)
+        fit = align.stream_fit(lambda s, e: np.asarray(Ym[s:e]), lambda s, e: np.asarray(Hm[s:e]), codes, hb, ha, chunk=chunk,
+                               factor_ranks=(rank,) if rank else ())
+        rd = os.path.join(out, "ret", "a%02d_b%02d_n%d" % (a, b, n))
+        os.makedirs(rd, exist_ok=True)
+        arrays = {"bwd_W": fit["fwd_W"], "bwd_in_mean": fit["mx"], "bwd_out_mean": fit["my"]}
+        if rank:
+            fac = fit["fwd_factors"][int(rank)]
+            arrays["bwd_U"], arrays["bwd_V"] = fac["U"], fac["V"]
+        for nm, arr in arrays.items():
+            np.save(os.path.join(rd, nm + ".npy"), np.asarray(arr, np.float32))
+        fwdW = np.load(pr["files"]["fwd_W"]).astype(np.float64)
+        fwdIn = np.load(pr["files"]["fwd_in_mean"]).astype(np.float64)
+        fwdOut = np.load(pr["files"]["fwd_out_mean"]).astype(np.float64)
+        Wb = arrays["bwd_W"].astype(np.float64)
+        bin_, bout = arrays["bwd_in_mean"].astype(np.float64), arrays["bwd_out_mean"].astype(np.float64)
+        Bm = np.lib.format.open_memmap(os.path.join(scratch, "b.npy"), mode="w+", dtype=np.float32, shape=(N, ha))
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            sel = np.flatnonzero(codes[s:e] == align.TE)
+            if sel.size == 0:
+                continue
+            XA = align.bf16_to_f32(align.gather(recA, a, idxA[a][s:e][sel], "x")).astype(np.float64)
+            q = ((XA - fwdIn) @ fwdW + fwdOut).astype(np.float32)
+            yq = routed_out(deqB, b, q, None, WrB, gB, n=n, bias=biB)
+            Bm[s + sel] = ((yq.astype(np.float64) - bin_) @ Wb + bout).astype(np.float32)
+        Bm.flush()
+        te_idx = np.flatnonzero(codes == align.TE)
+        H_te = np.asarray(Hm[te_idx]).astype(np.float64)
+        B_te = np.asarray(Bm[te_idx]).astype(np.float64)
+        e2e = metrics_rows(H_te, B_te)
+        e2e["null_zero"] = metrics_rows(H_te, np.zeros_like(H_te))
+        e2e["null_mean"] = metrics_rows(H_te, np.broadcast_to(bout, H_te.shape))
+        perm = np.random.default_rng(a * 1000 + b).permutation(len(te_idx))
+        e2e["null_shuffled"] = metrics_rows(H_te[perm], B_te)
+        fit_out = {k: fit["fwd"][k] for k in ("rank", "lambda", "val_r2", "test_r2", "test_cos", "test_rel_err", "null_test_r2")}
+        results.append({"a_layer": a, "b_layer": b, "n": n, "rows_test": int(len(te_idx)), "fit": fit_out, "end_to_end": e2e,
+                        "files": rd})
+        print("  L%02d<-L%02d n=%d fit y->h (held out): rank %d R2 %.3f cos %.3f relerr %.3f (train-mean null R2 %.3f)" % (
+            a, b, n, fit_out["rank"], fit_out["test_r2"], fit_out["test_cos"], fit_out["test_rel_err"], fit_out["null_test_r2"]),
+            flush=True)
+        print("        end to end (fwd -> donor top-%d -> bwd, vs host): R2 %.3f cos %.3f relerr %.3f | nulls R2 zero %.3f mean %.3f "
+              "shuffled %.3f" % (n, e2e["r2"], e2e["cos"], e2e["rel_err"], e2e["null_zero"]["r2"], e2e["null_mean"]["r2"],
+                                 e2e["null_shuffled"]["r2"]), flush=True)
+        for fn in ("h.npy", "y.npy", "b.npy"):
+            try:
+                os.remove(os.path.join(scratch, fn))
+            except OSError:
+                pass
+        try:
+            os.rmdir(scratch)
+        except OSError:
+            pass
+    return {"n": n, "rank": rank, "pairs": results, "seconds": round(time.time() - t0, 1)}
+
+
+def return_map(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, pairs: list, n: int, rank: int, out: str,
+               stride: int = 1, chunk: int = align.CHUNK) -> dict:
+    """The GGUF entry point of fit_return_maps: widths, gating, expert selection bias and the routers come from the files (align.
+    model_info, the GGUF tensors); the pairs are the report's pair records (their fwd maps are the end-to-end input map)."""
+    with open(report_path) as f:
+        rep = json.load(f)
+    os.makedirs(out, exist_ok=True)
+    ha, hb = rep["a"]["H"], rep["b"]["H"]
+    recA, recB = align.read_rtr2(a_rtr2, ha), align.read_rtr2(b_rtr2, hb)
+    m, idxA, idxB, common = align.pair_recordings(recA, recB)
+    if stride > 1:
+        sub = np.arange(0, len(common), stride)
+        common = common[sub]
+        idxA = {l: v[sub] for l, v in idxA.items()}
+        idxB = {l: v[sub] for l, v in idxB.items()}
+    keyA = common // align.KEY
+    codes = np.full(len(common), -1, np.int8)
+    for code, key in ((align.TR, "train"), (align.VA, "val"), (align.TE, "test")):
+        codes[np.isin(keyA, rep["splits"][key])] = code
+    tensA, tensB = lt.tensor_table(a_gguf), lt.tensor_table(b_gguf)
+    infoA, infoB = align.model_info(a_gguf), align.model_info(b_gguf)
+    if infoA["n_embd"] != ha or infoB["n_embd"] != hb:
+        raise SystemExit("width mismatch: report %d/%d, GGUF %d/%d" % (ha, hb, infoA["n_embd"], infoB["n_embd"]))
+    gA, gB = gate_of(infoA), gate_of(infoB)
+    deqA, deqB = lt.make_deq(tensA), lt.make_deq(tensB)
+    print("host gating %s (norm %s, scale %g; from metadata: %s), donor gating %s (norm %s, scale %g; from metadata: %s); "
+          "selection bias host %s, donor %s" % (
+              gA["func"], gA["norm"], gA["scale"], infoA["source"].get("expert_gating_func") == "metadata", gB["func"], gB["norm"],
+              gB["scale"], infoB["source"].get("expert_gating_func") == "metadata", infoA["expert_bias"], infoB["expert_bias"]),
+          flush=True)
+    print("rows %d: train %d, val %d, test %d; shared expert host %s donor %s (excluded: the routed part only)" % (
+        len(common), (codes == align.TR).sum(), (codes == align.VA).sum(), (codes == align.TE).sum(),
+        infoA["shared_expert"], infoB["shared_expert"]), flush=True)
+
+    def bias_fn(tens, deq):
+        def f(l):
+            names = [k for k in tens if k.startswith("blk.%d.exp_probs_b" % l)]
+            return np.asarray(deq(names[0]), np.float32).reshape(-1) if names else None
+        return f
+    out_json = fit_return_maps(rep, recA, recB, idxA, idxB, codes, pairs, n, rank, out, chunk, deqA, deqB,
+                               lambda l: router_of(deqA, l, ha), lambda l: router_of(deqB, l, hb),
+                               bias_fn(tensA, deqA), bias_fn(tensB, deqB), gA, gB)
+    out_json.update({"report": report_path, "stride": stride})
+    with open(os.path.join(out, "return_map.json"), "w") as f:
+        json.dump(out_json, f, indent=1)
+    return out_json
+
+
+def selftest_return_map(out: str) -> bool:
+    """The return map on synthetic recordings and expert closures (no GGUF): the gating rule of moe_routed against a per-token loop
+    (softmax and sigmoid, normalised or not, scaled), the streamed fit equal to the in-memory fit_rr on the same rows, the end-to-end
+    metrics equal to an in-memory computation, and the written files with the row-spec shapes."""
+    os.makedirs(out, exist_ok=True)
+    rng = np.random.default_rng(11)
+    ok = True
+    # --- gating arithmetic against a per-token loop
+    E, H, F, N, K = 6, 12, 5, 9, 3
+    G = {e: rng.standard_normal((F, H)).astype(np.float32) * 0.3 for e in range(E)}
+    U = {e: rng.standard_normal((F, H)).astype(np.float32) * 0.3 for e in range(E)}
+    D = {e: rng.standard_normal((H, F)).astype(np.float32) * 0.3 for e in range(E)}
+    Wr = rng.standard_normal((E, H)).astype(np.float32)
+
+    def deq(name, e=None):
+        return {"ffn_gate_exps": G, "ffn_up_exps": U, "ffn_down_exps": D}[name.split(".")[-2]][e]
+    x = rng.standard_normal((N, H)).astype(np.float32)
+    ids = top_picks(Wr, x, K)
+    for gate in ({"func": "softmax", "norm": True, "scale": 1.0}, {"func": "softmax", "norm": False, "scale": 2.0},
+                 {"func": "sigmoid", "norm": True, "scale": 1.0}, {"func": "sigmoid", "norm": False, "scale": 0.5}):
+        mix, _ = lt.moe_routed(deq, 0, x, ids, Wr, mix=True, gate=gate)
+        ref = np.zeros((N, H), np.float32)
+        for i in range(N):
+            lg = Wr @ x[i]
+            p_all = 1.0 / (1.0 + np.exp(-lg)) if gate["func"] == "sigmoid" else np.exp(lg - lg.max()) / np.exp(lg - lg.max()).sum()
+            p = p_all[ids[i]]
+            if gate["norm"]:
+                p = p / p.sum()
+            p = p * gate["scale"]
+            for k in range(K):
+                e = ids[i, k]
+                h = G[e] @ x[i]
+                h = h / (1 + np.exp(-h)) * (U[e] @ x[i])
+                ref[i] += p[k] * (D[e] @ h)
+        good = bool(np.allclose(mix.numpy(), ref, atol=1e-4))
+        print("RETURN-MAP gating %s norm %s scale %g matches the per-token loop: %s" % (gate["func"], gate["norm"], gate["scale"], good))
+        ok &= good
+    base = lt.moe_routed(deq, 0, x, ids, Wr, mix=True)[0].numpy()
+    same = bool(np.allclose(base, lt.moe_routed(deq, 0, x, ids, Wr, mix=True, gate={"func": "softmax", "norm": True, "scale": 1.0})[0].numpy(), atol=1e-5))
+    print("RETURN-MAP gate None equals softmax over the picks (normalised, scale 1): %s" % same)
+    ok &= same
+    # --- the return map on recordings (synthetic widths, experts and routers)
+    Ha, Hb, ka, kb = 12, 16, 2, 3
+    n_seq, T, E2, F2 = 10, 30, 6, 5
+    seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
+    pa, pb = os.path.join(out, "rm_host.rtr2"), os.path.join(out, "rm_donor.rtr2")
+    align.write_rtr2(pa, seqs, {0: rng.standard_normal((n_seq, T, Ha)).astype(np.float32)}, Ha, ka, list(range(1, n_seq + 1)), rng,
+                     experts=E2)
+    align.write_rtr2(pb, seqs, {0: rng.standard_normal((n_seq, T, Hb)).astype(np.float32)}, Hb, kb, [100 + i for i in range(n_seq)], rng,
+                     experts=E2)
+    recA, recB = align.read_rtr2(pa, Ha), align.read_rtr2(pb, Hb)
+    m, idxA, idxB, common = align.pair_recordings(recA, recB)
+    keyA = common // align.KEY
+    tr_r, va_r, te_r = align.split_requests(sorted(set(keyA.tolist())), 0.25, 0.2)
+    codes = np.full(len(common), -1, np.int8)
+    for code, rs in ((align.TR, tr_r), (align.VA, va_r), (align.TE, te_r)):
+        codes[np.isin(keyA, list(rs))] = code
+    ex = {}
+    for nm, (ww, hh) in {"A": (Ha, Ha), "B": (Hb, Hb)}.items():
+        ex[nm] = ({e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+                  {e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+                  {e: rng.standard_normal((hh, F2)).astype(np.float32) * 0.3 for e in range(E2)})
+    WrA = rng.standard_normal((E2, Ha)).astype(np.float32)
+    WrB = rng.standard_normal((E2, Hb)).astype(np.float32)
+
+    def closure(t):
+        return lambda name, e=None: {"ffn_gate_exps": t[0], "ffn_up_exps": t[1], "ffn_down_exps": t[2]}[name.split(".")[-2]][e]
+    deqA, deqB = closure(ex["A"]), closure(ex["B"])
+    gate = {"func": "softmax", "norm": True, "scale": 1.0}
+    fdir = os.path.join(out, "rm_maps")
+    os.makedirs(fdir, exist_ok=True)
+    files = {}
+    fwd = {"fwd_W": (rng.standard_normal((Ha, Hb)) / np.sqrt(Ha)).astype(np.float32),
+           "fwd_in_mean": np.zeros(Ha, np.float32), "fwd_out_mean": np.zeros(Hb, np.float32)}
+    for k_, v_ in fwd.items():
+        files[k_] = os.path.join(fdir, k_ + ".npy")
+        np.save(files[k_], v_)
+    rep = {"a": {"H": Ha}, "b": {"H": Hb}, "splits": {"train": sorted(int(r) for r in tr_r), "val": sorted(int(r) for r in va_r),
+                                                    "test": sorted(int(r) for r in te_r)}}
+    pairs = [{"a_layer": 0, "b_layer": 0, "files": files}]
+    res = fit_return_maps(rep, recA, recB, idxA, idxB, codes, pairs, n=2, rank=3, out=os.path.join(out, "rm_out"), chunk=7,
+                          deqA=deqA, deqB=deqB, routerA=lambda l: WrA, routerB=lambda l: WrB, biasA=lambda l: None,
+                          biasB=lambda l: None, gA=gate, gB=gate)
+    pr = res["pairs"][0]
+    # in memory, the same quantities
+    XA_all = align.bf16_to_f32(align.gather(recA, 0, idxA[0], "x"))
+    IDA_all = align.gather(recA, 0, idxA[0], "ids").astype(np.int64)
+    XB_all = align.bf16_to_f32(align.gather(recB, 0, idxB[0], "x"))
+    H_all = routed_out(deqA, 0, XA_all, IDA_all, WrA, gate)
+    Y_all = routed_out(deqB, 0, XB_all, None, WrB, gate, n=2)
+    trm, vam, tem = codes == align.TR, codes == align.VA, codes == align.TE
+    mem, Wm, _, _ = align.fit_rr(Y_all[trm], H_all[trm], Y_all[vam], H_all[vam], Y_all[tem], H_all[tem])
+    fit = pr["fit"]
+    ok_fit = fit["rank"] == mem["rank"] and abs(fit["test_r2"] - mem["test_r2"]) < 1e-5
+    print("RETURN-MAP fit y -> h: streamed rank %d test R2 %.6f | in-memory fit_rr rank %d test R2 %.6f" % (
+        fit["rank"], fit["test_r2"], mem["rank"], mem["test_r2"]))
+    q = ((XA_all - fwd["fwd_in_mean"]) @ fwd["fwd_W"] + fwd["fwd_out_mean"]).astype(np.float32)
+    yq = routed_out(deqB, 0, q, None, WrB, gate, n=2)
+    Wb = np.load(os.path.join(pr["files"], "bwd_W.npy")).astype(np.float64)
+    bin_ = np.load(os.path.join(pr["files"], "bwd_in_mean.npy")).astype(np.float64)
+    bout = np.load(os.path.join(pr["files"], "bwd_out_mean.npy")).astype(np.float64)
+    Bq = (yq.astype(np.float64) - bin_) @ Wb + bout
+    e2e_mem = metrics_rows(H_all[tem].astype(np.float64), Bq[tem])
+    ok_e2e = abs(e2e_mem["r2"] - pr["end_to_end"]["r2"]) < 1e-5 and abs(e2e_mem["cos"] - pr["end_to_end"]["cos"]) < 1e-5
+    print("RETURN-MAP end to end R2: streamed %.6f, in memory %.6f; cos %.6f / %.6f" % (
+        pr["end_to_end"]["r2"], e2e_mem["r2"], pr["end_to_end"]["cos"], e2e_mem["cos"]))
+    shapes = (Wb.shape == (Hb, Ha) and bin_.shape == (Hb,) and bout.shape == (Ha,)
+              and np.load(os.path.join(pr["files"], "bwd_U.npy")).shape == (Hb, 3)
+              and np.load(os.path.join(pr["files"], "bwd_V.npy")).shape == (3, Ha))
+    print("RETURN-MAP row-spec shapes (bwd_W [donor, host], in_mean [donor], out_mean [host], U/V rank 3): %s" % shapes)
+    ok &= ok_fit and ok_e2e and shapes
+    print("RETURN-MAP SELFTEST", "PASS" if ok else "FAIL")
+    return ok
+
+
 def selftest(out: str) -> int:
     """Synthetic experts (no GGUF): checks the routed arithmetic against a per-token loop, the drop rule, the top-n picks and a
     planted map fit through align.fit_rr."""
@@ -266,12 +547,46 @@ def selftest(out: str) -> int:
     fit = align.fit_rr(Yq[:6000], Hh[:6000], Yq[6000:7000], Hh[6000:7000], Yq[7000:], Hh[7000:])[0]
     ok4 = fit["test_r2"] > 0.97
     print("SELFTEST planted map refit: test R2 %.4f (rank %d)" % (fit["test_r2"], fit["rank"]))
-    good = ok1 and ok2 and ok3 and ok4
+    ok5 = selftest_return_map(os.path.join(out, "return_map"))
+    good = ok1 and ok2 and ok3 and ok4 and ok5
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
 
+def cmd_return_map(argv) -> int:
+    ap = argparse.ArgumentParser(prog="expert_probe.py return-map", description=return_map.__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--report", required=True, help="align.py report.json (the pairs and their fwd maps)")
+    ap.add_argument("--a-rtr2", required=True, help="the host's RTR2 recording")
+    ap.add_argument("--a-gguf", required=True, help="glob of the host's GGUF files")
+    ap.add_argument("--b-rtr2", required=True, help="the donor's RTR2 recording")
+    ap.add_argument("--b-gguf", required=True, help="glob of the donor's GGUF files")
+    ap.add_argument("--pairs", type=int, default=1, help="the report's best N pairs (ignored with --a-layer / --b-layer)")
+    ap.add_argument("--a-layer", type=int, default=None, help="host layer of one pair (with --b-layer)")
+    ap.add_argument("--b-layer", type=int, default=None, help="donor layer of one pair")
+    ap.add_argument("--n", type=int, default=4, help="donor experts per token (its router's top-n on the donor input)")
+    ap.add_argument("--rank", type=int, default=0, help="also write bwd_U / bwd_V at this rank (0: none)")
+    ap.add_argument("--stride", type=int, default=1, help="keep every n-th paired token (memory)")
+    ap.add_argument("--chunk", type=int, default=align.CHUNK, help="tokens per block (memory)")
+    ap.add_argument("--out", default="/mnt/nvme/strata-data/qdh/return_map")
+    args = ap.parse_args(argv)
+    with open(args.report) as f:
+        rep = json.load(f)
+    if args.a_layer is not None or args.b_layer is not None:
+        sel = [p for p in rep["pairs"] if p["a_layer"] == args.a_layer and p["b_layer"] == args.b_layer]
+        if not sel:
+            raise SystemExit("no pair host L%s <-> donor L%s in the report" % (args.a_layer, args.b_layer))
+    else:
+        sel = rep["pairs"][:args.pairs]
+    return_map(args.report, args.a_rtr2, args.a_gguf, args.b_rtr2, args.b_gguf, sel, args.n, args.rank, args.out, args.stride,
+               args.chunk)
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "return-map":
+        return cmd_return_map(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--report", help="align.py report.json")
     ap.add_argument("--a-rtr2", help="the host's RTR2 recording")

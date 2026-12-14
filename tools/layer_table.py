@@ -113,18 +113,31 @@ def _silu(z):
     return z / (1 + torch.exp(-z))
 
 
-def moe_routed(deq, layer, x, ids, W, mix=False, keep=None):
+def moe_routed(deq, layer, x, ids, W, mix=False, keep=None, gate=None):
     """The routed MoE output of the picks, as measure() computes it (shared by the expert probe: one implementation).
     x [N, H] float32 MoE inputs, ids [N, k] the picked experts, W [E, H] the router matrix.  Router weights: softmax over the
     picked router logits (the same as softmax over all experts and renormalising over the picks).
     mix=False: returns (Y [N, k, H] torch: each pick's expert output, unweighted; w [N, k] float32 numpy); the routed output is
     (Y * w[:, :, None]).sum(1).  mix=True: returns (out [N, H] torch: the weighted sum, without holding Y; w).  keep: optional
-    [N, k] bool, picks with keep False contribute nothing and their weights are NOT renormalised (drop-a-pick baselines)."""
+    [N, k] bool, picks with keep False contribute nothing and their weights are NOT renormalised (drop-a-pick baselines).
+    gate: None (softmax over the picks, the arithmetic of the probes) or the model's gating dict {"func": "softmax"|"sigmoid",
+    "norm": bool, "scale": float} from align.model_info: the weights are then that rule's, over the picks."""
     import numpy as np, torch
     lg = x @ W.T
     sel = np.take_along_axis(lg, ids, axis=1)
-    w = np.exp(sel - sel.max(1, keepdims=True))
-    w /= w.sum(1, keepdims=True)
+    if gate is None:
+        w = np.exp(sel - sel.max(1, keepdims=True))
+        w /= w.sum(1, keepdims=True)
+    else:   # the model's own gating (align.model_info): softmax or sigmoid of the router logits, renormalised over the picks if norm
+        if gate["func"] == "sigmoid":
+            p = 1.0 / (1.0 + np.exp(-sel))
+        else:
+            full = np.exp(lg - lg.max(1, keepdims=True))
+            full /= full.sum(1, keepdims=True)
+            p = np.take_along_axis(full, ids, axis=1)
+        if gate["norm"]:
+            p = p / p.sum(1, keepdims=True)
+        w = p * float(gate["scale"])
     if keep is not None:
         w = w * keep
     Xt = torch.from_numpy(x)

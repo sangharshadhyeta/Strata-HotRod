@@ -1017,7 +1017,8 @@ def cmd_decode_vs_prompt(args) -> int:
 
 
 # ---------------------------------------------------------------- synthetic test
-def write_rtr2(path: str, seqs: list, layers: dict, H: int, k: int, req_ids: list, rng, decode_noise: bool = False):
+def write_rtr2(path: str, seqs: list, layers: dict, H: int, k: int, req_ids: list, rng, decode_noise: bool = False,
+               experts: int = 64):
     """Writes an RTR2 file: for each request (in the order given) a request record, then per layer a prefill record with every
     token of the request.  `layers` maps layer -> (n_seq x T x H) float array of MoE inputs; `seqs` the token ids."""
     n_seq, T = len(seqs), len(seqs[0])
@@ -1037,7 +1038,7 @@ def write_rtr2(path: str, seqs: list, layers: dict, H: int, k: int, req_ids: lis
                 f.write(ids.astype("<i2").tobytes())
             for layer in sorted(layers):
                 X = layers[layer][s]                  # [T, H] float32
-                ids = rng.integers(0, 64, size=(T, k)).astype(np.int16)
+                ids = rng.integers(0, experts, size=(T, k)).astype(np.int16)
                 dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (k,))])
                 rows = np.zeros(T, dtype=dt)
                 rows["pos"] = np.arange(T, dtype=np.int32)
