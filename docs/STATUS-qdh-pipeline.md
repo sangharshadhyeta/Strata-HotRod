@@ -32,7 +32,8 @@ read by the lead from a run's own output; anything not run says so.*
 | Width / experts / top-k / expert FFN width | GGUF metadata | all QDH tools and the row read them | read |
 | Router tensor stored F32 (no ggml to_float) | both GGUFs | row v2 fix 1b69aa820 (copy for F32) | first gate run refused it; fix built in run 2 |
 | Pack line format: shard column present (v4) or absent (v3, offsets into the --native shard) | 35B pack v3, QFN pack v4 | row v2 fix 1486007d0 (`donor_native`), row_ref.py | parse-only check by agent |
-| Hyper-connection inject weights fused into the down tensor (40-layer model: 260 rows) vs separate `hc_ffn_inject` (48-layer model) | weights analysis (coordinator) | being verified by a reading agent | open |
+| Hyper-connection inject weights fused into the down tensor (40-layer model: `hc_*_down_inject` [4*n_embd, 260] Q8_0 = 256 rank + 4 inject rows) vs separate `hc_*_down` [., 320] + `hc_*_inject` [., 4] F32 (48-layer model) | both GGUFs (agent read the tensor tables) | only the packer sees the fused name: `tools/iq_pack.py:370-449` splits by tensor NAME with row counts from `hyper_connection.low_rank/count` and checks the split partitions the rows; the engine reads only the packed names, shapes from geometry, checked in `layout.cpp` | read: decided by name/metadata, not by model. No QDH stage reads hc_* tensors (agent grepped all QDH tools, src/qdh, the kernel). Row order down-then-inject is agreed by iq_pack and mtp_rt_any only (not checked against a graph) |
+| **Engine-wide, outside QDH:** the geometry is matched against a CLOSED two-entry table (`geometry.hpp` kSupportedGeometries, `match_supported_geometry`), `kBuildMaxLayers 48`, streams fixed at 4 (`prefill/kernels.cu:27`, `prefill.cpp:2013`, `ngram.hpp:38`), width/rank limits (`prefill.cpp:2015`: N <= 2560, LR <= 320), `fused_gr_select` exits on an unknown shape (`fused_gr.cu:53-56`) | engine | a third model of the family is refused by the engine itself before any QDH stage runs | read; owner question 2 |
 | Residual streams (4 in both) | GGUF tensors | the row works on one layer's MoE input/output, not on the streams | read |
 
 ## 1. Plan and order
@@ -146,3 +147,6 @@ Decisions taken by the lead (reasons):
 1. Idle exact pass: replay in place over the finished request (its K/V gets the exact values for the same tokens, which
    the next turn reuses) with the recurrent state snapshotted before and restored if the pass is abandoned - or a
    separate scratch session (a second K/V in VRAM)? The lead's proposal is the first.
+2. A third model of the family (e.g. Air) cannot load today whatever QDH does: the engine accepts only the two
+   geometries in its closed table, 4 streams, <= 48 layers, width <= 2560, rank <= 320. Should opening that table
+   (shape-driven kernels instead of two compiled instances) be part of this work or a separate engine task?
