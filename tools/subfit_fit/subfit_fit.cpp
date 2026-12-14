@@ -7,10 +7,12 @@
 //   4. per rank of the tag-2 probes: the same, with the router weight w in the error (error energy weighted by w^2, the combine's weight).
 // Verdict: GO when the pooled rank-16 nudge (or the oracle best candidate) removes >= 40% of the error energy left after the scalar.
 //
-// usage: subfit_fit --samples FILE --gguf MODEL.gguf [--pack DIR] [--profile FILE] [--cands 64] [--max-samples 4000] [--seed 1]
-//                   [--lambda 0.01,0.1,1,10,100] [--check-blob LAYER EXPERT] [--dump N]
+// usage: subfit_fit --samples FILE --gguf MODEL.gguf [--pack DIR] [--native SHARD.gguf] [--profile FILE] [--cands 64] [--max-samples 4000]
+//                   [--seed 1] [--lambda 0.01,0.1,1,10,100] [--check-blob LAYER EXPERT] [--dump N]
 //   --gguf: the model's shape, read from its metadata (layers without the draft heads, experts, experts per row, n_embd, expert FFN width);
 //           the sample file's n_embd and layer count must agree with it.  --dump N needs no --gguf.
+//   --native: a native pack WITHOUT experts.bin reads its experts from the GGUF shards its native_experts.txt names, placed beside this
+//           shard (the engine's --native; FileExpertSource::set_gguf).  A pack that has experts.bin ignores it, as the engine does.
 //   --dump N: prints the first N records as stored (tag, layer, e, s, rank, w, norms of x, y_s, y_e) and exits (no pack needed).
 #include "fit_math.hpp"
 
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <sstream>
@@ -106,7 +109,7 @@ struct Dims {
 };
 
 struct Opts {
-    std::string samples, gguf, pack = "/mnt/nvme/strata-data/packs/iq3_s", profile = "data/expert-profile.bin";
+    std::string samples, gguf, native, pack = "/mnt/nvme/strata-data/packs/iq3_s", profile = "data/expert-profile.bin";
     int cands = 64;
     long long max_samples = 4000;
     uint64_t seed = 1;
@@ -134,8 +137,8 @@ double wt(const Item& it) { return it.tag == 2 ? (double) it.w * (double) it.w :
 std::vector<float> to_f(const std::vector<double>& v) { return std::vector<float>(v.begin(), v.end()); }
 
 void usage() {
-    std::fprintf(stderr, "usage: subfit_fit --samples FILE --gguf MODEL.gguf [--pack DIR] [--profile FILE] [--cands 64] [--max-samples 4000] [--seed 1]\n"
-                         "                   [--lambda 0.01,0.1,1,10,100] [--check-blob LAYER EXPERT] [--dump N]\n");
+    std::fprintf(stderr, "usage: subfit_fit --samples FILE --gguf MODEL.gguf [--pack DIR] [--native SHARD.gguf] [--profile FILE] [--cands 64]\n"
+                         "                   [--max-samples 4000] [--seed 1] [--lambda 0.01,0.1,1,10,100] [--check-blob LAYER EXPERT] [--dump N]\n");
 }
 
 bool parse(int argc, char** argv, Opts& o) {
@@ -150,6 +153,7 @@ bool parse(int argc, char** argv, Opts& o) {
         if (a == "--samples" && next(o.samples)) continue;
         if (a == "--gguf" && next(o.gguf)) continue;
         if (a == "--pack" && next(o.pack)) continue;
+        if (a == "--native" && next(o.native)) continue;
         if (a == "--profile" && next(o.profile)) continue;
         if (a == "--cands" && next(v)) { o.cands = std::max(1, std::atoi(v.c_str())); continue; }
         if (a == "--max-samples" && next(v)) { o.max_samples = std::atoll(v.c_str()); continue; }
@@ -370,6 +374,18 @@ void analyse_layer(const std::vector<Item*>& items, bool tag1, double lambda_rel
     }
 }
 
+// The pack's experts, opened the way the engine opens them: experts.bin when the pack has one, else the GGUF shards named by its
+// native_experts.txt, placed beside --native (FileExpertSource::set_gguf + open -> open_gguf).  Both native_experts.txt versions
+// (v3: one shard; v4: a shard column) are read by the engine's own loader, so the tool does not parse them.
+bool open_experts(const Opts& o, int64_t n_layers, int64_t n_expert, strata::core::FileExpertSource& src, std::string& err) {
+    if (o.native.empty() && !std::filesystem::exists(o.pack + "/experts.bin")) {
+        err = o.pack + " has no experts.bin: its experts are read from the GGUF shards; give --native <shard.gguf>";
+        return false;
+    }
+    if (!o.native.empty()) src.set_gguf(o.native);
+    return src.open(o.pack, n_layers, n_expert, err);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -397,12 +413,16 @@ int main(int argc, char** argv) {
             return 2;
         }
         strata::core::FileExpertSource src;
-        if (!src.open(o.pack, shape.n_layer, shape.n_expert, lerr)) {
+        if (!open_experts(o, shape.n_layer, shape.n_expert, src, lerr)) {
             std::fprintf(stderr, "subfit_fit: %s\n", lerr.c_str());
             return 2;
         }
         const auto& lay = strata::kernels::cpu::expert_layout();
         const uint8_t* blob = src.blob(o.check_layer, o.check_expert);
+        if (blob == nullptr) {
+            std::fprintf(stderr, "subfit_fit: no blob for layer %d expert %d\n", o.check_layer, o.check_expert);
+            return 2;
+        }
         return check_blob(lay.fmt[(size_t) o.check_layer], blob, o.check_layer, o.check_expert);
     }
 
@@ -442,7 +462,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::FileExpertSource src;
-    if (!src.open(o.pack, n_layers, n_expert, err)) {
+    if (!open_experts(o, n_layers, n_expert, src, err)) {
         std::fprintf(stderr, "subfit_fit: %s\n", err.c_str());
         return 2;
     }
@@ -485,7 +505,12 @@ int main(int argc, char** argv) {
         std::vector<float> h((size_t) NF), y((size_t) NE);
         if (it.tag == 1) {
             it.ys_file = r.ys;
-            strata::kernels::cpu::native_expert_forward(fm, src.blob(it.layer, it.s), it.x.data(), h.data(), y.data());
+            const uint8_t* bs = src.blob(it.layer, it.s);
+            if (bs == nullptr) {
+                std::fprintf(stderr, "subfit_fit: no blob for layer %d expert %d (the stand-in)\n", it.layer, it.s);
+                return 2;
+            }
+            strata::kernels::cpu::native_expert_forward(fm, bs, it.x.data(), h.data(), y.data());
             it.hs = h;
             it.ys = y;
             it.cos_s = cosine(y.data(), r.ye.data(), NE);
@@ -512,7 +537,12 @@ int main(int argc, char** argv) {
         bool have_best = false;
         for (int c : cand) {
             if (c == it.e || c == it.s) continue;
-            strata::kernels::cpu::native_expert_forward(fm, src.blob(it.layer, c), it.x.data(), h.data(), y.data());
+            const uint8_t* bc = src.blob(it.layer, c);
+            if (bc == nullptr) {
+                std::fprintf(stderr, "subfit_fit: no blob for layer %d expert %d (a candidate)\n", it.layer, c);
+                return 2;
+            }
+            strata::kernels::cpu::native_expert_forward(fm, bc, it.x.data(), h.data(), y.data());
             const double cc = cosine(y.data(), r.ye.data(), NE);
             // a non-finite cosine (a zero y_e: 0/0) never wins, but the first candidate still fills hb/yb (the set's arrays must exist:
             // the analysis reads them; 2026-11-09 the all-zero y_e of the stage-1 file segfaulted it here)
