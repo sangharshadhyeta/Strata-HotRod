@@ -1,5 +1,9 @@
 # Router work - status (lead: Opus; hands-on: Haiku agents). Companion to DESIGN-router.md.
 
+**Rule (14 Dec):** STRATA_LEARN_PROFILE=0 does NOT cover the look-ahead learner: its file predictor-<id>.bin is loaded and
+saved beside --expert-profile (the 35B: /mnt/nvme/qwen4-pack/learned/). Every test runs from a copied learned folder
+(lafix_ab.sh / RT_PROFILE_DIR) or with STRATA_LA_LEARN=0.
+
 *Updated 14 Dec 2026, late evening. Per item: state, what was run with numbers and where, what is open.*
 
 ## Phase 1 - prior work (papers)
@@ -104,7 +108,9 @@ repos read.
 | ReMoE trust term 2605.27081 | KL(P || sg(P_ref)) over the full softmax, lambda 0.45, beside CE | router input and the frozen router only | exact, offline, from recorded router inputs (the tap traces) - this is the start-copy anchor | minutes on CPU |
 Approximations (ours, not the published methods): gradient through the final norm and head only (skips later layers); zeroth-order
 (SPSA / ERL-style) estimates of the next-token loss over a low-rank router correction using forward passes only.
-**Recommendation (to the owner):** keep AAR's loss as the target and the ReMoE KL to the start copy as the anchor; the first
+**Owner decision 14 Dec: approved** ("ok to all three"). Order: learner fix tests and merges first, then the copy
+identity test, the tap measurement and offline arms, then the backward path (notes agent on branch rt-bwd now).
+**Recommendation (as made):** keep AAR's loss as the target and the ReMoE KL to the start copy as the anchor; the first
 engine work that makes it faithful is a backward path for the router's logits through the later layers, scoped first like RoMA
 (last few layers) to measure its cost, then to AAR's layers. Not built.
 
