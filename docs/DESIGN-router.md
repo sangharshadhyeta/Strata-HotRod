@@ -38,6 +38,26 @@ conversation. Today each layer's router sees one vector, the current token's sta
 | The donor row (`STRATA_QDH_ROW`, built 14 Dec) and the maps between two models | adds one mapped donor expert's output to a layer | the way a donor expert, once chosen by the router, enters a layer |
 | Sample log, idle-time evaluation | record and evaluate an expert's output on a real input without touching serving | where training examples come from (forward only) |
 
+## 3a. How far today's learner is from this (owner, 14 Dec: "just a very early stage of what we are trying to build")
+
+The look-ahead learner is the scaffold, not the router. What carries over is the plumbing around it: training live in
+the engine, the held-out check, the per-model file, and the loading machinery that already acts on its output. The
+model itself is small and narrow:
+
+| | Today's look-ahead learner | The router being designed |
+| --- | --- | --- |
+| What it is | one small linear map per pair of layers | a routing model in its own right |
+| What it sees | the current token's state at one layer | that, and the past through the model's mixing step, within the reply and then the conversation |
+| How far it looks | 1, 2 or 4 layers ahead, inside one token | along the route through the layers and across the tokens to come |
+| Scope | each layer pair by itself | one routing intelligence for the whole stack |
+| What it decides | nothing: it only says what to fetch | what to load ahead and which experts are used |
+| What it can choose from | the host's experts | the host's and the donor's |
+| What it learns | to imitate the model's own router | first that; then to choose better than it |
+
+So the steps of §9 are the first rungs, each a real step toward the right-hand column, and none of them is the
+destination. The shape of the routing model itself (how large, one for all layers or one per layer with shared state,
+how it reads the past) is not designed yet: §8.
+
 ## 4. The design
 
 **Inputs** (per layer, per token):
@@ -96,6 +116,9 @@ measure (flags honest step-by-step work); route periodicity as a signal; self-pr
 6. The number of experts per token is fixed at build time in the kernels (8 or 10): a router that wants more or fewer
    needs kernel work.
 7. Cost per token of the extra input and the wider output.
+8. **The shape of the routing model.** One router for the whole stack, or one per layer that shares a state? How much
+   capacity (today: one matrix per layer)? Does it only read what the model's mixing step retrieved, or does it also
+   decide what to look back at? Where does it run so that its "load ahead" output arrives in time?
 
 ## 9. Order of work (each step gated by a test; nothing changes serving until its step passes)
 
