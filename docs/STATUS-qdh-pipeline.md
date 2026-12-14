@@ -18,6 +18,13 @@ read by the lead from a run's own output; anything not run says so.*
    The lead reads, plans, writes briefs, reviews every diff (inputs traced to their real source) before any build or
    test, runs the build and the 8095 gate, reads the answers, merges and keeps this file.
 
+3. **One 8095 lock (coordination with the main session, 14 Dec).** Every script that stops, starts, builds or tests on
+   8095 - the lead's and the main session's - begins with `exec 9> /root/.claude/jobs/743230e4/tmp/8095.lock; flock 9`
+   and holds it to its end; no test on 8095 outside such a script. The lead does not use, build in or switch branches
+   of `/home/Projects/Strata-qdh-ctl`; the main session does not touch `Strata-qdh2` or the lead's worktrees.
+   (The first host panel leg was started before this rule, unlocked: 79 of 144 answered before the main session's
+   build stopped the server; kept as `panel/results-host-partial1.json`, rerun under the lock.)
+
 ## 1. Plan and order
 
 | # | Stage (METHOD "works" table) | Branch / worktree | Order |
@@ -44,10 +51,32 @@ Decisions taken by the lead (reasons):
 
 ## 2. Per stage
 
-### 1. Record - not started
-### 2. Pair and fit - tools exist (align.py, expert_probe.py on `qdh-probe`); row-limited (align2); output map missing
-### 3. Donor experts + row - M4/M5 drafts on `qdh-engine-m1` / `qdh-row-device`; gaps (a)-(e) open
-### 4. Probe span - code on `qdh-probe`, no numbers
+### 1. Record - tool written (`qdh-fit`, `tools/qdh/record_pair.py`), not run
+- gen (each model answers 60 prompts, reasoning kept) / replay-build / replay (max_tokens 1, every token traced). The
+  35B's chat template renders a history turn's reasoning_content inside its think block (agent read the template), so
+  the replay keeps the reasoning tokens. Self-test with a fake server passes. `align.py pairs` and `decode-vs-prompt`
+  added (self-tests: 240/240 paired; 39 valid decode rows at cosine 1.0 on synthetic data).
+- agnostic: yes by reading (tags and URLs only).
+### 2. Pair and fit - streamed fit + return map on expert outputs written (`qdh-fit`), not run on real data
+- `align.py` now accumulates the fit statistics streaming (self-test: streamed = in-memory, test R2 0.978383 both,
+  max |dW| 0); low-rank U/V output; train-mean null (replaces the shuffled-target null - to note against the M1 bar).
+- `expert_probe.py return-map`: host routed output (recorded picks, host gating, host GGUF experts) <- donor top-n
+  output on its own input; writes bwd_* in the row spec's orientation; end-to-end number (fwd -> donor top-n -> bwd vs
+  host) with zero / mean / shuffled nulls. Lead read the arithmetic: weights = softmax over all experts, renormalised
+  over the picks - the engine's rule; neither GGUF carries gating keys (lead read both headers), so the defaults apply.
+- agnostic: yes by reading; widths, layers, experts from the GGUF (`<arch>.block_count - nextn_predict_layers`).
+### 3. Donor experts + row - v2 written (`qdh-row2`, 6 commits to bf17c6a8a), reviewed, not built
+- (c) `donor_*` keys; widths, expert count and layers read from the donor GGUF via the engine's
+  `geometry_from_gguf`. (d) router mode: `donor_top_n`, `donor_experts` / `donor_resident M` + `donor_profile`,
+  `donor_renorm` (the specs use 1 = the engine's rule); a pick outside the resident set gets weight 0 and is counted.
+  Dump for the weight-1 check: `STRATA_QDH_ROW_DUMP` (prompt and decode), `row_ref.py check`. (e) kernel: seven
+  many-block launches, fp16 weights, low-rank maps; all launched whenever the row is on (graph replays; g = 0 rows
+  return first). row_ref.py self-test passes (agent ran it).
+- Lead's review: unset path unchanged (every hook behind the spec pointer / `g_qdh_dec`); fixed-mode picks written once
+  at open. Risks: the gate/up/down and router reads are strided per thread (speed unmeasured); the prompt path prints a
+  picks line per prompt chunk.
+- agnostic: no blocker found by reading; QFN-as-host run pending (spec (e) in the gate).
+### 4. Probe span - made memory-bounded (`qdh-fit`), not run
 ### 5. Learn - subfit_fit not yet built; idle exact pass blocked on a state decision
 - `subfit_fit`: the build target already exists (CMakeLists.txt ~2243, CUDA/HIP builds; lead checked) and the unit test
   `subfit_fit_math_test` too (STRATA_BUILD_TESTS). The agent read the shape-agnostic code against the current headers and
