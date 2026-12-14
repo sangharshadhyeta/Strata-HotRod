@@ -108,7 +108,12 @@ bool check_pack_header(const std::string& line, int64_t& n_expert_hdr, std::stri
     return true;
 }
 
-bool read_pack_line(const std::string& txt, int64_t layer, PackLine& L, std::string& err) {
+// The layer's line, read as expert_layout_load reads it (src/kernels/cpu/expert_layout.cpp), line for line, without that function
+// (it fills the process-wide layout).  A line is "layer gu_type d_type offset blob [gate_off up_off down_off [shard]]", where the shard
+// column is one name, or "gate,up,down" when a shard boundary falls inside the layer.  An absent column or an empty field means the
+// --native shard: here, the spec's donor_native (the GGUF the pack's offsets were taken from).  The three GGUF offsets are required:
+// the row reads its experts from them (a line without them is a v1 pack, which has no such offsets to read).
+bool read_pack_line(const std::string& txt, int64_t layer, const std::string& native, PackLine& L, std::string& err) {
     std::ifstream in(txt);
     if (!in) {
         err = "qdh row: cannot open " + txt;
@@ -136,20 +141,16 @@ bool read_pack_line(const std::string& txt, int64_t layer, PackLine& L, std::str
             return false;
         }
         if (!(ss >> go >> uo >> dox)) {
-            err = "qdh row: layer " + std::to_string(layer) + " line has no gate/up/down offsets (a v1 pack)";
+            err = "qdh row: layer " + std::to_string(layer) + " line has no gate/up/down GGUF offsets (a v1 pack; the row needs them)";
             return false;
         }
         std::string file;
-        if (!(ss >> file)) {
-            err = "qdh row: layer " + std::to_string(layer) + " line has no shard column";
-            return false;
-        }
+        ss >> file;   // the shard column: absent (older packs) leaves it empty, which is the --native shard
         std::string extra;
         if (ss >> extra) {
             err = "qdh row: layer " + std::to_string(layer) + " line has more columns than this reader knows";
             return false;
         }
-        // one name for the three roles, or "gate,up,down" when a shard boundary falls inside the layer
         std::vector<std::string> parts;
         for (size_t from = 0;;) {
             const size_t comma = file.find(',', from);
@@ -162,9 +163,11 @@ bool read_pack_line(const std::string& txt, int64_t layer, PackLine& L, std::str
             err = "qdh row: layer " + std::to_string(layer) + ": the shard column is one name or gate,up,down";
             return false;
         }
-        for (const std::string& p : parts) {
+        for (std::string& p : parts) {
+            if (p.empty()) p = native;   // the engine's rule: an empty field is the --native shard
             if (p.empty()) {
-                err = "qdh row: layer " + std::to_string(layer) + " names no shard for a role (the --native shard is not read here)";
+                err = "qdh row: layer " + std::to_string(layer) + " names no shard and the spec has no donor_native (the GGUF "
+                      "the pack's offsets are in)";
                 return false;
             }
         }
@@ -214,7 +217,8 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean",
                                             "bwd_in_mean", "bwd_out_mean"};
     static const char* const kOptional[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
-                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "dump_rows",
+                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
+                                            "dump_rows",
                                             "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank"};
     std::map<std::string, std::string> kv;
     std::string line;
@@ -337,6 +341,7 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     }
     r.donor_pack = resolve(dir, kv["donor_pack"]);
     r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv["donor_shard_dir"]) : std::string();
+    r.donor_native = kv.count("donor_native") != 0 ? kv["donor_native"] : std::string();   // a name beside the shard dir, as the pack names shards
     auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv[k]) : std::string(); };
     r.fwd_W = path_of("fwd_W");
     r.fwd_U = path_of("fwd_U");
@@ -443,16 +448,16 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     const int64_t H = host_n_embd;
 
     // 1. the donor's line in its pack: formats, blob size, and the shard that names its tensors
-    PackLine L;
-    if (!read_pack_line(s.donor_pack + "/native_experts.txt", s.donor_layer, L, err)) return false;
     const std::string dir = s.donor_shard_dir.empty() ? s.donor_pack : s.donor_shard_dir;
+    PackLine L;
+    if (!read_pack_line(s.donor_pack + "/native_experts.txt", s.donor_layer, s.donor_native, L, err)) return false;
 
     // 2. the donor's widths, expert count and layer count from its own GGUF: the engine's geometry reader (family_layout.hpp), so
     //    any family it knows is read the same way.  The shard is the first one the pack's line names for this layer.
     int64_t top_k = 0;
     core::ModelGeometry geo;
     try {
-        const strata::GgufModel model = strata::GgufModel::open(dir + "/" + L.shard[0]);
+        const strata::GgufModel model = strata::GgufModel::open(resolve(dir, L.shard[0]));
         if (!core::geometry_from_gguf(model.meta(), geo, top_k, err)) {
             err = "qdh row: the donor's GGUF geometry: " + err;
             return false;
@@ -543,7 +548,7 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     for (size_t c = 0; c < nc; ++c)
         for (int r = 0; r < 3; ++r) {
             const uint64_t at = L.off[r] + (uint64_t) cand_[c] * role_bytes[r];
-            if (!read_at(dir + "/" + L.shard[r], at, blob_ + c * fmt.bytes + dst_off[r], (size_t) role_bytes[r], err)) return false;
+            if (!read_at(resolve(dir, L.shard[r]), at, blob_ + c * fmt.bytes + dst_off[r], (size_t) role_bytes[r], err)) return false;
         }
 
     // 5. the router (router mode): its GGUF tensor ffn_gate_inp.weight of this layer, [NE][Q] floats (ggml's own to_float, any float type)
@@ -551,7 +556,7 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         const std::string name = "blk." + std::to_string(s.donor_layer) + ".ffn_gate_inp.weight";
         const ggml_type_traits* tr = nullptr;
         try {
-            const strata::GgufModel model = strata::GgufModel::open(dir + "/" + L.shard[0]);
+            const strata::GgufModel model = strata::GgufModel::open(resolve(dir, L.shard[0]));   // any shard of the model opens all of them
             size_t sh = 0;
             const strata::TensorInfo* t = model.find(name, &sh);
             if (t == nullptr || t->shape.size() != 2 || (int64_t) t->shape[0] != Q || (int64_t) t->shape[1] != NE) {

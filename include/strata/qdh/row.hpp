@@ -50,6 +50,9 @@ struct RowSpec {
     float weight = 0.0f;            ///< g, in [0, 1]
     std::string donor_pack;         ///< directory holding native_experts.txt
     std::string donor_shard_dir;    ///< directory holding the GGUF shards that native_experts.txt names (empty: donor_pack)
+    /// the --native GGUF: the shard a pack line without a shard column (or with an empty field) reads from, as the engine's
+    /// expert_layout_load does (a name beside donor_shard_dir).  Needed only by such a pack; empty = not given.
+    std::string donor_native;
     /// host -> donor: either fwd_W [H, Q] (dense) or fwd_U [H, r] and fwd_V [r, Q] with fwd_rank r (low rank); plus the two means
     std::string fwd_W, fwd_U, fwd_V, fwd_in_mean, fwd_out_mean;
     int64_t fwd_rank = 0;
