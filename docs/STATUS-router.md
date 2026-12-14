@@ -67,13 +67,29 @@
   build, teacher-forced scorer `run` (decode windows) and `prompt` (batched prompt path, full-vocabulary logits) x3:
   unset, unset, copy; exact experts; `cmp` of the outputs and the tool's compare.
 
-## Found on the way
-- **LAL1 loss with STRATA_LA_EXACT_W != 1** (native_router.cu:3073-3077): the rank weight multiplies each top-32
-  element's centred residual, but the centring means stay unweighted, so the top block's gradient no longer sums to
-  zero: it is not the gradient of any loss and pushes the top block's mean, which the loss does not restrain. Served
-  configs set 4. In the offline reproduction it diverged on synthetic data (train loss 21 vs 2.3 at weight 1, 240
-  epochs). Serving is bounded by the learner's reset-to-plain guard. Fix candidate: weighted centring means. Offline
-  arms will measure w=1, w=4 as the kernel does, and w=4 with weighted centring. Not changed.
+## Look-ahead learner loss fix (owner, 14 Dec: "fix the learner's loss in other branches too")
+- **Defect** (native_router.cu la_b_grad_k): with STRATA_LA_EXACT_W = w != 1 the rank weight multiplied each top-32
+  element's centred residual while the centring means stayed unweighted. The stated loss L = (1/32) sum_top w_e (d_e -
+  dbar_w)^2 + hinge (d = p - label, dbar_w = sum w d / sum w) has gradient (2/32) w_e (d_e - dbar_w); the kernel used the
+  unweighted dbar, so its top-block sum is (2/32) sum (w_e - 1)(d_e - dbar) != 0 - not the gradient of L (L does not
+  change under a shift of the top block). Live wherever w != 1 and lo < 32: kLaExactWDefault = 4, lo 6, the 35B config
+  sets 4.
+- **Fix** `rt-lafix-q4` 030d7f99c (off qwen4-load; reviewed): weighted centring means by block sums; w == 1 keeps the old
+  code verbatim behind a uniform branch. Same change in the SYCL copy (not buildable here). Host test
+  tests/core/la_loss_grad_test.cpp, run: at w=4, lo=6 the new gradient matches finite differences of L (max rel 9e-5,
+  NE 256; 5e-5 NE 512), the old fails (rel 1.9) with top-block sum 0.65 / 0.50 against 3e-6; at w=1 old == new bit for
+  bit; at lo=40 old and new agree (the defect needs lo < 32). Siblings: one template (NE 256/512), LEARN_NEXT 1/2 use the
+  same launch, Q8 path has no gradient, drafter none, tools/predictor none weighted.
+- **Branches** (grep of 143 refs: 133 carry the line): kernel byte-identical to qwen4-load on qdh-controller,
+  qdh-phase2-q4, living-model(-q4) -> cherry-picked: `rt-lafix-ctl` 9a80c92e4, `la-loss-fix-living` 87672ab73 (off
+  qdh-phase2-q4). hotrod `main` has a different kernel body (kLaE) -> adapted port on `rt-lafix-main` (agent). `ds-v41`
+  has its own learner (src/dsv41/ds4_lalearn.cu, same defect with `flo`) -> port on `rt-lafix-ds` (agent), to stop
+  there untested. Older branches carry it too (not changed).
+- **Test isolation:** STRATA_LEARN_PROFILE does not cover the predictor; it is saved beside --expert-profile (the 35B:
+  /mnt/nvme/qwen4-pack/learned/predictor-e4a5b7c1fddfcbf0.bin). Tests will run from a copied learned dir (harness being
+  written, /root/.claude/jobs/743230e4/tmp/lafix/). Note: my tap recording (14 Dec 23:04-23:10, 1-token replies) ran
+  with the learner on and the owner's dir; the identity test now sets STRATA_LA_LEARN=0.
+- **Not tested yet; nothing merged or pushed.**
 
 ## Decisions needed from the owner
 (collected in the final report)
