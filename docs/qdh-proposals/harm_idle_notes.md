@@ -265,3 +265,75 @@ substituted layers and the pair ids.
 - The serving config itself (`STRATA_MASK`, `STRATA_ROUTE_RESIDENT_RANKS`) is not in this worktree; the brief's log lines are the only evidence of its values.
 - The 40,960 trailing bytes in the STRP files.
 - Doc mismatches noted: `STRATA_FRAGILE_CTRL_EVERY` default (128 in code, 1024 in `FEATURES-qwen.md:43`); the re-check cost (10-15% in PLAN vs 22-30% in the 8095 docs).
+
+---
+
+## As built (14 Dec, branch `qdh-harm-idle2`): no engine code; what was checked and what blocks it
+
+**Status.** Nothing in the engine was changed. `STRATA_HARM_IDLE` is not defined anywhere (grep of `src`, `include`, `serve`, `tools`,
+`docs`), and no row was added to `serve/engine_switches.py`. The reason is the blocker below, not lack of time: the idle exact pass
+(2c step 2) cannot be added safely without a decision about the session state, and nothing here was built or run (rule: no build,
+no 8095, no GPU). The unset path is therefore byte-identical by construction.
+
+**Line numbers re-checked on this tree.** Most of 2a/2c holds. Corrections:
+
+| Item | Notes said | Tree now |
+| --- | --- | --- |
+| `route_fragile_settle` | 9270 | signature 9265 (body follows) |
+| `route_recheck_picks` | 11608 | 11621 (11608 is inside `mask_learn_cut`) |
+| `route_fragile_gaps` | 9127 | 9127 (unchanged); caller `generate.cpp:19411` |
+| `standin_learn_begin_window` | 2818 | 2818; `set_paused(true)` 2827; exact-successor gate 2858 |
+| `standin_learn_settle` / `subfit_shadow_collect` call | 2915 / 2948 | 2915 / 2948 |
+| `subfit_shadow_collect` / `make_shadow_eval` | 3083 / 2618 | 3083 / 2618 |
+| request-end resume (`set_paused(false)`) | 3280 | 3280 (inside `subfit_learn_report`, called at `generate.cpp:20506`) |
+| `mask_learn_cut` / `mask_learn_settle` / `mask_learn_window` | 11586 / 11663 / 11694 | same |
+| `subfit_shadow_xi` / `subfit_shadow_y` call sites | 5848 / 6217 | same |
+| `route_budget_window` | 8983-9030 | defined at 8983 |
+| mask set at start (`mask_env`, per, profile read) | 5779 / 5798 / 4000 | same |
+
+**New finding that matters for 2c step 2: the teacher-forced exact pass already exists as a prompt-path mode.**
+- Prompt windows are exact: `pp_exact = true` after each prompt window (`generate.cpp:16799`); stand-ins act only in decode
+  (`route_budget_window` takes `decode`, `verify.cpp:8983`; `standin_learn_begin_window` sets the decode gates, `verify.cpp:2822-2827`).
+- `Verifier::window_logprobs` (`verify.cpp:8293`, used at `generate.cpp:16834` under `STRATA_LOGPOS`) scores a window of targets
+  teacher-forced and writes one line per row with the exact argmax flag (`top == tgt`, `verify.cpp:8341`). So the exact argmax per
+  position is already computed on this path; only its output is a file today. A sibling that keeps the argmax in memory is the
+  natural form of 2c step 2 (no new kernel for the argmax).
+- The exact `x` at the substituted layers is not produced by that path. It needs the subfit shadow capture (`subfit_shadow_xi`,
+  `verify.cpp:5848`) gated on in the same window: `standin_learn_begin_window` already has a gate for it (`gate[3] = 2`, 2858), but
+  only for the exact successor of a cut.
+
+**The blocker (decide before building).** The pass must replay the finished request's tokens 0..L through the prompt path. Two
+consequences:
+1. **KV state.** Decode wrote the KV for those positions with stand-ins on. A replay in the live session overwrites them with exact
+   values, so the prompt cache the next turn reuses (and the session files `serve` saves across restarts) would change. Options:
+   (a) a scratch session (its own KV and buffers: a second copy of the cache in VRAM, which 8095 cannot spare); (b) snapshot the
+   session before the pass and restore it after (the conversation snapshot code exists; its cost and whether it covers the GDN
+   state are not checked here). Option (a) or (b) must be chosen by the owner.
+2. **Yield.** The prompt path commits in windows of T tokens. The pass should check the request queue between windows and stop;
+   the delay a new request sees is then at most one window of prefill (not checked: whether the server's queue is visible to the
+   engine loop at that point).
+
+**Cost formula (for 2c, replacing the INFERRED one).** Pass time per finished request = L / R_prefill, L = the request's token count
+(prompt plus answer), R_prefill = the server's own prompt rate, which every prompt already logs as `PP b pp_total ms tok_per_s`
+(`generate.cpp`, the `PP` line at `generate.cpp:16780`). So R_prefill needs no new measurement; the free-idle rate is the share of idle time after
+each answer that exceeds L / R_prefill. A pass abandoned at a window boundary costs its elapsed windows and nothing else.
+
+**What the notes got slightly wrong (2c "serving cost").** The per-window read is two synchronous copies (the count, then the used
+entries) in `route_recheck_picks` (`verify.cpp:11621`), not a single count read, and `route_fragile_gaps` is a third copy per window
+when called. Each is a host sync between windows: allowed by rule 5, but it is a measurable cost when on, not "small" as written.
+
+**Mapping of 2c step 3 to existing code (what a sibling would have to do).**
+- Budget search: `route_fragile_settle` (9265) counts `req_rc`, `auto_rc[arm]`, `auto_fl[arm]` and the explore/control branches.
+  A sibling for the replay must update the same counters but must not touch `fragile_pend` state (its pending fields belong to a
+  live cut).
+- Mask learner: `mask_learn_settle` (11663) takes D from `logit_kl`, which needs the stand-in logits of the cut row (`mlr_logit0_`);
+  a replay has no stand-in logits, so the flip-only form in 2c is the only one that fits, and it does not update `s.harm` by KL.
+- Subfit: `subfit_shadow_collect` (3083) needs the replay's `x` (above). Nothing else changes.
+
+**Request-line counter (2c item d) and the STSB tag 3 row record.** Not built (depends on the pass). The request-end block is
+`generate.cpp` ~20470-20530, where the other request lines are printed.
+
+**What could not be verified (no build, no run, no GPU).** That `window_logprobs`' `top` column is the exact argmax on the GPU
+path (read, not run); the prompt path's behaviour when re-run on a session with an existing prefix; the VRAM cost of option (a);
+the GDN state under option (b); whether the request queue can be read between prompt windows; every value of the per-window
+`mev` read cost (not measured).
