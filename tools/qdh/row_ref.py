@@ -2,10 +2,10 @@
 """QDH phase 2, step M4: the CPU reference for the engine's extra MoE row (src/qdh/row.cpp, include/strata/qdh/row.hpp).
 
 For host MoE inputs x (rows of width H, the host's n_embd), the host's routed part r of its MoE output and the host's row bo,
-the engine's prompt hook does (METHOD-qdh-phase2.md section 1, one fixed QFN expert):
+the engine's prompt hook does (METHOD-qdh-phase2.md section 1, one fixed donor expert):
 
-    q      = (x - fwd_in_mean) @ fwd_W + fwd_out_mean              width Q  (QFN n_embd)
-    ye     = QFN expert(q) = (silu(q @ gate.T) * (q @ up.T)) @ down.T       the expert read from QFN's own pack
+    q      = (x - fwd_in_mean) @ fwd_W + fwd_out_mean              width Q  (donor n_embd)
+    ye     = donor expert(q) = (silu(q @ gate.T) * (q @ up.T)) @ down.T       the expert read from donor's own pack
     y      = (ye - bwd_in_mean) @ bwd_W + bwd_out_mean             width H
     bo    += g * (y - r)                    (g = 0: bo is left alone, nothing is computed)
 
@@ -16,14 +16,12 @@ The spec is the same text file the engine reads (key value per line, '#' comment
 directory):
 
     host_layer 17            the host layer whose MoE output gets the row
-    qfn_layer 12             QFN layer of the expert (its line in native_experts.txt)
-    qfn_expert 37            expert index in that layer
-    qfn_n_embd 2560          QFN residual width (checked against the pack's blob size)
-    qfn_n_ff 640             QFN expert FFN width (checked against the pack's blob size)
-    qfn_n_expert 512         experts per QFN layer (checked against the pack's header)
+    donor_layer 12           donor layer of the expert (its line in native_experts.txt)
+    donor_expert 37          expert index in that layer
     weight 0.25              g, in [0, 1]
-    qfn_pack /path/dir       directory with native_experts.txt
-    qfn_shard_dir /path/dir  directory with the GGUF shards the pack names (optional; default qfn_pack)
+    donor_pack /path/dir     directory with native_experts.txt
+    donor_shard_dir /path    directory with the GGUF shards the pack names (optional; default donor_pack)
+    donor_n_embd N           optional CHECK only (e.g. the value the donor GGUF holds): widths come from the GGUF
     fwd_W f.npy              [H, Q] float32 (align.py: fwd_W)
     fwd_in_mean f.npy        [H]
     fwd_out_mean f.npy       [Q]
@@ -42,7 +40,7 @@ Expected agreement with the engine: F32 experts agree to float32 rounding.  K-qu
 engine's int8 / Q8_K activation quantisation (ggml-cpu's vec_dot), which this reference does not repeat: compare with a
 relative bar.
 Memory: the expert is dequantised for one call (about 2 * n_ff * n_embd * 4 bytes); the maps are small.
-Reading QFN's bytes for K-quant types needs gguf-py: STRATA_GGUF_PY (default: the expert_probe.py path).  F32 and F16 need nothing.
+Reading donor's bytes for K-quant types needs gguf-py: STRATA_GGUF_PY (default: the expert_probe.py path).  F32 and F16 need nothing.
 """
 from __future__ import annotations
 
@@ -57,9 +55,10 @@ GGUF_PY = os.environ.get("STRATA_GGUF_PY", "/home/Projects/Strata/third_party/ll
 GGML_F32, GGML_F16 = 0, 1
 PLAIN = {GGML_F32: (1, 4, "<f4"), GGML_F16: (1, 2, "<f2")}   # ggml type -> (block elems, bytes per block, numpy dtype)
 
-KEYS_INT = ("host_layer", "qfn_layer", "qfn_expert", "qfn_n_embd", "qfn_n_ff", "qfn_n_expert")
-KEYS_PATH_REQ = ("qfn_pack", "fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")
-KEYS_ALL = KEYS_INT + ("weight", "qfn_shard_dir") + KEYS_PATH_REQ
+KEYS_INT = ("host_layer", "donor_layer", "donor_expert")
+KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional checks against the donor's GGUF
+KEYS_PATH_REQ = ("donor_pack", "fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")
+KEYS_ALL = KEYS_INT + KEYS_CHECK + ("weight", "donor_shard_dir") + KEYS_PATH_REQ
 
 
 def is_absolute(p: str) -> bool:
@@ -88,23 +87,23 @@ def load_spec(path: str) -> dict:
         if k not in kv:
             raise ValueError("spec has no '%s'" % k)
     s = {k: int(kv[k]) for k in KEYS_INT}
+    for k in KEYS_CHECK:
+        s[k] = int(kv[k]) if k in kv else 0
     s["weight"] = float(kv["weight"])
     if not np.isfinite(s["weight"]) or not (0.0 <= s["weight"] <= 1.0):
         raise ValueError("weight must be a number in [0, 1]")
-    if min(s["qfn_n_embd"], s["qfn_n_ff"], s["qfn_n_expert"]) <= 0 or s["host_layer"] < 0 or s["qfn_layer"] < 0:
-        raise ValueError("the spec's layers or widths are out of range")
+    if s["host_layer"] < 0 or s["donor_layer"] < 0 or s["donor_expert"] < 0:
+        raise ValueError("the spec's layers or expert are out of range")
 
     def resolve(p: str) -> str:
         return p if is_absolute(p) else os.path.join(base, p)
 
-    for k in KEYS_PATH_REQ + ("qfn_shard_dir",):
+    for k in KEYS_PATH_REQ + ("donor_shard_dir",):
         if k in kv:
             s[k] = resolve(kv[k])
-    s.setdefault("qfn_shard_dir", "")
-    if not s["qfn_shard_dir"]:
-        s["qfn_shard_dir"] = s["qfn_pack"]
-    if not (0 <= s["qfn_expert"] < s["qfn_n_expert"]):
-        raise ValueError("qfn_expert is out of range")
+    s.setdefault("donor_shard_dir", "")
+    if not s["donor_shard_dir"]:
+        s["donor_shard_dir"] = s["donor_pack"]
     return s
 
 
@@ -136,10 +135,32 @@ def dequant(raw: np.ndarray, ggml_type: int, rows: int, cols: int) -> np.ndarray
     return np.asarray(q, dtype=np.float32).reshape(rows, cols)
 
 
-def pack_line(pack_dir: str, layer: int, n_expert: int) -> dict:
+def donor_dims(shard0: str) -> dict:
+    """The donor's widths from its GGUF metadata, under the file's own architecture prefix (general.architecture): the keys
+    src/qdh/row.cpp reads through the engine's geometry_from_gguf.  Only the four keys the reference needs are read here."""
+    gguf = gguf_mod()
+    r = gguf.GGUFReader(shard0, "r")
+
+    def get(key):
+        f = r.fields.get(key)
+        if f is None:
+            raise KeyError("%s: missing %s" % (shard0, key))
+        return int(f.contents())
+
+    arch_field = r.fields.get("general.architecture")
+    if arch_field is None:
+        raise KeyError("%s: no general.architecture" % shard0)
+    arch = arch_field.contents()
+    return {"n_layers": get(arch + ".block_count"), "n_embd": get(arch + ".embedding_length"),
+            "n_ff": get(arch + ".expert_feed_forward_length"), "n_expert": get(arch + ".expert_count")}
+
+
+def pack_line(pack_dir: str, layer: int) -> dict:
     """The line of native_experts.txt for `layer`: formats, blob size, and per role (gate, up, down) the offset of expert 0 and
-    the shard that holds it.  Same columns and header rules as src/qdh/row.cpp (read_pack_line, check_pack_header)."""
+    the shard that holds it, plus the header's expert count (0: none).  Same columns and header rules as src/qdh/row.cpp
+    (read_pack_line, check_pack_header)."""
     found = None
+    n_hdr = 0
     with open(os.path.join(pack_dir, "native_experts.txt")) as f:
         for raw in f:
             line = raw.rstrip("\r\n")
@@ -152,9 +173,7 @@ def pack_line(pack_dir: str, layer: int, n_expert: int) -> dict:
                     if version >= 6 or "expert_embd " in line:   # v6/v7 are latent packs
                         raise ValueError("native_experts.txt is a latent pack (expert_embd in its header)")
                 if "(n_expert " in line:
-                    have = int(line.split("(n_expert ", 1)[1].split(")", 1)[0])
-                    if have != n_expert:
-                        raise ValueError("native_experts.txt has %d experts per layer, the spec says %d" % (have, n_expert))
+                    n_hdr = int(line.split("(n_expert ", 1)[1].split(")", 1)[0])
                 continue
             if not line:
                 continue
@@ -173,7 +192,7 @@ def pack_line(pack_dir: str, layer: int, n_expert: int) -> dict:
                 parts = parts * 3
             if len(parts) != 3 or any(p == "" for p in parts):
                 raise ValueError("layer %d: the shard column must name the shard (or gate,up,down, no empty field)" % layer)
-            found = {"gu": gt, "dt": dt, "blob": blob, "off": [go, uo, do], "shard": parts}
+            found = {"gu": gt, "dt": dt, "blob": blob, "off": [go, uo, do], "shard": parts, "n_expert_hdr": n_hdr}
     if found is None:
         raise ValueError("native_experts.txt has no line for layer %d" % layer)
     return found
@@ -190,21 +209,30 @@ def load_npy(path: str, shape: tuple) -> np.ndarray:
 
 def load_row(spec: dict, host_n_embd: int) -> dict:
     """Everything the row needs: the maps and the expert (gate [F, Q], up [F, Q], down [Q, F] float32)."""
-    H, Q, F = host_n_embd, spec["qfn_n_embd"], spec["qfn_n_ff"]
-    L = pack_line(spec["qfn_pack"], spec["qfn_layer"], spec["qfn_n_expert"])
+    L = pack_line(spec["donor_pack"], spec["donor_layer"])
+    shard_dir = spec["donor_shard_dir"] or spec["donor_pack"]
+    D = donor_dims(os.path.join(shard_dir, L["shard"][0]))   # the donor's own GGUF, as the engine reads it
+    H, Q, F = host_n_embd, D["n_embd"], D["n_ff"]
+    if spec["donor_layer"] >= D["n_layers"] or spec["donor_expert"] >= D["n_expert"]:
+        raise ValueError("donor layer or expert is out of the donor's range")
+    if L["n_expert_hdr"] not in (0, D["n_expert"]):
+        raise ValueError("native_experts.txt has %d experts per layer, the donor's GGUF says %d" % (L["n_expert_hdr"], D["n_expert"]))
+    for key, have in (("donor_n_embd", Q), ("donor_n_ff", F), ("donor_n_expert", D["n_expert"])):
+        if spec[key] and spec[key] != have:
+            raise ValueError("spec %s %d differs from the donor's GGUF (%d)" % (key, spec[key], have))
     gate_row, down_row = row_size(L["gu"], Q), row_size(L["dt"], F)
     role_bytes = [F * gate_row, F * gate_row, Q * down_row]
     if 2 * role_bytes[0] + role_bytes[2] != L["blob"]:
         raise ValueError("layer %d blob is %d B but n_embd %d / n_ff %d make %d B (wrong spec shape)"
-                         % (spec["qfn_layer"], L["blob"], Q, F, 2 * role_bytes[0] + role_bytes[2]))
-    e = spec["qfn_expert"]
+                         % (spec["donor_layer"], L["blob"], Q, F, 2 * role_bytes[0] + role_bytes[2]))
+    e = spec["donor_expert"]
     roles = []
     for r in range(3):
-        path = os.path.join(spec["qfn_shard_dir"], L["shard"][r])
+        path = os.path.join(shard_dir, L["shard"][r])
         at = L["off"][r] + e * role_bytes[r]
         raw = np.fromfile(path, dtype=np.uint8, count=role_bytes[r], offset=at)
         if raw.size != role_bytes[r]:
-            raise ValueError("short read of role %d of layer %d expert %d in %s" % (r, spec["qfn_layer"], e, path))
+            raise ValueError("short read of role %d of layer %d expert %d in %s" % (r, spec["donor_layer"], e, path))
         if r < 2:
             roles.append(dequant(raw, L["gu"], F, Q))
         else:
@@ -242,29 +270,47 @@ def apply_row(R: dict, x: np.ndarray, routed: np.ndarray, bo: np.ndarray) -> np.
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
+def write_meta_gguf(path: str, arch: str, n_layers: int, Q: int, F: int, NE: int, raw: bytes = b"") -> int:
+    """A GGUF holding the four keys donor_dims reads, then `raw` (the expert bytes, as a shard's tensor data would be).  Returns the
+    byte offset where `raw` starts: the pack's offsets are absolute, as the shards' tensor offsets are."""
+    gguf = gguf_mod()
+    w = gguf.GGUFWriter(path, arch)
+    w.add_uint32(arch + ".block_count", n_layers)
+    w.add_uint32(arch + ".embedding_length", Q)
+    w.add_uint32(arch + ".expert_feed_forward_length", F)
+    w.add_uint32(arch + ".expert_count", NE)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    base = os.path.getsize(path)
+    with open(path, "ab") as f:
+        f.write(raw)
+    return base
+
+
 def selftest() -> None:
     rng = np.random.default_rng(7)
-    H, Q, F, NE = 8, 12, 6, 4                    # tiny shapes; the real ones come from the spec
+    H, Q, F, NE, NL = 8, 12, 6, 4, 2            # tiny shapes; the real ones come from the donor's GGUF
+    arch = "qwen35moe"                          # any architecture name: the reader takes the prefix from the file
     with tempfile.TemporaryDirectory(prefix="qdh_row_selftest_") as tmp:
-        # the expert bytes: F32 gate [NE, F, Q], up [NE, F, Q], down [NE, Q, F], written as the GGUF shards hold them
+        # the expert bytes: F32 gate [NE, F, Q], up [NE, F, Q], down [NE, Q, F]
         gate = rng.standard_normal((NE, F, Q)).astype(np.float32) * 0.5
         up = rng.standard_normal((NE, F, Q)).astype(np.float32) * 0.5
         down = rng.standard_normal((NE, Q, F)).astype(np.float32) * 0.5
-        # form 1: one shard with the three roles back to back (offsets 0, gate bytes, gate + up bytes)
-        g_bytes, d_bytes = gate.size * 4, down.size * 4
-        shard1 = os.path.join(tmp, "one.gguf")
-        with open(shard1, "wb") as f:
-            f.write(gate.astype("<f4").tobytes()); f.write(up.astype("<f4").tobytes()); f.write(down.astype("<f4").tobytes())
-        # form 2: the three roles in three shards (the "gate,up,down" column)
-        names = ["g.gguf", "u.gguf", "d.gguf"]
-        for nm, arr in zip(names, (gate, up, down)):
-            with open(os.path.join(tmp, nm), "wb") as f:
-                f.write(arr.astype("<f4").tobytes())
+        g_bytes = gate.size * 4
+        # form 1: one shard with the three roles back to back (layer 0 offsets: base, base + gate bytes, base + gate + up bytes)
+        raw1 = gate.astype("<f4").tobytes() + up.astype("<f4").tobytes() + down.astype("<f4").tobytes()
+        base1 = write_meta_gguf(os.path.join(tmp, "one.gguf"), arch, NL, Q, F, NE, raw1)
+        # form 2: the three roles in three shards (layer 1, the "gate,up,down" column)
+        bases = []
+        for nm, arr in zip(("g.gguf", "u.gguf", "d.gguf"), (gate, up, down)):
+            bases.append(write_meta_gguf(os.path.join(tmp, nm), arch, NL, Q, F, NE, arr.astype("<f4").tobytes()))
         blob = 2 * (F * Q * 4) + Q * F * 4
         with open(os.path.join(tmp, "native_experts.txt"), "w") as f:
             f.write("# strata native experts v4: test pack (n_expert %d)\n" % NE)
-            f.write("0 0 0 0 %d 0 %d %d one.gguf\n" % (blob, g_bytes, g_bytes + g_bytes))
-            f.write("1 0 0 0 %d 0 0 0 g.gguf,u.gguf,d.gguf\n" % blob)   # layer 1 offsets: the three files start at 0
+            f.write("0 0 0 0 %d %d %d %d one.gguf\n" % (blob, base1, base1 + g_bytes, base1 + 2 * g_bytes))
+            f.write("1 0 0 0 %d %d %d %d g.gguf,u.gguf,d.gguf\n" % (blob, bases[0], bases[1], bases[2]))
         # the maps (the shapes align.py writes)
         maps = {
             "fwd_W": rng.standard_normal((H, Q)).astype(np.float32) * 0.3,
@@ -277,22 +323,14 @@ def selftest() -> None:
         for k, v in maps.items():
             np.save(os.path.join(tmp, k + ".npy"), v)
 
-        def write_spec(name: str, layer: int, expert: int, weight: float, n_expert: int = NE) -> str:
+        def write_spec(name: str, layer: int, expert: int, weight: float, extra: tuple = ()) -> str:
             p = os.path.join(tmp, name)
-            lines = ["host_layer 3", "qfn_layer %d" % layer, "qfn_expert %d" % expert, "qfn_n_embd %d" % Q,
-                     "qfn_n_ff %d" % F, "qfn_n_expert %d" % n_expert, "weight %r" % weight, "qfn_pack %s" % tmp]
+            lines = ["host_layer 3", "donor_layer %d" % layer, "donor_expert %d" % expert, "weight %r" % weight,
+                     "donor_pack %s" % tmp] + list(extra)
             lines += ["%s %s.npy" % (k, k) for k in maps]
             with open(p, "w") as f:
                 f.write("\n".join(lines) + "\n")
             return p
-
-        def edit(path: str, old: str, new: str) -> str:
-            with open(path) as f:
-                txt = f.read()
-            assert txt.count(old) == 1, old
-            with open(path, "w") as f:
-                f.write(txt.replace(old, new))
-            return path
 
         x = rng.standard_normal((3, H)).astype(np.float32)
         host = rng.standard_normal((3, H)).astype(np.float32)
@@ -320,34 +358,35 @@ def selftest() -> None:
 
         # (c) g = 0: the host row is unchanged, bit for bit
         R0 = load_row(load_spec(write_spec("s0.txt", 0, 2, 0.0)), H)
-        out0 = apply_row(R0, x, routed, host)
-        assert np.array_equal(out0, host), "g = 0 changed the row"
+        assert np.array_equal(apply_row(R0, x, routed, host), host), "g = 0 changed the row"
         print("ok  g = 0: the host row is bit-identical")
 
         # (d) a map of the wrong dtype is refused
         np.save(os.path.join(tmp, "bad_fwd.npy"), maps["fwd_W"].astype(np.float64))
-        spb = edit(write_spec("sb.txt", 0, 2, 0.5), "fwd_W fwd_W.npy", "fwd_W bad_fwd.npy")
+        spb = write_spec("sb.txt", 0, 2, 0.5)
+        with open(spb) as f:
+            txt = f.read().replace("fwd_W fwd_W.npy", "fwd_W bad_fwd.npy")
+        with open(spb, "w") as f:
+            f.write(txt)
         try:
             load_row(load_spec(spb), H)
             raise AssertionError("a float64 map was accepted")
         except ValueError as e:
             print("ok  float64 map refused: %s" % str(e)[:90])
 
-        # (e) a wrong spec shape (n_ff) is refused by the blob size
-        spw = edit(write_spec("sw.txt", 0, 2, 0.5), "qfn_n_ff %d" % F, "qfn_n_ff %d" % (F + 2))
+        # (e) an optional donor_n_ff check that the donor's GGUF contradicts is refused
         try:
-            load_row(load_spec(spw), H)
-            raise AssertionError("a wrong n_ff was accepted")
+            load_row(load_spec(write_spec("sw.txt", 0, 2, 0.5, extra=("donor_n_ff %d" % (F + 2),))), H)
+            raise AssertionError("a wrong donor_n_ff was accepted")
         except ValueError as e:
-            print("ok  wrong n_ff refused: %s" % str(e)[:90])
+            print("ok  wrong donor_n_ff refused: %s" % str(e)[:90])
 
-        # (f) a spec expert count that the pack's header does not give is refused
-        spn = write_spec("sn.txt", 0, 2, 0.5, n_expert=NE + 1)
+        # (f) an optional donor_n_expert check that the donor's GGUF contradicts is refused
         try:
-            load_row(load_spec(spn), H)
-            raise AssertionError("a wrong n_expert was accepted")
+            load_row(load_spec(write_spec("sn.txt", 0, 2, 0.5, extra=("donor_n_expert %d" % (NE + 1),))), H)
+            raise AssertionError("a wrong donor_n_expert was accepted")
         except ValueError as e:
-            print("ok  wrong n_expert refused: %s" % str(e)[:90])
+            print("ok  wrong donor_n_expert refused: %s" % str(e)[:90])
 
         # (g) g outside [0, 1] is refused
         try:
@@ -385,8 +424,8 @@ def main() -> int:
         H = a.host_n_embd
         x = np.random.default_rng(a.seed).standard_normal((a.random, H)).astype(np.float32)
     R = load_row(sp, H)
-    print("layer %d -> QFN layer %d expert %d, g = %g; rows %d, width %d" % (
-        sp["host_layer"], sp["qfn_layer"], sp["qfn_expert"], sp["weight"], x.reshape(-1, H).shape[0], H))
+    print("layer %d -> donor layer %d expert %d, g = %g; rows %d, width %d" % (
+        sp["host_layer"], sp["donor_layer"], sp["donor_expert"], sp["weight"], x.reshape(-1, H).shape[0], H))
     if a.routed and a.host:
         host = np.load(a.host, allow_pickle=False)
         out = apply_row(R, x, np.load(a.routed, allow_pickle=False), host)

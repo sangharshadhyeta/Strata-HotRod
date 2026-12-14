@@ -1,4 +1,4 @@
-// src/qdh/row.cpp - QDH phase 2, step 5: the spec loader, the .npy map loader, the QFN expert reader and the row's CPU compute.
+// src/qdh/row.cpp - QDH phase 2, step 5: the spec loader, the .npy map loader, the donor expert reader and the row's CPU compute.
 // See include/strata/qdh/row.hpp for the arithmetic and docs/qdh-proposals/engine_m1_notes.md for the hook points.
 //
 // Used by the prompt hook (prefill.cpp, STRATA_QDH_ROW).  It needs strata_kernels_cpu's native_expert.cpp (native_fmt,
@@ -9,10 +9,14 @@
 
 #include "ggml.h"
 
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/family_layout.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -72,6 +76,7 @@ bool parse_float(const std::string& v, float& out) {
 // The one expert's line of native_experts.txt: its formats, its blob size, and per role (gate, up, down) the GGUF offset of
 // expert 0 and the shard that holds the role's tensor.
 struct PackLine {
+    int64_t n_expert_hdr = 0;        ///< the header's "(n_expert N)" (0: the header does not say)
     int64_t gu_type = -1, d_type = -1;
     uint64_t blob = 0;
     uint64_t off[3] = {0, 0, 0};
@@ -81,7 +86,7 @@ struct PackLine {
 // The pack's header ("# strata native experts vN: ... (n_expert N)"): the version must be one the engine's own reader takes
 // (expert_layout.cpp: v5 is another engine's Hadamard-folded pack, above kExpertLayoutVersion a newer packer), a latent pack
 // (expert_embd in the header) is refused, and the expert count must be the spec's.
-bool check_pack_header(const std::string& line, int64_t n_expert, std::string& err) {
+bool check_pack_header(const std::string& line, int64_t& n_expert_hdr, std::string& err) {
     static const char tag[] = "# strata native experts v";
     if (line.compare(0, sizeof tag - 1, tag) == 0) {
         const int version = std::atoi(line.c_str() + sizeof tag - 1);
@@ -95,17 +100,11 @@ bool check_pack_header(const std::string& line, int64_t n_expert, std::string& e
         }
     }
     const size_t at = line.find("(n_expert ");
-    if (at != std::string::npos) {
-        const int64_t have = (int64_t) std::atoll(line.c_str() + at + 10);
-        if (have != n_expert) {
-            err = "qdh row: native_experts.txt has " + std::to_string(have) + " experts per layer, the spec says " + std::to_string(n_expert);
-            return false;
-        }
-    }
+    if (at != std::string::npos) n_expert_hdr = (int64_t) std::atoll(line.c_str() + at + 10);   // checked against the GGUF by open()
     return true;
 }
 
-bool read_pack_line(const std::string& txt, int64_t layer, int64_t n_expert, PackLine& L, std::string& err) {
+bool read_pack_line(const std::string& txt, int64_t layer, PackLine& L, std::string& err) {
     std::ifstream in(txt);
     if (!in) {
         err = "qdh row: cannot open " + txt;
@@ -116,7 +115,7 @@ bool read_pack_line(const std::string& txt, int64_t layer, int64_t n_expert, Pac
     while (std::getline(in, line)) {
         if (!line.empty() && line[line.size() - 1] == '\r') line.pop_back();
         if (!line.empty() && line[0] == '#') {
-            if (!check_pack_header(line, n_expert, err)) return false;
+            if (!check_pack_header(line, L.n_expert_hdr, err)) return false;
             continue;
         }
         if (line.empty()) continue;
@@ -206,9 +205,10 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         return false;
     }
     const std::string dir = dir_of(path);
-    static const char* const kKeys[] = {"host_layer", "qfn_layer", "qfn_expert", "qfn_n_embd", "qfn_n_ff", "qfn_n_expert", "weight",
-                                        "qfn_pack", "qfn_shard_dir", "fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W",
-                                        "bwd_in_mean", "bwd_out_mean"};
+    // required keys; the three donor_n_* keys and donor_shard_dir are optional (the first three are checks, see RowSpec)
+    static const char* const kRequired[] = {"host_layer", "donor_layer", "donor_expert", "weight", "donor_pack", "fwd_W", "fwd_in_mean",
+                                            "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean"};
+    static const char* const kOptional[] = {"donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir"};
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(in, line)) {
@@ -221,7 +221,8 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         std::getline(ss, value);
         value = trim(value);
         bool known = false;
-        for (const char* k : kKeys) known = known || key == k;
+        for (const char* k : kRequired) known = known || key == k;
+        for (const char* k : kOptional) known = known || key == k;
         if (!known) {
             err = "qdh row: unknown spec key '" + key + "'";
             return false;
@@ -236,30 +237,36 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         }
         kv[key] = value;
     }
-    for (const char* k : kKeys) {
-        if (kv.count(k) == 0 && std::strcmp(k, "qfn_shard_dir") != 0) {
+    for (const char* k : kRequired) {
+        if (kv.count(k) == 0) {
             err = std::string("qdh row: spec has no '") + k + "'";
             return false;
         }
     }
     RowSpec r;
     auto as_int = [&](const char* k, int64_t& out) {
-        if (kv.count(k) == 0) return true;   // only qfn_shard_dir may be absent among the strings; ints are all required above
+        if (kv.count(k) == 0) return true;
         if (!parse_int(kv[k], out)) {
             err = std::string("qdh row: '") + k + "' is not a whole number: " + kv[k];
             return false;
         }
         return true;
     };
-    if (!as_int("host_layer", r.host_layer) || !as_int("qfn_layer", r.qfn_layer) || !as_int("qfn_expert", r.qfn_expert) ||
-        !as_int("qfn_n_embd", r.qfn_n_embd) || !as_int("qfn_n_ff", r.qfn_n_ff) || !as_int("qfn_n_expert", r.qfn_n_expert))
+    if (!as_int("host_layer", r.host_layer) || !as_int("donor_layer", r.donor_layer) || !as_int("donor_expert", r.donor_expert) ||
+        !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
+        !as_int("donor_n_expert", r.donor_n_expert_req))
         return false;
+    if (r.host_layer < 0 || r.donor_layer < 0 || r.donor_expert < 0 || r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 ||
+        r.donor_n_expert_req < 0) {
+        err = "qdh row: a layer, an expert or an optional check is negative";
+        return false;
+    }
     if (!parse_float(kv["weight"], r.weight) || r.weight < 0.0f || r.weight > 1.0f) {
         err = "qdh row: 'weight' must be a number in [0, 1]: " + kv["weight"];
         return false;
     }
-    r.qfn_pack = resolve(dir, kv["qfn_pack"]);
-    r.qfn_shard_dir = kv.count("qfn_shard_dir") != 0 ? resolve(dir, kv["qfn_shard_dir"]) : std::string();
+    r.donor_pack = resolve(dir, kv["donor_pack"]);
+    r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv["donor_shard_dir"]) : std::string();
     r.fwd_W = resolve(dir, kv["fwd_W"]);
     r.fwd_in_mean = resolve(dir, kv["fwd_in_mean"]);
     r.fwd_out_mean = resolve(dir, kv["fwd_out_mean"]);
@@ -331,20 +338,54 @@ bool load_npy_f32(const std::string& path, int64_t n_elems, std::vector<float>& 
 }
 
 bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
-    if (host_n_embd <= 0 || s.host_layer < 0 || s.qfn_layer < 0 || s.qfn_expert < 0 || s.qfn_n_embd <= 0 || s.qfn_n_ff <= 0 ||
-        s.qfn_n_expert <= 0 || s.qfn_expert >= s.qfn_n_expert) {
-        err = "qdh row: the spec's layers, expert or widths are out of range";
+    if (host_n_embd <= 0 || s.host_layer < 0 || s.donor_layer < 0 || s.donor_expert < 0) {
+        err = "qdh row: the spec's layers or expert are out of range";
         return false;
     }
     if (!std::isfinite(s.weight)) {
         err = "qdh row: weight is not finite";
         return false;
     }
-    const int64_t H = host_n_embd, Q = s.qfn_n_embd, F = s.qfn_n_ff;
+    const int64_t H = host_n_embd;
 
-    // 1. the expert's format and its blob size, from QFN's own pack line
+    // 1. the donor's line in its pack: formats, blob size, and the shard that names its tensors
     PackLine L;
-    if (!read_pack_line(s.qfn_pack + "/native_experts.txt", s.qfn_layer, s.qfn_n_expert, L, err)) return false;
+    if (!read_pack_line(s.donor_pack + "/native_experts.txt", s.donor_layer, L, err)) return false;
+    const std::string dir = s.donor_shard_dir.empty() ? s.donor_pack : s.donor_shard_dir;
+
+    // 2. the donor's widths, expert count and layer count from its own GGUF: the engine's geometry reader (family_layout.hpp), so
+    //    any family it knows is read the same way.  The shard is the first one the pack's line names for this layer.
+    int64_t top_k = 0;
+    core::ModelGeometry geo;
+    try {
+        const strata::GgufModel model = strata::GgufModel::open(dir + "/" + L.shard[0]);
+        if (!core::geometry_from_gguf(model.meta(), geo, top_k, err)) {
+            err = "qdh row: the donor's GGUF geometry: " + err;
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = std::string("qdh row: the donor's GGUF: ") + e.what();
+        return false;
+    }
+    const int64_t Q = geo.n_embd, F = geo.n_ff, NE = geo.n_expert;
+    if (s.donor_layer >= geo.n_layers || s.donor_expert >= NE) {
+        err = "qdh row: donor layer " + std::to_string(s.donor_layer) + " or expert " + std::to_string(s.donor_expert) +
+              " is out of the donor's " + std::to_string(geo.n_layers) + " layers x " + std::to_string(NE) + " experts";
+        return false;
+    }
+    if (L.n_expert_hdr != 0 && L.n_expert_hdr != NE) {
+        err = "qdh row: the pack header says " + std::to_string(L.n_expert_hdr) + " experts per layer, the donor's GGUF says " +
+              std::to_string(NE);
+        return false;
+    }
+    if ((s.donor_n_embd_req != 0 && s.donor_n_embd_req != Q) || (s.donor_n_ff_req != 0 && s.donor_n_ff_req != F) ||
+        (s.donor_n_expert_req != 0 && s.donor_n_expert_req != NE)) {
+        err = "qdh row: the spec's donor_n_embd / donor_n_ff / donor_n_expert differ from the donor's GGUF (" + std::to_string(Q) + " / " +
+              std::to_string(F) + " / " + std::to_string(NE) + ")";
+        return false;
+    }
+
+    // 3. the expert's format and its blob size, from the pack line
     NativeFmt fmt;
     if (!native_fmt((int) L.gu_type, (int) L.d_type, Q, F, fmt, err)) return false;
     if (fmt.tail_off != 0) {
@@ -352,20 +393,19 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         return false;
     }
     if ((uint64_t) fmt.bytes != L.blob) {
-        err = "qdh row: layer " + std::to_string(s.qfn_layer) + "'s blob is " + std::to_string(L.blob) + " B but n_embd " +
-              std::to_string(Q) + " / n_ff " + std::to_string(F) + " make " + std::to_string(fmt.bytes) + " B (wrong spec shape)";
+        err = "qdh row: layer " + std::to_string(s.donor_layer) + "'s blob is " + std::to_string(L.blob) + " B but n_embd " +
+              std::to_string(Q) + " / n_ff " + std::to_string(F) + " make " + std::to_string(fmt.bytes) + " B (the GGUF and the pack disagree)";
         return false;
     }
 
     // 2. the expert's three slices into one contiguous blob: [gate | up | down], expert e at role_off + e * role_bytes
-    const std::string dir = s.qfn_shard_dir.empty() ? s.qfn_pack : s.qfn_shard_dir;
     const uint64_t role_bytes[3] = {(uint64_t) fmt.up_off, (uint64_t) fmt.up_off, (uint64_t) fmt.bytes - (uint64_t) fmt.down_off};
     const uint64_t dst_off[3] = {0, (uint64_t) fmt.up_off, (uint64_t) fmt.down_off};
     raw_.assign((size_t) fmt.bytes + 64, 0);
     const uintptr_t p = reinterpret_cast<uintptr_t>(raw_.data());
     blob_ = raw_.data() + ((64 - (p & 63)) & 63);
     for (int r = 0; r < 3; ++r) {
-        const uint64_t at = L.off[r] + (uint64_t) s.qfn_expert * role_bytes[r];
+        const uint64_t at = L.off[r] + (uint64_t) s.donor_expert * role_bytes[r];
         if (!read_at(dir + "/" + L.shard[r], at, blob_ + dst_off[r], (size_t) role_bytes[r], err)) return false;
     }
 
@@ -414,7 +454,7 @@ void QdhRow::compute(const float* x, float* y) {
     }
     for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] += fwd_out_[(size_t) j];
 
-    // ye = QFN expert(q)
+    // ye = donor expert(q)
     native_expert_forward(fmt_, blob_, q_.data(), h_.data(), ye_.data());
 
     // y = (ye - bwd_in) @ bwd_W + bwd_out

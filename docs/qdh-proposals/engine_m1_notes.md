@@ -5,12 +5,12 @@ Read by hand; nothing built or run.
 
 ## 1. What the row is
 
-For one host layer `hl` (Qwen4 35B) and one QFN layer `ql`, one fixed QFN expert `e`, and a scalar weight `g`:
+For one host layer `hl` (Qwen4 35B) and one donor layer `ql`, one fixed donor expert `e`, and a scalar weight `g`:
 
 ```
 x      = host MoE input of that layer, one token, width H (the host's n_embd, 2048)
-q      = (x - fwd_in_mean) @ fwd_W + fwd_out_mean          width Q (QFN n_embd, 2560)   fwd_W is [H, Q]
-h      = silu(q @ Wgate_e^T) * (q @ Wup_e^T)               width F (QFN expert FFN, 640)
+q      = (x - fwd_in_mean) @ fwd_W + fwd_out_mean          width Q (donor n_embd, 2560)   fwd_W is [H, Q]
+h      = silu(q @ Wgate_e^T) * (q @ Wup_e^T)               width F (donor expert FFN, 640)
 ye     = h @ Wdown_e^T                                      width Q
 y      = (ye - bwd_in_mean) @ bwd_W + bwd_out_mean          width H                      bwd_W is [Q, H]
 bo += g * (y - r)     (r = the host's routed part of bo; skipped entirely when g == 0). Corrected in M4 (section 6).
@@ -49,7 +49,7 @@ row of width N per token, the same vector the router reads).
 - The window is captured by `record_window` and replayed; issue #31 / docs/SPEC-capture.md: no CUDA call that
   needs a host round trip and no host call inside a window.
 
-Consequence: a QFN row computed on the CPU needs `x` (device `mixed_`) on the host and `bo_` back on the device
+Consequence: a donor row computed on the CPU needs `x` (device `mixed_`) on the host and `bo_` back on the device
 between the combine (6266-6288) and the stream write (6327). That is a host sync inside the window, so the decode
 window cannot take the CPU version. A GPU version is three GEMV-class launches plus the expert (see section 4).
 
@@ -103,14 +103,14 @@ window cannot take the CPU version. A GPU version is three GEMV-class launches p
 - Host MoE output is one vector per token (`bo`, width N); the 4 HC streams see it only through the inject weights
   in `gr_write` (verify.cpp:6327-6338, prefill.cpp:6529-6628). So adding `g*y` to `bo` is the same as the shared
   expert contribution to the streams: a row of the MoE output, not a stream operation.
-- The QFN expert format: its native pack (`native_experts.txt` v4, /mnt/nvme/strata-data/packs/q4kxl) gives per
+- The donor expert format: its native pack (`native_experts.txt` v4, /mnt/nvme/strata-data/packs/q4kxl) gives per
   layer `gu_type dt offset blob_bytes gate_off up_off down_off shard`; each role's tensor is in its GGUF shard,
   expert e at `role_off + e * role_bytes` (the same reading as tools/qdh/expert_probe.py:Pack.expert). The blob
   the CPU kernels use is [gate | up | down] contiguous (native_fmt: up_off = gu_row*n_ff, down_off = 2*up_off).
 - `expert_layout_load` (src/kernels/cpu/expert_layout.cpp:388) is a process-wide singleton for the host's pack.
-  A QFN reader must not call it (it would replace the host's layout). The new loader parses the same file itself.
+  A donor reader must not call it (it would replace the host's layout). The new loader parses the same file itself.
 - `native_fmt` / `native_expert_forward` take geometry as arguments (no 2560/640 constants at the call).
-- Dims: QFN n_embd and n_ff come from the spec; the loader checks that `native_fmt().bytes` equals the pack's
+- Dims: donor n_embd and n_ff come from the spec; the loader checks that `native_fmt().bytes` equals the pack's
   `blob_bytes` column, so a wrong spec fails loudly.
 
 ## 6. M4 review (14 Dec, second agent): what was checked, what changed

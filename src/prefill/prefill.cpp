@@ -516,7 +516,7 @@ inline bool pf_fused_combine() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_FUSED_COMBINE"); return e && e[0] == '1'; }();
     return v;
 }
-// QDH phase 2, M4 (prompt path; docs/qdh-proposals/engine_m1_notes.md): STRATA_QDH_ROW=<spec.json> adds one QFN expert's
+// QDH phase 2, M4 (prompt path; docs/qdh-proposals/engine_m1_notes.md): STRATA_QDH_ROW=<spec.json> adds one donor expert's
 // corrected output to one host layer's MoE output: bo += g * (y - routed).  The spec is read once, on the first prompt that
 // reaches an MoE block; unset, nothing below runs.  The row is refused (message, row off) where bo is not formed by the
 // combine: the fused combine, a multi-GPU peer, the loop, latent experts.

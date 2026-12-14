@@ -68,7 +68,7 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
     }
     QdhRow row;   // host copies only: uploaded below, then dropped
     if (!row.open(s, host_n_embd, err)) return false;
-    const int64_t H = row.host_n_embd(), Q = row.qfn_n_embd(), F = row.qfn_n_ff();
+    const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff();
     host_layer_ = s.host_layer;
     H_ = H;
     Q_ = Q;
