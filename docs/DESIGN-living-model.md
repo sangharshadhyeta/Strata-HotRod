@@ -1,5 +1,17 @@
 # The living model: a system that slowly rewrites its router and experts
 
+**Revision 14 Dec 2026.** What changed: sections 3.2 and 3.3 now describe the router of [DESIGN-router.md](DESIGN-router.md) - one
+trained router across all layers that reads what each layer's mixing step brought in, says what to load ahead, commits the
+selection and may point to donor experts, with the model's weights frozen and the router starting as an exact copy of the model's
+own. The router's training signal (§3.2) is taken from published router-only methods on frozen models: AAR as the primary, with
+RoMA, Temporally Extended MoE and ReMoE's KL trust term as alternatives under comparison; the comparison is pending and the choice is
+the owner's. Section 7 no longer sets the router's target; its sentences about the router are amended, and the rest of it stands.
+Why: two measured facts. (a) The wiring from the weights: each router's sensitivity to what its layer's mixing step writes is at or
+below chance - 35B: attention layers 0.85x chance in gain and 0.66x in subspace share, recurrent layers 0.99x and 0.90x; QFN: attention
+0.91x and 0.72x, recurrent 1.06x and 1.00x (STATUS-router.md, b). (b) The fixed rank-1 router push along the measured "already had"
+direction gave no gain and one wrong answer, and was disqualified (DESIGN-router.md §7). The earlier text of 3.2 and 3.3 is kept
+below the new text, marked as superseded.
+
 *Design note, 8 Nov 2026. Builds on [DESIGN-planned-moe.md](DESIGN-planned-moe.md). Everything is learned from the user's own traffic
 (self-learned only: no downloaded expert lists, no outside domain variants).*
 
@@ -62,16 +74,46 @@ Each SSD read of a cold expert gives its exact input x and output y for free. A 
 fit so that `resident stand-in(x) + B·A·x ≈ y` - plain regression on one expert, no backpropagation through the model. It extends today's
 stand-in learning (one scale per pair) to a matrix. When an approximation passes the gate, its expert can be moved to the masked set.
 
-### 3.2 Router co-adaptation
-Low-rank updates to each layer's router matrix (and the per-expert bias of "Rewiring Experts on the Fly"), trained against the exact
-router's choices (KL anchor) plus a byte cost per tier. Routing concentrates on the working set - only as far as the gate allows.
+### 3.2 Router co-adaptation: the router of DESIGN-router.md
+One trained router for the whole stack, designed in [DESIGN-router.md](DESIGN-router.md), which is the reference for it (not repeated
+here). It reads what each layer's mixing step brought in from the past, says what to load ahead and commits the selection for the
+layer, and may point to donor experts as well as the host's. Only the router's parameters are trained; the experts, attention,
+recurrent layers and any donor stay frozen. It starts as an exact copy of the model's own router, so with it switched off the engine
+runs the model's own router.
+
+**The router's training signal.** Taken from the published router-only methods on frozen models, not from a reward or preference of
+our own (§7.1):
+- **AAR** (arXiv 2609.20974, primary): next-token loss, with the router and a small added part trained and everything else frozen.
+  GSM8K 51.99 -> 55.36 over routing-only tuning on OLMoE; MATH-500 78.47 -> 79.60 on the 35B (spreads overlap); all-layer use costs
+  MMLU -2.1, so mid and late layers are the working setting.
+- **RoMA** (arXiv 2511.07419): task loss plus a routing-manifold term that pulls a sample's routing toward that of similar samples the
+  model answered correctly. Averages 67.6 -> 76.2, 66.6 -> 74.7, 74.0 -> 79.5 (the report does not pair these with models).
+- **Temporally Extended MoE** (arXiv 2604.20156): reward is the original model's log-probability difference, trained by policy
+  gradient; it trades accuracy for fewer expert switches.
+- **ReMoE** (arXiv 2605.27081): a KL trust term to the original router; MMLU essentially unchanged, GSM8K and IFEval slightly down
+  (summary figures).
+
+The comparison of these is pending; the choice is the owner's.
 
 ### 3.3 Routing that moves earlier
-The look-ahead already predicts layers +1, +2, +4 (89 / 80 / 72% of the needed experts today, plain router 77 / 65 / 54%).
-- **Confident prediction is used:** when the learned guess for layer l is confident, the engine routes on it and keeps layer l's own
-  router as a check; a mismatch is a sample (as the stop re-check is).
-- **The router is rewarded for agreeing with the early guess** (in §3.2's loss), so router and predictor converge from both sides.
-- Over weeks the agreement rises layer by layer: routing decided 1, then 2, then 4 layers early - the pre-gated design, learned live.
+The router's load-ahead output is its early part (DESIGN-router.md §4). The look-ahead already predicts layers +1, +2 and +4: 89 / 80 /
+72% of the needed experts today, against 77 / 65 / 54% for the plain router. Its nominations go to the existing read-ahead and
+promotion machinery, unchanged; the committed picks are the router's own, and a committed pick that is not resident is served by the
+stand-in rule. The aim is that agreement rises layer by layer over the weeks, so that routing is decided 1, then 2, then 4 layers
+early; it is measured per layer (DESIGN-router.md §8).
+
+> *Superseded text of 3.2 and 3.3 (8 Nov 2026; kept for history, not the design):*
+>
+> *3.2 Router co-adaptation.* Low-rank updates to each layer's router matrix (and the per-expert bias of "Rewiring Experts on the
+> Fly"), trained against the exact router's choices (KL anchor) plus a byte cost per tier. Routing concentrates on the working set -
+> only as far as the gate allows.
+>
+> *3.3 Routing that moves earlier.* The look-ahead already predicts layers +1, +2, +4 (89 / 80 / 72% of the needed experts today, plain
+> router 77 / 65 / 54%).
+> - *Confident prediction is used:* when the learned guess for layer l is confident, the engine routes on it and keeps layer l's own
+>   router as a check; a mismatch is a sample (as the stop re-check is).
+> - *The router is rewarded for agreeing with the early guess* (in §3.2's loss), so router and predictor converge from both sides.
+> - Over weeks the agreement rises layer by layer: routing decided 1, then 2, then 4 layers early - the pre-gated design, learned live.
 
 ### 3.4 The periodic repack (weekly)
 Masked experts' corrections are folded into the pack's side file; bits are re-allocated by measured use (more for the working set,
@@ -124,16 +166,17 @@ it is - no reward of our own design (no "the command ran" bonus):
   preference optimisation of the vector alone) is the stronger variant when plain averaging is too noisy.
 - **From a direction to an edit:** Steer2Edit's closed form turns the steering vector into rank-1 edits of the components that carry it,
   so the behaviour lives in the weights - no gradient through the model, no adapter at run time, no serving overhead.
-- **The same for efficiency:** the router deltas (§3.2) and the absorption corrections (§3.1) are written the same way - closed-form or
-  regression deltas, folded at the repack (§3.4).
+- **The same for efficiency:** the absorption corrections (§3.1) are written the same way - closed-form or regression deltas, folded
+  at the repack (§3.4). The router is not written this way: its target is set in §3.2, from the published router-only methods.
 - **Every edit is a proposal:** it passes the panel, the frozen-base probe, the canary and a hand-read sample (§4, §6), or it is dropped.
 
 ### 7.3 Gradient fine-tuning, in specific cases and areas
 Closed-form edits carry one direction per edit; some changes need more. Then - and only there - the system fine-tunes with gradients,
 by the same RLHF signal (DPO on the preference pairs, GRPO on the reward-model groups, as TRL / OpenRLHF / verl implement them):
-- **When:** an edit that fails the gate twice for the same behaviour; a behaviour that needs several directions at once; the planner and
-  the router deltas, whose targets (§3.2, §3.3) are naturally losses.
-- **Where:** only pieces small enough for the card - the routers, the planner, attention and the working set's low-rank adapters -
+- **When:** an edit that fails the gate twice for the same behaviour; a behaviour that needs several directions at once; the planner,
+  whose target (§3.3) is naturally a loss. The router's target is not set in this section: it is set in §3.2, from the published
+  router-only methods.
+- **Where:** only pieces small enough for the card - the router (trained as §3.2 sets it), the planner, attention and the working set's low-rank adapters -
   never the whole model, never the base file.
 - **How it stays overhead-free:** idle time only (nights), and the adapter is folded into the weights' delta at the repack (§3.4), so serving
   runs the same kernels at the same speed.

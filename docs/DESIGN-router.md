@@ -207,11 +207,20 @@ blog and Demons in the Detail (no mechanism; abstract only); TT-LoRA MoE (task-l
 ## 5. Training
 
 - Only the router's parameters change. The teacher is the frozen model itself.
-- **Forward only.** The engine cannot push an error back through the model, and a model of this size cannot be trained
-  on this card. Learning is layer by layer from what the engine computes anyway, as the look-ahead learner and the
-  sample log already do.
-- **First target: the model's own routing** - the look-ahead learner's existing target. This needs no decision about
-  what "better" means, and the history input earns its place only if it improves prediction on held-out text.
+- **Training signal (owner, 14 Dec 2026):** taken from the published router-only methods on frozen models, as set out in
+  [DESIGN-living-model.md](DESIGN-living-model.md) §3.2. AAR (arXiv 2609.20974) is the primary; RoMA (arXiv 2511.07419),
+  Temporally Extended MoE (arXiv 2604.20156) and ReMoE's KL trust term (arXiv 2605.27081) are alternatives under comparison.
+  The comparison is pending; the choice is the owner's.
+- **First stage: imitation.** The router starts as an exact copy of the model's router and first learns the model's own
+  routing - the look-ahead learner's existing target. This needs no decision about what "better" means, and the history
+  input earns its place only if it improves prediction on held-out text.
+- **Forward only (under review, not decided here).** The engine cannot push an error back through the model, and a model of
+  this size cannot be trained on this card. The published signals named above do not fit that: the group C report found
+  that every router-training method it read backpropagates (at least into the gate), and Temporally Extended MoE uses policy
+  gradients. Whether the engine can run them is open. Learning is layer by layer from what the engine computes anyway, as
+  the look-ahead learner and the sample log already do.
+- Hard rules, stated in [DESIGN-living-model.md](DESIGN-living-model.md) (§4, §6, §7): every change passes the gate; no reward
+  of our own design; no serving overhead.
 - The target for *pointing at the donor* and for *using the history to decide differently* is decided after that
   (§8).
 
@@ -239,8 +248,7 @@ measure (flags honest step-by-step work); route periodicity as a signal; self-pr
 1. Does the mixing-step part of the router's input carry the past in a usable form? (The tap recording under way.)
 2. From the weights alone: how strongly is each router wired to what the mixing step writes? (Being measured.)
 3. Does the history input improve the prediction of the model's own routing, per layer, on held-out text?
-4. The target beyond imitation: what teaches the router to choose a donor expert, and to choose differently because
-   of the history? Candidates so far: the donor model's own result on the same text; how the reply ended. Undecided.
+4. The target beyond imitation: which published recipe (comparison pending, owner's choice; §5).
 5. The decode path: there the engine folds the mixing step's write into the streams in place, so the split needs a
    kernel change (the prompt path has it).
 6. The number of experts per token is fixed at build time in the kernels (8 or 10): a router that wants more or fewer
