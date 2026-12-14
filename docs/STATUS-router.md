@@ -3,6 +3,13 @@
 **Rule (14 Dec):** STRATA_LEARN_PROFILE=0 does NOT cover the look-ahead learner: its file predictor-<id>.bin is loaded and
 saved beside --expert-profile (the 35B: /mnt/nvme/qwen4-pack/learned/). Every test runs from a copied learned folder
 (lafix_ab.sh / RT_PROFILE_DIR) or with STRATA_LA_LEARN=0.
+**Learned folder check (14 Dec, read-only, /tmp/rt_learned_cmp/):** against the only earlier snapshot (subfit/snap/host,
+22:38): the predictor changed in all 112 leader cells (normal serving 22:38-23:04 and 23:10-23:18) and one learner reset
+(layer 7 d=1, by its own check, in the 23:10 normal-serving session). My tap test engines (23:04, 23:07) ran with the
+learner "not on": no predictor training or save. BUT each wrote "4218 tokens added to the scores" to profile-learned.bin
+although STRATA_LEARN_PROFILE=0 was set (confirmed in the engine environment) - a second isolation gap (the copied-folder
+harness also redirects --expert-profile-save). Restore not advisable (it would discard legitimate serving learning; no
+state between). Nothing restored.
 
 *Updated 14 Dec 2026, late evening. Per item: state, what was run with numbers and where, what is open.*
 
