@@ -48,8 +48,26 @@ Decisions taken by the lead (reasons):
 ### 2. Pair and fit - tools exist (align.py, expert_probe.py on `qdh-probe`); row-limited (align2); output map missing
 ### 3. Donor experts + row - M4/M5 drafts on `qdh-engine-m1` / `qdh-row-device`; gaps (a)-(e) open
 ### 4. Probe span - code on `qdh-probe`, no numbers
-### 5. Learn - `qdh-unlock-tools` (41 py tests pass, subfit_fit never compiled); harm-idle = notes only
-### 6. Evaluate - 80-item panel outside the tree; too easy; runner not in research_run.py
+### 5. Learn - subfit_fit not yet built; idle exact pass blocked on a state decision
+- `subfit_fit`: the build target already exists (CMakeLists.txt ~2243, CUDA/HIP builds; lead checked) and the unit test
+  `subfit_fit_math_test` too (STRATA_BUILD_TESTS). The agent read the shape-agnostic code against the current headers and
+  found no mismatch. Build needs a window with 8095 stopped (the build's 12 GB cap does not fit beside the server);
+  its test needs a sample file (`STRATA_SUBFIT_LOG=1`), none exists for either model.
+- Idle exact pass (`qdh-harm-idle2`, 91f39eb83, notes only): the teacher-forced exact pass already exists (prompt windows
+  are exact; `Verifier::window_logprobs`, the `STRATA_LOGPOS` path, has the exact argmax). Blocker found: replaying a
+  finished request through the prompt path rewrites the session's K/V and the recurrent (GDN) state; a pass abandoned
+  for a new request leaves the recurrent state at the wrong position. Needs a decision (owner question 1).
+- agnostic: subfit_fit yes by reading (sizes from --gguf); not run.
+### 6. Evaluate - code done on `qdh-panel` (d0e48b717, 88ba2f3d0), reviewed; no leg run yet
+- `tools/research_run.py`: JSON questions (id, answer, token_need), `--split` (held-out half by sha256 of the id, per
+  category), full reasoning saved, `review` (sheet + blank verdict TSV) and `table` (per-question grid, totals per
+  half, donor-win / control / disqualifying lists). Right/wrong comes only from the verdict file the reader fills; the
+  ANSWER line is extracted for display only (lead read the diff: no string match decides anything). Old plain-text
+  runs unchanged. 9 unit tests pass (lead re-ran them).
+- `data/qdh_panel/panel.jsonl`: 144 items (80 old, d001 made unambiguous; 64 new, answers computed by the builder
+  `tools/qdh/panel/build_panel.py`, uniqueness asserted by brute force). Lead re-computed d095, d105, d135: match.
+- Open: the three legs on 8095 (host, donor, hybrid); new items' difficulty unmeasured. agnostic: yes (legs are names
+  and URLs; nothing about a model in the tool).
 
 ## 3. Merges
 
@@ -57,4 +75,6 @@ Decisions taken by the lead (reasons):
 
 ## 4. Open questions for the owner
 
-(none yet)
+1. Idle exact pass: replay in place over the finished request (its K/V gets the exact values for the same tokens, which
+   the next turn reuses) with the recurrent state snapshotted before and restored if the pass is abandoned - or a
+   separate scratch session (a second K/V in VRAM)? The lead's proposal is the first.
