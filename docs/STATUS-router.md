@@ -14,10 +14,16 @@
 
 ### a. The tap (STRATA_ROUTER_TRACE_MIXPART)
 - **State:** fix ad2196a44 reviewed by the lead (m.bo read in place is sound: its only later writers are half 1's MoE
-  combines, after the hook; carve and bytes-needed agree; per-request counts). Build + two recordings of the 240
-  paired cases queued behind the 8095 lock (`/root/.claude/jobs/743230e4/tmp/rt_tap.sh`): arm `def` (served path,
-  gate recomputed for the share) and arm `unf` (STRATA_HC_UPMIX=0, the exact split). Traces to
-  `/mnt/nvme/strata-data/qdh/router/tap/`. Logs in `.../tmp/rt_tap/`.
+  combines, after the hook; carve and bytes-needed agree; per-request counts). **Built and recorded 14 Dec 23:04-23:10**
+  (`.../tmp/rt_tap.sh`, logs `.../tmp/rt_tap/`): the 240 paired cases twice on the 35B, exact experts, 262144 context -
+  arm `def` (served path) and arm `unf` (STRATA_HC_UPMIX=0, confirmed in the engine's environment). Engine log, every
+  request in both arms: "layers recorded 40, layers refused 0". Traces `/mnt/nvme/strata-data/qdh/router/tap/
+  q4_pairs2_tap_{def,unf}.rtr2`, 13.8 GB each (7.0 GB without the tap). 8095 restored (health ok).
+- **Tools** (reviewed): `rt-offline` 3c3f37022 tools/predictor/router_offline.py (`extract`: per-layer arrays + labels
+  W_l x_l from the GGUF; main layers only, cross-checked against the GGUF's block count minus the next-token block);
+  `rt-tapm` 60400c788 tools/qdh/tap_measure.py (size, separation via the probe.py logic on W xmix / W rest / W x,
+  overlap of top-K(W xmix) with the picks now and 1/4/16 tokens earlier, with the route's own persistence and the rest
+  part as baselines; `compare` flags differences that change a conclusion).
 - **Open:** the measurement (share of the router input per layer; separation of "already had" vs "new" from the router
   on the mixing part alone; overlap of the past part's experts with the picks), both arms compared.
 
