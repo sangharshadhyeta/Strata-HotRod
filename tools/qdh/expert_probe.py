@@ -68,69 +68,24 @@ def pooled(Y: np.ndarray, P: np.ndarray) -> dict:
     return {"cos": align.cosine(Y, P), "rel_err": align.rel_err(Y, P)}
 
 
-def probe_pair(pair: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, common: np.ndarray, splits: dict,
-               deqA, deqB, WrA_fn, WrB_fn, ntop: list, ha: int, hb: int, span: bool = False) -> dict:
-    a, b = pair["a_layer"], pair["b_layer"]
-    keyA = common // align.KEY
-    tr = np.isin(keyA, splits["train"])
-    va = np.isin(keyA, splits["val"])
-    te = np.isin(keyA, splits["test"])
-    res = {"a_layer": a, "b_layer": b, "coarse_r2": pair["coarse_r2"], "fwd_test_r2": pair["fwd"]["test_r2"],
-           "bwd_test_r2": pair["bwd"]["test_r2"], "rows": {"train": int(tr.sum()), "val": int(va.sum()), "test": int(te.sum())}}
-    if te.sum() == 0 or tr.sum() < 16:
-        res["error"] = "too few rows (train %d test %d)" % (tr.sum(), te.sum())
-        return res
-    XA = align.x_of(recA, a, idxA[a])                       # host MoE inputs, common rows
-    IDA = align.ids_of(recA, a, idxA[a])                    # host recorded picks
-    XB = align.x_of(recB, b, idxB[b])                       # donor REAL MoE inputs, same tokens
-    IDB = align.ids_of(recB, b, idxB[b])                    # donor recorded picks
-    WrA, WrB = WrA_fn(a), WrB_fn(b)
-    res["checks"] = {"host_picks_are_router_topk": pick_match(IDA, WrA, XA),
-                     "donor_picks_are_router_topk": pick_match(IDB, WrB, XB)}
-    # host routed output, and the same with its weakest recorded pick dropped
-    hout, wA = lt.moe_routed(deqA, a, XA, IDA, WrA, mix=True)
-    H = hout.numpy()
-    keep = np.ones(IDA.shape, bool)
-    keep[np.arange(len(IDA)), np.argmin(wA, axis=1)] = False
-    Hdrop = lt.moe_routed(deqA, a, XA, IDA, WrA, mix=True, keep=keep)[0].numpy()
-    res["host_drop_weakest_pick"] = pooled(H[te], Hdrop[te])
-    # the bwd map of zero (the mean only), from the pair's files
-    bwd_out = np.load(pair["files"]["bwd_out_mean"])
-    bwd_in = np.load(pair["files"]["bwd_in_mean"])
-    bwd_W = np.load(pair["files"]["bwd_W"])
-    fwd_W = np.load(pair["files"]["fwd_W"])
-    fwd_in, fwd_out = np.load(pair["files"]["fwd_in_mean"]), np.load(pair["files"]["fwd_out_mean"])
-    res["bwd_zero_map"] = pooled(H[te], np.broadcast_to(bwd_out, H[te].shape))
-    Q = ((XA - fwd_in) @ fwd_W + fwd_out).astype(np.float32)          # host input mapped into donor input space
-    XA_te = XA[te].copy() if span else None
-    del XA
-    backs = {}
-    for n in ntop:
-        block = {}
-        for name, inp in (("mapped", Q), ("real", XB)):
-            ids = top_picks(WrB, inp, n)
-            y = lt.moe_routed(deqB, b, inp, ids, WrB, mix=True)[0].numpy()     # donor routed expert output, weights over the n
-            back = (y - bwd_in) @ bwd_W + bwd_out                              # align's bwd map (the method's formula)
-            if span and name == "mapped":
-                backs["donor_top%d_mapped" % n] = back[te].copy()
-            block[name] = {"bwd_map": pooled(H[te], back[te]),
-                           "distinct_experts": int(len(np.unique(ids)))}
-            fit = align.fit_rr(y[tr], H[tr], y[va], H[va], y[te], H[te])[0]    # what the expert output carries, fitted to h
-            block[name]["refit"] = {k: fit[k] for k in ("rank", "lambda", "test_r2", "test_cos", "test_rel_err")}
-            print("  L%02d<-L%02d n=%d %-6s bwd map: cos %.3f relerr %.3f | refit test R2 %.3f cos %.3f relerr %.3f" % (
-                a, b, n, name, block[name]["bwd_map"]["cos"], block[name]["bwd_map"]["rel_err"], fit["test_r2"],
-                fit["test_cos"], fit["test_rel_err"]), flush=True)
-            del y, back
-        res["n%d" % n] = block
-    if span:
-        res["span"] = span_analysis(deqA, a, WrA, XA_te, backs, seed=a * 1000 + b)
-        print("  L%02d<-L%02d span share outside host experts (mean over tokens): %s" % (
-            a, b, ", ".join("%s %.3f" % (k, v["mean"]) for k, v in res["span"].items())), flush=True)
-    print("  L%02d<-L%02d host drop-weakest: cos %.3f relerr %.3f | bwd zero map: cos %.3f relerr %.3f | picks match host %.3f donor %.3f" % (
-        a, b, res["host_drop_weakest_pick"]["cos"], res["host_drop_weakest_pick"]["rel_err"], res["bwd_zero_map"]["cos"],
-        res["bwd_zero_map"]["rel_err"], res["checks"]["host_picks_are_router_topk"], res["checks"]["donor_picks_are_router_topk"]),
-        flush=True)
-    return res
+class MetricAcc:
+    """Pooled relative error and mean row cosine of predictions against targets, accumulated over blocks (the R2 of a probe is not
+    needed here: the probe reports cosine and relative error, as before)."""
+
+    def __init__(self):
+        self.cos, self.cnt, self.err, self.norm = 0.0, 0, 0.0, 0.0
+
+    def add(self, H: np.ndarray, P: np.ndarray) -> None:
+        H, P = H.astype(np.float64), P.astype(np.float64)
+        num = (H * P).sum(1)
+        den = np.linalg.norm(H, axis=1) * np.linalg.norm(P, axis=1) + 1e-12
+        self.cos += float((num / den).sum())
+        self.cnt += len(H)
+        self.err += float(((H - P) ** 2).sum())
+        self.norm += float((H ** 2).sum())
+
+    def value(self) -> dict:
+        return {"cos": self.cos / max(self.cnt, 1), "rel_err": float(np.sqrt(self.err / max(self.norm, 1e-300)))}
 
 
 def resid_share(v: np.ndarray, S: np.ndarray) -> np.ndarray:
@@ -138,46 +93,8 @@ def resid_share(v: np.ndarray, S: np.ndarray) -> np.ndarray:
     G = S @ np.transpose(S, (0, 2, 1))
     G += 1e-9 * np.trace(G, axis1=1, axis2=2)[:, None, None] * np.eye(S.shape[1])[None]
     c = np.linalg.solve(G, (S @ v[:, :, None]))
-    r = v - (np.transpose(S, (0, 2, 1)) @ c)[..., 0]                      # v minus its least-squares combination of the rows
+    r = v - (np.transpose(S, (0, 2, 1)) @ c)[..., 0]
     return np.clip((r * r).sum(1) / np.maximum((v * v).sum(1), 1e-30), 0.0, 1.0)
-
-
-def span_analysis(deqA, a: int, WrA, XA_te: np.ndarray, backs: dict, seed: int) -> dict:
-    """What the donor adds: for each test token, the host's own expert outputs (top-33 by router logit, unweighted), and the
-    share of each target's squared norm outside their span.  Targets: the donor's mapped-back outputs (top-1 / top-4 experts),
-    the host's 33rd expert (vs span top-32) and 9th (vs span top-8) as scale, and a random direction of the donor target's norm."""
-    rng = np.random.default_rng(seed)
-    acc = {k: {"span8": [], "span32": []} for k in backs}
-    acc["random_same_norm"] = {"span8": [], "span32": []}
-    acc["host33rd_vs_top32"] = []
-    acc["host9th_vs_top8"] = []
-    ref = backs[sorted(backs)[0]]
-    T = len(XA_te)
-    for c0 in range(0, T, 256):
-        xc = XA_te[c0:c0 + 256]
-        ids = top_picks(WrA, xc, 33)                                           # host picks by router logit, best first
-        Y = lt.moe_routed(deqA, a, xc, ids, WrA, mix=False)[0].numpy().astype(np.float64)
-        for k, bk in backs.items():
-            v = bk[c0:c0 + 256].astype(np.float64)
-            acc[k]["span8"].append(resid_share(v, Y[:, :8]))
-            acc[k]["span32"].append(resid_share(v, Y[:, :32]))
-        v = ref[c0:c0 + 256].astype(np.float64)
-        g = rng.standard_normal(v.shape)
-        g *= np.linalg.norm(v, axis=1, keepdims=True) / np.linalg.norm(g, axis=1, keepdims=True)
-        acc["random_same_norm"]["span8"].append(resid_share(g, Y[:, :8]))
-        acc["random_same_norm"]["span32"].append(resid_share(g, Y[:, :32]))
-        acc["host33rd_vs_top32"].append(resid_share(Y[:, 32], Y[:, :32]))
-        acc["host9th_vs_top8"].append(resid_share(Y[:, 8], Y[:, :8]))
-    out = {}
-    for k, v in acc.items():
-        if isinstance(v, dict):
-            for span_name, arrs in v.items():
-                x = np.concatenate(arrs)
-                out["%s | %s" % (k, span_name)] = _spread(x)
-        else:
-            out[k] = _spread(np.concatenate(v))
-    out["tokens"] = int(T)
-    return out
 
 
 def _spread(x: np.ndarray) -> dict:
@@ -185,22 +102,175 @@ def _spread(x: np.ndarray) -> dict:
             "p50": float(np.percentile(x, 50)), "p90": float(np.percentile(x, 90))}
 
 
+def span_block(deqA, a: int, WrA, xc: np.ndarray, backs: dict, acc: dict, rng, spans: tuple, biasA=None) -> None:
+    """One block of tokens of the span measurement: the host's own expert outputs (top picks by router logit, unweighted), and the
+    share of each target's squared norm outside the span of the first s of them.  Targets: each mapped-back donor output (`backs`),
+    a random direction of the same norm as the first target, and for each span s the host's (s+1)-th expert against its top-s.  The
+    spans are clamped to the host's expert count: a span that does not fit is skipped and not reported."""
+    smax = max(spans)
+    ids = top_picks(WrA, xc, smax + 1, biasA)
+    Y = lt.moe_routed(deqA, a, xc, ids, WrA, mix=False)[0].numpy().astype(np.float64)
+    for k, bk in backs.items():
+        v = bk.astype(np.float64)
+        for s in spans:
+            acc.setdefault("%s | span%d" % (k, s), []).append(resid_share(v, Y[:, :s]))
+    v = next(iter(backs.values())).astype(np.float64)
+    g = rng.standard_normal(v.shape)
+    g *= np.linalg.norm(v, axis=1, keepdims=True) / np.linalg.norm(g, axis=1, keepdims=True)
+    for s in spans:
+        acc.setdefault("random_same_norm | span%d" % s, []).append(resid_share(g, Y[:, :s]))
+        acc.setdefault("host_next_vs_top%d" % s, []).append(resid_share(Y[:, s], Y[:, :s]))
+
+
+def span_finish(acc: dict, n_tokens: int) -> dict:
+    out = {k: _spread(np.concatenate(v)) for k, v in acc.items()}
+    out["tokens"] = int(n_tokens)
+    return out
+
+
+def probe_pair(pair: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, codes: np.ndarray, deqA, deqB, WrA_fn, WrB_fn,
+               ntop: list, ha: int, hb: int, span: bool = False, gA: dict = None, gB: dict = None, biasA=None, biasB=None,
+               chunk: int = align.CHUNK, scratch: str = None, spans: tuple = (8, 32)) -> dict:
+    """The M2 probe of one pair, streamed in blocks of `chunk` tokens (memory: a block of the widths, and the per-token outputs on
+    disk in a scratch directory).  Per block: the host routed output (recorded picks) and the host output with its weakest pick
+    dropped; the donor's top-n output on the donor's real input and on the mapped input q = fwd(x_host).  Then, per (input, n):
+    the donor output mapped back by the pair's bwd map (cos, relative error on the held-out requests) and a ridge fitted from the
+    donor output to the host output (align.stream_fit: the 'refit').  With span=True, the span measurement runs on the same blocks."""
+    a, b = pair["a_layer"], pair["b_layer"]
+    res = {"a_layer": a, "b_layer": b, "coarse_r2": pair["coarse_r2"], "fwd_test_r2": pair["fwd"]["test_r2"],
+           "bwd_test_r2": pair["bwd"]["test_r2"], "rows": {"train": int((codes == align.TR).sum()),
+                                                           "val": int((codes == align.VA).sum()), "test": int((codes == align.TE).sum())}}
+    if (codes == align.TE).sum() == 0 or (codes == align.TR).sum() < 16:
+        res["error"] = "too few rows (train %d test %d)" % ((codes == align.TR).sum(), (codes == align.TE).sum())
+        return res
+    N = len(codes)
+    WrA, WrB = WrA_fn(a), WrB_fn(b)
+    fwd_W = np.load(pair["files"]["fwd_W"]).astype(np.float64)
+    fwd_in, fwd_out = np.load(pair["files"]["fwd_in_mean"]).astype(np.float64), np.load(pair["files"]["fwd_out_mean"]).astype(np.float64)
+    bwd_W = np.load(pair["files"]["bwd_W"]).astype(np.float64)
+    bwd_in, bwd_out = np.load(pair["files"]["bwd_in_mean"]).astype(np.float64), np.load(pair["files"]["bwd_out_mean"]).astype(np.float64)
+    scratch = scratch or os.path.join("/tmp", "probe-%d-%d-%d" % (os.getpid(), a, b))
+    os.makedirs(scratch, exist_ok=True)
+    Hm = np.lib.format.open_memmap(os.path.join(scratch, "h.npy"), mode="w+", dtype=np.float32, shape=(N, ha))
+    Dm = np.lib.format.open_memmap(os.path.join(scratch, "hdrop.npy"), mode="w+", dtype=np.float32, shape=(N, ha))
+    Ym = {}
+    for name in ("mapped", "real"):
+        for n in ntop:
+            Ym[(name, n)] = np.lib.format.open_memmap(os.path.join(scratch, "y_%s_%d.npy" % (name, n)), mode="w+",
+                                                      dtype=np.float32, shape=(N, hb))
+    checks = {"host": 0, "donor": 0}
+    distinct = {(name, n): set() for name in ("mapped", "real") for n in ntop}
+    for s in range(0, N, chunk):
+        e = min(s + chunk, N)
+        XA = align.bf16_to_f32(align.gather(recA, a, idxA[a][s:e], "x"))
+        IDA = align.gather(recA, a, idxA[a][s:e], "ids").astype(np.int64)
+        XB = align.bf16_to_f32(align.gather(recB, b, idxB[b][s:e], "x"))
+        IDB = align.gather(recB, b, idxB[b][s:e], "ids").astype(np.int64)
+        checks["host"] += int(round(pick_match(IDA, WrA, XA, biasA) * (e - s)))
+        checks["donor"] += int(round(pick_match(IDB, WrB, XB, biasB) * (e - s)))
+        H, wA = lt.moe_routed(deqA, a, XA, IDA, WrA, mix=True, gate=gA)
+        H = H.numpy()
+        keep = np.ones(IDA.shape, bool)
+        keep[np.arange(len(IDA)), np.argmin(wA, axis=1)] = False
+        Hm[s:e] = H
+        Dm[s:e] = lt.moe_routed(deqA, a, XA, IDA, WrA, mix=True, gate=gA, keep=keep)[0].numpy()
+        Q = ((XA.astype(np.float64) - fwd_in) @ fwd_W + fwd_out).astype(np.float32)
+        for name, inp in (("mapped", Q), ("real", XB)):
+            for n in ntop:
+                ids = top_picks(WrB, inp, n, biasB)
+                distinct[(name, n)].update(np.unique(ids).tolist())
+                Ym[(name, n)][s:e] = routed_out(deqB, b, inp, ids, WrB, gB)
+    Hm.flush()
+    Dm.flush()
+    for k in Ym:
+        Ym[k].flush()
+    te = np.flatnonzero(codes == align.TE)
+    H_te = np.asarray(Hm[te]).astype(np.float64)
+    res["checks"] = {"host_picks_are_router_topk": checks["host"] / N, "donor_picks_are_router_topk": checks["donor"] / N}
+    acc = MetricAcc()
+    acc.add(H_te, np.asarray(Dm[te]))
+    res["host_drop_weakest_pick"] = acc.value()
+    acc = MetricAcc()
+    acc.add(H_te, np.broadcast_to(bwd_out, H_te.shape))
+    res["bwd_zero_map"] = acc.value()
+    # the bwd map applied to every test row, per (input, n); the span measurement on the same blocks
+    accs = {k: MetricAcc() for k in Ym}
+    backs_te = {}
+    span_acc, span_rng = {}, np.random.default_rng(a * 1000 + b)
+    for name in ("mapped", "real"):
+        for n in ntop:
+            Y = Ym[(name, n)]
+            back_all = np.zeros((len(te), ha), np.float32)
+            for i in range(0, len(te), chunk):
+                rows = te[i:i + chunk]
+                back = (np.asarray(Y[rows]).astype(np.float64) - bwd_in) @ bwd_W + bwd_out
+                back_all[i:i + chunk] = back.astype(np.float32)
+            accs[(name, n)].add(H_te, back_all)
+            res.setdefault("n%d" % n, {})[name] = {"bwd_map": accs[(name, n)].value(),
+                                                  "distinct_experts": len(distinct[(name, n)])}
+            if span and name == "mapped":
+                backs_te["donor_top%d_mapped" % n] = back_all
+    if span:
+        sp_spans = tuple(sorted(s_ for s_ in spans if s_ + 1 <= WrA.shape[0]))
+        for i in range(0, len(te), 256):
+            rows = te[i:i + 256]
+            xc = align.bf16_to_f32(align.gather(recA, a, idxA[a][rows], "x"))
+            span_block(deqA, a, WrA, xc, {k: v[i:i + 256] for k, v in backs_te.items()}, span_acc, span_rng, sp_spans, biasA)
+        res["span"] = span_finish(span_acc, len(te))
+        print("  L%02d<-L%02d span share outside host experts (mean over tokens): %s" % (
+            a, b, ", ".join("%s %.3f" % (k, v["mean"]) for k, v in list(res["span"].items())[:4])), flush=True)
+    # the refit: the donor output (each input, each n) fitted to the host output, held out by request
+    for name in ("mapped", "real"):
+        for n in ntop:
+            fit = align.stream_fit(lambda s, e, Y=Ym[(name, n)]: np.asarray(Y[s:e]), lambda s, e: np.asarray(Hm[s:e]), codes, hb, ha,
+                                   chunk=chunk, metrics=True)["fwd"]
+            res["n%d" % n][name]["refit"] = {k: fit[k] for k in ("rank", "lambda", "test_r2", "test_cos", "test_rel_err")}
+            print("  L%02d<-L%02d n=%d %-6s bwd map: cos %.3f relerr %.3f | refit test R2 %.3f cos %.3f relerr %.3f" % (
+                a, b, n, name, res["n%d" % n][name]["bwd_map"]["cos"], res["n%d" % n][name]["bwd_map"]["rel_err"],
+                fit["test_r2"], fit["test_cos"], fit["test_rel_err"]), flush=True)
+    print("  L%02d<-L%02d host drop-weakest: cos %.3f relerr %.3f | bwd zero map: cos %.3f relerr %.3f | picks match host %.3f donor %.3f" % (
+        a, b, res["host_drop_weakest_pick"]["cos"], res["host_drop_weakest_pick"]["rel_err"], res["bwd_zero_map"]["cos"],
+        res["bwd_zero_map"]["rel_err"], res["checks"]["host_picks_are_router_topk"], res["checks"]["donor_picks_are_router_topk"]),
+        flush=True)
+    for fn in ("h.npy", "hdrop.npy") + tuple("y_%s_%d.npy" % (nm, n) for nm in ("mapped", "real") for n in ntop):
+        try:
+            os.remove(os.path.join(scratch, fn))
+        except OSError:
+            pass
+    return res
+
+
 def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_pairs: int, ntop: list, out: str,
-        stride: int = 1, span: bool = False) -> dict:
+        stride: int = 1, span: bool = False, chunk: int = align.CHUNK) -> dict:
+    """The M2 probe over the report's best pairs, streamed.  Widths, gating, the selection bias and the routers come from the files."""
     with open(report_path) as f:
         rep = json.load(f)
     os.makedirs(out, exist_ok=True)
     ha, hb = rep["a"]["H"], rep["b"]["H"]
     recA, recB = align.read_rtr2(a_rtr2, ha), align.read_rtr2(b_rtr2, hb)
     m, idxA, idxB, common = align.pair_recordings(recA, recB)
-    if stride > 1:   # memory: keep every stride-th paired token (the same tokens on both sides, still split by request)
+    if stride > 1:
         sub = np.arange(0, len(common), stride)
         common = common[sub]
         idxA = {l: v[sub] for l, v in idxA.items()}
         idxB = {l: v[sub] for l, v in idxB.items()}
+    keyA = common // align.KEY
+    codes = np.full(len(common), -1, np.int8)
+    for code, key in ((align.TR, "train"), (align.VA, "val"), (align.TE, "test")):
+        codes[np.isin(keyA, rep["splits"][key])] = code
     print("paired %d common tokens from %d host requests (report split: test %d requests)" % (
-        len(common), len(set((common // align.KEY).tolist())), len(rep["splits"]["test"])), flush=True)
-    deqA, deqB = lt.make_deq(lt.tensor_table(a_gguf)), lt.make_deq(lt.tensor_table(b_gguf))
+        len(common), len(set(keyA.tolist())), len(rep["splits"]["test"])), flush=True)
+    tensA, tensB = lt.tensor_table(a_gguf), lt.tensor_table(b_gguf)
+    infoA, infoB = align.model_info(a_gguf), align.model_info(b_gguf)
+    deqA, deqB = lt.make_deq(tensA), lt.make_deq(tensB)
+    gA, gB = gate_of(infoA), gate_of(infoB)
+
+    def bias_fn(tens, deq):
+        def f(l):
+            names = [k for k in tens if k.startswith("blk.%d.exp_probs_b" % l)]
+            return np.asarray(deq(names[0]), np.float32).reshape(-1) if names else None
+        return f
+    biasA, biasB = bias_fn(tensA, deqA), bias_fn(tensB, deqB)
     WA, WB = {}, {}
 
     def WrA(l):
@@ -212,18 +282,17 @@ def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_
         if l not in WB:
             WB[l] = router_of(deqB, l, hb)
         return WB[l]
-
     results = []
     for pair in rep["pairs"][:n_pairs]:
         print("pair host L%d <-> donor L%d (fwd test R2 %.3f, bwd %.3f)" % (pair["a_layer"], pair["b_layer"],
               pair["fwd"]["test_r2"], pair["bwd"]["test_r2"]), flush=True)
-        results.append(probe_pair(pair, recA, recB, idxA, idxB, common, rep["splits"], deqA, deqB, WrA, WrB, ntop, ha, hb,
-                                  span))
-    out_json = {"report": report_path, "ntop": ntop, "pairs": results}
+        results.append(probe_pair(pair, recA, recB, idxA, idxB, codes, deqA, deqB, WrA, WrB, ntop, ha, hb, span, gA, gB,
+                                  biasA(pair["a_layer"]), biasB(pair["b_layer"]), chunk,
+                                  os.path.join(out, "scratch"), (8, 32)))
+    out_json = {"report": report_path, "ntop": ntop, "stride": stride, "pairs": results}
     with open(os.path.join(out, "expert_probe.json"), "w") as f:
         json.dump(out_json, f, indent=1)
     return out_json
-
 
 
 # ---------------------------------------------------------------- step M2b: the return map fitted on the EXPERT outputs
@@ -502,6 +571,78 @@ def selftest_return_map(out: str) -> bool:
     return ok
 
 
+def selftest_probe(out: str) -> bool:
+    """The streamed probe on synthetic recordings and closures: its bwd-map cosine and relative error, its refit (the in-memory fit_rr
+    on the same rows), and the span keys (a span larger than the host's expert count is skipped) equal the in-memory computation."""
+    os.makedirs(out, exist_ok=True)
+    rng = np.random.default_rng(21)
+    Ha, Hb, E2, F2, n_seq, T, ka, kb = 12, 16, 10, 5, 8, 30, 2, 3
+    seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
+    pa, pb = os.path.join(out, "pr_host.rtr2"), os.path.join(out, "pr_donor.rtr2")
+    align.write_rtr2(pa, seqs, {0: rng.standard_normal((n_seq, T, Ha)).astype(np.float32)}, Ha, ka, list(range(1, n_seq + 1)), rng,
+                     experts=E2)
+    align.write_rtr2(pb, seqs, {0: rng.standard_normal((n_seq, T, Hb)).astype(np.float32)}, Hb, kb, [100 + i for i in range(n_seq)],
+                     rng, experts=E2)
+    recA, recB = align.read_rtr2(pa, Ha), align.read_rtr2(pb, Hb)
+    m, idxA, idxB, common = align.pair_recordings(recA, recB)
+    keyA = common // align.KEY
+    tr_r, va_r, te_r = align.split_requests(sorted(set(keyA.tolist())), 0.25, 0.2)
+    codes = np.full(len(common), -1, np.int8)
+    for code, rs in ((align.TR, tr_r), (align.VA, va_r), (align.TE, te_r)):
+        codes[np.isin(keyA, list(rs))] = code
+
+    def closure(hh):
+        t = ({e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+             {e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+             {e: rng.standard_normal((hh, F2)).astype(np.float32) * 0.3 for e in range(E2)})
+        return lambda name, e=None: {"ffn_gate_exps": t[0], "ffn_up_exps": t[1], "ffn_down_exps": t[2]}[name.split(".")[-2]][e]
+    deqA, deqB = closure(Ha), closure(Hb)
+    WrA = rng.standard_normal((E2, Ha)).astype(np.float32)
+    WrB = rng.standard_normal((E2, Hb)).astype(np.float32)
+    gate = {"func": "softmax", "norm": True, "scale": 1.0}
+    fdir = os.path.join(out, "pr_maps")
+    os.makedirs(fdir, exist_ok=True)
+    arrs = {"fwd_W": (rng.standard_normal((Ha, Hb)) / np.sqrt(Ha)).astype(np.float32),
+            "fwd_in_mean": (0.1 * rng.standard_normal(Ha)).astype(np.float32), "fwd_out_mean": (0.1 * rng.standard_normal(Hb)).astype(np.float32),
+            "bwd_W": (rng.standard_normal((Hb, Ha)) / np.sqrt(Hb)).astype(np.float32),
+            "bwd_in_mean": (0.1 * rng.standard_normal(Hb)).astype(np.float32), "bwd_out_mean": (0.1 * rng.standard_normal(Ha)).astype(np.float32)}
+    files = {}
+    for k_, v_ in arrs.items():
+        files[k_] = os.path.join(fdir, k_ + ".npy")
+        np.save(files[k_], v_)
+    pair = {"a_layer": 0, "b_layer": 0, "coarse_r2": 0.0, "fwd": {"test_r2": 0.0}, "bwd": {"test_r2": 0.0}, "files": files}
+    res = probe_pair(pair, recA, recB, idxA, idxB, codes, deqA, deqB, lambda l: WrA, lambda l: WrB, [1, 2], Ha, Hb, span=True,
+                     gA=gate, gB=gate, chunk=7, scratch=os.path.join(out, "pr_scratch"), spans=(2, 3, 40))
+    # in memory
+    XA = align.bf16_to_f32(align.gather(recA, 0, idxA[0], "x"))
+    IDA = align.gather(recA, 0, idxA[0], "ids").astype(np.int64)
+    XB = align.bf16_to_f32(align.gather(recB, 0, idxB[0], "x"))
+    H = routed_out(deqA, 0, XA, IDA, WrA, gate)
+    Q = ((XA.astype(np.float64) - arrs["fwd_in_mean"]) @ arrs["fwd_W"] + arrs["fwd_out_mean"]).astype(np.float32)
+    te, tr, va = codes == align.TE, codes == align.TR, codes == align.VA
+    ok = True
+    for name, inp in (("mapped", Q), ("real", XB)):
+        Y = routed_out(deqB, 0, inp, None, WrB, gate, n=1)
+        back = ((Y.astype(np.float64) - arrs["bwd_in_mean"]) @ arrs["bwd_W"] + arrs["bwd_out_mean"])
+        ref = metrics_rows(H[te].astype(np.float64), back[te])
+        got = res["n1"][name]["bwd_map"]
+        same = abs(ref["cos"] - got["cos"]) < 1e-5 and abs(ref["rel_err"] - got["rel_err"]) < 1e-5
+        mem, _, _, _ = align.fit_rr(Y[tr], H[tr], Y[va], H[va], Y[te], H[te])
+        same_fit = mem["rank"] == res["n1"][name]["refit"]["rank"] and abs(mem["test_r2"] - res["n1"][name]["refit"]["test_r2"]) < 1e-4
+        print("PROBE selftest %s n=1: bwd map cos %.6f (in memory %.6f) relerr %.6f (%.6f); refit rank %d R2 %.6f (in memory %d, %.6f)" % (
+            name, got["cos"], ref["cos"], got["rel_err"], ref["rel_err"], res["n1"][name]["refit"]["rank"],
+            res["n1"][name]["refit"]["test_r2"], mem["rank"], mem["test_r2"]))
+        ok &= same and same_fit
+    keys = res["span"].keys()
+    spans_ok = ("donor_top1_mapped | span2" in keys and "host_next_vs_top3" in keys and "random_same_norm | span3" in keys
+                and not any("span40" in k for k in keys))
+    print("PROBE selftest span keys (span 40 skipped: host has %d experts): %s" % (E2, spans_ok))
+    ok &= spans_ok
+    print("PROBE SELFTEST", "PASS" if ok else "FAIL")
+    return ok
+
+
+
 def selftest(out: str) -> int:
     """Synthetic experts (no GGUF): checks the routed arithmetic against a per-token loop, the drop rule, the top-n picks and a
     planted map fit through align.fit_rr."""
@@ -548,7 +689,8 @@ def selftest(out: str) -> int:
     ok4 = fit["test_r2"] > 0.97
     print("SELFTEST planted map refit: test R2 %.4f (rank %d)" % (fit["test_r2"], fit["rank"]))
     ok5 = selftest_return_map(os.path.join(out, "return_map"))
-    good = ok1 and ok2 and ok3 and ok4 and ok5
+    ok6 = selftest_probe(os.path.join(out, "probe"))
+    good = ok1 and ok2 and ok3 and ok4 and ok5 and ok6
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
@@ -597,7 +739,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ntop", type=int, nargs="+", default=[1, 4], help="donor experts per token (router top-n)")
     ap.add_argument("--stride", type=int, default=1, help="keep every n-th paired token (memory); 1 = all")
     ap.add_argument("--span", action="store_true", help="also measure the share of the donor's mapped-back output outside the "
-                    "span of the host's own top-8 / top-32 expert outputs (+ scales)")
+                    "span of the host's own top-8 / top-32 expert outputs (+ scales; spans larger than the host's expert count are skipped)")
+    ap.add_argument("--chunk", type=int, default=align.CHUNK, help="tokens per block (memory)")
     ap.add_argument("--out", default="/mnt/nvme/strata-data/qdh/expert_probe")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args(argv)
@@ -606,7 +749,7 @@ def main(argv=None) -> int:
     if not all([args.report, args.a_rtr2, args.a_gguf, args.b_rtr2, args.b_gguf]):
         ap.error("--report, --a-rtr2, --a-gguf, --b-rtr2 and --b-gguf are required (or --selftest)")
     run(args.report, args.a_rtr2, args.a_gguf, args.b_rtr2, args.b_gguf, args.pairs, args.ntop, args.out, args.stride,
-        args.span)
+        args.span, args.chunk)
     return 0
 
 
