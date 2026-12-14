@@ -76,21 +76,52 @@ half 0 = the mixing half (attention `qsa` or recurrent `gdn`), half 1 = the MoE 
 - So a decode split needs either the pre-write R (a copy before the fused read) or a change to the fused kernel's inner loop to emit the
   share. Neither is done here (the owner's rule: do not rewrite a hot kernel).
 
-## 5. What is implemented (prompt path, measurement only, switch STRATA_ROUTER_TRACE_MIXPART=1 with the prompt trace)
+## 5. The Q8_0 view path (why the first real run refused every layer)
 
-- Half 0 saves `bo` and `inj` into `m.mix_bo` / `m.mix_inj` before its write (prefill.cpp, the block before `if (wnn && cv_fused)`).
-- Half 1 forms the share after `gr_mix_r` / `gr_upmix` with `gr_mix_part` (kernels.cu `mix_part_kernel`, bf16 into `m.mix_part16`).
-  Under the fused up projection (`upmixed`) the gate is first recomputed with the same `bf16_proj` as the unfused path, for the share only.
-- Refused (one message, that layer not recorded, everything else unchanged): `loop_on` (checkpoints in the gate buffer), `gr_unfused()`,
-  and a Q8_0 up-projection view (`wu == &wu_q8`, released scratch).
+- `hc_bf16_view` (src/core/native_dense.cpp:596) returns the bf16 matrix of a hyper-connection projection that has NO bf16 copy (`data == nullptr`
+  and `hc_q8 != nullptr`): it dequantizes the Q8_0 copy into one of two per-device scratches (slot 0 for `down`, slot 1 for `up`; the
+  scratches are allocated at load, native_dense.cpp:513-525). The prompt path does this at the top of EACH half (prefill.cpp:4479-4484),
+  and releases the slots after that half's GEMMs (`hc_bf16_release`, prefill.cpp:4617-4619, an event, not a free).
+- It is taken when `hc_q8_env()` is on (src/core/native_dense.cpp:47: STRATA_HC_Q8=1; unset = on for gfx12 only; `0` = off) and the
+  tensor is `blk.<l>.hc_{attn,ffn}_{down,up}.weight`: either a GGUF tensor of type 8 (Q8_0) with no bf16 copy kept (the skip at
+  native_dense.cpp ~496-500 and load_hc_q8, weights.cpp:526), or a bf16 pack quantized at load. Decided by the tensors' type and presence,
+  not by model name. I did not open the served model's GGUF, so which served model/quantisation hits it is INFERRED from the rule, not read.
+- Consequence for the tap: with the view, `wu->data` is the scratch, so `upmixed` (the fused up projection needs `wu->kind == Bf16InF32 &&
+  wu->data`) runs on it, and `gated` is never written by that kernel. My earlier refusal (`wu == &wu_q8`) fired on every layer for that
+  reason. It was wrong: the hook runs BEFORE `hc_bf16_release` and before the next half's dequantization into the same slot, so the
+  scratch still holds this half's up matrix at the hook. The refusal is removed.
+
+## 6. What is implemented now (prompt path, measurement only, switch STRATA_ROUTER_TRACE_MIXPART=1 with the prompt trace)
+
+- Half 0 saves its inject `m.inj` into `m.mix_inj` before its write (prefill.cpp ~6550). `m.bo` is NOT copied: it is the mixing half's output
+  and is read in place at the hook. Its only writers are the attention/GDN output (before the write), the chunk-start embedding gather
+  (prefill.cpp:3996-4036, before any layer) and the MoE combine (prefill.cpp ~6547, after the hook). INFERRED-then-checked: no other writer.
+- Half 1 forms the share after `gr_mix_r` / `gr_upmix` (prefill.cpp ~4604-4625) with `gr_mix_part(m.bo, m.mix_inj, m.grs, w, m.gated, m.mix_part16)`.
+  - Unfused read (`gated` written by the GEMM at prefill.cpp:4570): the share uses THE REAL PATH'S gate values (exact split).
+  - Fused up projection (`upmixed`): the real path never forms `gated`; the share takes it from the same projection as the unfused path
+    (`bf16_proj` from `lo16` and the up matrix, while the scratch view still holds it). So the share's gate is RECOMPUTED, not captured,
+    and differs from the fused kernel's own gate by rounding; `B = x - A` absorbs that. Capturing the fused kernel's gate would need its
+    epilogue changed (`gr_upmix`, kernels.cu ~2960-3010): a hot-kernel change, not done.
+- Refused (per layer, one line per reason per request with the layer, then counted):
+  - `gr_unfused()`: the row scales `m.grs` are not kept on that path (`gr_norm` does not fill them).
+  - `upmixed && checkpoint_alias_on()` (looped core): the alias keeps `R_mprev` in `gated`, and the fused kernel leaves it unwritten, so
+    recomputing the gate would overwrite a checkpoint. Not needed off the looped core.
+  - `loop_on` alone and the Q8_0 view are NOT refused any more (see §5).
+- Per request: the run prints `layers recorded N, layers refused M (gr_unfused a, looped alias b)` at the end of `Prefill::run`
+  (prefill.cpp ~7880); counts are layer x chunk visits.
+- Extra memory per chunk (T tokens, N = n_embd, HC = 4): `mix_inj` T*HC*4 bytes plus `mix_part16` T*N*2 bytes. For T=4096: 64 KiB +
+  16 MiB at N=2048, 20 MiB at N=2560. No gate buffer is added (`m.gated` is reused). Taken only when the switch is on, counted in
+  `carve` and in `bytes_needed_impl` (prefill.cpp ~3048), so the chunk scan shrinks the chunk to fit; a chunk that cannot fit fails the
+  allocation like any other buffer (I did not add a separate refusal for that).
 - The router trace (prefill.cpp ~4947-4962) writes the MIXPART record right after the prefill record of the same layer and rows, only when
   the share was formed for that layer (`m.mix_done`).
 - Allocation: `m.mix_bo`, `m.mix_inj`, `m.mix_part16` are taken only when the switch is on, and counted in the bytes-needed list (prefill.cpp:3048).
 - With the switch unset nothing is allocated, saved or launched, and no record is written.
 
-## 6. Not verified
+## 7. Not verified
 
-- Nothing compiled against CUDA (no headers here). The kernel body was syntax-checked with stub declarations only.
+- Nothing compiled against CUDA (no headers here). The kernel body was syntax-checked with stub declarations only; the edited hook was not.
+- Whether the served model takes the Q8_0 view (§5): decided by the rule, not checked against its files.
 - Numerical exactness of A + B = x is not measured. It needs a run: compare x and A + B on rows of a prompt, with STRATA_HC_UPMIX=0 (the
   exact split path, no extra gate GEMM) and with it on.
 - Decode is not implemented (§4).
