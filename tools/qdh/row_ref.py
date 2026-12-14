@@ -347,6 +347,7 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     if not R["router"]:
         g_, u_, d_ = R["experts"][R["fixed_e"]]
         h = silu(q @ g_.T) * (q @ u_.T)
+        R.setdefault("log", []).append(([R["fixed_e"]], [1.0]))
         return (h @ d_.T).astype(np.float32)
     logits = (R["router_W"] @ q).astype(np.float32)
     p = np.exp(logits - logits.max()).astype(np.float32)
@@ -356,6 +357,7 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     if R["renorm"]:
         w = (w / max(float(w.sum(dtype=np.float32)), 2.0 ** -14)).astype(np.float32)
     ye = np.zeros(R["Q"], dtype=np.float32)
+    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) for v in w]))
     for e, we in zip(picks, w):
         R["picks"] += 1
         if int(e) not in R["experts"]:
@@ -368,7 +370,7 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
 
 
 def row_y(R: dict, x: np.ndarray) -> np.ndarray:
-    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back."""
+    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights)."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, R["H"])
     q = ((x - R["fwd_in"]) @ R["fwd_W"] + R["fwd_out"]).astype(np.float32)
     ye = np.stack([donor_ye(R, q[t]) for t in range(q.shape[0])])
@@ -577,6 +579,24 @@ def selftest() -> None:
         except ValueError as e:
             print("ok  fixed and router keys together refused: %s" % str(e)[:80])
 
+        # (k) the dump check: a dump written in the engine's layout from this reference agrees; a corrupted y is reported
+        xs = rng.standard_normal((4, H)).astype(np.float32)
+        rs = rng.standard_normal((4, H)).astype(np.float32)
+        Rk = load_row(load_spec(write_spec("sd.txt", 0, -1, 0.5, extra=("donor_top_n 2", "donor_experts 0 2 3"))), H)
+        Rk["log"] = []
+        yk = row_y(Rk, xs)
+        pk = np.array([lg[0] for lg in Rk["log"]], dtype=np.int32)
+        wk = np.array([lg[1] for lg in Rk["log"]], dtype=np.float32)
+        dpath = os.path.join(tmp, "dump.bin")
+        write_dump_ref(dpath, H, 2, xs, rs, yk, pk, wk)
+        worst = check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)
+        assert worst < 1e-5, worst
+        bad = yk.copy()
+        bad[2, 3] += 0.5
+        write_dump_ref(dpath, H, 2, xs, rs, bad, pk, wk)
+        assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True) > 1e-2
+        print("ok  dump check: agreement %.1e; a corrupted y is reported" % worst)
+
         # (g) g outside [0, 1] is refused
         try:
             load_spec(write_spec("sg.txt", 0, 2, 1.5))
@@ -586,7 +606,76 @@ def selftest() -> None:
     print("row_ref selftest OK")
 
 
+def write_dump_ref(path: str, H: int, top_n: int, x: np.ndarray, routed: np.ndarray, y: np.ndarray, picks: np.ndarray,
+                   w: np.ndarray) -> None:
+    """The layout of src/qdh/row.cpp write_dump_file: "QDHD", u32 1, u32 H, u32 n, u32 top_n; then x, routed, y [n][H] f32; picks
+    [n][top_n] i32; weights [n][top_n] f32 (little-endian)."""
+    n = x.shape[0]
+    with open(path, "wb") as f:
+        f.write(b"QDHD" + struct.pack("<4I", 1, H, n, top_n))
+        f.write(np.ascontiguousarray(x, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(routed, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(y, dtype="<f4").tobytes())
+        f.write(np.ascontiguousarray(picks, dtype="<i4").tobytes())
+        f.write(np.ascontiguousarray(w, dtype="<f4").tobytes())
+
+
+def read_dump(path: str) -> dict:
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:4] != b"QDHD":
+        raise ValueError("%s is not a QDH dump" % path)
+    version, H, n, K = struct.unpack_from("<4I", raw, 4)
+    if version != 1:
+        raise ValueError("%s is dump version %d; this reader takes 1" % (path, version))
+    at = 20
+    out = {"H": H, "n": n, "K": K}
+    for name, dt, count in (("x", "<f4", n * H), ("routed", "<f4", n * H), ("y", "<f4", n * H), ("picks", "<i4", n * K),
+                            ("w", "<f4", n * K)):
+        out[name] = np.frombuffer(raw, dtype=dt, count=count, offset=at).copy()
+        at += count * 4
+    if at != len(raw):
+        raise ValueError("%s has %d bytes; the header says %d" % (path, len(raw), at))
+    out["x"] = out["x"].reshape(n, H)
+    out["routed"] = out["routed"].reshape(n, H)
+    out["y"] = out["y"].reshape(n, H)
+    out["picks"] = out["picks"].reshape(n, K)
+    out["w"] = out["w"].reshape(n, K)
+    return out
+
+
+def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> float:
+    """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router; per row:
+    max |dy|, relative error (against max |y|), cosine, and whether the picks and weights agree.  Returns the worst relative error."""
+    D = read_dump(dump_path)
+    sp = load_spec(spec_path)
+    R = load_row(sp, D["H"])
+    R["log"] = []
+    y_ref = row_y(R, D["x"])
+    worst = 0.0
+    for t in range(D["n"]):
+        yd, yr = D["y"][t].astype(np.float64), y_ref[t].astype(np.float64)
+        dmax = float(np.max(np.abs(yr - yd)))
+        rel = dmax / max(float(np.max(np.abs(yd))), 1e-30)
+        cos = float(np.dot(yr, yd) / max(np.linalg.norm(yr) * np.linalg.norm(yd), 1e-30))
+        pk, wt = R["log"][t]
+        same = list(D["picks"][t]) == list(pk) and np.allclose(D["w"][t], wt, rtol=1e-4, atol=1e-7)
+        worst = max(worst, rel)
+        if not quiet:
+            print("row %3d: max|dy| %.3e  rel %.3e  cos %.7f  picks %s %s" % (t, dmax, rel, cos, list(D["picks"][t]),
+                                                                          "agree" if same else "DIFFER from %s" % list(pk)))
+    print("%d rows, worst relative error %.3e" % (D["n"], worst))
+    return worst
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "check":
+        cp = argparse.ArgumentParser(prog="row_ref.py check", description="compare an engine dump (STRATA_QDH_ROW_DUMP) with this reference")
+        cp.add_argument("--dump", required=True, help="the dump file (<path> for the prompt, <path>.decode for the decode path)")
+        cp.add_argument("--spec", required=True, help="the spec the engine ran")
+        cp.add_argument("--quiet", action="store_true")
+        ca = cp.parse_args(sys.argv[2:])
+        return 0 if check_dump(ca.dump, ca.spec, ca.quiet) < 1e-3 else 1
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec", nargs="?")
     ap.add_argument("--x", help=".npy host MoE input rows [n, H] (or [H])")

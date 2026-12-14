@@ -12,6 +12,8 @@
 // Graph discipline: every pointer is fixed at capture and every value (maps, expert, g) lives in device memory that the host
 // writes BETWEEN windows only; the launch is made whenever the row is on, so the window graph is captured once and replayed.
 // counters[0] counts the rows applied (g != 0) and counters[1] the rows seen, both accumulated (the host reads them between windows).
+// The dump (STRATA_QDH_ROW_DUMP): when dump_n is set, each applied row takes the next slot (dump_n is accumulated; a slot >= dump_slots
+// is not written) and stores its x, routed part and unweighted y there; the host copies the slots out between windows.
 #pragma once
 
 #include <cstdint>
@@ -34,6 +36,11 @@ struct QdhRowArgs {
     const float* up = nullptr;       ///< [F][Q]
     const float* down = nullptr;     ///< [Q][F]
     int H = 0, Q = 0, F = 0, n = 0;  ///< the host width, the donor's residual and FFN widths, the rows of this call
+    uint32_t* dump_n = nullptr;      ///< dump: the slot counter (null: no dump)
+    float* dump_x = nullptr;         ///< dump: [dump_slots][H]
+    float* dump_r = nullptr;         ///< dump: [dump_slots][H]
+    float* dump_y = nullptr;         ///< dump: [dump_slots][H] (the unweighted y)
+    int dump_slots = 0;
 };
 
 /// Launch on `stream` (no host sync).  Null members, n <= 0 or a width <= 0: nothing is launched.

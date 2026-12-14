@@ -43,6 +43,7 @@ struct RowSpec {
     std::vector<int64_t> donor_experts;   ///< router mode: the candidate set of the donor layer (explicit list), or
     int64_t donor_resident = 0;     ///< router mode: the first M experts of this layer in donor_profile (STRP rank order), instead
     std::string donor_profile;      ///< of donor_experts
+    int64_t dump_rows = 16;         ///< with STRATA_QDH_ROW_DUMP set: how many rows of this layer the dump keeps (first ones)
     int64_t donor_n_embd_req = 0;   ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_ff_req = 0;     ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_expert_req = 0; ///< optional check against the donor GGUF and the pack header (0: not given)
@@ -59,6 +60,33 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err);
 /// Reads a float32 .npy file whose data holds exactly `n_elems` values (C order; the header is skipped by its own length).
 /// The byte count of the file must match n_elems exactly, which also rejects a float64 or a wrong shape.
 bool load_npy_f32(const std::string& path, int64_t n_elems, std::vector<float>& out, std::string& err);
+
+/// Writes the dump file (STRATA_QDH_ROW_DUMP, both paths): "QDHD", u32 version 1, u32 H, u32 n_rows, u32 top_n; then the arrays, C order,
+/// little-endian: x [n][H] f32, routed [n][H] f32, y [n][H] f32 (the unweighted row output), picks [n][top_n] i32, weights [n][top_n] f32.
+/// `routed` is the host's routed part of the row (the same one the row subtracts).
+bool write_dump_file(const std::string& path, int64_t H, int64_t top_n, int64_t n_rows, const float* x, const float* routed, const float* y,
+                     const int32_t* picks, const float* weights, std::string& err);
+
+/// The prompt path's collector: the first `want` rows of the hooked layer, kept on the host and written with write_dump_file.
+class PromptDump {
+public:
+    /// Reads STRATA_QDH_ROW_DUMP (empty: off).  Sizes the buffers for `want` rows of width H with top_n picks.
+    void enable(int64_t H, int64_t top_n, int64_t want);
+    bool on() const { return on_; }
+    bool full() const { return n_ >= want_; }
+    /// Keeps one row (ignored when full).
+    void add(const float* x, const float* routed, const float* y, const std::vector<int64_t>& picks, const std::vector<float>& w);
+    /// Writes the rows kept so far, when rows were added since the last write (nothing otherwise).
+    bool write(std::string& err) const;
+    const std::string& path() const { return path_; }
+private:
+    bool on_ = false;
+    mutable bool dirty_ = false;   ///< rows added since the last successful write
+    std::string path_;
+    int64_t H_ = 0, K_ = 0, want_ = 0, n_ = 0;
+    std::vector<float> x_, r_, y_, w_;
+    std::vector<int32_t> p_;
+};
 
 /// The donor's expert(s) plus the two maps, opened once.  No allocation in compute() or apply_corrected().
 class QdhRow {
@@ -81,6 +109,12 @@ public:
     int64_t donor_top_k() const { return top_k_; }  ///< the donor's expert_used_count
     bool router_mode() const { return router_; }
     const std::vector<int64_t>& candidates() const { return cand_; }   ///< the candidate experts (fixed mode: the one expert)
+
+    /// After compute() / apply_corrected(): the unweighted y of the last call (host_n_embd floats), the picks it used and their weights
+    /// (fixed mode: the one expert with weight 1; router mode: the top-n picks, weight 0 for a miss).
+    const float* last_y() const { return y_.data(); }
+    const std::vector<int64_t>& last_picks() const { return pick_; }
+    const std::vector<float>& last_weights() const { return wpick_; }
 
     /// Router mode, counted over every compute() since open(): picks made, and picks outside the candidate set (weight 0).
     uint64_t picks() const { return n_picks_; }

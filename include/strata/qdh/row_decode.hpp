@@ -49,11 +49,12 @@ public:
     bool set_weights(const std::vector<float>& g, std::string& err);
 
     /// The request's counter line (rows applied and rows seen since the last call), or "" when the row is off.  Reads the device
-    /// counters: call between windows only.
+    /// counters (and, with the dump on, copies the dump slots out): call between windows only.
     std::string report();
 
 private:
     void release();
+    void copy_dump_out(uint32_t have);   ///< the first `have` dump slots to <path>.decode (between windows)
     bool open_ = false;
     int64_t host_layer_ = -1, H_ = 0, Q_ = 0, F_ = 0, max_t_ = 0;
     float weight_ = 0.0f;
@@ -64,6 +65,13 @@ private:
     float *routed_ = nullptr, *zero_ = nullptr, *g_ = nullptr;
     uint32_t* counters_ = nullptr;        ///< [2]: rows applied, rows seen
     uint32_t last_applied_ = 0, last_seen_ = 0;
+    // the dump (STRATA_QDH_ROW_DUMP, decode side): device slots [dump_slots_][H] x3 and the slot counter, allocated in open() only when the
+    // variable is set; report() copies the first slots out between windows and writes <path>.decode (fixed mode: picks = the expert, weight 1)
+    float *dump_x_ = nullptr, *dump_r_ = nullptr, *dump_y_ = nullptr;
+    uint32_t* dump_n_ = nullptr;
+    int64_t dump_slots_ = 0, fixed_e_ = -1;
+    std::string dump_path_;
+    uint32_t dump_written_ = 0;   ///< rows written to the dump file so far
 };
 
 }  // namespace strata::qdh

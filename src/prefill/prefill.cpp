@@ -523,6 +523,7 @@ inline bool pf_fused_combine() {
 struct QdhPromptState {
     bool opened = false, off = false;
     strata::qdh::QdhRow row;
+    strata::qdh::PromptDump dump;   ///< STRATA_QDH_ROW_DUMP: the first rows of the hooked layer (off unless the variable is set)
 };
 inline QdhPromptState& qdh_prompt_state() {
     static QdhPromptState s;
@@ -535,8 +536,9 @@ inline const char* qdh_spec_path() {
 // bo[t] += g * (y[t] - routed[t]) for the T rows of this layer.  routed = the same combine of the same routed experts with a
 // zero shared row (bo = routed + shared * sigmoid(sg), so the routed part is re-formed, not read back).  Host copies of the
 // input, the routed part and bo; one synchronisation (the prompt path is not a captured window).
-inline bool qdh_prompt_apply(strata::qdh::QdhRow& row, const float* mixed, float* bo, const float* Dm, const int32_t* slot,
-                             const float* w, int64_t K, const float* row_sd, int64_t T, int64_t N, cudaStream_t cs, std::string& err) {
+inline bool qdh_prompt_apply(strata::qdh::QdhRow& row, strata::qdh::PromptDump& dump, const float* mixed, float* bo, const float* Dm,
+                             const int32_t* slot, const float* w, int64_t K, const float* row_sd, int64_t T, int64_t N, cudaStream_t cs,
+                             std::string& err) {
     const size_t tn = (size_t) T * (size_t) N;
     float *routed = nullptr, *zero = nullptr;
     if (cudaMalloc(&routed, tn * sizeof(float)) != cudaSuccess || cudaMalloc(&zero, tn * sizeof(float)) != cudaSuccess) {
@@ -552,8 +554,14 @@ inline bool qdh_prompt_apply(strata::qdh::QdhRow& row, const float* mixed, float
     cudaMemcpyAsync(r.data(), routed, tn * sizeof(float), cudaMemcpyDeviceToHost, cs);
     cudaMemcpyAsync(b.data(), bo, tn * sizeof(float), cudaMemcpyDeviceToHost, cs);
     cudaStreamSynchronize(cs);
-    for (int64_t t = 0; t < T; ++t)
+    for (int64_t t = 0; t < T; ++t) {
         row.apply_corrected(x.data() + (size_t) t * N, r.data() + (size_t) t * N, b.data() + (size_t) t * N);
+        if (dump.on() && !dump.full())   // the row's own y and picks (apply_corrected ran: the hook is not called with g = 0)
+            dump.add(x.data() + (size_t) t * N, r.data() + (size_t) t * N, row.last_y(), row.last_picks(), row.last_weights());
+    }
+    if (dump.on()) {
+        if (!dump.write(err)) return false;
+    }
     cudaMemcpyAsync(bo, b.data(), tn * sizeof(float), cudaMemcpyHostToDevice, cs);
     cudaStreamSynchronize(cs);
     cudaFree(routed);
@@ -6535,6 +6543,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!strata::qdh::load_spec(qdh_spec_path(), rs, qe) || !qs.row.open(rs, N, qe)) {
                                 std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused, the row is off: %s\n", qe.c_str());
                                 qs.off = true;
+                            } else {
+                                qs.dump.enable(N, rs.donor_top_n > 0 ? rs.donor_top_n : 1, rs.dump_rows);
                             }
                         }
                         if (!qs.off && l == qs.row.spec().host_layer && qs.row.spec().weight != 0.0f) {   // g = 0: nothing runs
@@ -6548,7 +6558,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 float* const rsd = use_mmq && !fused_l && !latent && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
                                 std::string qe;
-                                if (!qdh_prompt_apply(qs.row, m.mixed, m.bo, m.Dm, m.slot_dev, m.w, K, rsd, T, N, m.cs, qe)) {
+                                if (!qdh_prompt_apply(qs.row, qs.dump, m.mixed, m.bo, m.Dm, m.slot_dev, m.w, K, rsd, T, N, m.cs, qe)) {
                                     err = qe;
                                     return false;
                                 }

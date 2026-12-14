@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -212,7 +213,7 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_W", "fwd_in_mean",
                                             "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean"};
     static const char* const kOptional[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
-                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir"};
+                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "dump_rows"};
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(in, line)) {
@@ -281,8 +282,12 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     if (!as_int("host_layer", r.host_layer) || !as_int("donor_layer", r.donor_layer) || !as_int("donor_expert", r.donor_expert) ||
         !as_int("donor_top_n", r.donor_top_n) || !as_int("donor_resident", r.donor_resident) ||
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
-        !as_int("donor_n_expert", r.donor_n_expert_req))
+        !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows))
         return false;
+    if (r.dump_rows < 1) {
+        err = "qdh row: dump_rows must be at least 1";
+        return false;
+    }
     if (r.host_layer < 0 || r.donor_layer < 0 || r.donor_expert < 0 || r.donor_top_n < 0 || r.donor_resident < 0 ||
         r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 || r.donor_n_expert_req < 0) {
         err = "qdh row: a layer, an expert, a count or an optional check is negative";
@@ -587,8 +592,8 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     acc_.assign((size_t) Q, 0.0f);
     logits_.assign(router_ ? (size_t) NE : 0, 0.0f);
     prob_.assign(router_ ? (size_t) NE : 0, 0.0f);
-    wpick_.assign(router_ ? (size_t) s.donor_top_n : 0, 0.0f);
-    pick_.assign(router_ ? (size_t) s.donor_top_n : 0, 0);
+    wpick_.assign(router_ ? (size_t) s.donor_top_n : 1, 0.0f);
+    pick_.assign(router_ ? (size_t) s.donor_top_n : 1, 0);
     n_picks_ = n_missed_ = 0;
     return true;
 }
@@ -608,6 +613,8 @@ void QdhRow::compute(const float* x, float* y) {
         // ye = expert_E(q)  (fixed mode: the arithmetic of the first step, unchanged)
         native_expert_forward(fmt_, blob_, q_.data(), h_.data(), ye_.data());
         for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = ye_[(size_t) j];
+        pick_[0] = cand_[0];
+        wpick_[0] = 1.0f;
     } else {
         // the donor router on q: logits over all experts, p = softmax (float; the engine's router is the same order of operations)
         const int64_t NE = NE_, K = spec_.donor_top_n;
@@ -646,7 +653,7 @@ void QdhRow::compute(const float* x, float* y) {
         // ye = sum over the picks in the candidate set of w * expert_e(q); a pick outside the set has weight 0 and is counted
         for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = 0.0f;
         for (int64_t k = 0; k < K; ++k) {
-            n_picks_++;
+            n_picks_++;   // (pick_ and wpick_ keep the picks for last_picks() / last_weights())
             size_t c = 0;
             while (c < cand_.size() && cand_[c] != pick_[(size_t) k]) ++c;
             if (c == cand_.size()) {
@@ -668,6 +675,90 @@ void QdhRow::compute(const float* x, float* y) {
         for (int64_t i = 0; i < H; ++i) y[i] += v * w[i];
     }
     for (int64_t i = 0; i < H; ++i) y[i] += bwd_out_[(size_t) i];
+}
+
+// ---- the dump (STRATA_QDH_ROW_DUMP): see row.hpp for the layout
+namespace {
+void put_u32(std::vector<unsigned char>& b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back((unsigned char) ((v >> (8 * i)) & 0xffu));
+}
+void put_f32(std::vector<unsigned char>& b, const float* v, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u;
+        std::memcpy(&u, &v[i], 4);
+        put_u32(b, u);
+    }
+}
+}  // namespace
+
+bool write_dump_file(const std::string& path, int64_t H, int64_t top_n, int64_t n_rows, const float* x, const float* routed, const float* y,
+                     const int32_t* picks, const float* weights, std::string& err) {
+    if (H <= 0 || top_n <= 0 || n_rows < 0) {
+        err = "qdh row: a dump with no width or picks";
+        return false;
+    }
+    std::vector<unsigned char> b;
+    b.reserve(24 + (size_t) n_rows * (size_t) (3 * H * 4 + top_n * 8));
+    b.insert(b.end(), {'Q', 'D', 'H', 'D'});
+    put_u32(b, 1);
+    put_u32(b, (uint32_t) H);
+    put_u32(b, (uint32_t) n_rows);
+    put_u32(b, (uint32_t) top_n);
+    put_f32(b, x, (size_t) (n_rows * H));
+    put_f32(b, routed, (size_t) (n_rows * H));
+    put_f32(b, y, (size_t) (n_rows * H));
+    for (int64_t i = 0; i < n_rows * top_n; ++i) put_u32(b, (uint32_t) picks[i]);
+    put_f32(b, weights, (size_t) (n_rows * top_n));
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        err = "qdh row: cannot write the dump " + path;
+        return false;
+    }
+    const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        err = "qdh row: writing the dump " + path + " failed";
+        return false;
+    }
+    return true;
+}
+
+void PromptDump::enable(int64_t H, int64_t top_n, int64_t want) {
+    const char* e = std::getenv("STRATA_QDH_ROW_DUMP");
+    on_ = e != nullptr && e[0] != '\0';
+    if (!on_) return;
+    path_ = e;
+    H_ = H;
+    K_ = top_n;
+    want_ = want;
+    n_ = 0;
+    x_.assign((size_t) (want * H), 0.0f);
+    r_.assign((size_t) (want * H), 0.0f);
+    y_.assign((size_t) (want * H), 0.0f);
+    w_.assign((size_t) (want * top_n), 0.0f);
+    p_.assign((size_t) (want * top_n), 0);
+}
+
+void PromptDump::add(const float* x, const float* routed, const float* y, const std::vector<int64_t>& picks, const std::vector<float>& w) {
+    if (!on_ || full()) return;
+    const size_t t = (size_t) n_;
+    std::memcpy(&x_[t * H_], x, (size_t) H_ * 4);
+    std::memcpy(&r_[t * H_], routed, (size_t) H_ * 4);
+    std::memcpy(&y_[t * H_], y, (size_t) H_ * 4);
+    for (int64_t k = 0; k < K_; ++k) {
+        p_[t * K_ + k] = (int32_t) picks[(size_t) k];
+        w_[t * K_ + k] = w[(size_t) k];
+    }
+    n_++;
+    dirty_ = true;
+}
+
+bool PromptDump::write(std::string& err) const {
+    if (!on_ || n_ == 0 || !dirty_) return true;
+    if (!write_dump_file(path_, H_, K_, n_, x_.data(), r_.data(), y_.data(), p_.data(), w_.data(), err)) return false;
+    dirty_ = false;
+    return true;
 }
 
 void QdhRow::apply_corrected(const float* x, const float* routed, float* row) {

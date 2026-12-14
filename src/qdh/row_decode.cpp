@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace strata::qdh {
 namespace {
@@ -48,13 +50,16 @@ bool alloc_zero(void** dev, size_t bytes, std::string& err) {
 DecodeRow::~DecodeRow() { release(); }
 
 void DecodeRow::release() {
-    float** all[] = {&gate_, &up_, &down_, &fwd_W_, &fwd_in_, &fwd_out_, &bwd_W_, &bwd_in_, &bwd_out_, &routed_, &zero_, &g_};
+    float** all[] = {&gate_, &up_, &down_, &fwd_W_, &fwd_in_, &fwd_out_, &bwd_W_, &bwd_in_, &bwd_out_, &routed_, &zero_, &g_,
+                     &dump_x_, &dump_r_, &dump_y_};
     for (float** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
     if (counters_ != nullptr) (void) cudaFree(counters_);
     counters_ = nullptr;
+    if (dump_n_ != nullptr) (void) cudaFree(dump_n_);
+    dump_n_ = nullptr;
     open_ = false;
 }
 
@@ -86,6 +91,19 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
                     upload(&bwd_W_, row.bwd_W_dense(), (size_t) (Q * H), err) && upload(&bwd_in_, row.bwd_in_dense(), (size_t) Q, err) &&
                     upload(&bwd_out_, row.bwd_out_dense(), (size_t) H, err);
     if (!ok) {
+        release();
+        return false;
+    }
+    // the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.decode)
+    const char* dump_env = std::getenv("STRATA_QDH_ROW_DUMP");
+    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".decode" : std::string();
+    dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
+    fixed_e_ = s.donor_expert;
+    dump_written_ = 0;
+    if (!dump_path_.empty() && (!alloc_zero((void**) &dump_x_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
+                                !alloc_zero((void**) &dump_r_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
+                                !alloc_zero((void**) &dump_y_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
+                                !alloc_zero((void**) &dump_n_, sizeof(uint32_t), err))) {
         release();
         return false;
     }
@@ -128,6 +146,11 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.Q = (int) Q_;
     a.F = (int) F_;
     a.n = n;
+    a.dump_n = dump_n_;
+    a.dump_x = dump_x_;
+    a.dump_r = dump_r_;
+    a.dump_y = dump_y_;
+    a.dump_slots = (int) dump_slots_;
     return a;
 }
 
@@ -145,6 +168,24 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
     return true;
 }
 
+void DecodeRow::copy_dump_out(uint32_t have) {
+    const size_t H = (size_t) H_, n = (size_t) have;
+    std::vector<float> x(n * H), r(n * H), y(n * H), w(n, 1.0f);
+    std::vector<int32_t> p(n, (int32_t) fixed_e_);   // fixed mode: the one expert, weight 1
+    if (cudaMemcpy(x.data(), dump_x_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(r.data(), dump_r_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(y.data(), dump_y_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::string err;
+    if (!write_dump_file(dump_path_, H_, 1, (int64_t) n, x.data(), r.data(), y.data(), p.data(), w.data(), err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return;
+    }
+    dump_written_ = have;
+}
+
 std::string DecodeRow::report() {
     if (!open_ || counters_ == nullptr) return "";
     uint32_t c[2] = {0, 0};
@@ -155,6 +196,15 @@ std::string DecodeRow::report() {
     const uint32_t applied = c[0] - last_applied_, seen = c[1] - last_seen_;
     last_applied_ = c[0];
     last_seen_ = c[1];
+    if (dump_n_ != nullptr && dump_slots_ > 0) {   // the dump: the slots taken so far (the counter may pass the slots; they are not written)
+        uint32_t taken = 0;
+        if (cudaMemcpy(&taken, dump_n_, sizeof taken, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const uint32_t have = taken < (uint32_t) dump_slots_ ? taken : (uint32_t) dump_slots_;
+            if (have > dump_written_) copy_dump_out(have);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     char buf[160];
     std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n", (long long) host_layer_,
                   (double) weight_, applied, seen);

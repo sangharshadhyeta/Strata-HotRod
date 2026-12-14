@@ -18,7 +18,12 @@ __global__ void k_qdh_row_apply(QdhRowArgs a) {
     if (tid == 0) atomicAdd(a.counters + 1, 1u);                       // rows seen
     const float g = a.g[t];
     if (g == 0.0f) return;                                             // g = 0: untouched (never + 0 * y)
-    if (tid == 0) atomicAdd(a.counters, 1u);                           // rows applied
+    __shared__ int s_slot;                                             // the dump slot of this row (-1: none)
+    if (tid == 0) {
+        atomicAdd(a.counters, 1u);                                     // rows applied
+        const unsigned s = a.dump_n != nullptr ? atomicAdd(a.dump_n, 1u) : 0u;
+        s_slot = (a.dump_n != nullptr && s < (unsigned) a.dump_slots) ? (int) s : -1;
+    }
 
     extern __shared__ float sm[];
     float* q = sm;                 // [Q]
@@ -32,6 +37,8 @@ __global__ void k_qdh_row_apply(QdhRowArgs a) {
         q[j] = acc;
     }
     __syncthreads();
+    if (s_slot >= 0)   // dump: the row's input
+        for (int i = tid; i < a.H; i += bd) a.dump_x[(size_t) s_slot * a.H + i] = xr[i];
 
     // h = silu(gate q) * (up q), silu(s) = s / (1 + exp(-s))
     for (int f = tid; f < a.F; f += bd) {
@@ -60,6 +67,10 @@ __global__ void k_qdh_row_apply(QdhRowArgs a) {
         float acc = a.bwd_out[i];
         for (int j = 0; j < a.Q; ++j) acc += q[j] * a.bwd_W[(size_t) j * a.H + i];
         const size_t at = (size_t) t * a.H + i;
+        if (s_slot >= 0) {   // dump: the routed part and the unweighted y of this row
+            a.dump_r[(size_t) s_slot * a.H + i] = a.routed[at];
+            a.dump_y[(size_t) s_slot * a.H + i] = acc;
+        }
         a.bo[at] += g * (acc - a.routed[at]);
     }
 }
