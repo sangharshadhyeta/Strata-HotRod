@@ -558,19 +558,25 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
                 err = "qdh row: the donor GGUF has no " + name + " of shape [" + std::to_string(Q) + ", " + std::to_string(NE) + "]";
                 return false;
             }
-            tr = ggml_get_type_traits((ggml_type) t->type);
-            if (tr == nullptr || tr->to_float == nullptr) {
-                err = "qdh row: " + name + " has a type with no ggml dequantiser";
-                return false;
-            }
-            const size_t row_b = ggml_row_size((ggml_type) t->type, Q);
-            const uint8_t* src = model.shard(sh).tensor_data(*t);
             if (!model.in_bounds(*t, sh)) {
                 err = "qdh row: " + name + " lies outside its shard";
                 return false;
             }
+            const size_t row_b = ggml_row_size((ggml_type) t->type, Q);
+            const uint8_t* src = model.shard(sh).tensor_data(*t);
             router_f_.assign((size_t) (NE * Q), 0.0f);
-            for (int64_t e = 0; e < NE; ++e) tr->to_float(src + (size_t) e * row_b, router_f_.data() + e * Q, Q);
+            if (t->type == GGML_TYPE_F32) {
+                // ggml's F32 type has no to_float (it is the identity), so it is copied: the engine's own F32 router is a plain copy too
+                // (tools/pack_index.py kind F32, "copy 4 bytes per element")
+                std::memcpy(router_f_.data(), src, (size_t) (NE * Q) * sizeof(float));
+            } else {
+                tr = ggml_get_type_traits((ggml_type) t->type);
+                if (tr == nullptr || tr->to_float == nullptr) {
+                    err = "qdh row: " + name + " has a type with no ggml dequantiser";
+                    return false;
+                }
+                for (int64_t e = 0; e < NE; ++e) tr->to_float(src + (size_t) e * row_b, router_f_.data() + e * Q, Q);
+            }
         } catch (const std::exception& ex) {
             err = std::string("qdh row: the donor's router: ") + ex.what();
             return false;
