@@ -1,0 +1,165 @@
+#!/bin/bash
+# QDH gate, stage 3: the row tests on the stage binary (QDH_STAGE_BIN = $BIN_STAGE, built by build_stage.sh).
+#   (i)   raw scores: tools/quant_quality.py run (teacher-forced STRATA_LOGPOS, starts its own engine) with the 35B serving
+#         config (make_qwen4_cfg.py + q4_variant_mtp.json): unset, unset again (noise floor), spec (a) at weight 0, and
+#         spec (c) at weight 1 once for the size of the change; then `compare` against the first unset run.
+#         The derived config changes only: exe and lib_dirs (the stage binary), and --expert-profile-save is dropped
+#         (a learned file is never written by a test).  quant_quality's own fixed flags (--expert-cache 1, --kv fp16,
+#         --max-context seg+512, no prompt cache) stay; they are the tool's design, not ours.
+#   (ii)  weight 1 = reference: 35B on the server with spec (b) and spec (c), STRATA_QDH_ROW_DUMP; one prompt with a
+#         32-token answer (prompt path and decode path in one request); then row_ref.py check on <dump> and <dump>.decode.
+#         The checks run with 8095 stopped (the offline memory rule).
+#   (iii) small-weight answers and speed: spec (d) (router, weight 0.1) on the server; research_run on the slice of
+#         data/qdh_panel/panel.jsonl named by IDS (16 ids, comma list, required); speed_summary.py after the stop.
+#   (iv)  exchanged roles: QFN as host (start_8095_qfn.sh with QFN_TREE = the stage binary dir, make_qfn_cfg.py) with
+#         spec (e0) at weight 0, then spec (e1) at weight 1 with its dump; one prompt; row_ref check; the engine's qdh lines.
+# Donor / host files: see common.sh.  Donor profile for (c)/(d): $DONOR_PROFILE; for (e): $HOST_PROFILE (the 35B's
+# learned profile, read only, STRATA_LEARN_PROFILE=0).
+# Env: IDS (required for (iii)), MAXTOK (research_run --max-tokens, default 2000).
+# Downtime on 8095: from the stop at the start to the restore at the end (~4 starts of the 35B, 2 of QFN, plus the
+# quant_quality engine starts; each 35B start is up to ~15 min for the load). Output: /mnt/nvme/strata-data/qdh/gate/row_gate/.
+HERE=$(dirname "$(readlink -f "$0")")
+. "$HERE/common.sh"
+take_lock
+setup_out row_gate
+trap finish EXIT
+cleanup_extra() { :; }
+
+[ -x "$BIN_STAGE/build-cuda/strata" ] || { stamp "no stage binary at $BIN_STAGE/build-cuda/strata: run build_stage.sh first"; exit 1; }
+QT=$STAGE/tools/quant_quality.py
+SP=$ROW2
+PY=$VENV_PY
+mkdir -p "$OUT/quant" "$OUT/ref" "$OUT/exch" "$OUT/small"
+
+stop_server
+cat > "$OUT/prompt.txt" <<'PROMPT'
+A mixture-of-experts layer sends each token to a small number of experts chosen by a learned router. The point of
+the design is that only a few expert networks run per token, so the model can hold many more parameters than it spends
+compute on. The price is that the router must spread the load: when it collapses onto a few experts, those experts
+become a bottleneck, the rest learn nothing, and quality drops in ways that are hard to see from the average loss.
+Explain, in plain language and in your own words, why the router needs a balancing signal during training, what the
+signal looks like, and what goes wrong when it is too weak or too strong. Then list five practical checks that a
+person could run on a training log to detect router collapse early, and explain each one in two sentences. Finish with
+a short paragraph on how the same trade-off between load balance and specialisation shows up at inference time, when
+the experts are read from slow storage and only some of them fit in fast memory.
+PROMPT
+
+# ---------------------------------------------------------------- specs
+offline_py specs "$PY" -I "$STAGE/tools/qdh/gate/row_specs.py" | tail -n 3
+
+# ---------------------------------------------------------------- (i) raw scores
+stamp "(i) raw scores"
+command cp -f "$T/q4_variant_mtp.json" "$T/q4_variant.json"
+envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
+( cd "$T" && python3 -I make_qwen4_cfg.py )
+python3 -I - "$T/qwen4_cfg.json" "$BIN_STAGE/build-cuda" > "$OUT/quant/qwen4_gate_cfg.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+stage = sys.argv[2]
+c["exe"] = stage + "/strata"
+c["lib_dirs"] = [stage]
+a = c["args"]
+while "--expert-profile-save" in a:
+    i = a.index("--expert-profile-save")
+    del a[i:i + 2]          # a test never writes the learned profile
+c["args"] = a
+json.dump(c, sys.stdout, indent=1)
+PY
+stamp "derived quant config: $OUT/quant/qwen4_gate_cfg.json"
+
+run_q() {   # run_q NAME [--env K=V]: one quant_quality run (its own engine, the cache cleared first)
+  local name=$1; shift
+  clear_cache "$HOST_CACHE"
+  stamp "quant run $name $*"
+  /usr/bin/python3 -I "$QT" run --config "$OUT/quant/qwen4_gate_cfg.json" --out "$OUT/quant/$name.tsv" \
+    --ids "$STAGE/data/quant_quality/v1/set.ids.json" --min-free-gb 16 "$@" > "$OUT/quant/$name.log" 2>&1
+  stamp "quant run $name exit $?"
+  grep -a 'strata qdh' "$OUT/quant/$name.tsv.stderr.txt" > "$OUT/quant/$name.qdh.txt" 2>/dev/null
+  stamp "  qdh lines: $(wc -l < "$OUT/quant/$name.qdh.txt" 2>/dev/null)"
+}
+run_q unset1
+run_q unset2
+run_q spec_a --env "STRATA_QDH_ROW=$SP/spec_a_fixed_w0.spec"
+run_q spec_c --env "STRATA_QDH_ROW=$SP/spec_c_router_w1.spec"
+offline_py quant_compare /usr/bin/python3 -I "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
+  "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" --segments --json "$OUT/quant/compare.json"
+
+# ---------------------------------------------------------------- ask: one request, 32 tokens (prompt and decode paths)
+ask() {   # ask OUTFILE: the fixed prompt, 32 new tokens, greedy, on 8095
+  python3 -I - "$OUT/prompt.txt" 32 > "$1.req.json" <<'PY'
+import json, sys
+print(json.dumps({"model": "x", "temperature": 0, "max_tokens": int(sys.argv[2]), "stream": False,
+                  "messages": [{"role": "user", "content": open(sys.argv[1], encoding="utf-8").read()}]}))
+PY
+  curl -s -m 1800 localhost:8095/v1/chat/completions -H 'Content-Type: application/json' --data-binary @"$1.req.json" > "$1"
+  stamp "answer: $(head -c 240 "$1" | tr '\n' ' ')"
+}
+
+# ---------------------------------------------------------------- (ii) reference, weight 1
+for arm in b c; do
+  case $arm in b) SPEC=spec_b_fixed_w1.spec ;; c) SPEC=spec_c_router_w1.spec ;; esac
+  stamp "(ii) reference arm $arm ($SPEC)"
+  envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/$SPEC" STRATA_QDH_ROW_DUMP="$OUT/ref/dump_$arm" > "$T/q4_extra_env.json"
+  start35 "$BIN_STAGE" "ref_$arm"
+  if [ "$READY_OK" = 1 ]; then
+    ask "$OUT/ref/answer_$arm.json"
+    switch_check "ref_$arm"
+    stop_server
+    offline_py check_prompt_$arm "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_$arm" --spec "$SP/$SPEC"
+    offline_py check_decode_$arm "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_$arm.decode" --spec "$SP/$SPEC"
+  else
+    stop_server
+  fi
+done
+
+# ---------------------------------------------------------------- (iii) small weight: answers and speed
+stamp "(iii) spec (d) on the server, research_run on the slice"
+: "${IDS:?IDS (16 panel ids, comma list) is required for (iii)}"
+python3 -I - "$IDS" "$STAGE/data/qdh_panel/panel.jsonl" "$OUT/small/slice.jsonl" <<'PY'
+import json, sys
+want = [s for s in sys.argv[1].split(",") if s]
+rows = {}
+for line in open(sys.argv[2], encoding="utf-8"):
+    if line.strip():
+        r = json.loads(line)
+        rows[r["id"]] = r
+missing = [i for i in want if i not in rows]
+if missing:
+    raise SystemExit("ids not in the panel: %s" % missing)
+with open(sys.argv[3], "w", encoding="utf-8") as f:
+    for i in want:
+        f.write(json.dumps(rows[i]) + "\n")
+print("slice:", len(want), "items")
+PY
+envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/spec_d_router_w01.spec" > "$T/q4_extra_env.json"
+start35 "$BIN_STAGE" small_d
+if [ "$READY_OK" = 1 ]; then
+  python3 -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --questions "$OUT/small/slice.jsonl" \
+    --max-tokens "${MAXTOK:-2000}" --split all --json "$OUT/small/results_d.json" > "$OUT/small/research_d.log" 2>&1
+  stamp "research_run exit $?"
+  switch_check small_d
+fi
+stop_server
+python3 -I "$STAGE/tools/qdh/gate/speed_summary.py" "$OUT/small/results_d.json"
+
+# ---------------------------------------------------------------- (iv) exchanged roles: QFN as host
+stamp "(iv) exchanged roles: QFN host, 35B donor"
+for w in 0 1; do
+  if [ "$w" = 0 ]; then
+    envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/spec_e0_exch_router_w0.spec" > "$T/q4_extra_env.json"
+  else
+    envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/spec_e1_exch_router_w1.spec" \
+      STRATA_QDH_ROW_DUMP="$OUT/exch/dump_w1" > "$T/q4_extra_env.json"
+  fi
+  startqfn "$BIN_STAGE" "exch_w$w" make_qfn_cfg.py
+  if [ "$READY_OK" = 1 ]; then
+    ask "$OUT/exch/answer_w$w.json"
+    switch_check "exch_w$w"
+  fi
+  stop_server
+done
+offline_py check_prompt_exch "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/exch/dump_w1" --spec "$SP/spec_e1_exch_router_w1.spec"
+offline_py check_decode_exch "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/exch/dump_w1.decode" --spec "$SP/spec_e1_exch_router_w1.spec"
+
+# ---------------------------------------------------------------- restore: finish (trap)
+stamp "row gate done"
