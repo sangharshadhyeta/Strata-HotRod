@@ -29,7 +29,9 @@
   of 0.51-0.63. **So the routers are not wired to the mixing step's write; in the attention layers they are wired
   away from it.** The previous layer's experts' write (c) is also at chance (0.94x / 0.93x). Linear part only (the
   stream-read scale from the norm weights; the per-token gate is not in it).
-- **QFN (wiring_B.txt):** running.
+- **QFN (wiring_B.txt):** the same structure: attention layers gain 0.91x chance, subspace share 0.72x (0.29-0.43
+  against about 0.58 in attention layers 15-43); recurrent layers at chance (1.06x / 1.00x); previous layer's experts
+  at chance (1.0x / 0.96x). Two models, one picture.
 - **What it means for the design (lead's reading, not a decision):** the past that attention retrieves arrives mostly
   in directions the model's router does not read. A router that is to read the past through the mixing step needs an
   input of its own for it (the mixing part as a separate input, step c), not just the original matrix applied to it.
@@ -45,8 +47,27 @@
   and shuffled controls, leave-one-kind-out folds, recall of the true top-K, bootstrap intervals by case.
 
 ### d. Engine: the learned module commits, starting as a copy
-- **State:** notes agent (branch `rt-commit`): every commit point per path, the smallest change (pointer swap / LAL1 at
-  distance 0 / f32 epilogue), the identity test with the teacher-forced scorer.
+- **Notes** (`rt-commit` 117fb28f8, docs/qdh-proposals/router_commit_notes.md): commit points D1-D6 (decode window,
+  captured), prefill (one GEMM + route), per-token and uncaptured paths; LAL1-at-distance-0 rejected (bit-identical only
+  while its leader is the plain slot, and it runs only on gated windows); f32 epilogue is the exact route for later
+  learned corrections.
+- **Change** (`rt-commit` bbf344d08, reviewed by the lead): `STRATA_ROUTER_MODULE=copy` - each resident router copied
+  device-to-device after the identity and delta blocks, before any capture, byte-checked; `LayerView::router()` returns
+  the copy; the commit sites (layer.cpp moe_route / moe_route_window, verify.cpp record_window, prefill router GEMM)
+  call it. Look-ahead, its 8-bit copy, the RAM copy, drafter, q36 keep the arena (no other reader builds its own router
+  matrix: grep). Unset: one empty() check on the host before the same lookup. Row in engine_switches.py. No
+  fingerprint change (same computed state); a trained module must fold a digest like router_delta.
+- **Test queued** (`/root/.claude/jobs/743230e4/tmp/rt_ident.sh`, outputs `/mnt/nvme/strata-data/qdh/router/ident/`):
+  build, teacher-forced scorer `run` (decode windows) and `prompt` (batched prompt path, full-vocabulary logits) x3:
+  unset, unset, copy; exact experts; `cmp` of the outputs and the tool's compare.
+
+## Found on the way
+- **LAL1 loss with STRATA_LA_EXACT_W != 1** (native_router.cu:3073-3077): the rank weight multiplies each top-32
+  element's centred residual, but the centring means stay unweighted, so the top block's gradient no longer sums to
+  zero: it is not the gradient of any loss and pushes the top block's mean, which the loss does not restrain. Served
+  configs set 4. In the offline reproduction it diverged on synthetic data (train loss 21 vs 2.3 at weight 1, 240
+  epochs). Serving is bounded by the learner's reset-to-plain guard. Fix candidate: weighted centring means. Offline
+  arms will measure w=1, w=4 as the kernel does, and w=4 with weighted centring. Not changed.
 
 ## Decisions needed from the owner
 (collected in the final report)
