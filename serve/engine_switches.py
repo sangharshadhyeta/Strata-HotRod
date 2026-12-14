@@ -92,7 +92,7 @@ ROWS = [
      "added as g times (its output minus the host's routed part). The prompt reads it at the first prompt; the decode windows "
      "open it once before the first window, and their row runs inside the captured window with the weights on the device "
      "(default: the spec's weight on every row). Empty: off, and nothing is allocated. Refused with the row off: on the decode "
-     "path, the loop, latent experts or the remote expert option, and the router mode (donor_top_n) on the decode path; on the "
+     "path, the loop, latent experts or the remote expert option; on the "
      "prompt, the fused combine or a multi-GPU peer. Fixed mode (donor_expert) runs one expert. Router mode (donor_top_n) runs the donor's "
      "own router over all its experts and keeps the picks that are in donor_experts (or the first donor_resident of donor_profile); a pick "
      "outside that set weighs 0 and is counted as missed. The prompt prints picks and misses.", {}),

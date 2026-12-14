@@ -1,10 +1,13 @@
-// src/qdh/row_decode.cpp - QDH phase 2, step M5: the donor row's device state (see include/strata/qdh/row_decode.hpp).
-// Built into strata_engine (verify.cpp calls it).  The expert and the maps are read and dequantised by QdhRow (row.cpp) on the host,
-// once, then copied to the device; no host work happens inside a window.
+// src/qdh/row_decode.cpp - QDH phase 2, step M5 (v2): the donor row's device state (see include/strata/qdh/row_decode.hpp).
+// Built into strata_engine (verify.cpp calls it).  The experts, router and maps are read and dequantised by QdhRow (row.cpp) on the host,
+// once, converted to fp16 (f16_bits.hpp) and copied to the device; no host work happens inside a window.
 #include "strata/qdh/row_decode.hpp"
+
+#include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -12,37 +15,38 @@
 namespace strata::qdh {
 namespace {
 
-// Allocates n floats on the device and copies the host vector (size must be exactly n).  Synchronous: this runs before a window.
-bool upload(float** dev, const std::vector<float>& host, size_t n, std::string& err) {
-    if (host.size() != n) {
-        err = "qdh row: a dense matrix has " + std::to_string(host.size()) + " values, expected " + std::to_string(n);
+// Allocates bytes on the device and clears them.  Synchronous: this runs before a window.
+bool alloc_zero(void** dev, size_t bytes, const char* what, std::string& err) {
+    if (cudaMalloc(dev, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: no device memory for ") + what + " (" + std::to_string(bytes / 1048576) + " MB)";
         return false;
     }
-    if (cudaMalloc((void**) dev, n * sizeof(float)) != cudaSuccess) {
+    if (cudaMemset(*dev, 0, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
-        err = "qdh row: no device memory for a dense matrix (" + std::to_string(n * sizeof(float) / 1048576) + " MB)";
-        return false;
-    }
-    if (cudaMemcpy(*dev, host.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "qdh row: copy to the device failed";
+        err = std::string("qdh row: clearing ") + what + " failed";
         return false;
     }
     return true;
 }
 
-bool alloc_zero(void** dev, size_t bytes, std::string& err) {
-    if (cudaMalloc(dev, bytes) != cudaSuccess) {
+// Copies a host array of n elements of type T to a new device array (its size is checked by the caller).
+template <typename T>
+bool upload(T** dev, const T* host, size_t n, const char* what, std::string& err) {
+    if (!alloc_zero((void**) dev, std::max<size_t>(n, 1) * sizeof(T), what, err)) return false;
+    if (n > 0 && cudaMemcpy(*dev, host, n * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
-        err = "qdh row: no device memory for a scratch row (" + std::to_string(bytes / 1048576) + " MB)";
-        return false;
-    }
-    if (cudaMemset(*dev, 0, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "qdh row: clearing a scratch row failed";
+        err = std::string("qdh row: copy of ") + what + " to the device failed";
         return false;
     }
     return true;
+}
+
+// A float vector as fp16 on the device.
+bool upload_half(uint16_t** dev, const std::vector<float>& v, const char* what, std::string& err) {
+    std::vector<uint16_t> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h[i] = strata::kernels::f16_from_f32(v[i]);
+    return upload<uint16_t>(dev, h.data(), h.size(), what, err);
 }
 
 }  // namespace
@@ -50,16 +54,19 @@ bool alloc_zero(void** dev, size_t bytes, std::string& err) {
 DecodeRow::~DecodeRow() { release(); }
 
 void DecodeRow::release() {
-    float** all[] = {&gate_, &up_, &down_, &fwd_W_, &fwd_in_, &fwd_out_, &bwd_W_, &bwd_in_, &bwd_out_, &routed_, &zero_, &g_,
-                     &dump_x_, &dump_r_, &dump_y_};
-    for (float** p : all) {
+    void** all[] = {(void**) &fwd_in_, (void**) &fwd_out_, (void**) &bwd_in_, (void**) &bwd_out_, (void**) &fwd_W_, (void**) &fwd_U_,
+                    (void**) &fwd_V_, (void**) &bwd_W_, (void**) &bwd_U_, (void**) &bwd_V_, (void**) &gate_, (void**) &up_, (void**) &down_,
+                    (void**) &router_w_, (void**) &slot_of_, (void**) &routed_, (void**) &zero_, (void**) &g_, (void**) &q_, (void**) &lr_,
+                    (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
+                    (void**) &counters_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_, (void**) &dump_pick_,
+                    (void**) &dump_n_};
+    for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
-    if (counters_ != nullptr) (void) cudaFree(counters_);
-    counters_ = nullptr;
-    if (dump_n_ != nullptr) (void) cudaFree(dump_n_);
-    dump_n_ = nullptr;
+    fwd_dev_ = kernels::QdhMapDev{};
+    bwd_dev_ = kernels::QdhMapDev{};
+    device_bytes_ = 0;
     open_ = false;
 }
 
@@ -71,57 +78,151 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
         err = "qdh row: host layer " + std::to_string(s.host_layer) + " is past the model's " + std::to_string(host_n_layers) + " layers";
         return false;
     }
-    QdhRow row;   // host copies only: uploaded below, then dropped
+    QdhRow row;   // host copies: converted and uploaded below, then dropped
     if (!row.open(s, host_n_embd, err)) return false;
-    if (row.router_mode()) {
-        err = "qdh row: router mode (donor_top_n) has no decode-path kernel yet; the prompt path runs it";
-        return false;
-    }
-    const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff();
+    const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff(), NE = row.donor_n_expert();
+    router_ = row.router_mode();
+    const Map& fm = row.fwd();
+    const Map& bm = row.bwd();
+    const int64_t K = router_ ? s.donor_top_n : 1;
+    const int64_t C = (int64_t) row.candidates().size();
+    rmax_ = std::max<int64_t>(1, std::max(fm.rank, bm.rank));
     host_layer_ = s.host_layer;
     H_ = H;
     Q_ = Q;
     F_ = F;
+    NE_ = NE;
+    K_ = K;
+    C_ = C;
     max_t_ = max_t;
     weight_ = s.weight;
+    renorm_ = s.donor_renorm;
+    size_t bytes = 0;
+    auto count = [&](size_t n, size_t elt) { bytes += n * elt; };
 
-    const bool ok = upload(&gate_, row.gate_dense(), (size_t) (F * Q), err) && upload(&up_, row.up_dense(), (size_t) (F * Q), err) &&
-                    upload(&down_, row.down_dense(), (size_t) (Q * F), err) && upload(&fwd_W_, row.fwd_W_dense(), (size_t) (H * Q), err) &&
-                    upload(&fwd_in_, row.fwd_in_dense(), (size_t) H, err) && upload(&fwd_out_, row.fwd_out_dense(), (size_t) Q, err) &&
-                    upload(&bwd_W_, row.bwd_W_dense(), (size_t) (Q * H), err) && upload(&bwd_in_, row.bwd_in_dense(), (size_t) Q, err) &&
-                    upload(&bwd_out_, row.bwd_out_dense(), (size_t) H, err);
-    if (!ok) {
-        release();
-        return false;
+    // 1. the candidate experts, fp16: gate and up [C][F][Q], down [C][Q][F]
+    std::vector<float> gate, up, down;
+    std::vector<float> gh, uh, dh;
+    gh.reserve((size_t) (C * F * Q));
+    uh.reserve((size_t) (C * F * Q));
+    dh.reserve((size_t) (C * Q * F));
+    for (size_t c = 0; c < (size_t) C; ++c) {
+        if (!row.dense_expert(c, gate, up, down)) {
+            err = "qdh row: a candidate expert has no ggml dequantiser";
+            return false;
+        }
+        gh.insert(gh.end(), gate.begin(), gate.end());
+        uh.insert(uh.end(), up.begin(), up.end());
+        dh.insert(dh.end(), down.begin(), down.end());
     }
-    // the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.decode)
-    const char* dump_env = std::getenv("STRATA_QDH_ROW_DUMP");
-    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".decode" : std::string();
-    dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
-    fixed_e_ = s.donor_expert;
-    dump_written_ = 0;
-    if (!dump_path_.empty() && (!alloc_zero((void**) &dump_x_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
-                                !alloc_zero((void**) &dump_r_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
-                                !alloc_zero((void**) &dump_y_, (size_t) dump_slots_ * (size_t) H * sizeof(float), err) ||
-                                !alloc_zero((void**) &dump_n_, sizeof(uint32_t), err))) {
-        release();
+    if (!upload_half(&gate_, gh, "the donor experts (gate)", err) || !upload_half(&up_, uh, "the donor experts (up)", err) ||
+        !upload_half(&down_, dh, "the donor experts (down)", err))
         return false;
-    }
-    if (!alloc_zero((void**) &routed_, (size_t) max_t * (size_t) H * sizeof(float), err) ||
-        !alloc_zero((void**) &zero_, (size_t) max_t * (size_t) H * sizeof(float), err)   /* one zero shared row per window row: the multi-row combines read shared at row t */ ||
-        !alloc_zero((void**) &counters_, 2 * sizeof(uint32_t), err) ||
-        !alloc_zero((void**) &g_, (size_t) max_t * sizeof(float), err)) {
-        release();
+    count((size_t) (2 * C * F * Q + C * Q * F), 2);
+    std::vector<float>().swap(gh);
+    std::vector<float>().swap(uh);
+    std::vector<float>().swap(dh);
+
+    // 2. the slot of each donor expert (the candidate's index; -1 when it is not a candidate)
+    std::vector<int32_t> slot((size_t) NE, -1);
+    for (size_t c = 0; c < row.candidates().size(); ++c) slot[(size_t) row.candidates()[c]] = (int32_t) c;
+    if (!upload<int32_t>(&slot_of_, slot.data(), slot.size(), "the candidate slots", err)) return false;
+    count((size_t) NE, 4);
+
+    // 3. the router (router mode), fp16 [NE][Q]
+    if (router_ && !upload_half(&router_w_, row.router_dense(), "the donor router", err)) return false;
+    if (router_) count((size_t) (NE * Q), 2);
+
+    // 4. the maps: fp16 weights (dense W, or U and V), fp32 means.  The device view: the pointers and dims the kernels take.
+    auto map_up = [&](const Map& m, uint16_t** W, uint16_t** U, uint16_t** V, float** in_m, float** out_m, kernels::QdhMapDev& dev,
+                      const char* name) {
+        dev = kernels::QdhMapDev{};
+        dev.din = (int) m.din;
+        dev.dout = (int) m.dout;
+        dev.rank = (int) m.rank;
+        if (m.rank == 0) {
+            if (!upload_half(W, m.W, name, err)) return false;
+            dev.W = *W;
+            count((size_t) (m.din * m.dout), 2);
+        } else {
+            if (!upload_half(U, m.U, name, err) || !upload_half(V, m.V, name, err)) return false;
+            dev.U = *U;
+            dev.V = *V;
+            count((size_t) ((m.din + m.dout) * m.rank), 2);
+        }
+        if (!upload<float>(in_m, m.in_mean.data(), m.in_mean.size(), name, err) || !upload<float>(out_m, m.out_mean.data(), m.out_mean.size(), name, err))
+            return false;
+        dev.in_mean = *in_m;
+        dev.out_mean = *out_m;
+        count((size_t) (m.din + m.dout), 4);
+        return true;
+    };
+    if (!map_up(fm, &fwd_W_, &fwd_U_, &fwd_V_, &fwd_in_, &fwd_out_, fwd_dev_, "the host -> donor map") ||
+        !map_up(bm, &bwd_W_, &bwd_U_, &bwd_V_, &bwd_in_, &bwd_out_, bwd_dev_, "the donor -> host map"))
         return false;
+
+    // 5. the per-window scratch and the row buffers (max_t rows), the picks (fixed mode: the expert with weight 1, written once)
+    const size_t T = (size_t) max_t;
+    if (!alloc_zero((void**) &routed_, T * (size_t) H * 4, "the routed rows", err) ||
+        !alloc_zero((void**) &zero_, T * (size_t) H * 4, "the zero shared rows", err) ||
+        !alloc_zero((void**) &g_, T * 4, "the row weights", err) ||
+        !alloc_zero((void**) &q_, T * (size_t) Q * 4, "the row scratch q", err) ||
+        !alloc_zero((void**) &lr_, T * (size_t) rmax_ * 4, "the row scratch (rank)", err) ||
+        !alloc_zero((void**) &logits_, T * (size_t) (router_ ? NE : 1) * 4, "the router logits", err) ||
+        !alloc_zero((void**) &h_, T * (size_t) K * (size_t) F * 4, "the row scratch h", err) ||
+        !alloc_zero((void**) &ye_, T * (size_t) Q * 4, "the row scratch ye", err) ||
+        !alloc_zero((void**) &yb_, T * (size_t) H * 4, "the row scratch y", err) ||
+        !alloc_zero((void**) &wpick_, T * (size_t) K * 4, "the picks' weights", err) ||
+        !alloc_zero((void**) &pick_, T * (size_t) K * 4, "the picks", err) ||
+        !alloc_zero((void**) &slot_, T * 4, "the row slots", err) ||
+        !alloc_zero((void**) &counters_, 4 * sizeof(uint32_t), "the counters", err))
+        return false;
+    count(T * (size_t) H * 2, 4);
+    count(T * (size_t) (Q + rmax_ + (router_ ? NE : 1) + K * F + Q + H), 4);
+    count(T * (size_t) K, 8);
+    count(T + 4, 4);
+    if (!router_) {   // fixed mode: every row's pick is the one expert, weight 1
+        std::vector<int32_t> pk(T * (size_t) K, (int32_t) s.donor_expert);
+        std::vector<float> wp(T * (size_t) K, 1.0f);
+        if (cudaMemcpy(pick_, pk.data(), pk.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wpick_, wp.data(), wp.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "qdh row: writing the fixed picks failed";
+            release();
+            return false;
+        }
     }
-    // every row starts at the spec's weight (set_weights overwrites it between windows; the trigger is a later step)
-    const std::vector<float> g0((size_t) max_t, s.weight);
+
+    // 6. the per-row weights: the spec's weight on every row (set_weights overwrites them between windows)
+    const std::vector<float> g0(T, s.weight);
     if (cudaMemcpy(g_, g0.data(), g0.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "qdh row: writing the row weights failed";
         release();
         return false;
     }
+
+    // 7. the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.decode)
+    const char* dump_env = std::getenv("STRATA_QDH_ROW_DUMP");
+    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".decode" : std::string();
+    dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
+    dump_written_ = 0;
+    if (!dump_path_.empty()) {
+        const size_t S = (size_t) dump_slots_;
+        if (!alloc_zero((void**) &dump_x_, S * (size_t) H * 4, "the dump (x)", err) ||
+            !alloc_zero((void**) &dump_r_, S * (size_t) H * 4, "the dump (routed)", err) ||
+            !alloc_zero((void**) &dump_y_, S * (size_t) H * 4, "the dump (y)", err) ||
+            !alloc_zero((void**) &dump_w_, S * (size_t) K * 4, "the dump (weights)", err) ||
+            !alloc_zero((void**) &dump_pick_, S * (size_t) K * 4, "the dump (picks)", err) ||
+            !alloc_zero((void**) &dump_n_, sizeof(uint32_t), "the dump counter", err)) {
+            release();
+            return false;
+        }
+        count(S * (size_t) (3 * H) , 4);
+        count(S * (size_t) (2 * K), 4);
+        count(1, 4);
+    }
+    device_bytes_ = bytes;
     open_ = true;
     return true;
 }
@@ -132,24 +233,36 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.bo = bo_tb;
     a.routed = routed_tb;
     a.g = g_ + tb;
-    a.counters = counters_;
-    a.fwd_W = fwd_W_;
-    a.fwd_in = fwd_in_;
-    a.fwd_out = fwd_out_;
-    a.bwd_W = bwd_W_;
-    a.bwd_in = bwd_in_;
-    a.bwd_out = bwd_out_;
+    a.n = n;
+    a.fwd = fwd_dev_;
+    a.bwd = bwd_dev_;
     a.gate = gate_;
     a.up = up_;
     a.down = down_;
+    a.slot_of = slot_of_;
+    a.router = router_ ? router_w_ : nullptr;
+    a.renorm = renorm_;
     a.H = (int) H_;
     a.Q = (int) Q_;
     a.F = (int) F_;
-    a.n = n;
+    a.NE = (int) NE_;
+    a.K = (int) K_;
+    a.q = q_ + tb * Q_;
+    a.lr = lr_ + tb * rmax_;
+    a.logits = router_ ? logits_ + tb * NE_ : nullptr;
+    a.h = h_ + tb * K_ * F_;
+    a.ye = ye_ + tb * Q_;
+    a.yb = yb_ + tb * H_;
+    a.pick = pick_ + tb * K_;
+    a.wpick = wpick_ + tb * K_;
+    a.slot = slot_ + tb;
+    a.counters = counters_;
     a.dump_n = dump_n_;
     a.dump_x = dump_x_;
     a.dump_r = dump_r_;
     a.dump_y = dump_y_;
+    a.dump_pick = dump_pick_;
+    a.dump_w = dump_w_;
     a.dump_slots = (int) dump_slots_;
     return a;
 }
@@ -169,17 +282,19 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
 }
 
 void DecodeRow::copy_dump_out(uint32_t have) {
-    const size_t H = (size_t) H_, n = (size_t) have;
-    std::vector<float> x(n * H), r(n * H), y(n * H), w(n, 1.0f);
-    std::vector<int32_t> p(n, (int32_t) fixed_e_);   // fixed mode: the one expert, weight 1
-    if (cudaMemcpy(x.data(), dump_x_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(r.data(), dump_r_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(y.data(), dump_y_, n * H * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    const size_t H = (size_t) H_, K = (size_t) K_, n = (size_t) have;
+    std::vector<float> x(n * H), r(n * H), y(n * H), w(n * K);
+    std::vector<int32_t> p(n * K);
+    if (cudaMemcpy(x.data(), dump_x_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(r.data(), dump_r_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(y.data(), dump_y_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(w.data(), dump_w_, n * K * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(p.data(), dump_pick_, n * K * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
         return;
     }
     std::string err;
-    if (!write_dump_file(dump_path_, H_, 1, (int64_t) n, x.data(), r.data(), y.data(), p.data(), w.data(), err)) {
+    if (!write_dump_file(dump_path_, H_, K_, (int64_t) n, x.data(), r.data(), y.data(), p.data(), w.data(), err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return;
     }
@@ -188,14 +303,13 @@ void DecodeRow::copy_dump_out(uint32_t have) {
 
 std::string DecodeRow::report() {
     if (!open_ || counters_ == nullptr) return "";
-    uint32_t c[2] = {0, 0};
+    uint32_t c[4] = {0, 0, 0, 0};
     if (cudaMemcpy(c, counters_, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
         return "";
     }
-    const uint32_t applied = c[0] - last_applied_, seen = c[1] - last_seen_;
-    last_applied_ = c[0];
-    last_seen_ = c[1];
+    const uint32_t applied = c[0] - last_[0], seen = c[1] - last_[1], picks = c[2] - last_[2], missed = c[3] - last_[3];
+    for (int i = 0; i < 4; ++i) last_[i] = c[i];
     if (dump_n_ != nullptr && dump_slots_ > 0) {   // the dump: the slots taken so far (the counter may pass the slots; they are not written)
         uint32_t taken = 0;
         if (cudaMemcpy(&taken, dump_n_, sizeof taken, cudaMemcpyDeviceToHost) == cudaSuccess) {
@@ -205,9 +319,14 @@ std::string DecodeRow::report() {
             (void) cudaGetLastError();
         }
     }
-    char buf[160];
-    std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n", (long long) host_layer_,
-                  (double) weight_, applied, seen);
+    char buf[224];
+    if (router_)
+        std::snprintf(buf, sizeof buf,
+                      "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request, donor picks %u (missed %u)\n",
+                      (long long) host_layer_, (double) weight_, applied, seen, picks, missed);
+    else
+        std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n",
+                      (long long) host_layer_, (double) weight_, applied, seen);
     return buf;
 }
 

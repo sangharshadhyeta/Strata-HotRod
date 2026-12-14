@@ -1,90 +1,244 @@
-// src/kernels/cuda/qdh_row_apply.cu - QDH phase 2, step M5: the donor row on the decode path (see the header for the arithmetic).
+// src/kernels/cuda/qdh_row_apply.cu - QDH phase 2, step M5 (v2): the donor row on the decode path (see the header for the sequence).
+// Every launch has many blocks (the output columns of a map, the experts' rows, the picks), and every block of a row with g == 0 returns
+// before any work.  The weights are fp16 (read with f32_from_f16), the sums are fp32.
 #include "strata/kernels/qdh_row_apply.hpp"
+
+#include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
 namespace strata::kernels {
 namespace {
 
-constexpr int kThreads = 256;
+constexpr int kThreads = 128;
 
-// One block per window row.  The rows with g == 0 return before any write (no compute, no add).  Shared memory: q [Q] (then ye - b_in
-// [Q], once h is done), h [F].  Every thread of the block reads the same g, so the early return is uniform.
-__global__ void k_qdh_row_apply(QdhRowArgs a) {
+// The maps: out[t][o] = sum_k (in[t][k] - in_mean[k]) * W[k][o] (+ out_mean[o]).  Grid (ceil(dout / kThreads), n).  The input dimension is
+// the outer loop, as the host reference.  A row with g == 0 does nothing.
+__global__ void k_map(const float* in, const uint16_t* W, int din, int dout, const float* in_mean, const float* out_mean, float* out,
+                      const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int o = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (o >= dout) return;
+    const float* x = in + (size_t) t * din;
+    float acc = 0.0f;
+    for (int k = 0; k < din; ++k) {
+        const float xk = x[k] - (in_mean != nullptr ? in_mean[k] : 0.0f);
+        acc += xk * f32_from_f16(W[(size_t) k * dout + o]);
+    }
+    if (out_mean != nullptr) acc += out_mean[o];
+    out[(size_t) t * dout + o] = acc;
+}
+
+// Per window row: the counters and the dump slot.  Grid n (one block per row, one thread).
+__global__ void k_row_begin(const float* g, uint32_t* counters, uint32_t* dump_n, int dump_slots, int32_t* slot) {
     const int t = (int) blockIdx.x;
-    if (t >= a.n) return;
-    const int tid = (int) threadIdx.x;
-    const int bd = (int) blockDim.x;
-    if (tid == 0) atomicAdd(a.counters + 1, 1u);                       // rows seen
-    const float g = a.g[t];
-    if (g == 0.0f) return;                                             // g = 0: untouched (never + 0 * y)
-    __shared__ int s_slot;                                             // the dump slot of this row (-1: none)
-    if (tid == 0) {
-        atomicAdd(a.counters, 1u);                                     // rows applied
-        const unsigned s = a.dump_n != nullptr ? atomicAdd(a.dump_n, 1u) : 0u;
-        s_slot = (a.dump_n != nullptr && s < (unsigned) a.dump_slots) ? (int) s : -1;
+    if (threadIdx.x != 0) return;
+    atomicAdd(counters + 1, 1u);                      // rows seen
+    if (g[t] == 0.0f) {
+        slot[t] = -1;
+        return;
     }
-
-    extern __shared__ float sm[];
-    float* q = sm;                 // [Q]
-    float* h = sm + a.Q;           // [F]
-    const float* xr = a.x + (size_t) t * a.H;
-
-    // q = (x - fwd_in) @ fwd_W + fwd_out
-    for (int j = tid; j < a.Q; j += bd) {
-        float acc = a.fwd_out[j];
-        for (int i = 0; i < a.H; ++i) acc += (xr[i] - a.fwd_in[i]) * a.fwd_W[(size_t) i * a.Q + j];
-        q[j] = acc;
+    atomicAdd(counters, 1u);                          // rows applied
+    if (dump_n == nullptr) {
+        slot[t] = -1;
+        return;
     }
+    const unsigned s = atomicAdd(dump_n, 1u);
+    slot[t] = s < (unsigned) dump_slots ? (int) s : -1;
+}
+
+// The donor router's scores: logits[t][e] = wr[e] . q[t].  Grid (ceil(NE / kThreads), n).
+__global__ void k_logits(const float* q, const uint16_t* wr, int Q, int NE, float* logits, const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int e = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (e >= NE) return;
+    const float* qt = q + (size_t) t * Q;
+    float acc = 0.0f;
+    for (int j = 0; j < Q; ++j) acc += f32_from_f16(wr[(size_t) e * Q + j]) * qt[j];
+    logits[(size_t) t * NE + e] = acc;
+}
+
+// Softmax over the NE logits and the K picks in the stable order of -p (lowest index on ties), the renormalisation, and the weights
+// of the misses (experts outside the candidate set) set to 0.  Grid n, one block per row; thread 0 does the selection in shared
+// memory (NE and K are small: the whole selection is a few thousand operations).
+__global__ void k_topk(const float* logits, int NE, int K, int renorm, const int32_t* slot_of, int32_t* pick, float* wpick, uint32_t* counters,
+                       const float* g) {
+    const int t = (int) blockIdx.x;
+    if (g[t] == 0.0f) return;
+    extern __shared__ float sp[];   // [NE] the probabilities
+    const float* lg = logits + (size_t) t * NE;
+    for (int e = (int) threadIdx.x; e < NE; e += (int) blockDim.x) sp[e] = lg[e];
     __syncthreads();
-    if (s_slot >= 0)   // dump: the row's input
-        for (int i = tid; i < a.H; i += bd) a.dump_x[(size_t) s_slot * a.H + i] = xr[i];
-
-    // h = silu(gate q) * (up q), silu(s) = s / (1 + exp(-s))
-    for (int f = tid; f < a.F; f += bd) {
-        const float* gr = a.gate + (size_t) f * a.Q;
-        const float* ur = a.up + (size_t) f * a.Q;
-        float s = 0.0f, u = 0.0f;
-        for (int j = 0; j < a.Q; ++j) {
-            s += q[j] * gr[j];
-            u += q[j] * ur[j];
+    if (threadIdx.x == 0) {
+        float mx = sp[0];
+        for (int e = 1; e < NE; ++e) mx = sp[e] > mx ? sp[e] : mx;
+        float sum = 0.0f;
+        for (int e = 0; e < NE; ++e) {
+            sp[e] = expf(sp[e] - mx);
+            sum += sp[e];
         }
-        h[f] = s / (1.0f + expf(-s)) * u;
-    }
-    __syncthreads();
-
-    // q is free now: q = ye - bwd_in, ye = down h
-    for (int j = tid; j < a.Q; j += bd) {
-        const float* dr = a.down + (size_t) j * a.F;
-        float s = 0.0f;
-        for (int f = 0; f < a.F; ++f) s += h[f] * dr[f];
-        q[j] = s - a.bwd_in[j];
-    }
-    __syncthreads();
-
-    // y = q @ bwd_W + bwd_out;  bo[t] += g * (y - routed[t])   (each thread owns its output columns)
-    for (int i = tid; i < a.H; i += bd) {
-        float acc = a.bwd_out[i];
-        for (int j = 0; j < a.Q; ++j) acc += q[j] * a.bwd_W[(size_t) j * a.H + i];
-        const size_t at = (size_t) t * a.H + i;
-        if (s_slot >= 0) {   // dump: the routed part and the unweighted y of this row
-            a.dump_r[(size_t) s_slot * a.H + i] = a.routed[at];
-            a.dump_y[(size_t) s_slot * a.H + i] = acc;
+        for (int e = 0; e < NE; ++e) sp[e] /= sum;
+        int32_t* pk = pick + (size_t) t * K;
+        float* wp = wpick + (size_t) t * K;
+        for (int k = 0; k < K; ++k) {
+            int best = -1;
+            for (int e = 0; e < NE; ++e) {
+                bool taken = false;
+                for (int j = 0; j < k; ++j) taken = taken || pk[j] == e;
+                if (taken) continue;
+                if (best < 0 || sp[e] > sp[best]) best = e;
+            }
+            pk[k] = best;
+            wp[k] = sp[best];
         }
-        a.bo[at] += g * (acc - a.routed[at]);
+        if (renorm != 0) {   // the engine's router rule: divide by the picks' sum, clamped below at 2^-14
+            float s = 0.0f;
+            for (int k = 0; k < K; ++k) s += wp[k];
+            const float d = s > 0x1p-14f ? s : 0x1p-14f;
+            for (int k = 0; k < K; ++k) wp[k] /= d;
+        }
+        for (int k = 0; k < K; ++k) {
+            if (slot_of[pk[k]] < 0) {   // a miss: weight 0, counted
+                wp[k] = 0.0f;
+                atomicAdd(counters + 3, 1u);
+            }
+            atomicAdd(counters + 2, 1u);
+        }
     }
+}
+
+// h[t][k][f] = silu(gate_c q) * (up_c q) for pick k of row t (c = the pick's candidate slot; a miss or a zero weight returns).
+// Grid (ceil(F / kThreads), K, n); q of the row in shared memory.
+__global__ void k_gu(const float* q, int Q, int F, int K, const uint16_t* gate, const uint16_t* up, const int32_t* slot_of, const int32_t* pick,
+                     const float* wpick, float* h, const float* g) {
+    const int t = (int) blockIdx.z, k = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int e = pick[(size_t) t * K + k];
+    const int c = slot_of[e];
+    if (c < 0 || wpick[(size_t) t * K + k] == 0.0f) return;
+    extern __shared__ float qs[];   // [Q]
+    const float* qt = q + (size_t) t * Q;
+    for (int j = (int) threadIdx.x; j < Q; j += kThreads) qs[j] = qt[j];
+    __syncthreads();
+    const int f = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (f >= F) return;
+    const uint16_t* gr = gate + ((size_t) c * F + f) * Q;
+    const uint16_t* ur = up + ((size_t) c * F + f) * Q;
+    float s = 0.0f, u = 0.0f;
+    for (int j = 0; j < Q; ++j) {
+        s += qs[j] * f32_from_f16(gr[j]);
+        u += qs[j] * f32_from_f16(ur[j]);
+    }
+    h[((size_t) t * K + k) * F + f] = s / (1.0f + expf(-s)) * u;
+}
+
+// ye[t][j] = sum_k w_k * (down_c . h[t][k]) over the picks with a candidate slot and a nonzero weight.  Grid (ceil(Q / kThreads), n).
+__global__ void k_down(const float* h, int Q, int F, int K, const uint16_t* down, const int32_t* slot_of, const int32_t* pick, const float* wpick,
+                       float* ye, const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int j = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (j >= Q) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const int c = slot_of[pick[(size_t) t * K + k]];
+        const float w = wpick[(size_t) t * K + k];
+        if (c < 0 || w == 0.0f) continue;
+        const uint16_t* dr = down + ((size_t) c * Q + j) * F;
+        const float* hk = h + ((size_t) t * K + k) * F;
+        float d = 0.0f;
+        for (int f = 0; f < F; ++f) d += f32_from_f16(dr[f]) * hk[f];
+        acc += w * d;
+    }
+    ye[(size_t) t * Q + j] = acc;
+}
+
+// bo[t][i] += g[t] * (y[t][i] - routed[t][i]); with the dump: the row's x, routed, y, picks and weights.  Grid (ceil(H / kThreads), n).
+__global__ void k_add(const float* x, const float* routed, const float* yb, int H, int K, float* bo, const float* g, const int32_t* slot,
+                      const int32_t* pick, const float* wpick, float* dump_x, float* dump_r, float* dump_y, int32_t* dump_pick, float* dump_w) {
+    const int t = (int) blockIdx.y;
+    const float gt = g[t];
+    if (gt == 0.0f) return;
+    const int i = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    const int s = slot[t];
+    if (s >= 0 && blockIdx.x == 0 && (int) threadIdx.x < K) {   // the row's picks and weights, once per row
+        dump_pick[(size_t) s * K + threadIdx.x] = pick[(size_t) t * K + threadIdx.x];
+        dump_w[(size_t) s * K + threadIdx.x] = wpick[(size_t) t * K + threadIdx.x];
+    }
+    if (i >= H) return;
+    const size_t at = (size_t) t * H + i;
+    const float y = yb[at];
+    if (s >= 0) {
+        const size_t so = (size_t) s * H + i;
+        dump_x[so] = x[at];
+        dump_r[so] = routed[at];
+        dump_y[so] = y;
+    }
+    bo[at] += gt * (y - routed[at]);
+}
+
+inline void launch_map(const QdhMapDev& m, const float* in, float* out, const float* g, int n, void* stream) {
+    const dim3 grid((unsigned) ((m.dout + kThreads - 1) / kThreads), (unsigned) n);
+    // a dense map has W; a low-rank one is applied by the caller as two launches (U, then V)
+    k_map<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(in, m.W, m.din, m.dout, m.in_mean, m.out_mean, out, g);
 }
 
 }  // namespace
 
 void qdh_row_apply(const QdhRowArgs& a, void* stream) {
-    if (a.x == nullptr || a.bo == nullptr || a.routed == nullptr || a.g == nullptr || a.counters == nullptr || a.fwd_W == nullptr ||
-        a.fwd_in == nullptr || a.fwd_out == nullptr || a.bwd_W == nullptr || a.bwd_in == nullptr || a.bwd_out == nullptr ||
-        a.gate == nullptr || a.up == nullptr || a.down == nullptr)
+    if (a.x == nullptr || a.bo == nullptr || a.routed == nullptr || a.g == nullptr || a.counters == nullptr || a.q == nullptr ||
+        a.h == nullptr || a.ye == nullptr || a.yb == nullptr || a.pick == nullptr || a.wpick == nullptr || a.slot == nullptr ||
+        a.gate == nullptr || a.up == nullptr || a.down == nullptr || a.slot_of == nullptr)
         return;
-    if (a.n <= 0 || a.H <= 0 || a.Q <= 0 || a.F <= 0) return;
-    const size_t smem = (size_t) (a.Q + a.F) * sizeof(float);
-    k_qdh_row_apply<<<(unsigned) a.n, kThreads, smem, static_cast<cudaStream_t>(stream)>>>(a);
+    if (a.n <= 0 || a.H <= 0 || a.Q <= 0 || a.F <= 0 || a.K <= 0 || a.NE <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int n = a.n;
+    k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
+    // map fwd: dense, or U then V through the rank
+    if (a.fwd.rank == 0) {
+        launch_map(a.fwd, a.x, a.q, a.g, n, stream);
+    } else {
+        QdhMapDev u = a.fwd;
+        u.W = a.fwd.U;
+        u.dout = a.fwd.rank;
+        u.out_mean = nullptr;
+        launch_map(u, a.x, a.lr, a.g, n, stream);
+        QdhMapDev v = a.fwd;
+        v.W = a.fwd.V;
+        v.din = a.fwd.rank;
+        v.in_mean = nullptr;
+        launch_map(v, a.lr, a.q, a.g, n, stream);
+    }
+    if (a.router != nullptr) {   // router mode: the donor's router on q, then the picks
+        if (a.logits == nullptr) return;
+        k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
+        k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick,
+                                                                                    a.counters, a.g);
+    }
+    k_gu<<<dim3((unsigned) ((a.F + kThreads - 1) / kThreads), (unsigned) a.K, (unsigned) n), kThreads, (size_t) a.Q * sizeof(float), st>>>(
+        a.q, a.Q, a.F, a.K, a.gate, a.up, a.slot_of, a.pick, a.wpick, a.h, a.g);
+    k_down<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.h, a.Q, a.F, a.K, a.down, a.slot_of, a.pick,
+                                                                                                 a.wpick, a.ye, a.g);
+    // map bwd: y = (ye - bwd_in) @ bwd_W + bwd_out (low rank: U then V)
+    if (a.bwd.rank == 0) {
+        launch_map(a.bwd, a.ye, a.yb, a.g, n, stream);
+    } else {
+        QdhMapDev u = a.bwd;
+        u.W = a.bwd.U;
+        u.dout = a.bwd.rank;
+        u.out_mean = nullptr;
+        launch_map(u, a.ye, a.lr, a.g, n, stream);
+        QdhMapDev v = a.bwd;
+        v.W = a.bwd.V;
+        v.din = a.bwd.rank;
+        v.in_mean = nullptr;
+        launch_map(v, a.lr, a.yb, a.g, n, stream);
+    }
+    k_add<<<dim3((unsigned) ((a.H + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.routed, a.yb, a.H, a.K, a.bo, a.g,
+                                                                                               a.slot, a.pick, a.wpick, a.dump_x, a.dump_r,
+                                                                                               a.dump_y, a.dump_pick, a.dump_w);
 }
 
 }  // namespace strata::kernels

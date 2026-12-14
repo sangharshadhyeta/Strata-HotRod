@@ -59,8 +59,9 @@ PLAIN = {GGML_F32: (1, 4, "<f4"), GGML_F16: (1, 2, "<f2")}   # ggml type -> (blo
 KEYS_INT = ("host_layer", "donor_layer")
 KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional checks against the donor's GGUF
 KEYS_ROUTER = ("donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
-KEYS_PATH_REQ = ("donor_pack", "fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")
-KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir") + KEYS_PATH_REQ
+KEYS_PATH_REQ = ("donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
+KEYS_MAP = ("fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank")   # dense W, or U + V + rank (low rank)
+KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir") + KEYS_PATH_REQ + KEYS_MAP
 
 
 def is_absolute(p: str) -> bool:
@@ -88,6 +89,14 @@ def load_spec(path: str) -> dict:
     for k in KEYS_INT + ("weight",) + KEYS_PATH_REQ:
         if k not in kv:
             raise ValueError("spec has no '%s'" % k)
+    for name, w, u, v, rk in (("fwd", "fwd_W", "fwd_U", "fwd_V", "fwd_rank"), ("bwd", "bwd_W", "bwd_U", "bwd_V", "bwd_rank")):
+        dense = w in kv
+        lr = sum(k in kv for k in (u, v, rk))
+        if not ((dense and lr == 0) or ((not dense) and lr == 3)):
+            raise ValueError("the %s map is %s (dense) or %s + %s + %s (low rank), one of the two" % (name, w, u, v, rk))
+        if not dense and int(kv[rk]) < 1:
+            raise ValueError("the %s rank must be at least 1" % name)
+    s_rank = {"fwd_rank": int(kv.get("fwd_rank", "0")), "bwd_rank": int(kv.get("bwd_rank", "0"))}
     router = "donor_top_n" in kv
     if router:
         if "donor_expert" in kv:
@@ -125,9 +134,10 @@ def load_spec(path: str) -> dict:
     def resolve(p: str) -> str:
         return p if is_absolute(p) else os.path.join(base, p)
 
-    for k in KEYS_PATH_REQ + ("donor_shard_dir", "donor_profile"):
-        if k in kv:
+    for k in KEYS_PATH_REQ + KEYS_MAP[:1] + KEYS_MAP[1:3] + KEYS_MAP[4:7] + ("donor_shard_dir", "donor_profile"):
+        if k in kv and not k.endswith("rank"):
             s[k] = resolve(kv[k])
+    s.update(s_rank)
     s.setdefault("donor_profile", "")
     s.setdefault("donor_shard_dir", "")
     if not s["donor_shard_dir"]:
@@ -280,6 +290,24 @@ def load_npy(path: str, shape: tuple) -> np.ndarray:
     return np.ascontiguousarray(a)
 
 
+def load_map(spec: dict, name: str, din: int, dout: int) -> dict:
+    """A map as the engine holds it: {"W": [din, dout]} (dense) or {"U": [din, r], "V": [r, dout]} (low rank, W = U V)."""
+    if spec[name + "_rank"] == 0:
+        return {"W": load_npy(spec[name + "_W"], (din, dout))}
+    r = spec[name + "_rank"]
+    return {"U": load_npy(spec[name + "_U"], (din, r)), "V": load_npy(spec[name + "_V"], (r, dout))}
+
+
+def map_apply(m: dict, x: np.ndarray, mean_in: np.ndarray, mean_out: np.ndarray) -> np.ndarray:
+    """(x - mean_in) @ W + mean_out, or ((x - mean_in) @ U) @ V + mean_out, for x [n, din] float32."""
+    z = (x - mean_in).astype(np.float32)
+    if "W" in m:
+        y = z @ m["W"]
+    else:
+        y = (z @ m["U"]) @ m["V"]
+    return (y + mean_out).astype(np.float32)
+
+
 def expert_blob(L: dict, shard_dir: str, layer: int, e: int, Q: int, F: int) -> tuple:
     """The gate [F, Q], up [F, Q], down [Q, F] float32 of expert e of `layer` (the pack's three slices, as the engine reads them)."""
     gate_row, down_row = row_size(L["gu"], Q), row_size(L["dt"], F)
@@ -329,8 +357,8 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
         "H": H, "Q": Q, "F": F, "NE": NE, "router": router, "top_n": spec["donor_top_n"], "renorm": spec["donor_renorm"],
         "cand": cand, "experts": experts,
         "router_W": donor_router(shard0, spec["donor_layer"], NE, Q) if router else None,
-        "fwd_W": load_npy(spec["fwd_W"], (H, Q)), "fwd_in": load_npy(spec["fwd_in_mean"], (H,)),
-        "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)), "bwd_W": load_npy(spec["bwd_W"], (Q, H)),
+        "fwd": load_map(spec, "fwd", H, Q), "bwd": load_map(spec, "bwd", Q, H),
+        "fwd_in": load_npy(spec["fwd_in_mean"], (H,)), "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)),
         "bwd_in": load_npy(spec["bwd_in_mean"], (Q,)), "bwd_out": load_npy(spec["bwd_out_mean"], (H,)),
         "g": np.float32(spec["weight"]), "fixed_e": spec["donor_expert"],
         "picks": 0, "missed": 0,
@@ -357,7 +385,7 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     if R["renorm"]:
         w = (w / max(float(w.sum(dtype=np.float32)), 2.0 ** -14)).astype(np.float32)
     ye = np.zeros(R["Q"], dtype=np.float32)
-    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) for v in w]))
+    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) if int(e) in R["experts"] else 0.0 for e, v in zip(picks, w)]))
     for e, we in zip(picks, w):
         R["picks"] += 1
         if int(e) not in R["experts"]:
@@ -372,9 +400,9 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
 def row_y(R: dict, x: np.ndarray) -> np.ndarray:
     """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights)."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, R["H"])
-    q = ((x - R["fwd_in"]) @ R["fwd_W"] + R["fwd_out"]).astype(np.float32)
+    q = map_apply(R["fwd"], x, R["fwd_in"], R["fwd_out"])
     ye = np.stack([donor_ye(R, q[t]) for t in range(q.shape[0])])
-    return ((ye - R["bwd_in"]) @ R["bwd_W"] + R["bwd_out"]).astype(np.float32)
+    return map_apply(R["bwd"], ye, R["bwd_in"], R["bwd_out"])
 
 
 def apply_row(R: dict, x: np.ndarray, routed: np.ndarray, bo: np.ndarray) -> np.ndarray:
@@ -596,6 +624,25 @@ def selftest() -> None:
         write_dump_ref(dpath, H, 2, xs, rs, bad, pk, wk)
         assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True) > 1e-2
         print("ok  dump check: agreement %.1e; a corrupted y is reported" % worst)
+
+        # (l) low-rank maps (fwd_U, fwd_V with fwd_rank 3): the same map as W = U V, so the result equals the dense brute force
+        Uf = rng.standard_normal((H, 3)).astype(np.float32) * 0.3
+        Vf = rng.standard_normal((3, Q)).astype(np.float32) * 0.5
+        np.save(os.path.join(tmp, "lr_fU.npy"), Uf)
+        np.save(os.path.join(tmp, "lr_fV.npy"), Vf)
+        lines = ["host_layer 3", "donor_layer 0", "donor_expert 2", "weight 0.5", "donor_pack %s" % tmp, "fwd_U lr_fU.npy",
+                 "fwd_V lr_fV.npy", "fwd_rank 3", "fwd_in_mean fwd_in_mean.npy", "fwd_out_mean fwd_out_mean.npy",
+                 "bwd_W bwd_W.npy", "bwd_in_mean bwd_in_mean.npy", "bwd_out_mean bwd_out_mean.npy"]
+        with open(os.path.join(tmp, "slr.txt"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        Rl = load_row(load_spec(os.path.join(tmp, "slr.txt")), H)
+        Wf = (Uf @ Vf).astype(np.float32)
+        qb = (x - maps["fwd_in_mean"]) @ Wf + maps["fwd_out_mean"]
+        yb = (silu(qb @ gate[2].T) * (qb @ up[2].T)) @ down[2].T
+        yb = (yb - maps["bwd_in_mean"]) @ maps["bwd_W"] + maps["bwd_out_mean"]
+        err_l = float(np.max(np.abs(row_y(Rl, x) - yb)))
+        assert err_l < 1e-4, "low-rank fwd mismatch %g" % err_l
+        print("ok  low-rank fwd map (rank 3) = dense U V: max |y - brute| = %.2e" % err_l)
 
         # (g) g outside [0, 1] is refused
         try:

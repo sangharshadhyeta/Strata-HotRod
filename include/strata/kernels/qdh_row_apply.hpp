@@ -1,49 +1,75 @@
-// include/strata/kernels/qdh_row_apply.hpp - QDH phase 2, step M5: the donor row on the decode path (device side).
+// include/strata/kernels/qdh_row_apply.hpp - QDH phase 2, step M5 (v2): the donor row on the decode path (device side).
 //
-// One launch per host layer and window group, after the combine that forms bo_ and before the stream write (verify.cpp, the
-// group's post).  For each window row t with g[t] != 0 (rows with g == 0 are not touched: no add of 0 * y):
-//   q   = (x - fwd_in) @ fwd_W + fwd_out                      x = the layer's MoE input (mixed_), width H; fwd_W [H][Q]
-//   h   = silu(gate q) * (up q)                               gate, up [F][Q] (dense floats), F = the donor's expert width
-//   ye  = down h                                              down [Q][F]
-//   y   = (ye - bwd_in) @ bwd_W + bwd_out                     bwd_W [Q][H]
-//   bo[t] += g[t] * (y - routed[t])                           routed = the host's routed part of bo (without the shared expert)
-// The arithmetic is tools/qdh/row_ref.py and include/strata/qdh/row.hpp (QdhRow::compute, apply_corrected).
+// One call per host layer and window group, after the combine that forms bo_ and before the stream write (verify.cpp, the group's
+// post).  It is a fixed sequence of launches, every one made whenever the row is on (so the captured graph replays whatever the
+// weights are); a row with g[t] == 0 returns in every launch before any work (never + 0 * y):
+//   row_begin   counters; the dump slot of the row
+//   map fwd     q = (x - fwd_in) @ fwd_W + fwd_out            (low rank: two launches, through a [rank] row)
+//   logits      the donor router on q (router mode only)       logits[e] = wr[e] . q
+//   topk        softmax, the first K picks, renormalisation (donor_renorm), misses weighted 0 (router mode only)
+//   gu          h[k] = silu(gate_c q) * (up_c q) per pick k (c = the pick's candidate slot; misses return)
+//   down        ye = sum_k w_k down_c h_k                      (one launch over the output columns)
+//   map bwd     y = (ye - bwd_in) @ bwd_W + bwd_out           (low rank as fwd)
+//   add         bo[t] += g[t] * (y - routed[t])
+// Every per-row buffer is addressed by the local row index t (the caller offsets the pointers by the window's first row).  Weights are
+// fp16 on the device (f16_bits.hpp), arithmetic in fp32.  The arithmetic is tools/qdh/row_ref.py and include/strata/qdh/row.hpp.
 //
-// Graph discipline: every pointer is fixed at capture and every value (maps, expert, g) lives in device memory that the host
-// writes BETWEEN windows only; the launch is made whenever the row is on, so the window graph is captured once and replayed.
-// counters[0] counts the rows applied (g != 0) and counters[1] the rows seen, both accumulated (the host reads them between windows).
-// The dump (STRATA_QDH_ROW_DUMP): when dump_n is set, each applied row takes the next slot (dump_n is accumulated; a slot >= dump_slots
-// is not written) and stores its x, routed part and unweighted y there; the host copies the slots out between windows.
+// Dump (STRATA_QDH_ROW_DUMP): when dump_n is set, a row with g != 0 takes the next slot (dump_n accumulates; slots >= dump_slots are
+// not written) and its x, routed part, y, picks and weights are stored there; the host copies the slots out between windows.
 #pragma once
 
 #include <cstdint>
 
 namespace strata::kernels {
 
+/// One map on the device: dense W [din][dout] (rank 0), or U [din][rank] and V [rank][dout]; means in fp32 (in_mean / out_mean may be null).
+struct QdhMapDev {
+    const uint16_t* W = nullptr;
+    const uint16_t* U = nullptr;
+    const uint16_t* V = nullptr;
+    const float* in_mean = nullptr;
+    const float* out_mean = nullptr;
+    int din = 0, dout = 0, rank = 0;
+};
+
 struct QdhRowArgs {
-    const float* x = nullptr;        ///< [n][H] the layer's MoE input rows (mixed_ + tb * N)
-    float* bo = nullptr;             ///< [n][H] the combined MoE output rows (bo_ + tb * N); updated in place
-    const float* routed = nullptr;   ///< [n][H] the routed part of bo for the same rows
-    const float* g = nullptr;        ///< [n] per-row weight (device)
-    uint32_t* counters = nullptr;    ///< [2]: rows applied, rows seen (accumulated)
-    const float* fwd_W = nullptr;    ///< [H][Q]
-    const float* fwd_in = nullptr;   ///< [H]
-    const float* fwd_out = nullptr;  ///< [Q]
-    const float* bwd_W = nullptr;    ///< [Q][H]
-    const float* bwd_in = nullptr;   ///< [Q]
-    const float* bwd_out = nullptr;  ///< [H]
-    const float* gate = nullptr;     ///< [F][Q]
-    const float* up = nullptr;       ///< [F][Q]
-    const float* down = nullptr;     ///< [Q][F]
-    int H = 0, Q = 0, F = 0, n = 0;  ///< the host width, the donor's residual and FFN widths, the rows of this call
-    uint32_t* dump_n = nullptr;      ///< dump: the slot counter (null: no dump)
-    float* dump_x = nullptr;         ///< dump: [dump_slots][H]
-    float* dump_r = nullptr;         ///< dump: [dump_slots][H]
-    float* dump_y = nullptr;         ///< dump: [dump_slots][H] (the unweighted y)
+    // per-window rows (pointers already offset by the window's first row)
+    const float* x = nullptr;        ///< [n][H] the layer's MoE input rows
+    float* bo = nullptr;             ///< [n][H] the combined rows; updated in place
+    const float* routed = nullptr;   ///< [n][H] the routed part of bo
+    const float* g = nullptr;        ///< [n] the weights (device)
+    int n = 0;                       ///< rows of this call
+    // the maps and the experts (device, fixed for the life of the row)
+    QdhMapDev fwd, bwd;
+    const uint16_t* gate = nullptr;  ///< [C][F][Q] (C candidates)
+    const uint16_t* up = nullptr;    ///< [C][F][Q]
+    const uint16_t* down = nullptr;  ///< [C][Q][F]
+    const int32_t* slot_of = nullptr;///< [NE] the candidate slot of each donor expert, -1 when not a candidate
+    const uint16_t* router = nullptr;///< [NE][Q] (router mode; null in fixed mode)
+    int renorm = 0;                  ///< donor_renorm
+    int H = 0, Q = 0, F = 0, NE = 0, K = 0;   ///< host width, donor residual and FFN widths, donor experts, picks per token (1 in fixed mode)
+    // per-window scratch (pointers offset by the window's first row)
+    float* q = nullptr;              ///< [n][Q]
+    float* lr = nullptr;             ///< [n][rank] (low rank only)
+    float* logits = nullptr;         ///< [n][NE] (router mode)
+    float* h = nullptr;              ///< [n][K][F]
+    float* ye = nullptr;             ///< [n][Q]
+    float* yb = nullptr;             ///< [n][H]
+    int32_t* pick = nullptr;         ///< [n][K] the picks (fixed mode: the expert, written by the host once)
+    float* wpick = nullptr;          ///< [n][K] the weights (fixed mode: 1, written by the host once)
+    int32_t* slot = nullptr;         ///< [n] the dump slot of the row (-1: none)
+    // counters and dump (not offset)
+    uint32_t* counters = nullptr;    ///< [4]: rows applied, rows seen, picks, picks missed (accumulated)
+    uint32_t* dump_n = nullptr;      ///< the dump slot counter (null: no dump)
+    float* dump_x = nullptr;         ///< [dump_slots][H]
+    float* dump_r = nullptr;         ///< [dump_slots][H]
+    float* dump_y = nullptr;         ///< [dump_slots][H]
+    int32_t* dump_pick = nullptr;    ///< [dump_slots][K]
+    float* dump_w = nullptr;         ///< [dump_slots][K]
     int dump_slots = 0;
 };
 
-/// Launch on `stream` (no host sync).  Null members, n <= 0 or a width <= 0: nothing is launched.
+/// Launches the row on `stream` (no host sync).  Null members that the mode needs, n <= 0 or a width <= 0: nothing is launched.
 void qdh_row_apply(const QdhRowArgs& a, void* stream);
 
 }  // namespace strata::kernels

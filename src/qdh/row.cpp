@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -210,10 +211,11 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     const std::string dir = dir_of(path);
     // required keys; the three donor_n_* keys and donor_shard_dir are optional (the first three are checks, see RowSpec)
     // required in both modes; donor_expert (fixed mode) or donor_top_n (router mode) and the router keys are checked below
-    static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_W", "fwd_in_mean",
-                                            "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean"};
+    static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean",
+                                            "bwd_in_mean", "bwd_out_mean"};
     static const char* const kOptional[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
-                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "dump_rows"};
+                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "dump_rows",
+                                            "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank"};
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(in, line)) {
@@ -335,12 +337,36 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     }
     r.donor_pack = resolve(dir, kv["donor_pack"]);
     r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv["donor_shard_dir"]) : std::string();
-    r.fwd_W = resolve(dir, kv["fwd_W"]);
-    r.fwd_in_mean = resolve(dir, kv["fwd_in_mean"]);
-    r.fwd_out_mean = resolve(dir, kv["fwd_out_mean"]);
-    r.bwd_W = resolve(dir, kv["bwd_W"]);
-    r.bwd_in_mean = resolve(dir, kv["bwd_in_mean"]);
-    r.bwd_out_mean = resolve(dir, kv["bwd_out_mean"]);
+    auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv[k]) : std::string(); };
+    r.fwd_W = path_of("fwd_W");
+    r.fwd_U = path_of("fwd_U");
+    r.fwd_V = path_of("fwd_V");
+    r.fwd_in_mean = path_of("fwd_in_mean");
+    r.fwd_out_mean = path_of("fwd_out_mean");
+    r.bwd_W = path_of("bwd_W");
+    r.bwd_U = path_of("bwd_U");
+    r.bwd_V = path_of("bwd_V");
+    r.bwd_in_mean = path_of("bwd_in_mean");
+    r.bwd_out_mean = path_of("bwd_out_mean");
+    if (!as_int("fwd_rank", r.fwd_rank) || !as_int("bwd_rank", r.bwd_rank)) return false;
+    // each map is dense (W) or low rank (U, V and its rank), never both
+    auto map_form = [&](const char* w, const char* u, const char* v, const char* rk, bool& ok) {
+        const bool dense = kv.count(w) != 0;
+        const int lr = (kv.count(u) != 0) + (kv.count(v) != 0) + (kv.count(rk) != 0);
+        ok = (dense && lr == 0) || (!dense && lr == 3);
+        return ok && !dense;   // true: low rank
+    };
+    bool fok = false, bok = false;
+    const bool flr = map_form("fwd_W", "fwd_U", "fwd_V", "fwd_rank", fok);
+    const bool blr = map_form("bwd_W", "bwd_U", "bwd_V", "bwd_rank", bok);
+    if (!fok || !bok) {
+        err = "qdh row: each map is fwd_W (dense) or fwd_U + fwd_V + fwd_rank (low rank), and bwd_W or bwd_U + bwd_V + bwd_rank";
+        return false;
+    }
+    if ((flr && r.fwd_rank < 1) || (blr && r.bwd_rank < 1) || (!flr && r.fwd_rank != 0) || (!blr && r.bwd_rank != 0)) {
+        err = "qdh row: a low-rank map's rank must be at least 1";
+        return false;
+    }
     s = r;
     return true;
 }
@@ -551,32 +577,23 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         }
     }
 
-    // 6. the maps, each checked against its element count (a float64 file or a wrong shape fails by its byte count)
-    if (!load_npy_f32(s.fwd_W, H * Q, fwd_W_, err) || !load_npy_f32(s.fwd_in_mean, H, fwd_in_, err) ||
-        !load_npy_f32(s.fwd_out_mean, Q, fwd_out_, err) || !load_npy_f32(s.bwd_W, Q * H, bwd_W_, err) ||
-        !load_npy_f32(s.bwd_in_mean, Q, bwd_in_, err) || !load_npy_f32(s.bwd_out_mean, H, bwd_out_, err))
-        return false;
-
-    // 7. fixed mode only: the expert as dense floats for the device path (M5), ggml's own dequantiser; router mode has no device path yet
-    gate_f_.clear();
-    up_f_.clear();
-    down_f_.clear();
-    if (!router_) {
-        const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt.gu_type);
-        const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt.d_type);
-        if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) {
-            err = "qdh row: the expert's format has no ggml dequantiser";
+    // 6. the maps, each checked against its element count (a float64 file or a wrong shape fails by its byte count).  The means are
+    //    always read; a dense map is [din][dout], a low-rank one is U [din][rank] and V [rank][dout].
+    auto load_map = [&](Map& m, int64_t din, int64_t dout, int64_t rank, const std::string& w, const std::string& u, const std::string& v,
+                        const std::string& in_mean, const std::string& out_mean) {
+        m.din = din;
+        m.dout = dout;
+        m.rank = rank;
+        if (rank == 0) {
+            if (!load_npy_f32(w, din * dout, m.W, err)) return false;
+        } else if (!load_npy_f32(u, din * rank, m.U, err) || !load_npy_f32(v, rank * dout, m.V, err)) {
             return false;
         }
-        gate_f_.assign((size_t) (F * Q), 0.0f);
-        up_f_.assign((size_t) (F * Q), 0.0f);
-        down_f_.assign((size_t) (Q * F), 0.0f);
-        for (int64_t r = 0; r < F; ++r) {
-            tg->to_float(blob_ + (size_t) r * fmt.gu_row, gate_f_.data() + r * Q, Q);
-            tg->to_float(blob_ + fmt.up_off + (size_t) r * fmt.gu_row, up_f_.data() + r * Q, Q);
-        }
-        for (int64_t r = 0; r < Q; ++r) td->to_float(blob_ + fmt.down_off + (size_t) r * fmt.d_row, down_f_.data() + r * F, F);
-    }
+        return load_npy_f32(in_mean, din, m.in_mean, err) && load_npy_f32(out_mean, dout, m.out_mean, err);
+    };
+    if (!load_map(fwd_, H, Q, s.fwd_rank, s.fwd_W, s.fwd_U, s.fwd_V, s.fwd_in_mean, s.fwd_out_mean) ||
+        !load_map(bwd_, Q, H, s.bwd_rank, s.bwd_W, s.bwd_U, s.bwd_V, s.bwd_in_mean, s.bwd_out_mean))
+        return false;
 
     spec_ = s;
     H_ = H;
@@ -585,11 +602,13 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     NE_ = NE;
     top_k_ = top_k;
     fmt_ = fmt;
+    const int64_t rmax = std::max<int64_t>(1, std::max(s.fwd_rank, s.bwd_rank));
     q_.assign((size_t) Q, 0.0f);
     h_.assign((size_t) F, 0.0f);
     ye_.assign((size_t) Q, 0.0f);
     y_.assign((size_t) H, 0.0f);
     acc_.assign((size_t) Q, 0.0f);
+    tmp_.assign((size_t) rmax, 0.0f);
     logits_.assign(router_ ? (size_t) NE : 0, 0.0f);
     prob_.assign(router_ ? (size_t) NE : 0, 0.0f);
     wpick_.assign(router_ ? (size_t) s.donor_top_n : 1, 0.0f);
@@ -598,19 +617,54 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     return true;
 }
 
-void QdhRow::compute(const float* x, float* y) {
-    const int64_t H = H_, Q = Q_;
-    // q = (x - fwd_in) @ fwd_W + fwd_out
-    for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] = 0.0f;
-    for (int64_t i = 0; i < H; ++i) {
-        const float xi = x[i] - fwd_in_[(size_t) i];
-        const float* w = &fwd_W_[(size_t) (i * Q)];
-        for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] += xi * w[j];
+void QdhRow::apply_map(const Map& m, const float* in, float* out, float* tmp) {
+    // the input dimension is the outer loop (as the engine's and the reference's order): out[o] += (in[k] - in_mean[k]) * W[k][o]
+    if (m.rank == 0) {
+        for (int64_t o = 0; o < m.dout; ++o) out[o] = 0.0f;
+        for (int64_t k = 0; k < m.din; ++k) {
+            const float xk = in[k] - m.in_mean[(size_t) k];
+            const float* w = &m.W[(size_t) (k * m.dout)];
+            for (int64_t o = 0; o < m.dout; ++o) out[o] += xk * w[o];
+        }
+    } else {
+        for (int64_t r = 0; r < m.rank; ++r) tmp[r] = 0.0f;
+        for (int64_t k = 0; k < m.din; ++k) {
+            const float xk = in[k] - m.in_mean[(size_t) k];
+            const float* u = &m.U[(size_t) (k * m.rank)];
+            for (int64_t r = 0; r < m.rank; ++r) tmp[r] += xk * u[r];
+        }
+        for (int64_t o = 0; o < m.dout; ++o) out[o] = 0.0f;
+        for (int64_t r = 0; r < m.rank; ++r) {
+            const float* v = &m.V[(size_t) (r * m.dout)];
+            for (int64_t o = 0; o < m.dout; ++o) out[o] += tmp[r] * v[o];
+        }
     }
-    for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] += fwd_out_[(size_t) j];
+    for (int64_t o = 0; o < m.dout; ++o) out[o] += m.out_mean[(size_t) o];
+}
+
+bool QdhRow::dense_expert(size_t c, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down) const {
+    if (c >= cand_.size()) return false;
+    const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt_.gu_type);
+    const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt_.d_type);
+    if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) return false;
+    const uint8_t* b = blob_ + c * fmt_.bytes;
+    gate.assign((size_t) (F_ * Q_), 0.0f);
+    up.assign((size_t) (F_ * Q_), 0.0f);
+    down.assign((size_t) (Q_ * F_), 0.0f);
+    for (int64_t r = 0; r < F_; ++r) {
+        tg->to_float(b + (size_t) r * fmt_.gu_row, gate.data() + r * Q_, Q_);
+        tg->to_float(b + fmt_.up_off + (size_t) r * fmt_.gu_row, up.data() + r * Q_, Q_);
+    }
+    for (int64_t r = 0; r < Q_; ++r) td->to_float(b + fmt_.down_off + (size_t) r * fmt_.d_row, down.data() + r * F_, F_);
+    return true;
+}
+
+void QdhRow::compute(const float* x, float* y) {
+    const int64_t Q = Q_;
+    apply_map(fwd_, x, q_.data(), tmp_.data());   // q
 
     if (!router_) {
-        // ye = expert_E(q)  (fixed mode: the arithmetic of the first step, unchanged)
+        // ye = expert_E(q)  (fixed mode)
         native_expert_forward(fmt_, blob_, q_.data(), h_.data(), ye_.data());
         for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = ye_[(size_t) j];
         pick_[0] = cand_[0];
@@ -653,11 +707,12 @@ void QdhRow::compute(const float* x, float* y) {
         // ye = sum over the picks in the candidate set of w * expert_e(q); a pick outside the set has weight 0 and is counted
         for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = 0.0f;
         for (int64_t k = 0; k < K; ++k) {
-            n_picks_++;   // (pick_ and wpick_ keep the picks for last_picks() / last_weights())
+            n_picks_++;
             size_t c = 0;
             while (c < cand_.size() && cand_[c] != pick_[(size_t) k]) ++c;
             if (c == cand_.size()) {
                 n_missed_++;
+                wpick_[(size_t) k] = 0.0f;   // the miss keeps weight 0 in last_weights()
                 continue;
             }
             native_expert_forward(fmt_, blob_ + c * fmt_.bytes, q_.data(), h_.data(), ye_.data());
@@ -667,14 +722,7 @@ void QdhRow::compute(const float* x, float* y) {
     }
 
     // y = (ye - bwd_in) @ bwd_W + bwd_out
-    for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] = acc_[(size_t) j] - bwd_in_[(size_t) j];
-    for (int64_t i = 0; i < H; ++i) y[i] = 0.0f;
-    for (int64_t j = 0; j < Q; ++j) {
-        const float v = q_[(size_t) j];
-        const float* w = &bwd_W_[(size_t) (j * H)];
-        for (int64_t i = 0; i < H; ++i) y[i] += v * w[i];
-    }
-    for (int64_t i = 0; i < H; ++i) y[i] += bwd_out_[(size_t) i];
+    apply_map(bwd_, acc_.data(), y, tmp_.data());
 }
 
 // ---- the dump (STRATA_QDH_ROW_DUMP): see row.hpp for the layout

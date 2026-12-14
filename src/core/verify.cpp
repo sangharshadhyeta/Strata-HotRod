@@ -2638,8 +2638,8 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
         return;
     }
-    std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window)\n", (long long) d->host_layer(),
-                 (double) d->spec_weight(), (long long) max_t);
+    std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window, device memory %.1f MB)\n",
+                 (long long) d->host_layer(), (double) d->spec_weight(), (long long) max_t, (double) d->device_bytes() / 1048576.0);
     g_qdh_dec = std::move(d);
 }
 // SPEC-substitute-fit shadow samples: the idle-time CPU evaluation of the stand-in on the exact input (subfit_shadow.hpp)
