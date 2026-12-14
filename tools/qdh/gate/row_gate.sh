@@ -1,16 +1,21 @@
 #!/bin/bash
 # QDH gate, stage 3: the row tests on the stage binary (QDH_STAGE_BIN = $BIN_STAGE, built by build_stage.sh).
-#   (i)   raw scores: tools/quant_quality.py run (teacher-forced STRATA_LOGPOS, starts its own engine) with the 35B serving
-#         config (make_qwen4_cfg.py + q4_variant_mtp.json): unset, unset again (noise floor), spec (a) at weight 0, and
-#         spec (c) at weight 1 once for the size of the change; then `compare` against the first unset run.
-#         The derived config changes only: exe and lib_dirs (the stage binary), and --expert-profile-save is dropped
-#         (a learned file is never written by a test).  quant_quality's own fixed flags (--expert-cache 1, --kv fp16,
-#         --max-context seg+512, no prompt cache) stay; they are the tool's design, not ours.
+#   (i)   raw scores, in an EXACT regime (14 Dec): tools/quant_quality.py run (teacher-forced STRATA_LOGPOS, starts its own
+#         engine) with the 35B serving config (make_qwen4_cfg.py + q4_variant_mtp.json), with every learner, stand-in,
+#         mask, tuner and PCIe-share switch that changes the answer from run to run turned off (EXACT_ENV below, each
+#         name checked in the source; the list is in the gate's report).  Arms: unset, unset again (the noise floor, must
+#         now be bit-identical), spec (a) at weight 0 (must be bit-identical to unset), spec (c) at weight 1 (router),
+#         spec (f) at weight 0.1 (fixed).  Then `compare` against the first unset run, and tsv_bitcheck.py reports, for
+#         unset2 and spec_a against unset1, the positions whose logp(target) differs at all and the max abs difference.
+#         The derived config changes only: exe and lib_dirs (the stage binary), --expert-profile-save is dropped (a
+#         learned file is never written by a test), and the env block gets EXACT_ENV.  quant_quality's own fixed flags
+#         (--expert-cache 1, --kv fp16, --max-context seg+512, no prompt cache) stay; they are the tool's design.
 #   (ii)  weight 1 = reference: 35B on the server with spec (b) and spec (c), STRATA_QDH_ROW_DUMP; one prompt with a
-#         32-token answer (prompt path and decode path in one request); then row_ref.py check on <dump> and <dump>.decode.
-#         The checks run with 8095 stopped (the offline memory rule).
-#   (iii) small-weight answers and speed: spec (d) (router, weight 0.1) on the server; research_run on the slice of
-#         data/qdh_panel/panel.jsonl named by IDS (16 ids, comma list, required); speed_summary.py after the stop.
+#         32-token answer (prompt path and decode path in one request); then row_ref.py check on <dump> and <dump>.decode
+#         (the dumps are written between windows).  The checks run with 8095 stopped (the offline memory rule).
+#   (iii) small-weight answers and speed: spec (d) (router, weight 0.1) and spec (f) (fixed, weight 0.1), one server start
+#         each, on the server; research_run on the slice of data/qdh_panel/panel.jsonl named by IDS (16 ids, comma list,
+#         required); speed_summary.py after each stop.
 #   (iv)  exchanged roles: QFN as host (start_8095_qfn.sh with QFN_TREE = the stage binary dir, make_qfn_cfg.py) with
 #         spec (e0) at weight 0, then spec (e1) at weight 1 with its dump; one prompt; row_ref check; the engine's qdh lines.
 # Donor / host files: see common.sh.  Donor profile for (c)/(d): $DONOR_PROFILE; for (e): $HOST_PROFILE (the 35B's
@@ -47,17 +52,39 @@ PROMPT
 # ---------------------------------------------------------------- specs
 offline_py specs "$PY" -I "$STAGE/tools/qdh/gate/row_specs.py" | tail -n 3
 
+# The exact regime for the quant arms (i).  Each name was grepped in the source (14 Dec); the value turns the switch off:
+#   STRATA_ROUTE_RESIDENT=0   stand-ins off: prefill.cpp:3391 and verify.cpp route_resident_cfg (margin <= 0 is off, verify.cpp:441)
+#   STRATA_MASK=0             the mask off: generate.cpp:5776-5780 (share = atof, share > 0 needed); mask_env (verify.cpp:11541)
+#   STRATA_LA_LEARN=0         the look-ahead learner off: verify.cpp:151 (mode 0), generate.cpp:9226
+#   STRATA_LOOKAHEAD=0        the look-ahead off altogether: generate.cpp:8578 (its tail reads and their "drive busy" timing)
+#   STRATA_STANDIN_LEARN=0    the stand-in learner off: verify.cpp:2687-2690
+#   STRATA_STANDIN_BALANCE=0  verify.cpp:2695
+#   STRATA_SUBFIT_APPLY=off   the sub-fit correction off: verify.cpp:2595 (subfit_apply_env_on); its learner follows it (verify.cpp:2600)
+#   STRATA_PCIE_BALANCE=0     the PCIe balance off: generate.cpp:4716-4718
+#   STRATA_ONLINE_TUNE=0      the online tuner off (it times decode windows and changes settings): generate.cpp:12262-12263
+#   STRATA_LAYER_LIVE=0       the layer-live thresholds off; they are also kept across restarts in layer-live.bin, which the
+#                             second run would otherwise read (generate.cpp:12165, live_start at 12167; expert_source.cpp:6199)
+#   STRATA_TAIL_WEIGHT=0      no flat tail-weight skip: generate.cpp:12154 (a named value, so the default 0.02 is not set);
+#                             expert_source.cpp:6163 (0 = off).  quant_quality already sets STRATA_ROUTE_TAIL_SKIP=0.
+#   STRATA_LEARN_PROFILE=0    no profile save (generate.cpp:4000, 4583); already in the serving config's env.
+#   STRATA_OWN_SAVE=0         no own-mode save (loop_adapter.cu:1689); already in the serving config's env.
+# Left on, and why: MTP drafter and STRATA_SPEC_PROB (the drafts follow the generated token; the scored positions are read,
+# not drafted - checked by reading only), --kv-grow (buffer growth, same values), the SM86 defaults (deterministic kernels).
+# The unset/unset2 bit-identity test (tsv_bitcheck) is what shows whether this list is complete.
+EXACT_ENV='{"STRATA_ROUTE_RESIDENT":"0","STRATA_MASK":"0","STRATA_LA_LEARN":"0","STRATA_LOOKAHEAD":"0","STRATA_STANDIN_LEARN":"0","STRATA_STANDIN_BALANCE":"0","STRATA_SUBFIT_APPLY":"off","STRATA_PCIE_BALANCE":"0","STRATA_ONLINE_TUNE":"0","STRATA_LAYER_LIVE":"0","STRATA_TAIL_WEIGHT":"0","STRATA_LEARN_PROFILE":"0","STRATA_OWN_SAVE":"0"}'
+
 # ---------------------------------------------------------------- (i) raw scores
 stamp "(i) raw scores"
 command cp -f "$T/q4_variant_mtp.json" "$T/q4_variant.json"
 envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
 ( cd "$T" && python3 -I make_qwen4_cfg.py )
-python3 -I - "$T/qwen4_cfg.json" "$BIN_STAGE/build-cuda" > "$OUT/quant/qwen4_gate_cfg.json" <<'PY'
+python3 -I - "$T/qwen4_cfg.json" "$BIN_STAGE/build-cuda" "$EXACT_ENV" > "$OUT/quant/qwen4_gate_cfg.json" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
 stage = sys.argv[2]
 c["exe"] = stage + "/strata"
 c["lib_dirs"] = [stage]
+c.setdefault("env", {}).update(json.loads(sys.argv[3]))   # the exact regime (EXACT_ENV): overrides the serving env
 a = c["args"]
 while "--expert-profile-save" in a:
     i = a.index("--expert-profile-save")
@@ -81,8 +108,12 @@ run_q unset1
 run_q unset2
 run_q spec_a --env "STRATA_QDH_ROW=$SP/spec_a_fixed_w0.spec"
 run_q spec_c --env "STRATA_QDH_ROW=$SP/spec_c_router_w1.spec"
+run_q spec_f --env "STRATA_QDH_ROW=$SP/spec_f_fixed_w01.spec"
 offline_py quant_compare /usr/bin/python3 -I "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
-  "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" --segments --json "$OUT/quant/compare.json"
+  "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" "$OUT/quant/spec_f.tsv" --segments --json "$OUT/quant/compare.json"
+# bit identity: unset2 and spec_a against unset1 (the file's own report: $OUT/quant/bitcheck.json)
+offline_py quant_bitcheck /usr/bin/python3 -I "$STAGE/tools/qdh/gate/tsv_bitcheck.py" "$OUT/quant/bitcheck.json" \
+  "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" "$OUT/quant/unset1.tsv" "$OUT/quant/spec_a.tsv"
 
 # ---------------------------------------------------------------- ask: one request, 32 tokens (prompt and decode paths)
 ask() {   # ask OUTFILE: the fixed prompt, 32 new tokens, greedy, on 8095
@@ -114,7 +145,7 @@ for arm in b c; do
 done
 
 # ---------------------------------------------------------------- (iii) small weight: answers and speed
-stamp "(iii) spec (d) on the server, research_run on the slice"
+stamp "(iii) spec (d) and spec (f) on the server, research_run on the slice"
 : "${IDS:?IDS (16 panel ids, comma list) is required for (iii)}"
 python3 -I - "$IDS" "$STAGE/data/qdh_panel/panel.jsonl" "$OUT/small/slice.jsonl" <<'PY'
 import json, sys
@@ -132,17 +163,20 @@ with open(sys.argv[3], "w", encoding="utf-8") as f:
         f.write(json.dumps(rows[i]) + "\n")
 print("slice:", len(want), "items")
 PY
-envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/spec_d_router_w01.spec" > "$T/q4_extra_env.json"
-start35 "$BIN_STAGE" small_d
-if [ "$READY_OK" = 1 ]; then
-  "$VENV_PY" -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --api-key "$KEY" \
-    --questions "$OUT/small/slice.jsonl" --max-tokens "${MAXTOK:-2000}" --split all \
-    --json "$OUT/small/results_d.json" > "$OUT/small/research_d.log" 2>&1
-  stamp "research_run exit $?"
-  switch_check small_d
-fi
-stop_server
-python3 -I "$STAGE/tools/qdh/gate/speed_summary.py" "$OUT/small/results_d.json"
+for arm in d f; do
+  case $arm in d) SPEC=spec_d_router_w01.spec ;; f) SPEC=spec_f_fixed_w01.spec ;; esac
+  envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/$SPEC" > "$T/q4_extra_env.json"
+  start35 "$BIN_STAGE" "small_$arm"
+  if [ "$READY_OK" = 1 ]; then
+    "$VENV_PY" -I "$STAGE/tools/research_run.py" --url http://127.0.0.1:8095 --api-key "$KEY" \
+      --questions "$OUT/small/slice.jsonl" --max-tokens "${MAXTOK:-2000}" --split all \
+      --json "$OUT/small/results_$arm.json" > "$OUT/small/research_$arm.log" 2>&1
+    stamp "research_run ($arm) exit $?"
+    switch_check "small_$arm"
+  fi
+  stop_server
+  [ -f "$OUT/small/results_$arm.json" ] && python3 -I "$STAGE/tools/qdh/gate/speed_summary.py" "$OUT/small/results_$arm.json"
+done
 
 # ---------------------------------------------------------------- (iv) exchanged roles: QFN as host
 stamp "(iv) exchanged roles: QFN host, 35B donor"
