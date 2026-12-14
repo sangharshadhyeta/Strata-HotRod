@@ -25,6 +25,8 @@ conversation. Today each layer's router sees one vector, the current token's sta
 7. Not a mechanical controller (no state machine, thresholds or hand-set actions) and not a reference table compared
    by likeness.
 8. Model agnostic: any two models of the Qwen Next family as host and donor, either role, by file and shape.
+9. **A single router across all layers** - one routing intelligence for the whole stack, not a better router in each
+   layer. Today every layer routes alone, knowing nothing of what the other layers chose for the same token.
 
 ## 3. What exists and what it becomes
 
@@ -69,6 +71,20 @@ how it reads the past) is not designed yet: §8.
 **Outputs**:
 - *commit*: scores over the host's experts and, when a donor is configured, the donor's; the top-k are used;
 - *load ahead*: the experts later layers (and later tokens) will want, handed to the existing loading machinery.
+
+**One router for the stack (decision 9) - what that has to mean in practice.** Each layer has its own experts, so the
+scores for layer 12 and for layer 30 are different lists; a single router therefore has two parts:
+- *a shared part* that runs at every layer of a token and carries a state from layer to layer: the route taken so far
+  for this token. It is what makes the layers' decisions one decision. This state lives only for the token being
+  computed; nothing is kept from it afterwards (the past across tokens still comes only through the model's mixing
+  step, decision 2);
+- *a head per layer* that turns the shared part into scores over that layer's experts (and the donor's). The heads
+  begin as the model's own per-layer router matrices.
+It can only know the layers already computed: at layer l it has the states and its own choices of layers 0..l, and
+what it says about later layers is a prediction - which is exactly the "load ahead" output.
+A plain fact to keep in view: the model's own router at layer l is fully determined by that layer's state, so the
+route so far adds nothing to *imitating* it. Its value is for the two things imitation does not cover: predicting
+the later layers in time to load them, and, later, choosing better than the original.
 
 **Start state**: an exact copy of the model's router, the history input and the donor outputs at zero. On the first
 day it decides exactly as the original does; everything it learns is a measurable change from that baseline. Switched
@@ -116,7 +132,7 @@ measure (flags honest step-by-step work); route periodicity as a signal; self-pr
 6. The number of experts per token is fixed at build time in the kernels (8 or 10): a router that wants more or fewer
    needs kernel work.
 7. Cost per token of the extra input and the wider output.
-8. **The shape of the routing model.** One router for the whole stack, or one per layer that shares a state? How much
+8. **The shape of the routing model** (one router for the stack is decided: §2.9, §4). Still open: how much
    capacity (today: one matrix per layer)? Does it only read what the model's mixing step retrieved, or does it also
    decide what to look back at? Where does it run so that its "load ahead" output arrives in time?
 
