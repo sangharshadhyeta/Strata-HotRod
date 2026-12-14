@@ -98,6 +98,15 @@ Decisions taken by the lead (reasons):
 - Open: the three legs on 8095 (host, donor, hybrid); new items' difficulty unmeasured. agnostic: yes (legs are names
   and URLs; nothing about a model in the tool).
 
+## 2b. Gate runs
+
+- Staging branch `qdh-stage` (main line + qdh-row2 + qdh-unlock-tools + qdh-fit + qdh-panel, clean merges) with the
+  gate scripts `tools/qdh/gate/` (Haiku-written, lead-reviewed; fixes ff9122354: API key, QFN served config).
+- build_stage (22:23-22:25): build exit 0, 0 errors; 17 files rebuilt incl. row.cpp, row_decode.cpp,
+  qdh_row_apply.cu, verify.cpp, prefill.cpp, subfit_fit.cpp; binaries in /mnt/nvme/strata-data/qdh/bin-stage/build-cuda
+  (strings check: the new switches are in it). Serving restored, health ok. **subfit_fit compiles.**
+- Queued 22:30: row_gate -> record -> host panel leg.
+
 ## 3. Merges
 
 (none yet)
