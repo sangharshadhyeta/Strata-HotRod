@@ -290,7 +290,7 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         err = "qdh row: dump_rows must be at least 1";
         return false;
     }
-    if (r.host_layer < 0 || r.donor_layer < 0 || r.donor_expert < 0 || r.donor_top_n < 0 || r.donor_resident < 0 ||
+    if (r.host_layer < 0 || r.donor_layer < 0 || (r.donor_top_n == 0 && r.donor_expert < 0) || r.donor_top_n < 0 || r.donor_resident < 0 ||
         r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 || r.donor_n_expert_req < 0) {
         err = "qdh row: a layer, an expert, a count or an optional check is negative";
         return false;
@@ -432,7 +432,7 @@ bool load_npy_f32(const std::string& path, int64_t n_elems, std::vector<float>& 
 }
 
 bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
-    if (host_n_embd <= 0 || s.host_layer < 0 || s.donor_layer < 0 || s.donor_expert < 0) {
+    if (host_n_embd <= 0 || s.host_layer < 0 || s.donor_layer < 0 || (s.donor_top_n == 0 && s.donor_expert < 0)) {
         err = "qdh row: the spec's layers or expert are out of range";
         return false;
     }
