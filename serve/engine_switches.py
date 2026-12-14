@@ -87,6 +87,23 @@ ROWS = [
      "The prompt's MoE combine and the residual write with the next norm are one kernel (no combined-output round trip); "
      "bit-exact with the separate kernels (checked with STRATA_PF_FUSED_COMBINE_CHECK). Off: the separate kernels, as before.",
      env_on_off()),
+    ("STRATA_QDH_ROW", "donor expert row on one host layer (prompt and decode)", "text", "",
+     "A spec file (key value lines) for one extra row on one layer's MoE output: a donor expert (or the donor's router's picks) through fixed maps, "
+     "added as g times (its output minus the host's routed part). The prompt reads it at the first prompt; the decode windows "
+     "open it once before the first window, and their row runs inside the captured window with the weights on the device "
+     "(default: the spec's weight on every row). Empty: off, and nothing is allocated. Refused with the row off: on the decode "
+     "path, the loop, latent experts or the remote expert option; on the "
+     "prompt, the fused combine or a multi-GPU peer. Fixed mode (donor_expert) runs one expert. Router mode (donor_top_n) runs the donor's "
+     "own router over all its experts and keeps the picks that are in donor_experts (or the first donor_resident of donor_profile); a pick "
+     "outside that set weighs 0 and is counted as missed. The prompt prints picks and misses.", {}),
+    ("STRATA_QDH_ROW_DUMP", "donor row dump for the check (prompt and decode)", "text", "",
+     "A file path. With STRATA_QDH_ROW set, the row keeps the first dump_rows rows (spec key, default 16) of its layer: the input x, "
+     "the host's routed part, the unweighted row output y, the picks and weights; the prompt writes the path, the decode path writes "
+     "<path>.decode (copied out between windows). Check them with tools/qdh/row_ref.py check --dump <file> --spec <spec>. Empty: off, "
+     "and nothing is allocated.", {}),
+    ("STRATA_QDH_TRIGGER", "donor row trigger threshold (not wired yet)", "text", "",
+     "Reserved for the per-row trigger (rows over a risk threshold get the weight, the others 0). The router's per-layer risk "
+     "writer is not wired yet: with this set the decode row is refused and stays off. Empty: off.", {}),
     ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),

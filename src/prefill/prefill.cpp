@@ -54,6 +54,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/qdh/row.hpp"
 
 #include <cuda_runtime.h>
 
@@ -514,6 +515,61 @@ inline bool pf_hc_fold() {
 inline bool pf_fused_combine() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_FUSED_COMBINE"); return e && e[0] == '1'; }();
     return v;
+}
+// QDH phase 2, M4 (prompt path; docs/qdh-proposals/engine_m1_notes.md): STRATA_QDH_ROW=<spec.json> adds one donor expert's
+// corrected output to one host layer's MoE output: bo += g * (y - routed).  The spec is read once, on the first prompt that
+// reaches an MoE block; unset, nothing below runs.  The row is refused (message, row off) where bo is not formed by the
+// combine: the fused combine, a multi-GPU peer, the loop, latent experts.
+struct QdhPromptState {
+    bool opened = false, off = false;
+    strata::qdh::QdhRow row;
+    strata::qdh::PromptDump dump;   ///< STRATA_QDH_ROW_DUMP: the first rows of the hooked layer (off unless the variable is set)
+};
+inline QdhPromptState& qdh_prompt_state() {
+    static QdhPromptState s;
+    return s;
+}
+inline const char* qdh_spec_path() {
+    static const char* const p = [] { const char* e = std::getenv("STRATA_QDH_ROW"); return e && e[0] ? e : nullptr; }();
+    return p;
+}
+// bo[t] += g * (y[t] - routed[t]) for the T rows of this layer.  routed = the same combine of the same routed experts with a
+// zero shared row (bo = routed + shared * sigmoid(sg), so the routed part is re-formed, not read back).  Host copies of the
+// input, the routed part and bo; one synchronisation (the prompt path is not a captured window).
+inline bool qdh_prompt_apply(strata::qdh::QdhRow& row, strata::qdh::PromptDump& dump, const float* mixed, float* bo, const float* Dm,
+                             const int32_t* slot, const float* w, int64_t K, const float* row_sd, int64_t T, int64_t N, cudaStream_t cs,
+                             std::string& err) {
+    const size_t tn = (size_t) T * (size_t) N;
+    float *routed = nullptr, *zero = nullptr;
+    if (cudaMalloc(&routed, tn * sizeof(float)) != cudaSuccess || cudaMalloc(&zero, tn * sizeof(float)) != cudaSuccess) {
+        cudaFree(routed);
+        cudaFree(zero);
+        err = "qdh row: no device memory for the routed part";
+        return false;
+    }
+    cudaMemsetAsync(zero, 0, tn * sizeof(float), cs);
+    moe_combine(Dm, slot, w, zero, zero, routed, T, cs, row_sd, K, N);
+    std::vector<float> x(tn), r(tn), b(tn);
+    cudaMemcpyAsync(x.data(), mixed, tn * sizeof(float), cudaMemcpyDeviceToHost, cs);
+    cudaMemcpyAsync(r.data(), routed, tn * sizeof(float), cudaMemcpyDeviceToHost, cs);
+    cudaMemcpyAsync(b.data(), bo, tn * sizeof(float), cudaMemcpyDeviceToHost, cs);
+    cudaStreamSynchronize(cs);
+    for (int64_t t = 0; t < T; ++t) {
+        row.apply_corrected(x.data() + (size_t) t * N, r.data() + (size_t) t * N, b.data() + (size_t) t * N);
+        if (dump.on() && !dump.full())   // the row's own y and picks (apply_corrected ran: the hook is not called with g = 0)
+            dump.add(x.data() + (size_t) t * N, r.data() + (size_t) t * N, row.last_y(), row.last_picks(), row.last_weights());
+    }
+    if (dump.on()) {
+        if (!dump.write(err)) return false;
+    }
+    cudaMemcpyAsync(bo, b.data(), tn * sizeof(float), cudaMemcpyHostToDevice, cs);
+    cudaStreamSynchronize(cs);
+    cudaFree(routed);
+    cudaFree(zero);
+    if (row.router_mode())   // the donor router's picks so far: a pick outside the candidate set is counted as missed (weight 0)
+        std::fprintf(stderr, "strata qdh: prompt row (donor router): picks %llu, missed %llu so far\n", (unsigned long long) row.picks(),
+                     (unsigned long long) row.missed());
+    return true;
 }
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
@@ -6475,6 +6531,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          "H %lld Dm %lld bo %lld of T %lld\n", (long long) l, (int) use_mmq, mmq_gt, mmq_dt,
                                          n_order, (long long) bgu, (long long) bh, (long long) bdm, (long long) bbo,
                                          (long long) T);
+                        }
+                    }
+                    // QDH row (M4, prompt path): after the combine formed m.bo (non-fused), before the stream write below
+                    if (qdh_spec_path() != nullptr && !qdh_prompt_state().off) {
+                        QdhPromptState& qs = qdh_prompt_state();
+                        if (!qs.opened) {
+                            qs.opened = true;
+                            strata::qdh::RowSpec rs;
+                            std::string qe;
+                            if (!strata::qdh::load_spec(qdh_spec_path(), rs, qe) || !qs.row.open(rs, N, qe)) {
+                                std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused, the row is off: %s\n", qe.c_str());
+                                qs.off = true;
+                            } else {
+                                qs.dump.enable(N, rs.donor_top_n > 0 ? rs.donor_top_n : 1, rs.dump_rows);
+                            }
+                        }
+                        if (!qs.off && l == qs.row.spec().host_layer && qs.row.spec().weight != 0.0f) {   // g = 0: nothing runs
+                            const char* why = peer_now || core::peer_portable() ? "a multi-GPU peer computes this layer's experts"
+                                              : combine_pend ? "STRATA_PF_FUSED_COMBINE forms this layer's output in its write"
+                                              : loop_on ? "the loop adapter runs this layer more than once"
+                                              : latent ? "latent experts" : nullptr;
+                            if (why != nullptr) {
+                                std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on layer %lld: %s; the row is off\n", (long long) l, why);
+                                qs.off = true;
+                            } else {
+                                float* const rsd = use_mmq && !fused_l && !latent && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
+                                std::string qe;
+                                if (!qdh_prompt_apply(qs.row, qs.dump, m.mixed, m.bo, m.Dm, m.slot_dev, m.w, K, rsd, T, N, m.cs, qe)) {
+                                    err = qe;
+                                    return false;
+                                }
+                            }
                         }
                     }
                 }
