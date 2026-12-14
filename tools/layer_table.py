@@ -81,20 +81,23 @@ def parse_runs(text):
     return 0
 
 
-def measure(args, layers):
-    """{layer: relative block-output error at 10% dropped by weight}.  Needs numpy, torch, gguf and the repo's trace reader."""
-    import numpy as np, torch
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "predictor"))
-    import trace_reader
-    from gguf import GGUFReader, quants
-    torch.set_num_threads(args.threads)
-    files = sorted(glob.glob(args.gguf))
+def tensor_table(gguf_glob):
+    """{tensor name: GGUF tensor} over the files that match the glob (headers only; the data stays memory-mapped)."""
+    from gguf import GGUFReader
+    files = sorted(glob.glob(gguf_glob))
     if not files:
-        sys.exit("no GGUF files match " + args.gguf)
+        sys.exit("no GGUF files match " + gguf_glob)
     tens = {}
     for p in files:
         for t in GGUFReader(p, "r").tensors:
             tens[t.name] = t
+    return tens
+
+
+def make_deq(tens):
+    """deq(name, e=None): the float32 tensor `name` (or its expert e), dequantised from the GGUF data."""
+    import numpy as np
+    from gguf import quants
 
     def deq(name, e=None):
         t = tens[name]
@@ -102,10 +105,87 @@ def measure(args, layers):
         if t.tensor_type.name == "F32":
             return np.array(d, dtype=np.float32)
         return quants.dequantize(np.asarray(d), t.tensor_type).astype(np.float32)
+    return deq
+
+
+def _silu(z):
+    import torch
+    return z / (1 + torch.exp(-z))
+
+
+def moe_routed(deq, layer, x, ids, W, mix=False, keep=None, gate=None):
+    """The routed MoE output of the picks, as measure() computes it (shared by the expert probe: one implementation).
+    x [N, H] float32 MoE inputs, ids [N, k] the picked experts, W [E, H] the router matrix.  Router weights: softmax over the
+    picked router logits (the same as softmax over all experts and renormalising over the picks).
+    mix=False: returns (Y [N, k, H] torch: each pick's expert output, unweighted; w [N, k] float32 numpy); the routed output is
+    (Y * w[:, :, None]).sum(1).  mix=True: returns (out [N, H] torch: the weighted sum, without holding Y; w).  keep: optional
+    [N, k] bool, picks with keep False contribute nothing and their weights are NOT renormalised (drop-a-pick baselines).
+    gate: None (softmax over the picks, the arithmetic of the probes) or the model's gating dict {"func": "softmax"|"sigmoid",
+    "norm": bool, "scale": float} from align.model_info: the weights are then that rule's, over the picks."""
+    import numpy as np, torch
+    lg = x @ W.T
+    sel = np.take_along_axis(lg, ids, axis=1)
+    if gate is None:
+        w = np.exp(sel - sel.max(1, keepdims=True))
+        w /= w.sum(1, keepdims=True)
+    else:   # the model's own gating (align.model_info): softmax or sigmoid of the router logits, renormalised over the picks if norm
+        if gate["func"] == "sigmoid":
+            p = 1.0 / (1.0 + np.exp(-sel))
+        else:
+            full = np.exp(lg - lg.max(1, keepdims=True))
+            full /= full.sum(1, keepdims=True)
+            p = np.take_along_axis(full, ids, axis=1)
+        if gate["norm"]:
+            p = p / p.sum(1, keepdims=True)
+        w = p * float(gate["scale"])
+    if keep is not None:
+        w = w * keep
+    Xt = torch.from_numpy(x)
+    if mix:
+        out = torch.zeros(len(x), x.shape[1])
+    else:
+        Y = torch.zeros(len(x), ids.shape[1], x.shape[1])
+    for e in np.unique(ids):
+        tr, rk = np.where(ids == e)
+        if keep is not None:
+            live = w[tr, rk] > 0
+            tr, rk = tr[live], rk[live]
+            if len(tr) == 0:
+                continue
+        Wg, Wu, Wd = (torch.from_numpy(deq("blk.%d.ffn_%s_exps.weight" % (layer, n), e)) for n in ("gate", "up", "down"))
+        xe = Xt[tr]
+        ye = (_silu(xe @ Wg.T) * (xe @ Wu.T)) @ Wd.T
+        if mix:
+            out.index_add_(0, torch.from_numpy(tr), ye * torch.from_numpy(w[tr, rk].astype(np.float32))[:, None])
+        else:
+            Y[tr, rk] = ye
+    if mix:
+        return out, w.astype(np.float32)
+    return Y, w.astype(np.float32)
+
+
+def moe_shared(deq, layer, x):
+    """The shared expert's output [N, H] (torch): sigmoid(x . ffn_gate_inp_shexp) times the SiLU gate/up/down expert."""
+    import torch
+    Sg, Su, Sd = (torch.from_numpy(deq("blk.%d.ffn_%s_shexp.weight" % (layer, n))) for n in ("gate", "up", "down"))
+    sgate = torch.from_numpy(deq("blk.%d.ffn_gate_inp_shexp.weight" % layer).reshape(-1))
+    Xt = torch.from_numpy(x)
+    return torch.sigmoid(Xt @ sgate)[:, None] * ((_silu(Xt @ Sg.T) * (Xt @ Su.T)) @ Sd.T)
+
+
+def measure(args, layers):
+    """{layer: relative block-output error at 10% dropped by weight}.  Needs numpy, torch, gguf and the repo's trace reader."""
+    import numpy as np, torch
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "predictor"))
+    import trace_reader
+    torch.set_num_threads(args.threads)
+    deq = make_deq(tensor_table(args.gguf))
 
     # the model's width, from its own router (experts x n_embd): the trace does not record it
     w0 = deq("blk.%d.ffn_gate_inp.weight" % layers[0])
-    hidden = int(w0.shape[-1]) if w0.ndim == 2 else 2560
+    if w0.ndim != 2:
+        sys.exit("the router of layer %d is not a matrix: cannot read the width" % layers[0])
+    hidden = int(w0.shape[-1])
     kinds = ("decode", "prefill") if args.prefill else ("decode",)   # --prefill: the prompt rows of an RTR2 trace count too
     X = {l: [] for l in layers}
     IDS = {l: [] for l in layers}
@@ -124,7 +204,6 @@ def measure(args, layers):
                     IDS[l].append(rec["ids"][i].astype(np.int64))
         if all(len(X[k]) >= args.rows for k in X):
             break
-    silu = lambda z: z / (1 + torch.exp(-z))
     res = {}
     stat = {}
     for l in layers:
@@ -135,21 +214,9 @@ def measure(args, layers):
         x = (np.stack(X[l]).astype(np.uint32) << 16).view(np.float32)
         ids = np.stack(IDS[l])
         N = len(x)
-        lg = x @ W.T
-        sel = np.take_along_axis(lg, ids, axis=1)
-        w = np.exp(sel - sel.max(1, keepdims=True))
-        w /= w.sum(1, keepdims=True)
-        Xt = torch.from_numpy(x)
-        Y = torch.zeros(N, ids.shape[1], x.shape[1])
-        for e in np.unique(ids):
-            tr, rk = np.where(ids == e)
-            Wg, Wu, Wd = (torch.from_numpy(deq("blk.%d.ffn_%s_exps.weight" % (l, n), e)) for n in ("gate", "up", "down"))
-            xe = Xt[tr]
-            Y[tr, rk] = (silu(xe @ Wg.T) * (xe @ Wu.T)) @ Wd.T
-        Sg, Su, Sd = (torch.from_numpy(deq("blk.%d.ffn_%s_shexp.weight" % (l, n))) for n in ("gate", "up", "down"))
-        sgate = torch.from_numpy(deq("blk.%d.ffn_gate_inp_shexp.weight" % l).reshape(-1))
-        shared = torch.sigmoid(Xt @ sgate)[:, None] * ((silu(Xt @ Sg.T) * (Xt @ Su.T)) @ Sd.T)
-        wt = torch.from_numpy(w.astype(np.float32))
+        Y, w = moe_routed(deq, l, x, ids, W)
+        shared = moe_shared(deq, l, x)
+        wt = torch.from_numpy(w)
         C = Y * wt[:, :, None]
         nf = (C.sum(1) + shared).norm(dim=1)
         key = np.where(np.arange(ids.shape[1])[None, :] >= args.from_rank, w, np.inf).ravel()
