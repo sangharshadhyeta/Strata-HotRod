@@ -46,19 +46,21 @@ from __future__ import annotations
 
 import argparse
 import os
+import struct
 import sys
 import tempfile
 
 import numpy as np
 
 GGUF_PY = os.environ.get("STRATA_GGUF_PY", "/home/Projects/Strata/third_party/llama.cpp/gguf-py")
-GGML_F32, GGML_F16 = 0, 1
+GGML_F32, GGML_F16, GGML_BF16 = 0, 1, 30
 PLAIN = {GGML_F32: (1, 4, "<f4"), GGML_F16: (1, 2, "<f2")}   # ggml type -> (block elems, bytes per block, numpy dtype)
 
-KEYS_INT = ("host_layer", "donor_layer", "donor_expert")
+KEYS_INT = ("host_layer", "donor_layer")
 KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional checks against the donor's GGUF
+KEYS_ROUTER = ("donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
 KEYS_PATH_REQ = ("donor_pack", "fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")
-KEYS_ALL = KEYS_INT + KEYS_CHECK + ("weight", "donor_shard_dir") + KEYS_PATH_REQ
+KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir") + KEYS_PATH_REQ
 
 
 def is_absolute(p: str) -> bool:
@@ -86,21 +88,47 @@ def load_spec(path: str) -> dict:
     for k in KEYS_INT + ("weight",) + KEYS_PATH_REQ:
         if k not in kv:
             raise ValueError("spec has no '%s'" % k)
+    router = "donor_top_n" in kv
+    if router:
+        if "donor_expert" in kv:
+            raise ValueError("donor_expert (fixed mode) and donor_top_n (router mode) are two modes; give one")
+        has_list = "donor_experts" in kv
+        has_res = "donor_resident" in kv or "donor_profile" in kv
+        if has_list == has_res or (has_res and ("donor_resident" not in kv or "donor_profile" not in kv)):
+            raise ValueError("router mode needs donor_experts (a list) or donor_resident M with donor_profile (not both)")
+    else:
+        if "donor_expert" not in kv:
+            raise ValueError("spec has no 'donor_expert' (fixed mode) and no 'donor_top_n' (router mode)")
+        for k in ("donor_renorm", "donor_experts", "donor_resident", "donor_profile"):
+            if k in kv:
+                raise ValueError("'%s' is a router-mode key; give donor_top_n too" % k)
     s = {k: int(kv[k]) for k in KEYS_INT}
+    s["donor_expert"] = int(kv["donor_expert"]) if "donor_expert" in kv else -1
+    s["donor_top_n"] = int(kv["donor_top_n"]) if router else 0
+    s["donor_renorm"] = int(kv.get("donor_renorm", "0")) if router else 0
+    if s["donor_renorm"] not in (0, 1):
+        raise ValueError("donor_renorm is 0 or 1")
+    s["donor_resident"] = int(kv["donor_resident"]) if "donor_resident" in kv else 0
+    s["donor_experts"] = [int(t) for t in kv["donor_experts"].replace(",", " ").split()] if "donor_experts" in kv else []
     for k in KEYS_CHECK:
         s[k] = int(kv[k]) if k in kv else 0
     s["weight"] = float(kv["weight"])
     if not np.isfinite(s["weight"]) or not (0.0 <= s["weight"] <= 1.0):
         raise ValueError("weight must be a number in [0, 1]")
-    if s["host_layer"] < 0 or s["donor_layer"] < 0 or s["donor_expert"] < 0:
-        raise ValueError("the spec's layers or expert are out of range")
+    if s["host_layer"] < 0 or s["donor_layer"] < 0 or s["donor_expert"] < -1 or s["donor_top_n"] < 0 or s["donor_resident"] < 0:
+        raise ValueError("the spec's layers, expert or counts are out of range")
+    if router and s["donor_top_n"] < 1:
+        raise ValueError("donor_top_n must be at least 1")
+    if not router and s["donor_expert"] < 0:
+        raise ValueError("donor_expert is out of range")
 
     def resolve(p: str) -> str:
         return p if is_absolute(p) else os.path.join(base, p)
 
-    for k in KEYS_PATH_REQ + ("donor_shard_dir",):
+    for k in KEYS_PATH_REQ + ("donor_shard_dir", "donor_profile"):
         if k in kv:
             s[k] = resolve(kv[k])
+    s.setdefault("donor_profile", "")
     s.setdefault("donor_shard_dir", "")
     if not s["donor_shard_dir"]:
         s["donor_shard_dir"] = s["donor_pack"]
@@ -152,7 +180,52 @@ def donor_dims(shard0: str) -> dict:
         raise KeyError("%s: no general.architecture" % shard0)
     arch = arch_field.contents()
     return {"n_layers": get(arch + ".block_count"), "n_embd": get(arch + ".embedding_length"),
-            "n_ff": get(arch + ".expert_feed_forward_length"), "n_expert": get(arch + ".expert_count")}
+            "n_ff": get(arch + ".expert_feed_forward_length"), "n_expert": get(arch + ".expert_count"),
+            "top_k": get(arch + ".expert_used_count")}
+
+
+def donor_router(shard0: str, layer: int, NE: int, Q: int) -> np.ndarray:
+    """The donor's router of `layer`: the GGUF tensor blk.<layer>.ffn_gate_inp.weight, [NE, Q] float32 (GGUF dims [Q, NE], dim 0
+    fastest).  F32, F16 and BF16 are read; another type is refused (the engine reads any type with ggml's to_float)."""
+    gguf = gguf_mod()
+    r = gguf.GGUFReader(shard0, "r")
+    name = "blk.%d.ffn_gate_inp.weight" % layer
+    for t in r.tensors:
+        if t.name == name:
+            if list(t.shape) not in ([Q, NE], [NE, Q]):
+                raise ValueError("%s has shape %s, want [%d, %d]" % (name, list(t.shape), Q, NE))
+            raw = np.asarray(t.data)
+            if t.tensor_type == GGML_F32:
+                a = raw.astype("<f4").reshape(-1)
+            elif t.tensor_type == GGML_F16:
+                a = raw.astype("<f2").astype(np.float32).reshape(-1)
+            elif t.tensor_type == GGML_BF16:
+                u = np.ascontiguousarray(raw).view("<u2").astype(np.uint32) << 16
+                a = u.view(np.float32).reshape(-1)
+            else:
+                raise ValueError("%s is ggml type %d; this reference reads F32, F16 and BF16" % (name, int(t.tensor_type)))
+            return np.ascontiguousarray(a.reshape(NE, Q)).astype(np.float32)
+    raise ValueError("%s: no tensor %s" % (shard0, name))
+
+
+def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) -> list:
+    """The first M experts of `layer` in a learned profile (STRP, the engine's read_expert_profile layout: 'STRP', then uint32
+    version (1), n_layers, n_expert, slots, n_ranked; then n_ranked (uint16 layer, uint16 expert) pairs in rank order)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:4] != b"STRP":
+        raise ValueError("%s does not start with STRP" % path)
+    version, nl, ne, slots, n_ranked = struct.unpack_from("<5I", raw, 4)
+    if version != 1 or nl != n_layers or ne != NE:
+        raise ValueError("%s is a version %d %dx%d profile; the donor is %dx%d (version 1)" % (path, version, nl, ne, n_layers, NE))
+    out = []
+    for i in range(n_ranked):
+        lay, ex = struct.unpack_from("<HH", raw, 24 + 4 * i)
+        if lay == layer and len(out) < M:
+            out.append(ex)
+    if len(out) != M:
+        raise ValueError("%s lists %d experts for layer %d; donor_resident asks for %d" % (path, len(out), layer, M))
+    return out
 
 
 def pack_line(pack_dir: str, layer: int) -> dict:
@@ -207,42 +280,60 @@ def load_npy(path: str, shape: tuple) -> np.ndarray:
     return np.ascontiguousarray(a)
 
 
-def load_row(spec: dict, host_n_embd: int) -> dict:
-    """Everything the row needs: the maps and the expert (gate [F, Q], up [F, Q], down [Q, F] float32)."""
-    L = pack_line(spec["donor_pack"], spec["donor_layer"])
-    shard_dir = spec["donor_shard_dir"] or spec["donor_pack"]
-    D = donor_dims(os.path.join(shard_dir, L["shard"][0]))   # the donor's own GGUF, as the engine reads it
-    H, Q, F = host_n_embd, D["n_embd"], D["n_ff"]
-    if spec["donor_layer"] >= D["n_layers"] or spec["donor_expert"] >= D["n_expert"]:
-        raise ValueError("donor layer or expert is out of the donor's range")
-    if L["n_expert_hdr"] not in (0, D["n_expert"]):
-        raise ValueError("native_experts.txt has %d experts per layer, the donor's GGUF says %d" % (L["n_expert_hdr"], D["n_expert"]))
-    for key, have in (("donor_n_embd", Q), ("donor_n_ff", F), ("donor_n_expert", D["n_expert"])):
-        if spec[key] and spec[key] != have:
-            raise ValueError("spec %s %d differs from the donor's GGUF (%d)" % (key, spec[key], have))
+def expert_blob(L: dict, shard_dir: str, layer: int, e: int, Q: int, F: int) -> tuple:
+    """The gate [F, Q], up [F, Q], down [Q, F] float32 of expert e of `layer` (the pack's three slices, as the engine reads them)."""
     gate_row, down_row = row_size(L["gu"], Q), row_size(L["dt"], F)
     role_bytes = [F * gate_row, F * gate_row, Q * down_row]
     if 2 * role_bytes[0] + role_bytes[2] != L["blob"]:
-        raise ValueError("layer %d blob is %d B but n_embd %d / n_ff %d make %d B (wrong spec shape)"
-                         % (spec["donor_layer"], L["blob"], Q, F, 2 * role_bytes[0] + role_bytes[2]))
-    e = spec["donor_expert"]
+        raise ValueError("layer %d blob is %d B but the donor's n_embd %d / n_ff %d make %d B (the GGUF and the pack disagree)"
+                         % (layer, L["blob"], Q, F, 2 * role_bytes[0] + role_bytes[2]))
     roles = []
     for r in range(3):
         path = os.path.join(shard_dir, L["shard"][r])
         at = L["off"][r] + e * role_bytes[r]
         raw = np.fromfile(path, dtype=np.uint8, count=role_bytes[r], offset=at)
         if raw.size != role_bytes[r]:
-            raise ValueError("short read of role %d of layer %d expert %d in %s" % (r, spec["donor_layer"], e, path))
-        if r < 2:
-            roles.append(dequant(raw, L["gu"], F, Q))
-        else:
-            roles.append(dequant(raw, L["dt"], Q, F))
+            raise ValueError("short read of role %d of layer %d expert %d in %s" % (r, layer, e, path))
+        roles.append(dequant(raw, L["gu"], F, Q) if r < 2 else dequant(raw, L["dt"], Q, F))
+    return roles[0], roles[1], roles[2]
+
+
+def load_row(spec: dict, host_n_embd: int) -> dict:
+    """Everything the row needs: the maps, the candidate experts (gate, up, down float32) and, in router mode, the donor router.
+    Widths, expert and layer counts come from the donor's GGUF (donor_dims), as in src/qdh/row.cpp."""
+    L = pack_line(spec["donor_pack"], spec["donor_layer"])
+    shard_dir = spec["donor_shard_dir"] or spec["donor_pack"]
+    shard0 = os.path.join(shard_dir, L["shard"][0])
+    D = donor_dims(shard0)   # the donor's own GGUF, as the engine reads it
+    H, Q, F, NE = host_n_embd, D["n_embd"], D["n_ff"], D["n_expert"]
+    if spec["donor_layer"] >= D["n_layers"] or spec["donor_expert"] >= NE or max(spec["donor_experts"] or [0]) >= NE:
+        raise ValueError("donor layer or expert is out of the donor's range")
+    if L["n_expert_hdr"] not in (0, NE):
+        raise ValueError("native_experts.txt has %d experts per layer, the donor's GGUF says %d" % (L["n_expert_hdr"], NE))
+    for key, have in (("donor_n_embd", Q), ("donor_n_ff", F), ("donor_n_expert", NE)):
+        if spec[key] and spec[key] != have:
+            raise ValueError("spec %s %d differs from the donor's GGUF (%d)" % (key, spec[key], have))
+    router = spec["donor_top_n"] > 0
+    if router and spec["donor_top_n"] > D["top_k"]:
+        raise ValueError("donor_top_n %d is above the donor's top-k %d" % (spec["donor_top_n"], D["top_k"]))
+    if not router:
+        cand = [spec["donor_expert"]]
+    elif spec["donor_profile"]:
+        cand = profile_candidates(spec["donor_profile"], spec["donor_layer"], D["n_layers"], NE, spec["donor_resident"])
+    else:
+        cand = list(spec["donor_experts"])
+    if len(set(cand)) != len(cand):
+        raise ValueError("the candidate experts repeat an expert")
+    experts = {e: expert_blob(L, shard_dir, spec["donor_layer"], e, Q, F) for e in cand}
     return {
-        "H": H, "Q": Q, "F": F, "gate": roles[0], "up": roles[1], "down": roles[2],
+        "H": H, "Q": Q, "F": F, "NE": NE, "router": router, "top_n": spec["donor_top_n"], "renorm": spec["donor_renorm"],
+        "cand": cand, "experts": experts,
+        "router_W": donor_router(shard0, spec["donor_layer"], NE, Q) if router else None,
         "fwd_W": load_npy(spec["fwd_W"], (H, Q)), "fwd_in": load_npy(spec["fwd_in_mean"], (H,)),
         "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)), "bwd_W": load_npy(spec["bwd_W"], (Q, H)),
         "bwd_in": load_npy(spec["bwd_in_mean"], (Q,)), "bwd_out": load_npy(spec["bwd_out_mean"], (H,)),
-        "g": np.float32(spec["weight"]),
+        "g": np.float32(spec["weight"]), "fixed_e": spec["donor_expert"],
+        "picks": 0, "missed": 0,
     }
 
 
@@ -250,12 +341,37 @@ def silu(z: np.ndarray) -> np.ndarray:
     return z / (np.float32(1.0) + np.exp(-z))
 
 
+def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
+    """ye for one token's q [Q]: the expert (fixed mode), or the sum over the donor router's picks in the candidate set of w * expert(q)
+    (router mode, METHOD section 1 and row.hpp).  Ties in the router's order go to the lower index (a stable sort of -p)."""
+    if not R["router"]:
+        g_, u_, d_ = R["experts"][R["fixed_e"]]
+        h = silu(q @ g_.T) * (q @ u_.T)
+        return (h @ d_.T).astype(np.float32)
+    logits = (R["router_W"] @ q).astype(np.float32)
+    p = np.exp(logits - logits.max()).astype(np.float32)
+    p = (p / p.sum(dtype=np.float32)).astype(np.float32)
+    picks = np.argsort(-p, kind="stable")[: R["top_n"]]
+    w = p[picks].astype(np.float32)
+    if R["renorm"]:
+        w = (w / max(float(w.sum(dtype=np.float32)), 2.0 ** -14)).astype(np.float32)
+    ye = np.zeros(R["Q"], dtype=np.float32)
+    for e, we in zip(picks, w):
+        R["picks"] += 1
+        if int(e) not in R["experts"]:
+            R["missed"] += 1
+            continue
+        g_, u_, d_ = R["experts"][int(e)]
+        h = silu(q @ g_.T) * (q @ u_.T)
+        ye = ye + we * (h @ d_.T).astype(np.float32)
+    return ye.astype(np.float32)
+
+
 def row_y(R: dict, x: np.ndarray) -> np.ndarray:
-    """y (unweighted) for x [n, H] (float32): the map, the expert, the map back."""
+    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, R["H"])
-    q = (x - R["fwd_in"]) @ R["fwd_W"] + R["fwd_out"]
-    h = silu(q @ R["gate"].T) * (q @ R["up"].T)
-    ye = h @ R["down"].T
+    q = ((x - R["fwd_in"]) @ R["fwd_W"] + R["fwd_out"]).astype(np.float32)
+    ye = np.stack([donor_ye(R, q[t]) for t in range(q.shape[0])])
     return ((ye - R["bwd_in"]) @ R["bwd_W"] + R["bwd_out"]).astype(np.float32)
 
 
@@ -270,15 +386,19 @@ def apply_row(R: dict, x: np.ndarray, routed: np.ndarray, bo: np.ndarray) -> np.
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
-def write_meta_gguf(path: str, arch: str, n_layers: int, Q: int, F: int, NE: int, raw: bytes = b"") -> int:
-    """A GGUF holding the four keys donor_dims reads, then `raw` (the expert bytes, as a shard's tensor data would be).  Returns the
-    byte offset where `raw` starts: the pack's offsets are absolute, as the shards' tensor offsets are."""
+def write_meta_gguf(path: str, arch: str, n_layers: int, Q: int, F: int, NE: int, raw: bytes = b"", router: tuple = None,
+                    top_k: int = 3) -> int:
+    """A GGUF holding the keys donor_dims reads and, optionally, one router tensor (name, float32 [NE, Q]); then `raw` (the expert
+    bytes, as a shard's tensor data would be).  Returns the byte offset where `raw` starts: the pack's offsets are absolute."""
     gguf = gguf_mod()
     w = gguf.GGUFWriter(path, arch)
     w.add_uint32(arch + ".block_count", n_layers)
     w.add_uint32(arch + ".embedding_length", Q)
     w.add_uint32(arch + ".expert_feed_forward_length", F)
     w.add_uint32(arch + ".expert_count", NE)
+    w.add_uint32(arch + ".expert_used_count", top_k)
+    if router is not None:
+        w.add_tensor(router[0], router[1].astype(np.float32))
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -301,11 +421,14 @@ def selftest() -> None:
         g_bytes = gate.size * 4
         # form 1: one shard with the three roles back to back (layer 0 offsets: base, base + gate bytes, base + gate + up bytes)
         raw1 = gate.astype("<f4").tobytes() + up.astype("<f4").tobytes() + down.astype("<f4").tobytes()
-        base1 = write_meta_gguf(os.path.join(tmp, "one.gguf"), arch, NL, Q, F, NE, raw1)
+        rW = rng.standard_normal((NE, Q)).astype(np.float32) * 0.5   # the donor router of layer 0 (form 1) and layer 1 (form 2)
+        base1 = write_meta_gguf(os.path.join(tmp, "one.gguf"), arch, NL, Q, F, NE, raw1, router=("blk.0.ffn_gate_inp.weight", rW))
         # form 2: the three roles in three shards (layer 1, the "gate,up,down" column)
         bases = []
+        rW1 = rng.standard_normal((NE, Q)).astype(np.float32) * 0.5
         for nm, arr in zip(("g.gguf", "u.gguf", "d.gguf"), (gate, up, down)):
-            bases.append(write_meta_gguf(os.path.join(tmp, nm), arch, NL, Q, F, NE, arr.astype("<f4").tobytes()))
+            rt = ("blk.1.ffn_gate_inp.weight", rW1) if nm == "g.gguf" else None
+            bases.append(write_meta_gguf(os.path.join(tmp, nm), arch, NL, Q, F, NE, arr.astype("<f4").tobytes(), router=rt))
         blob = 2 * (F * Q * 4) + Q * F * 4
         with open(os.path.join(tmp, "native_experts.txt"), "w") as f:
             f.write("# strata native experts v4: test pack (n_expert %d)\n" % NE)
@@ -325,8 +448,9 @@ def selftest() -> None:
 
         def write_spec(name: str, layer: int, expert: int, weight: float, extra: tuple = ()) -> str:
             p = os.path.join(tmp, name)
-            lines = ["host_layer 3", "donor_layer %d" % layer, "donor_expert %d" % expert, "weight %r" % weight,
-                     "donor_pack %s" % tmp] + list(extra)
+            lines = ["host_layer 3", "donor_layer %d" % layer, "weight %r" % weight, "donor_pack %s" % tmp] + list(extra)
+            if expert >= 0:   # fixed mode; router-mode specs pass -1
+                lines.append("donor_expert %d" % expert)
             lines += ["%s %s.npy" % (k, k) for k in maps]
             with open(p, "w") as f:
                 f.write("\n".join(lines) + "\n")
@@ -387,6 +511,71 @@ def selftest() -> None:
             raise AssertionError("a wrong donor_n_expert was accepted")
         except ValueError as e:
             print("ok  wrong donor_n_expert refused: %s" % str(e)[:90])
+
+        # (h) router mode: donor_top_n 2 over the candidate set {0, 2, 3} (expert 1 is not resident): the donor's own picks decide
+        def brute_router(W, ga_list, xx, renorm, K, cand):
+            """(y rows, the total of picks outside cand): the router, the picks and their weights written out one by one."""
+            q = (xx - maps["fwd_in_mean"]) @ maps["fwd_W"] + maps["fwd_out_mean"]
+            outs, missed = [], 0
+            for qt in q:
+                lg = W @ qt
+                p = np.exp(lg - lg.max()); p = p / p.sum()
+                order = sorted(range(NE), key=lambda e: (-p[e], e))[:K]
+                w = np.array([p[e] for e in order])
+                if renorm:
+                    w = w / max(w.sum(), 2.0 ** -14)
+                ye = np.zeros(Q)
+                for e, we in zip(order, w):
+                    if e in cand:
+                        ye += we * (silu(qt @ ga_list[e][0].T) * (qt @ ga_list[e][1].T)) @ ga_list[e][2].T
+                    else:
+                        missed += 1
+                outs.append((ye - maps["bwd_in_mean"]) @ maps["bwd_W"] + maps["bwd_out_mean"])
+            return np.stack(outs), missed
+
+        ex = {e: (gate[e], up[e], down[e]) for e in range(NE)}
+        for renorm in (0, 1):
+            extra = ("donor_top_n 2", "donor_renorm %d" % renorm, "donor_experts 0, 2 3")
+            Rr = load_row(load_spec(write_spec("sr%d.txt" % renorm, 0, -1, 0.5, extra=extra)), H)
+            got = row_y(Rr, x)
+            want_y, want_missed = brute_router(rW, ex, x, renorm, 2, {0, 2, 3})
+            err_r = float(np.max(np.abs(got - want_y)))
+            assert err_r < 1e-4, "router mode (renorm %d) mismatch %g" % (renorm, err_r)
+            assert Rr["missed"] == want_missed, (Rr["missed"], want_missed)
+            print("ok  router mode, donor_renorm %d: max |y - brute| = %.2e  (picks %d, missed %d)" % (renorm, err_r, Rr["picks"], Rr["missed"]))
+
+        # (h2) a candidate set without the donor's top pick of token 0: the misses are counted and weigh 0
+        q0 = (x[0] - maps["fwd_in_mean"]) @ maps["fwd_W"] + maps["fwd_out_mean"]
+        lg0 = rW @ q0
+        top0 = int(np.argmax(lg0))
+        cand_m = [e for e in range(NE) if e != top0]
+        Rm = load_row(load_spec(write_spec("sx.txt", 0, -1, 0.5, extra=("donor_top_n 2", "donor_experts %s" % " ".join(map(str, cand_m))))), H)
+        want_m, miss_m = brute_router(rW, ex, x, 0, 2, set(cand_m))
+        err_m = float(np.max(np.abs(row_y(Rm, x) - want_m)))
+        assert err_m < 1e-4 and miss_m >= 1 and Rm["missed"] == miss_m, (err_m, miss_m, Rm["missed"])
+        print("ok  router mode, top pick %d not resident: max |y - brute| = %.2e, missed %d (brute %d)" % (top0, err_m, Rm["missed"], miss_m))
+
+        # (i) router mode with a learned profile: STRP, the first 2 experts of layer 0 in rank order are {3, 1}
+        prof = os.path.join(tmp, "profile-learned.bin")
+        ranked = [(0, 3), (1, 0), (0, 1), (0, 2)]
+        with open(prof, "wb") as f:
+            f.write(b"STRP" + struct.pack("<5I", 1, NL, NE, len(ranked), len(ranked)))
+            for lay, ex_ in ranked:
+                f.write(struct.pack("<HH", lay, ex_))
+            f.write(struct.pack("<%di" % (NL * NE), *([-1] * (NL * NE))))
+        Rp = load_row(load_spec(write_spec("sp.txt", 0, -1, 0.5, extra=("donor_top_n 2", "donor_resident 2", "donor_profile profile-learned.bin"))), H)
+        assert Rp["cand"] == [3, 1], Rp["cand"]
+        want_p, _ = brute_router(rW, ex, x, 0, 2, {3, 1})   # (the profile's two experts)
+        err_p = float(np.max(np.abs(row_y(Rp, x) - want_p)))
+        assert err_p < 1e-4, "profile router mismatch %g" % err_p
+        print("ok  router mode, donor_resident 2 from the profile (candidates %s): max |y - brute| = %.2e" % (Rp["cand"], err_p))
+
+        # (j) two modes in one spec are refused
+        try:
+            load_spec(write_spec("sm.txt", 0, 2, 0.5, extra=("donor_top_n 2", "donor_experts 0 1")))
+            raise AssertionError("donor_expert and donor_top_n were accepted together")
+        except ValueError as e:
+            print("ok  fixed and router keys together refused: %s" % str(e)[:80])
 
         # (g) g outside [0, 1] is refused
         try:

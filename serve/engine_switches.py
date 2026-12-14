@@ -88,11 +88,14 @@ ROWS = [
      "bit-exact with the separate kernels (checked with STRATA_PF_FUSED_COMBINE_CHECK). Off: the separate kernels, as before.",
      env_on_off()),
     ("STRATA_QDH_ROW", "donor expert row on one host layer (prompt and decode)", "text", "",
-     "A spec file (key value lines) for one extra row on one layer's MoE output: a donor expert through fixed maps, "
+     "A spec file (key value lines) for one extra row on one layer's MoE output: a donor expert (or the donor's router's picks) through fixed maps, "
      "added as g times (its output minus the host's routed part). The prompt reads it at the first prompt; the decode windows "
      "open it once before the first window, and their row runs inside the captured window with the weights on the device "
      "(default: the spec's weight on every row). Empty: off, and nothing is allocated. Refused with the row off: on the decode "
-     "path, the loop, latent experts or the remote expert option; on the prompt, the fused combine or a multi-GPU peer.", {}),
+     "path, the loop, latent experts or the remote expert option, and the router mode (donor_top_n) on the decode path; on the "
+     "prompt, the fused combine or a multi-GPU peer. Fixed mode (donor_expert) runs one expert. Router mode (donor_top_n) runs the donor's "
+     "own router over all its experts and keeps the picks that are in donor_experts (or the first donor_resident of donor_profile); a pick "
+     "outside that set weighs 0 and is counted as missed. The prompt prints picks and misses.", {}),
     ("STRATA_QDH_TRIGGER", "donor row trigger threshold (not wired yet)", "text", "",
      "Reserved for the per-row trigger (rows over a risk threshold get the weight, the others 0). The router's per-layer risk "
      "writer is not wired yet: with this set the decode row is refused and stays off. Empty: off.", {}),

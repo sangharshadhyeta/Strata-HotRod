@@ -10,6 +10,7 @@
 #include "ggml.h"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/core/family_layout.hpp"
 
 #include <cmath>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -206,9 +208,11 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     }
     const std::string dir = dir_of(path);
     // required keys; the three donor_n_* keys and donor_shard_dir are optional (the first three are checks, see RowSpec)
-    static const char* const kRequired[] = {"host_layer", "donor_layer", "donor_expert", "weight", "donor_pack", "fwd_W", "fwd_in_mean",
+    // required in both modes; donor_expert (fixed mode) or donor_top_n (router mode) and the router keys are checked below
+    static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_W", "fwd_in_mean",
                                             "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean"};
-    static const char* const kOptional[] = {"donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir"};
+    static const char* const kOptional[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
+                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir"};
     std::map<std::string, std::string> kv;
     std::string line;
     while (std::getline(in, line)) {
@@ -243,6 +247,28 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
             return false;
         }
     }
+    const bool router = kv.count("donor_top_n") != 0;
+    if (router) {
+        const bool has_list = kv.count("donor_experts") != 0, has_res = kv.count("donor_resident") != 0 || kv.count("donor_profile") != 0;
+        if (kv.count("donor_expert") != 0) {
+            err = "qdh row: donor_expert (fixed mode) and donor_top_n (router mode) are two modes; give one";
+            return false;
+        }
+        if (has_list == has_res || (has_res && (kv.count("donor_resident") == 0 || kv.count("donor_profile") == 0))) {
+            err = "qdh row: router mode needs donor_experts (a list) or donor_resident M with donor_profile (not both, not one half)";
+            return false;
+        }
+    } else {
+        if (kv.count("donor_expert") == 0) {
+            err = "qdh row: spec has no 'donor_expert' (fixed mode) and no 'donor_top_n' (router mode)";
+            return false;
+        }
+        for (const char* k : {"donor_renorm", "donor_experts", "donor_resident", "donor_profile"})
+            if (kv.count(k) != 0) {
+                err = std::string("qdh row: '") + k + "' is a router-mode key; give donor_top_n too";
+                return false;
+            }
+    }
     RowSpec r;
     auto as_int = [&](const char* k, int64_t& out) {
         if (kv.count(k) == 0) return true;
@@ -253,13 +279,50 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         return true;
     };
     if (!as_int("host_layer", r.host_layer) || !as_int("donor_layer", r.donor_layer) || !as_int("donor_expert", r.donor_expert) ||
+        !as_int("donor_top_n", r.donor_top_n) || !as_int("donor_resident", r.donor_resident) ||
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
         !as_int("donor_n_expert", r.donor_n_expert_req))
         return false;
-    if (r.host_layer < 0 || r.donor_layer < 0 || r.donor_expert < 0 || r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 ||
-        r.donor_n_expert_req < 0) {
-        err = "qdh row: a layer, an expert or an optional check is negative";
+    if (r.host_layer < 0 || r.donor_layer < 0 || r.donor_expert < 0 || r.donor_top_n < 0 || r.donor_resident < 0 ||
+        r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 || r.donor_n_expert_req < 0) {
+        err = "qdh row: a layer, an expert, a count or an optional check is negative";
         return false;
+    }
+    if (router) {
+        if (r.donor_top_n < 1) {
+            err = "qdh row: donor_top_n must be at least 1";
+            return false;
+        }
+        if (kv.count("donor_renorm") != 0 && !(kv["donor_renorm"] == "0" || kv["donor_renorm"] == "1")) {
+            err = "qdh row: donor_renorm is 0 or 1: " + kv["donor_renorm"];
+            return false;
+        }
+        r.donor_renorm = kv.count("donor_renorm") != 0 ? (kv["donor_renorm"] == "1" ? 1 : 0) : 0;
+        if (kv.count("donor_experts") != 0) {
+            std::string list = kv["donor_experts"];
+            for (char& c : list)
+                if (c == ',') c = ' ';   // a separator, not a pattern: the list is read as whole numbers
+            std::istringstream ls(list);
+            std::string tok;
+            while (ls >> tok) {
+                int64_t e = -1;
+                if (!parse_int(tok, e) || e < 0) {
+                    err = "qdh row: donor_experts holds a non-number or a negative one: " + tok;
+                    return false;
+                }
+                r.donor_experts.push_back(e);
+            }
+            if (r.donor_experts.empty()) {
+                err = "qdh row: donor_experts is empty";
+                return false;
+            }
+        } else {
+            if (r.donor_resident < 1 || kv.count("donor_profile") == 0) {
+                err = "qdh row: donor_resident needs M >= 1 and donor_profile";
+                return false;
+            }
+            r.donor_profile = resolve(dir, kv["donor_profile"]);
+        }
     }
     if (!parse_float(kv["weight"], r.weight) || r.weight < 0.0f || r.weight > 1.0f) {
         err = "qdh row: 'weight' must be a number in [0, 1]: " + kv["weight"];
@@ -398,48 +461,135 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         return false;
     }
 
-    // 2. the expert's three slices into one contiguous blob: [gate | up | down], expert e at role_off + e * role_bytes
+    // 4. the candidate experts: fixed mode: donor_expert; router mode: donor_experts, or the first donor_resident of the profile for this
+    //    layer (STRP rank order).  Each blob [gate | up | down] is read from the pack's three slices; nothing else is read.
+    router_ = s.donor_top_n > 0;
+    cand_.clear();
+    if (!router_) {
+        if (s.donor_expert >= NE) {
+            err = "qdh row: donor_expert " + std::to_string(s.donor_expert) + " is out of the donor's " + std::to_string(NE) + " experts";
+            return false;
+        }
+        cand_.push_back(s.donor_expert);
+    } else {
+        if (s.donor_top_n > top_k) {
+            err = "qdh row: donor_top_n " + std::to_string(s.donor_top_n) + " is above the donor's top-k " + std::to_string(top_k);
+            return false;
+        }
+        if (!s.donor_profile.empty()) {
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            int64_t slots = 0;
+            if (!core::read_expert_profile(s.donor_profile, geo.n_layers, NE, ranked, slots, err)) return false;
+            for (const auto& pr : ranked)   // the profile's order is the rank order
+                if (pr.first == s.donor_layer && (int64_t) cand_.size() < s.donor_resident) cand_.push_back(pr.second);
+            if ((int64_t) cand_.size() != s.donor_resident) {
+                err = "qdh row: the profile lists " + std::to_string(cand_.size()) + " experts for donor layer " +
+                      std::to_string(s.donor_layer) + ", donor_resident asks for " + std::to_string(s.donor_resident);
+                return false;
+            }
+        } else {
+            for (int64_t e : s.donor_experts) {
+                if (e >= NE) {
+                    err = "qdh row: donor_experts holds " + std::to_string(e) + ", out of the donor's " + std::to_string(NE) + " experts";
+                    return false;
+                }
+                cand_.push_back(e);
+            }
+        }
+    }
+    for (size_t i = 0; i < cand_.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (cand_[i] == cand_[j]) {
+                err = "qdh row: the candidate experts repeat expert " + std::to_string(cand_[i]);
+                return false;
+            }
+    const size_t nc = cand_.size();
     const uint64_t role_bytes[3] = {(uint64_t) fmt.up_off, (uint64_t) fmt.up_off, (uint64_t) fmt.bytes - (uint64_t) fmt.down_off};
     const uint64_t dst_off[3] = {0, (uint64_t) fmt.up_off, (uint64_t) fmt.down_off};
-    raw_.assign((size_t) fmt.bytes + 64, 0);
+    raw_.assign(nc * (size_t) fmt.bytes + 64, 0);
     const uintptr_t p = reinterpret_cast<uintptr_t>(raw_.data());
     blob_ = raw_.data() + ((64 - (p & 63)) & 63);
-    for (int r = 0; r < 3; ++r) {
-        const uint64_t at = L.off[r] + (uint64_t) s.donor_expert * role_bytes[r];
-        if (!read_at(dir + "/" + L.shard[r], at, blob_ + dst_off[r], (size_t) role_bytes[r], err)) return false;
+    for (size_t c = 0; c < nc; ++c)
+        for (int r = 0; r < 3; ++r) {
+            const uint64_t at = L.off[r] + (uint64_t) cand_[c] * role_bytes[r];
+            if (!read_at(dir + "/" + L.shard[r], at, blob_ + c * fmt.bytes + dst_off[r], (size_t) role_bytes[r], err)) return false;
+        }
+
+    // 5. the router (router mode): its GGUF tensor ffn_gate_inp.weight of this layer, [NE][Q] floats (ggml's own to_float, any float type)
+    if (router_) {
+        const std::string name = "blk." + std::to_string(s.donor_layer) + ".ffn_gate_inp.weight";
+        const ggml_type_traits* tr = nullptr;
+        try {
+            const strata::GgufModel model = strata::GgufModel::open(dir + "/" + L.shard[0]);
+            size_t sh = 0;
+            const strata::TensorInfo* t = model.find(name, &sh);
+            if (t == nullptr || t->shape.size() != 2 || (int64_t) t->shape[0] != Q || (int64_t) t->shape[1] != NE) {
+                err = "qdh row: the donor GGUF has no " + name + " of shape [" + std::to_string(Q) + ", " + std::to_string(NE) + "]";
+                return false;
+            }
+            tr = ggml_get_type_traits((ggml_type) t->type);
+            if (tr == nullptr || tr->to_float == nullptr) {
+                err = "qdh row: " + name + " has a type with no ggml dequantiser";
+                return false;
+            }
+            const size_t row_b = ggml_row_size((ggml_type) t->type, Q);
+            const uint8_t* src = model.shard(sh).tensor_data(*t);
+            if (!model.in_bounds(*t, sh)) {
+                err = "qdh row: " + name + " lies outside its shard";
+                return false;
+            }
+            router_f_.assign((size_t) (NE * Q), 0.0f);
+            for (int64_t e = 0; e < NE; ++e) tr->to_float(src + (size_t) e * row_b, router_f_.data() + e * Q, Q);
+        } catch (const std::exception& ex) {
+            err = std::string("qdh row: the donor's router: ") + ex.what();
+            return false;
+        }
     }
 
-    // 3. the maps, each checked against its element count (a float64 file or a wrong shape fails by its byte count)
+    // 6. the maps, each checked against its element count (a float64 file or a wrong shape fails by its byte count)
     if (!load_npy_f32(s.fwd_W, H * Q, fwd_W_, err) || !load_npy_f32(s.fwd_in_mean, H, fwd_in_, err) ||
         !load_npy_f32(s.fwd_out_mean, Q, fwd_out_, err) || !load_npy_f32(s.bwd_W, Q * H, bwd_W_, err) ||
         !load_npy_f32(s.bwd_in_mean, Q, bwd_in_, err) || !load_npy_f32(s.bwd_out_mean, H, bwd_out_, err))
         return false;
 
-    // 4. the expert as dense floats for the device path (M5): gate and up rows of Q values, down rows of F values, ggml's own dequantiser
-    const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt.gu_type);
-    const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt.d_type);
-    if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) {
-        err = "qdh row: the expert's format has no ggml dequantiser";
-        return false;
+    // 7. fixed mode only: the expert as dense floats for the device path (M5), ggml's own dequantiser; router mode has no device path yet
+    gate_f_.clear();
+    up_f_.clear();
+    down_f_.clear();
+    if (!router_) {
+        const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt.gu_type);
+        const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt.d_type);
+        if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) {
+            err = "qdh row: the expert's format has no ggml dequantiser";
+            return false;
+        }
+        gate_f_.assign((size_t) (F * Q), 0.0f);
+        up_f_.assign((size_t) (F * Q), 0.0f);
+        down_f_.assign((size_t) (Q * F), 0.0f);
+        for (int64_t r = 0; r < F; ++r) {
+            tg->to_float(blob_ + (size_t) r * fmt.gu_row, gate_f_.data() + r * Q, Q);
+            tg->to_float(blob_ + fmt.up_off + (size_t) r * fmt.gu_row, up_f_.data() + r * Q, Q);
+        }
+        for (int64_t r = 0; r < Q; ++r) td->to_float(blob_ + fmt.down_off + (size_t) r * fmt.d_row, down_f_.data() + r * F, F);
     }
-    gate_f_.assign((size_t) (F * Q), 0.0f);
-    up_f_.assign((size_t) (F * Q), 0.0f);
-    down_f_.assign((size_t) (Q * F), 0.0f);
-    for (int64_t r = 0; r < F; ++r) {
-        tg->to_float(blob_ + (size_t) r * fmt.gu_row, gate_f_.data() + r * Q, Q);
-        tg->to_float(blob_ + fmt.up_off + (size_t) r * fmt.gu_row, up_f_.data() + r * Q, Q);
-    }
-    for (int64_t r = 0; r < Q; ++r) td->to_float(blob_ + fmt.down_off + (size_t) r * fmt.d_row, down_f_.data() + r * F, F);
 
     spec_ = s;
     H_ = H;
     Q_ = Q;
     F_ = F;
+    NE_ = NE;
+    top_k_ = top_k;
     fmt_ = fmt;
     q_.assign((size_t) Q, 0.0f);
     h_.assign((size_t) F, 0.0f);
     ye_.assign((size_t) Q, 0.0f);
     y_.assign((size_t) H, 0.0f);
+    acc_.assign((size_t) Q, 0.0f);
+    logits_.assign(router_ ? (size_t) NE : 0, 0.0f);
+    prob_.assign(router_ ? (size_t) NE : 0, 0.0f);
+    wpick_.assign(router_ ? (size_t) s.donor_top_n : 0, 0.0f);
+    pick_.assign(router_ ? (size_t) s.donor_top_n : 0, 0);
+    n_picks_ = n_missed_ = 0;
     return true;
 }
 
@@ -454,11 +604,63 @@ void QdhRow::compute(const float* x, float* y) {
     }
     for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] += fwd_out_[(size_t) j];
 
-    // ye = donor expert(q)
-    native_expert_forward(fmt_, blob_, q_.data(), h_.data(), ye_.data());
+    if (!router_) {
+        // ye = expert_E(q)  (fixed mode: the arithmetic of the first step, unchanged)
+        native_expert_forward(fmt_, blob_, q_.data(), h_.data(), ye_.data());
+        for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = ye_[(size_t) j];
+    } else {
+        // the donor router on q: logits over all experts, p = softmax (float; the engine's router is the same order of operations)
+        const int64_t NE = NE_, K = spec_.donor_top_n;
+        for (int64_t e = 0; e < NE; ++e) {
+            float acc = 0.0f;
+            const float* wr = &router_f_[(size_t) (e * Q)];
+            for (int64_t j = 0; j < Q; ++j) acc += wr[j] * q_[(size_t) j];
+            logits_[(size_t) e] = acc;
+        }
+        float mx = logits_[0];
+        for (int64_t e = 1; e < NE; ++e) mx = logits_[(size_t) e] > mx ? logits_[(size_t) e] : mx;
+        float sum = 0.0f;
+        for (int64_t e = 0; e < NE; ++e) {
+            prob_[(size_t) e] = std::exp(logits_[(size_t) e] - mx);
+            sum += prob_[(size_t) e];
+        }
+        for (int64_t e = 0; e < NE; ++e) prob_[(size_t) e] /= sum;
+        // the picks: the first K of the stable order of -p (ties by the lower index), by K passes of "largest not yet taken"
+        for (int64_t k = 0; k < K; ++k) {
+            int64_t best = -1;
+            for (int64_t e = 0; e < NE; ++e) {
+                bool taken = false;
+                for (int64_t j = 0; j < k; ++j) taken = taken || pick_[(size_t) j] == e;
+                if (taken) continue;
+                if (best < 0 || prob_[(size_t) e] > prob_[(size_t) best]) best = e;
+            }
+            pick_[(size_t) k] = best;
+            wpick_[(size_t) k] = prob_[(size_t) best];
+        }
+        if (spec_.donor_renorm != 0) {   // the engine's router rule: divide by the picks' sum, clamped below at 2^-14
+            float s = 0.0f;
+            for (int64_t k = 0; k < K; ++k) s += wpick_[(size_t) k];
+            const float d = s > 0x1p-14f ? s : 0x1p-14f;
+            for (int64_t k = 0; k < K; ++k) wpick_[(size_t) k] /= d;
+        }
+        // ye = sum over the picks in the candidate set of w * expert_e(q); a pick outside the set has weight 0 and is counted
+        for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            n_picks_++;
+            size_t c = 0;
+            while (c < cand_.size() && cand_[c] != pick_[(size_t) k]) ++c;
+            if (c == cand_.size()) {
+                n_missed_++;
+                continue;
+            }
+            native_expert_forward(fmt_, blob_ + c * fmt_.bytes, q_.data(), h_.data(), ye_.data());
+            const float w = wpick_[(size_t) k];
+            for (int64_t j = 0; j < Q; ++j) acc_[(size_t) j] += w * ye_[(size_t) j];
+        }
+    }
 
     // y = (ye - bwd_in) @ bwd_W + bwd_out
-    for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] = ye_[(size_t) j] - bwd_in_[(size_t) j];
+    for (int64_t j = 0; j < Q; ++j) q_[(size_t) j] = acc_[(size_t) j] - bwd_in_[(size_t) j];
     for (int64_t i = 0; i < H; ++i) y[i] = 0.0f;
     for (int64_t j = 0; j < Q; ++j) {
         const float v = q_[(size_t) j];
