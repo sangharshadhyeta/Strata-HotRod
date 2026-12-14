@@ -97,7 +97,20 @@ Decisions taken by the lead (reasons):
   are exact; `Verifier::window_logprobs`, the `STRATA_LOGPOS` path, has the exact argmax). Blocker found: replaying a
   finished request through the prompt path rewrites the session's K/V and the recurrent (GDN) state; a pass abandoned
   for a new request leaves the recurrent state at the wrong position. Needs a decision (owner question 1).
-- agnostic: subfit_fit yes by reading (sizes from --gguf); not run.
+- **subfit_fit real-data run (22:38-23:04, gate/subfit/):** sample files written on both models (35B 14.1 MB,
+  1,628 samples: 176 tag 1, 1,452 tag 2; QFN 13.5 MB); learned folders snapshotted and restored ("differ 0").
+  35B: the tool runs end to end, BUT its CPU recompute of the stand-in output differs from the file's by 25% relative
+  (tag-1 cosine 0.13), so its verdict (NO-GO, nudge -144%) is not trusted. QFN: refused (native pack, no experts.bin).
+  Fixes on qdh-unlock-tools: 18604feb8 `--native` (the engine's own GGUF-shard expert source, `set_gguf`, both pack
+  formats); 992039fa4 `--crosscheck` (per tag/band/rank: file vs CPU for y_s and y_e, nearest-candidate test) to
+  locate the 25%. Merged into qdh-stage (9a075220a), not yet built.
+- **Engine bug found by reading (main line, stand-in learner, only with the re-check on):** the successor's `y_e`
+  buffer (`lrn_ye_`) is written only if the successor's row 0 reaches the pending layer and rank, and it is never
+  cleared, so `standin_learn_settle` (verify.cpp:2922-2927) can pair a sample with the previous sample's `y_e`
+  without noticing; and `y_e` is taken by rank, not checked against the true expert id. Not fixed yet (owner's line;
+  to be fixed on its own branch after the crosscheck numbers).
+- agnostic: subfit_fit compiles and reads its sizes from --gguf; ran on the 35B shape; QFN shape pending the --native
+  fix.
 ### 6. Evaluate - code done on `qdh-panel` (d0e48b717, 88ba2f3d0), reviewed; no leg run yet
 - `tools/research_run.py`: JSON questions (id, answer, token_need), `--split` (held-out half by sha256 of the id, per
   category), full reasoning saved, `review` (sheet + blank verdict TSV) and `table` (per-question grid, totals per
