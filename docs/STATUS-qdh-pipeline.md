@@ -155,6 +155,23 @@ Decisions taken by the lead (reasons):
 
 (none yet)
 
+## 3b. Owner decisions (14 Dec, relayed)
+
+1. Idle exact pass: the lead's proposal approved - replay in place over the finished request, recurrent state
+   snapshotted before and restored if a new request arrives; opt-in; first test must show (a) a request arriving
+   mid-pass gets the same answer as without the pass (repeats, noise floor first), (b) no added latency beyond a
+   stated bound, (c) the next turn reuses the K/V correctly. Being built (`qdh-harm-idle2`).
+2. Opening the closed geometry table is a separate engine task under its own lead (worktrees `Strata-geo-*`, branches
+   `geo-*` off qwen4-load). This stage only notes where it meets the table (family-difference list above).
+3. Merges to take: `qdh-controller` 3b760898b (DESIGN-living-model.md router sections) with the next docs merge,
+   unchanged; `la-loss-fix-living` (87672ab73) only after its own 8095 test is reported passed.
+4. **Learned state:** every test from now on runs from a COPIED learned folder (the gate scripts are being changed so
+   each arm points `--expert-profile`/`--expert-profile-save` at a copy under the test's own output dir, verified from
+   the generated config before the arm runs). Tests that ran on the real folder before this rule: row_gate run 1
+   (quant runs and server arms, 22:26-22:38), subfit (22:38-23:04, snapshotted and restored, "differ 0"), and the
+   recording started 23:10 (left to finish: its generation arm is the plain serving config). An audit of the folder
+   against every copy on disk is running (read only); the owner decides any restore.
+
 ## 4. Open questions for the owner
 
 1. Idle exact pass: replay in place over the finished request (its K/V gets the exact values for the same tokens, which
