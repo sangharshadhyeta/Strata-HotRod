@@ -241,7 +241,7 @@ def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) ->
 
 def leading_int(text: str) -> int:
     """The integer at the start of `text`, read digit by digit and stopped at the first non-digit (as C atoll does): the pack header
-    has "(n_expert 512, total 77017907200; ...", whose count ends at the comma.  No sign, no spaces: 0 when there is no digit."""
+    has "(n_expert N, total T; ...", whose count N ends at the comma.  No sign, no spaces: 0 when there is no digit."""
     digits = ""
     for ch in text:
         if not ch.isdigit():
