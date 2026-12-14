@@ -183,7 +183,9 @@ def measure(args, layers):
 
     # the model's width, from its own router (experts x n_embd): the trace does not record it
     w0 = deq("blk.%d.ffn_gate_inp.weight" % layers[0])
-    hidden = int(w0.shape[-1]) if w0.ndim == 2 else 2560
+    if w0.ndim != 2:
+        sys.exit("the router of layer %d is not a matrix: cannot read the width" % layers[0])
+    hidden = int(w0.shape[-1])
     kinds = ("decode", "prefill") if args.prefill else ("decode",)   # --prefill: the prompt rows of an RTR2 trace count too
     X = {l: [] for l in layers}
     IDS = {l: [] for l in layers}

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""QDH phase 2, step 1 (correspondence): which 35B layer's MoE input corresponds to which QFN layer's, and the maps.
+"""QDH phase 2, step 1 (correspondence): which host layer's MoE input corresponds to which donor layer's, and the maps.
+(host and donor: any two models of the family; widths, layer and expert counts come from the files and the GGUF.)
 
 Inputs are two recordings of the same token sequences in the RTR2 router-trace layout that the engine writes with
 STRATA_ROUTER_TRACE=<file> STRATA_ROUTER_TRACE_PREFILL=1 (see tools/predictor/trace_reader.py and SPEC-qdh-phase2.md):
 for every MoE layer and prompt chunk, per sampled token: i32 pos | i32 token id | u16[H] bf16 MoE input | i16[k] routed ids.
-The 35B side is written by the same layout from its llama.cpp reference run (H = 2048, k = 8); QFN's H = 2560, k = 10.
+Both sides are written by the same layout; the width is read from the GGUF or from the record chain (infer_width), k from the records.
 
 What it does
   1. reads both files; pairs requests by their token sequences (voting on (pos, token) keys, so request numbers may differ);
   2. keeps the (request, pos) rows present in every layer of both files (the same tokens on both sides, by construction);
   3. splits by request: train (with a validation tail for the ridge penalty) and test (held out, whole requests);
-  4. coarse scan: every 35B layer x every QFN layer, ridge on a per-layer PCA (--coarse-pca dims), score = mean held-out R^2
-     of the two directions; 40 x 48 pairs cost a few seconds;
+  4. coarse scan: every host layer x every donor layer, ridge on a per-layer PCA (--coarse-pca dims), score = mean held-out R^2
+     of the two directions; every pair is one streamed statistics pass over the coordinates;
   5. refine the best coarse partner of every host layer (--top N: only the first N) with a reduced-rank ridge in both directions
      (host -> donor and donor -> host).  Candidates: PCA ranks 64/128/256/512 and the full width, times a lambda grid; the pair
      with the best VALIDATION R^2 is kept, and its held-out R^2 is reported.  The map is written full width (V_r B_r), so the
@@ -21,7 +22,9 @@ What it does
      verdict per host layer) and the map matrices (.npy) under --out.
 
 Usage
-  align.py --a REC_35B --a-h 2048 --b REC_QFN --b-h 2560 --out DIR [--top 0] [--coarse-pca 128]
+  align.py --a REC_HOST --b REC_DONOR --out DIR [--top 0] [--coarse-pca 128] [--factor-rank R] [--chunk 4096]
+  align.py pairs --a REC_HOST --b REC_DONOR [--a-gguf GLOB --b-gguf GLOB | --a-h W --b-h W] [--out FILE.json]
+  align.py decode-vs-prompt --trace DECODE_TRACE --replay PROMPT_REC [--h W | --gguf GLOB] [--max-windows 64] [--out FILE.json]
   align.py --selftest [--out DIR]          synthetic recordings with a planted layer correspondence and linear maps
 
 numpy only, CPU.  Run with:  /home/Projects/Strata/.venv/bin/python tools/qdh/align.py ...
@@ -57,7 +60,7 @@ def read_rtr2(path: str, H: int) -> dict:
     Decode records and token records are skipped by their size; a record cut by the end of the file ends the read."""
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     if bytes(buf[:4]) != b"RTR2":
-        raise ValueError("%s: not an RTR2 router trace (magic %r); the 35B and QFN recordings must both be RTR2" % (path, bytes(buf[:4])))
+        raise ValueError("%s: not an RTR2 router trace (magic %r); both recordings must be RTR2" % (path, bytes(buf[:4])))
     size, off, request = len(buf), 4, 0
     parts = defaultdict(lambda: {"req": [], "pos": [], "tok": [], "chunks": []})
     ks = Counter()
@@ -372,7 +375,7 @@ def pair_recordings(recA: dict, recB: dict, min_requests: int = 4):
     m = align_requests(seqA, seqB)
     b2a = m["map"]
     if len(set(b2a.values())) < len(b2a):
-        raise SystemExit("two QFN requests matched one 35B request: the recordings are not the same prompts")
+        raise SystemExit("two donor requests matched one host request: the recordings are not the same prompts")
     if len(b2a) < min_requests:
         raise SystemExit("only %d requests matched between the two recordings (need %d); same prompts on both?" % (len(b2a), min_requests))
     idxA, idxB, common = paired_rows(recA, recB, b2a, m["pos"])
@@ -498,7 +501,7 @@ def pca_basis(X: np.ndarray, p: int):
     mu = X.mean(0)
     Xc = (X - mu).astype(np.float64)
     if Xc.shape[0] >= Xc.shape[1]:      # the top directions from the d x d covariance (one symmetric eigen-solve; a full SVD of
-        w, V = np.linalg.eigh(Xc.T @ Xc)   # 4000 x 2560 per layer took most of the first real run)
+        w, V = np.linalg.eigh(Xc.T @ Xc)   # one symmetric eigen-solve, not a full SVD of the sample
         V = V[:, ::-1]
     else:
         _, _, Vt = np.linalg.svd(Xc, full_matrices=False)
@@ -1098,7 +1101,7 @@ def selftest_items2(out: str) -> bool:
     os.makedirs(out, exist_ok=True)
     rng = np.random.default_rng(99)
     ok = True
-    # --- two recordings of the same prompts, widths 32 and 40; the donor copy is cut to 30 tokens per prompt
+    # --- two recordings of the same prompts (widths 32 and 40, synthetic); the donor copy is cut to 30 tokens per prompt
     Ha, Hb, ka, kb = 32, 40, 2, 3
     n_seq, T = 6, 40
     seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
@@ -1191,15 +1194,15 @@ def write_gguf(path: str, kv: dict, tensors: list) -> None:
 
 
 def selftest(out: str) -> int:
-    """Two synthetic recordings of the same 24 prompts: a 35B-like one (H=32, k=2, 5 layers) and a QFN-like one (H=40, k=3, 6 layers).
+    """Two synthetic recordings of the same 24 prompts: a host-like one (H=32, k=2, 5 layers) and a donor-like one (H=40, k=3, 6 layers).
     Planted correspondence: each matched pair of layers is a linear function of one shared latent (plus noise); the other layers
-    have their own latents.  Requests are shuffled and renumbered in the QFN file, so the matching is exercised."""
+    have their own latents.  Requests are shuffled and renumbered in the donor file, so the matching is exercised."""
     os.makedirs(out, exist_ok=True)
     rng = np.random.default_rng(1234)
     Ha, Hb, ka, kb = 32, 40, 2, 3
     n_seq, T, d = 24, 40, 6
     seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
-    planted = {(0, 1), (2, 3), (4, 5)}            # (35B layer, QFN layer)
+    planted = {(0, 1), (2, 3), (4, 5)}            # (host layer, donor layer)
     grp_a = {0: "g0", 1: "g1", 2: "g2", 3: "g3", 4: "g4"}
     grp_b = {1: "g0", 3: "g2", 5: "g4", 0: "g5", 2: "g6", 4: "g7"}
     latent = {}
@@ -1214,8 +1217,8 @@ def selftest(out: str) -> int:
     for j, g in grp_b.items():
         Q = rng.standard_normal((d, Hb)) / math.sqrt(d)
         B_layers[j] = lat(g) @ Q + 0.05 * rng.standard_normal((n_seq, T, Hb))
-    pa = os.path.join(out, "synth_35b.rtr2")
-    pb = os.path.join(out, "synth_qfn.rtr2")
+    pa = os.path.join(out, "synth_host.rtr2")
+    pb = os.path.join(out, "synth_donor.rtr2")
     write_rtr2(pa, seqs, A_layers, Ha, ka, list(range(1, n_seq + 1)), rng, decode_noise=True)
     perm = rng.permutation(n_seq)
     seqs_b = [seqs[p] for p in perm]

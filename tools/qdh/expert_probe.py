@@ -88,6 +88,9 @@ class MetricAcc:
         return {"cos": self.cos / max(self.cnt, 1), "rel_err": float(np.sqrt(self.err / max(self.norm, 1e-300)))}
 
 
+SPAN_BLOCK = 256    # tokens per span block (the per-token expert outputs of one block are held at once)
+
+
 def resid_share(v: np.ndarray, S: np.ndarray) -> np.ndarray:
     """Per token: the share of ||v||^2 outside the span of the rows of S [t, m, H] (least squares, float64)."""
     G = S @ np.transpose(S, (0, 2, 1))
@@ -212,10 +215,10 @@ def probe_pair(pair: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, codes
                 backs_te["donor_top%d_mapped" % n] = back_all
     if span:
         sp_spans = tuple(sorted(s_ for s_ in spans if s_ + 1 <= WrA.shape[0]))
-        for i in range(0, len(te), 256):
-            rows = te[i:i + 256]
+        for i in range(0, len(te), SPAN_BLOCK):
+            rows = te[i:i + SPAN_BLOCK]
             xc = align.bf16_to_f32(align.gather(recA, a, idxA[a][rows], "x"))
-            span_block(deqA, a, WrA, xc, {k: v[i:i + 256] for k, v in backs_te.items()}, span_acc, span_rng, sp_spans, biasA)
+            span_block(deqA, a, WrA, xc, {k: v[i:i + SPAN_BLOCK] for k, v in backs_te.items()}, span_acc, span_rng, sp_spans, biasA)
         res["span"] = span_finish(span_acc, len(te))
         print("  L%02d<-L%02d span share outside host experts (mean over tokens): %s" % (
             a, b, ", ".join("%s %.3f" % (k, v["mean"]) for k, v in list(res["span"].items())[:4])), flush=True)
