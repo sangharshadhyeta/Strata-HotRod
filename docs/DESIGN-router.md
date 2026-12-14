@@ -90,6 +90,24 @@ the later layers in time to load them, and, later, choosing better than the orig
 day it decides exactly as the original does; everything it learns is a measurable change from that baseline. Switched
 off, the engine runs the model's own router: nothing is lost.
 
+## 4a. What others have done (read from search summaries on 14 Dec; the papers themselves are still to be read)
+
+| Work | What it does | What it means for this design |
+| --- | --- | --- |
+| Layerwise Recurrent Router, "RMoE" (Qiu et al., ICLR 2025; the first author also wrote the load-balancing paper the Qwen models cite) | each layer's router gets a recurrent (GRU) state updated from its own projected input and the previous layer's state; the pick is made from that state | the shared part with a route state carried from layer to layer is an established design; they report that removing the state lowers how much the layers' routing shares, at small cost |
+| GMoE (ACL 2026) | a global router: a shared recurrent part plus a routing head per layer, with routing scores passed on from layer to layer | the same split as §4 (one shared part, one head per layer) |
+| Omni-Router (Apple); PathMoE | one router matrix for all layers; or a shared base router plus a small per-layer change | ways of sharing: ours keeps the model's own per-layer matrices as heads, which is the "base plus per-layer part" end of that range |
+| "Tying the Loop" (2026) | a universal router with a trajectory state coordinating routing across layers | same idea, to be read |
+| Pre-gated MoE (2024) | each layer's router chooses the experts of the NEXT layer, so they can be fetched while the current layer runs | "load ahead and commit in one" done by moving the decision one layer earlier; it changes what is routed and the model is trained with it; the first layer has nothing before it |
+| CommitMoE (AAAI) | a "commit router" on the same state predicts the next layer's routing, and execution commits to it - no fallback | the closest published thing to one module that predicts and commits, on a model not trained for it |
+| SpecPrefetch; APEX; AdapMoE | a shared small predictor nominates next-layer candidates; the model's own router still decides | today's look-ahead learner is in this camp; these keep the original routing exactly |
+| Pre-attention expert prediction (2025) | predicts a layer's experts from the state BEFORE that layer's attention, so even the first layer can be fetched ahead | bears directly on the split of §4: what the router can know before the mixing step runs, and what only after |
+
+Where this design goes beyond what these do, as far as the search shows: (1) only the router is trained and the model
+is frozen for a router that *commits* (the works that change routing train the model with it; the frozen-model ones
+only predict); (2) the past across tokens as a router input - every one of these shares across layers, none across
+tokens; (3) a second model's experts among the choices. Those three are where there is no map to follow.
+
 ## 5. Training
 
 - Only the router's parameters change. The teacher is the frozen model itself.
