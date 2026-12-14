@@ -91,5 +91,22 @@
   with the learner on and the owner's dir; the identity test now sets STRATA_LA_LEARN=0.
 - **Not tested yet; nothing merged or pushed.**
 
+## The router's training signal from published methods (owner, 14 Dec: "take from the published method")
+Recipes read (evidence `/mnt/nvme/strata-data/qdh/router/papers/H_*.md`, `I_*.md`; summariser excerpts, to be checked
+against the source before any reimplementation). Code: AAR none found; ReMoE repo has no training code; RoMA and TempMoE
+repos read.
+
+| Method | What trains / loss (as published) | Needs from the engine | Faithful route on this box | Cost estimate (lead's) |
+| --- | --- | --- | --- | --- |
+| AAR 2609.20974 (primary) | the original router + A_l, G_l at mid/late attention layers (Qwen3.6: 23, 27, 31); plain next-token loss; AdamW 1e-4, batch 1024 x 512, Tulu-3 (Qwen3.6: 12.8K samples); init not stated | dL/d(router logits) = backward through every later layer of the frozen model (attention, recurrent, HC read/write, quantised experts, head); eager attention weights at the trained layers | a router-logit backward path in the engine for layers >= the first trained layer; none outside (torch here is CPU-only; no Python reference of the hybrid model) | backward re-reads the experts of layers 23-39 from NVMe: about 2x the forward read for ~40% of layers; order 1-2 days per run of 12.8K x 512 tokens; engine work: weeks |
+| RoMA 2511.07419 | gates of the LAST 5 layers; CE on the answer + manifold term toward correctly answered neighbours (code may feed r_i from static JSON, making the term inert - to check) | backward through the last 5 layers + head only | the smallest backward of the four; needs answers judged right/wrong | about 1/8 of the forward's expert reads per step; still an engine backward |
+| TempMoE 2604.20156 | controller (keep/switch + selection head initialised from the router) by option-critic on reward log p_teacher - log p_student, sampled text; ALSO LoRA + router by backward | sampling + a teacher pass with the original routing (forward only) for the controller part; backward for its LoRA/router part | the controller part is forward-only (fits the engine); published result trades accuracy for fewer switches (MATH 71.5 -> 64.0), so it is not a quality method | two forwards per sample |
+| ReMoE trust term 2605.27081 | KL(P || sg(P_ref)) over the full softmax, lambda 0.45, beside CE | router input and the frozen router only | exact, offline, from recorded router inputs (the tap traces) - this is the start-copy anchor | minutes on CPU |
+Approximations (ours, not the published methods): gradient through the final norm and head only (skips later layers); zeroth-order
+(SPSA / ERL-style) estimates of the next-token loss over a low-rank router correction using forward passes only.
+**Recommendation (to the owner):** keep AAR's loss as the target and the ReMoE KL to the start copy as the anchor; the first
+engine work that makes it faithful is a backward path for the router's logits through the later layers, scoped first like RoMA
+(last few layers) to measure its cost, then to AAR's layers. Not built.
+
 ## Decisions needed from the owner
 (collected in the final report)
