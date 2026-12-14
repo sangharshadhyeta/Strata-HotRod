@@ -507,108 +507,278 @@ def pca_basis(X: np.ndarray, p: int):
     return mu, V[:, :p].astype(np.float32)
 
 
-def coarse_scan(Xa_list, Xb_list, tr_mask, te_mask, p: int, rng) -> np.ndarray:
-    """Mean held-out R^2 of the two directions for every (35B layer, QFN layer), on per-layer PCA coordinates.  The lists hold
-    loaders (a call returns the layer's rows): each layer is loaded, projected to p coordinates and dropped."""
-    Za, Zb = [], []
-    tr_idx = np.flatnonzero(tr_mask)
-    sub = tr_idx[np.linspace(0, len(tr_idx) - 1, min(4000, len(tr_idx))).astype(np.int64)]   # spread over the training requests
-    for load in Xa_list:
-        X = load()
-        mu, V = pca_basis(X[sub], p)
-        Za.append((X - mu) @ V)
-        del X
-    for load in Xb_list:
-        X = load()
-        mu, V = pca_basis(X[sub], p)
-        Zb.append((X - mu) @ V)
-        del X
-    S = np.zeros((len(Za), len(Zb)))
-    for i, A in enumerate(Za):
-        for j, B in enumerate(Zb):
-            g = Gram(A[tr_mask], B[tr_mask])          # A -> B
-            pf = g.predict(g.solve(1e-2), A[te_mask])
-            gr = Gram(B[tr_mask], A[tr_mask])         # B -> A on the same rows
-            pr = gr.predict(gr.solve(1e-2), B[te_mask])
-            S[i, j] = 0.5 * (r2(B[te_mask], pf) + r2(A[te_mask], pr))
-    return S
+TR, VA, TE = 0, 1, 2          # the split codes of the rows: train, validation tail of the training requests, held-out requests
+CHUNK = 4096                  # rows per streamed block: memory is about CHUNK x (widths) float64 per side, never the whole layer
 
 
-# ---------------------------------------------------------------- the driver
+class PairStats:
+    """Sufficient statistics of one pair, per split (train / validation / test), for the ridge in both directions.  The rows are
+    shifted by the TRAIN means (mx for the input, my for the target), so the train sums of the shifted rows are zero and the train
+    Gram is already centred.  Kept per split: count, sums, X'X, Y'Y, X'Y (full), and the sums of squares of both sides.  Every
+    held-out R2 and every penalty choice is then closed form from these (see stream_fit); no row is kept."""
+
+    def __init__(self, dx: int, dy: int, mx, my):
+        self.mx, self.my = np.asarray(mx, np.float64), np.asarray(my, np.float64)
+        self.n = np.zeros(3)
+        self.sx, self.sy = np.zeros((3, dx)), np.zeros((3, dy))
+        self.xx, self.yy, self.xy = np.zeros((3, dx, dx)), np.zeros((3, dy, dy)), np.zeros((3, dx, dy))
+        self.tx, self.ty = np.zeros(3), np.zeros(3)
+
+    def add(self, X: np.ndarray, Y: np.ndarray, codes: np.ndarray) -> None:
+        u = X.astype(np.float64) - self.mx
+        v = Y.astype(np.float64) - self.my
+        for c in (TR, VA, TE):
+            m = codes == c
+            if not m.any():
+                continue
+            uc, vc = u[m], v[m]
+            self.n[c] += len(uc)
+            self.sx[c] += uc.sum(0)
+            self.sy[c] += vc.sum(0)
+            self.xx[c] += uc.T @ uc
+            self.yy[c] += vc.T @ vc
+            self.xy[c] += uc.T @ vc
+            self.tx[c] += float((uc * uc).sum())
+            self.ty[c] += float((vc * vc).sum())
+
+
+def stream_means(read, codes: np.ndarray, dim: int, chunk: int = CHUNK) -> np.ndarray:
+    """The mean of the training rows of one side, streamed: read(s, e) returns float32 [e - s, dim] rows of the common order."""
+    tot, cnt = np.zeros(dim), 0
+    tr = codes == TR
+    for s in range(0, len(codes), chunk):
+        m = tr[s:s + chunk]
+        if m.any():
+            tot += read(s, min(s + chunk, len(codes)))[m].astype(np.float64).sum(0)
+            cnt += int(m.sum())
+    return (tot / max(cnt, 1)).astype(np.float64)
+
+
+def _r2_stats(Qr, Pr, B, tout, sout, n) -> float:
+    """R2 of the reduced-rank map B (rows: eigen-directions of the input) on one split, from its statistics:
+    SSE = sum||v||^2 - 2 tr(B' Q) + tr(B' P B), SST = sum||v||^2 - ||sum v||^2 / n (v = target minus the train mean)."""
+    sse = tout - 2.0 * float(np.sum(B * Qr)) + float(np.sum((Pr @ B) * B))
+    sst = tout - float(sout @ sout) / n
+    return 1.0 - sse / sst if sst > 0 else float("nan")
+
+
+def solve_direction(Gin, Cxy, tout, sout, n, ranks, lams, forced_rank: int = 0) -> dict:
+    """Reduced-rank ridge from statistics (input side Gin [3, d, d], cross Cxy [3, d, Hy], target sums of squares tout [3],
+    target sums sout [3, Hy], counts n [3]).  Candidates: each rank in `ranks` (clipped) plus the full width, times each lambda;
+    the pair with the best validation R2 is kept and its test R2 is reported.  The arithmetic is the same as fit_rr's: the
+    eigen-directions of the training Gram, B_r = (V_r' C) / (w_r + lam * mean(w_r)), W = V_r B_r.  forced_rank: only that rank."""
+    dx = Gin.shape[1]
+    w, V = np.linalg.eigh(Gin[TR])
+    w, V = np.maximum(w[::-1], 0.0), V[:, ::-1]
+    Ct = V.T @ Cxy[TR]
+    cand = [min(forced_rank, dx)] if forced_rank else sorted({min(r, dx) for r in ranks} | {dx})
+    has_val = n[VA] > 0
+    Pv, Qv = (V.T @ Gin[VA] @ V, V.T @ Cxy[VA]) if has_val else (None, None)
+    best, curve = None, {}
+    if has_val:
+        for r in cand:
+            s = max(float(w[:r].mean()), 1e-12)
+            for lam in LAMBDAS:
+                B = Ct[:r] / (w[:r] + lam * s)[:, None]
+                score = _r2_stats(Qv[:r], Pv[:r, :r], B, tout[VA], sout[VA], n[VA])
+                curve[r] = max(curve.get(r, float("-inf")), score) if score == score else curve.get(r, float("nan"))
+                if best is None or (score == score and score > best[0]):
+                    best = (score, r, lam)
+    else:
+        best = (float("nan"), cand[-1], 1e-2)
+    score, r, lam = best
+    s = max(float(w[:r].mean()), 1e-12)
+    B = Ct[:r] / (w[:r] + lam * s)[:, None]
+    Pt, Qt = V.T @ Gin[TE] @ V, V.T @ Cxy[TE]
+    test = _r2_stats(Qt[:r], Pt[:r, :r], B, tout[TE], sout[TE], n[TE])
+    null_test = 1.0 - tout[TE] / max(tout[TE] - float(sout[TE] @ sout[TE]) / n[TE], 1e-300)   # predicting the train mean
+    return {"rank": int(r), "lambda": lam, "val_r2": score, "test_r2": test, "null_test_r2": float(null_test),
+            "rank_val_r2": {str(k): v for k, v in curve.items()}, "V_r": V[:, :r].copy(), "B_r": B.copy()}
+
+
+def stream_fit(read_x, read_y, codes: np.ndarray, dx: int, dy: int, ranks=RANKS, lams=LAMBDAS, means=None,
+               chunk: int = CHUNK, factor_ranks=(), metrics: bool = True) -> dict:
+    """Both directions of one pair, streamed: read_x / read_y(s, e) give the rows [s, e) of the two sides (common order), codes the
+    split of every row.  Two passes over the rows: the train means (unless `means` gives them), then the statistics.  The fits are
+    solve_direction on those statistics; with metrics=True a third pass gives the held-out mean cosine and relative error (the
+    only quantities that are not closed form in the statistics).  Returns fwd (x -> y) and bwd (y -> x) with the same keys as
+    fit_rr, the full-width maps W (float32) and the means, and the factor pairs (U = V_r, V = B_r) for each factor rank."""
+    N = len(codes)
+    mx, my = means if means is not None else (stream_means(read_x, codes, dx, chunk), stream_means(read_y, codes, dy, chunk))
+    st = PairStats(dx, dy, mx, my)
+    for s in range(0, N, chunk):
+        e = min(s + chunk, N)
+        st.add(read_x(s, e), read_y(s, e), codes[s:e])
+    out = {"mx": np.asarray(mx, np.float32), "my": np.asarray(my, np.float32)}
+    for name, (Gin, Cxy, tout, sout, din) in {
+            "fwd": (st.xx, st.xy, st.ty, st.sy, dx), "bwd": (st.yy, st.xy.transpose(0, 2, 1), st.tx, st.sx, dy)}.items():
+        res = solve_direction(Gin, Cxy, tout, sout, st.n, ranks, lams)
+        W = (res["V_r"] @ res["B_r"]).astype(np.float32)
+        out[name] = {k: res[k] for k in ("rank", "lambda", "val_r2", "test_r2", "null_test_r2", "rank_val_r2")}
+        out[name + "_W"] = W
+        out[name + "_factors"] = {}
+        for fr in factor_ranks:
+            f = solve_direction(Gin, Cxy, tout, sout, st.n, ranks, lams, forced_rank=fr)
+            out[name + "_factors"][int(fr)] = {"U": f["V_r"].astype(np.float32), "V": f["B_r"].astype(np.float32),
+                                               "test_r2": f["test_r2"], "lambda": f["lambda"], "val_r2": f["val_r2"]}
+    if metrics:
+        ss = {"fwd": {"cos": 0.0, "err": 0.0, "norm": 0.0}, "bwd": {"cos": 0.0, "err": 0.0, "norm": 0.0}}
+        cnt = int(st.n[TE])
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            m = codes[s:e] == TE
+            if not m.any():
+                continue
+            X, Y = read_x(s, e)[m].astype(np.float64), read_y(s, e)[m].astype(np.float64)
+            for name, (A, B2, Wm, am, bm) in {"fwd": (X, Y, out["fwd_W"], mx, my), "bwd": (Y, X, out["bwd_W"], my, mx)}.items():
+                P = (A - am) @ Wm.astype(np.float64) + bm
+                num = (B2 * P).sum(1)
+                den = np.linalg.norm(B2, axis=1) * np.linalg.norm(P, axis=1) + 1e-12
+                ss[name]["cos"] += float((num / den).sum())
+                ss[name]["err"] += float(((B2 - P) ** 2).sum())
+                ss[name]["norm"] += float((B2 ** 2).sum())
+        for name in ("fwd", "bwd"):
+            out[name]["test_cos"] = ss[name]["cos"] / max(cnt, 1)
+            out[name]["test_rel_err"] = float(np.sqrt(ss[name]["err"] / max(ss[name]["norm"], 1e-300)))
+    return out
+
+
+def fit_rr_stream_selftest() -> bool:
+    """The streamed fit equals the in-memory fit_rr on the same rows (a small case, several chunks): ranks, penalties, held-out R2,
+    cosine, and the full-width map."""
+    rng = np.random.default_rng(5)
+    N, dx, dy = 900, 24, 30
+    lat = rng.standard_normal((N, 6))
+    X = (lat @ rng.standard_normal((6, dx)) + 0.3 * rng.standard_normal((N, dx))).astype(np.float32)
+    Y = (lat @ rng.standard_normal((6, dy)) + 0.3 * rng.standard_normal((N, dy))).astype(np.float32)
+    codes = np.zeros(N, np.int8)
+    blk = np.arange(N) // 15                                  # 60 blocks of 15 rows, read as requests
+    codes[blk % 4 == 2] = VA
+    codes[blk % 4 == 3] = TE
+    tr, va, te = codes == TR, codes == VA, codes == TE
+    mem, Wm, mxm, mym = fit_rr(X[tr], Y[tr], X[va], Y[va], X[te], Y[te])
+    st = stream_fit(lambda s, e: X[s:e], lambda s, e: Y[s:e], codes, dx, dy, chunk=64, factor_ranks=(mem["rank"],))
+    dW = float(np.max(np.abs(st["fwd_W"] - Wm)))
+    print("STREAM fit vs in-memory fit_rr: rank %d / %d, lambda %g / %g, test R2 %.6f / %.6f, test cos %.6f / %.6f, max |W| diff %.2e" % (
+        st["fwd"]["rank"], mem["rank"], st["fwd"]["lambda"], mem["lambda"], st["fwd"]["test_r2"], mem["test_r2"],
+        st["fwd"]["test_cos"], mem["test_cos"], dW))
+    fac = st["fwd_factors"][mem["rank"]]
+    dF = float(np.max(np.abs(fac["U"] @ fac["V"] - st["fwd_W"]))) if fac["U"].shape[1] == st["fwd"]["rank"] else float("nan")
+    ok = (st["fwd"]["rank"] == mem["rank"] and abs(st["fwd"]["test_r2"] - mem["test_r2"]) < 1e-6 and dW < 1e-4
+          and abs(st["fwd"]["test_cos"] - mem["test_cos"]) < 1e-6)
+    print("STREAM null (train mean) test R2 %.6f; in-memory fit at its own rank has test R2 %.6f; factor rank %d reproduces W: %s" % (
+        st["fwd"]["null_test_r2"], mem["test_r2"], mem["rank"], "n/a" if dF != dF else "%.2e" % dF))
+    return ok
+
+
+def coords_of(rec: dict, layer: int, idx: np.ndarray, sub: np.ndarray, p: int, path: str, chunk: int = CHUNK):
+    """Projects one layer's rows on its own top-p PCA directions (basis from the rows `sub`, a sample of training rows), written as
+    float32 to `path` in blocks.  Returns the memory-mapped coordinates."""
+    mu, V = pca_basis(bf16_to_f32(gather(rec, layer, idx[sub], "x")), p)
+    Z = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(len(idx), V.shape[1]))
+    for s in range(0, len(idx), chunk):
+        Z[s:s + chunk] = (bf16_to_f32(gather(rec, layer, idx[s:s + chunk], "x")) - mu) @ V
+    Z.flush()
+    return np.load(path, mmap_mode="r")
+
+
 def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse_pca: int, test_frac: float,
-        val_frac: float, min_requests: int = 4, seed: int = 0) -> dict:
+        val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK) -> dict:
+    """The whole M1 fit, streamed: pairing (pair_recordings), a split by request, a coarse scan on per-layer PCA coordinates (one
+    streamed statistics pass per pair, a few thousand rows of each layer in memory at a time), and the full-width refine of the
+    best partner of every host layer.  Memory is bounded by chunk x width, so 100K+ paired rows fit in a small cap.
+    The shuffled-target null of the earlier in-memory run is replaced by the train-mean null, which is exact from the statistics."""
     t0 = time.time()
     os.makedirs(os.path.join(out, "maps"), exist_ok=True)
     recA, recB = read_rtr2(a_path, a_h), read_rtr2(b_path, b_h)
     la, lb = layers_of(recA), layers_of(recB)
     m, idxA, idxB, common = pair_recordings(recA, recB, min_requests)
     b2a = m["map"]
-    keyA = common // KEY                  # the 35B request of each common row
-    tok_check = 0
-    # the same tokens on both sides at every common row
-    for l in la[:1]:
-        ia = idxA[l]
-        ib = idxB[lb[0]]
-        tok_check = int(np.sum(recA[l]["tok"][ia] == recB[lb[0]]["tok"][ib]))
+    keyA = common // KEY
     reqs = sorted(set(keyA.tolist()))
     train, val, test = split_requests(reqs, test_frac, val_frac)
-    tr = np.array([r in train for r in keyA.tolist()], bool)
-    va = np.array([r in val for r in keyA.tolist()], bool)
-    te = np.array([r in test for r in keyA.tolist()], bool)
-    rows = {"common": int(len(common)), "train": int(tr.sum()), "val": int(va.sum()), "test": int(te.sum()),
-            "requests": len(reqs), "train_requests": len(train), "val_requests": len(val), "test_requests": len(test)}
-    print("matched %d requests (%d ambiguous, %d unmatched on the QFN side); %d common rows; train %d val %d test %d; tokens agree at %d/%d"
-          % (len(b2a), m["ambiguous"], m["unmatched_b"], len(common), tr.sum(), va.sum(), te.sum(), tok_check, len(idxA[la[0]])))
-    if te.sum() == 0 or tr.sum() < 8:
+    codes = np.full(len(common), -1, np.int8)
+    for code, rs in ((TR, train), (VA, val), (TE, test)):
+        codes[np.isin(keyA, list(rs))] = code
+    rows = {"common": int(len(common)), "train": int((codes == TR).sum()), "val": int((codes == VA).sum()),
+            "test": int((codes == TE).sum()), "requests": len(reqs), "train_requests": len(train), "val_requests": len(val),
+            "test_requests": len(test)}
+    tok_check = int(np.sum(recA[la[0]]["tok"][idxA[la[0]]] == recB[lb[0]]["tok"][idxB[lb[0]]]))
+    print("matched %d requests (%d ambiguous, %d unmatched on the donor side); %d common rows; train %d val %d test %d; tokens agree at %d/%d"
+          % (len(b2a), m["ambiguous"], m["unmatched_b"], len(common), rows["train"], rows["val"], rows["test"], tok_check,
+             len(idxA[la[0]])), flush=True)
+    if rows["test"] == 0 or rows["train"] < 8:
         raise SystemExit("too few rows for a split")
-
-    Xa_list = [(lambda l=l: x_of(recA, l, idxA[l])) for l in la]
-    Xb_list = [(lambda l=l: x_of(recB, l, idxB[l])) for l in lb]
-    S = coarse_scan(Xa_list, Xb_list, tr, te, coarse_pca, None)
-    print("coarse scan: %dx%d pairs in %.1fs; best coarse score %.3f" % (len(la), len(lb), time.time() - t0, S.max()))
-    # refine: the best coarse partner of every host layer (top > 0 limits this to the first `top` host layers)
+    tr_pos = np.flatnonzero(codes == TR)
+    sub = tr_pos[np.linspace(0, len(tr_pos) - 1, min(4000, len(tr_pos))).astype(np.int64)]   # the PCA sample, spread over training
+    cdir = os.path.join(out, "coords")
+    os.makedirs(cdir, exist_ok=True)
+    ZA, ZB = {}, {}
+    for l in la:
+        ZA[l] = coords_of(recA, l, idxA[l], sub, coarse_pca, os.path.join(cdir, "a%02d.npy" % l), chunk)
+    for l in lb:
+        ZB[l] = coords_of(recB, l, idxB[l], sub, coarse_pca, os.path.join(cdir, "b%02d.npy" % l), chunk)
+    print("coords: %d host and %d donor layers projected on %d PCA directions in %.1fs" % (len(la), len(lb), coarse_pca, time.time() - t0),
+          flush=True)
+    mA = {l: stream_means(lambda s, e, Z=ZA[l]: np.asarray(Z[s:e]), codes, ZA[l].shape[1], chunk) for l in la}
+    mB = {l: stream_means(lambda s, e, Z=ZB[l]: np.asarray(Z[s:e]), codes, ZB[l].shape[1], chunk) for l in lb}
+    S = np.zeros((len(la), len(lb)))
+    for i, a in enumerate(la):
+        for j, b in enumerate(lb):
+            f = stream_fit(lambda s, e, Z=ZA[a]: np.asarray(Z[s:e]), lambda s, e, Z=ZB[b]: np.asarray(Z[s:e]), codes,
+                           ZA[a].shape[1], ZB[b].shape[1], ranks=(), lams=(1e-2,), means=(mA[a], mB[b]), chunk=chunk, metrics=False)
+            S[i, j] = 0.5 * (f["fwd"]["test_r2"] + f["bwd"]["test_r2"])
+    print("coarse scan: %dx%d pairs in %.1fs; best coarse score %.3f" % (len(la), len(lb), time.time() - t0, S.max()), flush=True)
     hosts = list(range(len(la))) if top <= 0 else list(range(min(top, len(la))))
+    means_full = {}
     pairs = []
     for i in hosts:
         j = int(np.argmax(S[i]))
-        A, B = Xa_list[i](), Xb_list[j]()
-        rng = np.random.default_rng(seed + i * 100 + j)
-        # null: the same fit with the targets shuffled within each split (same inputs, no relation)
-        Yn_tr = B[tr][rng.permutation(int(tr.sum()))]
-        Yn_va = B[va][rng.permutation(int(va.sum()))] if va.sum() else B[va]
-        fwd, Wf, mxf, myf = fit_rr(A[tr], B[tr], A[va], B[va], A[te], B[te])
-        fwd["null_test_r2"] = fit_rr(A[tr], Yn_tr, A[va], Yn_va, A[te], B[te])[0]["test_r2"]
-        An_tr = A[tr][rng.permutation(int(tr.sum()))]
-        An_va = A[va][rng.permutation(int(va.sum()))] if va.sum() else A[va]
-        bwd, Wb, mxb, myb = fit_rr(B[tr], A[tr], B[va], A[va], B[te], A[te])
-        bwd["null_test_r2"] = fit_rr(B[tr], An_tr, B[va], An_va, B[te], A[te])[0]["test_r2"]
-        tag = "a%02d_b%02d" % (la[i], lb[j])
+        a, b = la[i], lb[j]
+        if ("A", a) not in means_full:
+            means_full[("A", a)] = stream_means(lambda s, e, a=a: bf16_to_f32(gather(recA, a, idxA[a][s:e], "x")), codes,
+                                                recA["H"], chunk)
+        if ("B", b) not in means_full:
+            means_full[("B", b)] = stream_means(lambda s, e, b=b: bf16_to_f32(gather(recB, b, idxB[b][s:e], "x")), codes,
+                                                recB["H"], chunk)
+        f = stream_fit(lambda s, e, a=a: bf16_to_f32(gather(recA, a, idxA[a][s:e], "x")),
+                       lambda s, e, b=b: bf16_to_f32(gather(recB, b, idxB[b][s:e], "x")), codes, recA["H"], recB["H"],
+                       means=(means_full[("A", a)], means_full[("B", b)]), chunk=chunk,
+                       factor_ranks=(factor_rank,) if factor_rank else ())
+        tag = "a%02d_b%02d" % (a, b)
         names = {}
-        for nm, arr in (("fwd_W", Wf), ("fwd_in_mean", mxf), ("fwd_out_mean", myf),
-                        ("bwd_W", Wb), ("bwd_in_mean", mxb), ("bwd_out_mean", myb)):
+        arrays = {"fwd_W": f["fwd_W"], "fwd_in_mean": f["mx"], "fwd_out_mean": f["my"],
+                  "bwd_W": f["bwd_W"], "bwd_in_mean": f["my"], "bwd_out_mean": f["mx"]}
+        if factor_rank:
+            for name in ("fwd", "bwd"):
+                fac = f[name + "_factors"][int(factor_rank)]
+                arrays[name + "_U"], arrays[name + "_V"] = fac["U"], fac["V"]
+        for nm, arr in arrays.items():
             fn = os.path.join(out, "maps", "%s_%s.npy" % (tag, nm))
-            np.save(fn, arr.astype(np.float32))
+            np.save(fn, np.asarray(arr, np.float32))
             names[nm] = fn
-        row = S[i]
-        pairs.append({"a_layer": la[i], "b_layer": lb[j], "coarse_r2": float(S[i, j]),
-                      "row_spread": float(S[i, j] - np.median(row)), "fwd": fwd, "bwd": bwd, "files": names})
-        print("  35B L%02d <-> QFN L%02d: coarse %.3f | fwd rank %d test R2 %.3f cos %.3f (null %.3f) | bwd rank %d test R2 %.3f cos %.3f (null %.3f)"
-              % (la[i], lb[j], S[i, j], fwd["rank"], fwd["test_r2"], fwd["test_cos"], fwd["null_test_r2"],
-                 bwd["rank"], bwd["test_r2"], bwd["test_cos"], bwd["null_test_r2"]), flush=True)
+        fwd, bwd = f["fwd"], f["bwd"]
+        pairs.append({"a_layer": a, "b_layer": b, "coarse_r2": float(S[i, j]), "row_spread": float(S[i, j] - np.median(S[i])),
+                      "fwd": fwd, "bwd": bwd, "files": names})
+        print("  host L%02d <-> donor L%02d: coarse %.3f | fwd rank %d test R2 %.3f cos %.3f (null %.3f) | bwd rank %d test R2 %.3f cos %.3f (null %.3f) [%.0fs]"
+              % (a, b, S[i, j], fwd["rank"], fwd["test_r2"], fwd["test_cos"], fwd["null_test_r2"], bwd["rank"], bwd["test_r2"],
+                 bwd["test_cos"], bwd["null_test_r2"], time.time() - t0), flush=True)
     pairs.sort(key=lambda p: -(p["fwd"]["test_r2"] + p["bwd"]["test_r2"]))
     report = {"a": {"path": a_path, "H": a_h, "k": recA["k"], "layers": len(la)},
               "b": {"path": b_path, "H": b_h, "k": recB["k"], "layers": len(lb)},
               "rows": rows, "params": {"top": top, "coarse_pca": coarse_pca, "test_frac": test_frac, "val_frac": val_frac,
-                                       "lambdas": list(LAMBDAS)},
+                                       "lambdas": list(LAMBDAS), "chunk": chunk, "factor_rank": factor_rank,
+                                       "null": "train mean (exact from the statistics)"},
               "coarse_r2": {"a_layers": la, "b_layers": lb, "matrix": S.round(5).tolist()},
-              "splits": {"train": sorted(train), "val": sorted(val), "test": sorted(test)},   # 35B request numbers
+              "splits": {"train": sorted(train), "val": sorted(val), "test": sorted(test)},   # host request numbers
               "pairs": pairs, "seconds": round(time.time() - t0, 1)}
-    with open(os.path.join(out, "report.json"), "w") as f:
-        json.dump(report, f, indent=1)
+    with open(os.path.join(out, "report.json"), "w") as fh:
+        json.dump(report, fh, indent=1)
     write_summary(report, os.path.join(out, "summary.md"))
     best = pairs[0]
-    print("best pair: 35B L%02d <-> QFN L%02d (test R2 fwd %.3f, bwd %.3f). report: %s"
-          % (best["a_layer"], best["b_layer"], best["fwd"]["test_r2"], best["bwd"]["test_r2"], os.path.join(out, "report.json")))
+    print("best pair: host L%02d <-> donor L%02d (test R2 fwd %.3f, bwd %.3f). report: %s"
+          % (best["a_layer"], best["b_layer"], best["fwd"]["test_r2"], best["bwd"]["test_r2"], os.path.join(out, "report.json")),
+          flush=True)
     return report
 
 
@@ -1058,7 +1228,9 @@ def selftest(out: str) -> int:
     print("SELFTEST top-%d pairs == planted: %s" % (len(planted), ok_pairs))
     print("SELFTEST planted fwd test R2: %s" % ["%.3f" % v for v in planted_r2])
     print("SELFTEST other pairs' fwd test R2 (max): %s" % ("%.3f" % max(other_r2) if other_r2 else "n/a"))
-    good = ok_pairs and min(planted_r2) > 0.95 and selftest_items2(os.path.join(out, "items2"))
+    stream_ok = fit_rr_stream_selftest()
+    print("SELFTEST streamed fit == in-memory fit:", stream_ok)
+    good = ok_pairs and min(planted_r2) > 0.95 and stream_ok and selftest_items2(os.path.join(out, "items2"))
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
@@ -1094,6 +1266,9 @@ def main(argv=None) -> int:
     ap.add_argument("--coarse-pca", type=int, default=128, help="PCA dims for the coarse scan")
     ap.add_argument("--test-frac", type=float, default=0.25, help="share of requests held out")
     ap.add_argument("--val-frac", type=float, default=0.2, help="share of the training requests used to pick the penalty")
+    ap.add_argument("--factor-rank", type=int, default=0, help="also write the low-rank factors U [d_in, r], V [r, d_out] of this rank "
+                    "(maps/<tag>_fwd_U.npy ...): W = U V; 0: none")
+    ap.add_argument("--chunk", type=int, default=CHUNK, help="rows per streamed block (memory)")
     ap.add_argument("--selftest", action="store_true", help="run the synthetic test (writes its files under --out)")
     args = ap.parse_args(argv)
     if args.selftest:
@@ -1102,7 +1277,8 @@ def main(argv=None) -> int:
         ap.error("--a and --b are required (or --selftest, or the subcommands pairs / decode-vs-prompt)")
     Ha, _ = resolve_width(args.a, args.a_h, None)
     Hb, _ = resolve_width(args.b, args.b_h, None)
-    run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac)
+    run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac,
+        factor_rank=args.factor_rank, chunk=args.chunk)
     return 0
 
 
