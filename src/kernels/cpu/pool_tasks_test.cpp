@@ -14,6 +14,24 @@
 
 namespace cpu = strata::kernels::cpu;
 
+namespace {
+// setenv/unsetenv are POSIX; Windows has _putenv_s (an empty value removes the variable)
+void put(const char* name, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(name, v);
+#else
+    setenv(name, v, 1);
+#endif
+}
+void unset(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     if (argc != 1 && argc != 4) return 2;
     // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
@@ -65,7 +83,7 @@ int main(int argc, char** argv) {
             }
         }
         { // The default partition is the arithmetic reference; inactive token slots remain zero.
-            unsetenv("STRATA_POOL_DEP");
+            unset("STRATA_POOL_DEP");
             cpu::ExpertPool baseline(3, false);
             baseline.run_split_multi_native(f, jobs.data(), n);
         }
@@ -74,7 +92,7 @@ int main(int argc, char** argv) {
         // STRATA_POOL_DEP=1 (one batch per layer call, no barrier between gate/up and down) must give the two-phase batch's bits
         for (int dep : {0, 1}) for (bool host : {false, true}) for (int workers : {1, 3})
             for (int tasks : {0, 1, 41, 128, 192, 256, cpu::ExpertPool::kMaxTasks}) {
-                setenv("STRATA_POOL_DEP", dep ? "1" : "0", 1);
+                put("STRATA_POOL_DEP", dep ? "1" : "0");
                 cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
                 for (int repeat = 0; repeat < 2; ++repeat) {
                     std::fill(out.begin(), out.end(), 0.0f);
