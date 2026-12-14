@@ -108,3 +108,73 @@ the row's weight array, and the row counters.
 - Hook only (not implemented): the per-layer risk array written by route_resident_warp at native_router.cu:784-785 and the
   trigger that sets g from it. STRATA_QDH_TRIGGER is refused with a message until that exists. Section 5's record sites stay hooks.
 - Not decided: the all-picks risk (needs gap for resident picks) - section 4.
+
+## Row v2 (branch qdh-row2, 14 Dec): spec keys, counters, memory, what is not verified
+
+Built and run: nothing (no build, no engine run, no GPU). The tests run here: `tools/qdh/row_ref.py --selftest` (synthetic pack,
+synthetic GGUF shards, router, profile, low-rank and dump checks).
+
+**Spec keys** (`key value`, `#` comments; relative paths from the spec's directory).
+- Host and donor: `host_layer`, `donor_layer`, `weight` (g in [0, 1]), `donor_pack` (native_experts.txt), `donor_shard_dir`
+  (the GGUF shards the pack names; default `donor_pack`).
+- Widths, expert count, layer count and router come from the donor's GGUF (the engine's `geometry_from_gguf`, and the tensor
+  `blk.<donor_layer>.ffn_gate_inp.weight`). `donor_n_embd`, `donor_n_ff`, `donor_n_expert` are optional checks only.
+- Fixed mode: `donor_expert E` (one expert, weight 1, no router). Router mode: `donor_top_n N` (1..donor top-k) with
+  `donor_experts <list>` or `donor_resident M` + `donor_profile <STRP file>` (the first M experts of `donor_layer` in rank order).
+  The two modes are exclusive. `donor_renorm 0|1`, default 0: 0 keeps the softmax weights over all donor experts; 1 divides the
+  picks' weights by their sum (clamped at 2^-14), which is the rule the engine's own router applies (`router_top10.cu`). The
+  engine's router always renormalises; the default 0 is the spec's choice and stays a flag.
+- Maps: `fwd_W` (dense [H, Q]) or `fwd_U` [H, r] + `fwd_V` [r, Q] + `fwd_rank r`; `bwd_W` [Q, H] or `bwd_U` [Q, r] + `bwd_V`
+  [r, H] + `bwd_rank r`; the means `fwd_in_mean`, `fwd_out_mean`, `bwd_in_mean`, `bwd_out_mean` (always).
+- `dump_rows N` (default 16): how many rows of the layer the dump keeps (used with `STRATA_QDH_ROW_DUMP`).
+
+**Counters** (the request line, "strata qdh row: ..."): rows applied (g != 0) of rows seen (every window row of the hooked layer);
+in router mode also donor picks made (rows x top_n) and picks missed (a pick outside the candidate set: weight 0, nothing read).
+The prompt prints picks and misses so far.
+
+**The dump** (`STRATA_QDH_ROW_DUMP=<path>`): the prompt writes `<path>`, the decode path `<path>.decode`; both in the layout of
+`write_dump_file` (row.hpp). Check: `tools/qdh/row_ref.py check --dump <file> --spec <spec>`.
+
+**Device memory** (decode row; printed as "device memory X MB" in the "decode row on layer" line). With C candidates, F donor
+FFN width, Q donor width, H host width, NE donor experts, K picks (top_n in router mode, else 1), r the map ranks, T window rows:
+- experts: 6 * C * F * Q bytes (fp16: gate, up, down);
+- router (router mode): 2 * NE * Q bytes, and 4 * T * NE for the logits;
+- maps: dense 2 * H * Q (fwd) and 2 * Q * H (bwd); low rank 2 * (H + Q) * r each; means 4 * (H + Q) each;
+- scratch: 4 * T * (2H + Q + r + K * F + Q) plus the picks (4 + 4) * T * K, the slots 4 * T, the counters 16, the routed and zero rows
+  (already counted in 2H). With the dump: 4 * slots * (3H + 2K) + 4.
+Example of the order of magnitude: C = 64 candidates with F = 640, Q = 2560 is 6 * 64 * 640 * 2560 bytes, about 600 MiB of fp16 experts.
+
+**Kernel** (src/kernels/cuda/qdh_row_apply.cu): one launch per stage, each with many blocks (output columns of a map, experts'
+rows, picks, window rows); a row with g == 0 returns in every stage before any work. The launches are unconditional when the row
+is on, so the captured graph replays with any g. Existing kernel reuse: `native_expert_grouped` (iq_kernels.hpp) computes
+routed experts from the native blobs but takes q8_1 activations and group tables for a whole window; using it would need a q8_1
+quantisation of q and the entry tables. Not done (could not be verified without a build); the candidates are fp16 dense.
+
+**What could not be verified here (for the owner's build and tests):**
+- Nothing compiled. The C++ (row.cpp, row_decode.cpp, qdh_row_apply.cu, prefill.cpp hook, verify.cpp print line) was read, not built.
+- The device arithmetic (fp16 weights, fp32 sums, a serial thread-0 selection per row for the picks) against row_ref.py: needs a GPU
+  run of the weight-1 check with `row_ref.py check`.
+- The engine's router gating for the donor family: read from `router_top10.cu` (softmax over all experts, the first top-k,
+  renormalised with the 2^-14 clamp). The host reference follows the same order; no donor model was loaded.
+- The GGUF reads: the donor's metadata through `geometry_from_gguf`, and the router tensor through `GgufModel::find` /
+  `tensor_data` (its type through ggml `to_float`). Not run on a real donor file.
+- The STRP profile reader (`read_expert_profile`) is the engine's; the ranks are the file's order.
+- Low-rank maps: the host and device paths compute U then V in fp32 (device: fp16 factors); the rank-3 check in row_ref.py is
+  a synthetic case, no real map was fitted at a rank.
+- Timing: no measurement. The kernel is written for occupancy (many blocks), not tuned: the gate/up reads are strided by Q per
+  thread, and the picks' selection is one thread per row.
+
+**Blockers for the exchanged-roles run** (QFN host + 35B donor, or the reverse), from reading the code:
+- `geometry_from_gguf` (family_layout.hpp) sets `n_layers = block_count - n_mtp_layers` for both families (checked by reading,
+  line 81). The row checks `donor_layer < n_layers` and then needs the pack's line for that layer: no blocker found here.
+- `read_geometry` (gguf_reader.hpp, qwen4exp): missing keys keep `kCompiledGeometry`, which are one model's constants. A donor GGUF
+  that omits `expert_feed_forward_length` or `expert_count` is read with those constants, not refused. Not changed here (the
+  engine's reader), flagged for the owner.
+- The native pack header must carry `(n_expert N)`; a pack without it skips the header check (the GGUF count is used).
+- Four residual streams and the draft-head block are not used by the row (it works on the MoE input and output of one layer).
+- `tools/qdh/row_ref.py` `donor_dims` reads `<arch>.block_count`, `embedding_length`, `expert_feed_forward_length`,
+  `expert_count`, `expert_used_count` under the file's own architecture key: not the engine's geometry reader, so a donor whose
+  keys differ in the Python side would fail there and not in the engine.
+
+**Literal sizes and model names:** the code has none (grepped the diff for 2048, 2560, 512, 640, 256, 40, 48, qfn, qwen4, 35b).
+The engine's `read_geometry` defaults (`kCompiledGeometry`) are outside this diff and remain.
