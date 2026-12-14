@@ -41,6 +41,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 print = functools.partial(print, flush=True)   # progress is read from a log file while it runs
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
 KEY = 1 << 24          # pos < 16M: key = request * KEY + pos
@@ -126,8 +127,141 @@ def ids_of(rec: dict, layer: int, idx: np.ndarray) -> np.ndarray:
     return u[idx]
 
 
+def gather(rec: dict, layer: int, idx: np.ndarray, field: str = "x") -> np.ndarray:
+    """Rows idx (in the layer's own row order) of one field ('x' uint16 [n, H] bf16, 'ids' int16 [n, k], 'tok' int64 [n]) read
+    chunk by chunk from the mapped file: memory is the answer, not the layer.  Rows may come in any order."""
+    H = rec["H"]
+    idx = np.asarray(idx, np.int64)
+    buf = np.memmap(rec["path"], dtype=np.uint8, mode="r")
+    chunks = rec[layer]["chunks"]
+    if field == "x":
+        out = np.empty((len(idx), H), np.uint16)
+    elif field == "ids":
+        k = chunks[0][2]
+        out = np.empty((len(idx), k), np.int16)
+    elif field == "tok":
+        out = np.empty(len(idx), np.int64)
+    else:
+        raise ValueError(field)
+    base = 0
+    for off, n, k in chunks:
+        sel = np.flatnonzero((idx >= base) & (idx < base + n))
+        if sel.size:
+            dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (k,))])
+            view = np.ndarray((n,), dtype=dt, buffer=buf, offset=off)
+            out[sel] = view[field][idx[sel] - base] if field != "tok" else view["tok"][idx[sel] - base]
+        base += n
+    return out
+
+
+def iter_x(rec: dict, layer: int, idx: np.ndarray, chunk: int):
+    """Yields (start, float32 [m, H]) blocks of the layer's MoE inputs at rows idx, `chunk` rows at a time (streaming)."""
+    for s in range(0, len(idx), chunk):
+        yield s, bf16_to_f32(gather(rec, layer, idx[s:s + chunk], "x"))
+
+
 def bf16_to_f32(u: np.ndarray) -> np.ndarray:
     return (u.astype(np.uint32) << 16).view(np.float32)
+
+
+# ---------------------------------------------------------------- widths and model shape from the files (no literal sizes)
+SANE_LAYER, SANE_K = 1 << 12, 1 << 6      # format sanity bounds for the record walk (not model sizes)
+
+
+def _chain_len(buf, H: int, max_records: int) -> int:
+    """How many of the first records of an RTR2 file parse, read with width H, and end exactly on the next record's header
+    (up to max_records; reaching the end of the file exactly counts as parsed).  The walk stops at the first record that does not
+    parse: a wrong width breaks the chain within a few records."""
+    size, off, n_ok = len(buf), 4, 0
+    while n_ok < max_records:
+        if off == size:
+            break
+        if off + 8 > size:
+            break
+        marker = struct.unpack_from("<H", buf, off + 4)[0]
+        if marker == MARK_REQUEST:
+            step = 12
+        elif marker == MARK_PREFILL:
+            if off + 12 > size:
+                break
+            n, k, layer = struct.unpack_from("<H", buf, off + 8)[0], int(buf[off + 10]), struct.unpack_from("<H", buf, off + 6)[0]
+            if n < 1 or not (1 <= k <= SANE_K) or layer >= SANE_LAYER:
+                break
+            step = 12 + n * (8 + 2 * H + 2 * k)
+        elif marker == MARK_TOKENS:
+            step = 8 + 4 * int(buf[off + 6])
+        else:                                                       # a decode record: step | layer | n_tok | k
+            nt, k, layer = int(buf[off + 6]), int(buf[off + 7]), marker
+            if nt < 1 or not (1 <= k <= SANE_K) or layer >= SANE_LAYER:
+                break
+            step = 8 + nt * (2 * H + 2 * k)
+        if off + step > size:
+            break
+        off += step
+        n_ok += 1
+    return n_ok
+
+
+def infer_width(path: str, max_records: int = 8, lo: int = 16, hi: int = 1 << 14) -> int:
+    """The model width of an RTR2 recording, from its record chain alone: the one H whose chain parses the longest (at least
+    four records, and no other H as long).  Raises when that is not unique (then give the width, or --a-gguf)."""
+    buf = np.memmap(path, dtype=np.uint8, mode="r")
+    if bytes(buf[:4]) != b"RTR2":
+        raise ValueError("%s: not an RTR2 recording" % path)
+    lens = {H: _chain_len(buf, H, max_records) for H in range(lo, hi + 1)}
+    best = max(lens.values())
+    hits = [H for H, n in lens.items() if n == best]
+    if best < min(max_records, 4) or len(hits) != 1:
+        raise ValueError("%s: width not inferred from the records (best chains %s); give the width or the GGUF" % (
+            path, hits[:6]))
+    return hits[0]
+
+
+def model_info(gguf_glob: str) -> dict:
+    """Shape and routing of a model from its GGUF headers (no tensor data): architecture, n_embd (also checked against the router
+    tensor), n_layer (block_count minus the draft head's nextn layers), n_expert, n_expert_used, the gating function (softmax or
+    sigmoid, from expert_gating_func), expert_weights_norm and expert_weights_scale, shared-expert and expert-bias presence.
+    A key missing from the metadata is reported as 'default' with the value the engine's arithmetic uses (softmax over the picks,
+    normalised, scale 1)."""
+    import glob
+    sys.path.insert(0, os.path.join(HERE, ".."))
+    import gguf_reader
+    files = sorted(glob.glob(gguf_glob))
+    if not files:
+        raise SystemExit("no GGUF files match %s" % gguf_glob)
+    first = gguf_reader.GGUFFile(files[0])
+    md = first.metadata
+    arch = str(md["general.architecture"])
+    p = arch + "."
+    src = {}
+
+    def get(key, default):
+        if p + key in md:
+            src[key] = "metadata"
+            return md[p + key]
+        src[key] = "default"
+        return default
+    names, router_shape = set(), None
+    for f in files:
+        for t in gguf_reader.GGUFFile(f).tensors:
+            names.add(t.name)
+            if t.name.endswith(".ffn_gate_inp.weight") and router_shape is None:
+                router_shape = list(t.shape)
+    n_embd = int(md[p + "embedding_length"])
+    if router_shape is not None and router_shape[0] != n_embd:
+        raise SystemExit("%s: embedding_length %d but the router tensor has input width %d" % (gguf_glob, n_embd, router_shape[0]))
+    nextn = int(get("nextn_predict_layers", 0))
+    func_id = get("expert_gating_func", None)
+    gating = {1: "softmax", 2: "sigmoid"}.get(int(func_id), "softmax") if func_id is not None else "softmax"
+    if func_id is None:
+        src["expert_gating_func"] = "default"
+    return {"arch": arch, "n_embd": n_embd, "n_layer": int(md[p + "block_count"]) - nextn,
+            "n_expert": int(get("expert_count", router_shape[1] if router_shape else 0)),
+            "n_expert_used": int(get("expert_used_count", 0)),
+            "gating": gating, "norm_w": bool(get("expert_weights_norm", True)),
+            "scale": float(get("expert_weights_scale", 1.0)),
+            "shared_expert": any("ffn_gate_shexp" in n for n in names),
+            "expert_bias": any("exp_probs_b" in n for n in names), "source": src}
 
 
 def layers_of(rec: dict) -> list:
@@ -521,6 +655,197 @@ def write_summary(report: dict, path: str) -> None:
         f.write("\n".join(lines) + "\n")
 
 
+# ---------------------------------------------------------------- pairs: does the same text give rows that pair up token for token?
+def resolve_width(path: str, given, gguf_glob) -> tuple:
+    """(H, source): the width from the GGUF (checked against the record chain when both exist), else the flag, else the records."""
+    inferred = None
+    try:
+        inferred = infer_width(path)
+    except ValueError:
+        pass
+    if gguf_glob:
+        H = model_info(gguf_glob)["n_embd"]
+        if inferred is not None and inferred != H:
+            raise SystemExit("%s: GGUF width %d but the record chain gives %d" % (path, H, inferred))
+        return H, "gguf"
+    if given:
+        if inferred is not None and inferred != given:
+            raise SystemExit("%s: width %d given but the record chain gives %d" % (path, given, inferred))
+        return given, "flag"
+    if inferred is None:
+        raise SystemExit("%s: width not given and not inferred: pass --a-h/--b-h or --a-gguf/--b-gguf" % path)
+    return inferred, "records"
+
+
+def cmd_pairs(args) -> int:
+    """Per request: rows on each side, rows paired, share paired, and that every paired row has equal token ids.  Uses the same
+    pairing as the fits (pair_recordings); nothing is pair-computed here beyond the counts."""
+    Ha, src_a = resolve_width(args.a, args.a_h, args.a_gguf)
+    Hb, src_b = resolve_width(args.b, args.b_h, args.b_gguf)
+    recA, recB = read_rtr2(args.a, Ha), read_rtr2(args.b, Hb)
+    m, idxA, idxB, common = pair_recordings(recA, recB, min_requests=1)
+    la, lb = layers_of(recA)[0], layers_of(recB)[0]
+    rowsA = Counter(recA[la]["req"].tolist())
+    rowsB = Counter(recB[lb]["req"].tolist())
+    paired = Counter((common // KEY).tolist())
+    eq = recA[la]["tok"][idxA[la]] == recB[lb]["tok"][idxB[lb]]
+    mismatch = int(np.sum(~eq))
+    # every layer must pair the same rows: the common keys index all layers of both files
+    b2a = m["map"]
+    print("widths: host %d (%s), donor %d (%s); layers %d and %d; requests host %d, donor %d matched %d (ambiguous %d, unmatched %d)" % (
+        Ha, src_a, Hb, src_b, len(layers_of(recA)), len(layers_of(recB)), len(rowsA), len(rowsB), len(b2a), m["ambiguous"],
+        m["unmatched_b"]))
+    print("%-8s %-8s %10s %10s %10s %9s %9s" % ("host req", "donor req", "rows host", "rows donor", "paired", "share A", "share B"))
+    per = []
+    for rb, ra in sorted(b2a.items(), key=lambda kv: kv[1]):
+        n = paired.get(ra, 0)
+        sa = n / max(1, rowsA[ra])
+        sb = n / max(1, rowsB[rb])
+        per.append({"host_request": ra, "donor_request": rb, "rows_host": rowsA[ra], "rows_donor": rowsB[rb], "paired": n,
+                    "share_host": sa, "share_donor": sb})
+        print("%-8d %-8d %10d %10d %10d %9.3f %9.3f" % (ra, rb, rowsA[ra], rowsB[rb], n, sa, sb))
+    tot_pa = int(len(common))
+    rep = {"a": args.a, "b": args.b, "width_a": Ha, "width_b": Hb, "width_source": [src_a, src_b],
+           "requests": per, "paired_rows": tot_pa, "rows_host": int(sum(rowsA.values())), "rows_donor": int(sum(rowsB.values())),
+           "token_mismatches": mismatch, "tokens_equal_on_every_paired_row": mismatch == 0}
+    print("TOTAL paired %d rows; host rows %d (share %.3f), donor rows %d (share %.3f); token id mismatches on paired rows: %d" % (
+        tot_pa, rep["rows_host"], tot_pa / max(1, rep["rows_host"]), rep["rows_donor"], tot_pa / max(1, rep["rows_donor"]), mismatch))
+    print("PAIRS", "PASS" if mismatch == 0 and tot_pa > 0 else "FAIL")
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w") as f:
+            json.dump(rep, f, indent=1)
+    return 0 if mismatch == 0 and tot_pa > 0 else 1
+
+
+# ---------------------------------------------------------------- decode windows against the same text as prompt rows
+def read_decode_windows(path: str, H: int, max_windows: int) -> list:
+    """The decode windows of an RTR2 trace in order: each {'req': request number, 'nt': rows, 'tok': the window's token ids (from
+    the token record written at launch, None when it does not pair), 'rows': {layer: (x uint16 [nt, H], ids [nt, k])}}.  A window
+    starts at its layer-0 record (the same rule as trace_reader.read_trace)."""
+    sys.path.insert(0, os.path.join(HERE, "..", "predictor"))
+    import trace_reader
+    wins, pending = [], []
+    for r in trace_reader.iter_records(path, want_x=True, hidden=H):
+        if r["kind"] == "tokens":
+            pending.append(r["tok"])
+            continue
+        if r["kind"] != "decode":
+            continue
+        if r["layer"] == 0:
+            if len(wins) >= max_windows:
+                break
+            toks = pending.pop(0) if pending else None
+            if toks is not None and len(toks) != r["n_tok"]:
+                toks = None
+            wins.append({"req": r["request"], "nt": r["n_tok"], "tok": toks, "rows": {}})
+        if wins:
+            wins[-1]["rows"][r["layer"]] = (r["x"], r["ids"])
+    return wins
+
+
+def decode_vs_prompt(trace: str, H_trace: int, replay: str, H_replay: int, max_windows: int = 64, out: str = None) -> dict:
+    """Pairs the accepted decode rows of a trace with the same text's prompt rows in a replay recording, and reports the cosine
+    per layer.  Mapping: align_requests (the same pairing as the fits) matches each decode request's window-start tokens to a replay
+    request and gives the replay position of each window's first row.  Row i of a window (i >= 1) is a draft: it is valid only if
+    every draft before it AND itself were accepted, i.e. its token id equals the committed text at position start + i (id equality,
+    no other test).  Row 0 is always committed.  Valid rows pair with the replay row at (request, start + i) of the same layer."""
+    recP = read_rtr2(replay, H_replay)
+    wins = read_decode_windows(trace, H_trace, max_windows)
+    seqP = request_seqs(recP)
+    by_req = defaultdict(list)
+    for w in wins:
+        by_req[w["req"]].append(w)
+    # the stream of every row token of a decode request, in order (drafts included): the replay's committed text matches its
+    # committed runs; w["s0"] is the stream index of the window's first row
+    seqD, starts = {}, {}
+    for rq, lst in by_req.items():
+        stream, s0s = {}, []
+        for w in lst:
+            s0s.append(len(stream))
+            if w["tok"] is not None:
+                for t in w["tok"]:
+                    stream[len(stream)] = int(t)
+            else:
+                stream = None
+                break
+        if stream is not None:
+            seqD[rq] = stream
+        starts[rq] = s0s
+    mm = align_requests(seqP, seqD) if seqD else {"map": {}, "pos": {}}
+    rows_by_layer = defaultdict(lambda: {"dec": [], "rep": [], "tok": []})
+    stats = {"windows": len(wins), "windows_mapped": 0, "rows_draft": 0, "rows_valid": 0, "rows_paired": 0, "token_mismatch": 0}
+    layers_rep = layers_of(recP)
+    keyP = {}
+    for l in layers_rep:
+        keyP[l] = recP[l]["req"] * KEY + recP[l]["pos"]
+    for rq, lst in by_req.items():
+        if rq not in mm["map"]:
+            continue
+        ra = mm["map"][rq]
+        posmap = mm["pos"][rq]                                 # stream index -> replay position (aligned committed runs)
+        committed = seqP[ra]                                   # replay position -> token id
+        for w, s0 in zip(lst, starts[rq]):
+            if s0 not in posmap:
+                continue
+            stats["windows_mapped"] += 1
+            start = posmap[s0]
+            for r_i in range(w["nt"]):
+                tok = int(w["tok"][r_i])
+                pos = start + r_i
+                if r_i >= 1:
+                    stats["rows_draft"] += 1
+                if committed.get(pos) != tok:                  # a rejected draft: this row and the rows after it are not valid
+                    break
+                stats["rows_valid"] += 1
+                key = ra * KEY + pos
+                for l, (x, _) in w["rows"].items():
+                    rows_by_layer[l]["dec"].append(x[r_i])
+                    rows_by_layer[l]["tok"].append(tok)
+                    rows_by_layer[l].setdefault("key", []).append(key)
+    res = {"trace": trace, "replay": replay, "stats": stats, "layers": {}}
+    for l, d in sorted(rows_by_layer.items()):
+        if l not in recP or not d.get("key"):
+            continue
+        keys = np.asarray(d["key"], np.int64)
+        kp = keyP[l]
+        order = np.argsort(kp, kind="stable")
+        pos = np.searchsorted(kp[order], keys)
+        found = (pos < len(kp)) & (kp[order][np.minimum(pos, len(kp) - 1)] == keys)
+        if not found.any():
+            continue
+        ridx = order[pos[found]]
+        rep_x = gather(recP, l, ridx, "x")
+        rep_tok = gather(recP, l, ridx, "tok")
+        dec_x = np.asarray(d["dec"])[found]
+        tok_arr = np.asarray(d["tok"])[found]
+        stats["rows_paired"] = max(stats["rows_paired"], int(found.sum()))   # rows, counted once across the layers
+        stats["token_mismatch"] += int(np.sum(rep_tok != tok_arr))
+        D, R = bf16_to_f32(dec_x), bf16_to_f32(rep_x)
+        cos = (D * R).sum(1) / (np.linalg.norm(D, axis=1) * np.linalg.norm(R, axis=1) + 1e-12)
+        res["layers"][int(l)] = {"rows": int(found.sum()), "cos_mean": float(cos.mean()), "cos_min": float(cos.min()),
+                                 "cos_p10": float(np.percentile(cos, 10))}
+    res["ok"] = stats["rows_paired"] > 0 and stats["token_mismatch"] == 0
+    print("decode windows %d (mapped to a replay request %d); draft rows %d, valid rows %d, paired %d; token id mismatches %d" % (
+        stats["windows"], stats["windows_mapped"], stats["rows_draft"], stats["rows_valid"], stats["rows_paired"],
+        stats["token_mismatch"]))
+    for l, v in sorted(res["layers"].items()):
+        print("  layer %2d: %5d rows, cosine mean %.4f  p10 %.4f  min %.4f" % (l, v["rows"], v["cos_mean"], v["cos_p10"], v["cos_min"]))
+    print("DECODE-VS-PROMPT", "PASS" if res["ok"] else "FAIL")
+    if out:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "w") as f:
+            json.dump(res, f, indent=1)
+    return res
+
+
+def cmd_decode_vs_prompt(args) -> int:
+    Ht, _ = resolve_width(args.trace, args.h, args.gguf)
+    Hr, _ = resolve_width(args.replay, args.h, args.gguf)
+    res = decode_vs_prompt(args.trace, Ht, args.replay, Hr, args.max_windows, args.out)
+    return 0 if res["ok"] else 1
+
+
 # ---------------------------------------------------------------- synthetic test
 def write_rtr2(path: str, seqs: list, layers: dict, H: int, k: int, req_ids: list, rng, decode_noise: bool = False):
     """Writes an RTR2 file: for each request (in the order given) a request record, then per layer a prefill record with every
@@ -557,6 +882,141 @@ def to_bf16(x: np.ndarray) -> np.ndarray:
     b = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
     b = b + 0x7FFF + ((b >> 16) & 1)
     return (b >> 16).astype(np.uint16)
+
+
+def write_decode_trace(path: str, req: int, seq: list, X: dict, k: int, H: int, rng, plan) -> int:
+    """An RTR2 trace of speculative decode windows over the committed text `seq` (token ids).  X[layer] is [T, H] float32: the
+    router input at each committed position (what the replay records as prompt rows).  plan: per window the number of accepted
+    drafts; a window is [committed row 0, accepted drafts..., one rejected draft (a wrong id), a random draft] and its rows carry
+    the committed input when valid and a random input after the rejection.  Returns the number of valid rows written."""
+    T, c, valid = len(seq), 0, 0
+    layers = sorted(X)
+    with open(path, "wb") as f:
+        f.write(b"RTR2")
+        f.write(struct.pack("<IHHI", req, MARK_REQUEST, 0, T))
+        for acc in plan:
+            if c + acc + 1 >= T:
+                break
+            toks = [seq[c]] + [seq[c + i] for i in range(1, acc + 1)] + [(seq[c + acc + 1] + 1) % 248320, 7]
+            nt = len(toks)
+            ids = rng.integers(0, 64, size=(nt, k)).astype(np.int16)
+            f.write(struct.pack("<IHBB", 0, MARK_TOKENS, nt, 0) + struct.pack("<%di" % nt, *toks))
+            xs = {}
+            for l in layers:
+                rows = np.zeros((nt, H), np.float32)
+                for r in range(nt):
+                    if r <= acc:
+                        rows[r] = X[l][c + r]
+                    else:
+                        rows[r] = rng.standard_normal(H)
+                xs[l] = rows
+            for l in layers:                                    # per token: u16[H] input then i16[k] ids (the engine's layout)
+                f.write(struct.pack("<IHBB", 1, l, nt, k))
+                xb = to_bf16(xs[l]).astype("<u2")
+                for r in range(nt):
+                    f.write(xb[r].tobytes())
+                    f.write(ids[r].astype("<i2").tobytes())
+            valid += acc + 1
+            c += acc + 1
+    return valid
+
+
+def selftest_items2(out: str) -> bool:
+    """Items 2: width inference, the pairs table, the GGUF model info, and the decode-vs-prompt check, on synthetic files."""
+    import types
+    os.makedirs(out, exist_ok=True)
+    rng = np.random.default_rng(99)
+    ok = True
+    # --- two recordings of the same prompts, widths 32 and 40; the donor copy is cut to 30 tokens per prompt
+    Ha, Hb, ka, kb = 32, 40, 2, 3
+    n_seq, T = 6, 40
+    seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
+    A = {l: rng.standard_normal((n_seq, T, Ha)).astype(np.float32) for l in range(3)}
+    B = {l: rng.standard_normal((n_seq, T, Hb)).astype(np.float32) for l in range(4)}
+    pa, pb, pc = (os.path.join(out, n) for n in ("st_host.rtr2", "st_donor.rtr2", "st_donor_cut.rtr2"))
+    write_rtr2(pa, seqs, A, Ha, ka, list(range(1, n_seq + 1)), rng)
+    write_rtr2(pb, seqs, B, Hb, kb, [100 + i for i in range(n_seq)], rng)
+    cut = 30
+    write_rtr2(pc, [s[:cut] for s in seqs], {l: v[:, :cut] for l, v in B.items()}, Hb, kb, [200 + i for i in range(n_seq)], rng)
+    w_ok = infer_width(pa) == Ha and infer_width(pb) == Hb
+    print("ITEM2 width inferred from the record chain: host %s (want %d), donor %s (want %d): %s" % (
+        infer_width(pa), Ha, infer_width(pb), Hb, w_ok))
+    ok &= w_ok
+    ns = types.SimpleNamespace(a=pa, a_h=None, a_gguf=None, b=pb, b_h=None, b_gguf=None, out=os.path.join(out, "st_pairs.json"))
+    ok &= cmd_pairs(ns) == 0
+    rep = json.load(open(ns.out))
+    ok &= rep["paired_rows"] == n_seq * T and rep["token_mismatches"] == 0
+    ns2 = types.SimpleNamespace(a=pa, a_h=None, a_gguf=None, b=pc, b_h=None, b_gguf=None, out=os.path.join(out, "st_pairs_cut.json"))
+    ok &= cmd_pairs(ns2) == 0
+    rep2 = json.load(open(ns2.out))
+    shares = [r["share_host"] for r in rep2["requests"]]
+    ok &= rep2["paired_rows"] == n_seq * cut and all(abs(s - cut / T) < 1e-9 for s in shares)
+    print("ITEM2 pairs: full donor paired %d of %d rows; cut donor paired %d (host share %.2f, want %.2f)" % (
+        rep["paired_rows"], n_seq * T, rep2["paired_rows"], shares[0], cut / T))
+    # --- the model info of a tiny GGUF (headers only): gating, norm, scale, the nextn layer not counted
+    g1 = os.path.join(out, "st_model_sig.gguf")
+    write_gguf(g1, {"general.architecture": ("s", "qx"), "qx.block_count": ("u", 5), "qx.nextn_predict_layers": ("u", 1),
+                    "qx.embedding_length": ("u", Hb), "qx.expert_count": ("u", 6), "qx.expert_used_count": ("u", 2),
+                    "qx.expert_gating_func": ("u", 2), "qx.expert_weights_norm": ("b", False),
+                    "qx.expert_weights_scale": ("f", 2.5)},
+               [("blk.0.ffn_gate_inp.weight", [Hb, 6]), ("blk.0.ffn_gate_shexp.weight", [Hb, 8])])
+    mi = model_info(g1)
+    ok1 = (mi["n_embd"] == Hb and mi["n_layer"] == 4 and mi["gating"] == "sigmoid" and mi["norm_w"] is False
+           and abs(mi["scale"] - 2.5) < 1e-6 and mi["shared_expert"] and not mi["expert_bias"] and mi["n_expert"] == 6)
+    g2 = os.path.join(out, "st_model_default.gguf")
+    write_gguf(g2, {"general.architecture": ("s", "qx"), "qx.block_count": ("u", 3), "qx.embedding_length": ("u", Ha),
+                    "qx.expert_count": ("u", 4)}, [("blk.0.ffn_gate_inp.weight", [Ha, 4])])
+    mi2 = model_info(g2)
+    ok2 = (mi2["gating"] == "softmax" and mi2["norm_w"] is True and mi2["scale"] == 1.0 and mi2["n_layer"] == 3
+           and mi2["source"]["expert_gating_func"] == "default" and not mi2["shared_expert"])
+    print("ITEM2 model_info (sigmoid, nextn, scale): %s; defaults when keys are absent: %s" % (ok1, ok2))
+    ok &= ok1 and ok2
+    # --- decode windows against the replay prompt rows of the same text
+    Hd = Hb
+    seq = seqs[0]
+    X = {l: rng.standard_normal((T, Hd)).astype(np.float32) for l in range(3)}
+    rp = os.path.join(out, "st_replay_prompt.rtr2")
+    write_rtr2(rp, [seq], {l: v[None] for l, v in X.items()}, Hd, kb, [1], rng)
+    dtr = os.path.join(out, "st_decode.rtr2")
+    plan = [2, 0, 3, 1, 2, 0, 1, 3, 2, 1, 0, 2, 3, 1, 2, 0, 1, 2, 3, 0, 2, 1, 1, 2, 0, 3, 2, 1, 0, 2]
+    want = write_decode_trace(dtr, 7, seq, X, kb, Hd, rng, plan)
+    res = decode_vs_prompt(dtr, Hd, rp, Hd, max_windows=64, out=os.path.join(out, "st_decode_vs_prompt.json"))
+    ok3 = (res["stats"]["rows_valid"] == want and res["stats"]["rows_paired"] == want and res["stats"]["token_mismatch"] == 0
+           and all(v["cos_min"] > 0.9999 for v in res["layers"].values()) and len(res["layers"]) == 3)
+    print("ITEM2 decode-vs-prompt: valid rows written %d, valid %d, paired %d, layers %d, min cosine %.6f: %s" % (
+        want, res["stats"]["rows_valid"], res["stats"]["rows_paired"], len(res["layers"]),
+        min(v["cos_min"] for v in res["layers"].values()), ok3))
+    ok &= ok3
+    print("ITEM2 SELFTEST", "PASS" if ok else "FAIL")
+    return ok
+
+
+def write_gguf(path: str, kv: dict, tensors: list) -> None:
+    """A tiny GGUF v3 header file (metadata and F32 tensor headers, zero data): kv values ('s' string, 'u' uint32, 'b' bool,
+    'f' float32), tensors (name, shape with the fastest dimension first)."""
+    def s(x):
+        b = x.encode()
+        return struct.pack("<Q", len(b)) + b
+    out = [b"GGUF", struct.pack("<IQQ", 3, len(tensors), len(kv))]
+    for key, (t, v) in kv.items():
+        out.append(s(key))
+        if t == "s":
+            out.append(struct.pack("<I", 8) + s(v))
+        elif t == "u":
+            out.append(struct.pack("<II", 4, v))
+        elif t == "b":
+            out.append(struct.pack("<I?", 7, v))
+        else:
+            out.append(struct.pack("<If", 6, v))
+    off = 0
+    for name, shape in tensors:
+        out.append(s(name) + struct.pack("<I", len(shape)) + b"".join(struct.pack("<Q", d) for d in shape)
+                   + struct.pack("<IQ", 0, off))
+        off += 4 * int(np.prod(shape))
+    head = b"".join(out)
+    pad = (-len(head)) % 32
+    with open(path, "wb") as f:
+        f.write(head + b"\0" * pad)
 
 
 def selftest(out: str) -> int:
@@ -598,17 +1058,37 @@ def selftest(out: str) -> int:
     print("SELFTEST top-%d pairs == planted: %s" % (len(planted), ok_pairs))
     print("SELFTEST planted fwd test R2: %s" % ["%.3f" % v for v in planted_r2])
     print("SELFTEST other pairs' fwd test R2 (max): %s" % ("%.3f" % max(other_r2) if other_r2 else "n/a"))
-    good = ok_pairs and min(planted_r2) > 0.95
+    good = ok_pairs and min(planted_r2) > 0.95 and selftest_items2(os.path.join(out, "items2"))
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "pairs":
+        ap = argparse.ArgumentParser(prog="align.py pairs", description=cmd_pairs.__doc__)
+        ap.add_argument("--a", required=True, help="host recording (RTR2)")
+        ap.add_argument("--a-h", type=int, default=None, help="host width (default: from --a-gguf, else inferred from the records)")
+        ap.add_argument("--a-gguf", default=None, help="glob of the host's GGUF files (its n_embd)")
+        ap.add_argument("--b", required=True, help="donor recording (RTR2)")
+        ap.add_argument("--b-h", type=int, default=None)
+        ap.add_argument("--b-gguf", default=None)
+        ap.add_argument("--out", default=None, help="optional JSON of the per-request table")
+        return cmd_pairs(ap.parse_args(argv[1:]))
+    if argv and argv[0] == "decode-vs-prompt":
+        ap = argparse.ArgumentParser(prog="align.py decode-vs-prompt", description=decode_vs_prompt.__doc__)
+        ap.add_argument("--trace", required=True, help="RTR2 trace with decode windows and token records (the generation)")
+        ap.add_argument("--replay", required=True, help="RTR2 prompt recording of the same text (record_pair.py replay)")
+        ap.add_argument("--h", type=int, default=None, help="width of both files (default: from --gguf, else inferred)")
+        ap.add_argument("--gguf", default=None)
+        ap.add_argument("--max-windows", type=int, default=64)
+        ap.add_argument("--out", default=None)
+        return cmd_decode_vs_prompt(ap.parse_args(argv[1:]))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--a", help="35B recording (RTR2)")
-    ap.add_argument("--a-h", type=int, default=2048, help="35B n_embd (2048)")
-    ap.add_argument("--b", help="QFN recording (RTR2)")
-    ap.add_argument("--b-h", type=int, default=2560, help="QFN n_embd (2560)")
+    ap.add_argument("--a", help="host recording (RTR2)")
+    ap.add_argument("--a-h", type=int, default=None, help="host width (default: GGUF, else inferred from the records)")
+    ap.add_argument("--b", help="donor recording (RTR2)")
+    ap.add_argument("--b-h", type=int, default=None, help="donor width (default: GGUF, else inferred from the records)")
     ap.add_argument("--out", default="/mnt/nvme/strata-data/qdh/align", help="output directory (report.json, maps/)")
     ap.add_argument("--top", type=int, default=0, help="refine the best donor partner of the first N host layers (0: every host layer)")
     ap.add_argument("--coarse-pca", type=int, default=128, help="PCA dims for the coarse scan")
@@ -619,8 +1099,10 @@ def main(argv=None) -> int:
     if args.selftest:
         return selftest(args.out)
     if not args.a or not args.b:
-        ap.error("--a and --b are required (or --selftest)")
-    run(args.a, args.a_h, args.b, args.b_h, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac)
+        ap.error("--a and --b are required (or --selftest, or the subcommands pairs / decode-vs-prompt)")
+    Ha, _ = resolve_width(args.a, args.a_h, None)
+    Hb, _ = resolve_width(args.b, args.b_h, None)
+    run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac)
     return 0
 
 
