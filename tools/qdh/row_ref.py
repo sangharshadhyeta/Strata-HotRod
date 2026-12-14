@@ -661,12 +661,12 @@ def selftest() -> None:
         wk = np.array([lg[1] for lg in Rk["log"]], dtype=np.float32)
         dpath = os.path.join(tmp, "dump.bin")
         write_dump_ref(dpath, H, 2, xs, rs, yk, pk, wk)
-        worst = check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)
+        worst = check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)["worst_rel"]
         assert worst < 1e-5, worst
         bad = yk.copy()
         bad[2, 3] += 0.5
         write_dump_ref(dpath, H, 2, xs, rs, bad, pk, wk)
-        assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True) > 1e-2
+        assert check_dump(dpath, os.path.join(tmp, "sd.txt"), quiet=True)["worst_rel"] > 1e-2
         print("ok  dump check: agreement %.1e; a corrupted y is reported" % worst)
 
         # (l) low-rank maps (fwd_U, fwd_V with fwd_rank 3): the same map as W = U V, so the result equals the dense brute force
@@ -735,15 +735,22 @@ def read_dump(path: str) -> dict:
     return out
 
 
-def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> float:
-    """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router; per row:
-    max |dy|, relative error (against max |y|), cosine, and whether the picks and weights agree.  Returns the worst relative error."""
+def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
+    """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router.  Per row:
+    max |dy|, relative error (max |dy| against max |y| of the engine's row), cosine, and whether the picks and weights agree.  Pooled
+    over all rows: the relative error of the whole block (||dy|| / ||y||) and the cosine of the flattened rows.  The engine's prompt
+    path runs the CPU expert on quantised activations and the device path on fp16 weights, so these are not expected to be exact:
+    the numbers are the report; a bar is set by the caller (--tol).  Returns {"worst_rel", "pooled_rel", "pooled_cos", "min_cos",
+    "picks_agree", "n"}."""
     D = read_dump(dump_path)
     sp = load_spec(spec_path)
     R = load_row(sp, D["H"])
     R["log"] = []
     y_ref = row_y(R, D["x"])
     worst = 0.0
+    cos_min = 1.0
+    picks_ok = 0
+    sq_err = sq_ref = sq_eng = dot = 0.0
     for t in range(D["n"]):
         yd, yr = D["y"][t].astype(np.float64), y_ref[t].astype(np.float64)
         dmax = float(np.max(np.abs(yr - yd)))
@@ -752,11 +759,21 @@ def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> float:
         pk, wt = R["log"][t]
         same = list(D["picks"][t]) == list(pk) and np.allclose(D["w"][t], wt, rtol=1e-4, atol=1e-7)
         worst = max(worst, rel)
+        cos_min = min(cos_min, cos)
+        picks_ok += int(same)
+        sq_err += float(np.sum((yr - yd) ** 2))
+        sq_ref += float(np.sum(yr ** 2))
+        sq_eng += float(np.sum(yd ** 2))
+        dot += float(np.dot(yr, yd))
         if not quiet:
             print("row %3d: max|dy| %.3e  rel %.3e  cos %.7f  picks %s %s" % (t, dmax, rel, cos, list(D["picks"][t]),
                                                                           "agree" if same else "DIFFER from %s" % list(pk)))
-    print("%d rows, worst relative error %.3e" % (D["n"], worst))
-    return worst
+    pooled_rel = (sq_err ** 0.5) / max(sq_eng ** 0.5, 1e-30)
+    pooled_cos = dot / max((sq_ref ** 0.5) * (sq_eng ** 0.5), 1e-30)
+    print("%d rows: per-row rel worst %.3e, cos min %.7f; pooled rel %.3e, pooled cos %.7f; picks agree %d of %d"
+          % (D["n"], worst, cos_min, pooled_rel, pooled_cos, picks_ok, D["n"]))
+    return {"worst_rel": worst, "pooled_rel": pooled_rel, "pooled_cos": pooled_cos, "min_cos": cos_min, "picks_agree": picks_ok,
+            "n": D["n"]}
 
 
 def main() -> int:
@@ -764,9 +781,17 @@ def main() -> int:
         cp = argparse.ArgumentParser(prog="row_ref.py check", description="compare an engine dump (STRATA_QDH_ROW_DUMP) with this reference")
         cp.add_argument("--dump", required=True, help="the dump file (<path> for the prompt, <path>.decode for the decode path)")
         cp.add_argument("--spec", required=True, help="the spec the engine ran")
-        cp.add_argument("--quiet", action="store_true")
+        cp.add_argument("--quiet", action="store_true", help="no per-row lines, only the summary")
+        cp.add_argument("--tol", type=float, default=None,
+                        help="a bar on the worst per-row relative error: exit 1 when it is above this. Default: report only, exit 0")
         ca = cp.parse_args(sys.argv[2:])
-        return 0 if check_dump(ca.dump, ca.spec, ca.quiet) < 1e-3 else 1
+        res = check_dump(ca.dump, ca.spec, ca.quiet)
+        if ca.tol is None:
+            return 0
+        verdict = res["worst_rel"] <= ca.tol
+        print("%s: worst per-row relative error %.3e %s the bar %.3e" % ("PASS" if verdict else "FAIL", res["worst_rel"],
+                                                                      "within" if verdict else "above", ca.tol))
+        return 0 if verdict else 1
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec", nargs="?")
     ap.add_argument("--x", help=".npy host MoE input rows [n, H] (or [H])")
