@@ -190,7 +190,11 @@ Decisions taken by the lead (reasons):
 2. Opening the closed geometry table is a separate engine task under its own lead (worktrees `Strata-geo-*`, branches
    `geo-*` off qwen4-load). This stage only notes where it meets the table (family-difference list above).
 3. Merges to take: `qdh-controller` 3b760898b (DESIGN-living-model.md router sections) with the next docs merge,
-   unchanged; `la-loss-fix-living` (87672ab73) only after its own 8095 test is reported passed.
+   unchanged. `la-loss-fix-living` is NOT merged, now or later (owner, 15 Dec: the look-ahead learner's loss stays as
+   it is in every branch).
+5. The 35B's live learned folder was restored by the main session at 09:11 15 Dec to the lead's 22:38 snapshot
+   (seven files, hashes verified; pre-restore state kept in /mnt/nvme/strata-data/qdh/learned-before-restore-dec15).
+   The gate scripts must leave it unchanged (begin/end hash check per script).
 4. **Learned state:** every test from now on runs from a COPIED learned folder (the gate scripts are being changed so
    each arm points `--expert-profile`/`--expert-profile-save` at a copy under the test's own output dir, verified from
    the generated config before the arm runs). Tests that ran on the real folder before this rule: row_gate run 1
