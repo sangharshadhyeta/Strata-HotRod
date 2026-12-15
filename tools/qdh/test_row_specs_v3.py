@@ -37,7 +37,7 @@ class TestV2Compatibility(unittest.TestCase):
         self.assertEqual(rows[0]["donor_top_n"], "4")
         self.assertEqual(rows[0]["donor_resident"], "32")
         self.assertNotIn("pick", rows[0])
-        self.assertNotIn("pool_cache", rows[0])
+        self.assertNotIn("pool_ram_mib", rows[0])
 
     def test_v2_fixed_is_one_row(self):
         rows = rs.parse_spec_v3(V2_FIXED)
@@ -69,7 +69,7 @@ class TestPoolWriter(unittest.TestCase):
         for r in self.rows:
             self.assertEqual(r["pick"], "router")
             self.assertEqual(r["topk"], "1")
-            self.assertEqual(r["pool_cache"], "64")
+            self.assertEqual(r["pool_ram_mib"], "512")
             self.assertEqual(r["weight"], "0.1")
             self.assertNotIn("scale", r)     # unit weights by default
             self.assertNotIn("min_prob", r)  # never skipped by default
@@ -83,10 +83,10 @@ class TestPoolWriter(unittest.TestCase):
         self.assertEqual(rs.POOL_PAIRS[4], (14, 22, "a14_b22"))
 
     def test_options_reach_every_row(self):
-        text = rs.pool_spec_v3("t", weight=0.25, topk=2, pool_cache=32, min_prob=0.4, scale=True)
+        text = rs.pool_spec_v3("t", weight=0.25, topk=2, pool_ram_mib=256, min_prob=0.4, scale=True)
         for r in rs.parse_spec_v3(text):
-            self.assertEqual((r["weight"], r["topk"], r["pool_cache"], r["min_prob"], r["scale"]),
-                             ("0.25", "2", "32", "0.4", "router"))
+            self.assertEqual((r["weight"], r["topk"], r["pool_ram_mib"], r["min_prob"], r["scale"]),
+                             ("0.25", "2", "256", "0.4", "router"))
 
     def test_round_trip(self):
         again = rs.parse_spec_v3(rs.dump_rows_v3(self.rows))
@@ -145,8 +145,11 @@ class TestErrors(unittest.TestCase):
     def test_min_prob_out_of_range(self):
         self.assertRefused(self.base_pool_block(["min_prob 1.5"]), "min_prob")
 
-    def test_pool_cache_zero(self):
-        self.assertRefused(self.base_pool_block(["pool_cache 0"]), "pool_cache")
+    def test_pool_ram_mib_zero(self):
+        self.assertRefused(self.base_pool_block(["pool_ram_mib 0"]), "pool_ram_mib")
+
+    def test_pool_cache_is_gone(self):
+        self.assertRefused(self.base_pool_block(["pool_cache 64"]), "unknown spec key")
 
     def test_scale_with_another_word(self):
         self.assertRefused(self.base_pool_block(["scale unit"]), "scale takes")

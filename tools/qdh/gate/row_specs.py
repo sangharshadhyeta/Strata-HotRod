@@ -133,25 +133,25 @@ def pack_check(pack, native, label):
 
 # ---- v3: several rows, and the donor pool (`pick router`) ---------------------------------------------------------------------------------
 # The engine's spec v3 (src/qdh/row.cpp load_spec_rows): a file with no `row` line is one v2 row; blocks separated by a line `row` are
-# the rows of a v3 spec.  A pool row (`pick router`) takes topk, pool_cache, min_prob and scale instead of the v2 router keys.
+# the rows of a v3 spec.  A pool row (`pick router`) takes topk, pool_ram_mib, min_prob and scale instead of the v2 router keys.
 
 # the five host layers with a fitted map (align1/report.json, the best fit per host layer: fwd test_r2 .49, .35, .29, .25, .23).
 # (host layer, donor layer, map tag).  The brief's a04_b04 / a14_b14 do not exist: host 4 is fitted to donor 5, host 14 to donor 22.
 POOL_PAIRS = [(0, 0, "a00_b00"), (1, 1, "a01_b01"), (2, 2, "a02_b02"), (4, 5, "a04_b05"), (14, 22, "a14_b22")]
-POOL_KEYS = ("topk", "pool_cache", "min_prob", "scale")
+POOL_KEYS = ("topk", "pool_ram_mib", "min_prob", "scale")
 V2_ROUTER_KEYS = ("donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
 V3_KEYS = ("host_layer", "donor_layer", "weight", "donor_pack", "donor_shard_dir", "donor_native", "dump_rows",
            "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank", "fwd_in_mean", "fwd_out_mean",
-           "bwd_in_mean", "bwd_out_mean", "donor_n_embd", "donor_n_ff", "donor_n_expert", "pick", "topk", "pool_cache",
+           "bwd_in_mean", "bwd_out_mean", "donor_n_embd", "donor_n_ff", "donor_n_expert", "pick", "topk", "pool_ram_mib",
            "min_prob", "scale", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
            "donor_profile")
 REQUIRED = ("host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
 
 
-def pool_block(host_layer, donor_layer, maps, donor_pack, donor_gguf, native, weight, topk, pool_cache, min_prob, scale):
+def pool_block(host_layer, donor_layer, maps, donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale):
     """One pool row's lines (a block of a v3 spec, no `row` line in it).  scale True: the router's softmax weights; False: unit weights."""
     lines = ["host_layer %d" % host_layer, "donor_layer %d" % donor_layer, "pick router", "topk %d" % topk,
-             "pool_cache %d" % pool_cache]
+             "pool_ram_mib %d" % pool_ram_mib]
     if min_prob:
         lines.append("min_prob %s" % min_prob)
     if scale:
@@ -171,7 +171,7 @@ def pool_maps(tag):
     return {k: f(k) for k in ("fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")}
 
 
-def pool_spec_v3(title, weight=0.1, topk=1, pool_cache=64, min_prob=0.0, scale=False, pairs=None, donor_pack=DONOR_PACK,
+def pool_spec_v3(title, weight=0.1, topk=1, pool_ram_mib=512, min_prob=0.0, scale=False, pairs=None, donor_pack=DONOR_PACK,
                  donor_gguf=DONOR_GGUF, native=DONOR_NATIVE):
     """A v3 spec text: one `pick router` row per (host layer, donor layer, map tag) in `pairs` (default: the five fitted pairs), the rows
     separated by a line `row`.  Returns the text (nothing is written, no map is read)."""
@@ -180,7 +180,7 @@ def pool_spec_v3(title, weight=0.1, topk=1, pool_cache=64, min_prob=0.0, scale=F
     for i, (h, d, tag) in enumerate(pairs):
         if i > 0:
             out.append("row")
-        out += pool_block(h, d, pool_maps(tag), donor_pack, donor_gguf, native, weight, topk, pool_cache, min_prob, scale)
+        out += pool_block(h, d, pool_maps(tag), donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale)
     return "\n".join(out) + "\n"
 
 
@@ -221,9 +221,9 @@ def parse_spec_v3(text):
             topk = int(kv.get("topk", "1"))
             if topk < 1:
                 raise ValueError("topk must be at least 1")
-            pc = int(kv.get("pool_cache", "64"))
-            if pc < 1:
-                raise ValueError("pool_cache must be at least 1")
+            pm = int(kv.get("pool_ram_mib", "512"))
+            if pm < 1:
+                raise ValueError("pool_ram_mib must be at least 1")
             mp = float(kv.get("min_prob", "0"))
             if not 0.0 <= mp <= 1.0:
                 raise ValueError("min_prob must be a number in [0, 1]")
@@ -259,12 +259,12 @@ def main():
     ap.add_argument("--pool-v3", metavar="PATH", help="write the v3 donor-pool spec (the five fitted pairs, pick router) to PATH and exit")
     ap.add_argument("--weight", default="0.1")
     ap.add_argument("--topk", type=int, default=1)
-    ap.add_argument("--pool-cache", type=int, default=64)
+    ap.add_argument("--pool-ram-mib", type=int, default=512, help="the RAM tier's budget (MiB) of the pool rows")
     ap.add_argument("--min-prob", type=float, default=0.0)
     ap.add_argument("--scale", action="store_true", help="softmax weights (scale router) instead of unit weights")
     a = ap.parse_args()
     if a.pool_v3:
-        text = pool_spec_v3("donor pool: five fitted pairs", weight=a.weight, topk=a.topk, pool_cache=a.pool_cache,
+        text = pool_spec_v3("donor pool: five fitted pairs", weight=a.weight, topk=a.topk, pool_ram_mib=a.pool_ram_mib,
                             min_prob=a.min_prob, scale=a.scale)
         with open(a.pool_v3, "w") as f:
             f.write(text)
