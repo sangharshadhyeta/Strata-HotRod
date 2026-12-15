@@ -24,7 +24,8 @@
 
 namespace strata::core::subfit_learn {
 
-constexpr int kExperts = 512;                 ///< experts per layer (the LUT's side)
+constexpr int kMaxExperts = 512;              ///< the most experts per layer any route config takes (RouteCfg::ne); the keys pack e and s in 10 bits
+constexpr int kLegacyExperts = 512;          ///< the experts implied by the format-1 files (written by 512-expert models only)
 constexpr int kDefaultRank = 16;              ///< STRATA_SUBFIT_RANK default
 constexpr int kDefaultPairs = 256;            ///< STRATA_SUBFIT_PAIRS default: pair groups (0.5 MB of statistics each on a 31 GB box)
 constexpr int kDefaultExperts = 256;          ///< (layer, expert) groups kept (the ladder's middle level; least recently sampled evicted)
@@ -32,12 +33,17 @@ constexpr int kDefaultExperts = 256;          ///< (layer, expert) groups kept (
 /// like a pair with kAny in place of s (expert level) or of both e and s (layer level).  At apply time a substituted slot uses the
 /// most specific FITTED level: the pair's slot, else its (layer, e) slot, else its layer's slot, else none.
 constexpr int kAny = 1023;
-/// The one device table for the three levels: the pair LUT [L][512][512], then the expert slots [L][512], then the layer slots [L].
-inline size_t table_size(int n_layers) { return (size_t) n_layers * 512 * 512 + (size_t) n_layers * 512 + (size_t) n_layers; }
-inline size_t table_index(int n_layers, int layer, int e, int s) {
-    if (e == kAny) return (size_t) n_layers * 512 * 512 + (size_t) n_layers * 512 + (size_t) layer;
-    if (s == kAny) return (size_t) n_layers * 512 * 512 + (size_t) layer * 512 + (size_t) e;
-    return ((size_t) layer * 512 + (size_t) e) * 512 + (size_t) s;
+/// The one device table for the three levels: the pair LUT [L][ne][ne], then the expert slots [L][ne], then the layer slots [L]
+/// (ne = the model's routed experts per layer, the runtime count: the pair stride is ne, not a fixed 512).
+inline size_t table_size(int n_layers, int experts) {
+    const size_t L = (size_t) n_layers, ne = (size_t) experts;
+    return L * ne * ne + L * ne + L;
+}
+inline size_t table_index(int n_layers, int experts, int layer, int e, int s) {
+    const size_t L = (size_t) n_layers, ne = (size_t) experts;
+    if (e == kAny) return L * ne * ne + L * ne + (size_t) layer;
+    if (s == kAny) return L * ne * ne + (size_t) layer * ne + (size_t) e;
+    return ((size_t) layer * ne + (size_t) e) * ne + (size_t) s;
 }
 inline int level_of(int e, int s) { return e == kAny ? 2 : s == kAny ? 1 : 0; }
 constexpr int kMaxFitted = 512;               ///< fitted pairs in the device table (the LUT's slots)
@@ -74,7 +80,8 @@ bool ridge_solve(const double* ZtZ, const float* ZtYe, const float* ZtYs, double
 
 /// The learner's configuration (one per process; the tests use small n).
 struct Config {
-    int n = 2560;                   ///< the MoE input and output width
+    int experts = 0;                ///< routed experts per layer (the model's runtime count, 1..kMaxExperts; the constructor refuses others)
+    int n = 0;                      ///< the MoE input and output width (1 or more; the constructor refuses 0: no Qwen3.8 default)
     int rank = kDefaultRank;        ///< r
     int max_pairs = kDefaultPairs;  ///< pair groups with statistics (least recently sampled evicted)
     int max_experts = kDefaultExperts;   ///< (layer, expert) groups with statistics (least recently sampled evicted); layers: all
@@ -84,7 +91,7 @@ struct Config {
     int pair_min_seen = 1;          ///< STRATA_SUBFIT_PAIR_MIN_SEEN: a pair gets a group only after this many sightings (the slots go to pairs that recur)
     int max_fitted = kMaxFitted;    ///< pairs with a device slot (the device table's rows)
     uint64_t seed = 1;              ///< the feature seed (the layer index is mixed in)
-    int n_layers = 48;
+    int n_layers = 0;               ///< layers of the model (1 or more; the constructor refuses 0)
 };
 
 /// One device slot change for the upload (between windows): the pair's scalar and its fp16 B (N x r), or the slot freed.
@@ -106,10 +113,10 @@ struct Changes {
 };
 
 /// The host side of the device upload (CPU only; the verifier copies the writes between windows).  It keeps the mirror of the LUT
-/// (n_layers x 512 x 512, -1 none) and the fitted count per layer (the apply kernel's launch check), and turns each Changes into the
+/// (n_layers x experts x experts, -1 none) and the fitted count per layer (the apply kernel's launch check), and turns each Changes into the
 /// writes.  A fresh packer matches a device table filled with -1.
 struct LutWrite {
-    size_t index;    ///< (layer * 512 + e) * 512 + s
+    size_t index;    ///< (layer * experts + e) * experts + s (the pair part; see table_index)
     int16_t value;   ///< slot, or -1
 };
 struct SlotWrite {
@@ -121,17 +128,17 @@ struct SlotWrite {
 };
 class UploadPacker {
 public:
-    explicit UploadPacker(int n_layers);
+    UploadPacker(int n_layers, int experts);
     /// The writes of one Changes (LUT entries in order, then the slots); the mirror and the fitted counts are updated.  Entries out of
     /// range are dropped (none come from the learner).
     void pack(const Changes& ch, std::vector<LutWrite>& lut_out, std::vector<SlotWrite>& slot_out);
     const std::vector<int16_t>& lut() const { return lut_; }
     const std::vector<int32_t>& fit_n() const { return fit_n_; }
-    static size_t lut_index(int layer, int e, int s) { return ((size_t) layer * kExperts + (size_t) e) * kExperts + (size_t) s; }
-    size_t index(int layer, int e, int s) const { return table_index(n_layers_, layer, e, s); }
+    size_t index(int layer, int e, int s) const { return table_index(n_layers_, experts_, layer, e, s); }
 
 private:
     int n_layers_;
+    int experts_;
     std::vector<int16_t> lut_;
     std::vector<int32_t> fit_n_;
 };

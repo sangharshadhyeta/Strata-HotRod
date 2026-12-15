@@ -21,7 +21,6 @@ constexpr double kShrinkK = 16.0;   // the prior's pseudo-samples at n = 0
 constexpr double kDecay = 0.98;     // every sum decays by this per sample
 constexpr int kPerLayer = 4096;     // pairs kept per layer (least recently used goes)
 constexpr uint32_t kMagic = 0x4C535453u;   // "STSL"
-constexpr int kExperts = 512;
 
 struct Pair {
     double num = 0.0, den = 0.0, ee = 0.0;
@@ -86,15 +85,16 @@ inline Est estimate(const Pair& p, const Sums* expert, const Sums* layer) {
     return r;
 }
 
-// The groups from the pairs: each pair's sums go to its (layer, e) group and its layer.  Replaces the groups.
+// The groups from the pairs: each pair's sums go to its (layer, e) group and its layer.  Replaces the groups.  experts: the model's
+// routed experts per layer (a pair with e >= experts is skipped).
 template <class Map>
-inline void rebuild_groups(const Map& pairs, std::vector<Sums>& layer_g, std::unordered_map<uint64_t, Sums>& exp_g) {
+inline void rebuild_groups(const Map& pairs, std::vector<Sums>& layer_g, std::unordered_map<uint64_t, Sums>& exp_g, int64_t experts) {
     for (auto& g : layer_g) g = Sums{};
     exp_g.clear();
     const int64_t nl = (int64_t) layer_g.size();
     for (const auto& kv : pairs) {
         const int64_t l = (int64_t) (kv.first >> 40), e = (int64_t) ((kv.first >> 20) & 0xFFFFFu);
-        if (l < 0 || l >= nl || e >= kExperts) continue;
+        if (l < 0 || l >= nl || e >= experts) continue;
         const Pair& p = kv.second;
         Sums add;
         add.num = p.num;
@@ -113,15 +113,16 @@ inline void rebuild_groups(const Map& pairs, std::vector<Sums>& layer_g, std::un
 }
 
 // The balance's state step for every layer (one round).  best[i]: the best err of expert i's ready pairs (< 0: none ready);
-// use[i]: the table's use factor; miss_dec[i]: the decayed demand misses.  Layers with fewer than 10 ranked experts make no
-// decision.  Value = use x best err; cost = its misses + 1.  Top decile desires +1, bottom decile -1; a state moves one step a
-// round, and leaves +1 / -1 for 0 only after 2 rounds on the other side.  Experts outside the ranking keep their state.
+// use[i]: the table's use factor; miss_dec[i]: the decayed demand misses; i = layer * experts + expert.  Layers with fewer than 10
+// ranked experts make no decision (a decile floor, not the router's k).  Value = use x best err; cost = its misses + 1.  Top decile
+// desires +1, bottom decile -1; a state moves one step a round, and leaves +1 / -1 for 0 only after 2 rounds on the other side.
+// Experts outside the ranking keep their state.
 inline void balance_step(std::vector<int8_t>& state, std::vector<uint8_t>& opp, const std::vector<double>& best,
-                         const std::vector<float>& use, const std::vector<float>& miss_dec, int64_t layers) {
+                         const std::vector<float>& use, const std::vector<float>& miss_dec, int64_t layers, int64_t experts) {
     for (int64_t l = 0; l < layers; ++l) {
         std::vector<std::pair<double, int>> rk;
-        for (int e = 0; e < kExperts; ++e) {
-            const int64_t i = l * kExperts + e;
+        for (int e = 0; e < experts; ++e) {
+            const int64_t i = l * experts + e;
             if (best[(size_t) i] < 0.0 || !(use[(size_t) i] > 0.0f)) continue;
             const double value = (double) use[(size_t) i] * best[(size_t) i];
             rk.emplace_back(value / ((double) miss_dec[(size_t) i] + 1.0), e);
@@ -133,7 +134,7 @@ inline void balance_step(std::vector<int8_t>& state, std::vector<uint8_t>& opp, 
         const size_t k = std::max<size_t>(1, rk.size() / 10);
         for (size_t pos = 0; pos < rk.size(); ++pos) {
             const int d = pos < k ? 1 : pos + k >= rk.size() ? -1 : 0;
-            const size_t i = (size_t) l * kExperts + (size_t) rk[pos].second;
+            const size_t i = (size_t) (l * experts + rk[pos].second);
             int8_t& s = state[i];
             uint8_t& op = opp[i];
             if (d == 0 || d == s) op = 0;
@@ -149,13 +150,13 @@ struct Loaded {
 };
 
 // The saved pairs: "STSL", layers, experts, count (u32 each), then per pair key (u64), num, den, ee (f64), n (u32), c (f32).
-// False when the header is not this model's (layers, 512 experts).  A record that does not fit the bytes, or whose ids or c
-// are out of range, is skipped (a short file stops at its last whole record).
-inline bool parse_table(const uint8_t* d, size_t size, int64_t layers, std::vector<Loaded>& out) {
+// False when the header is not this model's (layers, experts): a file of another expert count is refused, never reindexed.  A record
+// that does not fit the bytes, or whose ids or c are out of range, is skipped (a short file stops at its last whole record).
+inline bool parse_table(const uint8_t* d, size_t size, int64_t layers, int64_t experts, std::vector<Loaded>& out) {
     if (size < 16) return false;
     uint32_t hd[4] = {0, 0, 0, 0};
     std::memcpy(hd, d, sizeof hd);
-    if (hd[0] != kMagic || (int64_t) hd[1] != layers || hd[2] != (uint32_t) kExperts) return false;
+    if (hd[0] != kMagic || (int64_t) hd[1] != layers || (int64_t) hd[2] != experts) return false;
     size_t pos = 16;
     for (uint32_t i = 0; i < hd[3]; ++i) {
         if (size - pos < 40) break;
@@ -170,7 +171,7 @@ inline bool parse_table(const uint8_t* d, size_t size, int64_t layers, std::vect
         pos += 40;
         L.p.n = (int) n;
         const int64_t l = (int64_t) (L.key >> 40), e = (int64_t) ((L.key >> 20) & 0xFFFFFu), s = (int64_t) (L.key & 0xFFFFFu);
-        if (l >= layers || e >= kExperts || s >= kExperts || !std::isfinite(L.p.c)) continue;
+        if (l >= layers || e >= experts || s >= experts || !std::isfinite(L.p.c)) continue;
         out.push_back(L);
     }
     return true;

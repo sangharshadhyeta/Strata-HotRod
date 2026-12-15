@@ -23,6 +23,11 @@
 
 namespace strata::kernels {
 
+/// True when qsa_select.cu is compiled for this indexer shape (key width, query heads, pooling block).
+bool qsa_select_shape_supported(int64_t idx_key_dim, int64_t idx_q_heads, int64_t idx_block);
+/// True when native_qsa_score.cu is compiled for this indexer shape (the same three fields as qsa_select).
+bool native_qsa_score_shape_supported(int64_t idx_key_dim, int64_t idx_q_heads, int64_t idx_block);
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
 struct QsaScoreRows {

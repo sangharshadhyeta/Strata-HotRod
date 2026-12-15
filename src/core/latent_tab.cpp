@@ -36,7 +36,7 @@ bool latent_dense_identify(uint64_t file_bytes, int64_t n_layers, int64_t n_embd
         const uint64_t per = (uint64_t) n_layers * group_layer_bytes(n_embd, latent, cand == 4 ? 18 : 34);
         if (per == 0 || file_bytes % per != 0) continue;
         const uint64_t n = file_bytes / per;
-        if (n < 1 || n > 64) continue;
+        if (n < 1 || n > kLatentMaxGroups) continue;
         ++found;
         f = cand;
         g = (int) n;

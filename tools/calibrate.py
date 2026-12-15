@@ -39,7 +39,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
 MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
-SWEEP_ROUNDS = 3                   # the prompt chunks' paired rounds (measure_pipe)
+SWEEP_ROUNDS = 3                   # the prompt chunks' paired rounds (measure_pipe), and the placement sweep's rounds (sweep)
+# the placement stage (cfg "placement_sweep": true): the expert pool's PCIe share, per request (the tune key pcie_frac)
+PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)   # 1.0: every miss over PCIe, the CPU pool gets no expert
+PLACEMENT_MAX_SECONDS = 45 * 60    # the placement stage's cap: checked before each worker candidate and before the PCIe confirm pass
+# the placement engines learn nothing and save nothing: the online tuner and the residency profile would drift during the
+# sweep, and both write their state at QUIT (generate.cpp: online-tune.txt, profile-learned.bin)
+PLACEMENT_ENV = {"STRATA_ONLINE_TUNE": "0", "STRATA_LEARN_PROFILE": "0"}
 # the adaptive tier's candidates (every, swaps, decay) against the engine's own (None): swapping more and remembering
 # longer, the rest of the set as the engine has it
 # HIP: the shared-expert stream fork, off (the HIP default) against on; an engine environment variable, not an argument
@@ -195,7 +201,19 @@ def run(cfg: dict, say=print, start_engine=None) -> dict:
     ids_list = [chat_ids(tok, p) for p in PROMPTS]
     hip = cfg.get("backend") == "hip"
     features = () if hip else ("STRATA_LA_LEARN",)     # the learners train in the same run (CUDA; the HIP engines have none)
-    return measure(engine_args(cfg), ids_list, start_engine, say, doc_prompt(tok), hip=hip, features=features)
+    res = measure(engine_args(cfg), ids_list, start_engine, say, doc_prompt(tok), hip=hip, features=features)
+    if cfg.get("placement_sweep", False):              # opt-in: the second stage, after the burst, on the settings it chose
+        try:
+            extra = placement_stage(engine_args(cfg), res["settings"], ids_list, start_engine, say, res["report"])
+        except Exception as exc:  # noqa: BLE001 - the burst's result stands whatever the second stage does
+            why = str(exc).strip().splitlines()[0][:300] if str(exc).strip() else type(exc).__name__
+            res["report"]["placement_error"] = why
+            say(f"  Warning: the placement stage failed ({why}); the burst's settings are kept")
+        else:
+            res["settings"].update(extra)
+            if extra:                                   # the burst's baseline ran under the old PCIe share / worker count: not the tuned rate
+                res["report"].pop("tok_s", None)
+    return res
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -352,13 +370,150 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, long_prompt
 
 
 
-def restart(start_engine, args, what, say, report):
+# ---- the placement stage (cfg "placement_sweep": true; off by default; upstream's machine-placement measurements) -------------------------------
+def sweep(s, values: list, base_tune: dict, key: str, label: str, say) -> dict:
+    """Every value SWEEP_ROUNDS times on one running engine: one round visits all of them, the next in reverse order, so the
+    drift of an engine start lands on every value the same number of times (upstream #1332: one rate per value cannot
+    order neighbours inside each other's noise).  The caller takes the winner from the medians."""
+    out = {v: [] for v in values}
+    for r in range(SWEEP_ROUNDS):
+        for v in (values if r % 2 == 0 else values[::-1]):
+            out[v].append(s.rate({**base_tune, key: v}))
+        say(f"    round {r + 1}/{SWEEP_ROUNDS} {label}: " + "  ".join(f"{v:g} {out[v][-1]:.1f}" for v in values))
+    med = {v: statistics.median(out[v]) for v in values}
+    say(f"    {label}, median of {SWEEP_ROUNDS}: " + ", ".join(f"{v:g}: {med[v]:.1f}" for v in values) +
+        f" -> best {max(med, key=lambda k: med[k]):g}")
+    return out
+
+
+def worker_candidates(default: int, extra=()) -> list[int]:
+    """The engine's own CPU worker count, and fewer: two thirds, a half and a quarter (at least 2), plus `extra`
+    (the P-cores minus one on a hybrid CPU, one socket's cores minus one on a 2-socket PC), without repeats.  Upstream
+    bench #780 #815 #707 #674: 4 beat 15 by 28.7% on 8P + 16E; 17-18 beat 35 by ~20% on 2-socket Xeons."""
+    c = [default]
+    for w in (round(default * 2 / 3), round(default / 2), round(default / 4), *extra):
+        if 2 <= w < default and w not in c:
+            c.append(w)
+    return c
+
+
+def host_worker_extras() -> list[int]:
+    """P-cores - 1 (hybrid CPU) and one socket's cores - 1 (several sockets) of this PC, from setup's own topology helpers
+    (cpu_cores, cpu_sockets; setup.py sits beside this file).  Not importable: no extra candidates."""
+    try:
+        import setup
+        out = []
+        cores, sockets = setup.cpu_cores(), setup.cpu_sockets()
+        if cores:
+            out.append(cores[0] - 1)
+        if sockets and sockets[0] >= 2:
+            out.append(sockets[1] - 1)
+        return out
+    except Exception:  # noqa: BLE001 - the probe is an extra, never a reason to fail the calibration
+        return []
+
+
+def measure_candidate(start_engine, args, what, say, report, by: dict, key, ids_list):
+    """One restart-and-measure candidate: a start that fails, or an engine that exits mid-measurement, is that candidate
+    losing (#1337 rule, as `measure_candidate` in upstream): report["failed_starts"] gets its reason.  A measured start
+    appends one rate to `by[key]` (the caller starts it once per round, so each round is a fresh engine, the drift of a
+    start lands on every candidate).  The other candidates and every earlier result survive."""
+    e = restart(start_engine, args, what, say, report, env=PLACEMENT_ENV)
+    if e is None:
+        return
+    try:
+        s = Session(e, ids_list)
+        s.warm_up(1)
+        by.setdefault(key, []).append(s.rate())
+        say(f"    {what}: {by[key][-1]:.1f} tok/s")
+    except Exception as exc:  # noqa: BLE001 - the engine died mid-measurement: this candidate loses
+        why = str(exc).strip().splitlines()[0][:300] if str(exc).strip() else type(exc).__name__
+        say(f"    the engine died while measuring {what}: {why} - this candidate is dropped, the earlier results are kept")
+        report.setdefault("failed_starts", {})[what] = why
+    finally:
+        close(e)
+
+
+def placement_stage(base_args: list[str], settings: dict, ids_list, start_engine, say=print, report: dict | None = None) -> dict:
+    """Upstream's placement measurements, after the burst (`settings` are its choices, applied first).  One engine start:
+    the PCIe share over PCIE_FRACS plus the engine's own, SWEEP_ROUNDS rounds, then the best against the engine's own
+    value in interleaved rounds; a value is kept only when it beats the default by more than MIN_GAIN (`pick`).  Then the
+    CPU worker count, one engine restart per candidate, with the PCIe share chosen above.  Results go into `report`
+    ("pcie_sweep", "confirm", "workers", "placement_default"); returns the settings to apply (`--pcie-frac`, `--pool-workers`).
+    Every engine here starts with PLACEMENT_ENV (no tuner, no profile learning); the stage stops at PLACEMENT_MAX_SECONDS
+    (report["placement_timed_out"]); a worker count is judged on the medians of SWEEP_ROUNDS fresh starts."""
+    report = {} if report is None else report
+    out: dict = {}
+    t0 = time.monotonic()
+
+    def expired() -> bool:
+        """The stage's time cap, checked before each worker candidate and before the PCIe confirm pass: what was decided
+        so far is kept, and report["placement_timed_out"] says the rest was not measured."""
+        if time.monotonic() - t0 < PLACEMENT_MAX_SECONDS:
+            return False
+        report["placement_timed_out"] = True
+        say(f"  The placement stage passed its {PLACEMENT_MAX_SECONDS // 60}-minute cap: what it decided is kept")
+        return True
+
+    say("  Measuring the PCIe share of the expert pool (restarts the engine) ...")
+    eng = restart(start_engine, apply(base_args, settings), "the placement engine", say, report, env=PLACEMENT_ENV)
+    if eng is None:
+        return out
+    try:
+        info = dict(getattr(eng, "info", {}) or {})
+        if info.get("pcie_frac") is None or info.get("pool_workers") is None:
+            say("  The engine reports no pcie_frac or pool_workers: the placement stage is skipped (no guessed defaults)")
+            report["placement_skipped"] = "the engine reports no pcie_frac or pool_workers"
+            return out
+        d_pcie = round(float(info["pcie_frac"]), 2)
+        d_workers = int(info["pool_workers"]) or None
+        report["placement_default"] = {"pcie_frac": d_pcie, "pool_workers": d_workers}
+        s = Session(eng, ids_list)
+        s.warm_up(1)
+        by_pcie = sweep(s, sorted(set(PCIE_FRACS) | {d_pcie}), {}, "pcie_frac", "PCIe share", say)
+        best = max(by_pcie, key=lambda k: statistics.median(by_pcie[k]))
+        confirm = {d_pcie: [], best: []}
+        if best != d_pcie and not expired():
+            for r in range(SWEEP_ROUNDS):                  # the default first in even rounds, the challenger first in odd ones (measure_pipe's order)
+                for k in ((d_pcie, best) if r % 2 == 0 else (best, d_pcie)):
+                    confirm[k].append(s.rate({"pcie_frac": k}))
+        chosen = pick(confirm, d_pcie) if best != d_pcie else d_pcie   # no confirm pass (capped): pick() keeps the default
+        report.update(pcie_sweep={str(k): v for k, v in by_pcie.items()},
+                      confirm={str(k): v for k, v in confirm.items()})
+        if chosen != d_pcie:
+            out["--pcie-frac"] = f"{chosen:.2f}"
+    finally:
+        close(eng)
+    extras = host_worker_extras()
+    cands = worker_candidates(d_workers, extras) if d_workers else []
+    if len(cands) > 1:
+        tuned = apply(base_args, {**settings, **out})
+        by_workers: dict = {}
+        stop = False
+        for r in range(SWEEP_ROUNDS):                      # every candidate once per round, the order alternating: one engine start each
+            for w in (cands if r % 2 == 0 else cands[::-1]):
+                if expired():
+                    stop = True
+                    break
+                say(f"  Measuring with {w} CPU workers (restarts the engine), round {r + 1}/{SWEEP_ROUNDS} ...")
+                measure_candidate(start_engine, with_arg(tuned, "--pool-workers", None if w == d_workers else str(w)),
+                                  f"{w} workers", say, report, by_workers, w, ids_list)
+            if stop:
+                break
+        report["workers"] = {str(k): v for k, v in by_workers.items()}
+        w_best = pick(by_workers, d_workers) if by_workers else d_workers
+        if w_best != d_workers:
+            out["--pool-workers"] = str(w_best)
+    return out
+
+
+def restart(start_engine, args, what, say, report, env=None):
     """#1337: a later step's engine start that fails is a candidate that loses, not a failed run: what the earlier
     steps measured (and the settings they chose) must survive it.  Returns the engine, or None after saying why and
     noting it in report["failed_starts"].  (The first start, for steps 1-3, is not covered: with no engine there is
-    nothing measured.)"""
+    nothing measured.)  `env`: the engine's environment (passed only when given, as the burst's start is)."""
     try:
-        return start_engine(args)
+        return start_engine(args) if env is None else start_engine(args, env)
     except Exception as e:  # noqa: BLE001 - whatever the start raised (RuntimeError, EngineDied, OSError ...)
         why = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
         say(f"    the engine did not start for {what}: {why} - this candidate is dropped, the earlier results are kept")

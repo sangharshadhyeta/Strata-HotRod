@@ -1,6 +1,7 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/dma_batch.hpp"   // h2d_split: a blob at a STRATA_PIN_SEGS segment's edge
+#include "strata/core/learned_identity.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -139,6 +140,27 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
+    return true;
+}
+
+bool profile_counts_all_zero(const std::string& path, int64_t n_layers, int64_t n_expert) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint32_t hdr[5] = {0, 0, 0, 0, 0};
+    const int64_t cnt = n_layers * n_expert;
+    bool ok = cnt > 0 && std::fseek(f, 4, SEEK_SET) == 0 && std::fread(hdr, 4, 5, f) == 5 && hdr[0] == 1u &&
+              (int64_t) hdr[1] == n_layers && (int64_t) hdr[2] == n_expert;
+    // the table follows the header (24 bytes) and the ranked pairs (4 bytes each), and it is present only when the file ends after it
+    const int64_t table_at = 24 + 4 * (int64_t) hdr[4];
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    ok = ok && !ec && (int64_t) size == table_at + 4 * cnt;
+    std::vector<int32_t> table((size_t) (ok ? cnt : 0));
+    ok = ok && std::fseek(f, (long) table_at, SEEK_SET) == 0 && std::fread(table.data(), 4, table.size(), f) == table.size();
+    std::fclose(f);
+    if (!ok) return false;
+    for (int32_t v : table)
+        if (v != 0) return false;
     return true;
 }
 
@@ -304,6 +326,18 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         std::filesystem::remove(tmp, ec);
         err = "write_expert_profile: cannot write " + path;
         return false;
+    }
+    // the keyed sidecar (<profile>.key): the identity and shape of the model this ranking belongs to, checked before a learned profile is used.
+    // Written with the identity in force; without one the old sidecar is removed, so it cannot vouch for this file.
+    const std::string key_path = path + ".key";
+    if (strata::core::learned_identity().known) {
+        const std::string line = strata::core::learned_key_line("profile-learned 1");
+        if (std::FILE* k = std::fopen(key_path.c_str(), "wb")) {
+            std::fwrite(line.data(), 1, line.size(), k);
+            std::fclose(k);
+        }
+    } else {
+        std::filesystem::remove(key_path, ec);
     }
     return true;
 }

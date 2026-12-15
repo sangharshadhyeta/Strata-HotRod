@@ -8,11 +8,14 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -51,8 +54,23 @@ uint16_t bf16_of(float f) {
 }
 }  // namespace
 
-int main() {
-    const long long n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
+// max |a - b| over n floats (NaN counts as infinite)
+double max_abs_diff(const float* a, const float* b, size_t n) {
+    double m = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::fabs((double) a[i] - (double) b[i]);
+        if (std::isnan(d)) return INFINITY;
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+int main(int argc, char** argv) {
+    // --qwen4: the Qwen4-35B-A3B geometry (kQwen4Geometry: n_embd 2048, hc 4, hc_lr 256); default: the Qwen3.8 one
+    bool qwen4 = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--qwen4") qwen4 = true;
+    const long long n_embd = qwen4 ? 2048 : 2560, hc = 4, hc_lr = qwen4 ? 256 : 320, hc_dim = hc * n_embd;
     const float eps = 1e-6f;
     std::mt19937 rng(783);
     std::normal_distribution<float> gauss(0.f, 1.f);
@@ -101,6 +119,12 @@ int main() {
                 ok = ok && std::memcmp(down(d_inject_m, (size_t) T * hc).data(), down(d_inject_s, (size_t) T * hc).data(),
                                        (size_t) T * hc * 4) == 0;
             ++cases;
+            {
+                const double mad = std::max(max_abs_diff(down(d_mixed_m, (size_t) T * n_embd).data(), down(d_mixed_s, (size_t) T * n_embd).data(), (size_t) T * n_embd),
+                                            with_inj ? max_abs_diff(down(d_inject_m, (size_t) T * hc).data(), down(d_inject_s, (size_t) T * hc).data(), (size_t) T * hc) : 0.0);
+                std::printf("gr_read_multi  hc=%lld n_embd=%lld hc_lr=%lld T=%d %-14s max abs diff %.3g  %s\n", hc, n_embd, hc_lr, T,
+                            with_inj ? "(injection)" : "(final mixer)", mad, ok ? "PASS" : "FAIL");
+            }
             if (!ok) {
                 std::printf("    *** gr_read_multi T=%d %s differs from gr_read ***\n", T, with_inj ? "with injection" : "final mixer");
                 ++bad;
@@ -127,6 +151,10 @@ int main() {
             const bool ok = std::memcmp(down(d_om, (size_t) T * hc_dim).data(), down(d_os, (size_t) T * hc_dim).data(),
                                         (size_t) T * hc_dim * 4) == 0;
             ++cases;
+            std::printf("gr_write_multi hc=%lld n_embd=%lld T=%d %-14s max abs diff %.3g  %s\n", hc, n_embd, T,
+                        inplace ? "(in place)" : "(out of place)",
+                        max_abs_diff(down(d_om, (size_t) T * hc_dim).data(), down(d_os, (size_t) T * hc_dim).data(), (size_t) T * hc_dim),
+                        ok ? "PASS" : "FAIL");
             if (!ok) {
                 std::printf("    *** gr_write_multi T=%d %s differs from gr_write ***\n", T, inplace ? "in place" : "out of place");
                 ++bad;

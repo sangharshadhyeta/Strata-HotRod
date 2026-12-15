@@ -3960,6 +3960,56 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertEqual(c["message"]["reasoning_content"], 'two plus two is "4"')
 
 
+class RetriedReplySaved(unittest.TestCase):
+    """#1053 + the prompt cache: a reply finished through reasoning_close_retry is saved like a plain one, with the
+    engine's own token sequence (the first pass's stop token is not in the continuation's prompt, so it is not in the save)."""
+
+    class ReadsLikeTheEngine(EndsInsideThinkingEngine):
+        """Each pass's DONE: the first reads the whole prompt, the continuation only the close (as the engine's log showed)."""
+        def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+            self.passes = getattr(self, "passes", 0) + 1
+            read, n = (len(ids) if self.passes == 1 else 3), 0
+            try:
+                for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+                    n += 1
+                    yield t
+            finally:
+                self.last = {"generated": n, "prompt_read": read}
+
+    class RecordingCache:
+        def __init__(self):
+            self.calls = []
+            self.held = None
+
+        def before(self, engine, ids):
+            return None
+
+        def after(self, engine, ids, generated, prompt_read, save=True):
+            self.calls.append((list(ids), list(generated), prompt_read, save))
+            return None
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = self.ReadsLikeTheEngine(self.tok)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.reasoning_close_retry = True
+        self.cache = self.svc.pcache = self.RecordingCache()
+
+    def test_a_retried_reply_is_saved_with_the_whole_read_and_the_engine_sequence(self):
+        list(self.svc.run(self.tok.encode("2+2?"), True, None, 300, {}, threading.Event()))
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(len(self.cache.calls), 1, "a retried reply was not saved")
+        ids, generated, prompt_read, save = self.cache.calls[0]
+        self.assertEqual(ids, self.engine.prompts[0])
+        self.assertEqual(prompt_read, len(self.engine.prompts[0]), "the save must see the first pass's whole read")
+        self.assertTrue(save)
+        close = self.tok.encode(chr(10) + "</think>" + chr(10) + chr(10), parse_special=True)
+        end = self.tok.encode("<|im_end|>", parse_special=True)
+        expected = (self.tok.encode(EndsInsideThinkingEngine.THOUGHT) + close
+                    + self.tok.encode(EndsInsideThinkingEngine.ANSWER) + end)
+        self.assertEqual(generated, expected)
+
+
 class ThinkingBudget(unittest.TestCase):
     """#123: reasoning_budget_tokens (opt-in): at the budget the thinking is wrapped up and the model answers,
     continuing from the prompt plus what it generated plus the wrap-up (a prefix the engine already holds)."""

@@ -90,9 +90,11 @@ public:
     /// The pinned host memory a layer-major prompt of `n_tokens` allocates (its residual, row scales and xn16 images, the
     /// bf16x2 low part counted): what the page-cache warm must leave free for the longest prompt --max-context allows.
     static uint64_t layer_major_host_bytes(int64_t n_tokens);
+    static uint64_t layer_major_host_bytes(const core::ModelGeometry& g, int64_t n_tokens);
     /// The residual state a layer-major prompt keeps per token of `n_tokens` (R, and the loop's checkpoints), without the loop's pass-1
     /// record: the part layer_major_host_bytes counts that the device-side sizing uses (generate's loan tail of extra slots).
     static uint64_t layer_major_state_bytes(int64_t n_tokens);
+    static uint64_t layer_major_state_bytes(const core::ModelGeometry& g, int64_t n_tokens);
     /// The RAM the layer-major residuals must leave free (generate sets --conversation-cache-min-free-mib; default 2560 MiB).
     static void set_host_floor_bytes(uint64_t bytes);
     static uint64_t host_floor_bytes();
@@ -335,9 +337,21 @@ public:
     /// The whole prompt's length when this Prefill reads a segment of it (a layer split's first stage): the STRATA_PROMPT_DIRECT_MIN_TOKENS
     /// test uses it.  0: the run's own n.
     void set_prompt_total(int64_t total) { prompt_total_ = total; }
+    /// DFlash2 prompt taps (--draft dflash2): while `layers` is not empty, each run copies the block input the attention of a listed layer
+    /// reads (the verifier's tap layers, the same ids) for the rows of the run at positions [lo, hi).  Position p's row goes to
+    /// dev + (p - lo) * layers.size() * n_embd, layer layers[i] to slot i.  Single-stage prompt reads only (the caller's rule); an empty
+    /// `layers` turns it off.  Set before run().
+    void set_prompt_taps(std::vector<int> layers, int64_t lo, int64_t hi, float* dev);
+    /// The positions [lo, hi) whose taps the last run wrote (set_prompt_taps; hi <= lo when none): the rows of the first tapped layer,
+    /// which every tapped layer's rows share (a run that never reached the tapped layers writes none).
+    void prompt_taps_written(int64_t& lo, int64_t& hi) const { lo = ptap_w_lo_; hi = ptap_w_hi_; }
 
 private:
     core::RouterLookahead* lookahead_ = nullptr;     ///< set_lookahead
+    std::vector<int> ptap_layers_;                   ///< set_prompt_taps: the tapped layers
+    int64_t ptap_lo_ = 0, ptap_hi_ = 0;              ///< set_prompt_taps: the positions copied
+    float* ptap_dev_ = nullptr;                      ///< set_prompt_taps: the device rows (owned by the caller)
+    int64_t ptap_w_lo_ = 0, ptap_w_hi_ = 0;          ///< prompt_taps_written: the positions the run wrote
     int64_t prompt_total_ = 0;                       ///< set_prompt_total
     std::vector<float> tail_counts_;                 ///< STRATA_PROMPT_TAIL: the last chunk's routing per (layer, expert); empty when off
     int64_t tail_tokens_ = 0;                        ///< ... the tokens of that chunk

@@ -129,6 +129,14 @@ struct UploadPacker;
 /// size (the key includes it) otherwise fails every request the same way, because the start-up learner never sees this capture.
 void set_graph_oom_hook(std::function<void()> hook);
 
+/// The window graph captures of this run and the free VRAM they took (the sum of the drops in cudaMemGetInfo across each capture):
+/// the reserve's per-window term (vram-reserve.json, "<key> wincost").  captures = 0: not measured yet.
+struct WindowCaptureStats {
+    uint64_t captures = 0;
+    uint64_t drop_bytes = 0;
+};
+WindowCaptureStats window_capture_stats();
+
 class Verifier {
 public:
     Verifier() = default;
@@ -360,13 +368,15 @@ public:
     void route_gate_window(int a0, const int* bucket, const float* shift, const uint8_t* eligible, bool audit);
     void route_gate_cut(int row, int bucket, bool audit, bool control, const std::vector<strata::core::recheck::Pick>& picks, float shift);
     void route_gate_settled(bool exact_ok, bool flipped);
-    static bool route_gate_take(std::string& gate_line, std::string& rank_line);
+    static bool route_gate_take(std::string& gate_line, std::string& rank_line, int64_t n_layers);   // n_layers: the active model's, for the band labels
     /// SPEC-recheck-gated step F: route_shift_cap_window(bucket, p, T, audit): before the window, the device caps of its rows (the class's
     /// multiplier times the running median of the moved rows' final shifts; an audit window caps nothing).  route_shift_take: this request's
     /// refused moves and their row launches (device counters), the current caps, and the calibration decile line (false when nothing ran).
     void route_shift_cap_window(const int* bucket, const float* p, int T, bool audit);
     static bool route_shift_take(std::string& cap_line, std::string& cal_line);
     static bool route_control_take(std::string& out);
+    /// STRATA_ROUTE_WEIGHT_STATS: the router's own weights per rank before any stand-in, as the request's end lines (false: off, or no row counted; resets).
+    static bool route_weight_stats_take(std::string& out);
     /// STRATA_FRAGILE_BRAKE: at a request's end, its size class learns its start fraction and clean level (route_class_end; the tune file is
     /// written); route_class_state gives the request's class and that class's start and clean level.
     static void route_class_end();
@@ -429,7 +439,7 @@ public:
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
     /// per layer, experts ranked by use x best err / (decayed demand misses + 1); the top decile gets factor 4 (kept), the bottom decile 0.25
-    /// (given up first), one step a round, back to 1 only after 2 rounds on the other side.  Writes keep (flat [layers][512]).  True when a round ran.
+    /// (given up first), one step a round, back to 1 only after 2 rounds on the other side.  Writes keep (flat [layers][experts]).  True when a round ran.
     static bool standin_balance_on();
     bool standin_balance_commit(int n_tok, const std::vector<float>& use, const std::vector<float>& miss, std::vector<float>& keep);
 private:
@@ -445,12 +455,19 @@ public:
     /// pred_ms: the look-ahead node's time on the capturing stream, summed over the decode windows (its learner forward included);
     /// learner: the learner's windows, the batches that trained, the host time of the training launches and the main stream's timed waits.
     struct LaCost { int64_t windows = 0; double pred_ms = 0.0; bool learner = false, timed = false; int64_t learn_windows = 0, trained = 0, waited = 0;
-                    double launch_ms = 0.0, wait_ms = 0.0; };
+                    double launch_ms = 0.0, wait_ms = 0.0;
+                    /// STRATA_LA_NEED: the decode windows the look-ahead node ran in, and how many computed each dist (by route_pred_slot: 1, 2, 4)
+                    int64_t need_windows = 0; int64_t gemv_windows[kPredNeedSlots] = {}, sel_windows[kPredNeedSlots] = {};
+                    int64_t why_windows[kPredNeedSlots][kNeedReasons] = {};
+                    /// STRATA_LA_TIMING: the look-ahead node's parts (cumulative ms; all zero unless the node was split for timing):
+                    /// the router GEMV per dist (gemv_ms_dist, by route_pred_slot), the learner's forward, the top-k (select), the mask/edge/tail (tail)
+                    double gemv_ms_dist[kPredNeedSlots] = {}, learner_ms = 0.0, select_ms = 0.0, tail_ms = 0.0; };
     LaCost la_cost() const;
     static bool la_timing_on();
     /// STRATA_MTP_LA=1 (opt-in): the drafter's look-ahead reads layer src's router input in each learning window: gate is the drafter's
-    /// router weight (bf16 [512 x n_embd], MtpDrafter::gate_weight), src the layer.  Set before any window is captured.
-    void set_mtp_la(const uint16_t* gate, int src_layer) { mtp_gate_ = gate; mtp_src_ = src_layer; }
+    /// router weight (bf16 [ne x n_embd], MtpDrafter::gate_weight), src the layer, ne and k the drafter's own experts and top-k
+    /// (MtpDrafter::experts / top_k; the trunk's route config is not the drafter's).  Set before any window is captured.
+    void set_mtp_la(const uint16_t* gate, int src_layer, int64_t ne, int64_t k) { mtp_gate_ = gate; mtp_src_ = src_layer; mtp_ne_ = ne; mtp_k_ = k; }
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -617,6 +634,15 @@ public:
     /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
     /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
     void set_pcie_balance(PcieModel* model) { bal_ = model; }
+    /// STRATA_LA_NEED: the dispatch whose readers say which look-ahead dists each decode window computes (null: all dists, as before).
+    void set_pred_need_dispatch(const ExpertDispatch* d) { pred_need_d_ = d; }
+    /// DFlash2 drafter taps (CUDA builds with STRATA_HAVE_DFLASH2): the layers whose hidden state the drafter reads.  block_input: the tensor each
+    /// layer's attention reads, after its hyper-connection mix and norm (the Qwen4 DFlash2 tap; default off = no tap, no cost).  Set before
+    /// `init`; tap_dev() = [max_t][taps][n_embd] floats, valid until the next window.
+    void set_taps(const std::vector<int>& layers, bool block_input = true) { tap_req_ = layers; tap_block_ = block_input; }
+    const float* tap_dev() const { return tap_dev_; }
+    bool tapping() const { return tap_on_; }
+    const std::vector<int>& tap_layers() const { return tap_layers_; }
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
@@ -725,14 +751,14 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): the pass-1 record of each core layer, one slice per core layer, rows = the window's
-    // rows (max_t_).  lp_orig_ [core_len][rows][10] router picks of pass 1; lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [8].
+    // rows (max_t_).  lp_orig_ [core_len][rows][K] router picks of pass 1 (K picks, the model's top-k); lp_sub_ [core_len][rows] substituted-rank bits; lp_cnt_ [8].
     // (E8/C6) These tables lie in the window arena (the carve in init; sizes from loop_record_sizes), freed with it.
     int32_t* lp_orig_ = nullptr;
     uint16_t* lp_sub_ = nullptr;
     unsigned long long* lp_cnt_ = nullptr;   ///< [8]: pass-1 substitutes, later-pass picks of them, later-pass picks, reused entries (type 4); [4] later-pass plan calls, [5] device-planned, [6] reused entries not resident (loop_plan_count)
     int64_t lp_rows_ = 0;
-    // --loop-adapter type 4: the pass-1 real outputs (fp16) [core_len][rows][10][N], the reuse map [core_len][rows][10] (the pass-1 rank a later
-    // entry reuses, or -1), and the encoded ids the host dispatch reads ([rows][10]: -(id)-2 = reused).  Allocated for type 4 only.
+    // --loop-adapter type 4: the pass-1 real outputs (fp16) [core_len][rows][K][N], the reuse map [core_len][rows][K] (the pass-1 rank a later
+    // entry reuses, or -1), and the encoded ids the host dispatch reads ([rows][K]: -(id)-2 = reused; K picks, the model's top-k).  Allocated for type 4 only.
     uint16_t* lp_rec_ = nullptr;
     int32_t* lp_reuse_ = nullptr;
     int32_t* lp_enc_ = nullptr;
@@ -962,8 +988,8 @@ private:
     // stream as event-record nodes inside each decode window graph, read back after the window's own sync in run().
     // Keyed by the window size and the graph variant (T * 2 + ar_off_).  The times of one window are the intervals
     // between consecutive boundaries in the stream's order; the forked shared-expert stream is a separate pair.
-    static constexpr int kStageN = 16;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write, look-ahead node
-    static constexpr int kStagePerLayer = 18;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post, the look-ahead node's 2)
+    static constexpr int kStageN = 22;         // other, hc-read, attn, gdn, ffn-read, router, doorbell, shared, plan-wait, vram-experts, pcie-wait, pcie-experts, cpu-wait, rows+combine, hc-write, look-ahead node, then (STRATA_LA_TIMING) the look-ahead's parts: gemv per dist (3), learner, select, tail
+    static constexpr int kStagePerLayer = 24;  // boundaries per layer and token group (7 pre, the shared stream's pair, 7 post, the look-ahead node's 2, its 6 parts under STRATA_LA_TIMING)
     struct StageMark { cudaEvent_t ev; int stage; };
     struct StageChain {
         std::vector<cudaEvent_t> owned;   // created before the capture, destroyed with the verifier
@@ -991,6 +1017,12 @@ private:
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     int max_t_ = 0;
+    bool tap_on_ = false;               ///< set_taps and the buffer exist (init)
+    bool tap_block_ = false;            ///< set_taps: the block-input tap (else no tap)
+    std::vector<int> tap_req_;          ///< set_taps
+    std::vector<int> tap_layers_;       ///< the tapped layer ids
+    std::vector<int> tap_slot_;         ///< layer -> slot in tap_layers_, or -1
+    float* tap_dev_ = nullptr;          ///< [max_t][taps][n_embd]
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections
     float* ple_val_ = nullptr;
     int last_t_ = 0;
@@ -1026,13 +1058,21 @@ private:
     bool la_win_[9] = {};               // STRATA_LA_LEARN: this window size's graph runs the learner (its batch follows each launch)
     const uint16_t* mtp_gate_ = nullptr; // STRATA_MTP_LA: the drafter's router weight (set_mtp_la)
     int mtp_src_ = -1;                   // STRATA_MTP_LA: the source layer whose router input the drafter's learner reads
+    int64_t mtp_ne_ = 0, mtp_k_ = 0;     // STRATA_MTP_LA: the drafter's experts and top-k (set_mtp_la): the GEMV's rows, the learner's K
     // the learner's visits: the position of (layer, pass) in the full schedule, la_visit_of_[pass * la_visit_L_ + layer] (-1: none);
     // set in init with the learner (no loop: the visit is the layer)
     std::vector<int> la_visit_of_;
     int64_t la_visit_L_ = 0;
     int la_visit(int64_t layer, int pass) const;
-    void la_learn_before_launch();      // before a window's graph launch: the last batch's weights are done
+    void la_learn_before_launch(int T);   // before a window's graph launch: the last batch's weights are done (and la_need_before_launch)
     bool la_learn_after_launch(int T, std::string& err);   // after a learning window's launch: its batch, on the side stream
+    // STRATA_LA_NEED: the look-ahead dists each decode window computes, decided from the readers' state before its launch (la_need_before_launch)
+    void la_need_before_launch(int T);
+    const struct ExpertDispatch* pred_need_d_ = nullptr;   // the dispatch whose readers decide the dists (set_pred_need_dispatch)
+    uint64_t la_dist_win_[kPredNeedSlots] = {};   // decode windows whose GEMV computed each dist slot (route_pred_slot), cumulative
+    uint64_t la_sel_win_[kPredNeedSlots] = {};    // ... whose picks (top-10, mask, tail) were computed for each slot
+    uint64_t la_why_win_[kPredNeedSlots][kNeedReasons] = {};   // ... per reason (PredNeedReason) that asked for the slot
+    int64_t la_need_wins_ = 0;                    // decode windows the look-ahead node ran in (with its dist bits)
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
@@ -1054,6 +1094,8 @@ private:
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    unsigned long long* h_dbg_ = nullptr; unsigned long long* m_dbg_ = nullptr;   // STRATA_DBG_SUMS: [layer][stage][row] checksums
+    int dbg_T_ = 0; int64_t dbg_pos0_ = 0;
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
@@ -1143,12 +1185,12 @@ private:
     int32_t* dyn_top1_ = nullptr;      ///< STRATA_FRAGILE_RECHECK: the head's top-1 id per row (T ints; off: none); flips are judged on it
     float* row_shift_ = nullptr;       ///< STRATA_FRAGILE_RECHECK: per row, the stand-ins' moves this stage's layers made (T floats; off: none)
     // STRATA_STANDIN_LEARN (opt-in, whole model on one GPU, needs STRATA_FRAGILE_RECHECK; null when off): the stand-in corrections
-    float* lrn_c_ = nullptr;           ///< device [n_layers][512][512]: the learned weight scale per (layer, true expert e, stand-in s); 1 until ready
+    float* lrn_c_ = nullptr;           ///< device [n_layers][experts][experts]: the learned weight scale per (layer, true expert e, stand-in s); 1 until ready
     int32_t* lrn_rec_ = nullptr;       ///< device [T][4]: each row's first stand-in (layer, rank, true expert, stand-in); layer -1 none (reset per decode window)
     float* lrn_ys_ = nullptr;          ///< device [T][N]: the cut window's stand-in down output per row (y_s)
     float* lrn_ye_ = nullptr;          ///< device [N]: the exact re-run's true-expert down output (y_e) at the pending layer
     int32_t* lrn_gate_ = nullptr;      ///< device [4]: mode (0 off, 1 capture y_s, 2 capture y_e), layer, rank
-    float* lrn_pe_ = nullptr;          ///< device [n_layers][512][512] (STRATA_STANDIN_BALANCE): the risk factor per pair (1 until ready)
+    float* lrn_pe_ = nullptr;          ///< device [n_layers][experts][experts] (STRATA_STANDIN_BALANCE): the risk factor per pair (1 until ready)
     strata::kernels::MaskEvs* mev_ = nullptr;   ///< STRATA_MASK=learn: device, the replaced picks of each decode row (native_router.hpp)
     float* mlr_logit0_ = nullptr;               ///< STRATA_MASK=learn: device [vocab] the cut row's first-pass logits (head stage)
     float* mlr_kl_ = nullptr;                   ///< STRATA_MASK=learn: device [1] the re-check's KL

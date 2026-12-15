@@ -211,6 +211,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(d_res, res.data(), res.size() * 4, cudaMemcpyHostToDevice), "up");
         ck(cudaMemcpy(d_ring, ring.data(), kE, cudaMemcpyHostToDevice), "up");
         strata::kernels::route_cfg_init(lo, hi, margin, edge, bias, maxrank, want_lo, repl_gap, wmax);
+        strata::kernels::route_cfg_set_experts(kE, kT);
         for (int which = 0; which < 2; ++which) {
             int32_t* di = which ? d_ids_new : d_ids_old; float* dw = which ? d_w_new : d_w_old;
             ck(cudaMemcpy(di, ids.data(), n * kT * 4, cudaMemcpyHostToDevice), "up ids");

@@ -130,7 +130,9 @@ int main(int argc, char**) {
     // ---- the combine
     struct Cfg { const char* name; int k; bool shared; int out_off; };
     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
-                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
+                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0},
+                        {"k=8 + shared (float4 kernel, Qwen4 256 x 8)", 8, true, 0},
+                        {"k=8 + shared, output misaligned", 8, true, 1}};
     const int N = 2048;
     for (const Cfg& c : cfgs) {
         int cfg_bad = 0, cases = 0;

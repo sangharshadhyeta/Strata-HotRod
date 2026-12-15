@@ -109,7 +109,7 @@ bool run_case(int mode, uint32_t seed, bool fitted_layer) {
     uint16_t *d_A = nullptr, *d_B = nullptr;
     int32_t* d_nfit = nullptr;
     strata::kernels::SubfitTables t;
-    bool ok = strata::kernels::subfit_tables_alloc(t, kLayers, kSlots, kN, kR);
+    bool ok = strata::kernels::subfit_tables_alloc(t, kLayers, kSlots, kN, kR, kE);
     CHECK(ok, "the tables allocate");
     if (!ok) return false;
     cudaMalloc(&d_parts, parts.size() * sizeof(float));
@@ -149,6 +149,7 @@ bool run_case(int mode, uint32_t seed, bool fitted_layer) {
     a.r = kR;
     a.N = kN;
     a.K = kK;
+    a.ne = kE;
     a.n = kRows;
     a.mode = mode;
     strata::kernels::subfit_apply(a, nullptr);

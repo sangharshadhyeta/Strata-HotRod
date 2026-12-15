@@ -184,7 +184,7 @@ static int run_for(int ne) {
         // our kernel takes its floor from the shared config (host-mapped, read at every launch): the same window as the reference's, no edge
         // rank, no CCE bias, no rank gate, no weight floor - every option of ours off, which is what upstream's reference computes
         strata::kernels::route_cfg_init(lo, hi, margin, -1.0f);
-        strata::kernels::route_cfg_set_experts(kExperts);   // the stand-in stage's expert count (512 unless set)
+        strata::kernels::route_cfg_set_experts(kExperts, kTop);   // the stand-in stage's expert count and k (512 x 10 unless set)
         strata::kernels::native_route_resident(d_logits, d_ids_par, d_w_par, d_res, n_tok, d_stats, (void*) stream);
         ck(cudaStreamSynchronize(stream), "sync par");
         unsigned long long st_par[4] = {0, 0, 0, 0};

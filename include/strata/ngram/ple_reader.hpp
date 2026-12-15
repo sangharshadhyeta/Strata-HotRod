@@ -1,6 +1,7 @@
 // include/strata/ngram/ple_reader.hpp - plan v0.3 P2: the n-gram table read straight from the SSD.
 //
-// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in RAM: every row comes from an
+// The table is 320,001,536 rows of 90 bytes (IQ4_NL at 160 values, Qwen3.8: 26.8 GiB) or 160 bytes (FP8 E4M3, 51.2 GB), or 72 bytes
+// for IQ4_NL at 128 values (Qwen4-35B-A3B). The row size is the caller's: `open` takes it from the table's own width. It is never held in RAM: every row comes from an
 // unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16 different pages, and all 16 depend
 // on the token itself, so the only time to hide them is the embedding plus layer 0. Hence the split API:
 //
@@ -24,7 +25,7 @@
 
 namespace strata::ngram {
 
-inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
+inline constexpr uint32_t ROW_BYTES = 90;          ///< default only: an IQ4_NL row at 160 values (Qwen3.8); `open` takes the table's own size
 inline constexpr uint32_t PAGE = 4096;
 
 struct ReaderStats {

@@ -110,7 +110,7 @@ it (the PLE Q8_0 reader is the other half):
 - **Decode windows:** the grouped expert kernels (`native_expert_grouped`) take gate/up Q6_K — a pinned copy of
   llama.cpp's `vec_dot_q6_K_q8_1` behind `Fmt<14>`, and the dequantizer (`dequantize_q6_K` folded onto the kernel's
   32 threads). Per-token MMVQ (`native_mmvq`) already had Q6_K.
-- **The prompt path:** llama.cpp's MMQ prompt kernels instantiate Q6_K (the K-quant library, `STRATA_MMQ_KQ=1`; it builds
+- **The prompt path:** llama.cpp's MMQ prompt kernels instantiate Q6_K (the K-quant library, on by default on CUDA, `STRATA_MMQ_KQ=0` for FP16; it builds
   `template-instances/mmq-instance-q6_k.cu` alongside q4_k/q5_k/q5_1; `moe_mmq` accepts and dispatches it).
 - **The gates:** `native_expert_supported` took Q6_K/Q8_0 pairs (gate/up Q8_0 as in layer 2 was already in the
   lists) — the engine previously refused the whole pack with "no GPU kernels for".

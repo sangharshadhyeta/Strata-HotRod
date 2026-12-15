@@ -130,8 +130,8 @@ void ple(cudaStream_t s) {
         float* cv = dalloc<float>(D);
         for (int t = 0; t < n; ++t) {
             k::NativePlePostopsBuffers b{q, nrm, g, gd, nrm, cv, hid0 + (size_t) t * D};
-            k::native_ple_postops(key0 + (size_t) t * D, hid0 + (size_t) t * D, val0 + (size_t) t * N, hist_a, w, b, s);
-            k::ple_history_advance(hist_a, nrm, s);
+            k::native_ple_postops(k::NG_N_EMBD, key0 + (size_t) t * D, hid0 + (size_t) t * D, val0 + (size_t) t * N, hist_a, w, b, s);
+            k::ple_history_advance(k::NG_N_EMBD, hist_a, nrm, s);
             ck(cudaMemcpyAsync(snap_a + (size_t) t * HS, hist_a, (size_t) HS * 4, cudaMemcpyDeviceToDevice, s), "snap");
         }
         // the window's one pass
@@ -141,7 +141,7 @@ void ple(cudaStream_t s) {
         float* hist_b = upload(hist0);
         float* snap_b = dalloc<float>((size_t) n * HS);
         float *qn = dalloc<float>((size_t) n * D), *gated = dalloc<float>((size_t) n * D), *gate = dalloc<float>((size_t) n * 4);
-        k::native_ple_postops_batch_snap(key1, hid1, val1, hist_b, w, qn, gated, gate, n, snap_b, s);
+        k::native_ple_postops_batch_snap(k::NG_N_EMBD, key1, hid1, val1, hist_b, w, qn, gated, gate, n, snap_b, s);
         ck(cudaStreamSynchronize(s), "ple");
         char what[128];
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: results", n);

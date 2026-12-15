@@ -151,6 +151,24 @@ int main(int argc, char** argv) {
         if (gg) gguf_free(gg);
     }
     if (n_embd <= 0) { std::printf("ERR the vision encoder has no projection_dim\n"); std::fflush(stdout); return 1; }
+    // the model's own width: <general.architecture>.embedding_length in the text model's metadata (its first split).  A
+    // projector of another width would write rows the engine cannot place, so it is refused here, before the warm-up.
+    {
+        gguf_init_params gp{true, nullptr};
+        gguf_context* mg = gguf_init_from_file(model.c_str(), gp);
+        const int64_t ka = mg ? gguf_find_key(mg, "general.architecture") : -1;
+        const std::string arch = ka >= 0 && gguf_get_kv_type(mg, ka) == GGUF_TYPE_STRING ? gguf_get_val_str(mg, ka) : "";
+        const int64_t ke = mg && !arch.empty() ? gguf_find_key(mg, (arch + ".embedding_length").c_str()) : -1;
+        const int model_n_embd = ke >= 0 ? (int) gguf_get_val_u32(mg, ke) : 0;
+        if (mg) gguf_free(mg);
+        if (model_n_embd <= 0) { std::printf("ERR the text model names no embedding_length: %s\n", model.c_str()); std::fflush(stdout); return 1; }
+        if (model_n_embd != n_embd) {
+            std::printf("ERR %s projects to %d values per token, the model's embedding_length is %d: not this model's mmproj\n",
+                        mmproj.c_str(), n_embd, model_n_embd);
+            std::fflush(stdout);
+            return 1;
+        }
+    }
     // Warm up at the LARGEST picture before READY: the encoder's GPU work buffers are allocated now, not at the first
     // real picture.  The server starts this process before the engine, so the engine sizes its expert cache from
     // what is really left; allocating ~1 GB later, on a GPU the engine has filled, made Windows page GPU memory and

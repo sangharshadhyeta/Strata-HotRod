@@ -270,6 +270,166 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(CAL.pick({"a": [50, 51, 49], "b": [51, 51.5, 51]}, "a"), "a")
         self.assertEqual(CAL.pick({}, "a"), "a")
 
+    def test_pick_needs_more_than_the_margin(self):
+        self.assertEqual(CAL.pick({"a": [100, 100, 100], "b": [102, 102, 102]}, "a"), "a")   # 2% is inside MIN_GAIN (3%)
+        self.assertEqual(CAL.pick({"a": [100, 100, 100], "b": [104, 104, 104]}, "a"), "b")
+
+    def test_sweep_rotates_the_order_and_takes_the_median(self):
+        class Rates:
+            def __init__(self):
+                self.calls = []
+
+            def rate(self, tune=None, max_new=None):
+                self.calls.append(dict(tune))
+                base = {0.2: 10.0, 0.55: 20.0, 0.9: 30.0}[tune["pcie_frac"]]
+                return base + (1.0 if len(self.calls) % 2 else -1.0)      # noise both ways, the median keeps the value
+
+        s = Rates()
+        out = CAL.sweep(s, [0.2, 0.55, 0.9], {}, "pcie_frac", "PCIe share", lambda *_: None)
+        order = [c["pcie_frac"] for c in s.calls]
+        self.assertEqual(order, [0.2, 0.55, 0.9, 0.9, 0.55, 0.2, 0.2, 0.55, 0.9])   # forward, reverse, forward
+        self.assertEqual(sorted(out), [0.2, 0.55, 0.9])
+        self.assertTrue(all(len(v) == CAL.SWEEP_ROUNDS for v in out.values()))
+        self.assertEqual(max(out, key=lambda k: CAL.statistics.median(out[k])), 0.9)
+
+    def test_worker_candidates(self):
+        self.assertEqual(CAL.worker_candidates(16), [16, 11, 8, 4])
+        self.assertEqual(CAL.worker_candidates(16, [15, 35]), [16, 11, 8, 4, 15])   # extras only below the default
+        self.assertEqual(CAL.worker_candidates(6, [4]), [6, 4, 3, 2])               # no repeats
+        self.assertEqual(CAL.worker_candidates(2), [2])                              # nothing below 2
+
+    def test_host_worker_extras_use_setups_topology(self):
+        fake = type("setup", (), {"cpu_cores": staticmethod(lambda: (8, 16)), "cpu_sockets": staticmethod(lambda: (2, 16))})
+        with mock.patch.dict(sys.modules, {"setup": fake}):
+            self.assertEqual(CAL.host_worker_extras(), [7, 15])
+        fake.cpu_cores = staticmethod(lambda: None)
+        fake.cpu_sockets = staticmethod(lambda: (1, 8))
+        with mock.patch.dict(sys.modules, {"setup": fake}):
+            self.assertEqual(CAL.host_worker_extras(), [])
+        fake.cpu_sockets = staticmethod(lambda: None)
+        with mock.patch.dict(sys.modules, {"setup": fake}):
+            self.assertEqual(CAL.host_worker_extras(), [])
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_stage_keeps_a_pcie_share_that_wins(self, _extras):
+        starts = []
+        report = {}
+        out = CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3,
+                                  lambda a, env=None: FakeEngine(a, lambda p, m, w: 60.0 if p == 0.35 else 50.0, 6, starts),
+                                  lambda *_: None, report)
+        self.assertEqual(out, {"--pcie-frac": "0.35"})               # 20% faster: kept; the workers stay at the default
+        self.assertEqual(sorted(report["pcie_sweep"]), sorted(str(v) for v in (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)))
+        self.assertIn("0.35", report["confirm"])
+        self.assertEqual(report["placement_default"], {"pcie_frac": 0.55, "pool_workers": 6})
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_stage_keeps_the_default_inside_the_margin(self, _extras):
+        out = CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3,
+                                  lambda a, env=None: FakeEngine(a, lambda p, m, w: 51.0 if p == 0.35 else 50.0, 6),
+                                  lambda *_: None, {})
+        self.assertEqual(out, {})                                    # 2% is inside MIN_GAIN: nothing is written
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_stage_restarts_per_worker_count(self, _extras):
+        starts = []
+
+        def start(a, env=None):
+            if CAL.arg_value(a, "--pool-workers") == "3":
+                raise RuntimeError("boom\nthe rest of it")          # a candidate that will not start: it loses
+            return FakeEngine(a, lambda p, m, w: 60.0 if w == 4 else 50.0, 6, starts)
+        report = {}
+        out = CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3, start, lambda *_: None, report)
+        self.assertEqual(out, {"--pool-workers": "4"})
+        self.assertEqual(report["failed_starts"], {"3 workers": "boom"})
+        self.assertEqual(sorted(report["workers"]), ["2", "4", "6"])
+        # SWEEP_ROUNDS rounds, the candidate order alternating: 4,2 then 2,4 then 4,2 (the default 6 has no argument)
+        self.assertEqual([CAL.arg_value(a, "--pool-workers") for a in starts if "--pool-workers" in a],
+                         ["4", "2", "2", "4", "4", "2"])
+        self.assertEqual(CAL.arg_value(CAL.apply(BASE, out), "--pool-workers"), "4")
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_engines_start_with_the_tuner_and_profile_off(self, _extras):
+        envs = []
+
+        def start(a, env=None):
+            envs.append(env)
+            return FakeEngine(a, lambda p, m, w: 60.0 if p == 0.35 else 50.0, 6)
+        CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3, start, lambda *_: None, {})
+        self.assertGreater(len(envs), 2)                             # the PCIe engine and the worker candidates
+        for env in envs:
+            self.assertEqual(env, {"STRATA_ONLINE_TUNE": "0", "STRATA_LEARN_PROFILE": "0"})
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_confirm_alternates_the_order(self, _extras):
+        seen = []
+
+        def speed(p, m, w):
+            seen.append(p)
+            return 60.0 if p == 0.35 else 50.0
+        # one worker: no worker candidates, so the confirm pass is the last thing this engine runs
+        CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3, lambda a, env=None: FakeEngine(a, speed, 1), lambda *_: None, {})
+        confirm = seen[-2 * CAL.SWEEP_ROUNDS * 3:]                   # each rate() reads the 3 prompts: one speed call each
+        self.assertEqual(confirm[::3], [0.55, 0.35, 0.35, 0.55, 0.55, 0.35])   # default first in even rounds, challenger first in odd
+
+    @mock.patch.object(CAL, "host_worker_extras", return_value=[])
+    def test_placement_cap_keeps_the_decided_and_flags_it(self, _extras):
+        report = {}
+        with mock.patch.object(CAL, "PLACEMENT_MAX_SECONDS", 0):
+            out = CAL.placement_stage(BASE, {}, [[1, 2, 3]] * 3,
+                                      lambda a, env=None: FakeEngine(a, lambda p, m, w: 60.0 if p == 0.35 else 50.0, 6),
+                                      lambda *_: None, report)
+        self.assertEqual(out, {})                                    # the confirm pass was capped: the default stays
+        self.assertTrue(report["placement_timed_out"])
+        self.assertEqual(report["workers"], {})                      # no worker candidate was started
+
+    def test_run_keeps_the_burst_result_when_the_placement_stage_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            tok = Path(d)
+            (tok / "vocab.json").write_text(json.dumps({"a": 0, "b": 1}))
+            (tok / "merges.txt").write_text("")
+            (tok / "token_type.json").write_text(json.dumps([1, 1]))
+            saved = (CAL.measure, CAL.placement_stage)
+            CAL.measure = lambda *a, **k: {"settings": {"--prefill-pipe": "768"}, "env": {}, "report": {"tok_s": 41.0}}
+
+            def boom(*a, **k):
+                raise RuntimeError("the probe failed\nmore detail")
+            CAL.placement_stage = boom
+            fake = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+            try:
+                with mock.patch.dict(sys.modules, {"strata_tokenizer": fake}), \
+                        mock.patch.object(CAL, "engine_args", return_value=list(BASE)):
+                    on = CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0], "placement_sweep": True},
+                                 say=lambda *_: None, start_engine=lambda a: None)
+            finally:
+                CAL.measure, CAL.placement_stage = saved
+        self.assertEqual(on["settings"], {"--prefill-pipe": "768"})         # the burst's result, unchanged
+        self.assertEqual(on["report"]["tok_s"], 41.0)
+        self.assertEqual(on["report"]["placement_error"], "the probe failed")
+
+    def test_run_runs_the_placement_stage_only_when_configured(self):
+        with tempfile.TemporaryDirectory() as d:
+            tok = Path(d)
+            (tok / "vocab.json").write_text(json.dumps({"a": 0, "b": 1}))
+            (tok / "merges.txt").write_text("")
+            (tok / "token_type.json").write_text(json.dumps([1, 1]))
+            calls = []
+            saved = (CAL.measure, CAL.placement_stage)
+            CAL.measure = lambda *a, **k: {"settings": {"--prefill-pipe": "768"}, "env": {}, "report": {}}
+            CAL.placement_stage = lambda base, settings, ids, start, say, report: (
+                calls.append(dict(settings)) or {"--pcie-frac": "0.35"})
+            fake = type("ST", (), {"Tokenizer": lambda *a: type("T", (), {"encode": lambda s, t, **k: [0]})()})
+            try:
+                with mock.patch.dict(sys.modules, {"strata_tokenizer": fake}), \
+                        mock.patch.object(CAL, "engine_args", return_value=list(BASE)):   # serve.server (jinja2) is not needed here
+                    off = CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0]}, start_engine=lambda a: None)
+                    on = CAL.run({"tokenizer": d, "args": list(BASE), "gpu": [0], "placement_sweep": True},
+                                 start_engine=lambda a: None)
+            finally:
+                CAL.measure, CAL.placement_stage = saved
+        self.assertEqual(off["settings"], {"--prefill-pipe": "768"})         # default: no second stage
+        self.assertEqual(on["settings"], {"--prefill-pipe": "768", "--pcie-frac": "0.35"})
+        self.assertEqual(calls, [{"--prefill-pipe": "768"}])                  # it sees the burst's choices
+
 
 class SetupIntegration(unittest.TestCase):
     def setUp(self):

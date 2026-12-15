@@ -1,3 +1,4 @@
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -40,6 +41,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/core/peer_retry.hpp"
 #include "strata/core/online_tuner.hpp"
+#include "strata/core/learned_identity.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -59,6 +61,10 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/prefill/kernels.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -69,15 +75,20 @@
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
 #include "strata/core/mtp.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/dflash2.hpp"
+#endif
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
 #endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
+#include "strata/program/vram_reserve_rules.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/prefill/chunk_learn.hpp"
 #include "strata/platform/host_limits.hpp"
@@ -108,6 +119,7 @@
 #include <io.h>
 #else
 #include <unistd.h>
+#include <cctype>
 #include <cerrno>
 #include <sys/stat.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
@@ -145,6 +157,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <iomanip>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -482,6 +495,20 @@ bool refill_blocking() {
     return v;
 }
 
+// STRATA_PF_ZERO_BORROW=1 (default off; upstream 3d28807ad): the zero-borrow owned chunk for a prompt when every expert is in VRAM.
+bool pf_zero_borrow_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_ZERO_BORROW"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+// Constants of that path, from upstream 3d28807ad: the free VRAM kept after the owned buffers (the verify windows and the
+// K/V growth need it), the ring of a prompt that streams nothing (16 = kRingMin in plan_lend, the smallest ring the prompt
+// path keeps), the chunk granularity of the scan, its smallest chunk, and how many segments it tries.
+constexpr uint64_t kZeroBorrowHeadroom = 768ull << 20;
+constexpr int kZeroBorrowRing = 16;
+constexpr int64_t kZeroBorrowAlign = 128;
+constexpr int64_t kZeroBorrowMinChunk = 4096;
+constexpr int64_t kZeroBorrowMaxChunks = 16;
+
 using Clock = std::chrono::steady_clock;
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
@@ -503,7 +530,9 @@ static void pick_trace_window(int64_t position, int kept, const std::vector<int3
     static std::vector<uint16_t> out;
     static std::vector<uint8_t> map;
     static int64_t windows = 0;
-    rows.resize((size_t) n_layers * 80);
+    const size_t kk = (size_t) strata::kernels::route_rows_k();   // the record's picks per row (the model's k: 10 or 8)
+    if (kk == 0) return;
+    rows.resize((size_t) n_layers * 8 * kk);
     if (!strata::kernels::route_rows_read(rows.data(), n_layers)) return;
     if (windows == 0) {
         const int32_t hdr[2] = {(int32_t) n_layers, (int32_t) n_expert};
@@ -521,12 +550,12 @@ static void pick_trace_window(int64_t position, int kept, const std::vector<int3
     }
     ++windows;
     kept = std::min(kept, 8);
-    out.resize((size_t) kept * (size_t) n_layers * 10);
+    out.resize((size_t) kept * (size_t) n_layers * kk);
     size_t at = 0;
     for (int t = 0; t < kept; ++t)
         for (int64_t l = 0; l < n_layers; ++l)
-            for (int r = 0; r < 10; ++r, ++at) {
-                const int32_t e = rows[(size_t) l * 80 + (size_t) t * 10 + (size_t) r];
+            for (size_t r = 0; r < kk; ++r, ++at) {
+                const int32_t e = rows[(size_t) l * 8 * kk + (size_t) t * kk + r];
                 uint16_t v = 0x3FFF;
                 if (e >= 0 && e < n_expert) {
                     v = (uint16_t) e;
@@ -1027,6 +1056,12 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// --draft mtp|dflash2 (default mtp): the draft source.  dflash2 needs --draft-model PACK (a DF2P drafter pack) and the MTP as its fallback
+    /// (--mtp with --spec 2 or more), the rule the Flash-Next build uses; without them it is off and the MTP drafts.
+    std::string draft = "mtp";
+    std::string draft_model;    ///< --draft-model PACK
+    double draft_conf = 0.0;    ///< --draft-conf P: with --draft dflash2 the window ends where the selector's probabilities' product falls below P
+    int draft_cap = 0;          ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = --spec as given)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -1192,6 +1227,10 @@ void usage() {
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK and --mtp (the fallback) with --spec 2 or more\n"
+                 "  --draft-model PACK   the DFlash2 drafter pack (DF2P: tools/dflash2_pack.py, or tools/dflash2_gguf_to_pack.py for the Unsloth GGUF)\n"
+                 "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0)\n"
+                 "  --draft-cap N        the widest verify window with --draft dflash2 (default 0: --spec as given)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1661,6 +1700,13 @@ bool launch_blocking() {
 /// #2065: the VRAM free when the current request began (-1 before the first); the stall report prints it, because a
 /// card this full is the one measured cause of a window that never finishes (the driver pages GPU memory).
 std::atomic<int64_t> g_req_vram_free_mib{-1};
+// The reserve's measured terms of this run (vram-reserve-rules.hpp): the lowest free VRAM a request saw, and the base the run
+// was sized from (what a NEW key seeds from: the reserve without the window graphs it held).  vram_run_persist writes the
+// measurements for the next start: the reserve this run used, its lowest free and the window graphs it captured (a closed loop).
+std::atomic<int64_t> g_vram_min_free_mib{INT64_MAX};
+static int64_t g_vram_base_mib = 0;
+static int64_t g_vram_min_persisted = INT64_MAX;   ///< the lowest free last written to vram-reserve.json (a write needs 16 MiB lower)
+static uint64_t g_vram_captures_persisted = 0;     ///< the window captures last written
 constexpr int64_t kVramSafeDefaultMib =
 #ifdef _WIN32
     1024;   // WDDM pages instead of failing (docs/DETAILS.md, the sysmem fallback): the line #2065 fell below
@@ -1668,14 +1714,17 @@ constexpr int64_t kVramSafeDefaultMib =
     512;
 #endif
 /// The free-VRAM safety line: what the engine leaves free on the card for everything else (other programs on the PC, the
-/// driver).  The learned reserve keeps a request's free VRAM above it and the LOW warnings fire below it.  The default above;
-/// --vram-safe-mib N or STRATA_VRAM_SAFE_MIB=N (the Settings' "VRAM safety line") raises it for a user who runs other GPU
-/// programs beside the engine.
+/// driver).  The reserve's closed loop keeps a request's lowest free VRAM above it, the LOW warnings fire below it.  The
+/// default above; --vram-safe-mib N or STRATA_VRAM_SAFE_MIB=N (the Settings' "VRAM safety line") raises it for a user who
+/// runs other GPU programs beside the engine.
 static int64_t g_vram_safe_mib = [] {
     const char* v = std::getenv("STRATA_VRAM_SAFE_MIB");
     return v != nullptr && std::atoll(v) >= 0 ? (int64_t) std::atoll(v) : kVramSafeDefaultMib;
 }();
 
+/// The model's shape, set once the expert layout is loaded (the file's own geometry): every learned reserve, seed and chunk key starts with it, so a
+/// model of another shape on the same card and profile directory (Qwen3.8 512 x 10 x 48, Qwen4 256 x 8 x 40) learns and seeds its own values.
+static std::string g_model_key;
 /// The VRAM reserve this machine and setup learned: `vram-reserve.json` beside the expert profile (or the profile
 /// this run saves), `{ "<key>": reserve_mib, ... }`.  A missing file is nothing learned; a file error is said once and
 /// never fails the engine.  The auto cache reads it at its sizing; the serve path writes it when a start ends low.
@@ -1732,8 +1781,10 @@ static std::string standin_tune_path(const Options& o) {
 //     second point (c_b, us_b);  t(c) = a + b / c is fitted from the two points (a: per-token compute, b: the per-chunk fixed cost);
 //   - the chunk settles at the smallest c (multiples of 256, never below 3/4 of the smaller sample or 512) with t(c) <= (1 + eps) t(c_a), eps =
 //     STRATA_PREFILL_CHUNK_COST (default 0.05);
-//   - the result is kept in <pack>/prefill-chunk.txt keyed by GPU name, VRAM and RAM; at the next start it caps the auto chunk (the arena is sized at
-//     load).  An explicit --prefill N is never touched; STRATA_PREFILL_CHUNK_LEARN=0 turns it off; delete the file to search anew.
+//   - the result is kept in <pack>/prefill-chunk.txt keyed by GPU name, VRAM, RAM, the model's identity (session_model_fingerprint) and shape; at the next
+//     start it caps the auto chunk (the arena is sized at load).  Every pack may learn (STRATA_PREFILL_CHUNK_LEARN=1; latent packs by default).  An
+//     explicit --prefill N is never touched; STRATA_PREFILL_CHUNK_LEARN=0 turns it off; delete the file to search anew.  A legacy line (no identity in
+//     its key) is imported once, and the file keeps it.
 // STRP header: "STRP", u32 version, u32 layers, u32 experts, ...  A learned profile (profile-learned.bin) is used in place of the shipped one when it is
 // for the same layers x experts: the file formats differ by model (an older shipped profile has 4 bytes an entry, the saved one 8), so the sizes may not match.
 static bool profile_dims_match(const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -1746,6 +1797,29 @@ static bool profile_dims_match(const std::filesystem::path& a, const std::filesy
     };
     uint32_t da[2] = {0, 0}, db[2] = {0, 0};
     return dims(a, da) && dims(b, db) && da[0] == db[0] && da[1] == db[1] && da[0] > 0;
+}
+// The learned profile (profile-learned.bin) is taken when it exists and has the shipped one's dims.  g_learned_profile_taken: the file in use is
+// the learned one (its identity is checked at the model's identity).  g_profile_stale: that file was another model's and was set aside; this
+// process then writes no profile.
+static bool g_learned_profile_taken = false;
+static bool g_profile_stale = false;
+static bool learned_profile_usable(const std::filesystem::path& learned, const std::filesystem::path& shipped, std::error_code& pec) {
+    if (!std::filesystem::exists(learned, pec) || !profile_dims_match(learned, shipped)) return false;
+    g_learned_profile_taken = true;
+    return true;
+}
+// online-tune.txt is keyed by its first line, "online-tune 2 fingerprint <hex> layers <n> experts <m>": the model identity (learned_identity) and
+// its shape.  A file without that exact line (the older format, or another model or shape) is not loaded; the tuner starts fresh.
+static std::string online_tune_key_line() {
+    const strata::core::LearnedIdentity& id = strata::core::learned_identity();
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) id.fp);
+    return "online-tune 2 fingerprint " + std::string(hex) + " layers " + std::to_string((long long) id.n_layers) + " experts " +
+           std::to_string((long long) id.n_expert) + "\n";
+}
+static bool online_tune_keyed(const std::string& text) {
+    const std::string key = online_tune_key_line();
+    return text.compare(0, key.size(), key) == 0;
 }
 // STRATA_LA_LEARN set by the engine's own default (a latent pack, below), not by the user: the learner is then not an explicit request
 static bool g_la_learn_defaulted = false;
@@ -1776,7 +1850,14 @@ static bool chunk_learn_wait_rule() {   // STRATA_PREFILL_CHUNK_RULE=model: the 
     const char* v = std::getenv("STRATA_PREFILL_CHUNK_RULE");
     return v == nullptr || std::string(v) != "model";
 }
-static std::string chunk_learn_key(const Options& o) {
+// The model's identity (session_model_fingerprint, the same value online-tune.txt and the other learned files key on) joins the key beside the
+// shape (g_model_key: layers, experts, hidden, ffn).  16 hex digits: the 64-bit fingerprint.  fp = "" gives the legacy key (no identity).
+static std::string chunk_learn_fp_part() {
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) strata::core::learned_identity().fp);
+    return " fp" + std::string(hex);
+}
+static std::string chunk_learn_key(const Options& o, const std::string& fp) {
     cudaDeviceProp pr{};
     std::string name = "unknown";
     int dev = 0;
@@ -1790,7 +1871,7 @@ static std::string chunk_learn_key(const Options& o) {
     // draft take that cache (vram_reserve_key's terms): a chunk learned under one of them is not used under another
     std::string kv = o.kv;
     for (char& c : kv) if (c == ' ' || c == '\t') c = '_';
-    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB/ctx" +
+    return name + "/" + std::to_string((long long) (pr.totalGlobalMem >> 20)) + "MiB/" + std::to_string(ram_gib) + "GiB" + g_model_key + fp + "/ctx" +
            std::to_string((long long) o.max_context) + "/kv" + std::to_string((long long) o.kv_resident) + kv + "/b" +
            std::to_string((long long) o.batch) +
            (o.batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
@@ -1807,7 +1888,8 @@ static std::string chunk_learn_key(const Options& o) {
                 : std::string());
 }
 static bool chunk_learn_eligible(const Options& o) {
-    // a latent pack: on by default (measured on the 145B latent model); any other model: opt-in until it has been measured there (STRATA_PREFILL_CHUNK_LEARN=1)
+    // every pack can learn: a latent pack is on by default (measured on the 145B latent model); any other pack (the native Qwen packs included) is
+    // off by default and learns with STRATA_PREFILL_CHUNK_LEARN=1 (the user's switch once it has been measured there)
     const char* v = std::getenv("STRATA_PREFILL_CHUNK_LEARN");
     const bool want = v != nullptr ? std::atoi(v) != 0 : strata::kernels::cpu::expert_layout().latent;
     return o.serve && o.prefill_auto && !o.pack.empty() && want;
@@ -1815,6 +1897,11 @@ static bool chunk_learn_eligible(const Options& o) {
 static void chunk_learn_load(ChunkLearn& L, const Options& o) {
     L = ChunkLearn{};
     if (!chunk_learn_eligible(o)) return;
+    // the line is the model's own: without the identity (session_model_fingerprint failed) nothing is loaded or saved, as for the other learned files
+    if (!strata::core::learned_identity().known) {
+        std::fprintf(stderr, "strata serve: the model identity is unknown: the prompt chunk is not learned on this start\n");
+        return;
+    }
     L.path = o.pack + "/prefill-chunk.txt";
     // whole or nothing: a damaged file is not learned over and not written (the engine never deletes it; delete it to search anew)
     std::map<std::string, std::string> lines;
@@ -1826,9 +1913,18 @@ static void chunk_learn_load(ChunkLearn& L, const Options& o) {
         }
     }
     L.on = true;
-    L.key = chunk_learn_key(o);
+    L.key = chunk_learn_key(o, chunk_learn_fp_part());
     if (const char* v = std::getenv("STRATA_PREFILL_CHUNK_COST")) L.eps = std::min(0.5, std::max(0.01, std::atof(v)));
-    const auto it = lines.find(L.key);
+    auto it = lines.find(L.key);
+    if (it == lines.end()) {
+        // a legacy line (written before the identity joined the key: the same machine and shape, no fingerprint) is imported once: its value is
+        // taken under the keyed line, and the legacy line stays in the file (never deleted)
+        const auto legacy = lines.find(chunk_learn_key(o, ""));
+        if (legacy != lines.end()) {
+            it = legacy;
+            std::fprintf(stderr, "strata serve: prompt chunk: a legacy line of this machine and shape is imported for this model (%s); the file's legacy line is kept\n", L.key.c_str());
+        }
+    }
     if (it != lines.end()) {
         std::string k;
         cl_pure::Entry e;
@@ -1905,50 +2001,60 @@ static void chunk_learn_sample(ChunkLearn& L, int64_t tokens, double ms, int c_u
 
 // The wait rule (the DeepSeek branch's step, chunk_learn_pass in ds4_model.cu), with the verdict on the measured read.  f = the share of the GPU
 // timeline spent waiting for the experts' copies over six chunks' worth of reads; the first figure, at the arena's chunk, is the reference.  One step
-// proposes the chunk where the wait would cost eps more, chunk' = chunk * (f / (f + eps))^1.5 (rounded to 256) - here at most a halving a step and
-// never below 512: on this engine a small chunk's cost is mostly the experts it re-reads (host staging, the SSD), which the wait counter does not see
-// (6 Dec test: f read 0% at a 505 chunk, and the 24K-token read went from 417 to 81 tok/s).  So the proposal is only read, never believed: the
-// candidate is judged on its real microseconds a token (the line's us_a / us_b): accepted when within eps of the reference's, else the two-point
-// model (cl_pure::settle_pair) picks the smallest chunk within eps, or none.  chosen = 0: no cap (the auto chunk stays).  Never goes above the reference.
+// The step search (cl_pure::search_*, include/strata/prefill/chunk_learn.hpp): from the reference, each test is a fixed share of the chunk
+// before it - the wait model's chunk' = chunk * (f / (f + eps))^1.5, on the grid, never less than half - so a bad step costs one step's reads
+// and the search has few steps from a large chunk.  Each test is judged on its real microseconds a token: accepted while within eps of the best
+// so far, and the first test that is not ends the search on the best (chosen = 0: no cap).  c_used is the chunk the read was cut at (the probe).
+// the line of the learner's state and back (the pure search state, cl_pure::search_of / entry_of, is kept in these fields)
+static cl_pure::Entry chunk_learn_line(const ChunkLearn& L) {
+    cl_pure::Entry e;
+    e.settled = L.settled ? 1 : 0; e.chosen = L.chosen; e.c_a = L.c_a; e.us_a = L.us_a; e.c_b = L.c_b; e.us_b = L.us_b;
+    return e;
+}
+static void chunk_learn_take(ChunkLearn& L, const cl_pure::Entry& e) {
+    L.settled = e.settled != 0; L.chosen = e.chosen; L.c_a = e.c_a; L.us_a = e.us_a; L.c_b = e.c_b; L.us_b = e.us_b;
+}
 static void chunk_learn_sample_wait(ChunkLearn& L, int64_t tokens, double wait_ms, double gpu_ms, double wall_ms, int c_used) {
     if (!L.on || !L.wait || L.settled || !(gpu_ms > 0.0) || !(wall_ms > 0.0) || c_used < 256) return;
     if (tokens < 2 * (int64_t) c_used) return;   // a pass of at least two chunks
+    // while a test is under way, only the reads cut at its chunk are its figure (another chunk's read is no figure for it)
+    if (L.c_a > 0 && L.c_b > 0 && c_used != L.c_b) return;
     L.w_wait += wait_ms; L.w_gpu += gpu_ms; L.w_wall += wall_ms; L.w_tok += tokens;
     if (L.w_tok < (int64_t) cl_pure::kSampleChunks * c_used) return;   // a steady figure: six chunks' worth, from one read or several
     const double f = std::min(1.0, L.w_wait / L.w_gpu);
     const double us = 1000.0 * L.w_wall / (double) L.w_tok;
     const int64_t toks = L.w_tok;
     L.w_wait = L.w_gpu = L.w_wall = 0; L.w_tok = 0;
-    auto r256 = [](double c) { return (int) (std::lround(c / 256.0) * 256); };
     const double eps = L.eps;
-    if (L.c_a == 0 || L.c_b == 0) {   // the reference was just read
-        L.c_a = c_used; L.us_a = us;
-        const double step = std::max(0.5, std::pow(std::max(f, 0.01) / (f + eps), 1.5));
-        const int next = std::max(cl_pure::kMinChunk, std::min(c_used, r256((double) c_used * step)));
-        if (c_used - next < 256) {
-            L.settled = true; L.chosen = 0; L.probe = 0;
+    if (L.c_a == 0 || L.c_b == 0) {   // the reference was just read: the search starts one step below it
+        cl_pure::Search s;
+        const int next = cl_pure::search_begin(s, c_used, us, f, eps);
+        chunk_learn_take(L, cl_pure::entry_of(s));
+        L.probe = next;
+        if (next == 0) {
             std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference): no room to go down: settled, no cap\n",
                          c_used, us, (long long) toks, 100.0 * f);
         } else {
-            L.c_b = next; L.us_b = 0; L.probe = next;
             std::fprintf(stderr, "strata serve: prompt chunk %d: %.1f us a token over %lld tokens, waited %.0f%% for the SSD (the reference; the read cost accepted: %.0f%%): the next long read tests %d\n",
                          c_used, us, (long long) toks, 100.0 * f, 100.0 * eps, next);
         }
         chunk_learn_store(L);
         return;
     }
-    // the candidate was read (about L.c_b): its real cost decides
-    L.us_b = us;
-    int best = 0;   // 0: no cap
-    // a cap is only taken at a chunk that was read and cost no more than the accepted share: no fit between two points
-    // (the fit chose an unread chunk that read 8% slower than the auto one)
-    if (us <= (1.0 + eps) * L.us_a) best = c_used;
-    L.c_b = c_used;
-    L.settled = true; L.probe = 0;
-    L.chosen = best >= L.c_a ? 0 : best;
-    std::fprintf(stderr, "strata serve: prompt chunk: %.1f us a token at %d (waited %.0f%% for the SSD), %.1f at %d: settled at %d (read cost accepted: %.0f%%)%s\n",
-                 L.us_a, (int) L.c_a, 100.0 * f, us, c_used, L.chosen > 0 ? L.chosen : (int) L.c_a, 100.0 * eps,
-                 L.chosen > 0 ? "; the arena follows at the next start" : "; no cap");
+    // a test (its reads were cut at c_b, checked above): its figure decides whether the search goes on below it or ends on the best so far
+    cl_pure::Search s = cl_pure::search_of(chunk_learn_line(L));
+    const int next = cl_pure::search_step(s, us, f, eps);
+    chunk_learn_take(L, cl_pure::entry_of(s));
+    L.probe = next;
+    const bool accepted = s.best == c_used;
+    if (s.done) {
+        std::fprintf(stderr, "strata serve: prompt chunk: %d at %.1f us a token (waited %.0f%% for the SSD)%s: settled at %d (read cost accepted: %.0f%%)%s\n",
+                     c_used, us, 100.0 * f, accepted ? ", accepted" : ", not accepted", s.best > 0 ? s.best : s.ref, 100.0 * eps,
+                     s.best > 0 ? "; the arena follows at the next start" : "; no cap");
+    } else {
+        std::fprintf(stderr, "strata serve: prompt chunk: %d at %.1f us a token (waited %.0f%% for the SSD), accepted: the next long read tests %d\n",
+                     c_used, us, 100.0 * f, next);
+    }
     chunk_learn_store(L);
 }
 
@@ -1965,11 +2071,19 @@ static std::string vram_reserve_key_for(const Options& o, int batch, bool with_c
     }
     for (char& c : name)
         if (c == '"' || c == '\\') c = '_';   // the file is read back by its quotes: a key keeps none
-    return name + " " + std::to_string(total_mib) + "MiB ctx" + std::to_string((long long) o.max_context) + " kv" +
+    return name + " " + std::to_string(total_mib) + "MiB" + g_model_key + " ctx" + std::to_string((long long) o.max_context) + " kv" +
            std::to_string((long long) o.kv_resident) + "/" + o.kv + " b" + std::to_string(batch) +
            // --batch-context: slots of different sizes cost different amounts of RAM and VRAM, so what one learned must not size the other
            (with_cells && batch > 0 && o.batch_context > 0 ? "c" + std::to_string((long long) o.batch_context) : std::string()) +
            (o.mtp.empty() ? " nodraft" : " draft") +
+           // --draft dflash2 (the gate's: a pack on the command line and a drafter that is on): its pack, ring and head take VRAM of their own
+           (o.draft == "dflash2" && !o.draft_model.empty() ? " df2:" + [&] {
+               // the drafter's name: its pack's file name (the key is read back by its quotes and spaces, so the characters are kept plain)
+               std::string nm = o.draft_model.substr(o.draft_model.find_last_of('/') == std::string::npos ? 0 : o.draft_model.find_last_of('/') + 1);
+               for (char& c : nm)
+                   if (!std::isalnum((unsigned char) c) && c != '.' && c != '-' && c != '_') c = '_';
+               return nm;
+           }() : std::string()) +
            // the swap space / ring (opt-in) takes VRAM of its own: its starts learn their own reserve
            [] {
                const char* fv = std::getenv("STRATA_FS_SLOTS");
@@ -2036,6 +2150,56 @@ static void vram_reserve_write(const std::string& path, const std::map<std::stri
         std::filesystem::remove(tmp, ec);
         vram_reserve_note_once("cannot be written", path);
     }
+}
+
+/// The GPU's identity in vram-reserve.json: its name and total MiB (what every context size of this card shares).
+static std::string vram_gpu_id() {
+    cudaDeviceProp p{};
+    std::string name = "unknown";
+    unsigned long long total_mib = 0;
+    if (cudaGetDeviceProperties(&p, 0) == cudaSuccess) {
+        name = p.name;
+        total_mib = (unsigned long long) (p.totalGlobalMem >> 20);
+    }
+    for (char& c : name)
+        if (c == '"' || c == '\\') c = '_';
+    return name + " " + std::to_string(total_mib) + "MiB" + g_model_key;
+}
+/// The seed entry of this start's context size: "<gpu> seed ctx<N>" = the base reserve that size ended with (a new key seeds from the nearest).
+static std::string vram_seed_key(const Options& o) {
+    return vram_gpu_id() + " seed ctx" + std::to_string((long long) o.max_context);
+}
+/// The nearest seed of this GPU to this start's context (vram_reserve_rules::nearest_seed); -1 when the file has none.
+static int64_t vram_seed_for(const std::map<std::string, int64_t>& m, const Options& o) {
+    const std::string prefix = vram_gpu_id() + " seed ctx";
+    std::vector<strata::program::vram_reserve_rules::Seed> seeds;
+    for (const auto& kv : m) {
+        if (kv.first.size() <= prefix.size() || kv.first.compare(0, prefix.size(), prefix) != 0) continue;
+        seeds.push_back({(int64_t) std::strtoll(kv.first.c_str() + prefix.size(), nullptr, 10), kv.second});
+    }
+    return strata::program::vram_reserve_rules::nearest_seed(seeds, (int64_t) o.max_context);
+}
+/// The measurements of this run for the next start, under the same key in vram-reserve.json (vram_reserve_rules, closed loop):
+/// "<key> used" (MiB: the reserve this run sized to, o.vram_reserve_mib after sizing), "<key> minfree" (MiB: the lowest free VRAM a
+/// request saw), "<key> windows" (a count: the window graph captures this run made) and "<key> wincost" (KiB per window graph capture,
+/// this run's average; the reader shifts it << 10 to bytes).  Written from the request path when the lowest free fell 16 MiB or a
+/// window was captured since the last write.  Not called when --vram-reserve-mib is given.
+static void vram_run_persist(const Options& o) {
+    const int64_t mn = g_vram_min_free_mib.load();
+    if (mn == INT64_MAX) return;
+    const auto wc = strata::core::window_capture_stats();
+    if (mn + 16 > g_vram_min_persisted && wc.captures == g_vram_captures_persisted) return;
+    const std::string file = vram_reserve_path(o);
+    if (file.empty()) return;
+    g_vram_min_persisted = mn;
+    g_vram_captures_persisted = wc.captures;
+    const std::string key = vram_reserve_key(o);
+    auto m = vram_reserve_read(file);
+    m[key + " used"] = o.vram_reserve_mib;
+    m[key + " minfree"] = mn;
+    m[key + " windows"] = (int64_t) wc.captures;
+    if (wc.captures > 0) m[key + " wincost"] = (int64_t) (wc.drop_bytes / wc.captures / 1024);
+    vram_reserve_write(file, m);
 }
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
@@ -2709,12 +2873,16 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     }
     std::vector<uint8_t> nact((size_t) nl * kTok * cpu::kNativeActBytes);
     std::vector<cpu::ActQ> qact((size_t) nl * kTok);
-    std::vector<float> x((size_t) cpu::H), out((size_t) kExperts * kTok * cpu::H);
+    // the widest layer's n_embd sizes the buffers; each layer's activation is its own n_embd (a Qwen4 pack is 2048 wide)
+    int64_t hmax = 1;
+    for (const auto& f : lay.fmt) hmax = std::max<int64_t>(hmax, f.n_embd);
+    std::vector<float> x((size_t) hmax), out((size_t) kExperts * kTok * (size_t) hmax);
     for (int64_t l = 0; l < nl; ++l)
         for (int t = 0; t < kTok; ++t) {
-            for (int i = 0; i < cpu::H; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
+            const int hd = (int) lay.fmt[(size_t) l].n_embd;
+            for (int i = 0; i < hd; ++i) x[(size_t) i] = std::sin((float) (i + 13 * t + 7 * (int) l) * 0.031f);
             const size_t at = (size_t) l * kTok + (size_t) t;
-            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), cpu::H, qact[at]);
+            if (cpu::q2_native_kernels(lay.fmt[(size_t) l].gu_type)) cpu::act_quant_any(x.data(), hd, qact[at]);
             else cpu::native_quant_act(lay.fmt[(size_t) l], x.data(), nact.data() + at * cpu::kNativeActBytes);
         }
     int n_workers[2] = {0, 0};
@@ -2735,7 +2903,7 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                         const size_t at = (size_t) l * kTok + (size_t) t;
                         jobs[j].act[t] = &qact[at];
                         jobs[j].nact[t] = nact.data() + at * cpu::kNativeActBytes;
-                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * cpu::H;
+                        jobs[j].out[t] = out.data() + ((size_t) j * kTok + (size_t) t) * (size_t) hmax;
                     }
                 }
                 const Clock::time_point t0 = Clock::now();
@@ -2816,7 +2984,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
     std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<float> out(kTok * 16 * (size_t) t.dim());   // 16 rows of dim() floats per token (2560 for Qwen3.8, 2048 for Qwen4)
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -3030,6 +3198,55 @@ static void loop_cap_shrink(const std::string& what, int64_t deficit_b) {
     std::fprintf(stderr, "strata serve: --loop-passes auto: %s (%lld MiB short; one extra pass costs about %lld MiB): the cap goes from %d to %d passes\n",
                  what.c_str(), (long long) (deficit_b >> 20), (long long) (per >> 20), g_loop_cap, cap);
     (void) start_fallback_restart("the loop's cap is too high for this card", -1, false, -1, cap);   // returns only when no restart can be made
+}
+
+// The start-up shape check.  Every shape-dependent kernel this run can reach must have an instance for the model's geometry;
+// each one answers from its own compiled instances (the *_shape_supported predicates, or fused_gr_supported / route_k_supported
+// / ple_shape_supported), so support is decided by the shape alone.  Returns "" when all of them support it, else the first
+// that does not, named, and the run is refused before anything is loaded.  Kernels that a switch reaches and that fall back to
+// the generic path for another shape are not refusals (their notes are printed where the switch is read).
+static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, int64_t k, bool remote_expert_opt, bool loop_on) {
+    using namespace strata::kernels;
+    const auto refuse = [](const std::string& kernel, const std::string& shape) {
+        return kernel + " has no instance for " + shape;
+    };
+    const std::string attn = "head_dim " + std::to_string(g.head_dim) + " and " + std::to_string(g.n_head) + " query / " +
+                             std::to_string(g.n_head_kv) + " KV heads";
+    if (!qsa_attn_shape_supported(g.head_dim, g.n_head, g.n_head_kv))
+        return refuse("the QSA attention kernels (qsa_decode_attn.cu, qsa_prompt_attn.cu)", attn);
+    const std::string idx = "an indexer of key width " + std::to_string(g.idx_key_dim) + ", " + std::to_string(g.idx_q_heads) +
+                            " heads, pooling block " + std::to_string(g.idx_block) + " and rotary " + std::to_string(g.n_rot);
+    if (!qsa_select_shape_supported(g.idx_key_dim, g.idx_q_heads, g.idx_block)) return refuse("qsa_select.cu", idx);
+    if (!native_qsa_score_shape_supported(g.idx_key_dim, g.idx_q_heads, g.idx_block)) return refuse("native_qsa_score.cu", idx);
+    if (!native_qsa_indexer_shape_supported(g.idx_key_dim, g.idx_block, g.n_rot)) return refuse("native_qsa_indexer.cu", idx);
+    const std::string res = "a residual of " + std::to_string(g.n_embd) + " with " + std::to_string(g.hc) + " streams and hc_lr " +
+                            std::to_string(g.hc_lr);
+    if (!fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) return refuse("the fused residual read (fused_gr.cu)", res);
+    if (!ple_shape_supported((int) g.n_embd, (int) g.hc)) return refuse("the PLE kernels (ple.cu, native_ple_postops.cu)", res);
+    const std::string moe = std::to_string(g.n_expert) + " experts and top-" + std::to_string(k);
+    if (!route_k_supported((int) k) || g.n_expert < 1 || g.n_expert > strata::core::kBuildMaxExperts)
+        return refuse("the route kernels (native_router.cu)", moe);
+    if (!gdn_state_shape_supported(g.ssm_state_size))
+        return refuse("the GDN kernels (native_gdn.cu, fused_gdn.cu, verify_kernels.cu)",
+                      "a state size of " + std::to_string(g.ssm_state_size));
+    if (remote_expert_opt && !strata::core::remote_expert_opt_shape_supported(g.n_embd, k))
+        return refuse("--remote-expert-opt (remote_expert_opt.cu)", res + " and top-" + std::to_string(k));
+    if (loop_on && !loop_records_k_supported(k))
+        return refuse("--loop-adapter (the loop's pick records, k a token: verify.cpp, prefill.cpp)", "top-" + std::to_string(k));
+    return {};
+}
+
+// STRATA_LOOKAHEAD_PROMOTE_VRAM: the measured host time per CPU-computed expert (us), the decode cost of a RAM-tier expert the VRAM tier would serve.
+// The pool keeps per-layer call times bucketed by how many CPU experts the layer computed (run_ms_by[b] for b jobs, the last bucket 'b or more'),
+// so the exact buckets (1 .. last - 1) give ms per job.  0 until one such layer ran.
+static double la_cpu_expert_us(const strata::core::ExpertDispatch& d) {
+    double ms = 0;
+    double jobs = 0;
+    for (size_t b = 1; b + 1 < std::size(d.run_ms_by); ++b) {
+        ms += d.run_ms_by[b];
+        jobs += (double) b * (double) d.run_n_by[b];
+    }
+    return jobs > 0.0 ? 1000.0 * ms / jobs : 0.0;
 }
 
 int main(int argc, char** argv) {
@@ -3420,6 +3637,16 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--draft") {
+            o.draft = next("--draft");
+            if (o.draft != "dflash2" && o.draft != "mtp") {
+                std::fprintf(stderr, "strata generate: --draft takes mtp or dflash2\n");
+                return 2;
+            }
+        }
+        else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
+        else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -3580,6 +3807,14 @@ int main(int argc, char** argv) {
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
         cudaDeviceProp ad{};
         if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) strata::core::apply_arch_defaults(ad.gcnArchName);
+        else (void) cudaGetLastError();
+    }
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {   // NVIDIA sm_86 (Ampere: RTX 30 series, A-series): the five speed switches of the sm_86 table are on by default unless the
+        // user set them or STRATA_SM86_PERF=0 (strata/core/arch_defaults.hpp).  GPU 0 decides; before any engine code reads them.
+        cudaDeviceProp sp{};
+        if (cudaGetDeviceProperties(&sp, 0) == cudaSuccess) strata::core::apply_sm86_defaults(sp.major, sp.minor);
         else (void) cudaGetLastError();
     }
 #endif
@@ -3768,7 +4003,7 @@ int main(int argc, char** argv) {
         const fs::path shipped = o.expert_profile;
         const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
         o.expert_profile_save = learned.string();
-        if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+        if (learned_profile_usable(learned, shipped, pec)) {
             o.expert_profile = learned.string();
             std::fprintf(stderr, "strata generate: the learned residency profile %s is used (saved on the way; STRATA_LEARN_PROFILE=0 turns it off)\n",
                          learned.string().c_str());
@@ -4233,11 +4468,21 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        strata::core::ModelGeometry g0;   // the compiled Qwen3.8 shape, replaced by the model file's own when --native names one
+        if (!o.native_shards.empty()) {
+            try {
+                strata::GgufFile gg0(o.native_shards.front());
+                int64_t k0 = g0.n_expert_used;
+                std::string ge0;
+                if (!strata::core::geometry_from_gguf(gg0, g0, k0, ge0)) g0 = strata::core::ModelGeometry();   // refused later, with its message
+            } catch (const std::exception&) { g0 = strata::core::ModelGeometry(); }
+        }
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        g_model_key = " L" + std::to_string((long long) g0.n_layers) + " E" + std::to_string((long long) g0.n_expert) + " H" +
+                      std::to_string((long long) g0.n_embd) + " F" + std::to_string((long long) g0.n_ff);
         // The mode by fit: the RAM arena (every expert loaded into RAM once) when the experts fit in this process's RAM room with the
         // memory floor kept free, the tiered mode (--mmap-experts: the hottest in a RAM tier sized from the room, the rest read from the
         // drive) when they do not.  The room is the engine's own reading (host_ram_room_bytes: MemAvailable or the cgroup limit, whichever
@@ -4326,7 +4571,7 @@ int main(int argc, char** argv) {
                 const fs::path shipped = o.expert_profile;
                 const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
                 o.expert_profile_save = learned.string();
-                if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+                if (learned_profile_usable(learned, shipped, pec)) {
                     o.expert_profile = learned.string();
                     std::fprintf(stderr, "strata generate: latent experts: the learned residency profile %s is used (saved on the way; STRATA_LATENT_LEARN_PROFILE=0 turns it off)\n",
                                  learned.string().c_str());
@@ -4343,7 +4588,7 @@ int main(int argc, char** argv) {
             const fs::path shipped = o.expert_profile;
             const fs::path learned = (shipped.parent_path().empty() ? fs::path(".") : shipped.parent_path()) / "profile-learned.bin";
             o.expert_profile_save = learned.string();
-            if (fs::exists(learned, pec) && profile_dims_match(learned, shipped)) {
+            if (learned_profile_usable(learned, shipped, pec)) {
                 o.expert_profile = learned.string();
                 std::fprintf(stderr, "strata generate: STRATA_LEARN_PROFILE: the learned residency profile %s is used (saved on the way)\n", learned.string().c_str());
             } else {
@@ -4531,6 +4776,30 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                // The start-up shape check: no model-name or arch-name test.  The kernels this run reaches decide by the
+                // shape (kernel_shape_refusal); a refusal names the kernel.  The switches that fall back to the generic
+                // path for another shape are noted here, once, before the run starts.
+                if (std::getenv("STRATA_QWEN4_EXPERIMENTAL") != nullptr)
+                    std::fprintf(stderr, "strata generate: STRATA_QWEN4_EXPERIMENTAL is ignored: the kernels' shape check decides\n");
+                {
+                    const std::string refusal = kernel_shape_refusal(g, K, o.remote_expert_opt, !o.loop_adapter.empty());
+                    if (!refusal.empty()) {
+                        std::fprintf(stderr, "strata generate: %s: %s; this build cannot run this model's shape with it\n",
+                                     o.native_preset.c_str(), refusal.c_str());
+                        return 1;
+                    }
+                }
+                if (const char* u = std::getenv("STRATA_HC_UPMIX"); (u == nullptr || u[0] != '0') &&
+                                                                    !strata::prefill::gr_upmix_shape_supported(g.n_embd, g.hc_lr))
+                    std::fprintf(stderr, "strata generate: STRATA_HC_UPMIX (default on) has no compiled instance for this model's residual "
+                                         "width and hc_lr: its up projection runs unfused\n");
+                if (const char* c = std::getenv("STRATA_GDN_CHUNKED"); c != nullptr && std::atoi(c) != 0 &&
+                                                                       !strata::prefill::gdn_chunked_shape_supported(g.ssm_v_heads, g.ssm_conv_channels))
+                    std::fprintf(stderr, "strata generate: STRATA_GDN_CHUNKED's shape rule (value heads a multiple of key heads, "
+                                         "at most 3 value heads per key head, conv channels (2 key heads + value heads) x 128) "
+                                         "does not hold for this model: its recurrence runs the generic kernels\n");
+                // a Qwen4 file carries its nextn (MTP) block as blk.<n_layers>; the pack leaves it out, so the dense walk stops at the trunk
+                if (g.family == strata::ModelFamily::Qwen4Exp) strata::core::NativeDense::set_trunk_layers((int) g.n_layers);
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
@@ -4640,7 +4909,7 @@ int main(int argc, char** argv) {
         std::string loop_sum, loop_err;
         size_t loop_fb0 = 0, loop_fb1 = 0, loop_tb = 0;
         const bool loop_measured = cudaMemGetInfo(&loop_fb0, &loop_tb) == cudaSuccess;
-        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, g.n_expert_used,
                                                 loop_sum, loop_err)) {
             std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
             return 2;
@@ -4701,7 +4970,8 @@ int main(int argc, char** argv) {
                 loop_sum.clear();
                 loop_err.clear();
                 // (loop_adapter_load frees the first load before it takes the new one; the free-memory delta below is then the new count's)
-                if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, loop_sum, loop_err)) {
+                if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc, g.n_expert_used, loop_sum,
+                                                loop_err)) {
                     std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
                     return 2;
                 }
@@ -5047,6 +5317,17 @@ int main(int argc, char** argv) {
         ss.block.dump = half_stage;
     }
 
+    // The fused hyper-connection read's compiled instance for this model's shape, before any Verifier::init runs
+    // fused_gr_check. Qwen3.8 selects the default instance (unchanged); any other shape exits in fused_gr_select.
+    strata::kernels::fused_gr_select((int) g.n_embd, (int) g.hc, (int) g.hc_lr);
+    strata::core::set_model_top_k((int) g.n_expert_used);   // the rank bounds (stand-in ranks, tail skip) are the model's: ranks 0..k-1
+    strata::core::lowrank_set_shape(g.n_embd, g.n_ff, g.n_expert, g.n_layers);   // the low-rank copies' sizes; a file of another shape or model is refused (STRATA_LOWRANK=1: one line)
+    strata::core::layer_skip_set_experts((int) g.n_expert);   // layer-skips.bin's columns are the model's experts
+#if defined(STRATA_PREFILL_MMQ)
+    if (!strata::prefill::fused::native_set_shape(g.n_embd, g.n_ff))   // the native fused prompt experts: Qwen3.8's shape, and Qwen4's with STRATA_PF_FUSED_Q4=1
+        std::fprintf(stderr, "strata generate: the native fused prompt experts are for n_embd 2560 / n_ff 640 (Qwen3.8), or 2048 / 512 "
+                             "(Qwen4, STRATA_PF_FUSED_Q4=1): this model's prompt experts run the MMQ / FP16 path\n");
+#endif
     strata::core::Doorbell db;
     if (strata::core::doorbell_init(g, K, db) == 0) {
         std::fprintf(stderr, "strata generate: doorbell_init failed\n");
@@ -5061,7 +5342,7 @@ int main(int argc, char** argv) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host;   // sized after open: 16 * table width floats (the gather's output)
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5087,6 +5368,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // The gather writes 16 rows of the table's width; the PLE block consumes n_embd floats. Qwen3.8: 16 x 160 = 2560;
+        // Qwen4-35B-A3B: 16 x 128 = 2048. A table whose width does not fill n_embd is refused before anything runs.
+        if (16ull * ple_table.dim() != (uint64_t) g.n_embd) {
+            std::fprintf(stderr, "strata generate: the PLE table is %u values wide; 16 heads of it give %llu, not n_embd %lld\n",
+                         (unsigned) ple_table.dim(), (unsigned long long) (16ull * ple_table.dim()), (long long) g.n_embd);
+            return 1;
+        }
+        ple_emb_host.assign((size_t) 16 * ple_table.dim(), 0.0f);
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
@@ -5193,7 +5482,31 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = strata::kernels::ple_artifact_consts();   // Qwen3.8's, the default
+        // The n-gram hash's multipliers and the 16 heads' vocab sizes and row offsets are the model file's own (Qwen4's heads are
+        // ~10M entries, Qwen3.8's ~20M): take them from its metadata when it carries all three arrays at the expected counts.
+        if (!o.native_shards.empty()) {
+            try {
+                const strata::GgufFile pg(o.native_shards.front());
+                const std::string pp = std::string(strata::model_family_arch(g.family)) + ".ple.";
+                const strata::MetaValue* vm = pg.get(pp + "layer_multipliers");
+                const strata::MetaValue* vv = pg.get(pp + "head_vocab_sizes");
+                const strata::MetaValue* vo = pg.get(pp + "head_offsets");
+                if (vm && vv && vo && vm->count == (uint64_t) strata::kernels::NGRAM_SIZE && vv->count == (uint64_t) strata::kernels::PLE_N_HEADS &&
+                    vo->count == (uint64_t) strata::kernels::PLE_N_HEADS && vm->items.size() == vm->count && vv->items.size() == vv->count &&
+                    vo->items.size() == vo->count) {
+                    strata::kernels::PleConsts fc{};
+                    for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) fc.mult[i] = vm->items[(size_t) i].u;
+                    for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
+                        fc.vocab[i] = vv->items[(size_t) i].u;
+                        fc.offset[i] = vo->items[(size_t) i].u;
+                    }
+                    ss.ple.consts = fc;
+                    std::fprintf(stderr, "strata generate: PLE hash constants from the model file (head 0 vocab %llu)\n",
+                                 (unsigned long long) fc.vocab[0]);
+                }
+            } catch (const std::exception&) {}   // keep the built-in constants
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -5201,8 +5514,9 @@ int main(int argc, char** argv) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+        ss.ple.n_embd = g.n_embd;
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes(g.n_embd)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -5458,28 +5772,71 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        // STRATA_MASK=<share> (opt-in, changes the output): per layer the least-used experts of the profile are masked at the router (the
-        // profile ranks every pair; a pair it does not rank counts as the least used).  The floor and edge are route-resident's
-        // (STRATA_ROUTE_RESIDENT_RANKS, default 6-9; STRATA_ROUTE_RESIDENT_EDGE, default off).  Unset: nothing here runs.
+        // STRATA_MASK=<share> (opt-in, changes the output): per layer the least-used experts are masked at the router.  "Least used" is
+        // measured use only, never the file's order: the usage scores beside --expert-profile-save (<save>.scores), else the learned profile
+        // (<save>), else the profile in use, each only when it carries use (a profile whose counts table is all zero carries none).  With no
+        // use anywhere the mask starts EMPTY (nothing masked) and the log says so.  The floor and edge are route-resident's
+        // (STRATA_ROUTE_RESIDENT_RANKS, default 6 to the last rank k-1; STRATA_ROUTE_RESIDENT_EDGE, default off).  Unset: nothing here runs.
         // (default since 7 Nov: STRATA_MASK=learn when route-resident stand-ins are configured; =0 turns it off - strata::core::mask_env)
         if (const char* mv = strata::core::mask_env()) {
             const bool mlearn = strata::core::mask_learn_env();   // STRATA_MASK=learn: the share is the learner's start (p0), see mask_learn_begin
             const double share = mlearn ? 0.05 : std::min(0.95, std::atof(mv));
             if (share > 0.0) {
-                int mlo = 6, mhi = 9;
-                if (const char* rv = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rv, "%d-%d", &mlo, &mhi);
+                // the default ranks: the stand-ins' first rank (6) to the model's last rank (k - 1, the top-k's last rank)
+                int mlo = 6, mhi = (int) g.n_expert_used - 1;
+                if (const char* rv = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                    std::sscanf(rv, "%d-%d", &mlo, &mhi);
+                    strata::core::clamp_rank_range(mlo, mhi, "STRATA_ROUTE_RESIDENT_RANKS");
+                }
                 float medge = -1.0f;
                 if (const char* ev = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) medge = (float) std::atof(ev);
                 const int64_t nl = g.n_layers, ne = g.n_expert;
-                std::vector<int64_t> pos((size_t) (nl * ne), INT64_MAX);
-                for (size_t r = 0; r < profile.size(); ++r) {   // profile[r] = (layer, expert), hottest first
-                    const int64_t i = (int64_t) profile[r].first * ne + profile[r].second;
-                    if (i >= 0 && i < nl * ne && pos[(size_t) i] == INT64_MAX) pos[(size_t) i] = (int64_t) r;
+                const std::string& save_p = o.expert_profile_save;
+                const auto ranked_pos = [&](const std::vector<std::pair<int32_t, int32_t>>& prof) {
+                    std::vector<int64_t> p((size_t) (nl * ne), INT64_MAX);
+                    for (size_t r = 0; r < prof.size(); ++r) {   // prof[r] = (layer, expert), hottest first
+                        const int64_t i = (int64_t) prof[r].first * ne + prof[r].second;
+                        if (i >= 0 && i < nl * ne && p[(size_t) i] == INT64_MAX) p[(size_t) i] = (int64_t) r;
+                    }
+                    return p;
+                };
+                std::vector<int64_t> pos = ranked_pos(profile);
+                const char* src = nullptr;   // where the ranking came from (nullptr: none, the mask starts empty)
+                std::vector<float> use_slow, use_card;
+                if (!save_p.empty() && strata::core::read_profile_scores(save_p + ".scores", nl, ne, use_slow, use_card) &&
+                    std::any_of(use_slow.begin(), use_slow.end(), [](float x) { return x > 0.0f; })) {
+                    // the scores rank the pairs, the least used last; a tie keeps the profile's order, then the index
+                    std::vector<int64_t> order((size_t) (nl * ne));
+                    std::iota(order.begin(), order.end(), (int64_t) 0);
+                    std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                        if (use_slow[(size_t) a] != use_slow[(size_t) b]) return use_slow[(size_t) a] > use_slow[(size_t) b];
+                        if (pos[(size_t) a] != pos[(size_t) b]) return pos[(size_t) a] < pos[(size_t) b];
+                        return a < b;
+                    });
+                    for (size_t r = 0; r < order.size(); ++r) pos[(size_t) order[r]] = (int64_t) r;
+                    src = "the learned usage scores";
+                } else {
+                    const bool in_use_learned = !save_p.empty() && save_p == o.expert_profile;
+                    bool learned_ok = false;
+                    if (!save_p.empty() && !in_use_learned && std::filesystem::exists(save_p) && !strata::core::profile_counts_all_zero(save_p, nl, ne)) {
+                        std::vector<std::pair<int32_t, int32_t>> learned;
+                        int64_t lslots = 0;
+                        std::string lerr;
+                        if (strata::core::read_expert_profile(save_p, nl, ne, learned, lslots, lerr)) {
+                            pos = ranked_pos(learned);
+                            learned_ok = true;
+                            src = "the learned profile";
+                        } else
+                            std::fprintf(stderr, "strata: STRATA_MASK: the learned profile %s is not used for the mask: %s\n", save_p.c_str(), lerr.c_str());
+                    }
+                    if (!learned_ok && !strata::core::profile_counts_all_zero(o.expert_profile, nl, ne))
+                        src = in_use_learned ? "the learned profile" : "the profile";   // (pos is the profile in use's ranking)
                 }
+                if (src == nullptr) std::fill(pos.begin(), pos.end(), INT64_MAX);   // no use anywhere: nothing ranks, so nothing is masked
                 std::vector<uint8_t> host((size_t) (nl * ne), 0);
                 const int64_t per = (int64_t) std::floor(share * (double) ne);
                 if (mlearn) host = strata::core::mask_learn_begin(nl, ne, pos);
-                if (!mlearn) for (int64_t il = 0; il < nl; ++il) {
+                if (!mlearn && src != nullptr) for (int64_t il = 0; il < nl; ++il) {
                     std::vector<int> order((size_t) ne);
                     std::iota(order.begin(), order.end(), 0);
                     std::stable_sort(order.begin(), order.end(),
@@ -5487,7 +5844,7 @@ int main(int argc, char** argv) {
                     for (int64_t q = 0; q < per; ++q) host[(size_t) (il * ne + order[(size_t) q])] = 1;
                 }
                 // STRATA_MASK_FLOOR: the mask's own floor.  Unset or "standin": the stand-ins' floor (mlo).  "all": 0, masked picks move at every
-                // rank.  A number 0..10 (for tests) is the floor itself.  mlo stays the SSD-demand cost floor (route_mask_set's cost_lo).
+                // rank.  A number 0..k (for tests, k the top-k) is the floor itself.  mlo stays the SSD-demand cost floor (route_mask_set's cost_lo).
                 int mfloor = mlo;
                 bool mfall = false, mfnum = false;
                 int mfn = 0;
@@ -5500,11 +5857,12 @@ int main(int argc, char** argv) {
                         bool digits = fv[0] != '\0';
                         for (const char* c = fv; *c != '\0'; ++c) digits = digits && *c >= '0' && *c <= '9';
                         mfn = digits ? std::atoi(fv) : -1;
-                        if (mfn >= 0 && mfn <= 10) {
+                        if (mfn >= 0 && mfn <= (int) g.n_expert_used) {   // 0..k: k is past the last rank (no rank moves)
                             mfnum = true;
                             mfloor = mfn;
                         } else
-                            std::fprintf(stderr, "strata: STRATA_MASK_FLOOR=%s is not standin, all or 0..10: the stand-ins' floor is used\n", fv);
+                            std::fprintf(stderr, "strata: STRATA_MASK_FLOOR=%s is not standin, all or 0..%d: the stand-ins' floor is used\n", fv,
+                                         (int) g.n_expert_used);
                     }
                 }
                 char mfdesc[160];
@@ -5514,11 +5872,18 @@ int main(int argc, char** argv) {
                     std::snprintf(mfdesc, sizeof mfdesc, "mask floor: %d (ranks below %d exact, STRATA_MASK_FLOOR=%d)", mfn, std::max(0, mfn - 1), mfn);
                 else
                     std::snprintf(mfdesc, sizeof mfdesc, "mask floor: the stand-ins' (ranks below %d exact)", std::max(0, mlo - 1));
+                // The router's shape must be set before route_mask_set checks its count. route_cfg_init (Verifier::init)
+                // resets the shape to 512 x 10, and Verifier::init sets it again after that, so both calls stay.
+                strata::kernels::route_cfg_set_experts((int) g.n_expert, (int) g.n_expert_used);
                 std::string merr;
-                if (strata::kernels::route_mask_set(host.data(), nl, ne, mfloor, medge, merr, mlo))
-                    std::fprintf(stderr, "strata: STRATA_MASK=%.2f: %lld of %lld experts per layer masked (%s, edge %g; profile %s)\n",
-                                 share, (long long) per, (long long) ne, mfdesc, (double) medge, o.expert_profile.c_str());
-                else
+                if (strata::kernels::route_mask_set(host.data(), nl, ne, mfloor, medge, merr, mlo)) {
+                    if (src != nullptr)
+                        std::fprintf(stderr, "strata: STRATA_MASK=%.2f: %lld of %lld experts per layer masked, least used by %s (%s, edge %g; profile %s)\n",
+                                     share, (long long) per, (long long) ne, src, mfdesc, (double) medge, o.expert_profile.c_str());
+                    else
+                        std::fprintf(stderr, "strata: STRATA_MASK=%.2f: no usage evidence (no usage scores, and neither the learned profile nor the profile %s carries use): mask empty, 0 experts masked (%s, edge %g)\n",
+                                     share, o.expert_profile.c_str(), mfdesc, (double) medge);
+                } else
                     std::fprintf(stderr, "strata: STRATA_MASK: off (%s)\n", merr.c_str());
             }
         }
@@ -5619,7 +5984,7 @@ int main(int argc, char** argv) {
     // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
-    const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();   // (serve: STRATA_PF_ZERO_BORROW may turn it off, below)
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -6640,10 +7005,47 @@ int main(int argc, char** argv) {
 
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+    // --draft dflash2: the block drafter (src/core/dflash2.cpp); use_df2 is set when its pack loads (the rule below), and it stays
+    // on only if its verifier taps, head and round graphs come up with the verify window
+    bool use_df2 = false;
+#if defined(STRATA_HAVE_DFLASH2)
+    strata::core::Dflash2Drafter df2;
+    if (o.draft == "dflash2") {
+        // the rule of the Flash-Next build: the DFlash2 drafter drafts and the MTP is its fallback, so it needs --mtp with --spec 2 or more and a
+        // pack; otherwise it is off and the MTP drafts as before
+        const char* why = o.mtp.empty() || o.spec < 2 ? "it needs --mtp (the fallback) with --spec 2 or more"
+                          : o.draft_model.empty()   ? "it needs --draft-model PACK (a DF2P drafter pack)"
+                          : o.batch > 0             ? "it is not wired into --batch in this build"
+                                                    : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
+            o.draft = "mtp";
+        } else if (df2.load(o.draft_model, 0, err)) {
+            // the drafter reads its pack now (before the host arena is registered); the verifier's taps, the head and the round graphs are
+            // set up with the verify window below, and any of them that fails turns the drafter off there
+            use_df2 = true;
+            if (o.draft_cap > 0 && o.spec > o.draft_cap) {
+                std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (--draft-cap)\n", o.draft_cap);
+                o.spec = o.draft_cap;
+            }
+        } else {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            o.draft = "mtp";
+        }
+    }
+#else
+    if (o.draft == "dflash2") {
+        std::fprintf(stderr, "strata generate: --draft dflash2 needs a CUDA or HIP build (STRATA_HAVE_DFLASH2); the MTP drafts instead\n");
+        o.draft = "mtp";
+    }
+#endif
     strata::core::MtpDrafter mtp;
-    // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
-    // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    // the draft layer's geometry: the target's own (the drafter is that model's MTP head, so its attention, hyper-connection and
+    // K/V shapes are the target's). Its routed expert count and blob come from its own dir (MtpDrafter::load reads experts.txt;
+    // 512 for QFN's Q2_0 pack even when the target is pruned), so the target's n_expert is not used by the drafter.
+    // `static` because MtpDrafter keeps a reference; the batch slots' draft-KV copies use this one too
+    static strata::core::ModelGeometry draft_geometry;
+    draft_geometry = g;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -6654,8 +7056,7 @@ int main(int argc, char** argv) {
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
         if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
-        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
-        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
+        // the draft layer is the target's MTP head (draft_geometry above); `static` because MtpDrafter keeps a reference
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
         const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
@@ -7088,6 +7489,12 @@ int main(int argc, char** argv) {
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(STRATA_HAVE_DFLASH2)
+                        // the DFlash2 drafter's head and logits bind after this (its pack, ring and buffers are loaded already)
+                        if (use_df2 && native_head.loaded())
+                            mtp_b += (int64_t) df2.bind_bytes(native_head.row_bytes(), n_vocab,
+                                                              o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab);
+#endif
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
                             : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
                         const int64_t room = (int64_t) strata::core::device_free_bytes() -
@@ -7295,21 +7702,45 @@ int main(int argc, char** argv) {
             }
 #endif
         }
-        // the reserve this machine and setup learned on an earlier start (vram-reserve.json, see the serve path): the
-        // sizing below cannot see what is allocated after the cache, so a start that ended low raised it there
+        // The automatic reserve (vram_reserve_rules::reserve_mib), computed after the draft head and the swap space are sized (below).
+        // A key with a closed loop (vram-reserve.json: "<key> used" and "<key> minfree", written by the last run) is sized from what that
+        // run used and the lowest free it saw; the measurement holds everything allocated after the cache, so nothing is added to it.
+        // Otherwise (a first start or a new key) the base is this key's learned value, else the nearest seed of this GPU (the same GPU, the
+        // closest context size), else the default.  --vram-reserve-mib given: nothing is read and nothing is added.
+        std::map<std::string, int64_t> vram_file;
+        namespace vr = strata::program::vram_reserve_rules;
+        vr::Terms rt;
+        rt.default_mib = o.vram_reserve_mib;   // the default this start would use anyway (the closed loop's floor)
         if (!o.vram_reserve_given) {
-            const auto learned = vram_reserve_read(vram_reserve_path(o));
-            auto it = learned.find(vram_reserve_key(o));
-            if (it == learned.end()) {   // a swap-space / ring start with nothing of its own yet: the setup's reserve without it (its slots are set aside on top)
-                const std::string k = vram_reserve_key(o);
-                const size_t fsp = k.rfind(" fs");
-                if (fsp != std::string::npos) it = learned.find(k.substr(0, fsp));
-            }
-            if (it != learned.end()) {
-                o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
-                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
-                                     "start ended below the %lld MiB line; --vram-reserve-mib N sets it)\n",
-                             o.vram_reserve_mib, (long long) g_vram_safe_mib);
+            vram_file = vram_reserve_read(vram_reserve_path(o));
+            const std::string key = vram_reserve_key(o);
+            const auto used_it = vram_file.find(key + " used"), minfree_it = vram_file.find(key + " minfree");
+            if (used_it != vram_file.end() && minfree_it != vram_file.end()) {
+                rt.used_mib = used_it->second;
+                rt.min_free_mib = minfree_it->second;
+                // this key's learned value stays a floor (not an addend): the serve path's bumps (a start that ended low, a window
+                // graph that could not be captured) still raise the reserve, and nothing is counted twice
+                if (const auto lk = vram_file.find(key); lk != vram_file.end())
+                    rt.default_mib = std::max<int64_t>(rt.default_mib, lk->second);
+                std::fprintf(stderr, "strata generate: VRAM reserve from the last start on this machine and setup (it used %lld MiB and "
+                                     "its lowest free was %lld MiB; --vram-reserve-mib N sets it)\n",
+                             (long long) rt.used_mib, (long long) rt.min_free_mib);
+            } else {
+                auto it = vram_file.find(key);
+                if (it == vram_file.end()) {   // a swap-space / ring start with nothing of its own yet: the setup's reserve without it (its slots are set aside on top)
+                    const size_t fsp = key.rfind(" fs");
+                    if (fsp != std::string::npos) it = vram_file.find(key.substr(0, fsp));
+                }
+                if (it != vram_file.end()) {
+                    o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, it->second);
+                    std::fprintf(stderr, "strata generate: VRAM reserve %d MiB (learned on this machine and setup: the last "
+                                         "start ended below the %lld MiB line; --vram-reserve-mib N sets it)\n",
+                                 o.vram_reserve_mib, (long long) g_vram_safe_mib);
+                } else if (const int64_t seed = vram_seed_for(vram_file, o); seed >= 0) {
+                    o.vram_reserve_mib = (int) std::max<int64_t>(o.vram_reserve_mib, seed);
+                    std::fprintf(stderr, "strata generate: VRAM reserve base %d MiB (a new context size on this GPU: the nearest one "
+                                         "learned on this machine, seeded from it; --vram-reserve-mib N sets it)\n", o.vram_reserve_mib);
+                }
             }
         }
         const int64_t prefill_mib = owned_prefill_mib();
@@ -7322,6 +7753,11 @@ int main(int argc, char** argv) {
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && native_head.loaded())   // the DFlash2 drafter's head and logits, bound after this (see the expert cache's sizing)
+            mtp_bind += (int64_t) df2.bind_bytes(native_head.row_bytes(), n_vocab,
+                                                 o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab);
+#endif
         // STRATA_RING / STRATA_FS_SLOTS (opt-in): the swap space takes <slots> experts of every layer after the cache is sized; the flag
         // sets its own room aside here (as foresight_swap_from_env sizes it: STRATA_FS_SLOTS, else 8 with the ring, at most 64).  Unset: 0.
         int64_t fs_bytes = 0;
@@ -7331,10 +7767,41 @@ int main(int argc, char** argv) {
             const int fs_n = std::min(64, fv != nullptr ? std::atoi(fv) : rv != nullptr && std::atoi(rv) != 0 ? 8 : 0);
             if (fs_n > 0) {
                 const auto& lay = strata::kernels::cpu::expert_layout();
-                for (int64_t l = 0; l < (int64_t) strata::core::kCompiledGeometry.n_layers; ++l) fs_bytes += (int64_t) fs_n * (int64_t) lay.blob_bytes(l);
+                for (int64_t l = 0; l < g.n_layers; ++l) fs_bytes += (int64_t) fs_n * (int64_t) lay.blob_bytes(l);
                 std::fprintf(stderr, "strata generate: expert cache auto: %lld MiB set aside for the swap space (%d slots a layer; STRATA_RING / "
                                      "STRATA_FS_SLOTS)\n", (long long) (fs_bytes >> 20), fs_n);
             }
+        }
+        // The automatic reserve (vram_reserve_rules::reserve_mib).  The window graphs this start captures (each verify size up to the
+        // widest window) are priced at the measured cost of an earlier run or the RTX 3060 seed: a first start prices all of them on the
+        // base, a closed loop only the ones beyond the last run's captures (its measured reserve already holds those).  Not priced: cuBLAS's
+        // 32 MiB workspace (the prompt path's owned buffers already count it, or it is lent from the cache) and the K/V growth (the cache
+        // gives those cells first, so its cost is not known at sizing).
+        if (!o.vram_reserve_given) {
+            const std::string key = vram_reserve_key(o);
+            rt.base_mib = o.vram_reserve_mib;   // a first start: the learned / seed / default base (above); a closed loop does not use it
+            rt.windows = o.batch_mtp ? (int64_t) strata::kernels::kVerifyMaxT
+                                     : (int64_t) std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+            if (const auto it = vram_file.find(key + " wincost"); it != vram_file.end() && it->second > 0) rt.window_bytes = it->second << 10;   // KiB -> bytes
+            // the window graphs the last run captured (no entry: it held the ones this start prices, so none are added)
+            rt.windows_prev = rt.windows;
+            if (const auto it = vram_file.find(key + " windows"); it != vram_file.end()) rt.windows_prev = it->second;
+            const bool closed = vr::closed_loop(rt);
+            const int64_t extra_windows = closed ? std::max<int64_t>(0, rt.windows - rt.windows_prev) : rt.windows;
+            const int64_t reserve = vr::reserve_mib(rt, g_vram_safe_mib);
+            g_vram_base_mib = vr::seed_base_mib(rt, g_vram_safe_mib);   // what a new key seeds from: the base without the window graphs held
+            o.vram_reserve_mib = (int) reserve;
+            if (closed)
+                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = max(floor %lld, used %lld - lowest free %lld + safe line %lld) "
+                                     "+ %lld extra window graph(s) x %.1f MiB (%s)\n", o.vram_reserve_mib, (long long) rt.default_mib,
+                             (long long) rt.used_mib, (long long) rt.min_free_mib, (long long) g_vram_safe_mib, (long long) extra_windows,
+                             (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured");
+            else
+                std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = base %lld + %lld window graph(s) x %.1f MiB (%s)\n",
+                             o.vram_reserve_mib, (long long) rt.base_mib, (long long) extra_windows,
+                             (double) rt.window_bytes / (double) (1 << 20), rt.window_bytes == vr::kWindowSeedBytes ? "seed" : "measured");
+        } else {
+            g_vram_base_mib = o.vram_reserve_mib;   // --vram-reserve-mib given: that reserve is the base, nothing is added
         }
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + fs_bytes;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -7644,6 +8111,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+    }
+    // The RAM tier is sized from what the VRAM cache will NOT hold.  The sizing above only read the host room; nothing is pinned yet
+    // (pin_cache_complement, later, pins the experts outside the cache capped at this budget).  Every expert in VRAM, no prompt lend
+    // (its refill reads the RAM copy) and one device: no tier at all.  An explicit --resident-budget-gib or STRATA_RAM_TIER_GIB stays.
+    // A partial fit keeps the auto size: pin_cache_complement already takes min(budget, bytes outside the cache).
+    if (ram_tier_auto_sized && o.mmap_experts && o.resident_budget > 0 && !multi_gpu && !remote_caches && o.peer_device < 0 &&
+        (o.prefill_chunk <= 0 || o.no_prefill_borrow) &&
+        xcache.slots() > 0 && xcache.slots() >= (int64_t) g.n_layers * (int64_t) g.n_expert) {
+        o.resident_budget = 0;
+        ram_tier_auto_sized = false;
+        src.set_io_overlay(false);
+        std::fprintf(stderr, "strata generate: RAM tier not needed: every expert fits the VRAM cache (%lld slots for %lld experts)\n",
+                     (long long) xcache.slots(), (long long) g.n_layers * (long long) g.n_expert);
     }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
@@ -8002,7 +8482,7 @@ int main(int argc, char** argv) {
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
     }
 
-    if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+    if (remote_opt && !remote_opt->init(K, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
@@ -8029,11 +8509,101 @@ int main(int argc, char** argv) {
     // STRATA_MASK: the masked experts leave the RAM tier first (empty mask: nothing changes)
     if (auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp)) fsrc->set_mask_low(strata::kernels::route_mask_host());
     drive.d.n_expert = g.n_expert;
+    drive.d.n_embd = g.n_embd;
     drive.d.n_layers = g.n_layers;
     drive.d.jobs.resize((size_t) K);
     // CS-T: routing-aware prefetch of the file tier (the GGUF in place): the next layer's router on this layer's MoE
     // input predicts its experts and their pages are warmed meanwhile.  It only warms pages; STRATA_LOOKAHEAD=0 is
     // the A/B arm, STRATA_LOOKAHEAD_K the experts per token (default 10).
+    // The model's files (session_identity's model fingerprint): what the loaders resolved - the CLI inputs, the pack's files, the MTP
+    // files and - from the expert source itself - every file its experts were read from.  Used by the early identity below and by
+    // session_identity (the disk sessions), so both sample the same files.
+    auto model_input_files = [&]() {
+        strata::core::SessionInputs in;
+        in.native_shards = o.native_shards;
+        in.native_dense = o.native_dense_gguf;
+        in.native_head = o.native_head_shards;
+        in.embedding = o.embd_gguf;
+        in.ple = o.ple_gguf;
+        in.pack = o.pack;
+        in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+        if (srcp != nullptr) in.experts = srcp->model_inputs();
+        std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
+        // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
+        if (!o.pack.empty()) {
+            for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
+            for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
+                files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
+            if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
+        }
+        if (!o.mtp.empty()) {
+            for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
+            files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
+        }
+        return files;
+    };
+    // The model identity, computed once for every learned file (learned_identity.hpp): the fingerprint the LAM2 / LRC2 / LAL1 files and the
+    // disk sessions are keyed to, and the model's layers and experts that the learned-state files check their own shape against.  It is set
+    // before any learned file is loaded (the online tuner, the layer histogram, the slot share and layer shadow files, all below or lazily in
+    // the decode).  model_fp is the value session_identity uses too.  Cost: the head and the tail (1 MiB each) of every model file, read once,
+    // hashed as samples.  Unknown (a model file is missing): the learned files are neither loaded nor saved.
+    std::optional<uint64_t> model_fp;
+    {
+        uint64_t fp = 0;
+        std::string fe;
+        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
+            model_fp = fp;
+            strata::core::learned_identity_set(fp, g.n_layers, g.n_expert);
+        } else {
+            std::fprintf(stderr, "strata: the model identity is unknown (%s): the learned state files are neither loaded nor saved\n", fe.c_str());
+        }
+    }
+    // The learned profile in use (taken before the model's files were opened, so it is checked here, at the identity): its <profile>.key sidecar
+    // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the file and its key are
+    // set aside as <profile>.stale-<their identity> (nothing is deleted); this start keeps the experts it already placed, writes nothing, and the
+    // next start uses the shipped profile and writes a fresh keyed file.
+    if (g_learned_profile_taken && model_fp) {
+        std::ifstream kf(o.expert_profile + ".key");
+        if (kf) {
+            std::stringstream ks;
+            ks << kf.rdbuf();
+            const std::string key_text = ks.str();
+            if (key_text != strata::core::learned_key_line("profile-learned 1")) {
+                // the other model's identity hex: the fourth word of its key line ("profile-learned 1 fingerprint <hex> ...")
+                std::istringstream kl(key_text);
+                std::string w0, w1, w2, hex = "unknown";
+                kl >> w0 >> w1 >> w2 >> hex;
+                const std::string stale = o.expert_profile + ".stale-" + hex;
+                std::error_code rec;
+                std::filesystem::rename(o.expert_profile, stale, rec);
+                if (!rec) std::filesystem::rename(o.expert_profile + ".key", stale + ".key", rec);
+                g_profile_stale = true;   // no write from this process either way: the file it would replace is another model's
+                if (rec)
+                    std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (identity %s) and could not be set aside (%s): this start keeps the experts it placed and writes no profile\n",
+                                 o.expert_profile.c_str(), hex.c_str(), rec.message().c_str());
+                else
+                    std::fprintf(stderr, "strata generate: the learned residency profile %s is for another model (identity %s): set aside as %s; this start keeps the experts it placed and writes no profile, the next start uses the shipped profile\n",
+                                 o.expert_profile.c_str(), hex.c_str(), stale.c_str());
+            }
+        }
+    }
+    if (const char* lam = std::getenv("STRATA_LA_MODEL"); lam != nullptr && lam[0] != '\0') {
+        if (model_fp)
+            strata::kernels::la_learn_set_model(*model_fp);   // the LAL1 learner's key too: the same value the later call sets
+        else
+            std::fprintf(stderr, "strata: STRATA_LA_MODEL %s: the model identity is unknown: a LAM2 predictor file is refused\n", lam);
+    }
+    // The low-rank copies' identity (an LRC2 file is loaded only with it), from the same value; printed as an INFO key when STRATA_LOWRANK=1
+    if (const char* lr = std::getenv("STRATA_LOWRANK"); lr != nullptr && lr[0] == '1') {
+        if (model_fp) {
+            strata::core::lowrank_set_model(*model_fp);
+            // the identity as an INFO key (serve/lowrank_maint.py passes it to tools/lowrank_fit.py as --model-fp).  The 0x prefix keeps the
+            // server's INFO reader from taking an all-digit value for a number.
+            std::printf("INFO model_identity=0x%016llx\n", (unsigned long long) *model_fp);
+            std::fflush(stdout);
+        } else
+            std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown: an LRC2 copy file is refused\n");
+    }
     strata::core::RouterLookahead lookahead;
     // #1348, one prefetch design: with the Foresight swap space on (STRATA_FS_SLOTS) the look-ahead also runs on the pinned-RAM
     // tiers, where there are no pages to warm, and feeds its predictions to the swap space (STRATA_FS_AHEAD=0: not)
@@ -8060,18 +8630,25 @@ int main(int argc, char** argv) {
                 routers[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
             }
-            // STRATA_LOOKAHEAD_K=<n>: experts predicted per token (default 10); =floor: the first rank the stand-in floor replaces
+            // STRATA_LOOKAHEAD_K=<n>: experts predicted per token (default: the model's top-k); =floor: the first rank the stand-in floor replaces
             // (STRATA_ROUTE_RESIDENT_RANKS lo): a stand-in covers every pick from there on, so only the picks above it are read ahead
             const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
             // default (SPEC 20 9j: 55.0 against 44.8 tok/s, drive 9 against 64 MB a token): "floor" whenever the stand-in floor is on, so only the picks it cannot
             // replace are read ahead; STRATA_LOOKAHEAD_K=10 restores the earlier breadth.  The look-ahead only moves pages: no output changes.
-            int la_k = 10;
+            // the model's own top-k is the breadth by default (not a fixed 10: the look-ahead runs any (experts, k) the route kernels have)
+            const int model_k = (int) g.n_expert_used;
+            int la_k = model_k;
             if (kv == nullptr) kv = "floor";
             if (kv != nullptr && std::strcmp(kv, "floor") == 0) {
-                int lo = 6, hi = 9;
-                if (const char* rr = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(rr, "%d-%d", &lo, &hi);
+                // lo: the stand-in floor's first rank.  6 is the Qwen3.8 tuned default, kept as is (a measured default, not derived from the
+                // shape: re-measure it per model); hi: the last rank a stand-in covers, the model's top-k less one (9 on the top-10 models)
+                int lo = 6, hi = model_k - 1;
+                if (const char* rr = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                    std::sscanf(rr, "%d-%d", &lo, &hi);
+                    strata::core::clamp_rank_range(lo, hi, "STRATA_ROUTE_RESIDENT_RANKS");
+                }
                 const char* rm = std::getenv("STRATA_ROUTE_RESIDENT");
-                la_k = rm != nullptr && std::atof(rm) > 0.0 ? std::max(1, lo) : 10;
+                la_k = rm != nullptr && std::atof(rm) > 0.0 ? std::min(model_k, std::max(1, lo)) : model_k;
             } else if (kv != nullptr) {
                 la_k = std::atoi(kv);
             }
@@ -8079,7 +8656,8 @@ int main(int argc, char** argv) {
             // (default 2, ranks 0-1) predicted per token, whatever the floor says (with the ring the floor is 0-9)
             if (ring_on && (std::getenv("STRATA_LOOKAHEAD_K") == nullptr || std::strcmp(std::getenv("STRATA_LOOKAHEAD_K"), "floor") == 0)) {
                 const char* rr = std::getenv("STRATA_RING_RANKS");
-                la_k = std::max(1, std::min(10, rr != nullptr ? std::atoi(rr) : 2));
+                // (2: a shape-independent knob, the ranks the ring serves; tuned on Qwen3.8, not re-tuned per model)
+                la_k = std::max(1, std::min(model_k, rr != nullptr ? std::atoi(rr) : 2));
             }
             // STRATA_LA_MODEL (opt-in) on this look-ahead too: the prompt path's guesses (and the CPU decode path's) come from the same
             // trained next-layer predictors as the GPU look-ahead's; STRATA_LA_MODEL_CPU=0 keeps the routers here (the A/B arm)
@@ -8088,7 +8666,8 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<uint16_t>> lam_w;
                 std::vector<std::vector<float>> lam_b;
                 std::string msg;
-                const bool lam_ok = strata::core::load_la_model_host(lam, g.n_layers, g.n_embd, lam_w, lam_b, msg);
+                const bool lam_ok = strata::core::load_la_model_host(lam, g.n_layers, g.n_embd, g.n_expert, model_k,
+                                                                     strata::kernels::la_learn_model(), lam_w, lam_b, msg);
                 if (lam_ok) lookahead.set_model(std::move(lam_w), std::move(lam_b));
                 std::fprintf(stderr, "strata generate: STRATA_LA_MODEL %s on the CPU look-ahead (prompt path): %s%s\n", lam,
                              lam_ok ? "loaded, " : "NOT loaded (the routers stay its guess): ", msg.c_str());
@@ -8122,7 +8701,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -9054,6 +9633,8 @@ int main(int argc, char** argv) {
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
+    // STRATA_KV_GROW_DEBUG=1: the elastic K/V's mapped cells around each grow, and each prompt loan (debug aid only)
+    const bool kv_dbg = [] { const char* e = std::getenv("STRATA_KV_GROW_DEBUG"); return e != nullptr && e[0] == '1'; }();
     auto kvg_start = [&](int64_t top) {
         kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
                  !host_res.empty() && srcp != nullptr && top > kvg.floor;
@@ -9077,6 +9658,10 @@ int main(int argc, char** argv) {
         const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
+        if (kv_dbg)
+            std::fprintf(stderr, "strata kv-grow debug: grow asked for %lld cells (target %lld): mapped %lld cells before, %lld chunks "
+                                 "to map, cache slots [%lld, %lld) unmapped\n", (long long) cells, (long long) target,
+                         (long long) strata::core::qsa_kv_elastic_cells(), (long long) need, (long long) kvg.lo, (long long) kvg.top);
         quiesce();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
@@ -9180,6 +9765,9 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
+        if (kv_dbg)
+            std::fprintf(stderr, "strata kv-grow debug: mapped %lld cells after the grow (%lld chunks taken from the cache, %lld new)\n",
+                         (long long) kvg.cells, (long long) kvg.spare.size(), (long long) fresh);
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
@@ -9730,6 +10318,34 @@ int main(int argc, char** argv) {
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         if (share_pool && stages.empty() && !multi_gpu && share_has_work && !share_default_ok()) share_has_work = false;   // H11
         strata::prefill::Prefill::arm_cpu_share(share_pool, share_pool && stages.empty() && !multi_gpu && share_has_work);
+        // STRATA_PF_ZERO_BORROW=1 (serve; default off): the CLI's zero-borrow path for the serve prompt paths. With every expert
+        // in VRAM (host_all_vram) the prompt streams none of them, so the prompt path takes its own buffers for the largest
+        // chunk that fits the free memory (768 MiB kept, a 16-slot ring) and no cache slot is lent: pf_borrow goes off, pf_parts
+        // stays empty, and every read's lend() returns with nothing lent and nothing refilled. Nothing fits: the loan path runs.
+        if (pf_zero_borrow_on() && pf_borrow && host_all_vram && !multi_gpu && stages.empty() && !peer.valid() && d_res != nullptr &&
+            o.prefill_chunk > 0) {
+            size_t fb = 0, tb = 0;
+            const bool have_mem = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+            if (!have_mem) (void) cudaGetLastError();
+            auto fits = [&](int64_t c) -> bool {
+                return have_mem && c > 0 &&
+                       fb > strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) + kZeroBorrowHeadroom;
+            };
+            strata::prefill::Prefill::set_ring_override(kZeroBorrowRing);   // before the sizing: the ring is counted in it
+            // serve does not know the prompt length here: the largest chunk that fits, halving as the CLI's fixed chunk does
+            int64_t picked = 0;
+            for (int64_t c = o.prefill_chunk; c >= 256 && picked == 0; c /= 2)   // 256: the smallest chunk tried (the floor of the chunk halving elsewhere in this file)
+                if (fits(c)) picked = c;
+            if (picked > 0) {
+                std::fprintf(stderr, "strata serve: STRATA_PF_ZERO_BORROW: all experts resident (%.2f GiB free): owned prompt chunk %lld tokens (0 borrowed slots, 0 refill)\n",
+                             (double) fb / 1073741824.0, (long long) picked);
+                o.prefill_chunk = picked;
+                o.prefill_auto = false;   // a fixed owned chunk: the auto scan does not re-size it
+                pf_borrow = false;
+            } else {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
@@ -10339,8 +10955,11 @@ int main(int argc, char** argv) {
         if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("STRATA_ROUTE_RESIDENT") != nullptr &&
             std::getenv("STRATA_ROUTE_RESIDENT_MTP") != nullptr && std::atoi(std::getenv("STRATA_ROUTE_RESIDENT_MTP")) != 0) {
             const float margin = (float) std::atof(std::getenv("STRATA_ROUTE_RESIDENT"));
-            int lo = 6, hi = 9;
-            if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
+            int lo = 6, hi = (int) g.n_expert_used - 1;   // the default: the last rank (k-1) of the model
+            if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) {
+                std::sscanf(v, "%d-%d", &lo, &hi);
+                strata::core::clamp_rank_range(lo, hi, "STRATA_ROUTE_RESIDENT_RANKS");
+            }
             if (margin > 0.0f) {
                 mtp.set_route_resident(thits.d_res + (size_t) (g.n_layers - 1) * (size_t) g.n_expert, margin, lo, hi);
                 std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
@@ -10593,6 +11212,16 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
         ver.set_batch_graph_floor((uint64_t) std::max(o.vram_reserve_mib, 0) << 20);   // the batch graphs keep --vram-reserve-mib free (a long prompt's buffers)
+#if defined(STRATA_HAVE_DFLASH2)
+        // --draft dflash2 under --serve: the verifier keeps the drafter's block-input taps, so the drafter's layers and the whole
+        // window must be on this verifier (one card, no layer split, no second pipeline verifier); the head is not lent to the prompt
+        if (use_df2 && (n_stages > 1 || pipe || prefill_head_alias_bound || o.prefill_head_alias)) {
+            std::fprintf(stderr, "strata serve: --draft dflash2: it needs one card with no layer split, no --pipeline-windows and no "
+                                 "--prefill-head-alias; the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2) ver.set_taps(df2.tap_layers());   // before init allocates them
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -10601,6 +11230,28 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+#if defined(STRATA_HAVE_DFLASH2)
+        // the drafter's binding, as the CLI's: the taps are on this card, its head is the target's native head (--native loads it), and its
+        // round graphs are captured on the verifier's tap buffer.  Any failure turns the drafter off and the MTP drafts.
+        if (use_df2 && !ver.tapping()) {
+            std::fprintf(stderr, "strata serve: --draft dflash2: the verifier keeps no taps; the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !native_head.loaded()) {
+            std::fprintf(stderr, "strata serve: --draft dflash2 needs the native output head (--native or --native-head-gguf); the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+            std::fprintf(stderr, "strata serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
+            std::fprintf(stderr, "strata serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2) std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); the MTP does not draft while it is on\n",
+                                  o.draft_model.c_str(), df2.ms_capture);
+#endif
         // STRATA_MTP_LA=1 (opt-in; the drafter's slots and the main learner on, single GPU): a look-ahead learner for the drafter's first step,
         // predicted from layer STRATA_MTP_LA_SRC's router input (default n_layers - 8) in each verify window.  Its file is loaded below, beside
         // the main learner's, and saved at each request's end.  Before the prefill and the chain are captured (their graphs carry the label).
@@ -10614,12 +11265,12 @@ int main(int argc, char** argv) {
             std::string lm;
             if (src < 0 || src >= g.n_layers)
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off: STRATA_MTP_LA_SRC=%lld is not a layer\n", (long long) src);
-            else if (!strata::kernels::la_mtp_alloc(g.n_embd, timing, lm))
+            else if (!strata::kernels::la_mtp_alloc(g.n_embd, mtp.experts(), mtp.top_k(), timing, lm))   // the drafter's own (experts, top-k)
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off (%s)\n", lm.c_str());
             else if (!mtp.set_la_mtp(true))
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner off: the drafter's round graphs are already captured\n");
             else {
-                ver.set_mtp_la(mtp.gate_weight(), (int) src);
+                ver.set_mtp_la(mtp.gate_weight(), (int) src, mtp.experts(), mtp.top_k());
                 mtp_la_on = true;
                 std::fprintf(stderr, "strata serve: drafter look-ahead learner (STRATA_MTP_LA): layer %d's router input predicts the drafter's first step, %d predicted loads a window at most\n",
                              (int) src, strata::core::MtpDrafter::la_loads());
@@ -10826,33 +11477,14 @@ int main(int argc, char** argv) {
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
-        std::optional<uint64_t> model_fp, config_fp;
+        // model_fp: declared above with the early identity (computed once, when STRATA_LA_MODEL is set; here otherwise)
+        std::optional<uint64_t> config_fp;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
                                     const std::function<void()>& next_file) -> bool {
             if (!model_fp) {
-                // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
-                // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
-                strata::core::SessionInputs in;
-                in.native_shards = o.native_shards;
-                in.native_dense = o.native_dense_gguf;
-                in.native_head = o.native_head_shards;
-                in.embedding = o.embd_gguf;
-                in.ple = o.ple_gguf;
-                in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
-                if (srcp != nullptr) in.experts = srcp->model_inputs();
-                std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
-                // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
-                if (!o.pack.empty()) {
-                    for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
-                    for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
-                        files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
-                    if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
-                }
-                if (!o.mtp.empty()) {
-                    for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
-                    files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
-                }
+                // what the loaders actually resolved: model_input_files (the CLI inputs, the pack, the MTP files and every file the
+                // experts were read from)
+                std::vector<strata::core::SessionModelFile> files = model_input_files();
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -11402,8 +12034,9 @@ int main(int argc, char** argv) {
             if (fs_swap) fs_swap->host_res = drive.d.host_res;   // STRATA_RING: a ring slot whose expert the cache holds is free
             if (fs_swap && fs_swap->ring && strata::kernels::route_pred_active()) {   // STRATA_RING_GPU: the look-ahead is a graph node
                 drive.d.gpu_pred = strata::kernels::route_pred_host();
+                drive.d.gpu_pred_k = strata::kernels::route_pred_k();
                 const char* rr = std::getenv("STRATA_RING_RANKS");
-                drive.d.gpu_pred_ranks = std::max(1, std::min(10, rr != nullptr ? std::atoi(rr) : 2));
+                drive.d.gpu_pred_ranks = std::max(1, std::min(drive.d.gpu_pred_k, rr != nullptr ? std::atoi(rr) : 2));
                 std::fprintf(stderr, "strata serve: look-ahead ring: the look-ahead runs on the GPU (layers +1 and +2, ranks 0-%d)\n",
                              drive.d.gpu_pred_ranks - 1);
             }
@@ -11412,6 +12045,7 @@ int main(int argc, char** argv) {
                 const char* lg = std::getenv("STRATA_LOOKAHEAD_GPU");
                 if (lg == nullptr || std::atoi(lg) != 0) {
                     drive.d.gpu_pred = strata::kernels::route_pred_host();
+                    drive.d.gpu_pred_k = strata::kernels::route_pred_k();
                     drive.d.gpu_pred_ranks = drive.d.lookahead->k();
                     drive.d.gpu_pred_warm = true;
                     drive.d.gpu_pred_d4 = strata::core::Verifier::la_learn_on();   // STRATA_LA_LEARN: the head 4 layers ahead is warmed too
@@ -11420,6 +12054,7 @@ int main(int argc, char** argv) {
                 }
             }
             drive.d.fs = fs_swap.get();
+            ver.set_pred_need_dispatch(&drive.d);   // STRATA_LA_NEED: the readers decide which look-ahead dists each window computes
             if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
             src.set_foresight_swap(fs_swap.get());   // #2134: the exchanges hold the experts whose bytes they move
         }
@@ -11481,7 +12116,13 @@ int main(int argc, char** argv) {
             const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
                                            decode_defaults_arch_ok() &&
                                            o.peer_device < 0;
-            const bool tail_default_ok = tail_default_path && !nvfp4_experts;
+            // The rank 7 was measured on top-10 models (it drops the 8th-10th expert of ten).  At top-8 rank 7 is the LAST of eight, a far larger
+            // share of the output, and it showed up on Qwen4 as stray tokens and broken words: no default for any other top-k; =7 still turns it on.
+            const bool tail_k_measured = g.n_expert_used == strata::kernels::kMeasuredTopK;
+            if (tail_default_path && !nvfp4_experts && !tail_k_measured)
+                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with top-%lld routing (the default rank 7 was "
+                                     "measured on top-10 models); STRATA_ROUTE_TAIL_SKIP=<rank> turns it on\n", (long long) g.n_expert_used);
+            const bool tail_default_ok = tail_default_path && !nvfp4_experts && tail_k_measured;
             if (tail_default_path && nvfp4_experts)
                 std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default with NVFP4 experts (it moved an NVFP4 "
                                      "pack's answers by about as much as its quantization does); STRATA_ROUTE_TAIL_SKIP=7 turns it on\n");
@@ -11500,9 +12141,9 @@ int main(int argc, char** argv) {
             // routes at or above the floor: neither copied nor computed, its weight dropped), with the rank taken from the floor instead of the fixed 7.
             // Needs the stand-ins (STRATA_ROUTE_RESIDENT): without them there is no floor and nothing changes.
             if (strata::core::rank_cutoff() > 0)
-                std::fprintf(stderr, "strata serve: STRATA_RANK_CUTOFF=%d: ranks %d-9 are not computed at all (resident or not): an expert every token of a window routes at rank %d or "
+                std::fprintf(stderr, "strata serve: STRATA_RANK_CUTOFF=%d: ranks %d-%d are not computed at all (resident or not): an expert every token of a window routes at rank %d or "
                                      "lower is skipped and its weight dropped (answers differ; the setting trades quality for speed)\n",
-                             strata::core::rank_cutoff(), strata::core::rank_cutoff(), strata::core::rank_cutoff());
+                             strata::core::rank_cutoff(), strata::core::rank_cutoff(), strata::core::model_last_rank(9), strata::core::rank_cutoff());
             if (strata::core::tail_weight() > 0.0f)
                 std::fprintf(stderr, "strata serve: STRATA_TAIL_WEIGHT=%.3f: a missed expert that every token of a window routes at the stand-ins' floor rank or lower with a router weight below %.3f is "
                                      "skipped (its weight dropped, no renormalisation; answers differ; the stand-ins come first; use with STRATA_TAIL_CPU=1 STRATA_ROUTE_TAIL_SKIP=0 to test it alone)\n",
@@ -11549,18 +12190,18 @@ int main(int argc, char** argv) {
                              g_layer_sens_path.empty() ? " (no table path: flat)" : "");
             }
             // the weight rule skips from the stand-ins' floor (STRATA_ROUTE_RESIDENT_RANKS), not from a fixed rank: the ranks below it - the edge rank included - are always computed
-            if (const int fr = strata::kernels::route_cfg_floor(); fr > 0 && fr < 10) strata::core::set_tail_weight_from(fr);
+            if (const int fr = strata::kernels::route_cfg_floor(); strata::core::rank_threshold(fr) > 0) strata::core::set_tail_weight_from(fr);
             const char* tc = std::getenv("STRATA_TAIL_CPU");
             if (tc != nullptr ? tc[0] == '0' : !all_experts_resident) {
                 const int floor_rank = strata::kernels::route_cfg_floor();
                 const bool tw_env = std::getenv("STRATA_TAIL_WEIGHT") != nullptr;   // the user named a value (0 = the weight rule off: the rank rule stays)
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env) strata::core::set_tail_weight(0.02f);   // the default: tau 0.02
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env) strata::core::set_tail_weight(0.02f);   // the default: tau 0.02
 
-                    if (const char* ea = std::getenv("STRATA_LAYER_EARN"); floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env && !g_layer_sens_path.empty() && ea != nullptr && ea[0] == '1') {
+                    if (const char* ea = std::getenv("STRATA_LAYER_EARN"); strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env && !g_layer_sens_path.empty() && ea != nullptr && ea[0] == '1') {
                         strata::core::layer_earn_set(true);   // start exact; the first table earns the skipping
                         std::fprintf(stderr, "strata serve: layer earn mode: every layer starts at threshold 0 (exact); the first table (%s) switches the thresholds on (opt-in STRATA_LAYER_EARN=1; the default starts flat at %.3f)\n", g_layer_sens_path.c_str(), (double) strata::core::tail_weight());
                     }
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && !tw_env) {
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && !tw_env) {
                     // SYSTEM-DRIVEN (the default): the engine decides which missed tail picks to skip.  It skips STRATA_LAYER_SHARE (default 0.5) of them, the lowest-weight ones, and spreads
                     // them over the layers by what the router's own weights say each layer can spare; the 0.02 setting plays no part.  STRATA_LAYER_LIVE=0 turns it off, and then
                     // STRATA_TAIL_WEIGHT (0.02) is a plain threshold on every layer.
@@ -11575,7 +12216,7 @@ int main(int argc, char** argv) {
                                      100.0 * share, (double) strata::core::tail_weight(), g_layer_sens_path.empty() ? "; no profile directory: not kept across restarts" : "; kept across restarts in layer-live.bin");
                     }
                 }
-                if (floor_rank > 0 && floor_rank < 10 && tc == nullptr && strata::core::tail_weight() > 0.0f) {
+                if (strata::core::rank_threshold(floor_rank) > 0 && tc == nullptr && strata::core::tail_weight() > 0.0f) {
                     // The user chose the weight rule (STRATA_TAIL_WEIGHT=<tau>, e.g. 0.02, 0.05 or 0.10) and left STRATA_TAIL_CPU alone: the weight rule replaces the rank rule below.  A
                     // missed expert that no stand-in took is skipped only when every pick of the window weighs under tau; heavier ones are computed.  (The 23 Nov measurements of this rule were of the rank behaviour: the routing weights were not yet copied to the host, so every weight read 0; fixed 24 Nov, see docs/HOTROD-DETAILS.md.)
                     // so 0.02, the mildest, is the default and the user edits it.  STRATA_TAIL_WEIGHT=0 or STRATA_TAIL_CPU=0 asks for the rank rule, STRATA_TAIL_CPU=1 for neither.
@@ -11583,16 +12224,16 @@ int main(int argc, char** argv) {
                     if (const char* tr = std::getenv("STRATA_TAIL_READ"); tr != nullptr && tr[0] == '0') strata::core::set_tail_read_skip(true);
                     std::fprintf(stderr, "strata serve: STRATA_TAIL_WEIGHT=%.3f replaces the rank rule: a missed expert that no stand-in took is skipped only when every token of a window "
                                          "routes it at rank %d or lower (the stand-ins' floor) with a router weight below %.3f (its weight dropped, answers differ slightly); STRATA_TAIL_CPU=0 uses the rank rule "
-                                         "(ranks %d-9) instead, STRATA_TAIL_CPU=1 neither\n", (double) strata::core::tail_weight(), floor_rank, (double) strata::core::tail_weight(), floor_rank);
-                } else if (floor_rank > 0 && floor_rank < 10) {
+                                         "(ranks %d-%d) instead, STRATA_TAIL_CPU=1 neither\n", (double) strata::core::tail_weight(), floor_rank, (double) strata::core::tail_weight(), floor_rank, strata::core::model_last_rank(9));
+                } else if (strata::core::rank_threshold(floor_rank) > 0) {
                     strata::core::set_tail_skip_rank(floor_rank);
                     if (const char* tr = std::getenv("STRATA_TAIL_READ"); tr != nullptr && tr[0] == '0') {
                         strata::core::set_tail_read_skip(true);   // the read-ahead leaves the tail guesses unread
-                        std::fprintf(stderr, "strata serve: STRATA_TAIL_READ=0: the read-ahead does not pull rank %d-9 guesses into RAM\n", floor_rank);
+                        std::fprintf(stderr, "strata serve: STRATA_TAIL_READ=0: the read-ahead does not pull rank %d-%d guesses into RAM\n", floor_rank, strata::core::model_last_rank(9));
                     }
-                    std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0%s: ranks %d-9 are never computed by the CPU or read over PCIe - a missed expert that every "
+                    std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0%s: ranks %d-%d are never computed by the CPU or read over PCIe - a missed expert that every "
                                          "token of a window routes at rank %d or lower is skipped (the stand-ins' floor; answers differ slightly); STRATA_TAIL_CPU=1 turns it off\n",
-                                 tc == nullptr ? " (default)" : "", floor_rank, floor_rank);
+                                 tc == nullptr ? " (default)" : "", floor_rank, strata::core::model_last_rank(9), floor_rank);
                 } else if (tc != nullptr)
                     std::fprintf(stderr, "strata serve: STRATA_TAIL_CPU=0 has no effect: it needs the stand-ins (STRATA_ROUTE_RESIDENT), whose floor it takes\n");
             }
@@ -11678,13 +12319,26 @@ int main(int argc, char** argv) {
                 online_tuner.add_knob("tail_skip", {0.0, (double) std::max(tr, 1)}, 1, tr > 0);
                 tuner_on = true;
                 tuner_path = o.pack.empty() ? std::string() : (std::filesystem::path(o.pack) / "online-tune.txt").string();
-                if (!tuner_path.empty()) {
+                if (!tuner_path.empty() && strata::core::learned_identity().known) {
                     std::ifstream tf(tuner_path);
                     std::stringstream tss;
                     tss << tf.rdbuf();
-                    if (online_tuner.load(tss.str()) > 0)
-                        std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
-                                     online_tuner.settled() ? "settled" : "tuning");
+                    const std::string saved = tss.str();
+                    if (!saved.empty() && online_tune_keyed(saved)) {
+                        if (online_tuner.load(saved) > 0)
+                            std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
+                                         online_tuner.settled() ? "settled" : "tuning");
+                    } else if (!saved.empty() && saved.rfind("online-tune ", 0) == 0) {
+                        std::fprintf(stderr, "strata serve: online tuner: %s is for another model or shape: starting fresh\n", tuner_path.c_str());
+                    } else if (!saved.empty()) {   // the older format (no key line): only the Qwen3.8 shape wrote it
+                        if (!strata::core::learned_legacy_shape(strata::core::learned_identity()))
+                            std::fprintf(stderr, "strata serve: online tuner: %s is the old format for another shape: starting fresh\n", tuner_path.c_str());
+                        else if (online_tuner.load(saved) > 0) {
+                            std::fprintf(stderr, "strata serve: legacy %s imported for this model; re-saved keyed\n", tuner_path.c_str());
+                            std::fprintf(stderr, "strata serve: online tuner: started from %s (%s)\n", tuner_path.c_str(),
+                                         online_tuner.settled() ? "settled" : "tuning");
+                        }
+                    }
                 }
                 std::fprintf(stderr, "strata serve: online tuner on%s: it compares settings on the decode windows it runs and keeps what is more than 3%% "
                                      "faster (STRATA_ONLINE_TUNE=0 turns it off)\n", burst ? " (burst)" : "");
@@ -11702,8 +12356,8 @@ int main(int argc, char** argv) {
             }
         };
         auto tuner_save = [&](bool force) {
-            if (!tuner_on || tuner_path.empty()) return;
-            const std::string text = online_tuner.save();
+            if (!tuner_on || tuner_path.empty() || !strata::core::learned_identity().known) return;
+            const std::string text = online_tune_key_line() + online_tuner.save();
             if (!force && text == tuner_saved) return;
             std::ofstream tf(tuner_path, std::ios::trunc);
             if (tf) { tf << text; tuner_saved = text; }
@@ -11981,6 +12635,15 @@ int main(int argc, char** argv) {
         const int swap2_max = strata::kernels::route_swap2_max();   // default 2 (SPEC 20 9n); STRATA_SWAP2_MAX=0 off
         // what the adaptive tier has DONE since the start (always on: a feature that silently stops working is worse than one never built; the per-request line below reports the difference)
         int64_t life_rounds = 0, life_swaps = 0, life_quality = 0;
+        // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; null when off, and then nothing below changes): the look-ahead's claims in the same-layer candidate list.
+        // life_la_*: the swaps they drove (issued), the candidates offered, and the claim evaluations by outcome (indexed by FileExpertSource::VramClaim).
+        // life_la_hits / life_la_unused are the source's promotion windows (la_vram_hits / la_vram_unused), read where they are printed.
+        strata::core::FileExpertSource* vclaim_src = strata::core::lookahead_promote_vram_on() && srcp != nullptr ? dynamic_cast<strata::core::FileExpertSource*>(srcp) : nullptr;
+        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_unused = 0, life_la_offered = 0, life_la_repromo = 0;
+        int64_t life_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
+        // la_evicted_round: per (layer, expert), the swap round that last evicted it (-1: never).  A promotion of an expert evicted within the last
+        // la_re_window rounds is a re-promotion (the usage memory: 1 / (1 - decay) rounds).
+        std::vector<int64_t> la_evicted_round(vclaim_src != nullptr ? (size_t) (g.n_layers * g.n_expert) : 0, -1);
         const float swap2_min = [] { const char* v = std::getenv("STRATA_SWAP2_MIN"); return v ? (float) std::atof(v) : 3.0f; }();
         const float swap2_cold = [] { const char* v = std::getenv("STRATA_SWAP2_COLD"); return v ? (float) std::atof(v) : 1.0f; }();
         std::vector<float> usage2(swap2_max > 0 ? (size_t) (g.n_layers * g.n_expert) : 0, 0.0f);
@@ -12066,7 +12729,7 @@ int main(int argc, char** argv) {
                 std::error_code ec;
                 std::filesystem::rename(tmp, res_file, ec);
             }
-            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; };
+            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; bool la = false; };   // la: the incoming expert was valued by a look-ahead claim
             [[maybe_unused]] auto ol = [](const Swap& s) -> int32_t { return s.out_layer >= 0 ? s.out_layer : s.layer; };   // the layer the victim belongs to
             // a DOUBLE-SLOT swap has a second victim: the expert in the next slot, evicted the same way (its memory is what the big expert runs on into)
             [[maybe_unused]] auto evict2 = [&](const Swap& s) {
@@ -12084,6 +12747,18 @@ int main(int argc, char** argv) {
                     for (const auto& li : lp.lent) lent_mask[(size_t) li.first] = 1;
                 }
             std::vector<std::pair<float, int32_t>> cand, vict;
+            // STRATA_LOOKAHEAD_PROMOTE_VRAM: the copy price per expert (us, measured by the cross-layer copies' CUDA events; 0 until measured) and the claim of a candidate
+            const double la_copy_us = cross_copy_ms * 1000.0;
+            const double la_cpu_us = la_cpu_expert_us(drive.d);   // the decode cost per RAM-tier expert the host computes (0 until measured: the blob stall)
+            std::vector<char> la_flag;   // per (layer, expert): 1 = this round's candidate list holds it with a claim
+            if (vclaim_src != nullptr) la_flag.assign((size_t) (g.n_layers * g.n_expert), 0);
+            const int la_standin_floor = strata::kernels::route_cfg_floor();   // the first rank a stand-in replaces (-1: the stand-ins are off)
+            auto vclaim_claim = [&](int64_t l, int32_t e) -> float {
+                strata::core::FileExpertSource::VramClaim why = strata::core::FileExpertSource::VramClaim::none;
+                const float c = vclaim_src->la_vram_claim(l, e, la_copy_us, la_cpu_us, o.adapt_decay, la_standin_floor, &why);
+                ++life_la_why[(int) why];
+                return c;
+            };
             for (int64_t l = 0; l < (adapt_layer_limit >= 0 ? std::min<int64_t>(adapt_layer_limit, g.n_layers) : g.n_layers); ++l) {
                 cand.clear();
                 vict.clear();
@@ -12094,7 +12769,14 @@ int main(int argc, char** argv) {
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[(size_t) (l * g.n_expert + e)])) cand.emplace_back(u[e] * (kbias != nullptr ? kbias[e] : 1.0f), e); }
+                    if (r[e] < 0) {
+                        const bool okc = !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[(size_t) (l * g.n_expert + e)]);
+                        const float claim = vclaim_src != nullptr && okc ? vclaim_claim(l, e) : 0.0f;   // a predicted expert's claim, in usage units (0: none)
+                        if (okc && (u[e] >= 2.0f || claim > 0.0f)) {
+                            cand.emplace_back((u[e] + claim) * (kbias != nullptr ? kbias[e] : 1.0f), e);
+                            if (claim > 0.0f) { la_flag[(size_t) (l * g.n_expert + e)] = 1; ++life_la_offered; }
+                        }
+                    }
                     else vict.emplace_back(u[e] * (kbias != nullptr ? kbias[e] : 1.0f), e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -12105,6 +12787,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + cand[i].second)]) swaps.back().la = true;
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
@@ -12249,7 +12932,7 @@ int main(int argc, char** argv) {
                             const int budget = std::max(allow / 2, allow - (int) swaps.size());
                             std::vector<char> used((size_t) (NL * NE), 0);
                             for (const Swap& s : swaps) { used[(size_t) (s.layer * NE + s.in)] = 1; used[(size_t) (ol(s) * NE + s.out)] = 1; if (s.out2 >= 0) used[(size_t) (s.out2_layer * NE + s.out2)] = 1; }
-                            struct CV { float v; int32_t layer, e; };
+                            struct CV { float v; int32_t layer, e; bool la = false; };
                             std::vector<CV> cc, vv;
                             for (int64_t l = 0; l < NL; ++l) {
                                 const double dev = (double) cnt[(size_t) l] - target[(size_t) l];
@@ -12261,7 +12944,9 @@ int main(int argc, char** argv) {
                                     const size_t ix = (size_t) (l * NE + e);
                                     if (used[ix]) continue;
                                     if (recv && r[e] < 0) {
-                                        if (u[e] >= 2.0f && !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[ix])) cc.push_back({u[e] * fac[(size_t) l], (int32_t) l, e});
+                                        const bool okc = !helper_holds(l, e) && !(!lent_mask.empty() && lent_mask[ix]);
+                                        const float claim = vclaim_src != nullptr && okc ? vclaim_claim(l, e) : 0.0f;
+                                        if (okc && (u[e] >= 2.0f || claim > 0.0f)) { cc.push_back({(u[e] + claim) * fac[(size_t) l], (int32_t) l, e, claim > 0.0f}); if (claim > 0.0f) ++life_la_offered; }
                                     } else if (donor && r[e] >= 0) {
                                         vv.push_back({u[e] * fac[(size_t) l], (int32_t) l, e});
                                     }
@@ -12305,6 +12990,7 @@ int main(int argc, char** argv) {
                                 if (best == nullptr && cross_rej[1] > rej1_before) unplaced.push_back(&c);
                                 if (best != nullptr) {
                                     Swap sw{c.v - best->v, c.layer, c.e, best->e};
+                                    sw.la = c.la;
                                     sw.out_layer = best->layer;
                                     swaps.push_back(sw);
                                     --cnt[(size_t) best->layer]; ++cnt[(size_t) c.layer];
@@ -12341,6 +13027,7 @@ int main(int argc, char** argv) {
                                     const int32_t i1 = owner[(size_t) best_s], i2 = owner[(size_t) best_s + 1];
                                     const int l1 = i1 / (int) NE, l2 = i2 / (int) NE;
                                     Swap sw{c.v - best_cost, c.layer, c.e, i1 % (int) NE};
+                                    sw.la = c.la;
                                     sw.out_layer = l1; sw.out2_layer = l2; sw.out2 = i2 % (int) NE;
                                     swaps.push_back(sw);
                                     xcache.set_spill((int32_t) best_s, true);
@@ -12362,6 +13049,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (vclaim_src != nullptr) vclaim_src->la_claim_clear();   // the round has read the claims; the next dispatches write new ones
             if (swap2_max > 0) {   // SWAP2: after the demand swaps, into cold slots only
                 strata::kernels::route_repl_drain(usage2.data(), usage2.size());
                 std::vector<char> taken((size_t) (g.n_layers * g.n_expert), 0);
@@ -12419,6 +13107,30 @@ int main(int argc, char** argv) {
             }
             ++life_rounds;
             life_swaps += (int64_t) swaps.size();
+            if (vclaim_src != nullptr) {
+                // the claims were all read above: the next round's come only from the guesses made since this one
+                vclaim_src->la_claim_clear();
+                // a re-promotion: a claim-driven swap brings in an expert this path evicted within the last 1 / (1 - decay) rounds
+                const double keep = 1.0 - (double) o.adapt_decay;
+                const int64_t re_window = keep > 0.0 ? std::max<int64_t>(1, (int64_t) std::ceil(1.0 / keep)) : 0;
+                for (const Swap& s : swaps) {
+                    const size_t in = (size_t) (s.layer * g.n_expert + s.in);
+                    if (s.la) {
+                        ++life_la_swaps;
+                        if (la_evicted_round[in] >= 0 && life_rounds - la_evicted_round[in] <= re_window) ++life_la_repromo;
+                    }
+                    // a promotion evicted before this round ends: unused if its window had no VRAM hit (counted by the source)
+                    vclaim_src->la_vram_evicted(ol(s), s.out);
+                    if (s.out2 >= 0) vclaim_src->la_vram_evicted(s.out2_layer, s.out2);
+                    la_evicted_round[(size_t) (ol(s) * g.n_expert + s.out)] = life_rounds;
+                    if (s.out2 >= 0) la_evicted_round[(size_t) (s.out2_layer * g.n_expert + s.out2)] = life_rounds;
+                }
+                // this swap round closes every open window (a promotion not hit in its window is still resident: the window is over, not counted),
+                // then the claim-driven swaps open their windows: from their copy to the next round
+                vclaim_src->la_vram_close();
+                for (const Swap& s : swaps)
+                    if (s.la) vclaim_src->la_vram_mark(s.layer, s.in);
+            }
             // STRATA_TRACE_ADAPT: what each serve swap round saw and did (default off, one getenv)
             static const bool trace_serve_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
             if (trace_serve_adapt) {
@@ -13114,7 +13826,9 @@ int main(int argc, char** argv) {
                 ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, wanted.empty() ? heat : wanted,
                                                             profile_loaded);
             }
-            if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
+            if (g_profile_stale) {   // this start's learned profile was another model's and was set aside: this process writes nothing (the next start's writes are keyed)
+                e = "the learned profile of another model was set aside at this start";
+            } else if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
                 std::fprintf(stderr, "strata serve: expert profile saved to %s (%s%s)\n", o.expert_profile_save.c_str(),
                              why, fade_slow > 0 ? (", " + std::to_string((long long) faded_tokens) + " tokens added to the scores").c_str() : "");
             else
@@ -13245,7 +13959,7 @@ int main(int argc, char** argv) {
                 // VRAM (a context size with no learned reserve falls back to the default, too small for the loop build's graphs)
                 // learn 256 MiB more for the next start, once per run, instead of failing every request the same way each time
                 {
-                    const int64_t used = o.vram_reserve_mib;
+                    const int64_t used = g_vram_base_mib;   // the base is what is learned: the computed terms are priced again on each start
                     strata::core::set_graph_oom_hook([rfile, key, used] {
                         static std::atomic<bool> done{false};
                         if (done.exchange(true)) return;
@@ -13264,7 +13978,7 @@ int main(int argc, char** argv) {
                     });
                 }
                 if (free_mib < g_vram_safe_mib) {
-                    const int64_t suggest = (o.vram_reserve_mib + (g_vram_safe_mib - free_mib) + 63) / 64 * 64;
+                    const int64_t suggest = (g_vram_base_mib + (g_vram_safe_mib - free_mib) + 63) / 64 * 64;
                     auto learned = vram_reserve_read(rfile);
                     learned[key] = suggest;
                     vram_reserve_write(rfile, learned);
@@ -13283,6 +13997,14 @@ int main(int argc, char** argv) {
                                                  "this one ended at %lld MiB free)\n", (long long) next, (long long) free_mib);
                         }
                     }
+                }
+                // the seed of this context size: a new key on this GPU starts from the nearest seed (vram_seed_for); the value is the
+                // base this start was sized from, without the window graphs it held (vram_reserve_rules::seed_base_mib)
+                const std::string seedfile = vram_reserve_path(o);
+                if (!seedfile.empty()) {
+                    auto m = vram_reserve_read(seedfile);
+                    m[vram_seed_key(o)] = g_vram_base_mib;
+                    vram_reserve_write(seedfile, m);
                 }
             }
             if (free_mib >= 256) {
@@ -13454,7 +14176,13 @@ int main(int argc, char** argv) {
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
+#if defined(STRATA_HAVE_DFLASH2)
+        // the DFlash2 round drafts at most kDrafts (7) tokens: the window is at most 8 rows (the CLI loop's rule)
+        const int S_mtp = use_df2 ? std::min(S, strata::core::Dflash2Drafter::kDrafts + 1)
+                          : o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+#else
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+#endif
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -13464,7 +14192,7 @@ int main(int argc, char** argv) {
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        const int64_t kImagePad = g.image_token_id;   // the model file's own <|image_pad|> id (ple.image_token_id; -1: GENI refused below)
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -14449,7 +15177,7 @@ int main(int argc, char** argv) {
             else if (session_identity(lid, le, {})) {
                 char hex[17];
                 std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) lid.model);
-                strata::kernels::la_learn_set_model(lid.model);   // every LAL1 file is keyed to this model (v5/v6; v1-4 imported for the 512 x 10 learner)
+                strata::kernels::la_learn_set_model(lid.model);   // every LAL1 file (and the drafter's) is keyed to this model
                 la_learn_path = (std::filesystem::path(tune).parent_path() / ("predictor-" + std::string(hex) + ".bin")).string();
                 std::string lm;
                 if (strata::core::Verifier::la_learn_open(la_learn_path, lm))
@@ -14788,15 +15516,40 @@ int main(int argc, char** argv) {
                 if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
                     const int64_t vf = (int64_t) (vf_b >> 20);
                     g_req_vram_free_mib.store(vf);
+                    // the lowest free this run saw, and the run's measurements for the next start (vram-reserve.json; written only when they moved)
+                    if (vf < g_vram_min_free_mib.load()) g_vram_min_free_mib.store(vf);
+                    if (!o.vram_reserve_given) vram_run_persist(o);
                     static int64_t low_said_at = INT64_MAX;
                     if (vf < g_vram_safe_mib && vf + 128 <= low_said_at) {
                         low_said_at = vf;
-                        std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
-                                             "(below %lld MiB): when the card is this full the driver can page GPU memory "
-                                             "to system RAM, decode falls to a few tok/s and a window may never finish "
-                                             "(#2065). Add --vram-reserve-mib %lld to the config's args, or lower "
-                                             "--max-context / --batch\n", (long long) vf, (long long) g_vram_safe_mib,
-                                     (long long) ((o.vram_reserve_mib + (g_vram_safe_mib - vf) + 63) / 64 * 64));
+                        if (o.vram_reserve_given) {
+                            std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
+                                                 "(below %lld MiB): when the card is this full the driver can page GPU memory "
+                                                 "to system RAM, decode falls to a few tok/s and a window may never finish "
+                                                 "(#2065). --vram-reserve-mib is set by hand here: raise it, or lower "
+                                                 "--max-context / --batch\n", (long long) vf, (long long) g_vram_safe_mib);
+                        } else {
+                            // the computed figure: the base this run needed (what it was short, rounded up to 64 MiB) is learned for the
+                            // next start, which adds its computed terms on top; the figure printed is that base plus the terms this start has
+                            const std::string rf = vram_reserve_path(o);
+                            const int64_t base_next = (g_vram_base_mib + (g_vram_safe_mib - vf) + 63) / 64 * 64;
+                            const int64_t reserve_next = base_next + (o.vram_reserve_mib - g_vram_base_mib);
+                            if (!rf.empty()) {
+                                auto m = vram_reserve_read(rf);
+                                const std::string k = vram_reserve_key(o);
+                                const auto it = m.find(k);
+                                if (it == m.end() || it->second < base_next) {
+                                    m[k] = base_next;
+                                    vram_reserve_write(rf, m);
+                                }
+                            }
+                            std::fprintf(stderr, "strata serve: WARNING: only %lld MiB of VRAM free at the start of this request "
+                                                 "(below %lld MiB): when the card is this full the driver can page GPU memory "
+                                                 "to system RAM, decode falls to a few tok/s and a window may never finish "
+                                                 "(#2065). The next start reserves %lld MiB for this (computed from this run and "
+                                                 "saved in vram-reserve.json)\n", (long long) vf, (long long) g_vram_safe_mib,
+                                         (long long) reserve_next);
+                        }
                     }
                 }
             }
@@ -15203,7 +15956,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "tail_weight") req_tail_weight = std::clamp((double) fv, 0.0, 0.99);
-                    else if (key == "tail_skip") req_tail_skip = std::clamp((int) std::lround(fv), 0, 9);
+                    else if (key == "tail_skip") req_tail_skip = std::clamp((int) std::lround(fv), 0, strata::core::model_last_rank(9));
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -15242,6 +15995,7 @@ int main(int argc, char** argv) {
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            if (geni && kImagePad < 0) { std::printf("ERR this model's GGUF names no image token (ple.image_token_id): no pictures\n"); continue; }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -16106,6 +16860,10 @@ int main(int argc, char** argv) {
                         e = "non-finite logits (#879)";
                         return false;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    // --draft dflash2: this window's taps are the prompt's context (the rows in the prompt window; STRATA_DF2_PROMPT=0 skips them)
+                    if (use_df2 && !df2.prompt_rows(ver.tap_dev(), q, T, e)) return false;
+#endif
                     // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every
                     // token is committed and nxt[t] is the prompt's own next token), appended to <path>; the last
                     // column is the log-probability of STRATA_LOGPOS_EXTRA (default 248046, <|im_end|>), so the
@@ -16336,12 +17094,17 @@ int main(int argc, char** argv) {
                         // a request's smaller chunk can need MORE slots than the auto chunk's region (p.first) holds.  The
                         // loan starts where the chunk itself needs it (the 128-slot floor aside); a chunk that cannot be
                         // lent even then is halved until it can, instead of ending the engine.
+                        // The elastic K/V (kvg_ensure) took the cache slots [kvg.lo, kvg.top) for its pools, so they are unmapped now.
+                        // The loan (its chunk, and the layer-major tail after it) always runs up to the cache's last slot, so it
+                        // starts at or above kvg.top.  No grow yet (kvg.lo == kvg.top): no floor.  Before this, a 22398-token prompt
+                        // after the K/V grew to 24576 cells put its loan tail on unmapped slots ("dequant launch: illegal memory access").
+                        const int64_t kv_floor = p.cache == &xcache && kvg.on && kvg.lo < kvg.top ? kvg.top : 0;
                         int64_t need_p = part_slots(p, want_p);
-                        while ((need_p <= 0 || need_p + 128 > p.cache->slots()) && want_p > 256) {
+                        while ((need_p <= 0 || need_p + 128 > p.cache->slots() || p.cache->slots() - need_p < kv_floor) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             need_p = part_slots(p, want_p);
                         }
-                        if (need_p <= 0 || need_p + 128 > p.cache->slots()) {
+                        if (need_p <= 0 || need_p + 128 > p.cache->slots() || p.cache->slots() - need_p < kv_floor) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
@@ -16362,8 +17125,13 @@ int main(int argc, char** argv) {
                         if (lm_device_on && tokens > want_p)
                             extra_p = std::max<int64_t>(0, std::min<int64_t>(
                                 cache_slots_for(*p.cache, strata::prefill::Prefill::layer_major_state_bytes(tokens)),
-                                p.cache->slots() - 128 - need_p));
+                                p.cache->slots() - std::max<int64_t>(128, kv_floor) - need_p));
                         first = (int32_t) (p.cache->slots() - need_p - extra_p);
+                        if (kv_dbg)
+                            std::fprintf(stderr, "strata kv-grow debug: loan for %lld tokens: chunk %lld (%lld slots), layer-major tail "
+                                         "%lld slots, first slot %d; K/V unmapped slots [%lld, %lld), floor %lld\n", (long long) tokens,
+                                         (long long) want_p, (long long) need_p, (long long) extra_p, (int) first,
+                                         (long long) kvg.lo, (long long) kvg.top, (long long) kv_floor);
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now) {
                         if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
@@ -16438,6 +17206,9 @@ int main(int argc, char** argv) {
             }();
             strata::program::ReadMode read_mode_now = strata::program::ReadMode::kInterleave;   // this request's read policy (set before its segments are read)
             bool batch_fatal = false;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.prompt_begin(n);   // --draft dflash2: this prompt's window of taps (the prefill's reads fill it, see df2_taps below)
+#endif
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
             int64_t yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
@@ -16556,7 +17327,19 @@ int main(int argc, char** argv) {
                     else if (!planned && chunk_learn.settled && chunk_learn.chosen >= 256 && chunk_learn.chosen < sp.chunk())
                         sp.force_chunk(chunk_learn.chosen, false, false);   // settled: used from this read on (the arena follows at the next start)
                     sp.set_wait_probe(chunk_learn.on && chunk_learn.wait && !chunk_learn.settled);
+#if defined(STRATA_HAVE_DFLASH2)
+                    const bool df2_taps = use_df2 && stages.empty();   // the prompt taps of this read (single stage; prompt_begin at the read's start)
+                    if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
+#endif
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (df2_taps) {
+                        int64_t wl = 0, wh = 0;   // the rows this read wrote (before the sink is cleared)
+                        sp.prompt_taps_written(wl, wh);
+                        sp.set_prompt_taps({}, 0, 0, nullptr);
+                        if (ok && wh > wl) df2.prompt_note(wl, wh - wl);
+                    }
+#endif
                     if (chunk_learn.on && chunk_learn.wait && !chunk_learn.settled) {
                         const auto w = sp.last_wait();
                         chunk_learn.rd_wait += w.wait_ms; chunk_learn.rd_gpu += w.gpu_ms;
@@ -16791,6 +17574,10 @@ int main(int argc, char** argv) {
                         std::string read_err;
                         in_prompt_read = true;
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+#if defined(STRATA_HAVE_DFLASH2)
+                        const bool df2_taps = use_df2 && stages.empty();   // this read's prompt taps (set here, noted after the join)
+                        if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
+#endif
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -16846,6 +17633,14 @@ int main(int argc, char** argv) {
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         sp.stop_at_chunk = nullptr;
                         in_prompt_read = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (df2_taps) {   // the rows the read wrote (all of them, or up to a stop): what the prefill copied, before the sink is cleared
+                            int64_t wl = 0, wh = 0;
+                            sp.prompt_taps_written(wl, wh);
+                            sp.set_prompt_taps({}, 0, 0, nullptr);
+                            if (read_ok && wh > wl) df2.prompt_note(wl, wh - wl);
+                        }
+#endif
                         if (!pump_ok || !pipe_drain()) {
                             batch_fatal = true;
                             e = "a pipelined batch window failed";
@@ -17360,7 +18155,7 @@ int main(int argc, char** argv) {
                     const int64_t nch = (rt + C - 1) / C;
                     if (chunk_learn.wait)
                         chunk_learn_sample_wait(chunk_learn, rt, chunk_learn.rd_wait, chunk_learn.rd_gpu,
-                                               std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
+                                               std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) C);   // the chunk the read was cut at (the probe or the arena's)
                     else
                         chunk_learn_sample(chunk_learn, rt, std::chrono::duration<double, std::milli>(Clock::now() - tsp).count(), (int) (rt / std::max<int64_t>(1, nch)));
                 }
@@ -17608,6 +18403,12 @@ int main(int argc, char** argv) {
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
             bool first_window = true;
+            // --draft dflash2: the drafter's ring starts empty at this request; the prompt's recorded taps are ingested by the first draft
+            // (Dflash2Drafter::ingest_prompt), and df2_warm says whether the ring has a row yet.  Every request, prompt-cache reuse and conversation restore starts here.
+            bool df2_warm = false;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.reset();
+#endif
             strata::core::Verifier::route_budget_begin(n);   // STRATA_ROUTE_BUDGET_DYN: this request's first decode window runs at b_lo (n: the prompt tokens, the size class)
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             // #4677 (upstream Strata, ported by hand): a window commits only the accepted rows this request can still emit (max_new) and ends at
@@ -17621,6 +18422,18 @@ int main(int argc, char** argv) {
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
+            // per draft position p (index p-1), counted as upstream does: p is reached when every draft before it was accepted
+            // and accepted when the verifier kept it.  Sized by the session's --spec (its drafts per window: --spec - 1), grown
+            // if a window is longer.
+            std::vector<int64_t> pos_reached(static_cast<size_t>(std::max(o.spec - 1, 0))), pos_accepted(pos_reached.size());
+            auto count_draft_positions = [&](int drafts, int acc) {
+                if (pos_reached.size() < static_cast<size_t>(drafts)) {
+                    pos_reached.resize(static_cast<size_t>(drafts), 0);
+                    pos_accepted.resize(static_cast<size_t>(drafts), 0);
+                }
+                for (int j = 0; j < std::min(acc + 1, drafts); ++j) ++pos_reached[static_cast<size_t>(j)];
+                for (int j = 0; j < acc; ++j) ++pos_accepted[static_cast<size_t>(j)];
+            };
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
             consumed.reserve((size_t) (n + max_new + S));
@@ -18165,6 +18978,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+                    count_draft_positions(A.T - 1, a);
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -18393,6 +19207,10 @@ int main(int argc, char** argv) {
                 rb_next = gen + kRbStep;
                 first_window = gen == 0;   // the start: the prompt's merged window again
                 rb_fresh = !first_window;
+                df2_warm = false;          // the drafter's ring holds rows past the restore point: it starts again from the next committed row
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) df2.reset();
+#endif
                 if (sfx_on) {   // the lookup sources hold the prompt and the emitted tokens below the point, as before the window
                     sfx.reset();
                     for (int64_t t : ids) sfx.append((int32_t) t);
@@ -18412,9 +19230,20 @@ int main(int argc, char** argv) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2 && o.draft_conf > 0.0) {   // --draft-conf (as the CLI loop): the window ends where the chance that every draft so far holds falls below P
+                    T = 1;
+                    double chain = 1.0;
+                    while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                }
+#endif
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
                 if (rb_fresh) T = 1;   // STRATA_ROLLBACK: after a rewind the first window decodes one token (no drafts of the old state)
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+                // --draft dflash2 with no row in the drafter's ring yet (a new request, a rewind): one token, the fallback below
+                // (a suffix draft or none); its drafts are not the stale ones of the request before
+                const bool df2_cold = use_df2 && !df2_warm && !merged;
+                if (df2_cold) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
@@ -18422,14 +19251,14 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0 && !first_window && !rb_fresh) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                    if (k > 0 && (df2_cold || !use_mtp || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && !rb_fresh && T < S) {
+                if (o.lookup_chain > 0 && !first_window && !from_sfx && !rb_fresh && !df2_cold && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -18562,7 +19391,9 @@ int main(int argc, char** argv) {
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
-                if (use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                // (the DFlash2 picks are point masses judged by exact match, as the lookup drafts: the verifier samples each row, so
+                // the emitted tokens keep the target's distribution whatever the drafter proposes; the MTP's q is not theirs)
+                if (use_mtp && !use_df2 && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 // The re-check by draft confidence (counters only, one line per request): each stand-in-moved row, cut row and flipped
                 // row, bucketed by the MTP drafter's probability for the token that row outputs (dprob[r], drafted before this window
                 // ran; bucket 10 = no drafter probability: the window's last row, a suffix/chain draft, the first window).  It measures
@@ -18713,12 +19544,19 @@ int main(int argc, char** argv) {
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (fr_cut >= 1) a = std::min(a, fr_cut - 1);   // STRATA_FRAGILE_RECHECK: rows fr_cut.. are re-decided, not kept
+                {   // STRATA_ACCEPT_CAP=N (debug, off): the window still verifies every draft row, but keeps at most N of them; the rows after are redone by the next window
+                    static const int accept_cap = [] { const char* e = std::getenv("STRATA_ACCEPT_CAP"); return e != nullptr ? std::atoi(e) : -1; }();
+                    if (accept_cap >= 0 && !merged) a = std::min(a, accept_cap);
+                }
                 // A merged window contains prompt rows: every one must still be committed.  Otherwise do not cache accepted rows whose outputs this
                 // request cannot emit (#4677, upstream Strata).
                 if (stop_bound && !merged)
                     a = std::max(0, strata::core::serve_stop_bound(a + 1, max_new - produced_n, outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2 && !merged) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
+#endif
                 // STRATA_STANDIN_BALANCE: the committed decode tokens count toward the round (every 256; one round per count)
                 if (!merged && strata::core::Verifier::standin_balance_on())
                     ver.standin_balance_commit(a + 1, drive.d.usage, drive.d.miss, drive.d.keep_bias);
@@ -18766,6 +19604,7 @@ int main(int argc, char** argv) {
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
+                    count_draft_positions(T - 1, a);
                 }
                 const bool tuner_ok = !merged && !first_window;   // a steady-state decode window: the online tuner times it
                 first_window = false;
@@ -18795,8 +19634,35 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
+#if defined(STRATA_HAVE_DFLASH2)
+                bool drafted = true;
+                if (use_df2) {
+                    // the DFlash2 block, as the CLI loop: the committed window rows 0..a (their taps, at positions p .. p + a) and the anchor
+                    // outv[a] (at p + a + 1); its seven picks are the next window's drafts.  A merged window's rows are the prompt's last tokens:
+                    // their taps are ingested like any committed rows, after the prompt's own taps (the prefill's, draft() ingests them first).
+                    // A merged window longer than the block puts its rows into the ring alone: the first window then decodes one token, cold.
+                    df2_warm = false;
+                    // (a merged window's rows enter the ring only with the prompt context on: STRATA_DF2_PROMPT=0 keeps the cold start)
+                    const bool rows_in = !(eos || produced_n >= max_new) && (!merged || strata::core::Dflash2Drafter::prompt_context_on());
+                    if (rows_in && merged && a + 1 > strata::core::Dflash2Drafter::kRows)
+                        drafted = df2.ingest_prompt(p, err) && df2.context(ver.tap_dev(), a + 1, p, err);
+                    else if (rows_in) {
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                            drafts[i] = dd[i];
+                            dprob[i] = pp[i];
+                        }
+                        df2_warm = drafted;
+                    }
+                } else
+                    drafted = !use_mtp || eos || produced_n >= max_new ||
+                              mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+#else
                 const bool drafted = !use_mtp || eos || produced_n >= max_new ||
                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+#endif
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -19223,6 +20089,22 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            if (draft_offered > 0) {   // the same drafts by position: "p accepted/reached (percent)", then the pooled share
+                std::ostringstream pos_line;
+                pos_line << std::fixed << std::setprecision(0) << "strata serve: draft positions (accepted/reached):";
+                int64_t acc_all = 0, reached_all = 0;
+                for (size_t j = 0; j < pos_reached.size(); ++j) {
+                    if (pos_reached[j] == 0) continue;
+                    const double pct = 100.0 * (double) pos_accepted[j] / (double) pos_reached[j];
+                    pos_line << (j == 0 ? " " : ", ") << (j + 1) << " " << pos_accepted[j] << "/" << pos_reached[j]
+                             << " (" << pct << "%)";
+                    acc_all += pos_accepted[j];
+                    reached_all += pos_reached[j];
+                }
+                if (reached_all > 0)
+                    pos_line << ", mean per reached position " << 100.0 * (double) acc_all / (double) reached_all << "%";
+                std::fprintf(stderr, "%s\n", pos_line.str().c_str());
+            }
             if (latent_serve) {
                 unsigned long long gs[2];
                 strata::kernels::route_group_stats(gs);
@@ -19265,6 +20147,7 @@ int main(int argc, char** argv) {
             {
                 static int64_t prev_rounds = 0, prev_swaps = 0, prev_quality = 0, prev_pred = 0, prev_skip = 0, prev_evict = 0;
                 static int64_t prev_promo = 0, prev_promo_hits = 0, prev_promo_skips = 0;
+                static int64_t prev_la_swaps = 0, prev_la_hits = 0, prev_la_unused = 0, prev_la_offered = 0, prev_la_repromo = 0, prev_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
                 // the GPU look-ahead (STRATA_LOOKAHEAD_GPU, the ring) counts its own picks: the CPU thread's counter stays at 0 then
                 const int64_t la_pred = drive.d.gpu_pred != nullptr ? drive.d.pred_fed
                                       : drive.d.lookahead != nullptr ? drive.d.lookahead->predicted() : 0;
@@ -19279,10 +20162,30 @@ int main(int argc, char** argv) {
                     std::snprintf(promo_txt, sizeof promo_txt, ", promoted %lld, promotion hits %lld, promotion skips (no place) %lld",
                                   (long long) (promo_n - prev_promo), (long long) (promo_hit - prev_promo_hits),
                                   (long long) (promo_skip - prev_promo_skips));
-                std::fprintf(stderr, "strata serve: work done: swap rounds %lld (%lld swaps, %lld quality), ram evictions %lld, look-ahead %lld predicted experts (%lld layers skipped)%s%s\n",
+                // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; empty when off): the swaps the look-ahead's claims drove, the ones whose expert was computed from VRAM in its
+                // window (hit) and the ones evicted with no hit (unused), the copy time they cost (the measured time per copied expert), and what kept the rest out
+                char vram_txt[448] = "";
+                if (vclaim_src != nullptr) {
+                    life_la_hits = vclaim_src->la_vram_hits();
+                    life_la_unused = vclaim_src->la_vram_unused();
+                    const int64_t d_sw = life_la_swaps - prev_la_swaps, d_hit = life_la_hits - prev_la_hits, d_un = life_la_unused - prev_la_unused, d_re = life_la_repromo - prev_la_repromo;
+                    int64_t d_why[strata::core::FileExpertSource::kVramClaimKinds];
+                    for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) d_why[k] = life_la_why[k] - prev_la_why[k];
+                    const int64_t outbid = std::max<int64_t>(0, (life_la_offered - prev_la_offered) - d_sw);   // offered by a claim, not issued
+                    const int64_t skipped = d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram] + d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid] +
+                                            d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured] + d_why[(int) strata::core::FileExpertSource::VramClaim::standin_rank] + outbid;
+                    std::snprintf(vram_txt, sizeof vram_txt, ", promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld, copy ms %.1f, skipped %lld: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld)",
+                                  (long long) d_sw, (long long) d_hit, (long long) d_un, (long long) d_re, (double) d_sw * cross_copy_ms, (long long) skipped,
+                                  (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_in_ram], (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::not_paid],
+                                  (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::unmeasured], (long long) d_why[(int) strata::core::FileExpertSource::VramClaim::standin_rank],
+                                  (long long) outbid);
+                    prev_la_swaps = life_la_swaps; prev_la_hits = life_la_hits; prev_la_unused = life_la_unused; prev_la_offered = life_la_offered; prev_la_repromo = life_la_repromo;
+                    for (int k = 0; k < strata::core::FileExpertSource::kVramClaimKinds; ++k) prev_la_why[k] = life_la_why[k];
+                }
+                std::fprintf(stderr, "strata serve: work done: swap rounds %lld (%lld swaps, %lld quality), ram evictions %lld, look-ahead %lld predicted experts (%lld layers skipped)%s%s%s\n",
                              (long long) (life_rounds - prev_rounds), (long long) (life_swaps - prev_swaps), (long long) (life_quality - prev_quality),
                              (long long) (ram_ev - prev_evict),
-                             (long long) (la_pred - prev_pred), (long long) (la_skip - prev_skip), promo_txt, drive.d.lookahead == nullptr ? " [look-ahead off]" : "");
+                             (long long) (la_pred - prev_pred), (long long) (la_skip - prev_skip), promo_txt, vram_txt, drive.d.lookahead == nullptr ? " [look-ahead off]" : "");
                 prev_rounds = life_rounds; prev_swaps = life_swaps; prev_quality = life_quality; prev_pred = la_pred; prev_skip = la_skip;
                 prev_evict = ram_ev; prev_promo = promo_n; prev_promo_hits = promo_hit; prev_promo_skips = promo_skip;
             }
@@ -19338,6 +20241,10 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            {   // STRATA_ROUTE_WEIGHT_STATS: this request's router weights before stand-ins (the lines come with their prefix; none when off)
+                std::string wline;
+                if (strata::core::Verifier::route_weight_stats_take(wline)) std::fputs(wline.c_str(), stderr);
+            }
             strata::core::Verifier::route_class_end();   // STRATA_FRAGILE_BRAKE: this request's size class learns its start and clean level
             {   // STRATA_FRAGILE_CTRL_EVERY / STRATA_MASK_CTRL: this request's control windows against the others (one line when any ran)
                 std::string ctl_line;
@@ -19350,7 +20257,7 @@ int main(int argc, char** argv) {
                     if (!cap_line.empty()) std::fprintf(stderr, "strata serve: %s\n", cap_line.c_str());
                     if (!cal_line.empty()) std::fprintf(stderr, "strata serve: %s\n", cal_line.c_str());
                 }
-                if (strata::core::Verifier::route_gate_take(gate_line, rank_line)) {
+                if (strata::core::Verifier::route_gate_take(gate_line, rank_line, g.n_layers)) {
                     if (!gate_line.empty()) std::fprintf(stderr, "strata serve: recheck gate: %s\n", gate_line.c_str());
                     if (!rank_line.empty()) std::fprintf(stderr, "strata serve: %s\n", rank_line.c_str());
                 }
@@ -19567,6 +20474,39 @@ int main(int argc, char** argv) {
                     else
                         len += std::snprintf(la_txt + len, sizeof la_txt - (size_t) len, lc.learner ? ", learner: no learning window" : ", learner off");
                     std::fprintf(stderr, "%s\n", la_txt);
+                    // STRATA_LA_TIMING: the node's parts (gemv per dist, learner forward, top-k, mask/edge/tail), per decode window of the request
+                    double gsum = 0.0;
+                    char gd_txt[160];
+                    int gl = 0;
+                    for (int s = 0; s < strata::core::kPredNeedSlots; ++s) {
+                        const double gd = lc.gemv_ms_dist[s] - lc_prev.gemv_ms_dist[s];
+                        gsum += gd;
+                        gl += std::snprintf(gd_txt + gl, sizeof gd_txt - (size_t) gl, "%sd%d %.3f", s > 0 ? ", " : "",
+                                            strata::kernels::route_pred_dist(s), gd / nw);
+                    }
+                    if (gsum + (lc.learner_ms - lc_prev.learner_ms) + (lc.select_ms - lc_prev.select_ms) + (lc.tail_ms - lc_prev.tail_ms) > 0.0)
+                        std::fprintf(stderr, "strata serve: look-ahead parts: gemv %.3f (%s), select %.3f, learner %.3f, tail %.3f ms/window (%.0f windows)\n",
+                                     gsum / nw, gd_txt, (lc.select_ms - lc_prev.select_ms) / nw, (lc.learner_ms - lc_prev.learner_ms) / nw,
+                                     (lc.tail_ms - lc_prev.tail_ms) / nw, nw);
+                    // STRATA_LA_NEED: per dist, the decode windows whose router GEMV ran (gemv) and whose picks ran (picks), and which readers asked
+                    // for the dist (a reader's reason counts the windows it asked; learner: the GEMV kept for the learner alone; unset: no dispatch wired)
+                    const double nn = (double) (lc.need_windows - lc_prev.need_windows);
+                    if (nn > 0) {
+                        static const char* const kReasonName[strata::core::kNeedReasons] = {"ring", "warm-ungated", "warm-cell", "standin", "learner", "unset"};
+                        char need_txt[512];
+                        int nl = std::snprintf(need_txt, sizeof need_txt, "strata serve: look-ahead dists over %.0f decode windows:", nn);
+                        for (int s = 0; s < strata::core::kPredNeedSlots; ++s) {
+                            nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, " d%d gemv %lld picks %lld [",
+                                                strata::kernels::route_pred_dist(s), (long long) (lc.gemv_windows[s] - lc_prev.gemv_windows[s]),
+                                                (long long) (lc.sel_windows[s] - lc_prev.sel_windows[s]));
+                            for (int r = 0; r < strata::core::kNeedReasons; ++r)
+                                nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, "%s%s %lld", r > 0 ? ", " : "", kReasonName[r],
+                                                    (long long) (lc.why_windows[s][r] - lc_prev.why_windows[s][r]));
+                            nl += std::snprintf(need_txt + nl, sizeof need_txt - (size_t) nl, "]%s",
+                                                s + 1 < strata::core::kPredNeedSlots ? ";" : "");
+                        }
+                        std::fprintf(stderr, "%s\n", need_txt);
+                    }
                 }
                 lc_prev = lc;
             }
@@ -19632,9 +20572,10 @@ int main(int argc, char** argv) {
                 const long long sq = strata::core::la_sr_queued.exchange(0, std::memory_order_relaxed);
                 const long long su = (long long) strata::kernels::route_landed_kept_take();
                 const long long sw = sq > su ? sq - su : 0;
-                if (sq + su > 0)
-                    std::fprintf(stderr, "strata serve: stand-in-rank read-ahead (spare drive only): %lld guesses read, %lld substitutions avoided (computed exactly), %lld wasted\n",
-                                 sq, su, sw);
+                const long long sk = strata::core::la_sr_bounds_skips.exchange(0, std::memory_order_relaxed);   // landed marks past the table (never written)
+                if (sq + su + sk > 0)
+                    std::fprintf(stderr, "strata serve: stand-in-rank read-ahead (spare drive only): %lld guesses read, %lld substitutions avoided (computed exactly), %lld wasted%s\n",
+                                 sq, su, sw, sk > 0 ? (", " + std::to_string(sk) + " landed-table skips").c_str() : "");
             }
             // SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time since the previous request (the counts are taken and zeroed
             // here); STRATA_TAIL_ADAPT=1 adds the windows the tail was restricted in (the rule is opt-in: it is not on by default)
@@ -19759,7 +20700,44 @@ int main(int argc, char** argv) {
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
-        if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
+        // STRATA_PF_ZERO_BORROW=1 (default off; upstream 3d28807ad): when every expert is in VRAM the prompt streams none
+        // of them, so an OWNED chunk costs no refill, whereas a loan lends cache slots and refills them after the prompt.
+        // The largest owned chunk that leaves kZeroBorrowHeadroom free is taken with a kZeroBorrowRing-slot ring and no
+        // loan. No such chunk: the ring goes back to its default and the loan path below runs as it always did.
+        bool zero_borrow = false;
+        if (pf_zero_borrow_on() && host_all_vram && !multi_gpu && !peer.valid() && d_res != nullptr) {
+            size_t fb = 0, tb = 0;
+            const bool have_mem = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
+            if (!have_mem) (void) cudaGetLastError();
+            auto fits = [&](int64_t c) -> bool {
+                return have_mem && c > 0 &&
+                       fb > strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) + kZeroBorrowHeadroom;
+            };
+            strata::prefill::Prefill::set_ring_override(kZeroBorrowRing);   // before the sizing: the ring is counted in it
+            int64_t picked = 0;
+            if (fits(o.prefill_chunk)) {
+                picked = o.prefill_chunk;
+            } else if (o.prefill_auto) {
+                const int64_t min_c = std::min<int64_t>(n_batched, kZeroBorrowMinChunk);
+                for (int64_t nchunks = 2; nchunks <= kZeroBorrowMaxChunks && picked == 0; ++nchunks) {
+                    int64_t cand = (n_batched + nchunks - 1) / nchunks;          // the prompt split into nchunks segments
+                    cand = ((cand + kZeroBorrowAlign - 1) / kZeroBorrowAlign) * kZeroBorrowAlign;
+                    cand = std::min(cand, n_batched);
+                    if (cand < min_c) break;
+                    if (fits(cand)) picked = cand;
+                }
+            }
+            if (picked > 0) {
+                if (picked != o.prefill_chunk)
+                    std::fprintf(stderr, "strata generate: STRATA_PF_ZERO_BORROW: all experts resident (%.2f GiB free): owned chunk %lld -> %lld tokens (0 borrowed slots, 0 refill)\n",
+                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                o.prefill_chunk = picked;
+                zero_borrow = true;
+            } else {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
+        if (!zero_borrow && !o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
             const int64_t request_sized = equal_chunk(n_batched, chunk);
@@ -19838,7 +20816,22 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+#if defined(STRATA_HAVE_DFLASH2)
+        // --draft dflash2 (one GPU): the prompt's block-input taps for the drafter's window, copied by this read (prefill.cpp set_prompt_taps)
+        const bool df2_taps = use_df2 && !multi_gpu;
+        if (use_df2) df2.prompt_begin(n_prompt);
+        if (df2_taps) prefill.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n_prompt, df2.prompt_taps());
+#endif
+        const bool prompt_ok = prefill.run(o.tokens.data(), n_batched, 0, err);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_taps) {
+            int64_t wl = 0, wh = 0;   // the rows the read wrote (read before the sink is cleared)
+            prefill.prompt_taps_written(wl, wh);
+            prefill.set_prompt_taps({}, 0, 0, nullptr);
+            if (prompt_ok && wh > wl) df2.prompt_note(wl, wh - wl);
+        }
+#endif
+        if (!prompt_ok) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -19885,6 +20878,8 @@ int main(int argc, char** argv) {
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        // STRATA_PF_ZERO_BORROW: the owned prompt buffers are released before decode (nothing reads the prompt path again here)
+        if (zero_borrow) prefill.reset();
     }
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
@@ -20163,6 +21158,9 @@ int main(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) ver.set_taps(df2.tap_layers());   // the block-input taps of the drafter's layers, before init allocates them
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -20172,6 +21170,28 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        // the drafter's binding: the taps must be on this card (one stage, the verifier's block-input taps), and its head is the target's
+        // native head (--native-head-gguf), which the draft round reads as its output projection
+        if (use_df2 && !ver.tapping()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here (one GPU, all layers); the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !native_head.loaded()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs the native output head (--native-head-gguf); the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms); the MTP does not draft while it is on\n",
+                                  o.draft_model.c_str(), df2.ms_capture);
+#endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -20265,6 +21285,18 @@ int main(int argc, char** argv) {
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
+        // STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in; null when off, and then nothing below changes): the same claims as the serve round's (see there).
+        // life_la_*: the swaps the claims drove (issued), the candidates offered, and the claim outcomes.  life_la_hits / life_la_unused are the source's
+        // promotion windows, read where they are printed.  The copy price per expert is measured by CUDA events around the round's copies (la_ev0 .. la_ev1),
+        // read at the next round (la_prev_n swaps).
+        strata::core::FileExpertSource* vclaim_src = strata::core::lookahead_promote_vram_on() && srcp != nullptr ? dynamic_cast<strata::core::FileExpertSource*>(srcp) : nullptr;
+        int64_t life_la_swaps = 0, life_la_hits = 0, life_la_unused = 0, life_la_offered = 0, life_la_repromo = 0;
+        int64_t life_la_why[strata::core::FileExpertSource::kVramClaimKinds] = {};
+        std::vector<int64_t> la_evicted_round(vclaim_src != nullptr ? (size_t) (g.n_layers * g.n_expert) : 0, -1);   // as the serve round's (the round counter: adapt_rounds)
+        cudaEvent_t la_ev0 = nullptr, la_ev1 = nullptr;
+        double la_copy_ms = 0;
+        int la_prev_n = 0;
+        if (vclaim_src != nullptr) { cudaEventCreate(&la_ev0); cudaEventCreate(&la_ev1); }
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
@@ -20312,8 +21344,16 @@ int main(int argc, char** argv) {
                                  (long long) adapt_rounds, pending.size());
                 return true;   // the previous swaps are still in flight
             }
+            if (vclaim_src != nullptr && la_prev_n > 0) {   // the previous round's copies have landed (pending is empty): their time per expert
+                float ms = 0;
+                if (cudaEventElapsedTime(&ms, la_ev0, la_ev1) == cudaSuccess && ms > 0) {
+                    const double per = (double) ms / (double) la_prev_n;
+                    la_copy_ms = la_copy_ms == 0 ? per : 0.9 * la_copy_ms + 0.1 * per;   // the serve round's smoothing
+                }
+                la_prev_n = 0;
+            }
             if (trace_adapt) std::fprintf(stderr, "strata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
-            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; };
+            struct Swap { float gain; int32_t layer, in, out; int32_t out_layer = -1; int32_t out2_layer = -1, out2 = -1; bool la = false; };
             [[maybe_unused]] auto ol = [](const Swap& s) -> int32_t { return s.out_layer >= 0 ? s.out_layer : s.layer; };   // the layer the victim belongs to
             // a DOUBLE-SLOT swap has a second victim: the expert in the next slot, evicted the same way (its memory is what the big expert runs on into)
             [[maybe_unused]] auto evict2 = [&](const Swap& s) {
@@ -20323,13 +21363,33 @@ int main(int argc, char** argv) {
             };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
+            // STRATA_LOOKAHEAD_PROMOTE_VRAM: the copy price per expert (us, from the round's CUDA events; 0 until measured), the host compute per RAM-tier expert
+            // (us), and the claim of a candidate, in usage units (see the serve round)
+            const double la_copy_us = la_copy_ms * 1000.0;
+            const double la_cpu_us = la_cpu_expert_us(drive.d);
+            std::vector<char> la_flag;   // per (layer, expert): 1 = this round's candidate list holds it with a claim
+            if (vclaim_src != nullptr) la_flag.assign((size_t) (g.n_layers * g.n_expert), 0);
+            const int la_standin_floor = strata::kernels::route_cfg_floor();   // the first rank a stand-in replaces (-1: the stand-ins are off)
+            auto vclaim_claim = [&](int64_t l, int32_t e) -> float {
+                strata::core::FileExpertSource::VramClaim why = strata::core::FileExpertSource::VramClaim::none;
+                const float c = vclaim_src->la_vram_claim(l, e, la_copy_us, la_cpu_us, o.adapt_decay, la_standin_floor, &why);
+                ++life_la_why[(int) why];
+                return c;
+            };
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 cand.clear();
                 vict.clear();
                 const float* u = drive.d.usage.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) {
+                        const bool okc = !helper_holds(l, e);
+                        const float claim = vclaim_src != nullptr && okc ? vclaim_claim(l, e) : 0.0f;   // a predicted expert's claim, in usage units (0: none)
+                        if (okc && (u[e] >= 2.0f || claim > 0.0f)) {
+                            cand.emplace_back(u[e] + claim, e);
+                            if (claim > 0.0f) { la_flag[(size_t) (l * g.n_expert + e)] = 1; ++life_la_offered; }
+                        }
+                    }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -20340,10 +21400,35 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + 1.5f) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + cand[i].second)]) swaps.back().la = true;
                 }
             }
+            if (vclaim_src != nullptr) vclaim_src->la_claim_clear();   // the round has read the claims; the next dispatches write new ones
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (vclaim_src != nullptr) {
+                // the claims were all read above: the next round's come only from the guesses made since this one
+                vclaim_src->la_claim_clear();
+                // a re-promotion: a claim-driven swap brings in an expert this path evicted within the last 1 / (1 - decay) rounds
+                const double keep = 1.0 - (double) o.adapt_decay;
+                const int64_t re_window = keep > 0.0 ? std::max<int64_t>(1, (int64_t) std::ceil(1.0 / keep)) : 0;
+                for (const Swap& s : swaps) {
+                    const size_t in = (size_t) (s.layer * g.n_expert + s.in);
+                    if (s.la) {
+                        ++life_la_swaps;
+                        if (la_evicted_round[in] >= 0 && adapt_rounds - la_evicted_round[in] <= re_window) ++life_la_repromo;
+                    }
+                    // a promotion evicted before this round ends: unused if its window had no VRAM hit (counted by the source)
+                    vclaim_src->la_vram_evicted(ol(s), s.out);
+                    if (s.out2 >= 0) vclaim_src->la_vram_evicted(s.out2_layer, s.out2);
+                    la_evicted_round[(size_t) (ol(s) * g.n_expert + s.out)] = adapt_rounds;
+                    if (s.out2 >= 0) la_evicted_round[(size_t) (s.out2_layer * g.n_expert + s.out2)] = adapt_rounds;
+                }
+                // this swap round closes every open window (see the serve round), then the claim-driven swaps open theirs
+                vclaim_src->la_vram_close();
+                for (const Swap& s : swaps)
+                    if (s.la) vclaim_src->la_vram_mark(s.layer, s.in);
+            }
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, drive.d.usage, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
@@ -20358,6 +21443,7 @@ int main(int argc, char** argv) {
                                            (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
                 pin_blobs(std::move(spans), pin_live);
             }
+            if (vclaim_src != nullptr && !swaps.empty()) cudaEventRecord(la_ev0, adapt_stream);   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the copies' start
             // STRATA_DMA_BATCH (F12): the round's copies as one cudaMemcpyBatchAsync; mode 0 is the loop of one copy each
             const int dma_mode = strata::core::dma_batch_mode();
             std::vector<void*> cp_dst;
@@ -20395,6 +21481,7 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (vclaim_src != nullptr && !swaps.empty()) { cudaEventRecord(la_ev1, adapt_stream); la_prev_n = (int) swaps.size(); }
             if (trace_adapt)
                 std::fprintf(stderr, "strata: ADAPT round=%lld swapped %zu of %d slots, usage decayed\n",
                              (long long) adapt_rounds, swaps.size(), o.adapt_swaps);
@@ -20411,7 +21498,7 @@ int main(int argc, char** argv) {
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
-        if (use_mtp && !first_window &&
+        if (use_mtp && !use_df2 && !first_window &&
             !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -20426,7 +21513,14 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        // the DFlash2 round drafts at most kDrafts (7) tokens: the window is at most 8 rows
+        if (use_df2) df2.reset();   // a new request: the ring starts empty at its first committed row
+        const int S_mtp = use_df2 ? std::min(o.spec, strata::core::Dflash2Drafter::kDrafts + 1)
+                          : o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#else
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#endif
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
@@ -20479,6 +21573,13 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && o.draft_conf > 0.0) {   // --draft-conf: the window ends where the chance that every draft so far holds falls below P
+                T = 1;
+                double chain = 1.0;
+                while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+            }
+#endif
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
@@ -20534,7 +21635,7 @@ int main(int argc, char** argv) {
             // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
-            if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+            if (use_mtp && !use_df2 && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             ver.route_budget_window(false);   // STRATA_ROUTE_BUDGET_DYN: the one-shot generate path is not the serve decode loop
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -20566,6 +21667,9 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
+#endif
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -20610,8 +21714,23 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            bool drafted = !use_mtp || (int64_t) produced.size() >= max_new;
+            if (!drafted) {
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) {
+                    // the DFlash2 block: the committed window rows 0..a (their taps, at positions p .. p + a) and the anchor outv[a] (at p + a + 1);
+                    // its seven picks become the next window's drafts, read by the same window fill and accept loop as the MTP's
+                    int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                    float pp[strata::core::Dflash2Drafter::kDrafts];
+                    drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                    for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                        drafts[i] = dd[i];
+                        dprob[i] = pp[i];
+                    }
+                } else
+#endif
+                drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -20638,6 +21757,11 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && df2.rounds > 0)
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
+                        (long long) df2.rounds, (double) df2.vram_bytes() / 1048576.0);
+#endif
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
@@ -20675,6 +21799,17 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+        if (vclaim_src != nullptr && rounds > 0 && !drive.d.usage.empty()) {   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the claims' swaps and what kept the rest out (see the serve line)
+            using VC = strata::core::FileExpertSource::VramClaim;
+            const int64_t outbid = std::max<int64_t>(0, life_la_offered - life_la_swaps);
+            life_la_hits = vclaim_src->la_vram_hits();
+            life_la_unused = vclaim_src->la_vram_unused();
+            std::printf("%-24s promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld), skipped: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld; "
+                        "copy %.3f ms, host compute %.3f ms per RAM-tier expert\n", "look-ahead claims", (long long) life_la_swaps, (long long) life_la_hits,
+                        (long long) life_la_unused, (long long) life_la_repromo,
+                        (long long) life_la_why[(int) VC::not_in_ram], (long long) life_la_why[(int) VC::not_paid],
+                        (long long) life_la_why[(int) VC::unmeasured], (long long) life_la_why[(int) VC::standin_rank], (long long) outbid, la_copy_ms, la_cpu_expert_us(drive.d) / 1000.0);
+        }
         if (res_checking)
             std::printf("%-24s %lld windows, %lld with mismatches (%lld entries), %lld layer-windows with CPU experts and "
                         "no activation published\n", "residency check", (long long) res_windows,
@@ -20750,7 +21885,7 @@ int main(int argc, char** argv) {
         std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
                     o.dump_routing.c_str(), (long long) drive.calls);
     }
-    if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
+    if (o.stage_timing) strata::core::stage_timing_report(g);
 
     const int64_t decoded = (int64_t) produced.size();
     std::printf("prompt  :");

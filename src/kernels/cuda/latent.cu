@@ -308,12 +308,13 @@ __global__ void latent_u_matvec_k(const uint8_t* __restrict__ u_q8, const uint8_
     const int hout = (int) (blockIdx.y * (blockDim.x >> 5)) + warp;
     const int nb = ELL / 32, wrow = nb * (fmt == 4 ? 18 : 34);   // Q4DU
     __shared__ int c_shared;
-    __shared__ uint8_t hq_s[2016];   // nb*36 = 56*36, ELL=1792 (latent) fixed
+    extern __shared__ __align__(16) uint8_t hq_s[];   // nb*36 bytes: one routed row's q8_1 blocks (the host sizes it from ELL)
     if (threadIdx.x == 0) c_shared = *count;
     __syncthreads();
     const int c = c_shared;
-    if (hout >= H) return;
-    const uint8_t* wb = u_q8 + (size_t) g * (size_t) H * (size_t) wrow + (size_t) hout * (size_t) wrow;
+    // the warps past H take no output but stay in the block's barriers (no early return before __syncthreads)
+    const bool active = hout < H;
+    const uint8_t* wb = u_q8 + (size_t) g * (size_t) H * (size_t) wrow + (size_t) (active ? hout : 0) * (size_t) wrow;
     for (int r = 0; r < n_entries; ++r) {
         const int32_t e = ids[r];
         if (e < 0 || e >= E || labels[e] != g) continue;
@@ -341,7 +342,7 @@ __global__ void latent_u_matvec_k(const uint8_t* __restrict__ u_q8, const uint8_
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) facc += __shfl_down_sync(0xffffffffu, facc, off);
-        if (lane == 0) parts[(size_t) r * (size_t) H + hout] = facc;
+        if (lane == 0 && active) parts[(size_t) r * (size_t) H + hout] = facc;
         __syncthreads();
     }
 }
@@ -350,9 +351,15 @@ void latent_u_matvec(const uint8_t* u_q8, const uint8_t* hq, const int32_t* ids,
                      const int32_t* dst, const int32_t* count, int64_t E, int64_t n_entries, int ELL, int H,
                      int G, float* parts, void* stream, int fmt) {
     if (n_entries <= 0 || G <= 0) return;
+    if (ELL <= 0 || ELL % 32 != 0) {
+        std::fprintf(stderr, "latent_u_matvec: the latent width %d is not a positive multiple of 32\n", ELL);
+        std::fflush(stderr);
+        std::abort();
+    }
     const int warps_per_block = 8;
     dim3 grid((unsigned) G, (unsigned) ((H + warps_per_block - 1) / warps_per_block));
-    latent_u_matvec_k<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(
+    const size_t smem = (size_t) (ELL / 32) * 36;   // hq_s: one routed row's q8_1 blocks, sized from the latent width of this pack
+    latent_u_matvec_k<<<grid, warps_per_block * 32, smem, (cudaStream_t) stream>>>(
         u_q8, hq, ids, labels_dev, dst, count, (int) E, (int) n_entries, ELL, H, parts, fmt);
 }
 

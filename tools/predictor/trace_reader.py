@@ -23,9 +23,10 @@ def _is_rtr2(buf):
     return magic == b"RTR2"
 
 
-def iter_records(path, want_x=True):
+def iter_records(path, want_x=True, hidden=H):
     """Yields one dict per record, in file order.  kind is 'decode', 'tokens', 'request' or 'prefill'; `request` is the number of the request the
-    record belongs to (0 before the first request record, and always 0 in an RTR1 file).
+    record belongs to (0 before the first request record, and always 0 in an RTR1 file).  `hidden` is the model's hidden size (n_embd): the
+    trace does not record it, so the caller gives it (H = 2560, Qwen3.8's, is the default for the older callers).
       decode:  step, layer, n_tok, k, ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
       tokens:  tok int32 [n_tok]
       request: n_prompt
@@ -50,7 +51,7 @@ def iter_records(path, want_x=True):
             off += 12
         elif layer == MARK_PREFILL and rtr2:
             req, _, lay, n, kk, _ = struct.unpack_from("<IHHHBB", buf, off)
-            dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (H,)), ("ids", "<i2", (kk,))])
+            dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("x", "<u2", (hidden,)), ("ids", "<i2", (kk,))])
             if off + 12 + n * dt.itemsize > size:
                 return
             rows = np.frombuffer(buf[off + 12:off + 12 + n * dt.itemsize].tobytes(), dtype=dt)
@@ -58,7 +59,7 @@ def iter_records(path, want_x=True):
                        ids=rows["ids"].copy(), x=rows["x"].copy() if want_x else None)
             off += 12 + n * dt.itemsize
         else:
-            dt = np.dtype([("x", "<u2", (H,)), ("ids", "<i2", (k,))])
+            dt = np.dtype([("x", "<u2", (hidden,)), ("ids", "<i2", (k,))])
             if off + 8 + nt * dt.itemsize > size:
                 return                                  # a record cut by the end of a still-growing file
             rows = np.frombuffer(buf[off + 8:off + 8 + nt * dt.itemsize].tobytes(), dtype=dt)

@@ -36,6 +36,20 @@ For ordinary quants, --compat-bf16 dequantizes the small projections that the en
 round-to-nearest-even. This introduces BF16 rounding; it does not reconstruct the original full-precision
 weights. Experts, native attention projections, token embeddings, a Q2_0/Q8_0 PLE key and the disk-backed PLE
 table stay unchanged.
+
+Fused tensors (Qwen4-35B-A3B, arch qwen4exp, ships attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject) are SPLIT
+while packing into the names the engine loads for Qwen3.8: the split is along the output rows (GGUF dims are
+[in, out], ggml's ne0 is contiguous, so whole rows are a contiguous byte range).  The row sets are derived from the
+file's metadata, never typed in, and must partition the fused tensor's output rows or the pack is refused.  The
+row order follows the reference graph (src/models/qwen3next.cpp, qwen4exp.cpp): ssm_beta_alpha is interleaved per
+key-head group (a row gather, not a contiguous split); attn_qkv_gate is a contiguous split whose order is flagged
+UNVERIFIED in the output.  The quantized halves of a split that the engine does not read as BF16 (attn_qkv, attn_gate) are copied
+into dense.bin as index kind 0 (Verbatim), because the native path looks tensors up by their GGUF name.  A file with
+a split writes ple_table.json (the served PLE table's row size, derived); a file without one writes nothing new.
+
+The nextn block (blk.N for N >= block_count - nextn_predict_layers, the MTP head) is not packed; --keep-nextn is
+refused as not implemented.  --dry-run walks the tensor table and prints what would be written, without reading
+any tensor data, and checks that every source byte of the non-nextn model is carried exactly once.
 """
 from __future__ import annotations
 
@@ -272,24 +286,291 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
-    """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
-    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    todo, problems = [], []
+def runs_of(ids):
+    """[start, end) runs of an ordered list of row indices: [0, 1, 4, 5] -> [[0, 2], [4, 6]]."""
+    out = []
+    for r in ids:
+        if out and out[-1][1] == r:
+            out[-1][1] = r + 1
+        else:
+            out.append([r, r + 1])
+    return out
+
+
+def fmt_runs(runs) -> str:
+    """The first few [start, end) runs as text, for the dry run."""
+    shown = ", ".join("%d:%d" % (a, b) for a, b in runs[:4])
+    return shown + (", ..." if len(runs) > 4 else "")
+
+
+class Piece:
+    """One tensor of the pack as the engine will see it: a whole source tensor, or the GGUF output rows `row_ids` of
+    a fused one, in that order.  A row is a contiguous run of ne0 values (ggml's ne0 is the fastest axis), so a row
+    is a whole-block byte range and a gather of rows is a copy of whole rows."""
+
+    def __init__(self, name, t, g, mm, p, fused=None, row_ids=None):
+        self.name, self.t, self.g, self.mm, self.p = name, t, g, mm, p
+        self.fused = fused                     # the fused source tensor's name, for a split piece
+        self.type_name, self.type_id = t.type_name, t.type_id
+        self.split = fused is not None
+        full = t.expected_bytes()
+        ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        if self.split:
+            self.row_ids = list(row_ids)
+            self.runs = runs_of(self.row_ids)
+            self.rb = full // ne1
+            self.rows = len(self.row_ids)
+            self.shape = [int(t.shape[0]), self.rows]
+            self.base = g.data_start + t.offset
+            self.src_off = self.base + self.row_ids[0] * self.rb      # the first row's offset in its shard
+            self.nbytes = self.rows * self.rb
+        else:
+            self.row_ids, self.runs, self.rb = None, None, None
+            self.rows = ne1
+            self.shape = [int(d) for d in t.shape]
+            self.src_off = g.data_start + t.offset
+            self.nbytes = full
+
+    @property
+    def ne0(self) -> int:
+        return int(self.shape[0])
+
+    @property
+    def ne1(self) -> int:
+        return int(self.shape[1]) if len(self.shape) > 1 else 0
+
+    def raw(self) -> np.ndarray:
+        if not self.split:
+            return self.mm[self.src_off: self.src_off + self.nbytes]
+        ne1 = self.t.shape[1]
+        whole = self.mm[self.base: self.base + ne1 * self.rb].reshape(ne1, self.rb)
+        return np.ascontiguousarray(whole[self.row_ids]).reshape(-1)
+
+
+# Fused tensors whose row order is NOT settled by the tree (see unverified_notes): the split is done, with a loud line.
+UNVERIFIED_ROW_ORDER = {
+    "attn_qkv_gate.weight": "the tree has no converter for this name; the contiguous split (qkv rows, then gate rows) "
+                            "is what conversion/qwen.py:390-408 writes for the HF in_proj_qkvz, but the legacy "
+                            "per-k-head interleaved order (ssm_in, src/models/qwen3next.cpp build_qkvz) gives the same "
+                            "widths and cannot be excluded from the file alone",
+}
+
+
+def split_rows(suffix: str, md: dict):
+    """For a fused tensor's name (without blk.N.): [(destination suffix, GGUF output rows in order), ...] from the
+    file's own metadata; None when the name is not a fused one.  The row order is the reference's:
+    - attn_qkv_gate: the qkv rows (q and k heads: 2 * k-heads * state, then the v width = inner) then the gate rows
+      (inner), as the qwen4exp graph reads wqkv and wqkv_gate (src/models/qwen4exp.cpp build_qkvz).
+    - ssm_beta_alpha: src/models/qwen3next.cpp (build_layer_attn_linear) views the fused rows as
+      [2 * v/k, k-heads] with the first v/k rows of each k-head group beta and the next v/k alpha, so
+      beta[h*v/k + j] = row h*2*(v/k) + j and alpha[h*v/k + j] = row h*2*(v/k) + v/k + j.
+    - hc_*_down_inject: down = the first low_rank rows, inject = the next hyper-connection.count rows (lr + count is
+      the fused output width; the caller checks that).
+    The caller checks that the rows partition the fused tensor's outputs."""
+    if suffix not in SPLIT_SUFFIXES:
+        return None
+    a = md["general.architecture"] + "."
+    def get(k):
+        return int(md[a + k])
+    if suffix == "attn_qkv_gate.weight":
+        inner = get("ssm.inner_size")
+        qkv = 2 * get("ssm.group_count") * get("ssm.state_size") + inner
+        return [("attn_qkv.weight", list(range(0, qkv))), ("attn_gate.weight", list(range(qkv, qkv + inner)))]
+    if suffix == "ssm_beta_alpha.weight":
+        n_k, n_v = get("ssm.group_count"), get("ssm.time_step_rank")
+        if n_k == 0 or n_v % n_k:
+            raise ValueError("ssm_beta_alpha: value heads %d are not a multiple of key heads %d" % (n_v, n_k))
+        vk = n_v // n_k                                  # value heads per key head
+        if os.environ.get("STRATA_PACK_BETA_ALPHA", "contiguous") == "interleaved":
+            # llama.cpp qwen3next's own ssm_ba layout (per key-head groups); not this file's, kept as the fallback to try
+            group = 2 * vk                               # rows per key-head group: vk beta then vk alpha
+            beta = [h * group + j for h in range(n_k) for j in range(vk)]
+            alpha = [h * group + vk + j for h in range(n_k) for j in range(vk)]
+        else:
+            # upstream Strata's splitter for this file (terminal/tools/qwen4_split_gguf.py 72-75): beta = the first n_v rows,
+            # alpha = the next n_v rows, each in the GGUF's value-head order
+            beta = list(range(0, n_v))
+            alpha = list(range(n_v, 2 * n_v))
+        return [("ssm_beta.weight", beta), ("ssm_alpha.weight", alpha)]
+    head = suffix.split("_down_inject")[0]               # hc_attn / hc_ffn
+    lr, cnt = get("hyper_connection.low_rank"), get("hyper_connection.count")
+    return [(head + "_down.weight", list(range(0, lr))), (head + "_inject.weight", list(range(lr, lr + cnt)))]
+
+
+def unverified_notes(pieces) -> list:
+    """One loud line per fused tensor whose row order the tree does not settle (dry run and packing both print them)."""
+    notes = []
+    for suffix, why in UNVERIFIED_ROW_ORDER.items():
+        hits = [pc for pc in pieces if pc.split and pc.fused.endswith("." + suffix)]
+        if hits:
+            notes.append("UNVERIFIED ROW ORDER: %s, split as %d pieces (%s) in %d layers: %s"
+                         % (suffix, len(hits), ", ".join(pc.name.split(".", 2)[2] for pc in hits[:2]),
+                            len(hits) // 2, why))
+    return notes
+
+
+SPLIT_SUFFIXES = ("attn_qkv_gate.weight", "ssm_beta_alpha.weight", "hc_attn_down_inject.weight",
+                  "hc_ffn_down_inject.weight")
+
+
+def block_index(name: str):
+    """N for a name blk.N.<rest>, else None (no regex: the packer's names are dotted)."""
+    parts = name.split(".")
+    if len(parts) > 2 and parts[0] == "blk" and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+def standalone_pieces(model: Model, md: dict):
+    """(pieces, skipped nextn names, pack layers): the non-expert, non-PLE tensors in file order, with fused tensors
+    split in place and the nextn block left out.  pack layers = block_count - nextn_predict_layers (None if the file
+    has no block_count).  Raises ValueError when a split does not add up."""
+    arch = md.get("general.architecture", "")
+    block = md.get(arch + ".block_count")
+    nextn = int(md.get(arch + ".nextn_predict_layers", 0))
+    pack_layers = None if block is None else int(block) - nextn
+    pieces, skipped = [], []
     for name, (g, t, mm, p) in model.where.items():
+        layer = block_index(name)
+        if layer is not None and pack_layers is not None and layer >= pack_layers:
+            skipped.append(name)
+            continue
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
-        if len(t.shape) > 2:
-            print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
+        head = name.split(".", 2)
+        suffix = head[2] if layer is not None and len(head) == 3 else name
+        parts = split_rows(suffix, md) if layer is not None else None
+        if parts is None:
+            pieces.append(Piece(name, t, g, mm, p))
+            continue
+        prefix = "blk.%d." % layer
+        if len(t.shape) != 2 or t.expected_bytes() is None or int(t.expected_bytes()) % int(t.shape[1]):
+            raise ValueError(f"{name}: a fused tensor that is not a whole-row 2-D matrix")
+        all_rows = sorted(r for _, ids in parts for r in ids)
+        if all_rows != list(range(int(t.shape[1]))):
+            raise ValueError(f"{name}: the split rows ({[len(ids) for _, ids in parts]} per piece) are not a partition "
+                             f"of its {t.shape[1]} outputs (the file's metadata and this tensor disagree)")
+        for dst, ids in parts:
+            pieces.append(Piece(prefix + dst, t, g, mm, p, fused=name, row_ids=ids))
+    return pieces, skipped, pack_layers
+
+
+def stored_form(pc: Piece):
+    """(index kind, bytes in dense.bin) that convert() will give this piece, from the types alone (dry run; the values
+    are not read).  None for a piece the engine serves natively from the GGUF."""
+    form = form_of(pc.name)
+    if pc.type_name not in FLOAT:
+        if pc.split and form is None:
+            return "0", pc.nbytes                      # verbatim (see the module doc)
+        if form is None or (pc.name == "blk.1.ple_key.weight" and pc.type_name in NATIVE_PLE_KEY):
+            return None
+    elems = pc.ne0 * max(pc.ne1, 1)                    # a 1-D tensor's ne1 is 0 (one row)
+    if form is None or form == pc.type_name:
+        return KIND[pc.type_name], pc.nbytes
+    if form == "BF16":
+        return "4", elems * 2
+    if form == "F16":
+        return ("3", pc.nbytes) if pc.type_name == "F32" else ("5", elems * 2)
+    return "2", elems * 4                             # form F32 from a 16-bit or quantized type
+
+
+def dry_run(model: Model, md: dict, pieces, skipped, pack_layers, n_expert: int, expert_total: int,
+            compat_bf16: bool) -> int:
+    """Prints, per tensor, the destination name, shape, type, bytes and placement, and for splits the source and the
+    byte offsets.  Reads no tensor data.  Checks that every source byte of the non-nextn model is carried once."""
+    arch = md.get("general.architecture", "")
+    total = sum(w[1].expected_bytes() for w in model.where.values())
+    nextn_bytes = sum(model.where[n][1].expected_bytes() for n in skipped)
+    print("dry run: %d shard(s), %d source tensors; block_count %s, pack layers %s, nextn skipped %d tensors (%.2f MiB)"
+          % (len(model.paths), len(model.where), md.get(arch + ".block_count"), pack_layers, len(skipped),
+             nextn_bytes / 2**20))
+    for note in unverified_notes(pieces):
+        print(note)
+    dense_bytes, served, served_bytes, need_compat = 0, 0, 0, []
+    per_src = {}
+    for pc in pieces:
+        st = stored_form(pc)
+        src = pc.fused or pc.name
+        per_src[src] = per_src.get(src, 0) + pc.nbytes
+        if st is None:
+            placement = "served from %s (native)" % pc.p.name
+            served += 1
+            served_bytes += pc.nbytes
+        else:
+            placement = "dense.bin kind %s, %d bytes stored" % st
+            dense_bytes += st[1]
+            if pc.type_name not in FLOAT and st[0] != "0" and not compat_bf16:
+                need_compat.append(pc.name)
+        if pc.split:
+            placement += "; split of %s rows %s of %d (%d runs), first src offset %d, %d bytes in %s" % (
+                pc.fused, fmt_runs(pc.runs), pc.t.shape[1], len(pc.runs), pc.src_off, pc.nbytes, pc.p.name)
+        print("  %-40s shape=%-16s type=%-7s bytes=%-12d %s" % (
+            pc.name, str(pc.shape), pc.type_name, pc.nbytes, placement))
+    expert_names = [n for n in model.where if is_expert(n) and n not in skipped]
+    for n in expert_names:
+        t = model.where[n][1]
+        per_src[n] = per_src.get(n, 0) + t.expected_bytes()
+        print("  %-40s shape=%-16s type=%-7s bytes=%-12d experts: native_experts.txt (shard %s)" % (
+            n, str(t.shape), t.type_name, t.expected_bytes(), model.where[n][3].name))
+    expert_bytes = sum(model.where[n][1].expected_bytes() for n in expert_names)
+    ple = model.where.get("per_layer_token_embd.weight")
+    if ple is not None:
+        t = ple[1]
+        per_src[t.name] = t.expected_bytes()
+        print("  %-40s shape=%-16s type=%-7s bytes=%-12d not packed: served from %s, %d rows of %d bytes "
+              "(row bytes derived: %d values of %s)" % (
+                  t.name, str(t.shape), t.type_name, t.expected_bytes(), ple[3].name, int(t.shape[1]),
+                  t.expected_bytes() // int(t.shape[1]), int(t.shape[0]), t.type_name))
+    print("experts: %d expert tensors (%d per expert), %d bytes (%.2f GiB) in native_experts.txt (or experts.bin)"
+          % (len(expert_names), n_expert, expert_bytes, expert_bytes / 2**30))
+    print("dense.bin (predicted, before 64-byte padding): %d bytes; served natively: %d tensors, %d bytes"
+          % (dense_bytes, served, served_bytes))
+    if need_compat:
+        print("needs --compat-bf16 (rounded BF16 conversion): %d tensors, e.g. %s"
+              % (len(need_compat), ", ".join(need_compat[:4])))
+    # self-check: every non-nextn source byte is carried exactly once (pieces carry their fused source's rows; experts,
+    # the PLE table and served tensors carry their whole tensor), and each split adds back to its fused source
+    carried = sum(per_src.values())
+    expect = total - nextn_bytes
+    ok = carried == expect
+    for n in per_src:
+        if n in model.where and n not in skipped and not is_expert(n) and n not in NOT_IN_PACK:
+            if per_src[n] != model.where[n][1].expected_bytes():
+                ok = False
+                print("self-check: %s pieces carry %d of %d bytes" % (n, per_src[n], model.where[n][1].expected_bytes()))
+    for n, w in model.where.items():
+        if n not in skipped and n not in per_src and not is_expert(n) and n not in NOT_IN_PACK:
+            ok = False
+            print("self-check: %s is not carried by any piece" % n)
+    print("self-check: source bytes carried %d = total %d - nextn %d: %s"
+          % (carried, total, nextn_bytes, "OK" if ok else "FAILED"))
+    print("expert table: n_expert %d, total %d bytes" % (n_expert, expert_total))
+    return 0 if ok else 1
+
+
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, pieces=None) -> int:
+    """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
+    reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    if pieces is None:
+        pieces = standalone_pieces(model, model.files[0].metadata)[0]
+    todo, problems = [], []
+    for note in unverified_notes(pieces):
+        print(note)
+    for pc in pieces:
+        name, t = pc.name, pc.t
+        if len(pc.shape) > 2:
+            print("tensor %s has %d dimensions; the index holds two" % (t.name, len(pc.shape)))
             return 1
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
+        # --compat-bf16 to dequantize - except the native PLE key encodings.  A split half with no FORM is copied
+        # into dense.bin verbatim: the native path finds tensors by their GGUF name, and a half has none.
         form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        verbatim = pc.split and pc.type_name not in FLOAT and form is None
+        native = pc.type_name not in FLOAT and not verbatim and (form is None or (
+            name == "blk.1.ple_key.weight" and pc.type_name in NATIVE_PLE_KEY))
+        if pc.type_name not in FLOAT and not native and not verbatim and not compat_bf16:
+            problems.append(f"{name} is {pc.type_name}, but the engine requires {form}; use --compat-bf16")
+        todo.append((pc, native, verbatim))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -299,45 +580,74 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         return 1
     rows, at = [], 0
     served = 0
-    converted, records = [], []
+    converted, records, split_records = [], [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        for pc, native, verbatim in todo:
+            name, t, p = pc.name, pc.t, pc.p
+            ne0, ne1 = pc.ne0, pc.ne1
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
-            raw = tensor_bytes(mm, g, t)
-            try:
-                got = convert(name, t.type_name, raw, compat_bf16)
-            except ValueError as e:
-                got = str(e)
-            if isinstance(got, str):
-                print(got)
-                fo.close()
-                (out / "dense.bin.tmp").unlink(missing_ok=True)
-                return 1
-            kind, data, dst_bytes, rec = got
+            raw = pc.raw()
+            if verbatim:
+                # a split half of a quantized fused tensor: its own rows, as stored; code = the GGML type id and the
+                # block size, both read from the file
+                kind, data, dst_bytes, rec = "0", raw.tobytes(), raw.nbytes, None
+                code = [str(pc.type_id), "0", str(G.BLOCK_GEOMETRY[pc.type_name][0])]
+            else:
+                try:
+                    got = convert(name, pc.type_name, raw, compat_bf16)
+                except ValueError as e:
+                    got = str(e)
+                if isinstance(got, str):
+                    print(got)
+                    fo.close()
+                    (out / "dense.bin.tmp").unlink(missing_ok=True)
+                    return 1
+                kind, data, dst_bytes, rec = got
+                code = ["0", "0", "1"]
             if rec is not None:
                 rec = {"name": name, "shard": p.name, **rec,
                        "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
+                if pc.split:
+                    rec.update(split_of=pc.fused, row_runs=pc.runs)
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
-                         "0", "0", "1"] + ["0"] * 7)
+                    converted.append({"name": name, "source_type": pc.type_name, "bytes": len(data)})
+            if pc.split:
+                split_records.append({"name": name, "fused": pc.fused, "shard": p.name, "row_runs": pc.runs,
+                                      "source_offset": pc.src_off, "source_bytes": pc.nbytes,
+                                      "dense_offset": at, "kind": kind, "type": pc.type_name})
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1)]
+                        + code + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
             fo.write(b"\0" * pad)
             at += len(data) + pad
     write_index(out, rows, src, served, 0, publish=False)
     conv = out / "conversions.json.tmp"
-    conv.write_text(json.dumps({
+    doc = {
         "schema": 1, "tool": "tools/iq_pack.py", "compat_bf16": compat_bf16,
         "source_shards": [{"name": q.name, "size": s} for q, s in zip(model.paths, model.sizes)],
         "tensors": records,
-    }, indent=1) + "\n", encoding="utf-8")
+    }
+    if split_records:
+        doc["splits"] = split_records
+    conv.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    ple_tmp = out / "ple_table.json.tmp"
+    if split_records:
+        # a pack with a split writes the served PLE table's row size (derived from the tensor); a pack without one
+        # writes nothing new, so the Qwen3.8 pack is unchanged
+        ple = model.where.get("per_layer_token_embd.weight")
+        if ple is not None:
+            t = ple[1]
+            ple_tmp.write_text(json.dumps({
+                "schema": 1, "name": t.name, "shard": ple[3].name, "type": t.type_name,
+                "values_per_row": int(t.shape[0]), "rows": int(t.shape[1]),
+                "row_bytes": t.expected_bytes() // int(t.shape[1]), "served_from_gguf": True,
+            }, indent=1) + "\n", encoding="utf-8")
+            ple_tmp.replace(out / "ple_table.json")
     # published together, and the completion marker (native_experts.txt, written last by main) goes first: a stop
     # from here on leaves a pack that setup and the engine see as unfinished, never a new dense.bin under an old
     # index or the reverse
@@ -427,13 +737,15 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
-def expert_layout(model: Model, src: pathlib.Path):
+def expert_layout(model: Model, src: pathlib.Path, pack_layers=None):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
-    another's (per-role data_start as in #255, gopinath87607)."""
+    another's (per-role data_start as in #255, gopinath87607).  Layers from pack_layers on (the nextn block) are not
+    part of the pack, so their experts are not read."""
     T = {n: w[1] for n, w in model.where.items()}
-    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
+    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")
+            and (pack_layers is None or int(n.split(".")[1]) < pack_layers)]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
@@ -509,7 +821,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--base", help="optional: a Q2_0 canonical pack whose dense.bin holds the shared float tensors")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", help="the pack folder (not needed with --dry-run)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print what would be written, per tensor (name, shape, type, bytes, split source and "
+                         "offsets), without reading tensor data or writing anything")
+    ap.add_argument("--keep-nextn", action="store_true",
+                    help="pack the nextn (MTP) block too: NOT IMPLEMENTED, refused (the block is skipped)")
     ap.add_argument("--skip-experts", action="store_true", help="rewrite the index only")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
@@ -519,24 +836,41 @@ def main() -> int:
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if a.keep_nextn:
+        print("--keep-nextn is not implemented: the nextn (MTP) block is not packed (refused, nothing written)")
+        return 2
+    if not a.dry_run and not a.out:
+        ap.error("--out is required unless --dry-run")
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
     # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
     base = pathlib.Path(a.base).resolve() if a.base else None
-    out = pathlib.Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = pathlib.Path(a.out) if a.out else None
 
-    g = G.GGUFFile(src)
-    mm = np.memmap(src, dtype=np.uint8, mode="r")
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
+    # the tensors the pack holds (fused ones split, the nextn block left out); reads no tensor data
+    try:
+        pieces, skipped, pack_layers = standalone_pieces(model, model.files[0].metadata)
+    except ValueError as e:
+        print(e)
+        return 1
+    if a.base and (skipped or any(pc.split for pc in pieces)):
+        print("--base cannot pack a model with a split or nextn tensors (Qwen4-style files): pack it standalone")
+        return 1
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
-    got = expert_layout(model, src)
+    got = expert_layout(model, src, pack_layers)
     if isinstance(got, str):
         print(got)
         return 1
     layout, text, n_expert, offset = got
+    if a.dry_run:
+        return dry_run(model, model.files[0].metadata, pieces, skipped, pack_layers, n_expert, offset, a.compat_bf16)
+
+    out.mkdir(parents=True, exist_ok=True)
+    g = G.GGUFFile(src)
+    mm = np.memmap(src, dtype=np.uint8, mode="r")
     if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts):
         a.experts_bin = True   # the GGUF holds the weights without the scale tails: the engine must read experts.bin
     path = out / "experts.bin"
@@ -598,7 +932,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, pieces)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

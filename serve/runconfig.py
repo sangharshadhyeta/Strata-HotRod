@@ -308,11 +308,13 @@ def check(key: str, v, cfg: dict):
         s = SWITCHES[key]
         if not applies(key, cfg):
             raise ValueError(f"{key} is for the {s['arch']} engine only")
-        if s["kind"] == "text":                        # the router's ranks, low-high
+        if s["kind"] == "text" and s.get("ranks"):    # the router's ranks, low-high
             parts = str(v).split("-")
             if not (len(parts) == 2 and all(p.strip().isdigit() for p in parts) and int(parts[0]) <= int(parts[1])):
                 raise ValueError(f"{key}: expected two whole numbers as low-high, not {v!r}")
             return f"{int(parts[0])}-{int(parts[1])}"
+        if s["kind"] == "text":                        # any other text (a path): empty takes it out
+            return str(v).strip() or None
         if s["kind"] == "number" and s.get("whole") and v != int(v):
             raise ValueError(f"{key}: expected a whole number, not {v!r}")
         if s["kind"] == "number":                      # the same rule the server applies to the file's own value

@@ -871,9 +871,36 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
   $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
   $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
-  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
-  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
+  // the card's VRAM, whole: expert cache (the engine's figure), what the engine holds besides it, free. The engine does not
+  // report its own VRAM total, so "rest" is used minus the cache: it includes any other process on the card. A model split
+  // over several cards shows each card in the VRAM card above instead, so no stacked bar there.
+  const MIB = 1048576, vramTotal = hw.gpu_mem_total, vramUsed = hw.gpu_mem_used;
+  const cacheKnown = eng.expert_cache_mib != null;
+  const cache = cacheKnown ? Math.min(eng.expert_cache_mib * MIB, vramUsed || 0) : 0;
+  const rest = vramUsed == null ? 0 : Math.max(0, vramUsed - cache);
+  const free = vramTotal && vramUsed != null ? Math.max(0, vramTotal - vramUsed) : 0;
+  const stacked = !multi && vramTotal && vramUsed != null;
+  $("vram-text").textContent = vramUsed == null || !vramTotal ? "–" : `${gb(vramUsed)} / ${gb(vramTotal, 0)} GB`;
+  $("vram-stack").hidden = !stacked;
+  $("vram-legend").hidden = !stacked;
+  if (stacked) {
+    const pct = (b) => `${((100 * b) / vramTotal).toFixed(3)}%`;
+    $("vram-seg-cache").style.width = pct(cache);
+    $("vram-seg-rest").style.width = pct(rest);
+    $("vram-seg-free").style.width = pct(free);
+    const slots = eng.expert_slots ? `, ${fmt(eng.expert_slots)} experts` : "";
+    const cacheText = cacheKnown ? `${gb(cache, 2)} GB` : "–";
+    const restText = `${gb(rest, 2)} GB`, freeText = `${gb(free, 2)} GB`;
+    $("vram-seg-cache").title = `Expert cache: ${cacheText}${slots}`;
+    $("vram-seg-rest").title = `Weights, KV and buffers: ${restText}. Includes any other process on this GPU (the engine does not report its own VRAM total)`;
+    $("vram-seg-free").title = `Free: ${freeText} of ${gb(vramTotal, 2)} GB`;
+    $("vram-key-cache").title = $("vram-seg-cache").title;
+    $("vram-key-rest").title = $("vram-seg-rest").title;
+    $("vram-key-free").title = $("vram-seg-free").title;
+    $("vram-val-cache").textContent = cacheKnown ? `${gb(cache)} GB` : "–";
+    $("vram-val-rest").textContent = `${gb(rest)} GB`;
+    $("vram-val-free").textContent = `${gb(free)} GB`;
+  }
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
   $("ram-bar").style.width = `${ramPct}%`;

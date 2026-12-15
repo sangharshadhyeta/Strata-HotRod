@@ -262,7 +262,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // STRATA_NO_SH_BATCH=1 (debug): the shared expert's gate one row at a time, as STRATA_DEC_BATCH=0
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); const char* nb = std::getenv("STRATA_NO_SH_BATCH");
+                                   return (v == nullptr || std::atoi(v) != 0) && !(nb != nullptr && std::atoi(nb) != 0); }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);

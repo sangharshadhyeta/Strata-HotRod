@@ -336,5 +336,60 @@ class SpawnFromFile(unittest.TestCase):
             engine_spawn_from_config("/nonexistent/strata.json", tok=None, overrides={"multi": True})
 
 
+class DrafterSwitch(unittest.TestCase):
+    """About page: the Draft source row (--draft mtp|dflash2), its pack (--draft-model) and the MTP directory (--mtp)."""
+    CFG = {"args": ["--pack", "/p", "--max-context", "4096", "--mtp", "/m"], "env": {}}
+
+    def test_the_rows_exist_in_the_drafting_group(self):
+        view = {s["key"]: s for s in runconfig.view(dict(self.CFG), "x.json")["switches"]}
+        for key in ("--draft", "--draft-model", "--mtp"):
+            self.assertIn(key, view)
+            self.assertEqual(view[key]["group"], "drafting", key)
+        self.assertEqual(view["--mtp"]["kind"], "text")
+        self.assertEqual(view["--mtp"]["value"], "/m")          # the saved directory is shown
+
+    def test_the_choices_are_mtp_the_default_and_dflash2(self):
+        row = {s["key"]: s for s in runconfig.view(dict(self.CFG), "x.json")["switches"]}["--draft"]
+        self.assertEqual(row["kind"], "words")
+        self.assertEqual(row["default"], "mtp")
+        self.assertEqual(row["default_text"], "mtp")
+        self.assertEqual([v for v, _ in row["options"]], ["dflash2"])   # the other choice; mtp is the default position
+        self.assertIsNone(row["value"])                          # nothing saved: the default (mtp) is the lit state
+        self.assertEqual(runconfig.options_of("--draft"), [("dflash2", "dflash2")])
+        self.assertEqual(runconfig.SWITCHES["--draft"]["values"], ("dflash2",))
+
+    def test_each_choice_builds_its_engine_arguments(self):
+        new, changed = runconfig.apply(dict(self.CFG), {"--draft": "dflash2"})
+        self.assertEqual(changed, ["--draft"])
+        self.assertEqual(engine_args(new)[-2:], ["--draft", "dflash2"])
+        self.assertEqual(runconfig._engine_value(new, "--draft"), "dflash2")
+        # mtp is the default position: the page saves it as null, which takes the key out and adds nothing
+        back, changed = runconfig.apply(new, {"--draft": None})
+        self.assertEqual(changed, ["--draft"])
+        self.assertNotIn("--draft", back["args"])
+        self.assertNotIn("--draft", engine_args(back))
+        self.assertEqual(engine_args(back), engine_args(dict(self.CFG)))
+        self.assertIsNone(runconfig._engine_value(back, "--draft"))
+        with self.assertRaises(ValueError):
+            runconfig.apply(dict(self.CFG), {"--draft": "eagle"})
+
+    def test_the_pack_path_is_free_text_and_empty_takes_it_out(self):
+        new, changed = runconfig.apply(dict(self.CFG), {"--draft-model": "/packs/dflash2.pack"})
+        self.assertEqual(changed, ["--draft-model"])
+        self.assertEqual(new["args"][-2:], ["--draft-model", "/packs/dflash2.pack"])
+        self.assertIn("--draft-model", engine_args(new))
+        back, _ = runconfig.apply(new, {"--draft-model": None})
+        self.assertNotIn("--draft-model", back["args"])
+        self.assertNotIn("--draft-model", engine_args(back))
+
+    def test_the_mtp_directory_is_written_as_the_mtp_flag(self):
+        new, _ = runconfig.apply(dict(self.CFG), {"--mtp": "/other/mtp"})
+        self.assertEqual(engine_args(new)[engine_args(new).index("--mtp") + 1], "/other/mtp")
+
+    def test_the_rank_rows_still_take_only_low_high(self):
+        with self.assertRaises(ValueError):
+            runconfig.apply(dict(EngineSettings.CFG), {"STRATA_ROUTE_RESIDENT_RANKS": "/packs/x"})
+
+
 if __name__ == "__main__":
     unittest.main()

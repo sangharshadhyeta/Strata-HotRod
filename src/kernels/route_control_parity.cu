@@ -210,6 +210,7 @@ int main() {
         ck(cudaMemcpy(d_w, w_in.data(), w_in.size() * 4, cudaMemcpyHostToDevice), "up w");
         ck(cudaMemset(d_stats, 0, 4 * sizeof(unsigned long long)), "zero stats");
         strata::kernels::route_cfg_init(lo, hi, margin, -1.0f);
+        strata::kernels::route_cfg_set_experts(kExperts, kTop);
         strata::kernels::native_route_resident(d_logits, d_ids, d_w, d_res, n_tok, d_stats, (void*) stream);
         ck(cudaStreamSynchronize(stream), "sync clear");
         unsigned long long st_clear[4] = {0, 0, 0, 0};
@@ -251,6 +252,7 @@ int main() {
         // ---- 2. route_resident_k, fragile flag SET, with the margin wide open (every non-resident pick would move if the flag were clear)
         strata::kernels::route_fragile_control(true);
         strata::kernels::route_cfg_init(0, kTop - 1, 1e30f, -1.0f);
+        strata::kernels::route_cfg_set_experts(kExperts, kTop);
         ck(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "up ids set");
         ck(cudaMemcpy(d_w, w_in.data(), w_in.size() * 4, cudaMemcpyHostToDevice), "up w set");
         ck(cudaMemcpy(d_rs, rs.data(), rs.size() * 4, cudaMemcpyHostToDevice), "up rs set");

@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <string>
 #include <system_error>
 
 namespace strata::core::subfit_learn {
@@ -14,7 +16,8 @@ namespace strata::core::subfit_learn {
 namespace {
 
 constexpr uint32_t kFileMagic = 0x4e4c4653u;   // bytes "SFLN" in file order (little endian)
-constexpr uint32_t kFileVersion = 1;
+constexpr uint32_t kFileVersion = 2;   // 2: the expert count follows n_layers
+constexpr uint32_t kLegacyFileVersion = 1;   // 1: no expert count (512-expert models only; read for that count, never written)
 
 uint64_t splitmix(uint64_t& s) {
     uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
@@ -215,6 +218,8 @@ bool ridge_solve(const double* ZtZ, const float* ZtYe, const float* ZtYs, double
 }
 
 Learner::Learner(const Config& cfg) : cfg_(cfg) {
+    if (cfg_.experts < 1 || cfg_.experts > kMaxExperts) throw std::invalid_argument("subfit learner: the experts per layer must be 1.." + std::to_string(kMaxExperts));
+    if (cfg_.n < 1 || cfg_.n_layers < 1) throw std::invalid_argument("subfit learner: the MoE width and the layer count must be set");
     cfg_.n = std::max(1, cfg_.n);
     cfg_.rank = std::min(32, std::max(1, cfg_.rank));
     cfg_.max_pairs = std::max(1, cfg_.max_pairs);
@@ -223,7 +228,7 @@ Learner::Learner(const Config& cfg) : cfg_(cfg) {
     slot_used_.assign((size_t) cfg_.max_fitted, false);
     cfg_.max_experts = std::max(1, cfg_.max_experts);
     if (cfg_.gain_revoke >= cfg_.gain_fit) cfg_.gain_revoke = cfg_.gain_fit - 0.05;   // a fit must not flap at the bar
-    lut_.assign(table_size(cfg_.n_layers), (int16_t) -1);
+    lut_.assign(table_size(cfg_.n_layers, cfg_.experts), (int16_t) -1);
     A_.assign((size_t) cfg_.n_layers, {});
 }
 
@@ -244,7 +249,7 @@ const Learner::Pair* Learner::find(int layer, int e, int s) const {
 }
 
 void Learner::set_lut(const Pair& p, int slot, Changes* ch) {
-    const size_t idx = table_index(cfg_.n_layers, p.layer, p.e, p.s);
+    const size_t idx = table_index(cfg_.n_layers, cfg_.experts, p.layer, p.e, p.s);
     lut_[idx] = (int16_t) slot;
     if (ch != nullptr) ch->lut.push_back(LutChange{p.layer, p.e, p.s, slot});
 }
@@ -351,7 +356,7 @@ double Learner::gain_asis(const Pair& p) const {
 }
 
 void Learner::add_sample(int layer, int e, int s, const float* x, const float* ys, const float* ye) {
-    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= kExperts || s < 0 || s >= kExperts) return;
+    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= cfg_.experts || s < 0 || s >= cfg_.experts) return;
     const int n = cfg_.n, r = cfg_.rank;
     for (int j = 0; j < n; ++j)
         if (!std::isfinite(x[j]) || !std::isfinite(ys[j]) || !std::isfinite(ye[j])) return;
@@ -423,15 +428,16 @@ void Learner::add_to(Pair& p, const std::vector<double>& z, const float* ys, con
     }
 }
 
-UploadPacker::UploadPacker(int n_layers)
+UploadPacker::UploadPacker(int n_layers, int experts)
     : n_layers_(std::max(1, n_layers)),
-      lut_(table_size(std::max(1, n_layers)), (int16_t) -1),
+      experts_(std::max(1, experts)),
+      lut_(table_size(std::max(1, n_layers), std::max(1, experts)), (int16_t) -1),
       fit_n_((size_t) std::max(1, n_layers), 0) {}
 
 void UploadPacker::pack(const Changes& ch, std::vector<LutWrite>& lut_out, std::vector<SlotWrite>& slot_out) {
     for (const LutChange& c : ch.lut) {
         if (c.layer < 0 || c.layer >= n_layers_) continue;
-        if (!(c.e == kAny ? c.s == kAny : (c.e >= 0 && c.e < kExperts && (c.s == kAny || (c.s >= 0 && c.s < kExperts))))) continue;
+        if (!(c.e == kAny ? c.s == kAny : (c.e >= 0 && c.e < experts_ && (c.s == kAny || (c.s >= 0 && c.s < experts_))))) continue;
         const size_t idx = index(c.layer, c.e, c.s);
         const int16_t old = lut_[idx];
         if (old >= 0 && c.slot < 0) --fit_n_[(size_t) c.layer];
@@ -527,18 +533,18 @@ Changes Learner::all_fitted() const {
 }
 
 int Learner::lookup(int layer, int e, int s) const {
-    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= kExperts || s < 0 || s >= kExperts) return -1;
-    int16_t v = lut_[table_index(cfg_.n_layers, layer, e, s)];
-    if (v < 0) v = lut_[table_index(cfg_.n_layers, layer, e, kAny)];
-    if (v < 0) v = lut_[table_index(cfg_.n_layers, layer, kAny, kAny)];
+    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= cfg_.experts || s < 0 || s >= cfg_.experts) return -1;
+    int16_t v = lut_[table_index(cfg_.n_layers, cfg_.experts, layer, e, s)];
+    if (v < 0) v = lut_[table_index(cfg_.n_layers, cfg_.experts, layer, e, kAny)];
+    if (v < 0) v = lut_[table_index(cfg_.n_layers, cfg_.experts, layer, kAny, kAny)];
     return v;
 }
 
 int Learner::level_used(int layer, int e, int s) const {
-    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= kExperts || s < 0 || s >= kExperts) return -1;
-    if (lut_[table_index(cfg_.n_layers, layer, e, s)] >= 0) return 0;
-    if (lut_[table_index(cfg_.n_layers, layer, e, kAny)] >= 0) return 1;
-    if (lut_[table_index(cfg_.n_layers, layer, kAny, kAny)] >= 0) return 2;
+    if (layer < 0 || layer >= cfg_.n_layers || e < 0 || e >= cfg_.experts || s < 0 || s >= cfg_.experts) return -1;
+    if (lut_[table_index(cfg_.n_layers, cfg_.experts, layer, e, s)] >= 0) return 0;
+    if (lut_[table_index(cfg_.n_layers, cfg_.experts, layer, e, kAny)] >= 0) return 1;
+    if (lut_[table_index(cfg_.n_layers, cfg_.experts, layer, kAny, kAny)] >= 0) return 2;
     return -1;
 }
 
@@ -628,6 +634,7 @@ bool Learner::save(const std::string& path, uint64_t fp, std::string& err) const
     put_v(o, (uint32_t) cfg_.n);
     put_v(o, (uint32_t) cfg_.rank);
     put_v(o, (uint32_t) cfg_.n_layers);
+    put_v(o, (uint32_t) cfg_.experts);
     put_v(o, tick_);
     put_v(o, (uint32_t) pairs_.size());
     const int r = cfg_.rank;
@@ -688,12 +695,23 @@ bool Learner::load(const std::string& path, uint64_t fp, std::string& err) {
     for (size_t k; (k = std::fread(chunk, 1, sizeof chunk, f)) > 0;) buf.insert(buf.end(), chunk, chunk + k);
     std::fclose(f);
     Reader rd{buf.data(), buf.size()};
-    if (rd.get<uint32_t>() != kFileMagic || rd.get<uint32_t>() != kFileVersion) {
+    if (rd.get<uint32_t>() != kFileMagic) {
         err = "not a subfit learner file";
+        return false;
+    }
+    const uint32_t version = rd.get<uint32_t>();
+    if (version != kFileVersion && version != kLegacyFileVersion) {
+        err = "subfit learner file of another version; not loaded";
         return false;
     }
     const uint64_t file_fp = rd.get<uint64_t>();
     const uint32_t n = rd.get<uint32_t>(), r = rd.get<uint32_t>(), nl = rd.get<uint32_t>();
+    // version 1 has no expert count: those files are 512-expert models' (refused for any other count, not reinterpreted)
+    const uint32_t ne_file = version == kLegacyFileVersion ? (uint32_t) kLegacyExperts : rd.get<uint32_t>();
+    if (ne_file != (uint32_t) cfg_.experts) {
+        err = "subfit learner file for " + std::to_string(ne_file) + " experts, this model has " + std::to_string(cfg_.experts) + "; not loaded";
+        return false;
+    }
     if (file_fp != fp || n != (uint32_t) cfg_.n || r != (uint32_t) cfg_.rank || nl != (uint32_t) cfg_.n_layers) {
         err = "subfit learner file of another model or shape; not loaded";
         return false;
@@ -731,7 +749,7 @@ bool Learner::load(const std::string& path, uint64_t fp, std::string& err) {
         rd.get_f32s(p.zye, (size_t) r * n);
         rd.get_f32s(p.zys, (size_t) r * n);
         if (p.has_b) rd.get_f32s(p.B, (size_t) n * r);
-        if (!rd.ok || p.layer < 0 || p.layer >= cfg_.n_layers || !(p.e == kAny ? p.s == kAny : (p.e >= 0 && p.e < kExperts && (p.s == kAny || (p.s >= 0 && p.s < kExperts)))) ||
+        if (!rd.ok || p.layer < 0 || p.layer >= cfg_.n_layers || !(p.e == kAny ? p.s == kAny : (p.e >= 0 && p.e < cfg_.experts && (p.s == kAny || (p.s >= 0 && p.s < cfg_.experts)))) ||
             p.ring_pos < 0 || p.ring_pos >= kHoldWindow || p.ring_n < 0 || p.ring_n > kHoldWindow) {
             err = "subfit learner file is malformed; not loaded";
             return false;
@@ -758,7 +776,7 @@ bool Learner::load(const std::string& path, uint64_t fp, std::string& err) {
     for (const auto& kv : pairs_) {
         const Pair& p = kv.second;
         ++level_n_[level_of(p.e, p.s)];
-        if (p.slot >= 0) lut_[table_index(cfg_.n_layers, p.layer, p.e, p.s)] = (int16_t) p.slot;
+        if (p.slot >= 0) lut_[table_index(cfg_.n_layers, cfg_.experts, p.layer, p.e, p.s)] = (int16_t) p.slot;
     }
     pending_ = Changes{};
     return true;

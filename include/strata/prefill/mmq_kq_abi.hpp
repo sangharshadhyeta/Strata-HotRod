@@ -19,7 +19,7 @@ typedef int (*strata_kq_run_fn)(int device, int ggml_type, const void* mmq_args,
 
 // the engine's side (src/prefill/mmq_kq_loader.cpp)
 namespace strata::prefill::mmq::kq {
-/// STRATA_MMQ_KQ=1: the K-quant experts' prompt products through MMQ (opt-in: other rounding than the FP16 path).
+/// STRATA_MMQ_KQ (unset = on; 0 = off): the K-quant experts' prompt products through MMQ (other rounding than the FP16 path).
 bool wanted();
 /// wanted() and the library is open and started on every GPU (the first call opens it and says what happened).
 bool available();

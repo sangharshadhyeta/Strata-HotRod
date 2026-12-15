@@ -63,12 +63,35 @@ void native_router_fused_init();
 bool native_router_fused_supported(int64_t n_in, int64_t n_out, int n_tok, const void* x, int64_t ldx, const void* w);
 void native_router_gemv_top10_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
                                     int64_t n_in, int64_t n_out, int n_tok, void* stream);
+/// The same fused GEMV + top-k for any compiled (experts, k) pair of native_router_topk_supported (512 / 10 and 256 / 8): the
+/// logits [n_tok][n_out] (bit-identical to bf16_gemv_fp32_mmvf_multi), ids and weights [n_tok][k] (as native_router_topk).
+/// Shape-decided: `supported` is false for any other (n_out, k), so the caller keeps its two-launch path.
+bool native_router_fused_topk_supported(int64_t n_in, int64_t n_out, int k, int n_tok, const void* x, int64_t ldx, const void* w);
+void native_router_gemv_topk_fused(const float* x, int64_t ldx, const uint16_t* w, float* logits, int32_t* ids, float* weights,
+                                   int64_t n_in, int64_t n_out, int k, int n_tok, void* stream);
 /// The stand-in's ONE floor, in host-mapped memory the router kernel reads at every launch, so a captured graph follows a change
 /// the host makes between windows (nothing moves it today; a controller that follows the drive's load, SPEC 19.8, would).
 /// `lo` is the first rank that may be replaced (a HIGHER number replaces less, so it is the more careful); `hi` the last (9);
 /// `margin` the largest score gap a replacement may have (1e30 = any); `edge` >= 0 makes the floor fractional: the rank below the
 /// floor is replaced too, but only by a substitute within `edge` logits of it; -1 = off. (SPEC 17's per-part floors, with a
 /// thinking / fence tracker, were built, measured and REMOVED: no gain from a higher code floor, see SPEC 17 and 18.1.)
+/// The stand-ins' weight limit when STRATA_ROUTE_WMAX is unset (13 Dec, the About page's default): a pick of the stand-in ranks
+/// takes a stand-in only below this router weight; 0 (STRATA_ROUTE_WMAX=0) = no weight limit, the rank rule alone. 0.099 is
+/// Qwen3.8's own rank-3 mean weight; measured: Qwen4 on a 16 GB / 8 GB PC 0 of 26 answers wrong (5 of 26 with no limit),
+/// Qwen3.8 0 of 26, but on the same prompts its decode fell from 22-24 to 15-19 tok/s (cache hits 94-95% -> 88-90%).
+/// So the default follows the top-k it was measured on, as STRATA_ROUTE_TAIL_SKIP's does: on with a top-8 router (Qwen4: a
+/// tail pick weighs ~1.4x a top-10 one), off with top-10 (Qwen3.8 reads clean without it).  STRATA_ROUTE_WMAX=<w> sets it for
+/// any model.  Decode (verify.cpp) and the prompt path (prefill.cpp) both take it from standin_wmax_default().
+inline constexpr float kStandinWmaxDefault = 0.099f;
+/// The top-k the router's default-on rules were measured on: Qwen3.8's 512 x 10 router.  STRATA_ROUTE_TAIL_SKIP's default rank 7 (it drops
+/// the 8th-10th expert of ten) is on only at this top-k, and the stand-ins' weight limit is off from it up (the top-k measured clean and
+/// faster without the limit).  Any other top-k (Qwen4's 8) takes the measured-elsewhere defaults: no tail skip, the weight limit on.
+inline constexpr int kMeasuredTopK = 10;
+/// 14 Dec: the limit is on for every top-k.  Qwen3.8 without it, on an 80-question panel read by hand: a loop in the thinking on the
+/// same question in both of two runs ("t=-0? t=-0? ...", 6,000 tokens, no answer; 98% of drafts accepted) and a dropped letter in a
+/// final line; with the limit the same question is answered in 748 characters of thinking.  The four-answer leg that had passed
+/// "no limit" on 13 Dec was too small to see a fault of about one in ten.  (top_k is kept: both callers pass it.)
+inline float standin_wmax_default(int /*top_k*/) { return kStandinWmaxDefault; }
 struct RouteCfg {
     int32_t lo;
     int32_t hi;
@@ -82,12 +105,20 @@ struct RouteCfg {
     float budget; ///< STRATA_ROUTE_BUDGET=<b>: ranks below `lo` take the budget test w * gap <= b instead of the margin / edge (0 = off)
     float budget_tail; ///< STRATA_ROUTE_BUDGET_TAIL=<b>: ranks at or above `lo` take a resident stand-in only when w * max(gap, 0) <= b (0 = off: any, as the margin says)
     int32_t ne;        ///< routed experts per layer (default 512; route_cfg_set_experts, at most 512): the stand-in stage's logits row stride, its loop bound and its pair-table stride
+    int32_t k;         ///< experts each token uses (default 10; route_cfg_set_experts: 10 with 512, 8 with 256): the kernels' compile-time K
     float bmult[256];  ///< STRATA_LAYER_SUB=1: a per-layer multiplier of both budgets (1 = the shared value); route_cfg_set_layer_budget_mult
 };
 void route_cfg_init(int lo, int hi, float margin, float edge, float bias = 0.f, int maxrank = 0, float want_lo = 1.f, float repl_gap = 0.f, float wmax = 0.f, float budget = 0.f, float budget_tail = 0.f);   ///< before graph capture
 void route_cfg_set_floor(int lo);                                ///< between windows
 int route_cfg_floor();                                           ///< the stand-in floor (the first rank a stand-in may replace) set by route_cfg_init; -1 when the stand-ins are off
-void route_cfg_set_experts(int n_expert);                        ///< the model's routed experts per layer (1..512), once after route_cfg_init and before graph capture; 512 until then
+/// The model's routed experts per layer (1..512) and its top-k (10 or 8); once after route_cfg_init and before any route launch (the
+/// launchers throw until it is called, and route_mask_set with another count is refused). Throws for any other value.
+void route_cfg_set_experts(int n_expert, int top_k);
+/// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
+/// Throws until route_cfg_set_experts has been called. The look-ahead accepts only its compiled (experts, k) pairs (512 x 10, 256 x 8) and throws for others.
+int route_cfg_k();
+/// True when the route kernels have a compiled instance for top-k routing (with_route_k refuses any other k).
+bool route_k_supported(int k);
 /// latent-experts branch (latent packs): the device table of group labels [n_layers][512] and the stand-in rule (mode 0: counted only, 1: a stand-in
 /// must be of the missing expert's group).  Before graph capture.  route_group_stats: [0] stand-ins taken, [1] in another group (labels set).
 void route_group_set(const int32_t* labels_dev, int mode, float bonus = 0.0f);   ///< mode 2: a same-group resident candidate gets `bonus` logits (soft preference)
@@ -114,8 +145,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                            const SubfitRoute* sub = nullptr, const LoopPick* lp = nullptr);
 /// SPEC-recheck-gated (C): margin_out = nullptr or the device array [rows] (row_base + t); layers 0-3 min their router's top-1 minus top-2
 /// raw logit into it (the caller sets it to a large value before the window).  Other layers leave it alone.
-/// STRATA_STANDIN_BALANCE: pair_pe = the layer's [512][512] risk factor (clip(err / mean err, 0.25, 4) of a ready pair, 1 otherwise), or nullptr.
-/// STRATA_STANDIN_LEARN: pair_c = the layer's [512][512] correction (nullptr: none); lrn_rec = nullptr or the rows' [n][4] first-stand-in
+/// STRATA_STANDIN_BALANCE: pair_pe = the layer's [ne][ne] risk factor (clip(err / mean err, 0.25, 4) of a ready pair, 1 otherwise), or nullptr.
+/// STRATA_STANDIN_LEARN: pair_c = the layer's [ne][ne] correction (nullptr: none); lrn_rec = nullptr or the rows' [n][4] first-stand-in
 /// records (layer, rank, true expert, stand-in; layer -1 until set, the host resets them per window); layer = this layer's index.
 /// The learner's y_s / y_e are copied by the combine kernels (learn_tap.hpp), not by a launch of their own.
 /// STRATA_FRAGILE_RECHECK: nullptr or n_tok floats, zeroed by the caller before the window; each replaced pick adds its router
@@ -125,23 +156,34 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
 /// expert as resident: a pick it holds is computed exactly on the GPU from the slot, and it may serve as a stand-in.  Allocated
 /// once, outside graph capture, before the first window.
 /// STRATA_RING_GPU (the look-ahead as a graph node): at each layer l of a decode window the router of layers l+1 and l+2 is applied to
-/// layer l's MoE input on the GPU and their top-10 are written straight into host-mapped memory, [n_layers][2][8 rows][10], where the
+/// layer l's MoE input on the GPU and their top-k are written straight into host-mapped memory, [n_layers][dists][8 rows][k], where the
 /// pool reads them at layer l's dispatch (after the doorbell, which the kernels precede in the stream).  Punctual: a fixed lead of one
-/// and two layers, no thread to be busy or late.  Allocated once, outside graph capture.
-void route_pred_alloc(int64_t n_layers);
+/// and two layers, no thread to be busy or late.  Allocated once, outside graph capture.  The shape is the model's (n_expert, k): the
+/// logits are [8][n_expert] per slot and the picks [8][k]; false (no compiled instance for that shape, or no room) leaves it off.
+bool route_pred_alloc(int64_t n_layers, int n_expert, int k);
 bool route_pred_active();
 /// Parks the look-ahead (route_pred_active() answers false) while nothing consumes its picks; the buffers stay.
 void route_pred_park(bool parked);
 const int32_t* route_pred_host();                                   ///< the table the host reads
-/// The table is [target layer][slot][8 tokens][10 ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
+int route_pred_k();                                                 ///< the table's picks per token (the model's k; 0 when not allocated): its row stride
+/// The table is [target layer][slot][8 tokens][k ranks] ids, slot = route_pred_slot(dist): 0 for dist 1, 1 for dist 2, 2 for dist 4
 /// (dist 4 is computed only with STRATA_LA_LEARN=1).  Every reader and writer takes its slot from route_pred_slot.
 constexpr int kRoutePredDists = 3;
 inline int route_pred_slot(int dist) { return dist == 1 ? 0 : dist == 2 ? 1 : dist == 4 ? 2 : -1; }
+inline int route_pred_dist(int slot) { return slot == 0 ? 1 : slot == 1 ? 2 : slot == 2 ? 4 : -1; }   ///< the inverse of route_pred_slot
 int32_t* route_pred_dev(int64_t target_layer, int dist);            ///< dist 1, 2 or 4: the slab of 8 x 10 ids, device alias
 float* route_pred_logits();                                          ///< scratch, 8 x 512 floats (slot 0)
 float* route_pred_weights();                                         ///< scratch, 8 x 10 floats (slot 0)
 float* route_pred_logits_at(int slot);                               ///< SPEC-router-fuse: the slot's 8 x 512 logits (3 slots)
 float* route_pred_weights_at(int slot);                              ///< SPEC-router-fuse: the slot's 8 x 10 weights
+/// STRATA_LA_GEMV_Q8 (opt-in): the 8-bit router copies, [n_layers][n_expert][n_embd] int8 + [n_layers][n_expert] fp32 scales.  Allocated
+/// before the capture (false: not allocated); made per layer with router_q8_quantize; read by the GEMV only when route_pred_q8_ready().
+bool route_pred_q8_alloc(int64_t n_layers, int64_t n_embd);
+void route_pred_q8_set_ready(bool ready);
+bool route_pred_q8_ready();
+int64_t route_pred_q8_bytes();                                        ///< the copies' VRAM (int8 rows and fp32 scales), 0 when not allocated
+int8_t* route_pred_q8_w(int64_t layer);                               ///< the layer's int8 rows (n_expert x n_embd); null: none
+float* route_pred_q8_s(int64_t layer);                                ///< the layer's per-row scales (n_expert); null: none
 /// SPEC-router-fuse step 1: one dist of the look-ahead for the fused selection: its logits (8 x 512, the GEMV's), ids (the target
 /// layer's slab), weights (8 x 10), the target layer's mask / mask-resident / ring / cheap slices, the residency slice `res` for the
 /// edge skip and tail read (nullptr: none), and whether those two are on.  nullptr logits: the dist is not computed this window.
@@ -160,7 +202,17 @@ struct RoutePredDist {
 };
 /// The look-ahead's post-GEMV chain for all dists in one launch (top-10, the mask, route_pred_edge_skip, route_pred_tail_read), each
 /// dist exactly as the one-kernel launches run it.  n_tok 1..8, tail_all as route_pred_tail_read's.  Needs the same setup as those.
-void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream);
+/// STRATA_LA_NEED: `need` (device word, bit = route_pred_slot) names the dists this launch computes; a dist whose bit is 0 is skipped on the
+/// device (nullptr: every dist, as before).
+/// phase (STRATA_LA_TIMING's split only; 0, the default, is the fused launch): 1 = the top-k of every dist alone, 2 = the mask / edge /
+/// tail steps alone (they read the ids of the phase 1 launch before them on the same stream).  Both phases give the fused launch's values.
+void route_pred_select(const RoutePredDist (&d)[kRoutePredDists], int n_tok, int tail_all, void* stream, const uint32_t* need = nullptr,
+                       int phase = 0);
+/// STRATA_LA_NEED: the dists the next window computes (bit = route_pred_slot): `picks` the top-10 / mask / edge / tail chain, `gemv` the
+/// router GEMV (picks is a subset of gemv).  Written stream-ordered on `stream`.
+void route_pred_need_set(uint32_t picks, uint32_t gemv, void* stream);
+const uint32_t* route_pred_need_dev();        ///< the picks word route_pred_need_set writes (nullptr: none, all dists run)
+const uint32_t* route_pred_need_gemv_dev();   ///< the GEMV word (nullptr: as route_pred_need_dev)
 /// STRATA_MASK (opt-in, changes the output): the per-layer mask of the least-used experts, device [layers][n_expert] (1 = masked),
 /// set once at start on the current GPU; lo / edge are the mask's floor (RANKS lo, or STRATA_MASK_FLOOR), EDGE.  cost_lo (< 0: lo) is the
 /// stand-ins' first rank: the SSD-demand counters count only the router's picks below it.  false: `msg` says why.
@@ -244,14 +296,16 @@ bool route_shift_cap_read(unsigned long long& moves, unsigned long long& rows, u
                           unsigned long long* substituted = nullptr);
 /// The seen / moved counts since the last read (read and reset); false when no mask is set.
 bool route_mask_read(unsigned long long& seen, unsigned long long& moved);
-/// STRATA_LA_MODEL=<file> (opt-in): the published per-layer d=1 linear expert predictors, folded into one bf16 [512 x n_embd]
+/// STRATA_LA_MODEL=<file> (opt-in): the per-layer d=1 linear expert predictors, folded into one bf16 [n_expert x n_embd]
 /// matrix and a bias per target layer (tools/predictor/export_la_model.py writes the file).  Loaded once before graph capture;
 /// false (with the reason in `msg`) leaves the look-ahead on the routers.  The decode look-ahead's next-layer guess then applies
 /// the target layer's matrix and bias instead of that layer's router.
-bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, std::string& msg);
+/// A LAM2 file carries the layers, experts, hidden size, top-k and the model's identity (`model_fp`, la_learn_model): a file for
+/// another model or another (experts, top-k, layers, hidden) is refused.  A LAM1 file (no identity) is the 512 x 10 model's only.
+bool route_pred_model_load(const char* path, int64_t n_layers, int64_t n_embd, int n_expert, int k, uint64_t model_fp, std::string& msg);
 const uint16_t* route_pred_model_w(int64_t target_layer);           ///< null: no predictor for this layer (the router is used)
 const float* route_pred_model_b(int64_t target_layer);
-void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream);   ///< logits [n_tok x 512] += bias
+void route_pred_bias_add(float* logits, const float* bias, int n_tok, void* stream);   ///< logits [n_tok x n_expert] += bias
 /// STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned low-rank correction per (source layer, dist), four slots (plain, rank 4, 8, 16)
 /// trained live, and a leader chosen by a Newcombe test on the hits (native_router.cu, la_learn_*).  la_learn_alloc once before graph
 /// capture (false with the reason in msg); la_learn_forward in the look-ahead after the router's logits (route_pred_logits: the
@@ -283,23 +337,37 @@ float* la_learn_label_dev(int64_t visit, int n);
 void la_learn_window_end(void* stream);
 void la_learn_pre_launch(void* stream);
 void la_learn_post_launch(void* stream, const int* resident, int n);
+/// STRATA_LA_LEARN_NEXT=2 (pipelined): true when the main learner runs pipelined; la_learn_pipe_window is then the learning window's copy and
+/// published-slot choice (its word, on stream, before the window's graph).  The pipelined batch runs during the next window; nothing waits.
+bool la_learn_pipe();
+void la_learn_pipe_window(void* stream);
 /// a window the per-window pass choice stopped early: no batch (its later visits' rows are stale); counted for the report
 void la_learn_stopped_window();
+/// STRATA_LA_SCORE_ON_TRAIN: this window's device train gate and GEMV word, on stream after la_learn_pre_launch (no-op when the switch is off)
+void la_learn_window_gate(void* stream);
+/// STRATA_LA_SCORE_ON_TRAIN is on for the learner: the window's GEMV word is then set by la_learn_window_gate (the picks otherwise)
+bool la_learn_score_on_train();
 std::string la_learn_report();                                       ///< the stats line(s) since the start; "" when off
 /// The learner's cumulative cost (for the per-request look-ahead line): on = the learner exists, timed = STRATA_LA_LEARN_TIMING or STRATA_LA_TIMING.
 struct LaLearnCost { bool on = false, timed = false; uint64_t windows = 0, trained = 0, waited = 0; double launch_ms = 0.0, wait_ms = 0.0; };
 void la_learn_cost(LaLearnCost& out);   ///< syncs the last batch and the timed waits: call at a request's end
 bool la_learn_save(const char* path, std::string& msg);              ///< the leaders (fp16) and their ranks
 bool la_learn_load(const char* path, std::string& msg);              ///< before the first request; the file must match the model (identity, shape)
-/// The model's identity (the session fingerprint): every LAL1 v5/v6 file carries it, and save / load refuse without it.  Set before la_learn_open.
+/// The model's identity (the session fingerprint): every LAL1 file carries it, and save / load refuse without it.  Set before la_learn_open.
 void la_learn_set_model(uint64_t fp);
+/// The identity set by la_learn_set_model (0: not set yet).  The LAM2 predictor file is keyed to it.
+uint64_t la_learn_model();
+/// The allocated learner runs this (experts, top-k) shape: the window's learning gate (false when off or another shape).
+bool la_learn_shape_ok(int64_t ne, int64_t k);
 /// STRATA_MTP_LA=1 (opt-in, with STRATA_MTP_SLOTS and the main learner): the drafter's look-ahead, a second instance (L = 2: layer 0 the
-/// main model's input, layer 1 the drafter; dist 1, lo 2).  la_mtp_alloc once before graph capture (needs the main learner on).  Per window
-/// (decode, in the window's graph): la_mtp_route() takes the drafter's plain logits, then la_mtp_forward(x, n) runs the forward and writes the
-/// leader's top 10 per row to the mapped record la_mtp_pred_host() (word 0 the sequence, word 1 the rows, then the ids).  The drafter's
-/// round: la_mtp_take_source(row) before its graph, la_mtp_label(logits) in it, la_mtp_batch() when its stream is idle; la_mtp_res_row()
-/// is the drafter's slot map (512 ints).  la_mtp_pre_launch before every window's graph launch (waits for the batch and the copies).
-bool la_mtp_alloc(int64_t n_embd, bool timing, std::string& msg);
+/// main model's input, layer 1 the drafter; dist 1, lo 2).  la_mtp_alloc once before graph capture (needs the main learner on), with the
+/// drafter's own (experts, top-k): a compiled pair (512 x 10, 256 x 8), else refused with a message.  Per window (decode, in the window's
+/// graph): la_mtp_route() takes the drafter's plain logits (NE per row), then la_mtp_forward(x, n) runs the forward and writes the leader's
+/// top K per row to the mapped record la_mtp_pred_host() (word 0 the sequence, word 1 the rows, then K ids per row).  The drafter's round:
+/// la_mtp_take_source(row) before its graph, la_mtp_label(logits) in it, la_mtp_batch() when its stream is idle; la_mtp_res_row() is the
+/// drafter's slot map (NE ints).  la_mtp_pre_launch before every window's graph launch (waits for the batch and the copies).
+bool la_mtp_alloc(int64_t n_embd, int64_t ne, int64_t k, bool timing, std::string& msg);
+bool la_mtp_shape_is(int64_t ne, int64_t k);   ///< the instance was allocated for this drafter shape (false when off)
 bool la_mtp_active();
 float* la_mtp_route();
 void la_mtp_forward(const float* x, int n, void* stream);
@@ -345,12 +413,13 @@ void route_repl_drain(float* usage2, size_t n);
 /// SPEC 13.40 (STRATA_COUNT_KEPT=1): the per-row record of the router's original top-10, so the swap round counts only the rows of a
 /// window whose input token was kept (rows 0..a after a accepted drafts).  `route_rows_apply(kept, ...)` adds those rows' picks to the
 /// host usage table after the acceptance is known; with this on the atomic count (`want`) is not used.
-void route_rows_alloc(int64_t n_layers);
+void route_rows_alloc(int64_t n_layers, int k);   ///< k: the model's picks per row (the route config's k)
 int32_t* route_rows_layer(int64_t layer);   ///< nullptr when not allocated
+int route_rows_k();                         ///< the picks per row the record holds (0 when not allocated)
 bool route_rows_active();
 void route_rows_set_counting();   ///< STRATA_COUNT_KEPT: the record feeds the swap round
 bool route_rows_counting();
-bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][10] of the last window (STRATA_PICK_TRACE)
+bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][route_rows_k()] of the last window (STRATA_PICK_TRACE)
 void route_rows_apply(int kept, float* usage, int64_t n_layers, int64_t n_expert);
 /// STRATA_ROUTE_RAM_FLOOR=1 (opt-in, read once): a non-resident rank 1 pick (rank 0 too with STRATA_ROUTE_RAM_FLOOR_RANK0=1) may
 /// take a stand-in within STRATA_ROUTE_RAM_FLOOR_MARGIN logits (`cheap`, below, marks the RAM tier).  Measured 20 Oct (210 MMLU-Pro
@@ -371,6 +440,13 @@ void route_landed_alloc(size_t n);
 uint8_t* route_landed_host();
 unsigned long long route_landed_kept_take();
 const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the layer's device slice (nullptr when not allocated)
+/// STRATA_LA_STANDIN_READ: the landed table (one byte per (layer, expert), host-mapped; 1 = a stand-in-rank read-ahead has landed in RAM).
+/// route_landed_alloc sets the device address the router reads; route_landed_host is the host copy; route_landed_kept_take returns and zeroes
+/// the stand-in picks the marks kept exact since the last take (the request's log line).
+void route_landed_alloc(size_t n);
+uint8_t* route_landed_host();
+size_t route_landed_size();   ///< the landed table's size in bytes: n_layers * n_expert of the route config that allocated it (0 when not allocated)
+unsigned long long route_landed_kept_take();
 /// The wanted-expert counter: what the unmasked router picked, for the swap round (a router confined to resident experts
 /// cannot tell the swap round which expert to bring in). Allocated once (outside graph capture), n_layers * n_expert floats.
 void route_want_alloc(size_t n);
@@ -386,23 +462,35 @@ void route_want_drain(float* usage, size_t n);
 /// STRATA_TRACE_ADAPT: cumulative counters of the decode rows' router picks (16 uint64): [0..9] picks of rank r that were not
 /// resident, [10] router weight on them (x1e6), [11] rows, [12] rows with the top-1 not resident, [13] rows with a
 /// non-resident pick among the top 5. Allocated outside graph capture; read on the host between windows.
-/// STRATA_MTP_TALLY (measurement only): adds each token's top-10 router weights into acc[rank * 512 + expert] (11 * 512 + 1 floats,
-/// zeroed by the caller; row 10: rank-2 picks within one logit of rank 1; the last float: tokens).  Capturable.
-/// seq_*: nullptr, or the routed tokens in order (token k at [k*10 .. k*10+9], ids by rank and their weights) up to seq_cap tokens.
-void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, float* acc, void* stream,
+/// STRATA_MTP_TALLY (measurement only): adds each token's top-k router weights into acc[rank * n_expert + expert] (11 * n_expert + 1
+/// floats, zeroed by the caller; row 10: rank-2 picks within one logit of rank 1; the last float: tokens).  (n_expert, k) is the drafter's
+/// own shape (native_router_topk_supported: 512 x 10, 256 x 8).  Capturable.
+/// seq_*: nullptr, or the routed tokens in order (token j at [j*k .. j*k+k-1], ids by rank and their weights) up to seq_cap tokens.
+void native_route_tally(const float* logits, const int32_t* ids, const float* weights, int n_tok, int n_expert, int k, float* acc, void* stream,
                         int32_t* seq_ids = nullptr, float* seq_w = nullptr, unsigned int* seq_n = nullptr, unsigned int seq_cap = 0);
-/// STRATA_MTP_SLOTS (opt-in, the drafter): ids [n_tok][10] hold expert ids (the router's picks by rank); d_slot[e] is expert e's slot or
-/// -1.  One warp per token: a resident pick becomes its slot (ref[slot] = 1, a hit); a miss becomes the slot of the resident expert with the
-/// highest logit that is not one of the token's ten picks nor an earlier stand-in of the token (ties: lower id), and a rank 0-1 miss is
+/// STRATA_MTP_SLOTS (opt-in, the drafter): ids [n_tok][k] hold expert ids (the router's picks by rank); d_slot[e] is expert e's slot or
+/// -1, for e in [0, n_expert).  (n_expert, k) is the drafter's own shape (native_router_topk_supported: 512 x 10, 256 x 8).
+/// One warp per token: a resident pick becomes its slot (ref[slot] = 1, a hit); a miss becomes the slot of the resident expert with the
+/// highest logit that is not one of the token's k picks nor an earlier stand-in of the token (ties: lower id), and a rank 0-1 miss is
 /// also appended to `want` (want_n counts every one, want_cap entries are kept).  stats: [r] picks of rank r, [10 + r] hits of rank r.
-/// The ids are written as slots after all ten ranks are decided.  Weights are not touched.  Capturable; CUDA.
-void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
-                    unsigned int want_cap, unsigned long long* stats, void* stream);
-/// STRATA_MTP_ZC (opt-in, with STRATA_MTP_SLOTS): one thread per (token, rank).  ids [n_tok][10] are NOT changed: a resident pick
+/// The ids are written as slots after all k ranks are decided.  Weights are not touched.  Capturable; CUDA.
+void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want,
+                    unsigned int* want_n, unsigned int want_cap, unsigned long long* stats, void* stream);
+/// STRATA_MTP_ZC (opt-in, with STRATA_MTP_SLOTS): one thread per (token, rank).  ids [n_tok][k] are NOT changed: a resident pick
 /// marks its slot (ref[slot] = 1, a hit); a miss is counted, and a rank 0-1 miss is appended to `want` (want_n counts every one).
-/// stats as mtp_slot_remap.  Capturable; CUDA.
-void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, uint8_t* ref, int32_t* want, unsigned int* want_n,
+/// stats as mtp_slot_remap; (n_expert, k) as mtp_slot_remap.  Capturable; CUDA.
+void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want, unsigned int* want_n,
                  unsigned int want_cap, unsigned long long* stats, void* stream);
 void route_detail_alloc();
 void route_detail_read(unsigned long long* out16);   // 48 entries: [16..21] replaced-pick weight buckets (<1%,<2,<5,<10,<20,>=20), [22..26] substitute rank in the router ranking (<20,<40,<80,<160,>=160), [27..32] score gap (<0.5,<1,<2,<4,<8,>=8), [33..42] summed weight per rank x1e6
+// STRATA_ROUTE_WEIGHT_STATS (measurement, default off): the router's own weights per rank, before any stand-in moves a pick.
+// The device buffer has 1 + k + k * kRouteWeightBins u64 entries: [0] token-layer rows counted, [1 + r] rank r's weight sum in fixed point
+// (kRouteWeightFixed = 1.0), [1 + k + r * kRouteWeightBins + b] rank r's histogram over [0, 1].  Allocated once (before any capture) for the
+// model's k; record launches one kernel on the stream (no node when off, nothing allocated); take copies and zeroes the buffer.
+constexpr int kRouteWeightBins = 256;
+constexpr double kRouteWeightFixed = 4294967296.0;
+void route_weight_stats_alloc(int k);
+size_t route_weight_stats_size();   // 0: not allocated
+void route_weight_stats_record(const float* w, int n_tok, int k, void* stream);
+bool route_weight_stats_take(unsigned long long* out, size_t n);
 }

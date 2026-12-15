@@ -121,4 +121,6 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// The state width the GDN kernels are compiled for (S above; fused_gdn.cu and verify_kernels.cu pin the same value).
+bool gdn_state_shape_supported(int64_t state_size) { return state_size == S; }
 } // namespace strata::kernels

@@ -7,6 +7,7 @@ WAKE_COVER, e.g. because other experts are being skipped now) it wakes and fits 
 (the layers the offline survey says a copy pays in); STRATA_LOWRANK_RANK (default 128).  Needs the live thresholds (they feed the counts)."""
 import json
 import os
+import string
 import subprocess
 import sys
 import threading
@@ -39,14 +40,26 @@ def next_state(st, cover, added):
     return (done or calm >= CALM_RUNS), calm
 
 
+def parse_identity(value):
+    """The model identity the engine prints as its INFO key model_identity=0x<16 hex>, as 16 lowercase hex digits; None when it is missing or malformed."""
+    if not isinstance(value, str) or not value.startswith("0x") or len(value) != 18:
+        return None
+    digits = value[2:]
+    if any(c not in string.hexdigits for c in digits):
+        return None
+    return digits.lower()
+
+
 def wake(st_settled, cover):
     """A settled sidecar wakes when any layer's covered share fell below WAKE_COVER."""
     return st_settled and any(v < WAKE_COVER for v in cover.values())
 
 
 class LowrankMaint:
-    def __init__(self, out_path, native, tools_dir, layers, busy, last_request, log=print, rank=128, run=None, now=time.time, **gates):
+    def __init__(self, out_path, native, tools_dir, layers, busy, last_request, log=print, rank=128, run=None, now=time.time, model_fp=None, **gates):
         self.out, self.native, self.tools_dir, self.layers, self.rank = out_path, native, tools_dir, list(layers), rank
+        self.model_fp = parse_identity(model_fp)     # the engine's identity: the fit then writes LRC2 for this model
+        self.said_no_identity = False
         self.skips_path = os.path.join(os.path.dirname(out_path), "layer-skips.bin")
         self.cap_dir = os.path.join(os.path.dirname(out_path), "layer-capture")
         self.state_path = out_path + ".state"
@@ -79,7 +92,7 @@ class LowrankMaint:
         have = {}
         for l, e, r in lowrank_fit.read_records(self.out):
             have.setdefault(l, set()).add(e)
-        return coverage(lowrank_fit.read_skips(self.skips_path), have, self.layers)
+        return coverage(lowrank_fit.read_skips(self.skips_path, None, self.model_fp), have, self.layers)
 
     def tick(self):
         now = self._now()
@@ -110,10 +123,15 @@ class LowrankMaint:
         if not segs:
             return None                                       # the fit needs router inputs: the live capture's segments (STRATA_LAYER_CAPTURE=1)
         self.last_run = now
+        ident = ["--model-fp", self.model_fp] if self.model_fp else []
+        if not ident and not self.said_no_identity:
+            self.said_no_identity = True
+            self.log("[strata] low-rank copies: the engine printed no model identity (no INFO model_identity line), so the fit writes LRC1, "
+                     "which is for the 2560 x 640 Qwen3.8 shape only")
         cmd = ["nice", "-n", "19"] + (["ionice", "-c", "3"] if os.path.exists("/usr/bin/ionice") else []) + [
             sys.executable, os.path.join(self.tools_dir, "lowrank_fit.py"), "--gguf", gguf_glob(self.native), "--trace"] + segs + [
             "--skips", self.skips_path, "--out", self.out, "--layers", ",".join(str(v) for v in self.layers), "--rank", str(self.rank),
-            "--batch", "24", "--cover", str(TARGET_COVER), "--threads", "1"]
+            "--batch", "24", "--cover", str(TARGET_COVER), "--threads", "1"] + ident
         t0 = time.time()
         try:
             r = self._run(cmd)
@@ -154,7 +172,7 @@ class LowrankMaint:
         self.log("[strata] low-rank copies: fitted for the most-skipped experts of layers %s in idle time (%s)" % (self.layers, self.out))
 
 
-def from_engine_args(args, env, tools_dir, busy, last_request, log=print):
+def from_engine_args(args, env, tools_dir, busy, last_request, log=print, model_fp=None):
     e = dict(os.environ)
     e.update(env or {})
     if e.get("STRATA_LOWRANK") != "1" or e.get("STRATA_LAYER_CAPTURE") != "1":
@@ -166,4 +184,4 @@ def from_engine_args(args, env, tools_dir, busy, last_request, log=print):
     if not native or not prof or not layers:
         return None
     return LowrankMaint(os.path.join(os.path.dirname(os.path.abspath(prof)), "lowrank.bin"), native, tools_dir, layers, busy, last_request, log=log,
-                        rank=int(e.get("STRATA_LOWRANK_RANK", "128")))
+                        rank=int(e.get("STRATA_LOWRANK_RANK", "128")), model_fp=model_fp)

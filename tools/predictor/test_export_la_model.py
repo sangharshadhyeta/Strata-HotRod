@@ -91,21 +91,50 @@ def test_reader_refuses_a_tensor_past_its_storage():
                 pass
 
 
-def check_out(path, states, layers):
+FP = 0x0123456789ABCDEF   # a LAM2 test identity: low word 0x89ABCDEF, high word 0x01234567
+
+
+def check_out(path, states, layers, experts=E, top_k=None):
+    """top_k None: a LAM1 file (experts must be 512 and the header has no top-k); else a LAM2 file with top-k and FP."""
     with open(path, "rb") as f:
-        assert f.read(4) == b"LAM1" and struct.unpack("<III", f.read(12)) == (layers, E, H)
+        if top_k is None:
+            assert f.read(4) == b"LAM1" and struct.unpack("<III", f.read(12)) == (layers, experts, H)
+        else:
+            assert f.read(4) == b"LAM2"
+            assert struct.unpack("<6I", f.read(24)) == (layers, experts, H, top_k, FP & 0xFFFFFFFF, FP >> 32)
         for l in range(layers):
             present = f.read(1)[0]
             assert present == (1 if l in states else 0), l
             if not present:
                 continue
-            w = (np.frombuffer(f.read(E * H * 2), np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(E, H)
-            b = np.frombuffer(f.read(E * 4), np.float32)
+            w = (np.frombuffer(f.read(experts * H * 2), np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(experts, H)
+            b = np.frombuffer(f.read(experts * 4), np.float32)
             sd = {k: v.double().numpy() for k, v in states[l].items()}
-            W, mu, s = sd["out.weight"][:E], sd["mu_state"].reshape(-1), sd["sd_state"].reshape(-1)
+            W, mu, s = sd["out.weight"][:experts], sd["mu_state"].reshape(-1), sd["sd_state"].reshape(-1)
             assert np.allclose(w, W / s, rtol=1e-2, atol=1e-2)                       # bf16 of the folded matrix
-            assert np.allclose(b, sd["out.bias"][:E] - (W / s) @ mu, rtol=1e-5, atol=1e-4)
+            assert np.allclose(b, sd["out.bias"][:experts] - (W / s) @ mu, rtol=1e-5, atol=1e-4)
         assert f.read() == b""
+
+
+def test_lam2_header_carries_shape_and_identity():
+    layers = 6
+    states = {l: state(40 + l) for l in (1, 2, 4)}
+    with tempfile.TemporaryDirectory() as d:
+        folder = os.path.join(d, "models_linear")
+        os.makedirs(folder)
+        for l, sd in states.items():
+            torch.save(sd, os.path.join(folder, f"L{l:02d}_d1_linear_state.pt"))
+        out = os.path.join(d, "qwen4.bin")
+        ex.main([folder, out, "--layers", str(layers), "--hidden", str(H), "--experts", "256", "--top-k", "8",
+                 "--model-fp", "0123456789abcdef"])
+        check_out(out, states, layers, experts=256, top_k=8)
+        # a LAM1 file has no top-k and no identity: any other shape, or no identity for a LAM2 shape, is refused
+        for args in (["--experts", "256", "--top-k", "8"], ["--model-fp", "0"], ["--model-fp", "zz"]):
+            try:
+                ex.main([folder, os.path.join(d, "x.bin"), "--layers", str(layers), "--hidden", str(H)] + args)
+                raise AssertionError(f"{args} made a file")
+            except SystemExit:
+                assert not os.path.exists(os.path.join(d, "x.bin")) and not os.path.exists(os.path.join(d, "x.bin.tmp"))
 
 
 def test_export_from_folder_and_tar():

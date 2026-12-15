@@ -19,10 +19,12 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -42,6 +44,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <system_error>
 #include <vector>
@@ -103,6 +106,36 @@ struct Bump {
     }
 };
 
+// STRATA_MTP_SYNC=1 (debug/diagnostic, read once): every drafter entry point that touches trunk-owned memory waits for the
+// device before its first read/write and after its last, and the window copies are synchronous, so no drafter work overlaps
+// the trunk.  Off (unset): nothing here runs.
+bool mtp_debug_sync() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_SYNC");
+        const bool b = v != nullptr && v[0] == '1';
+        if (b) std::fprintf(stderr, "strata debug: STRATA_MTP_SYNC=1: the drafter is ordered with the trunk (device sync at each entry and exit)\n");
+        return b;
+    }();
+    return on;
+}
+// STRATA_MTP_ISOLATE=1 (debug/diagnostic, read once): the drafter writes its window rows into its own arena buffer, never the
+// trunk's residual buffer; the trunk's rows are copied in after a device sync.  Off (unset): the drafter uses the trunk's buffer.
+bool mtp_debug_isolate() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_ISOLATE");
+        const bool b = v != nullptr && v[0] == '1';
+        if (b) std::fprintf(stderr, "strata debug: STRATA_MTP_ISOLATE=1: the drafter has its own window buffer (the trunk's residuals are not written)\n");
+        return b;
+    }();
+    return on;
+}
+// Brackets one drafter entry point with device syncs when STRATA_MTP_SYNC=1 (a no-op otherwise).
+struct TrunkOrder {
+    bool on;
+    TrunkOrder() : on(mtp_debug_sync()) { if (on) cudaDeviceSynchronize(); }
+    ~TrunkOrder() { if (on) cudaDeviceSynchronize(); }
+};
+
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
@@ -141,14 +174,71 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
 }
 
+// The drafter dir's routed experts.  tools/mtp_rt_any.py writes experts.txt for an expert file of its own (a native ggml-type
+// blob, e.g. Qwen4's Q8_0): its count, width, FFN width, blob bytes and type.  Without it the dir is QFN's (tools/mtp_rt.py):
+// 512 experts of the Q2_0 pack.  The drafter's expert count is its own file's (the target may be pruned); its width and FFN
+// width must be the target's.
+struct ExpertIndex {
+    int64_t ne = 512;
+    int64_t k = 10;     ///< the drafter's experts per token: experts.txt "top_k" (0 when a native dir does not record it); QFN's pack is top-10
+    uint64_t blob = strata::kernels::cpu::BLOB;
+    int native = -1;    ///< the ggml type of a native blob's gate/up (experts.txt "format native"); -1: the Q2_0 pack
+    int native_d = -1;  ///< and of its down
+};
+
+bool read_expert_index(const std::string& rt_dir, const ModelGeometry& g, ExpertIndex& ix, std::string& err) {
+    ix = ExpertIndex{};
+    std::ifstream f(rt_dir + "/experts.txt");
+    if (!f) return true;
+    ix.k = 0;   // a native dir's top_k is read below
+    std::map<std::string, std::string> kv;
+    for (std::string line; std::getline(f, line);) {
+        std::istringstream is(line);
+        std::string k, v;
+        if (is >> k >> v) kv[k] = v;
+    }
+    auto num = [&kv](const char* k, long long& out) {
+        const auto it = kv.find(k);
+        if (it == kv.end()) return false;
+        out = std::atoll(it->second.c_str());
+        return true;
+    };
+    long long ne = 0, n_embd = 0, n_ff = 0, blob = 0, gu = -1, dt = -1;
+    if (!num("n_expert", ne) || !num("n_embd", n_embd) || !num("n_ff", n_ff) || !num("blob_bytes", blob) ||
+        !num("gu_type", gu) || !num("d_type", dt)) {
+        err = "mtp: " + rt_dir + "/experts.txt is incomplete";
+        return false;
+    }
+    if (ne < 1 || blob < 1 || n_embd != g.n_embd || n_ff != g.n_ff) {
+        err = "mtp: " + rt_dir + "/experts.txt is " + std::to_string(ne) + " experts of " + std::to_string(n_embd) + " x " +
+              std::to_string(n_ff) + ", the model is " + std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff);
+        return false;
+    }
+    if (kv["format"] == "native") {
+        if (gu != dt) { err = "mtp: " + rt_dir + "/experts.txt has two expert types (gate/up and down)"; return false; }
+        ix.native = (int) gu;
+        ix.native_d = (int) dt;
+    }
+    if (const auto it = kv.find("top_k"); it != kv.end()) {
+        const long long k = std::atoll(it->second.c_str());
+        if (k < 1 || k > ne) { err = "mtp: " + rt_dir + "/experts.txt top_k " + it->second + " is not in 1.." + std::to_string(ne); return false; }
+        ix.k = k;
+    }
+    ix.ne = ne;
+    ix.blob = (uint64_t) blob;
+    return true;
+}
+
 }  // namespace
 
 namespace {
 // STRATA_MTP_TALLY=<file> (measurement only, off by default): the drafter's router weight per rank and expert (native_route_tally),
-// written to <file> as 11 * 512 + 1 little-endian floats every 64 draft rounds and when the drafter ends.
+// written to <file> as 11 * ne + 1 little-endian floats every 64 draft rounds and when the drafter ends.
 struct MtpTally {
     const char* path = std::getenv("STRATA_MTP_TALLY");
     float* dev = nullptr;
+    int64_t ne = 0;   ///< the drafter's experts (set with dev)
+    int k = 0;        ///< the drafter's experts per token (set with dev)
     static constexpr unsigned int kSeqCap = 1u << 20;   // routed tokens kept in order (<file>.seq): 80 MiB
     int32_t* seq_ids = nullptr;
     float* seq_w = nullptr;
@@ -157,7 +247,7 @@ struct MtpTally {
     void tick() { if (dev != nullptr && (++rounds & 63u) == 0) dump(); }   // each draft entry point: the tally so far, every 64 calls
     void dump() {
         if (dev == nullptr) return;
-        std::vector<float> h(11 * 512 + 1);
+        std::vector<float> h(11 * (size_t) ne + 1);
         if (cudaMemcpy(h.data(), dev, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
         const std::string tmp = std::string(path) + ".tmp";
         if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
@@ -167,11 +257,11 @@ struct MtpTally {
             std::filesystem::rename(tmp, path, ec);
             if (ec) std::filesystem::remove(tmp, ec2);
         }
-        unsigned int n = 0;   // <file>.seq: u32 tokens, then their ids (int32 x 10 each), then their weights (float x 10 each)
+        unsigned int n = 0;   // <file>.seq: u32 tokens, then their ids (int32 x k each), then their weights (float x k each)
         if (seq_n == nullptr || cudaMemcpy(&n, seq_n, sizeof(n), cudaMemcpyDeviceToHost) != cudaSuccess) return;
         n = std::min(n, kSeqCap);
-        std::vector<int32_t> si((size_t) n * 10);
-        std::vector<float> sw((size_t) n * 10);
+        std::vector<int32_t> si((size_t) n * k);
+        std::vector<float> sw((size_t) n * k);
         if (n > 0 && (cudaMemcpy(si.data(), seq_ids, si.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
                       cudaMemcpy(sw.data(), seq_w, sw.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess)) return;
         const std::string sp = std::string(path) + ".seq", st = sp + ".tmp";
@@ -212,6 +302,9 @@ struct MtpSlotLoader {
     std::vector<bool>* pending = nullptr;
     int loads = 0;
     int seq_seen = 0;
+    size_t blob = 0;   ///< bytes of one expert in experts.bin (the drafter's)
+    int64_t ne = 0;    ///< the drafter's routed experts (set with the loader; 0 until then: every expert id is refused)
+    int64_t k = 0;     ///< the drafter's top-k: the record holds k picks per row (set with the loader)
 };
 
 // STRATA_MTP_LA: a new window's record (under mu): its rows from the last down, each row's predicted ranks 0 and 1, the experts that are not
@@ -225,8 +318,8 @@ void slot_pred_poll(MtpSlotLoader* L) {
     int taken = 0;
     for (int t = n - 1; t >= 0 && taken < L->loads; --t)
         for (int r = 0; r < 2 && taken < L->loads; ++r) {
-            const int e = L->pred_h[2 + 10 * t + r];
-            if (e < 0 || e >= 512 || L->pred.size() >= 16 || L->h_slot[e] >= 0 || (*L->pending)[(size_t) e]) continue;
+            const int e = L->pred_h[2 + (int) L->k * t + r];   // the record: K picks per row (the drafter's K, set_la_mtp checks it)
+            if (e < 0 || e >= L->ne || L->pred.size() >= 16 || L->h_slot[e] >= 0 || (*L->pending)[(size_t) e]) continue;
             (*L->pending)[(size_t) e] = true;
             L->pred.push_back(e);
             ++taken;
@@ -234,7 +327,7 @@ void slot_pred_poll(MtpSlotLoader* L) {
 }
 
 void slot_loader_main(MtpSlotLoader* L) {
-    const size_t blob = strata::kernels::cpu::BLOB;
+    const size_t blob = L->blob;
     std::unique_lock<std::mutex> lk(L->mu);
     for (;;) {
         slot_pred_poll(L);
@@ -274,13 +367,13 @@ void slot_loader_main(MtpSlotLoader* L) {
     }
 }
 
-void print_slot_stats(const unsigned long long* st, uint64_t rounds, uint64_t loads) {
-    const volatile unsigned long long* v = st;   // [r] picks of rank r, [10 + r] hits of rank r (written by the kernel)
+void print_slot_stats(const unsigned long long* st, uint64_t rounds, uint64_t loads, int k) {
+    const volatile unsigned long long* v = st;   // [r] picks of rank r, [10 + r] hits of rank r (written by the kernel); r < k
     auto pct = [](unsigned long long hit, unsigned long long pick) { return pick ? 100.0 * (double) hit / (double) pick : 0.0; };
     unsigned long long h3 = 0, p3 = 0;
-    for (int r = 3; r < 10; ++r) { h3 += v[10 + r]; p3 += v[r]; }
-    std::fprintf(stderr, "strata mtp slots: %llu rounds, hits r0 %.1f%% r1 %.1f%% r2 %.1f%% r3-9 %.1f%%, %llu loads\n",
-                 (unsigned long long) rounds, pct(v[10], v[0]), pct(v[11], v[1]), pct(v[12], v[2]), pct(h3, p3),
+    for (int r = 3; r < k; ++r) { h3 += v[10 + r]; p3 += v[r]; }
+    std::fprintf(stderr, "strata mtp slots: %llu rounds, hits r0 %.1f%% r1 %.1f%% r2 %.1f%% r3-%d %.1f%%, %llu loads\n",
+                 (unsigned long long) rounds, pct(v[10], v[0]), pct(v[11], v[1]), pct(v[12], v[2]), k - 1, pct(h3, p3),
                  (unsigned long long) loads);
 }
 #endif
@@ -337,17 +430,17 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     err = "mtp: STRATA_MTP_SLOTS needs a POSIX build";
     return false;
 #else
-    const size_t blob = strata::kernels::cpu::BLOB;
+    const size_t blob = blob_;
     const int n = slots_n_;
     // the initial experts: STRATA_MTP_SLOTS_RANK=<file> (512 little-endian u16 ids, most used first), else 0..n-1
     std::vector<int> init;
-    std::vector<bool> used(512, false);
+    std::vector<bool> used((size_t) ne_, false);
     if (const char* rf = std::getenv("STRATA_MTP_SLOTS_RANK"); rf != nullptr && *rf != 0) {
         std::vector<uint8_t> raw;
-        if (read_file(rf, raw) && raw.size() == 1024) {
-            for (size_t i = 0; i < 512 && (int) init.size() < n; ++i) {
+        if (read_file(rf, raw) && raw.size() == 2 * (size_t) ne_) {
+            for (size_t i = 0; i < (size_t) ne_ && (int) init.size() < n; ++i) {
                 const int e = raw[2 * i] | (raw[2 * i + 1] << 8);
-                if (e < 512 && !used[(size_t) e]) { used[(size_t) e] = true; init.push_back(e); }
+                if (e < ne_ && !used[(size_t) e]) { used[(size_t) e] = true; init.push_back(e); }
             }
         } else {
             std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS_RANK=%s is not a 1024-byte ranking; using experts 0..%d\n", rf, n - 1);
@@ -378,17 +471,17 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     }
     expert_of_.assign((size_t) n, -1);
     for (int s = 0; s < n; ++s) expert_of_[(size_t) s] = init[(size_t) s];
-    if (cudaHostAlloc((void**) &h_slot_, 512 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaMalloc((void**) &d_slot_, 512 * sizeof(int32_t)) != cudaSuccess) {
+    if (cudaHostAlloc((void**) &h_slot_, ne_ * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &d_slot_, ne_ * sizeof(int32_t)) != cudaSuccess) {
         ::close(fd);
         err = "mtp: the slot map";
         return false;
     }
-    for (int e = 0; e < 512; ++e) h_slot_[e] = -1;
+    for (int e = 0; e < ne_; ++e) h_slot_[e] = -1;
     for (int s = 0; s < n; ++s) h_slot_[init[(size_t) s]] = s;
-    cudaMemcpy(d_slot_, h_slot_, 512 * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_slot_, h_slot_, ne_ * sizeof(int32_t), cudaMemcpyHostToDevice);
 #if !defined(STRATA_GPU_METAL)
-    if (la_mtp_on_ && strata::kernels::la_mtp_res_row() != nullptr) cudaMemcpy(strata::kernels::la_mtp_res_row(), d_slot_, 512 * sizeof(int32_t), cudaMemcpyDeviceToDevice);
+    if (la_mtp_on_ && strata::kernels::la_mtp_res_row() != nullptr) cudaMemcpy(strata::kernels::la_mtp_res_row(), d_slot_, ne_ * sizeof(int32_t), cudaMemcpyDeviceToDevice);
 #endif
     if (!mapped((size_t) n, (void**) &ref_h_, (void**) &ref_d_) ||
         !mapped(4096 * sizeof(int32_t), (void**) &want_h_, (void**) &want_d_) ||
@@ -398,7 +491,7 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         err = "mtp: the slot counters";
         return false;
     }
-    pending_.assign(512, false);
+    pending_.assign((size_t) ne_, false);
     want_read_ = 0;
     clock_hand_ = 0;
     // STRATA_MTP_ZC=1: all 512 experts in pinned RAM (mapped, read once from the open fd); the slots keep the hot ones, a drafter
@@ -406,12 +499,12 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     // stand-in mode stays (fd and loader as below).
     // (on by default since 31 Oct; STRATA_MTP_ZC=0: the stand-in mode with the disk loader)
     if (const char* zv = std::getenv("STRATA_MTP_ZC"); zv == nullptr || std::atoi(zv) != 0) {
-        const size_t total = 512 * blob;
+        const size_t total = (size_t) ne_ * blob;
         std::string why;
         uint8_t* zh = nullptr;
         uint8_t* zd = nullptr;
         const off_t size = ::lseek(fd, 0, SEEK_END);
-        if (size < 0 || (size_t) size < total) why = "experts.bin is shorter than 512 blobs";
+        if (size < 0 || (size_t) size < total) why = "experts.bin is shorter than " + std::to_string(ne_) + " blobs";
         else if (cudaHostAlloc((void**) &zh, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) why = "the pinned RAM copy (cudaHostAlloc) failed";
         else {
             for (size_t got = 0; got < total && why.empty();) {
@@ -422,13 +515,13 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
             }
         }
         if (why.empty() && cudaHostGetDevicePointer((void**) &zd, zh, 0) != cudaSuccess) why = "cudaHostGetDevicePointer failed";
-        if (why.empty() && (cudaHostAlloc((void**) &h_ptr_, 512 * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
-                            cudaMalloc((void**) &d_ptr_, 512 * sizeof(unsigned long long)) != cudaSuccess))
+        if (why.empty() && (cudaHostAlloc((void**) &h_ptr_, ne_ * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
+                            cudaMalloc((void**) &d_ptr_, ne_ * sizeof(unsigned long long)) != cudaSuccess))
             why = "the expert pointer table";
         if (why.empty()) {
-            for (int e = 0; e < 512; ++e)
+            for (int e = 0; e < ne_; ++e)
                 h_ptr_[e] = (unsigned long long) (h_slot_[e] >= 0 ? experts_ + (size_t) h_slot_[e] * blob : zd + (size_t) e * blob);
-            if (cudaMemcpy(d_ptr_, h_ptr_, 512 * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) why = "the expert pointer table copy";
+            if (cudaMemcpy(d_ptr_, h_ptr_, ne_ * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) why = "the expert pointer table copy";
         }
         if (why.empty()) {
             zc_h_ = zh;
@@ -436,14 +529,14 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
             zc_on_ = true;
             ::close(fd);
             std::fprintf(stderr, "strata mtp: STRATA_MTP_ZC: the drafter's %d non-resident experts are read from %.0f MiB of pinned RAM (exact, no stand-ins); a rank 0-1 miss is promoted into a slot from RAM\n",
-                         512 - n, (double) total / 1048576.0);
+                         (int) (ne_ - n), (double) total / 1048576.0);
         } else {
             if (zh) cudaFreeHost(zh);
             if (h_ptr_) { cudaFreeHost(h_ptr_); h_ptr_ = nullptr; }
             if (d_ptr_) { cudaFree(d_ptr_); d_ptr_ = nullptr; }
             (void) cudaGetLastError();
             if (slots_default_) {   // the default never takes stand-ins: without the RAM copy the whole drafter goes on the GPU
-                std::fprintf(stderr, "strata mtp: the drafter's RAM copy failed (%s): all 512 experts on the GPU\n", why.c_str());
+                std::fprintf(stderr, "strata mtp: the drafter's RAM copy failed (%s): all %lld experts on the GPU\n", why.c_str(), (long long) ne_);
                 ::close(fd);
                 cudaFree(experts_);
                 experts_ = nullptr;
@@ -457,12 +550,15 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         if (const char* iv = std::getenv("STRATA_MTP_ZC_INSTALLS"); iv != nullptr) zc_installs_ = std::max(0, std::min(64, std::atoi(iv)));
     }
     if (zc_on_) {   // the zero-copy mode: no loader (its line above says what the non-resident experts are)
-        std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of 512 drafter experts on the GPU (%.0f MiB, %.0f MiB freed)\n",
-                     n, n, (double) n * (double) blob / 1048576.0, (double) (512 - n) * (double) blob / 1048576.0);
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of %d drafter experts on the GPU (%.0f MiB, %.0f MiB freed)\n",
+                     n, n, (int) ne_, (double) n * (double) blob / 1048576.0, (double) (ne_ - n) * (double) blob / 1048576.0);
         return true;
     }
     slot_ld_ = new MtpSlotLoader();   // owns fd from here (slot_stop closes it)
     slot_ld_->fd = fd;
+    slot_ld_->blob = blob;   // the loader's read size and offsets (it read 0 bytes before this was set)
+    slot_ld_->ne = ne_;
+    slot_ld_->k = k_;
     slot_ld_->h_slot = h_slot_;
     slot_ld_->pending = &pending_;
     slot_ld_->loads = la_loads();
@@ -470,8 +566,8 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
         if (cudaHostAlloc((void**) &b, blob, cudaHostAllocDefault) != cudaSuccess) { err = "mtp: the loader's buffers"; return false; }
     }
     slot_ld_->th = std::thread(slot_loader_main, slot_ld_);
-    std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of 512 drafter experts on the GPU (%.0f MiB, %.0f MiB freed), a rank 0-1 miss loads its expert, other misses take a stand-in\n",
-                 n, n, (double) n * (double) blob / 1048576.0, (double) (512 - n) * (double) blob / 1048576.0);
+    std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of %d drafter experts on the GPU (%.0f MiB, %.0f MiB freed), a rank 0-1 miss loads its expert, other misses take a stand-in\n",
+                 n, n, (int) ne_, (double) n * (double) blob / 1048576.0, (double) (ne_ - n) * (double) blob / 1048576.0);
     return true;
 #endif
 }
@@ -484,7 +580,7 @@ void MtpDrafter::slot_service() {
     if (cudaStreamQuery(cs_) != cudaSuccess) return;   // busy: skip this round
     if (zc_on_) { slot_service_zc(); return; }
     MtpSlotLoader& L = *slot_ld_;
-    const size_t blob = strata::kernels::cpu::BLOB;
+    const size_t blob = blob_;
     bool installed = false;
     {
         std::lock_guard<std::mutex> lk(L.mu);
@@ -493,7 +589,7 @@ void MtpDrafter::slot_service() {
         for (int b = 0; b < MtpSlotLoader::kBufs; ++b) {   // b: the ready ones into slots, CLOCK for the victim
             if (L.state[b] != MtpSlotLoader::kReady) continue;
             const int e = L.exp_of[b];
-            if (e < 0 || e >= 512) { L.state[b] = MtpSlotLoader::kFree; continue; }
+            if (e < 0 || e >= ne_) { L.state[b] = MtpSlotLoader::kFree; continue; }
             pending_[(size_t) e] = false;
             if (L.bad[b] || h_slot_[e] >= 0) { L.state[b] = MtpSlotLoader::kFree; continue; }
             int slot = -1;
@@ -516,11 +612,11 @@ void MtpDrafter::slot_service() {
             ++slot_loads_;
             installed = true;
         }
-        if (installed && cudaMemcpyAsync(d_slot_, h_slot_, 512 * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
+        if (installed && cudaMemcpyAsync(d_slot_, h_slot_, ne_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
             std::fprintf(stderr, "strata mtp slots: the slot map copy failed\n");
 #if !defined(STRATA_GPU_METAL)
         if (installed && la_mtp_on_ && strata::kernels::la_mtp_res_row() != nullptr)   // the learner's copy of the map (its batch reads it, after this stream's work)
-            cudaMemcpyAsync(strata::kernels::la_mtp_res_row(), d_slot_, 512 * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+            cudaMemcpyAsync(strata::kernels::la_mtp_res_row(), d_slot_, ne_ * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
 #endif
         L.cv.notify_all();   // frees above wake the loader
     }
@@ -531,7 +627,7 @@ void MtpDrafter::slot_service() {
         std::lock_guard<std::mutex> lk(L.mu);
         for (unsigned int i = want_read_; i < lim; ++i) {
             const int e = want_h_[i];
-            if (e < 0 || e >= 512 || h_slot_[e] >= 0 || pending_[(size_t) e]) continue;
+            if (e < 0 || e >= ne_ || h_slot_[e] >= 0 || pending_[(size_t) e]) continue;
             pending_[(size_t) e] = true;
             L.req.push_back(e);
         }
@@ -540,7 +636,7 @@ void MtpDrafter::slot_service() {
     *(volatile unsigned int*) want_n_h_ = 0;
     want_read_ = 0;
     ++slot_rounds_;
-    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
 #endif
 }
 
@@ -549,14 +645,14 @@ void MtpDrafter::slot_service() {
 // pointer goes to RAM in the same update, so no group points at a slot while it is overwritten.
 void MtpDrafter::slot_service_zc() {
 #if !defined(_WIN32) && !defined(STRATA_GPU_METAL)
-    const size_t blob = strata::kernels::cpu::BLOB;
+    const size_t blob = blob_;
     const unsigned int n_want = *(volatile unsigned int*) want_n_h_;
     const unsigned int lim = std::min(n_want, 4096u);
-    std::vector<uint8_t> seen(512, 0);
+    std::vector<uint8_t> seen((size_t) ne_, 0);
     int installs = 0;
     for (unsigned int i = want_read_; i < lim && installs < zc_installs_; ++i) {
         const int e = want_h_[i];
-        if (e < 0 || e >= 512 || h_slot_[e] >= 0 || seen[(size_t) e]) continue;
+        if (e < 0 || e >= ne_ || h_slot_[e] >= 0 || seen[(size_t) e]) continue;
         seen[(size_t) e] = 1;
         int slot = -1;
         while (slot < 0) {
@@ -582,24 +678,24 @@ void MtpDrafter::slot_service_zc() {
         ++installs;
     }
     if (installs > 0) {
-        if (cudaMemcpyAsync(d_slot_, h_slot_, 512 * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-            cudaMemcpyAsync(d_ptr_, h_ptr_, 512 * sizeof(unsigned long long), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
+        if (cudaMemcpyAsync(d_slot_, h_slot_, ne_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(d_ptr_, h_ptr_, ne_ * sizeof(unsigned long long), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
             std::fprintf(stderr, "strata mtp slots: the slot map copy failed\n");
 #if !defined(STRATA_GPU_METAL)
         if (la_mtp_on_ && strata::kernels::la_mtp_res_row() != nullptr)   // the learner's copy of the map (as in the loader mode)
-            cudaMemcpyAsync(strata::kernels::la_mtp_res_row(), d_slot_, 512 * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+            cudaMemcpyAsync(strata::kernels::la_mtp_res_row(), d_slot_, ne_ * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
 #endif
     }
     *(volatile unsigned int*) want_n_h_ = 0;
     want_read_ = 0;
     ++slot_rounds_;
-    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slot_rounds_ % 512 == 0) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
 #endif
 }
 
 void MtpDrafter::slot_stop() {
 #if !defined(_WIN32) && !defined(STRATA_GPU_METAL)
-    if (slots_n_ > 0 && st_h_ != nullptr) print_slot_stats(st_h_, slot_rounds_, slot_loads_);
+    if (slots_n_ > 0 && st_h_ != nullptr) print_slot_stats(st_h_, slot_rounds_, slot_loads_, (int) k_);
     if (slot_ld_ == nullptr) return;
     {
         std::lock_guard<std::mutex> lk(slot_ld_->mu);
@@ -627,6 +723,12 @@ bool MtpDrafter::set_la_mtp(bool on) {
         }
         return true;
     }
+    // the look-ahead's instance and record are the drafter's own (experts, top-k), allocated by la_mtp_alloc(experts(), top_k()): refuse a mismatch
+    if (!strata::kernels::la_mtp_shape_is(ne_, k_)) {
+        std::fprintf(stderr, "strata mtp: the look-ahead learner (STRATA_MTP_LA) is refused: it was not allocated for the drafter's %lld experts, top %lld\n",
+                     (long long) ne_, (long long) k_);
+        return false;
+    }
     if (zc_on_) { std::fprintf(stderr, "strata mtp: the look-ahead learner needs the loader thread: STRATA_MTP_ZC has none\n"); return false; }
     if (slots_n_ <= 0 || slot_ld_ == nullptr || !strata::kernels::la_mtp_active()) return false;
     for (cudaGraphExec_t e : round_exec_) if (e != nullptr) return false;
@@ -639,7 +741,7 @@ bool MtpDrafter::set_la_mtp(bool on) {
         slot_ld_->loads = la_loads();
     }
     if (strata::kernels::la_mtp_res_row() != nullptr)
-        cudaMemcpy(strata::kernels::la_mtp_res_row(), d_slot_, 512 * sizeof(int32_t), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(strata::kernels::la_mtp_res_row(), d_slot_, ne_ * sizeof(int32_t), cudaMemcpyDeviceToDevice);
     return true;
 #endif
 }
@@ -773,6 +875,28 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    // the drafter's routed experts: their count and blob size come from its dir, the width and FFN width from the target (g)
+    ExpertIndex ix;
+    if (!read_expert_index(rt_dir, g, ix, err)) return false;
+    ne_ = ix.ne;
+    blob_ = ix.blob;
+    k_ = ix.k > 0 ? ix.k : ss.k;   // a native dir without top_k keeps the session's k (as before; its slots refuse below)
+    k_recorded_ = ix.k > 0;
+    if (ix.native >= 0) {
+        // a native blob (experts.txt): the trunk's own grouped kernel runs it (native_expert_grouped, as verify.cpp's grouped()),
+        // when that kernel takes these types at this width; the blob's size must be the layout's.  Refused before any allocation.
+        if (!strata::kernels::native_expert_supported(ix.native, ix.native_d, g.n_embd, g.n_ff)) {
+            err = "mtp: the drafter's experts are ggml types " + std::to_string(ix.native) + "/" + std::to_string(ix.native_d) +
+                  " (native blobs in " + rt_dir + "/experts.bin): the trunk's grouped kernel does not take that pair at this width";
+            return false;
+        }
+        native_L_ = strata::kernels::native_expert_layout(ix.native, ix.native_d, g.n_embd, g.n_ff);
+        if (native_L_.bytes != blob_) {
+            err = "mtp: experts.txt blob_bytes " + std::to_string(blob_) + " is not the native layout's " + std::to_string(native_L_.bytes);
+            return false;
+        }
+        native_ = true;
+    }
     if (shared != nullptr) {
         if (shared->slots_n_ > 0) { err = "mtp: a drafter with STRATA_MTP_SLOTS keeps its own experts; it cannot be shared"; return false; }
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
@@ -788,7 +912,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
-    // STRATA_MTP_SLOTS=<n> (opt-in): n drafter experts on the GPU, 32..511, the rest exact from pinned RAM (STRATA_MTP_ZC, on with the
+    // STRATA_MTP_SLOTS=<n> (opt-in): n drafter experts on the GPU, 32..(its experts - 1), the rest exact from pinned RAM (STRATA_MTP_ZC, on with the
     // slots); unset or 0: all 512 on the GPU.  (A default of 256 was tried on 31 Oct and switched back off for Qwen: speed within the
     // A/B's noise; it is kept for the DeepSeek drafter's port.)  Anything else leaves that path (said once).
     {
@@ -801,10 +925,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (n == 0) {
         } else if (shared != nullptr) {
             if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored for a shared drafter\n");
-        } else if (n < 32 || n > 511) {
-            std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%s ignored: want 32..511 (0: all 512 on the GPU)\n", sv);
-        } else if (g.n_expert != 512 || ss.k != 10) {
-            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: the drafter is not 512 experts, top 10\n");
+        } else if (n < 32 || n >= ne_) {
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%s ignored: want 32..%lld (0: all %lld on the GPU)\n", sv, (long long) (ne_ - 1), (long long) ne_);
+        } else if (!k_recorded_) {
+            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: %s/experts.txt does not record the drafter's top_k (rerun tools/mtp_rt_any.py)\n", rt_dir.c_str());
+        } else if (!strata::kernels::native_router_topk_supported((int) ne_, (int) k_)) {
+            if (!dflt) std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS ignored: the drafter is %lld experts, top %lld (compiled: 512 x 10, 256 x 8)\n", (long long) ne_, (long long) k_);
         } else {
             slots_n_ = n;
             slots_default_ = dflt;
@@ -844,7 +970,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // (the default's slots fall back to all 512 here when their RAM copy cannot be made: slots_load leaves slots_n_ at 0)
     if (shared == nullptr && slots_n_ > 0 && !slots_load(rt_dir, err)) return false;
     if (shared == nullptr && slots_n_ == 0) {
-        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) ne_ * blob_;
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
@@ -853,7 +979,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the drafter's experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
@@ -866,10 +992,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         vram_ += bytes;
     }
-    if (g_tally.path != nullptr && g_tally.dev == nullptr && cudaMalloc((void**) &g_tally.dev, (11 * 512 + 1) * sizeof(float)) == cudaSuccess) {
-        cudaMemset(g_tally.dev, 0, (11 * 512 + 1) * sizeof(float));
-        if (cudaMalloc((void**) &g_tally.seq_ids, (size_t) MtpTally::kSeqCap * 10 * 4) != cudaSuccess ||
-            cudaMalloc((void**) &g_tally.seq_w, (size_t) MtpTally::kSeqCap * 10 * 4) != cudaSuccess ||
+    // (the tally's arrays are the drafter's experts by its k ranks: only the compiled route shapes, native_router_topk_supported)
+    if (g_tally.path != nullptr && strata::kernels::native_router_topk_supported((int) ne_, (int) k_) && g_tally.dev == nullptr &&
+        cudaMalloc((void**) &g_tally.dev, (11 * (size_t) ne_ + 1) * sizeof(float)) == cudaSuccess) {
+        g_tally.ne = ne_;
+        g_tally.k = (int) k_;
+        cudaMemset(g_tally.dev, 0, (11 * (size_t) ne_ + 1) * sizeof(float));
+        if (cudaMalloc((void**) &g_tally.seq_ids, (size_t) MtpTally::kSeqCap * (size_t) k_ * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc((void**) &g_tally.seq_w, (size_t) MtpTally::kSeqCap * (size_t) k_ * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &g_tally.seq_n, sizeof(unsigned int)) != cudaSuccess) {
             g_tally.seq_n = nullptr;
             std::fprintf(stderr, "strata: STRATA_MTP_TALLY: no room for the ordered trace; totals only\n");
@@ -923,9 +1053,42 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    // ---- the sparse indexer (mtp.hpp). The drafter's layer is a QSA layer like the trunk's: when its dense.txt carries the
+    // indexer's weights (tools/mtp_rt_any.py) it scores its cells with the trunk's indexer and attends over the top-k
+    // selection, as the trunk does. The shapes come from the model's geometry (qsa_shapes) and the tensors' own rows/cols.
+    max_blocks_ = max_cells / s.idx_block + 2;   // qsa.hpp: the pooled-key rows the block score kernel is given
+    {
+        auto tensor_of = [this](const char* name) -> const Tensor* {
+            for (const auto& t : tensors_) if (t.name == name) return &t;
+            return nullptr;
+        };
+        const int64_t ID = g.idx_key_dim, IQ = g.idx_q_heads;
+        const Tensor *ik = tensor_of("self_attn.indexer.k_proj.weight"), *iq = tensor_of("self_attn.indexer.q_proj.weight"),
+                     *ikn = tensor_of("self_attn.indexer.k_norm.weight"), *iqn = tensor_of("self_attn.indexer.q_norm.weight");
+        const bool have = ik && iq && ikn && iqn;
+        if (have && !(ik->kind == "bf16" && iq->kind == "bf16" && ikn->kind == "f32" && iqn->kind == "f32" &&
+                      ik->rows == ID && ik->cols == g.n_embd && iq->rows == IQ * ID && iq->cols == g.n_embd &&
+                      ikn->cols == ID && iqn->cols == ID)) {
+            err = "mtp: " + rt_dir + " has self_attn.indexer.* with shapes the model's indexer does not have (re-run tools/mtp_rt_any.py)";
+            return false;
+        }
+        // window > 0: the drafter's K/V is a ring of its window with no pooled keys (kv_plan), so it attends densely over it.
+        // The kernels must also build for this indexer shape, and the query's rotation positions are the drafter's NH per-head
+        // position rows, one of which each indexer head reads.
+        const bool built = strata::kernels::native_qsa_indexer_enabled() &&
+                           strata::kernels::native_qsa_indexer_shape_supported(ID, s.idx_block, s.n_rot) &&
+                           strata::kernels::qsa_select_shape_supported(ID, IQ, s.idx_block) &&
+                           strata::kernels::native_qsa_score_shape_supported(ID, IQ, s.idx_block) && IQ <= g.n_head;
+        indexer_ = have && window_ == 0 && built;
+        if (shared == nullptr && !have && g.has_indexer())
+            std::fprintf(stderr, "strata mtp: drafter attention dense: this rt dir has no indexer weights; re-run tools/mtp_rt_any.py\n");
+        if (shared == nullptr && !indexer_ && have && window_ == 0)
+            std::fprintf(stderr, "strata mtp: drafter attention dense: the indexer kernels do not build this shape, the native indexer is off, or the drafter's heads exceed the model's\n");
+    }
+    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) k_;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+    isolate_ = mtp_debug_isolate();   // STRATA_MTP_ISOLATE=1: the window's own rows in the arena (carve below)
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
@@ -939,17 +1102,20 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
+        if (isolate_) win_priv_ = b.take<float>(T * HC * N);   // STRATA_MTP_ISOLATE=1: the drafter's window rows (T = max_t)
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
         hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max(NH * HD, N), 8));   // the N-wide inputs and the NH*HD attention output
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        logits_ = b.take<float>(T * (uint64_t) ne_); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        // hit_xq_ (the routed experts' activations) and hit_scratch_: q8_1 blocks and the native kernel's scratch for a native
+        // blob, the Q2_0 pack's Q8_0 blocks and the grouped s2 scratch otherwise (the Q2_0 sizes are unchanged)
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
         {
@@ -960,8 +1126,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        hit_xq_ = b.take<uint8_t>(native_ ? T * (N / 32) * 36 : T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+        hit_scratch_ = b.take<uint8_t>(native_
+            ? strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)
+            : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -969,6 +1137,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
+        if (indexer_) {   // the sparse indexer's buffers (the draft row needs one row of each)
+            idx_raw_ = b.take<float>(T * (uint64_t) g.idx_key_dim);
+            qidx_ = b.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);
+            iscores_ = b.take<float>((uint64_t) max_blocks_);
+            sel_ = b.take<int32_t>((uint64_t) cap_);
+            idx_snap_ = b.take<float>((T + 1) * (uint64_t) (s.idx_block - 1) * g.idx_key_dim);   // one tail per snapshot row
+        }
     };
     Bump count;
     carve(count);
@@ -1047,9 +1222,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      (double) vram_ / 1048576.0);
     } else {
         std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) ne_ * (double) blob_ / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                     files_s > 0 ? ((double) ne_ * (double) blob_ + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     }
     return true;
@@ -1218,7 +1393,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
-    window_R_ = window_R;
+    trunk_R_ = window_R;
+    window_R_ = (isolate_ && win_priv_ != nullptr) ? win_priv_ : window_R;   // STRATA_MTP_ISOLATE: the drafter's own rows
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -1529,6 +1705,18 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                     kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                    vcur_ + t * NKV * HD, s, cs, &st_.host);
             }
+        if (indexer_) {
+            // each row's indexer key: the trunk's projection of the same normed input its K is projected from (qsa_layer,
+            // step 3), appended for the cell (pooling and rotation fire on a block's completion, as the trunk's append does).
+            // pos_base 0: the drafter's cells are its own positions (step[kStepPos] is the cell, pos_ rows are the cell).
+            const int64_t ID = g.idx_key_dim;
+            const float* gamma = f32("self_attn.indexer.k_norm.weight");
+            const uint16_t* wk = bf16("self_attn.indexer.k_proj.weight");
+            for (int t = 0; t < T; ++t) bf16_gemv_fp32_mmvf(mixed_ + t * N, wk, idx_raw_ + t * ID, N, ID, cs);
+            const QsaIndexerBuffers ib{st_.idx_tail, st_.idx_dead, st_.idx_pooled, st_.idx_block_pos};
+            native_qsa_indexer_append_steps(idx_raw_, step + kStepPos, kStepCount, T, 0, gamma, EPS, ib, s, st_.max_cells,
+                                            rope_scaling(), cs);
+        }
         g_mp.stamp(4, cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
@@ -1550,7 +1738,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const int T = 1;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
+    const int64_t N = g.n_embd, HC = g.hc, K = k_, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + step_row * 4;
@@ -1579,10 +1767,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+        // the cells attention reads: the window's or every cell's identity list, or with the sparse indexer the trunk's top-k
+        // selection of the draft row (the trunk's qsa_layer steps 7-8: the indexer query, its block scores, the block top-k).
+        // Below the selection width the top-k is every cell in ascending order, which is the identity list: the same cells.
+        const int32_t* ids = ident_;
+        if (indexer_) {
+            const int64_t ID = g.idx_key_dim, IQ = g.idx_q_heads;
+            bf16_gemv_fp32_mmvf(mixed_, bf16("self_attn.indexer.q_proj.weight"), qidx_, N, IQ * ID, cs);
+            norm_rope(qidx_, f32("self_attn.indexer.q_norm.weight"), (int) IQ, (int) ID, pos, cs);
+            qsa_block_scores(st_.idx_pooled, st_.idx_dead, qidx_, step, 1, max_blocks_, s, iscores_, cs);
+            qsa_block_topk(iscores_, step, 1, max_blocks_, cap_, s, sel_, cs);
+            ids = sel_;
+        }
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-        if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ids, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+        qsa_decode_attn_batch(qcur_, pools, ids, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
@@ -1659,19 +1859,22 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
-        if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+        // The model's own (experts, k) takes the compiled native top-k (native_router_topk: 512 x 10 is the pinned Qwen3.8 path, 256 x 8 the
+        // Qwen4 instance); another shape keeps the generic router_top10.
+        const bool native_topk = native_router_enabled() && native_router_topk_supported((int) ne_, (int) K);
+        if (T > 1 && native_topk) {
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, ne_, (int) N, (int) ne_, T, cs);
+            native_router_topk(logits_, ids_, w_, (int) ne_, (int) K, (int) T, cs);
         } else {
         for (int t = 0; t < T; ++t) {
-            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled() && g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
-            else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
+            bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * ne_, (int) N, (int) ne_, cs);
+            if (native_topk) native_router_topk(logits_ + t * ne_, ids_ + t * K, w_ + t * K, (int) ne_, (int) K, 1, cs);
+            else router_top10(logits_ + t * ne_, 1, (int) ne_, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
-        if (g_tally.dev != nullptr && g.n_expert == 512 && K == 10) native_route_tally(logits_, ids_, w_, (int) T, g_tally.dev, cs,
-                                                                                        g_tally.seq_ids, g_tally.seq_w, g_tally.seq_n, MtpTally::kSeqCap);
-        if (rr_res_ != nullptr && rr_margin_ > 0.0f && g.n_expert == 512 && K == 10 && slots_n_ == 0) {
+        if (g_tally.dev != nullptr) native_route_tally(logits_, ids_, w_, (int) T, (int) ne_, (int) K, g_tally.dev, cs,
+                                                       g_tally.seq_ids, g_tally.seq_w, g_tally.seq_n, MtpTally::kSeqCap);
+        if (rr_res_ != nullptr && rr_margin_ > 0.0f && native_router_topk_supported((int) ne_, (int) K) && slots_n_ == 0) {
             try {
                 // solid-wins: the floor (lo, hi, margin, edge) is the verifier's one shared RouteCfg, read by the kernel at every launch, so the
                 // draft window uses the same floor as the verify windows (rr_margin_/lo/hi only say that this draft layer takes part)
@@ -1685,16 +1888,23 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL)
         // STRATA_MTP_SLOTS: the picks become slots (after the tally, which still sees the expert ids)
         // STRATA_MTP_ZC: the picks stay expert ids; a miss is read from its pinned RAM copy by the grouping (d_ptr_)
-        if (zc_on_) mtp_zc_mark(ids_, d_slot_, (int) T, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
-        else if (slots_n_ > 0) mtp_slot_remap(logits_, ids_, d_slot_, (int) T, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
+        if (zc_on_) mtp_zc_mark(ids_, d_slot_, (int) T, (int) ne_, (int) K, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
+        else if (slots_n_ > 0) mtp_slot_remap(logits_, ids_, d_slot_, (int) T, (int) ne_, (int) K, ref_d_, want_d_, want_n_d_, 4096, st_d_, cs);
 #endif
         g_mp.stamp(9, cs);
         if (zc_on_) moe_group_ptr(ids_, (int) (T * K), (int) K, d_ptr_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        else moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+        else moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_, grp_ptr_,
                                 grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        if (native_) {
+            // a native blob: the trunk's grouped kernel on the same groups, with q8_1 activations (verify.cpp's grouped())
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            native_expert_grouped(native_L_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
+                                  (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+        } else {
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+        }
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
@@ -1833,6 +2043,43 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
+// The indexer tail after cell idx_end_ + m, copied into snapshot row m (verify.cpp's tail_snap_ copy, device to device, so the
+// round's and the chain steps' graphs carry it).
+bool MtpDrafter::tail_snapshot(int m, cudaStream_t cs) {
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    const size_t TS = (size_t) (s.idx_block - 1) * (size_t) s.idx_dim;
+    return cudaMemcpyAsync(idx_snap_ + (size_t) m * TS, st_.idx_tail, TS * sizeof(float), cudaMemcpyDeviceToDevice, cs) ==
+           cudaSuccess;
+}
+
+// Before a round whose window starts at cell p: the tail must be the state after cell p - 1. The last round's snapshots
+// hold that state at row m = p - 1 - idx_end_ (its window end, or the chain step that wrote cell p - 1); the round's own
+// appends then continue from it. Then this round's window end is p + T - 1.
+bool MtpDrafter::tail_for_round(int64_t p, int T, cudaStream_t cs, std::string& err) {
+    if (!indexer_) return true;
+    if (idx_round_) {
+        const int64_t m = p - 1 - idx_end_;
+        if (m >= 0 && m <= max_t_) {
+            const strata::kernels::QsaShapes s = shapes_of(*g_);
+            const size_t TS = (size_t) (s.idx_block - 1) * (size_t) s.idx_dim;
+            if (cudaMemcpyAsync(st_.idx_tail, idx_snap_ + (size_t) m * TS, TS * sizeof(float), cudaMemcpyDeviceToDevice, cs) !=
+                cudaSuccess) {
+                err = "mtp: restoring the indexer tail failed";
+                return false;
+            }
+        } else {
+            // outside the snapshots: the round does not continue the last one's cells (a restart at an earlier cell). The tail
+            // keeps its state, as before the snapshots existed; said once.
+            static bool noted = false;
+            if (!noted) std::fprintf(stderr, "strata mtp: a round restarted outside the indexer tail's snapshots; its tail is not restored\n");
+            noted = true;
+        }
+    }
+    idx_end_ = p + T - 1;
+    idx_round_ = true;
+    return true;
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
@@ -1864,6 +2111,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     copy_from_mapped_multi(in, 7, cs_);
 #endif
     ok = record_front(T, 0, cs_, err);
+    if (ok && indexer_) ok = tail_snapshot(0, cs_);   // row 0: the tail after the window's last cell (idx_end_)
     if (ok) {
         if (T > 1) {
             copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
@@ -1905,6 +2153,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
     bool ok = record_forward(1, row, cs_, err);
+    if (ok && indexer_) ok = tail_snapshot(j, cs_);   // row j: the tail after chain step j's cell (idx_end_ + j)
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);
@@ -1988,6 +2237,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+    idx_round_ = false;   // the prefill's cells are committed: the next round needs no tail restore
+    const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: R_rows are the trunk's
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -2138,6 +2389,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
 #endif
     const OnDevice on_device(device_);
+    const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: the round's window rows and the chain steps (inside) are ordered with the trunk
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
@@ -2190,6 +2442,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    if (!tail_for_round(p, T, cs_, err)) return false;
     int n = 0;
     if (min_p <= 0.0f && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
@@ -2309,12 +2562,36 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 }
 
 bool MtpDrafter::stage_source_R(int T, std::string& err) {
+    if (isolate_) return stage_private_R(T, err);
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     const Clock::time_point t_src = Clock::now();
     struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
-    if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: the copy is into the trunk's buffer, complete before return
+    const size_t bytes = (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    const cudaError_t e = mtp_debug_sync()
+        ? cudaMemcpy((void*) window_R_, src_R_, bytes, cudaMemcpyDeviceToDevice)
+        : cudaMemcpyAsync((void*) window_R_, src_R_, bytes, cudaMemcpyDeviceToDevice, cs_);
+    if (e != cudaSuccess) {
         err = "mtp: staging the window's residual rows failed";
+        return false;
+    }
+    return true;
+}
+
+// STRATA_MTP_ISOLATE=1: this round's rows in the drafter's own buffer.  The source is set_source_R's rows when set (as the
+// default copy does), else the trunk's window as it stands, unless draft_first already wrote the rows.  The trunk's writes
+// are complete at the device sync; the copy is stream-ordered on cs_, before the round's graph.
+bool MtpDrafter::stage_private_R(int T, std::string& err) {
+    const bool first_rows = staged_;
+    staged_ = false;
+    const float* src = src_R_ != nullptr ? src_R_ : (first_rows ? nullptr : trunk_R_);
+    if (src == nullptr || win_priv_ == nullptr || src == win_priv_) return true;
+    const Clock::time_point t_src = Clock::now();
+    struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "mtp: isolate: the device sync before the window copy failed"; return false; }
+    if (cudaMemcpyAsync((void*) win_priv_, src, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "mtp: isolate: staging the window's residual rows failed";
         return false;
     }
     return true;
@@ -2344,6 +2621,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     g_tally.tick();
     slot_service();
     const OnDevice on_device(device_);
+    const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: the chain's window rows are the trunk's
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
     if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
@@ -2376,6 +2654,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!la_mtp_entry(a, err)) return false;   // STRATA_MTP_LA: the round's source row, before its graph (no-op when off)
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
+    if (!tail_for_round(p, T, cs_, err)) return false;
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
@@ -2436,16 +2715,26 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     }
 #endif
     const OnDevice on_device(device_);
+    const TrunkOrder trunk_order;   // STRATA_MTP_SYNC: R_row and the window are the trunk's
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
+    // STRATA_MTP_ISOLATE=1: the rows go to the drafter's own buffer; R_row is the trunk's, so the device is synced first
+    const float* const dst = isolate_ ? win_priv_ : window_R_;
+    if (isolate_ && cudaDeviceSynchronize() != cudaSuccess) {
+        err = "mtp: isolate: the device sync before the first residual failed";
+        return false;
+    }
     for (int t = 0; t < T; ++t)
-        if (cudaMemcpy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
+        if (cudaMemcpy((void*) (dst + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
                        cudaMemcpyDeviceToDevice) != cudaSuccess) {
             err = "mtp: staging the first residual failed";
             return false;
         }
     std::vector<int32_t> toks((size_t) T, token);
-    return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts);
+    staged_ = isolate_;
+    const bool ok = draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts);
+    staged_ = false;
+    return ok;
 }
 
 }  // namespace strata::core

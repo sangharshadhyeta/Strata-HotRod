@@ -21,13 +21,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/moe_combine.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -73,39 +77,28 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
     output[col] = sum;
 }
+// K = the experts each token uses (the template instantiation is the launch's k; k == 8 and k == 10 are launched, via with_vec4_k). A literal 10 here read weights[8..9] past an 8-expert row when the loop was written for one fixed width.
+template<int K>
 __global__ void combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                                  const float4* __restrict__ shared4, float4* __restrict__ output4,
                                  int64_t n4, MoeLearnTap tap) {
     const int64_t tk = blockIdx.y;
-    parts4 += tk * 10 * n4;
-    weights += tk * 10;
     shared4 += tk * n4;
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const int ys_r = lrn_ys_rank(tap, (int) tk), ye_r = lrn_ye_rank(tap, (int) tk);
-    const float w0 = __ldg(weights + 0);
-    const float4 p0 = parts4[c4];
-    lrn_put4(tap, ys_r, ye_r, (int) tk, 0, n4 * 4, c4, p0);
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
-#pragma unroll
-    for (int expert = 1; expert < 10; ++expert) {
-        const float w = __ldg(weights + expert);
-        const float4 p = parts4[int64_t(expert) * n4 + c4];
-        lrn_put4(tap, ys_r, ye_r, (int) tk, expert, n4 * 4, c4, p);
-        // the documented contract spelled out: the first product rounded, then one FMA per expert in order. Left to the
-        // compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from the
-        // scalar one, native_multi_parity)
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
-    }
-    const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    // the order is moe_combine's (moe_combine.cuh, SEED_PRODUCT): the first product rounded, then one FMA per expert in order.
+    // Left to the compiler's contraction, a build may fuse a different product (gfx1151: the float4 kernel then differed from
+    // the scalar one, native_multi_parity), so the FMAs stay explicit in the shared template.
+    const float4 sum = moe_sum::combine4<true, false>(
+        K,
+        [&](int64_t expert) {
+            const float4 p = moe_sum::load_row4(parts4, n4, tk * K + expert, c4, nullptr);
+            lrn_put4(tap, ys_r, ye_r, (int) tk, (int) expert, n4 * 4, c4, p);
+            return p;
+        },
+        weights + tk * K, shared4[c4], 0.0f);   // gate: unused (GATED = false), the shared row is already scaled
     output4[c4] = sum;
 }
 // One expert's part of a row at the c4-th group of four floats.  A reused pick (rmap[expert] >= 0: a later pass of a loop keep type) takes its
@@ -126,6 +119,7 @@ __device__ __forceinline__ float4 hits_part4(const float4* parts4, const float4*
     }
     return p;
 }
+template<int K>
 __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
                                       const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
                                       const float* __restrict__ weights, const float4* __restrict__ shared4,
@@ -138,41 +132,50 @@ __global__ void combine_k10_vec4_hits(const float4* __restrict__ parts4, const f
     const int nh = *count;
     for (int h = threadIdx.x; h < nh; h += blockDim.x) {
         const int r = dst[h];
-        if (r / 10 == (int) tk) atomicOr(&hit_mask, 1 << (r % 10));
+        if (r / K == (int) tk) atomicOr(&hit_mask, 1 << (r % K));
     }
     __syncthreads();
     const int mask = hit_mask;
-    parts4 += tk * 10 * n4;
-    hits4 += tk * 10 * n4;
-    weights += tk * 10;
+    parts4 += tk * K * n4;
+    hits4 += tk * K * n4;
+    weights += tk * K;
     shared4 += tk * n4;
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     // the loop's reused picks of this row (map [row][10], record [row][10][N] halves; both offset to this row by the host or here)
-    const int32_t* const rmap = reuse_map != nullptr ? reuse_map + tk * 10 : nullptr;
-    const uint16_t* const rrec = reuse_rec != nullptr ? reuse_rec + tk * 10 * n4 * 4 : nullptr;
+    const int32_t* const rmap = reuse_map != nullptr ? reuse_map + tk * K : nullptr;
+    const uint16_t* const rrec = reuse_rec != nullptr ? reuse_rec + tk * K * n4 * 4 : nullptr;
     const int ys_r = lrn_ys_rank(tap, (int) tk), ye_r = lrn_ye_rank(tap, (int) tk);
-    const float w0 = __ldg(weights + 0);
-    float4 p0 = hits_part4(parts4, hits4, rmap, rrec, 0, (mask & 1) != 0, n4, c4);
-    lrn_put4(tap, ys_r, ye_r, (int) tk, 0, n4 * 4, c4, p0);
-    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
-#pragma unroll
-    for (int expert = 1; expert < 10; ++expert) {
-        const float w = __ldg(weights + expert);
-        float4 p = hits_part4(parts4, hits4, rmap, rrec, expert, ((mask >> expert) & 1) != 0, n4, c4);
-        lrn_put4(tap, ys_r, ye_r, (int) tk, expert, n4 * 4, c4, p);
-        sum.x = fmaf(p.x, w, sum.x);
-        sum.y = fmaf(p.y, w, sum.y);
-        sum.z = fmaf(p.z, w, sum.z);
-        sum.w = fmaf(p.w, w, sum.w);
-    }
-    const float4 sh = shared4[c4];
-    sum.x += sh.x;
-    sum.y += sh.y;
-    sum.z += sh.z;
-    sum.w += sh.w;
+    // the same order as combine_k10_vec4 (moe_combine.cuh, SEED_PRODUCT); only the parts differ (reuse, hit rows)
+    const float4 sum = moe_sum::combine4<true, false>(
+        K,
+        [&](int64_t expert) {
+            const float4 p = hits_part4(parts4, hits4, rmap, rrec, (int) expert, ((mask >> expert) & 1) != 0, n4, c4);
+            lrn_put4(tap, ys_r, ye_r, (int) tk, (int) expert, n4 * 4, c4, p);
+            return p;
+        },
+        weights, shared4[c4], 0.0f);   // gate: unused (GATED = false), the shared row is already scaled
     output4[c4] = sum;
+}
+// The vec4 combine's instantiations: K = the model's experts per token, 10 (Qwen3.8 QFN, unchanged) or 8 (Qwen4-35B-A3B).
+// Any other k takes the generic kernel.  The host passes the same k as the stride of parts / weights / ids, so the template
+// K and the buffers agree by construction.
+// STRATA_VEC4_K8=0 (debug/diagnostic, read once): K = 8 takes the generic combine again; unset = K = 8 vec4 on.
+bool vec4_k_supported(int64_t k) {
+    static const bool k8_off = [] {
+        const char* v = std::getenv("STRATA_VEC4_K8");
+        const bool off = v != nullptr && v[0] == '0';
+        if (off) std::fprintf(stderr, "strata debug: STRATA_VEC4_K8=0: the K=8 vec4 combine is off (generic combine)\n");
+        return off;
+    }();
+    if (k == 8) return !k8_off;
+    return k == 10;
+}
+template<class F>
+void with_vec4_k(int64_t k, F&& f) {
+    if (k == 10) f(std::integral_constant<int, 10>{});
+    else f(std::integral_constant<int, 8>{});
 }
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -197,12 +200,15 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
-    if (k == 10 && shared != nullptr && (n_embd & 3) == 0 &&
+    if (vec4_k_supported(k) && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{});
+        with_vec4_k(k, [&](auto kc) {
+            constexpr int K = decltype(kc)::value;
+            combine_k10_vec4<K><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{});
+        });
     } else {
         combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k), nullptr, tap ? *tap : MoeLearnTap{});
@@ -211,7 +217,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok) {
-    return k == 10 && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
+    return vec4_k_supported(k) && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
@@ -219,14 +225,17 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
                                          int n_tok, void* stream, const MoeLearnTap* tap, const int32_t* reuse_map,
                                          const uint16_t* reuse_rec) {
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
-        throw std::invalid_argument("native MoE combine (hits added) requires k = 10, aligned spans, 1..8 tokens");
+        throw std::invalid_argument("native MoE combine (hits added) requires k = 8 or 10, aligned spans, 1..8 tokens");
     if ((reuse_map != nullptr) != (reuse_rec != nullptr))
         throw std::invalid_argument("native MoE combine (hits added): the reuse map and its record go together");
     const int64_t n4 = n_embd >> 2;
-    combine_k10_vec4_hits<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
-        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{}, reuse_map,
-        reuse_rec);
+    with_vec4_k(k, [&](auto kc) {
+        constexpr int K = decltype(kc)::value;
+        combine_k10_vec4_hits<K><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+            reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{}, reuse_map,
+            reuse_rec);
+    });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -234,12 +243,15 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const MoeLearnTap* tap) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    if (k == 10 && shared != nullptr && (n_embd & 3) == 0 &&
+    if (vec4_k_supported(k) && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_k10_vec4<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{});
+        with_vec4_k(k, [&](auto kc) {
+            constexpr int K = decltype(kc)::value;
+            combine_k10_vec4<K><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4, tap ? *tap : MoeLearnTap{});
+        });
     } else {
         combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k), nullptr, tap ? *tap : MoeLearnTap{});

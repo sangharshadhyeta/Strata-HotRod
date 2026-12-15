@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import struct
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,17 @@ FAKE = Path(tempfile.gettempdir()) / "strata-test-la_model.bin"
 def posix(p) -> str:
     """install() normalizes the config's paths to forward slashes."""
     return str(p).replace("\\", "/")
+
+
+def lam1(shape) -> bytes:
+    """The header of a LAM1 file of this shape (magic, layers, experts, hidden); setup reads only the header."""
+    return struct.pack("<4sIII", b"LAM1", shape["layers"], shape["experts"], shape["hidden"])
+
+
+def lam2(shape, fp_hex) -> bytes:
+    """The header of a LAM2 file (magic, layers, experts, hidden, top-k, identity low and high words)."""
+    fp = int(fp_hex, 16)
+    return struct.pack("<4s6I", b"LAM2", shape["layers"], shape["experts"], shape["hidden"], shape["top_k"], fp & 0xFFFFFFFF, fp >> 32)
 
 
 class Choice(unittest.TestCase):
@@ -61,7 +73,7 @@ class Choice(unittest.TestCase):
     def test_a_file_of_ones_own(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "mine.bin"
-            f.write_bytes(b"LAM1")
+            f.write_bytes(lam1(setup.LA_MODEL_SHAPE))
             code, out, cfg, _ = self.run_setup("qwen", "Q2_0", "--expert-predictor", str(f))
             self.assertEqual(code, 0, out)
             self.assertEqual(cfg["env"]["STRATA_LA_MODEL"], posix(f.resolve()))
@@ -69,6 +81,33 @@ class Choice(unittest.TestCase):
             code, out, _, _ = self.run_setup("qwen", "Q2_0", "--expert-predictor", str(Path(d) / "missing.bin"))
             self.assertEqual(code, 1)
             self.assertIn("the expert predictor file is missing", out)
+
+    def test_a_file_of_another_shape_is_left_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, data in (("lam1_40.bin", lam1({**setup.LA_MODEL_SHAPE, "layers": 40})),
+                               ("lam2_qwen4.bin", lam2({"layers": 40, "experts": 256, "top_k": 8, "hidden": 2048}, "0123456789abcdef")),
+                               ("junk.bin", b"not a predictor at all")):
+                f = Path(d) / name
+                f.write_bytes(data)
+                code, out, cfg, _ = self.run_setup("qwen", "Q2_0", "--expert-predictor", str(f))
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("STRATA_LA_MODEL", cfg.get("env") or {})
+                self.assertIn("the expert predictor file is not for this model", out)
+            f = Path(d) / "lam2_qwen38.bin"                        # the same shape as the published file, with an identity: accepted
+            f.write_bytes(lam2(setup.LA_MODEL_SHAPE, "0123456789abcdef"))
+            code, out, cfg, _ = self.run_setup("qwen", "Q2_0", "--expert-predictor", str(f))
+            self.assertEqual(code, 0, out)
+            self.assertEqual(cfg["env"]["STRATA_LA_MODEL"], posix(f.resolve()))
+
+    def test_qwen4_gets_no_file_until_it_is_a_family(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "lam2_qwen4.bin"
+            f.write_bytes(lam2({"layers": 40, "experts": 256, "top_k": 8, "hidden": 2048}, "0123456789abcdef"))
+            code, out, cfg, _ = self.run_setup("swift", "IQ3_S", "--expert-predictor", str(f))
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("STRATA_LA_MODEL", cfg.get("env") or {})
+            self.assertIn("trained on the original Qwen3.8-Flash-Next", out)
+            self.fetch.assert_not_called()
 
     def test_not_for_another_model(self):
         code, out, cfg, _ = self.run_setup("swift", "IQ3_S", "--expert-predictor", "on")

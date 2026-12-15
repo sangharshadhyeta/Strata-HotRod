@@ -360,7 +360,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 //   slot 5 moe_finish     6 gr_write(ffn)
 bool stage_timing_enable();
 void stage_timing_name(int slot, const char* name);
-void stage_timing_report(int64_t n_layers);
+void stage_timing_report(const ModelGeometry& g);
 /// The same event pairs, reachable from `session.cpp`, for marks that sit OUTSIDE the captured graphs - the
 /// two `cudaGraphLaunch` calls per layer.  Those are ordinary stream operations, so an event around them is
 /// legal and is not captured, which is what lets the captured path's 1.047 ms/layer be split into the two
@@ -580,12 +580,16 @@ struct PleRun {
     /// writes HOST memory (the table is a host mapping) and the block wants the device.
     float* emb_dev = nullptr;
     float* emb_host = nullptr;
+    /// The model's residual width (ModelGeometry::n_embd), set by the driver with the buffers.  The block consumes this
+    /// many floats; the table's gather writes 16 * table width (`PleTable::dim()`), which the driver checks equals it.
+    /// 0 = not wired: ready() is false.
+    int64_t n_embd = 0;
     /// Internal workspace plus a disjoint normalized export for the next history row.
-    /// Allocate ple_run_scratch_bytes(), not merely the lower-level ple_block_scratch_bytes().
+    /// Allocate ple_run_scratch_bytes(n_embd), not merely the lower-level ple_block_scratch_bytes(n_embd).
     float* scratch = nullptr;
     strata::kernels::PleConsts consts;
     bool ready() const {
-        return table != nullptr && table->is_open() && hist != nullptr && emb_dev != nullptr &&
+        return table != nullptr && table->is_open() && n_embd > 0 && hist != nullptr && emb_dev != nullptr &&
                emb_host != nullptr && scratch != nullptr && token != nullptr && prev != nullptr &&
                ((w.key_codes != nullptr && w.key_scales != nullptr) || w.key_bf16 != nullptr ||
                 w.key_native_data != nullptr) &&
@@ -607,8 +611,8 @@ bool ple_stage_token(const PleRun& p, void* stream, std::string& err);
 bool ple_issue_token(const PleRun& p, std::string& err);
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err);
 
-/// Internal PLE workspace plus one separate hc_dim normalized row for advancing history.
-uint64_t ple_run_scratch_bytes();
+/// Internal PLE workspace plus one separate hc_dim normalized row for advancing history (hc_dim = 4 * n_embd).
+uint64_t ple_run_scratch_bytes(int64_t n_embd);
 
 /// `ple` is the layer-1 PLE, or null to skip it (which is what every measurement before LEDGER L123 did).
 /// It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`, because the block's output is

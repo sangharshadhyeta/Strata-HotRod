@@ -23,6 +23,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/iq_kernels.hpp"   // NativeExpertLayout: a native (ggml-type) expert blob, the trunk's layout
 
 #include <cuda_runtime.h>
 
@@ -83,7 +84,8 @@ public:
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
               const MtpDrafter* shared = nullptr);
-    void set_window_R(const float* window_R) { window_R_ = window_R; }
+    // STRATA_MTP_ISOLATE=1: the trunk's buffer is kept as trunk_R_ and the drafter's window stays its own (win_priv_)
+    void set_window_R(const float* window_R) { trunk_R_ = window_R; if (!isolate_) window_R_ = window_R; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.  `sync` false: returns without waiting
@@ -125,12 +127,16 @@ public:
     bool prob() const { return coupled_active_ && h_q_ != nullptr; }
     const int32_t* spec_q() const { return h_q_; }
 
-    /// STRATA_MTP_LA=1 (opt-in): the drafter's router weight (bf16 [512 x n_embd]): the verify window's learner applies it to a main layer's input.
+    /// STRATA_MTP_LA=1 (opt-in): the drafter's router weight (bf16 [experts() x n_embd]): the verify window's learner applies it to a main layer's input.
     const uint16_t* gate_weight() const { return bf16("mlp.gate.weight"); }
+    /// The drafter's own routed experts and top-k (its experts.txt; the shape its MTP slots and its look-ahead run at).
+    int64_t experts() const { return ne_; }
+    int64_t top_k() const { return k_; }
     /// STRATA_MTP_SLOTS is on (the learner needs the slot loader).
     bool slots_on() const { return slots_n_ > 0; }
     /// STRATA_MTP_LA: turns the drafter's learner on or off.  On needs the slots, a drafter whose round graphs are not captured yet (their
-    /// label is part of them) and the learner (la_mtp_alloc); false otherwise (the reason is not kept: the caller says the feature is off).
+    /// label is part of them) and the learner (la_mtp_alloc, with experts() and top_k()); false otherwise (the reason is not kept: the caller
+    /// says the feature is off).
     bool set_la_mtp(bool on);
     /// STRATA_MTP_LA_LOADS (default 4, 0..16): the predicted experts loaded per window at most.
     static int la_loads();
@@ -224,7 +230,19 @@ private:
     const WeightTable* wt_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
+    // STRATA_MTP_ISOLATE=1 (debug): win_priv_ is the drafter's own window (max_t_ rows, carved in the arena at load);
+    // trunk_R_ is the trunk's window; staged_: draft_first wrote this round's rows into win_priv_
+    float* win_priv_ = nullptr;
+    const float* trunk_R_ = nullptr;
+    bool isolate_ = false, staged_ = false;
+    bool stage_private_R(int T, std::string& err);   ///< isolate: this round's rows into win_priv_
     int max_t_ = 0;
+    int64_t ne_ = 512;   ///< the drafter's routed experts (its experts.txt; 512 for QFN's Q2_0 pack)
+    int64_t k_ = 0;      ///< the drafter's experts per token (experts.txt "top_k"; the session's k for a dir that does not record it)
+    bool k_recorded_ = false;   ///< k_ is the drafter's own (recorded, or QFN's pinned top-10); slots need it
+    uint64_t blob_ = 0;  ///< bytes of one routed expert in experts.bin (set by load)
+    bool native_ = false;                             ///< the experts are a native ggml-type blob (experts.txt): the trunk's grouped kernel
+    strata::kernels::NativeExpertLayout native_L_{};  ///< that blob's layout (native_expert_layout), when native_
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;
@@ -316,6 +334,23 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+
+    // ---- the sparse indexer: the drafter's own layer attends over the trunk's top-k selection when its rt dir carries
+    // self_attn.indexer.* (load decides; record_front appends the keys, record_rest selects and attends).
+    bool indexer_ = false;             ///< false: dense attention over ident_
+    int64_t max_blocks_ = 0;           ///< pooled-key rows of st_: max_cells / idx_block + 2
+    float *idx_raw_ = nullptr;         ///< T raw indexer keys (idx_key_dim each), the append's input
+    float *qidx_ = nullptr;            ///< the draft row's indexer query (idx_q_heads * idx_key_dim), normed and rotated
+    float *iscores_ = nullptr;         ///< the draft row's block scores (max_blocks_)
+    int32_t *sel_ = nullptr;           ///< the draft row's selected cells, ascending (cap_ ids)
+    // the indexer tail's snapshots (verify.cpp's tail_snap_ pattern): row m is the tail after cell idx_end_ + m, written by
+    // the round's graph (m = 0: its window's last cell; m = j: chain step j's cell). The next round restores row m = p - 1 -
+    // idx_end_ before its first append, so the frontier block's pooled key is the accepted sequence's.
+    float* idx_snap_ = nullptr;        ///< (max_t + 1) tails, idx_block - 1 rows of idx_dim each
+    int64_t idx_end_ = 0;              ///< the last round's window end cell
+    bool idx_round_ = false;           ///< a round ran since the last prefill: the snapshots above are its
+    bool tail_snapshot(int m, cudaStream_t cs);
+    bool tail_for_round(int64_t p, int T, cudaStream_t cs, std::string& err);
 
     // ---- STRATA_MTP_SLOTS=<n> (opt-in): only n of the 512 drafter experts are on the GPU, in slots 0..n-1.  A pick whose
     // expert is resident uses its slot; a miss takes a stand-in (mtp_slot_remap, native_router.cu).  A rank 0-1 miss is

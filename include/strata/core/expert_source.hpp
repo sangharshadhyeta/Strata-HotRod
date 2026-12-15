@@ -39,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -313,6 +314,28 @@ inline std::atomic<long long> la_tail_read_queued{0}, la_tail_read_held{0}, la_t
 /// them, route_landed_kept_take).  la_sr_queued counts the guesses read since the request's stats line took it.
 bool standin_read_on();
 inline std::atomic<long long> la_sr_queued{0};
+/// the landed marks not written because the expert's index is past the router's landed table (route_landed_size); counted since the stats line took it
+inline std::atomic<long long> la_sr_bounds_skips{0};
+/// STRATA_LA_NEED: the look-ahead dists (bit = route_pred_slot) that this window's readers consume.  Set before each window's launch by
+/// expert_pred_need_bits; the readers skip a dist whose bit is 0, and the GPU node computes only those dists.  All bits (the default): as before.
+void expert_pred_need_store(uint32_t bits);
+uint32_t expert_pred_need_load();
+/// The bits for the window that is about to launch, from the readers' own state (the dispatch's tables and the confident rule's cells).
+struct ExpertDispatch;
+uint32_t expert_pred_need_bits(const ExpertDispatch& d);
+/// STRATA_LA_NEED reasons, one bit each (the value is the bit's index): which reader asked for a slot in the last decision.
+enum PredNeedReason : int {
+    kNeedRing = 0,         ///< the ring feeds the slot's targets (dists 1 and 2)
+    kNeedWarmUngated,      ///< the warm reads the slot with no confident rule (every candidate is read)
+    kNeedWarmCell,         ///< the confident rule has an open cell in the slot
+    kNeedStandin,          ///< the stand-in-rank read is on with an idle I/O worker: its candidates come from the closed cells
+    kNeedLearner,          ///< (verifier) a learning graph computes the slot's GEMV for the learner's forward
+    kNeedUnset,            ///< (verifier) no dispatch is wired: every slot is on by default
+    kNeedReasons
+};
+inline constexpr int kPredNeedSlots = 3;   ///< the look-ahead's dist slots (route_pred_slot: 1, 2, 4); route_pred_select's kRoutePredDists
+/// the reason bits of the slot's last decision (1 << PredNeedReason)
+uint32_t expert_pred_why_load(int slot);
 /// SPEC-adaptive-la change 3: the decode read-ahead dispatch's host time (steady clock, ns, summed; the request's stats line takes it),
 /// the decode windows it ran in, the guesses it considered and queued, and (STRATA_TAIL_ADAPT=1) the windows the tail was restricted
 inline std::atomic<long long> la_ra_ns{0}, la_ra_windows{0}, la_ra_considered{0}, la_ra_queued{0}, la_tail_restrict_windows{0};
@@ -401,12 +424,12 @@ private:
     static constexpr int kVoteN = 16;
 };
 
-/// STRATA_LA_MODEL's file (tools/predictor/export_la_model.py, "LAM1") read into host memory for RouterLookahead::set_model:
-/// `w[l]` empty where the file has no predictor for layer l (layer 0 never has one).  False, with the reason in `msg`, for a file
-/// of another model (layers, 512 experts, hidden size) or one cut short.  The GPU look-ahead loads the same file on the device
-/// (kernels::route_pred_model_load).
-bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std::vector<std::vector<uint16_t>>& w,
-                        std::vector<std::vector<float>>& b, std::string& msg);
+/// STRATA_LA_MODEL's file (tools/predictor/export_la_model.py: "LAM1", or "LAM2" with top-k and the model identity) read into host
+/// memory for RouterLookahead::set_model: `w[l]` empty where the file has no predictor for layer l (layer 0 never has one).  False,
+/// with the reason in `msg`, for a file of another model or shape (layers, experts, top-k, hidden size; identity for LAM2) or one
+/// cut short.  The same rules as the GPU look-ahead's load of the same file (kernels::route_pred_model_load).
+bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, int64_t n_expert, int64_t k, uint64_t model_fp,
+                        std::vector<std::vector<uint16_t>>& w, std::vector<std::vector<float>>& b, std::string& msg);
 
 /// Plan v0.3 P6: what the GPU computes in a verify window's layer, written by the pool (mapped host memory) right
 /// after the ring and published before the CPU starts its own share.  Groups of entries that share a blob; the
@@ -537,6 +560,7 @@ struct ExpertDispatch {
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
+    int64_t n_embd = strata::kernels::cpu::H;   ///< the model's residual width (the hit path's activation; set by the driver)
     int64_t n_layers = 0;          ///< the model's layers (the GPU look-ahead's table bound; set by the driver)
 
     /// Counters, for the driver to report rather than for control flow.
@@ -649,9 +673,10 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: the verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of
     /// each layer's distinct missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
-    /// STRATA_RING_GPU: the GPU look-ahead's table ([n_layers][2][8][10] ids, route_pred_host); when set the pool feeds the ring from it at
+    /// STRATA_RING_GPU: the GPU look-ahead's table ([n_layers][dists][8][gpu_pred_k] ids, route_pred_host); when set the pool feeds the ring from it at
     /// every layer's dispatch and the CPU look-ahead thread is not used.  `gpu_pred_ranks`: the ranks (per token) it feeds (STRATA_RING_RANKS).
     const int32_t* gpu_pred = nullptr;
+    int gpu_pred_k = 0;   ///< the table's picks per token (the model's top-k, route_pred_k): the row stride of gpu_pred; 0 with no table
     bool gpu_pred_warm = false;   ///< STRATA_LOOKAHEAD_GPU: the GPU look-ahead's picks are warmed on the file tier (no ring), the CPU look-ahead thread is not used in decode
     bool gpu_pred_d4 = false;     ///< STRATA_LA_LEARN: the table's dist-4 slot is warmed too (after dists 1 and 2 of the same dispatch)
     int gpu_pred_ranks = 2;
@@ -714,6 +739,20 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// Plan v0.3 P6: the pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
 /// resident experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
+/// The model's top-k: the routed experts each token uses, so its ranks are 0..k-1 (Qwen3.8 10, Qwen4-35B-A3B 8).  Set once at load, after
+/// the geometry is read (generate.cpp); 0 until then, and with 0 no rank bound applies.
+void set_model_top_k(int k);
+int model_top_k();
+/// The last rank the model has (k-1), or `fallback` when the top-k is not known yet.
+int model_last_rank(int fallback);
+/// A rank brought into the model's ranks: r past the last rank (k-1) becomes k-1 (k = 10: r <= 9 is unchanged).
+int clamp_rank(int r);
+/// A user's rank range "lo-hi" (`named_by` = the env name it came from, or nullptr for a default): lo and hi past the last rank are clamped
+/// to it, and a clamp the user named is noted on stderr once (e.g. "ranks 3-9 on a top-8 model: 3-7").  Never refused.
+void clamp_rank_range(int& lo, int& hi, const char* named_by);
+/// A single rank threshold ("skip from rank R on"): R when 1 <= R < k, else 0 (off).  A threshold at k or past names no rank, so it is off
+/// rather than moved to the last rank (which would skip a rank the user did not ask for).  k unknown: any R >= 1.
+int rank_threshold(int r);
 /// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0 until the serve start-up sets the default.
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
@@ -741,10 +780,18 @@ bool layer_sens_load(const char* path, int n_layers, std::string& err);
 // Safe to call again while decoding: the table is atomic per layer, so a table refreshed on disk (tools/layer_table.py) takes effect at the next window.
 /// The multiplier of STRATA_TAIL_WEIGHT for `layer` (1 when no sensitivity file was loaded).
 float tail_weight_layer_mult(int64_t layer);
+/// The active model's shape (n_embd, expert n_ff, n_expert, n_layers).  Every size of a low-rank copy comes from it.  A legacy LRC1 file is
+/// read only for 2560 x 640; an LRC2 file only for its own shape and identity (lowrank_set_model).  Anything else is said once and not read.
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_layers);
+/// The model identity (session_model_fingerprint): the value an LRC2 file must carry.  Set before decode, with lowrank_set_shape.
+void lowrank_set_model(uint64_t fp);
+/// The model's routed experts per layer: the LSK1 skip-count file (layer-skips.bin) gets this many columns (the tables hold at most 512).
+void layer_skip_set_experts(int n_expert);
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout);   ///< opt-in STRATA_LOWRANK=1: a skipped pick's output from its low-rank copy (false: none, the row stays zero)
 float layer_budget_shape(int64_t layer);   ///< per-layer stand-in budget multiplier from the measured cost of a drop in each settled layer (the weight shape where not settled)
 void slot_share_apply(float* usage, const float* before, int n_layers, int n_expert);   ///< STRATA_SLOT_SHARE=1: scale a swap round's newly drained usage per layer by its share of non-skippable misses (ratios)
 bool slot_share_on();
+bool lookahead_promote_vram_on();   ///< STRATA_LOOKAHEAD_PROMOTE_VRAM=1 (default off): the look-ahead's confident predictions in the RAM tier are claims in the VRAM swap round
 bool cross_swap_on();   ///< STRATA_CROSS_SWAP (on by default, =0 off): the adaptive tier may move a slot between layers (see generate.cpp)
 int slot_share_factors(int n_layers, float* f);
 void layout_weights_init(const std::string& path, int n_layers, std::vector<float>& w);   ///< the saved per-layer layout weights (ratios, mean 1; ones when none); remembers them as the ones this layout uses
@@ -781,15 +828,17 @@ inline int64_t& latent_visit_current() {
 void router_trace_tokens(const int32_t* tokens, int64_t n_tok);
 /// The live layer capture (see expert_source.cpp): `dir` holds the small segment files tools/layer_table.py consumes; every `every`-th decode window is written.  Not configured: off.
 void layer_capture_configure(const std::string& dir, uint32_t every);
-void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k);
+/// n_embd: the model's residual width (the router input is n_embd floats per token); the default is the Qwen3.8 value.
+void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                         int64_t n_embd = strata::kernels::cpu::H);
 /// STRATA_ROUTER_TRACE_PREFILL=1 (with STRATA_ROUTER_TRACE): the prompt's routing in the same file (format RTR2, see expert_source.cpp).
 /// router_trace_prefill_on() is false otherwise and the other calls are no-ops.  router_trace_request starts a request (its prefill records carry its number).
-/// router_trace_prefill writes one MoE layer's sampled prompt tokens: pos and tok (n_tok each), x_bf16 (n_tok x 2560 bf16, the router input), ids (n_tok x k).
+/// router_trace_prefill writes one MoE layer's sampled prompt tokens: pos and tok (n_tok each), x_bf16 (n_tok x n_embd bf16, the router input), ids (n_tok x k).
 bool router_trace_prefill_on();
 int64_t router_trace_prefill_every();
 void router_trace_request(int64_t n_prompt);
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
-                          int64_t k);
+                          int64_t k, int64_t n_embd = strata::kernels::cpu::H);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
@@ -1235,13 +1284,39 @@ public:
     void la_conf_note(int64_t layer, int64_t expert, int cell);
     void la_conf_resolve(int64_t layer, const int32_t* ids, int64_t n);
     bool la_conf_open(int cell);
+    /// STRATA_LA_NEED: la_conf_open's answer without its counters (the window's decision asks; the reads still call la_conf_open).
+    bool la_conf_would_open(int cell);
     /// One line of the rule's state: per (distance, rank) cell, the measured use rate, its sample count and whether it reads ahead.
     std::string la_conf_state() const;
     uint64_t la_conf_gated() const { return la_conf_gated_.load(std::memory_order_relaxed); }
     /// The measured use rate of a la_conf cell (used / resolved candidates; 0 until one resolved, or the rule is off).
     double la_conf_rate(int cell) const;
+    /// STRATA_LOOKAHEAD_PROMOTE_VRAM (opt-in, see lookahead_promote_vram_on): the look-ahead's claim on a candidate for the VRAM swap round.
+    /// la_claim_note keeps the (distance, rank) cell of the last guess made for (layer, expert) (the guess was not in VRAM; la_conf_note tags it).
+    /// la_vram_claim: the claim of one candidate in the RAM tier, in usage units (p / (1 - decay): the steady usage of an expert used with
+    /// probability p), 0 when there is none.  p is the cell's measured use rate; the claim pays when p * D >= (1 - p) * C.  D is the decode cost
+    /// of a missed expert that the RAM tier serves: cpu_us, the measured host compute per CPU-computed expert (us, the caller's; 0 until
+    /// measured), else the measured demand stall per demanded blob (us).  C is the measured copy time per expert (us, the caller's).  `why` says what decided it.
+    /// standin_floor: the first rank the stand-ins replace (route_cfg_floor; -1 when they are off).  A guess at such a rank is served by a stand-in,
+    /// so its expert is never computed from VRAM and gets no claim (standin_rank).
+    enum class VramClaim : uint8_t { none, claimed, not_in_ram, not_paid, unmeasured, standin_rank };
+    static constexpr int kVramClaimKinds = static_cast<int>(VramClaim::standin_rank) + 1;   ///< the outcomes above, for per-outcome counters
+    void la_claim_note(int64_t layer, int64_t expert, int cell);
+    float la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, int standin_floor, VramClaim* why) const;
+    /// Forgets every claim (the swap round has read them).
+    void la_claim_clear();
+    /// STRATA_LOOKAHEAD_PROMOTE_VRAM: a promoted expert (a look-ahead swap's incoming expert) is a hit when the pool computes it from VRAM in its
+    /// window: from the swap round that copied it until the next swap round (la_vram_close) or its eviction (la_vram_evicted).  la_vram_hit runs
+    /// at each VRAM hit (a no-op when the switch is off); la_vram_mark opens a window at a claim-driven swap; la_vram_evicted counts a promotion
+    /// evicted with no hit in its window; la_vram_close ends every open window without counting.
+    void la_vram_hit(int64_t layer, int64_t expert) { if (la_vram_flag_ != nullptr) la_vram_hit_(layer, expert); }
+    void la_vram_mark(int64_t layer, int64_t expert);
+    void la_vram_evicted(int64_t layer, int64_t expert);
+    void la_vram_close();
+    int64_t la_vram_hits() const { return la_vram_hits_.load(std::memory_order_relaxed); }
+    int64_t la_vram_unused() const { return la_vram_unused_.load(std::memory_order_relaxed); }
     /// STRATA_LA_STANDIN_READ (la_sr_*): a stand-in-rank guess queued from spare capacity is tagged for its (layer, expert) until that layer
-    /// resolves; la_sr_resolve(layer) releases the tags and their landed marks; la_sr_landed (the I/O worker, when the read ends) marks the router's table.
+    /// resolves; la_sr_resolve (the layer's routed ids and its residency row) counts each tag used (routed and resident) or wasted.
     bool la_sr_tagged(int64_t layer, int64_t expert) const;
     void la_sr_mark(int64_t layer, int64_t expert);
     /// The layer's dispatch: its tags are cleared and their landed marks released (the router has read them).
@@ -1429,6 +1504,10 @@ private:
     std::atomic<uint64_t> la_conf_ra_us_{0}, la_conf_ra_n_{0};                   ///< read-ahead reads: wall time (us) and count
     std::atomic<uint64_t> la_conf_crit_us_{0}, la_conf_dem_n_{0};                ///< the "decode waited" time (us) and the demand blobs it covered (one per staged_blob wait, the read count of a prefetch wait)
     std::atomic<uint64_t> la_conf_gated_{0};                                     ///< guesses not read ahead by the rule
+    std::unique_ptr<std::atomic<uint8_t>[]> la_claim_cell_;                      ///< STRATA_LOOKAHEAD_PROMOTE_VRAM: per (layer, expert), cell + 1 of its last guess (0: none); allocated only when on
+    std::unique_ptr<std::atomic<uint8_t>[]> la_vram_flag_;                       ///< STRATA_LOOKAHEAD_PROMOTE_VRAM: per (layer, expert), 1 while a promotion's window is open and no VRAM hit has come in it
+    std::atomic<int64_t> la_vram_hits_{0}, la_vram_unused_{0};                   ///< promotions with a VRAM hit in their window; promotions evicted with none
+    void la_vram_hit_(int64_t layer, int64_t expert);
     // STRATA_LA_STANDIN_READ (la_sr_*): allocated at the first mark (nothing when the rule queues nothing)
     std::once_flag la_sr_once_;
     std::unique_ptr<std::atomic<uint8_t>[]> la_sr_tag_;                          ///< per (layer, expert): 1 = queued from spare capacity, not resolved yet

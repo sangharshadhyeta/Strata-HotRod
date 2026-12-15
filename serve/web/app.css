@@ -114,6 +114,20 @@ main { flex: 1; min-height: 0; display: flex; }
 .ctx-gauge__pct { font-weight: var(--st-fw-black); font-size: var(--st-fs-xl); line-height: 1.1; font-variant-numeric: tabular-nums; }
 .bar-row { display: flex; justify-content: space-between; font-size: var(--st-fs-sm); font-weight: var(--st-fw-medium);
            margin-top: var(--st-s-2); font-variant-numeric: tabular-nums; }
+/* the VRAM card's stacked bar: expert cache | weights, KV, buffers | free (the track), and its legend */
+.vram-stack { display: flex; height: 10px; margin-top: var(--st-s-2); border-radius: var(--st-r-pill); overflow: hidden;
+              background: var(--st-surface-2); border: 1px solid var(--st-line-soft); }
+.vram-stack[hidden], .vram-legend[hidden] { display: none; }
+.vram-stack__seg { flex: none; height: 100%; min-width: 0; transition: width var(--st-dur) var(--st-ease); }
+.vram-stack__seg--cache { background: var(--st-accent); }
+.vram-stack__seg--rest { background: var(--st-info); }
+.vram-legend { display: flex; flex-wrap: wrap; gap: var(--st-s-1) var(--st-s-3); margin-top: var(--st-s-1);
+               font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+.vram-legend > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.vram-legend b { font-weight: var(--st-fw-medium); color: var(--st-ink-soft); }
+.vram-key { display: inline-block; width: 9px; height: 9px; border-radius: 2px; background: var(--st-accent); }
+.vram-key--rest { background: var(--st-info); }
+.vram-key--free { background: var(--st-surface-2); border: 1px solid var(--st-line); }
 .req-card { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
 .table-wrap { overflow-x: auto; }
 /* Recent requests: keep headings, values and status badges on one line. */

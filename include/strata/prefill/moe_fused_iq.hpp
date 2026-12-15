@@ -29,6 +29,16 @@ struct NativeGeom {
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
 
+/// The expert shape the native kernels run: n_embd 2560 / n_ff 640 (Qwen3.8, every build) or 2048 / 512 (Qwen4: CUDA, with
+/// STRATA_PF_FUSED_Q4=1, for its K-quant formats).  Set once at start-up, before any layer is planned: false for another
+/// shape, and native_supported() then answers false, so every layer keeps MMQ or the FP16 path (experts_native exits on a row
+/// of another width, which a request must never reach).  Returns whether the shape is one the kernels run.
+bool native_set_shape(int64_t n_embd, int64_t n_ff);
+
+/// The shape set by native_set_shape is Qwen4's (the native kernels run it for its K-quant layers, which then take the fused
+/// path ahead of MMQ: prefill's plan).
+bool native_q4_shape();
+
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
 

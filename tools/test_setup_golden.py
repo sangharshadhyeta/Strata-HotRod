@@ -47,6 +47,7 @@ class FakeGGUF:
     def __init__(self, path):
         names = ["per_layer_token_embd.weight"] if "00002-of" in str(path) else ["blk.0.ffn_up_exps.weight"]
         self.tensors = [types.SimpleNamespace(name=n) for n in names]
+        self.metadata = {"qwen4exp.block_count": 48, "qwen4exp.expert_count": 512, "qwen4exp.expert_used_count": 10}
 
 
 def normalize(v, t: Path):

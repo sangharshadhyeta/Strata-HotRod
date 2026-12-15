@@ -72,6 +72,7 @@ void make_ye(World& w, const std::vector<float>& x, const std::vector<float>& ys
 
 Config cfg(int max_pairs = 64, int max_fitted = 512) {
     Config c;
+    c.experts = 512;
     c.ladder = false;   // these tests cover the pair level alone (subfit_ladder_test covers the ladder)
     c.n = N;
     c.rank = R;

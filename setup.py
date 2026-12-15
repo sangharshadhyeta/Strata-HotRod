@@ -1937,19 +1937,18 @@ def flash_vision_encoder(asked: str, gpu: dict) -> str:
     return asked
 
 
-UMA_EXPERTS = 24576            # the Flash-Next model's experts (48 layers x 512): the most an expert cache can hold
-
-
-def uma_expert_cache(model, ram, budget_gib, kv_ram_gb=0.0):
+def uma_expert_cache(model, ram, budget_gib, kv_ram_gb=0.0, total_experts=0):
     """#1715: on a unified-memory APU (Strix Halo) the GPU's expert cache and the RAM budget of experts are both RAM.
     `--expert-cache auto` sizes the cache from the memory the OS can give back at start, which counts all the RAM the
     budget has not taken yet: a 128 GB box with a 55 GiB budget and the desktop open was killed by the OOM killer.  So
     there setup writes a number, not `auto`: the RAM less UNSLOTH_RAM_LEFT_GB less the budget (and a KV cache streamed
     to RAM), in slots (an expert is priced at 1.1x the average one: the Q8_0 downs are bigger).  None when no room is left
     (the config keeps `auto`).  A recommendation: the number is in the config's args, and --expert-cache N there sets it."""
-    slot_gib = MODELS[model]["arena_gb"] * 1e9 / UMA_EXPERTS * 1.1 / 2**30
+    if total_experts <= 0:                             # the model's layers x experts, from its metadata (model_shape)
+        return None
+    slot_gib = MODELS[model]["arena_gb"] * 1e9 / total_experts * 1.1 / 2**30
     room = ram - UNSLOTH_RAM_LEFT_GB - budget_gib - math.ceil(kv_ram_gb)
-    slots = min(UMA_EXPERTS, int(room / slot_gib))
+    slots = min(total_experts, int(room / slot_gib))
     return slots if slots >= 256 else None
 
 
@@ -1997,10 +1996,27 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+def patch_llama_cpp(llama: Path) -> None:
+    """Our one change to the pinned llama.cpp (13 Dec): Qwen4-35B-A3B's GGUF declares the pre-tokenizer "qwen4"; its
+    vocabulary (248,320 tokens) and merges (247,587) are identical to Qwen3.5/3.8's "qwen35", so the vision encoder's
+    vocabulary load maps it to the same pre-tokenizer.  Idempotent: a source that already names "qwen4" is left alone."""
+    f = llama / "src" / "llama-vocab.cpp"
+    try:
+        src = f.read_text(encoding="utf-8")
+    except OSError:
+        return
+    old = 'tokenizer_pre == "qwen35") {'
+    if '"qwen4"' in src or old not in src:
+        return
+    f.write_text(src.replace(old, 'tokenizer_pre == "qwen35" ||\n                    tokenizer_pre == "qwen4") {', 1),
+                 encoding="utf-8")
+
+
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = ROOT / "third_party" / "llama.cpp"
     if (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir():
+        patch_llama_cpp(llama)
         return llama
     z = ROOT / "third_party" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
     download(LLAMA_CPP_ZIP, z, "llama.cpp source")
@@ -2035,6 +2051,7 @@ def get_llama_cpp():
     shutil.rmtree(tmp, ignore_errors=True)
     z.unlink(missing_ok=True)
     z.with_name(z.name + ".done").unlink(missing_ok=True)
+    patch_llama_cpp(llama)
     return llama
 
 
@@ -2359,37 +2376,75 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
     return env
 
 
-# Hot Rod: the learned expert profile keeps all its history (a half-life so long that nothing fades) and starts it from the
-# profile already there, counted as 20,000 tokens.  28 Nov 2026, Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 3060, two alternated
-# rounds: +9% decode returning to the same work after a restart, +12% on unrelated topics, six checked answers all right.
-# A value the person changed stays through a setup run (carry_over); STRATA_PROFILE_HALFLIFE=0 gives the old profile rule.
-# STRATA_PROFILE_RECORD=served counts the experts computed.  "wanted" (the router's own picks, before stand-ins) stays
-# available: same test bed +0.6-2.7% decode, within the run-to-run spread, and one of six checked answers looped with it
-# (one sample, not repeated), so it is not the default.
+def model_shape(metadata: dict) -> dict:
+    """The model's shape from its GGUF metadata, read by key suffix (the keys carry the architecture's name, which differs
+    by file): layers, routed experts per layer, the top-k the router picks, and their product (the experts one cache can
+    hold).  Zeros where the file does not say."""
+    def pick(suffix: str) -> int:
+        for key, val in metadata.items():
+            if key.endswith(suffix) and isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        return 0
+    layers, experts, top_k = pick(".block_count"), pick(".expert_count"), pick(".expert_used_count")
+    return {"layers": layers, "experts": experts, "top_k": top_k, "total_experts": layers * experts}
+
+
+def model_mmproj(gguf: Path) -> Path | None:
+    """The model's own image encoder: an mmproj*.gguf in the vision folder beside its GGUF's folder or one level up
+    (<models>/<model>/vision/ next to <model>/UD-Q4_K_XL/), None when there is none."""
+    gguf = Path(gguf)
+    for folder in (gguf.parent / "vision", gguf.parent.parent / "vision"):
+        found = sorted(folder.glob("mmproj*.gguf")) if folder.is_dir() else []
+        if found:
+            return found[0]
+    return None
+
+
+# The serving settings every install writes (one block for every model; the values that depend on the shape are computed
+# from model_shape).  Hot Rod (28 Nov - 13 Dec): the learned expert profile keeps all its history (a half-life so long that
+# nothing fades) and starts from the profile already there, counted as 20,000 tokens (+9% decode after a restart, measured
+# on Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 3060).  STRATA_PROFILE_RECORD=served counts the experts computed.
 PROFILE_HISTORY_SETTINGS = {"STRATA_PROFILE_HALFLIFE": "1000000000000", "STRATA_PROFILE_SEED": "20000",
                             "STRATA_PROFILE_RECORD": "served"}
+# the switches the Qwen3.8-Flash-Next config carries (measured on the RTX 3060 PC; the same settings apply to any MoE model
+# that has the shape, so a second model is not left on the old defaults).  Values the engine reads at start.
+SHARED_SETTINGS = {
+    "STRATA_PREFILL_STREAM_MIN": "1000000", "STRATA_PIN_SEGS": "1", "STRATA_PCIE_BALANCE": "1", "STRATA_MASK": "learn",
+    "STRATA_STANDIN_LEARN": "1", "STRATA_STANDIN_BALANCE": "1", "STRATA_LA_EXACT_W": "4", "STRATA_RAM_TRACE": "0",
+    "STRATA_FRAGILE_CTRL_EVERY": "1024", "STRATA_SUBFIT_APPLY": "flip", "STRATA_FRAGILE_RECHECK": "0",
+    "STRATA_ROUTE_RESIDENT": "1e30", "STRATA_ROUTE_RESIDENT_EDGE": "1", "STRATA_SWAP2_MAX": "2", "STRATA_SWAP2_GAP": "1",
+    "STRATA_KV_GROW_INIT": "4096",
+    "STRATA_LA_LEARN": "1",   # 21 Nov: the learner trains on this PC (no downloaded state); the calibration may turn it off
+}
+# the stand-in ranks: from the rank after the first three (exact) up to the model's last rank (3-9 on top-10, 3-7 on top-8)
+STANDIN_FIRST_RANK = 3
+# the shared args of the pack path: the adaptive cache's cadence and the elastic K/V (--kv-grow is the engine's default too)
+SHARED_ARGS = [("--adapt-every", "1"), ("--adapt-swaps", "64"), ("--kv-grow", None), ("--spec-min-p", "0.5")]
 
 
-def profile_history_env(family: str) -> dict:
-    """The run-config "env" for the Qwen3.8-Flash-Next engine's learned profile (any of its quantizations)."""
-    return dict(PROFILE_HISTORY_SETTINGS) if family in ("qwen", "unsloth") else {}
-
-
-def hotrod_default_env(family: str, model: str, intel: bool) -> dict:
-    """Hot Rod: the run-config "env" this fork's measured setup ran with (Qwen3.8-Flash-Next IQ3_S on an RTX 3060, README):
-    stand-ins for ranks 2-9 (an unlimited margin: a pick not on the card gets the best resident expert; ranks 0-1 stay
-    exact), the quality-swap counting of the experts stand-ins replaced (SWAP2), and the elastic K/V starting at 4096
-    tokens.  Written for the IQ3_S config on NVIDIA and AMD (measured on NVIDIA only); an Intel card's config and any
-    other model's is left as upstream writes it."""
-    if family != "qwen" or model != "IQ3_S" or intel:
+def shared_serving_env(shape: dict, intel: bool = False) -> dict:
+    """The run-config "env" every install writes for a model of this shape (Intel cards left as upstream writes them:
+    the settings were measured on NVIDIA and AMD only).  A model whose metadata gives no top-k of at least 4 gets none of
+    the shape-dependent rank window, so it is not guessed at; the other switches are the same for every model."""
+    if intel:
         return {}
-    # 20 Oct night: the rank 0-1 stand-in rule (STRATA_ROUTE_RAM_FLOOR) is not written: r01any leaked <|im_start|>user at 94K
-    # tokens, and with rank 1 only a pi harness session gave broken answers on a cold card.  Ranks 0-1 stay exact.  Its keys stay
-    # in SETUP_ENV so a setup run again removes them from an older config.  21 Oct (user): rank 2 takes a stand-in only within
-    # 1 logit (the edge rank below 3-9, the mechanism SPEC E1 used for rank 1); ranks 3-9 take any stand-in
-    return {"STRATA_ROUTE_RESIDENT": "1e30", "STRATA_ROUTE_RESIDENT_RANKS": "3-9", "STRATA_ROUTE_RESIDENT_EDGE": "1",
-            "STRATA_SWAP2_MAX": "2", "STRATA_SWAP2_GAP": "1", "STRATA_KV_GROW_INIT": "4096",
-            "STRATA_LA_LEARN": "1"}   # 21 Nov: the learner trains on this PC (no downloaded state); the calibration may turn it off
+    env = {**PROFILE_HISTORY_SETTINGS, **SHARED_SETTINGS}
+    top_k = int(shape.get("top_k") or 0)
+    if top_k > STANDIN_FIRST_RANK:
+        env["STRATA_ROUTE_RESIDENT_RANKS"] = f"{STANDIN_FIRST_RANK}-{top_k - 1}"
+    return env
+
+
+def shared_serving_args(args: list) -> list:
+    """The pack path's shared args added to `args` (changed in place and returned): the adaptive cadence, the elastic K/V,
+    the speculative floor and the prompt chunk cap of auto.  --vram-reserve-mib is not one of them: it is written only when
+    the person gives it (#493)."""
+    for flag, value in SHARED_ARGS:
+        if flag not in args:                           # a value the person or the model's flow set stays
+            args.extend([flag] if value is None else [flag, value])
+    if "--prefill" in args and args[args.index("--prefill") + 1] == "auto":
+        args[args.index("--prefill") + 1] = "auto:16384"   # every chunk streams the experts again: 16K chunks (19 Oct)
+    return args
 
 
 # --expert-predictor on (opt-in, off by default; NOT measured on the engine yet): the published per-layer linear expert
@@ -2402,6 +2457,30 @@ LA_MODEL_REPO, LA_MODEL_REV = "aswinkumar99/qwen3.8-flash-next-expert-traces", "
 LA_MODEL_TAR = "compact/heads/197/197_models_d48_linear.tar"
 LA_MODEL_SHA = "92d8a164c134950154939715443648d1cbef9efcfa074f2af5b644241d3046d2"
 LA_MODEL_FAMILIES = ("qwen", "unsloth", "nvfp4")
+# the model the published file describes (a LAM1 file: 48 layers, 512 experts, top-10, hidden 2560); a file of another shape is left off
+LA_MODEL_SHAPE = {"layers": 48, "experts": 512, "top_k": 10, "hidden": 2560}
+LAM1_TOP_K = 10      # a LAM1 header has no top-k: the engine reads it as the 512 x 10 model's only (expert_source.cpp load_la_model_host)
+
+
+def la_model_fits(path: Path, shape: dict) -> str:
+    """'' when `path` is a LAM1 or LAM2 file of this shape (layers, experts, top-k, hidden); else why not.  A LAM2 file's identity is
+    checked by the engine when it loads the file (setup does not know the model's identity); a file of another identity stays a router."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(28)
+    except OSError as e:
+        return f"cannot read it ({e})"
+    if head[:4] not in (b"LAM1", b"LAM2"):
+        return "not an LAM1 or LAM2 file"
+    lam2 = head[:4] == b"LAM2"
+    if len(head) < (28 if lam2 else 16):
+        return "the file is cut short"
+    layers, experts, hidden = struct.unpack_from("<3I", head, 4)
+    top_k = struct.unpack_from("<I", head, 16)[0] if lam2 else LAM1_TOP_K
+    got = {"layers": layers, "experts": experts, "top_k": top_k, "hidden": hidden}
+    if got == shape:
+        return ""
+    return f"a {'LAM2' if lam2 else 'LAM1'} file of {experts} experts, top-{top_k}, {layers} layers, hidden {hidden}"
 
 
 def expert_predictor_choice(flag: str | None, cfg_path: Path) -> str:
@@ -4687,7 +4766,7 @@ SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "log", 
 SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_ROCBLAS_TUNING", "STRATA_RESIDENT_PIN", "STRATA_NO_ARENA_THP", "STRATA_MMQ_KQ", "STRATA_HC_Q8",
                        "STRATA_ROUTE_TAIL_SKIP", "STRATA_ROUTE_RESIDENT", "STRATA_ROUTE_RESIDENT_RANKS", "STRATA_SWAP2_MAX",
                        "STRATA_SWAP2_GAP", "STRATA_KV_GROW_INIT", "STRATA_ROUTE_RESIDENT_EDGE", "STRATA_ROUTE_RAM_FLOOR",
-                       "STRATA_ROUTE_RAM_FLOOR_ANYTIER", "STRATA_ROUTE_RAM_FLOOR_RANK0", "STRATA_LA_MODEL", "STRATA_LA_LEARN"}) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
+                       "STRATA_ROUTE_RAM_FLOOR_ANYTIER", "STRATA_ROUTE_RAM_FLOOR_RANK0", "STRATA_LA_MODEL", "STRATA_LA_LEARN"}) | frozenset(SHARED_SETTINGS) | frozenset(PROFILE_HISTORY_SETTINGS) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
 # 0.1.44 added these three, written for Unsloth's files only (unsloth_default_env).  In any other model's config they are the
 # user's own (STRATA_ROUTE_TAIL_SKIP=0 to turn the tail skip off, STRATA_MMQ_KQ=1 ...): a setup run again keeps them there
 # (0.1.44 dropped them with the rest of SETUP_ENV).
@@ -6952,12 +7031,20 @@ def main() -> int:
     mmproj = Path(a.models_dir) / fam.get("mmproj", MMPROJ)
     if not mmproj.exists():                            # an earlier install's copy (the same file for every family)
         mmproj = find_in(roots, f"models/{fam['mmproj']}") or mmproj
+    own_mm = model_mmproj(shards[0])                   # the model's own encoder beside its GGUF (vision/mmproj*.gguf)
+    if own_mm is not None:
+        mmproj = own_mm
+        if vision == "none" and MODELS[model].get("vision", fam.get("vision")) is not False and (eng / VEXE).exists():
+            vision = "cpu"                             # the same on-demand CPU encoder as the other installs (elastic)
+            ok(f"images: on (the CPU encoder, elastic: {own_mm})")
     if vision != "none":
-        if not mmproj.exists() and a.gguf_dir and (Path(a.gguf_dir) / fam["mmproj"]).exists():
+        if own_mm is not None:
+            pass                                       # the model's own file, checked where it sits
+        elif not mmproj.exists() and a.gguf_dir and (Path(a.gguf_dir) / fam["mmproj"]).exists():
             mmproj = Path(a.gguf_dir) / fam["mmproj"]
         else:
             download(fam["mmproj_hf"] + fam["mmproj"], mmproj, "vision encoder")
-        if fam.get("mmproj_sha256"):                   # the NVFP4 family pins it by size and SHA-256 too
+        if fam.get("mmproj_sha256") and own_mm is None:   # the NVFP4 family pins it by size and SHA-256 too
             verify_sha256(mmproj, *fam["mmproj_sha256"],
                           own=bool(a.gguf_dir) and mmproj.parent.resolve() == Path(a.gguf_dir).resolve())
         ok(f"vision encoder: {mmproj}")
@@ -7023,6 +7110,10 @@ def main() -> int:
         la_model = Path(la_choice).expanduser().resolve()
         if not la_model.is_file():
             fail(f"the expert predictor file is missing: {la_model}")
+        why = la_model_fits(la_model, LA_MODEL_SHAPE)
+        if why:
+            warn(f"the expert predictor file is not for this model ({why}): left off")
+            la_model = None
     ok("expert predictor: " + (f"ON, {la_model} (not measured yet)" if la_model else "off"))
     # the learned look-ahead's trained state (HOTROD_PREDICTOR above): only for the model it was trained on
     fetch_hotrod_predictor(family, model)
@@ -7031,6 +7122,7 @@ def main() -> int:
     step(7, "writing the start script")
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile                   # the PLE table's shard: shard 2 (original) or 1 (Swift)
+    shape = model_shape(GGUFFile(shards[0]).metadata)  # layers, experts, top-k: the shared settings are computed from these
     if ready:   # the dense GGUF as --native and --native-dense-gguf (--native alone would look for a second shard),
         rp = ready_paths(model, models_dir)            # the FP8 n-gram table, the BF16 token embedding
         ple = rp["ple"]
@@ -7120,7 +7212,8 @@ def main() -> int:
         args += ["--resident-budget-gib", f"{budget:g}"]   # GiB kept in RAM (#498: a layer split had no budget)
         if gpu.get("uma") and "--expert-cache" in args:
             # #1715: the cache and the budget draw on the same RAM: a number that leaves the OS its room, not `auto`
-            slots = uma_expert_cache(model, ram, budget, kv_ram_gb if "--kv-resident" in args else 0.0)
+            slots = uma_expert_cache(model, ram, budget, kv_ram_gb if "--kv-resident" in args else 0.0,
+                                     shape["total_experts"])
             if slots is not None:
                 args[args.index("--expert-cache") + 1] = str(slots)
                 ok(f"expert cache: {slots} slots (not auto): this GPU shares the RAM with the {budget:g} GiB budget, "
@@ -7213,18 +7306,17 @@ def main() -> int:
         cfg["env"] = uenv
     if la_model is not None:                           # --expert-predictor
         cfg.setdefault("env", {})["STRATA_LA_MODEL"] = str(la_model)
-    # an Intel card comes through the AMD path too (sycl/setup_intel.py): its arch is its driver's name, an AMD one "gfx..."
-    if not (hip and not str(gpu.get("arch") or "").startswith("gfx")) and (penv := profile_history_env(family)):
-        cfg["env"] = {**(cfg.get("env") or {}), **penv}
-    if (henv := hotrod_default_env(family, model, hip and not str(gpu.get("arch") or "").startswith("gfx"))):
-        cfg["env"] = {**(cfg.get("env") or {}), **henv}
+    # the shared serving block (every model; the values from its shape): an Intel card comes through the AMD path too
+    # (sycl/setup_intel.py): its arch is its driver's name, an AMD one "gfx..."
+    intel_card = hip and not str(gpu.get("arch") or "").startswith("gfx")
+    if (senv := shared_serving_env(shape, intel_card)):
+        cfg["env"] = {**(cfg.get("env") or {}), **senv}
+        args = shared_serving_args(args)
+        cfg["args"] = args
         # no --pcie-frac: any --pcie-frac (0 included) turns STRATA_PCIE_BALANCE off, and the balance sets each layer's PCIe share from
         # measured costs. On the RTX 3060 PC (8 Nov, against --pcie-frac 0): 34.3 vs 31.5 tok/s at 60-120K prompts, 32.9 vs 32.2 at
         # 120-170K, fewer SSD bytes per token in every range (42 requests against 177).
-        # prompt chunks up to 16384 tokens: every chunk streams the experts again, so an 8.5k prompt read as 8192 + 362
-        # streamed them twice (19 Oct, 2 alternated pairs: 38 -> 24 s to the first word, decode +12%, half the NVMe reads)
-        if "--prefill" in args and args[args.index("--prefill") + 1] == "auto":
-            args[args.index("--prefill") + 1] = "auto:16384"
+        # (the prompt chunks of up to 16384 tokens: shared_serving_args, 19 Oct)
         # No RAM tier: the page cache is the expert tier (the engine warms it with the hot set and reads prompts O_DIRECT
         # without one since 19 Oct). Without a tier the prompt path borrows more GPU slots, so an 8.5k prompt fits one
         # chunk: 19 Oct, 2 rounds, 8.5k prompt 24.5 -> 14.8 / 14.9 s, 45k prompt and decode unchanged.

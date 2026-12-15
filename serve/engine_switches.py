@@ -35,14 +35,84 @@ ROWS = [
     # speed
     ("--prefill", "Prompt chunk", "words", "off", "How the prompt is read in chunks; auto picks the size.",
      words("auto", "auto:16384", "auto:32768")),
+    # NVIDIA sm_86 (RTX 30 series, A-series): these five are set by the engine on that card (default None: chosen by the machine)
+    ("STRATA_SM86_PERF", "sm_86 speed switches", "toggle", None,
+     "On NVIDIA sm_86 cards (RTX 30 series, A-series) the five speed switches below are on by default; a switch you set yourself "
+     "is kept. 0 turns all five off. Other cards: nothing is set.",
+     env_on_off()),
+    ("STRATA_ADAPT_LAG", "Card copies wait (windows)", "number", None,
+     "How many windows the card cache's copies get to land before a token waits for them. On sm_86 it is 2; 1 is the old wait "
+     "and turns it off.", num(1, True)),
+    ("STRATA_CPU_IQ_ALL_EXACT1", "Exact CPU expert rows", "toggle", None,
+     "A single token's expert rows on the CPU are computed bit for bit as ggml's AVX2 dot product. Needs a CPU with AVX2 and "
+     "without AVX-512. On sm_86 it is on; 0 turns it off.", env_on_off()),
+    ("STRATA_LFUSE", "Fused shared-expert launches", "toggle", None,
+     "Fewer GPU launches around the shared expert and the KV append: the gate and scale steps ride in the kernels beside them. "
+     "On sm_86 it is on; 0 turns it off.", env_on_off()),
+    ("STRATA_SIDE_MIXER", "Mixer side branches", "words", None,
+     "The attention mixer's input-only work (the GDN gate projection and the indexer's query chain) runs on side branches beside the "
+     "main work; the outputs are the same as with 0 (in line). 1 is the first branch version, 2 the second. On sm_86 it is 2.",
+     words("0", "1", "2")),
+    ("STRATA_ATTN_DAILY", "Daily decode attention", "toggle", None,
+     "Decode attention uses the Daily build's chunk kernel (two cells a step, a merge that skips empty chunks) on CUDA; its "
+     "partials are bit for bit the default kernel's. On sm_86 it is on; 0 turns it off.", env_on_off()),
+    ("STRATA_MMQ_KQ", "K-quant prompt kernels", "toggle", True,
+     "The prompt's products of K-quant experts (Q4_K, Q5_K, Q5_1, Q6_K) run through the MMQ kernels in libstrata_kq next to the "
+     "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "
+     "before. Applies only to models with K-quant experts; without the library the FP16 path is used.",
+     env_on_off()),
+    ("STRATA_PF_FUSED_Q4", "Fused K-quant prompt experts (Qwen4)", "toggle", False,
+     "Qwen4's prompt experts (Q4_K, Q5_K, Q6_K, Q5_1, Q8_0 in the fused native kernels, CUDA) run the fused kernels instead of "
+     "MMQ, for the layers they cover. Off: MMQ, as before. Not yet measured as a default.", env_on_off()),
+    ("STRATA_PF_ZERO_BORROW", "Owned prompt chunk when all experts fit", "toggle", False,
+     "When every expert of the model already sits in the card's memory, the prompt is read in one owned chunk as large as the free "
+     "memory allows, and no cache slots are lent to it, so nothing is refilled after the prompt. Off: the loan path, as before.",
+     env_on_off()),
+    ("STRATA_PF_QSA_FUSE_GATE", "Attention gate in the prompt attention", "toggle", False,
+     "On the prompt's attention layers, the output gate is applied inside the attention kernel instead of in a separate pass; the "
+     "answers are the same bits. Runs only on the int8-cache kernel on sm_80 and newer. Off: the separate pass, as before.",
+     env_on_off()),
+    ("STRATA_PF_QSA_FUSE_NR", "Norm and rotary in one pass (prompt)", "toggle", False,
+     "On the prompt's attention layers, the key, query and indexer-query norms and rotary steps run as one pass each; the "
+     "answers are the same bits. Off: the separate norm and rotary kernels, as before.",
+     env_on_off()),
+    ("STRATA_HC_UPMIX", "Fused stream up-projection (prompt)", "toggle", True,
+     "The prompt's hyper-connection up projection runs as one fused kernel (chunks of 33+ tokens), compiled for both "
+     "models' shapes. Answers exact; off: the unfused GEMM pair, as before.", env_on_off()),
+    ("STRATA_PF_HC_FOLD", "Inject projection folded into the stream norm (prompt)", "toggle", False,
+     "The prompt's hyper-connection inject projection is computed by the kernel that norms the stream rows it reads, one "
+     "pass per token, on both the layer-major and the token-major path. Sums in another order than the GEMM (rounding "
+     "level, checked with STRATA_HC_FOLD_CHECK). Off: the GEMM, as before.", env_on_off()),
+    ("STRATA_PF_FUSED_COMBINE", "MoE combine fused into the stream write (prompt)", "toggle", False,
+     "The prompt's MoE combine and the residual write with the next norm are one kernel (no combined-output round trip); "
+     "bit-exact with the separate kernels (checked with STRATA_PF_FUSED_COMBINE_CHECK). Off: the separate kernels, as before.",
+     env_on_off()),
+    ("STRATA_GR_UP75", "Multi-token stream read kernel", "toggle", True,
+     "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
+     "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
+    ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
+     "The prompt's DeltaNet (GDN) recurrence as a chunked scan, for prompts of 128 tokens and more, on any model whose value "
+     "heads are a multiple of its key heads (at most 3 per key head), e.g. Qwen3.8-Flash-Next and Qwen4-35B-A3B. 1: the scan "
+     "in FP32, the same math as the generic kernels in another order of the sums (last bits differ). 2: the same scan with "
+     "its matrix products on FP16 tensor cores (FP32 accumulate; FP16 operands, other bits). 0 (default): the generic kernels. "
+     "A model outside the rule, or a card the scan does not fit, takes the generic kernels.",
+     words("0", "1", "2")),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
      "Which of the router's ranks may be stood in for, as low-high.", {"ranks": True}),
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
+    ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", None,
+     "Replace a pick only when its router weight is below this; 0 = no weight limit (the rank rule alone). Unset: 0.099 for "
+     "every model (Qwen4: no wrong answers in 26 on a 16 GB / 8 GB PC, 5 of 26 with no limit; Qwen3.8: without it a question "
+     "looped in its thinking in two runs of two, with it the answer is right; it costs Qwen3.8 some decode speed).", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
+    ("STRATA_PREFILL_CHUNK_LEARN", "Learn prompt chunk", "toggle", None,
+     "Learns this machine's prompt chunk size from its own prompt reads and caps the auto chunk at the next start. Works on every pack "
+     "(the learned chunk is kept per model): latent packs have it on by default, other packs off; 1 turns it on, 0 turns it off.",
+     env_on_off()),
     ("STRATA_SWAP2_MAX", "Second swaps", "number", 2.0, "Extra expert swaps per layer and step; 0 turns them off.", num(0, True)),
     ("STRATA_SWAP2_GAP", "Second-swap gap", "number", 1.0, "How much better an expert must be to take a second swap.", num()),
     ("STRATA_PCIE_BALANCE", "PCIe balancing", "toggle", True, "Share the PCIe link between prompt and expert copies.",
@@ -56,6 +126,8 @@ ROWS = [
      env_on_off()),
     ("STRATA_LOOKAHEAD_PROMOTE", "Look-ahead promotion", "toggle", True,
      "Move experts the look-ahead keeps finding onto the card.", env_on_off()),
+    ("STRATA_LOOKAHEAD_PROMOTE_VRAM", "Look-ahead promotion to VRAM", "toggle", True,
+     "Let the look-ahead's confident predictions that are already in system RAM claim a card slot in the adaptive tier's swap rounds, so they are read from the card. Measured: Qwen4 on a 16 GB / 8 GB PC faster with the same answers; Qwen3.8 unchanged. Off: the rounds count only the routing, as before.", env_on_off()),
     ("STRATA_READ_AHEAD", "Read-ahead", "toggle", True, "Read from the drive before the data is asked for.", env_on_off()),
     ("STRATA_PREFILL_CHECKPOINT_ALIAS", "Loop checkpoint alias", "toggle", True,
      "With a loop adapter on one GPU, the loop's residual checkpoints share the prompt's scratch, so the prompt chunk can grow; "
@@ -101,9 +173,22 @@ ROWS = [
     ("--suffix-draft", "Repeat drafting", "number", 3.0, "Guess from text already seen; the match length, 0 turns it off.",
      num(0, True)),
     ("--mtp-hnorm", "Drafter input", "words", "pooled", "What the drafter is fed.", words("stream")),
+    ("--mtp", "MTP drafter", "text", "", "The directory with the MTP drafter files; with --draft dflash2 the MTP stays as the fallback.", {}),
+    ("--draft", "Draft source", "words", "mtp", "The drafter that guesses ahead: the MTP head (mtp, the default), or the DFlash2 block drafter (dflash2). "
+     "dflash2 needs the pack set in 'DFlash2 drafter pack' and the MTP as its fallback; with no pack it is off and the MTP drafts.",
+     words("dflash2")),
+    ("--draft-model", "DFlash2 drafter pack", "text", "", "The DF2P drafter pack for --draft dflash2 (tools/dflash2_pack.py or dflash2_gguf_to_pack.py); empty means no pack.", {}),
+    ("--draft-conf", "DFlash2 window confidence", "number", 0.0, "With --draft dflash2: the window ends where the product of the selector's probabilities falls below this (0 = --spec-min-p).",
+     num(0.0)),
+    ("--draft-cap", "DFlash2 window cap", "number", 0.0, "The widest verify window with --draft dflash2 (0 = --spec as given).", num(0, True)),
+    ("STRATA_DF2_CAUSAL", "DFlash2 causal block", "toggle", None, "The DFlash2 block's attention mask: on, each block row sees only the block rows up to its own "
+     "(the Qwen4 drafter). Off, every block row sees the whole block. Unset: the drafter pack decides (its causal line; the Qwen4 drafter is causal).",
+     env_on_off()),
+    ("STRATA_DF2_PROMPT", "DFlash2 prompt context", "toggle", True, "With --draft dflash2: the prompt's last tokens' taps (read by the prompt pass) "
+     "feed the drafter before its first draft. Off: the drafter starts cold, as before the prompt context.", env_on_off()),
     ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
     # learning
-    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
+    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little: the least used by your use (none until use is measured).",
      words("0")),
     ("STRATA_STANDIN_LEARN", "Stand-in learning", "words", "0", "Learn which stand-ins are safe.", words("1", "observe")),
     ("STRATA_STANDIN_BALANCE", "Stand-in balancing", "toggle", False, "Balance how often each expert stands in.",
@@ -113,10 +198,19 @@ ROWS = [
      "Read ahead only the guesses that have been used often enough to pay.", env_on_off()),
     ("STRATA_LA_STANDIN_READ", "Stand-in read-ahead", "toggle", True,
      "Read ahead some guesses a stand-in would replace, from idle drive time, so they can be computed exactly.", env_on_off()),
+    ("STRATA_LA_TIMING", "Look-ahead cost timing", "toggle", False,
+     "Time what the GPU look-ahead and its learner cost per decode window (one line per request, and its parts: gemv per distance, learner, top-k, mask and tail).", env_on_off()),
+    ("STRATA_LA_GEMV_Q8", "Look-ahead router at 8 bits", "toggle", False,
+     "Rank the experts the look-ahead guesses with an 8-bit copy of each router (half the bytes of the bf16 rows; the copies take VRAM; speed not yet measured).", env_on_off()),
+    ("STRATA_LA_SCORE_ON_TRAIN", "Look-ahead learner on training windows", "toggle", False,
+     "Run the look-ahead learner's forward and scoring only in the windows it trains, so a window no reader needs skips the GEMV.", env_on_off()),
+    ("STRATA_LA_LEARN_NEXT", "Look-ahead learner beside the window", "words", "0",
+     "0: the learner's forward runs on the decode stream in learning windows. 1: it runs on the look-ahead's own stream (the window still "
+     "waits for it before it ends). 2: as 1, and the learner's batch runs during the next window, learning from the window before, so no "
+     "window waits for it.",
+     words("0", "1", "2")),
     ("STRATA_LA_EXACT_W", "Look-ahead exactness weight", "number", 4.0,
      "How much the look-ahead values exactly right guesses.", num()),
-    ("STRATA_LA_TIMING", "Look-ahead cost timing", "toggle", False,
-     "Time what the GPU look-ahead and its learner cost per decode window (one line per request).", env_on_off()),
     ("STRATA_LEARN_PROFILE", "Usage profile learning", "toggle", True, "Keep learning which experts you use most.",
      env_on_off()),
     ("STRATA_PROFILE_RECORD", "Usage profile counts", "words", "served", "What the usage profile counts.", words("wanted")),
@@ -240,6 +334,68 @@ ROWS = [
      num(0, True)),
     ("--prompt-cache-every", "Checkpoint spacing (tokens)", "number", 16384.0, "New prompt tokens between extra checkpoints.",
      num(1, True)),
+    # debug (diagnostic only, default off): the drafter corruption A/B on Qwen4 with --mtp
+    ("STRATA_NO_QB", "Debug: per-row attention projections", "toggle", False,
+     "Debug only. On: a verify window projects, norms and rotates its attention queries, keys and indexer queries one row at a time "
+     "again instead of all rows in one launch (STRATA_NO_QB=1). Off (default): one launch for the window.", env_on_off()),
+    ("STRATA_NO_QB_IDXK", "Debug: per-row indexer key projection", "toggle", False,
+     "Debug only. On: a verify window projects the indexer's keys one row at a time again (STRATA_NO_QB_IDXK=1). Off (default): one launch.",
+     env_on_off()),
+    ("STRATA_NO_QB_IDXQ", "Debug: per-row indexer query", "toggle", False,
+     "Debug only. On: a verify window projects, norms and rotates the indexer's queries one row at a time again (STRATA_NO_QB_IDXQ=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_Q", "Debug: per-row attention query", "toggle", False,
+     "Debug only. On: a verify window splits, norms and rotates the attention queries one row at a time again (STRATA_NO_QB_Q=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_K", "Debug: per-row key norm-rope", "toggle", False,
+     "Debug only. On: a verify window norms and rotates the attention keys one row at a time again (STRATA_NO_QB_K=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_NO_QB_GATE", "Debug: per-row attention gate", "toggle", False,
+     "Debug only. On: a verify window applies the attention output gate one row at a time again (STRATA_NO_QB_GATE=1). "
+     "Off (default): one launch.", env_on_off()),
+    ("STRATA_DBG_SUMS", "Debug: per-layer row checksums", "toggle", False,
+     "Debug only. On: after each verify window one line of 64-bit checksums per layer, stage and row is appended to the file "
+     "named by STRATA_DBG_SUMS_FILE (STRATA_DBG_SUMS=1), to find the first layer where two runs differ. Off (default): nothing is "
+     "recorded and no launch is added.", env_on_off()),
+    ("STRATA_VERIFY_HOST_SYNC", "Debug: wait before staging a window", "toggle", False,
+     "Debug only. 1: the verify engine waits for all earlier GPU work before it overwrites a window's host inputs "
+     "(STRATA_VERIFY_HOST_SYNC=1). 2: it only counts, per staging place, how often the window stream was still busy (printed "
+     "every 100 windows). Off (default): neither.", env_on_off()),
+    ("STRATA_ALWAYS_PUBLISH", "Debug: always publish expert input", "toggle", False,
+     "Debug only. On: every layer of a verify window hands its input rows to the host expert workers whatever the device's "
+     "residency table says (STRATA_ALWAYS_PUBLISH=1), so a row the host computes can never read a stale input. Off (default): "
+     "the rows are handed over only when the device sees a missing expert.", env_on_off()),
+    ("STRATA_ACCEPT_CAP", "Debug: cap accepted drafts per window", "number", None,
+     "Debug only. STRATA_ACCEPT_CAP=N: a decode window still verifies all its draft rows but keeps at most N of the drafts it "
+     "could accept, so tokens never arrive in bursts; the rows after are decided again by the next window. Unset (default): all "
+     "accepted drafts are kept.", num(0, True)),
+    ("STRATA_HOST_ZERO_HITS", "Debug: host zeroes GPU expert rows", "toggle", False,
+     "Debug only. On: in a batched verify window the host zeroes the rows of experts the GPU computes, as it does without "
+     "batching, instead of leaving that to the GPU's row copy. Off (default): the GPU's copy zeroes them.", env_on_off()),
+    ("STRATA_NO_SH_BATCH", "Debug: per-row shared expert gate", "toggle", False,
+     "Debug only. On: a verify window runs the shared expert's gate and its input conversion one row at a time, as without "
+     "batching. Off (default): one launch for the window's rows.", env_on_off()),
+    ("STRATA_NO_COMBINE_MULTI", "Debug: per-row expert combine", "toggle", False,
+     "Debug only. On: a verify window combines the experts' outputs one row at a time again instead of in one launch "
+     "(STRATA_NO_COMBINE_MULTI=1). Off (default): one launch for the window.", env_on_off()),
+    ("STRATA_NO_BATCH_ROUTER", "Debug: per-row router in verify windows", "toggle", False,
+     "Debug only. On: a verify window routes a model whose router is not 512 x 10 (Qwen4: 256 x 8) one row at a time again "
+     "(STRATA_NO_BATCH_ROUTER=1). Off (default): one projection and one top-k launch for the window's rows.", env_on_off()),
+    ("STRATA_NO_COPY_ROWS", "Debug: whole-window copy of CPU rows", "toggle", False,
+     "Debug only. On: a verify window copies the whole block of CPU-computed expert rows again instead of only the rows the CPU made "
+     "(STRATA_NO_COPY_ROWS=1). Off (default): only the CPU's rows cross PCIe.", env_on_off()),
+    ("STRATA_VEC4_K8", "Debug: K=8 generic combine", "toggle", False,
+     "Debug only. On: the K=8 expert combine uses the generic kernel again instead of the vec4 one (STRATA_VEC4_K8=0). "
+     "Off (default): the vec4 combine for K=8.", env_on_off(on="0", off="1")),
+    ("STRATA_MTP_SYNC", "Debug: drafter ordered with the trunk", "toggle", False,
+     "Debug only. On: the drafter waits for the device at each entry that touches the main model's buffers, and its window "
+     "copies finish before returning (STRATA_MTP_SYNC=1). Off (default): no extra waits.", env_on_off()),
+    ("STRATA_MTP_ISOLATE", "Debug: drafter's own window buffer", "toggle", False,
+     "Debug only. On: the drafter writes its window rows to its own buffer, not the main model's residuals (STRATA_MTP_ISOLATE=1). "
+     "Off (default): the drafter uses the main model's buffer.", env_on_off()),
+    ("STRATA_ROUTE_WEIGHT_STATS", "Debug: router weights before stand-ins", "toggle", False,
+     "Debug only. On: each request's end prints the router's own weight per rank (mean, p10, p90) and the weight of the ranks at and above "
+     "the stand-in floor, before any stand-in moves a pick (STRATA_ROUTE_WEIGHT_STATS=1). Off (default): nothing is counted.", env_on_off()),
 ]
 
 
@@ -248,9 +404,14 @@ TOPIC_STARTS = {
     "--prefill": "speed",
     "--max-context": "memory",
     "--spec": "drafting",
+    "--draft": "drafting",
+    "--draft-model": "drafting",
+    "--draft-conf": "drafting",
+    "--draft-cap": "drafting",
     "STRATA_MASK": "learning",
     "STRATA_FRAGILE_RECHECK": "quality",
     "--prompt-cache": "serving",
+    "STRATA_VEC4_K8": "debug",
 }
 
 

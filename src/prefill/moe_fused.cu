@@ -702,6 +702,13 @@ size_t group_bytes(int64_t n, int n_expert) {
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
+    // the canonical Q2_0 pack's kernels (experts(), the 2560 / 640 offsets above) are Qwen3.8's shape only: refuse the rest
+    // here, the first call of a layer's canonical path (experts() runs after it)
+    if (cols != 2560) {
+        std::fprintf(stderr, "prefill fused experts (Q2_0 canonical): n_embd %lld is not 2560 (Qwen3.8); the canonical "
+                             "pack's kernels are compiled for that shape\n", (long long) cols);
+        std::exit(1);
+    }
     const int64_t nblk = rows * (cols / 64);
     quant_act_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act");

@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/latent_share.hpp"   // latent-experts branch: the D rows and the group labels the CPU pool reads
@@ -2922,7 +2923,81 @@ void FileExpertSource::la_conf_setup(int n_dists, int n_ranks) {
     la_conf_tag_.reset(new std::atomic<uint64_t>[(size_t) n_layers_ * (size_t) n_expert_]());
     la_conf_seen_.reset(new std::atomic<uint64_t>[(size_t) cells]());
     la_conf_used_.reset(new std::atomic<uint64_t>[(size_t) cells]());
+    if (lookahead_promote_vram_on()) {
+        la_claim_cell_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+        la_vram_flag_.reset(new std::atomic<uint8_t>[(size_t) n_layers_ * (size_t) n_expert_]());
+    }
     la_conf_cells_ = cells;   // last: la_conf_ready() turns true with the arrays in place
+}
+
+bool lookahead_promote_vram_on() {
+    // default on since 13 Dec (=0 off): Qwen4 on a 16 GB / 8 GB PC decoded faster with it (2^40 35-40 -> 47-50 tok/s, cache
+    // hits ~88% -> ~94%, answers exact); Qwen3.8 on a 12 GB card the same speed and answers (few promotions, nearly all hit).
+    // It acts only when an expert sits in RAM and a swap round has a slot, so a model that fits the card pays nothing.
+    static const bool on = [] { const char* v = std::getenv("STRATA_LOOKAHEAD_PROMOTE_VRAM"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
+// STRATA_LOOKAHEAD_PROMOTE_VRAM: a guess's cell is kept per (layer, expert) (the last guess wins; the cell is the one the rule measures)
+void FileExpertSource::la_claim_note(int64_t layer, int64_t expert, int cell) {
+    if (!la_claim_cell_ || !la_conf_ready() || cell < 0 || cell >= la_conf_cells_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_claim_cell_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store((uint8_t) (cell + 1), std::memory_order_relaxed);
+}
+
+// The claim of one candidate (see the header).  Racy reads of the counters (heuristic, as the rest of the rule).
+float FileExpertSource::la_vram_claim(int64_t layer, int64_t expert, double copy_us, double cpu_us, float decay, int standin_floor, VramClaim* why) const {
+    if (why != nullptr) *why = VramClaim::none;
+    if (!la_claim_cell_ || !la_conf_ready() || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return 0.0f;
+    const int cell = (int) la_claim_cell_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].load(std::memory_order_relaxed) - 1;
+    if (cell < 0 || cell >= la_conf_cells_) return 0.0f;
+    // the cell is (distance index, rank): a rank at or past the stand-in floor is served by a stand-in, so the expert is never routed to from VRAM
+    if (standin_floor >= 0 && cell % la_conf_ranks_ >= standin_floor) { if (why != nullptr) *why = VramClaim::standin_rank; return 0.0f; }
+    if (!in_ram_tier(layer, expert)) { if (why != nullptr) *why = VramClaim::not_in_ram; return 0.0f; }
+    const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    if (s == 0 || !(copy_us > 0.0)) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+    // a used one saves its decode cost: the host compute of a RAM-tier expert when measured (the expert is in RAM, so no read stalls it), else the demand stall per blob
+    double D = cpu_us;
+    if (!(D > 0.0)) {
+        const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+        if (ran == 0 || dn == 0) { if (why != nullptr) *why = VramClaim::unmeasured; return 0.0f; }
+        D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;   // the demand stall per blob (us)
+    }
+    const double p = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed) / (double) s;   // the cell's use rate
+    if (!(p * D >= (1.0 - p) * copy_us)) { if (why != nullptr) *why = VramClaim::not_paid; return 0.0f; }
+    if (why != nullptr) *why = VramClaim::claimed;
+    const double keep = 1.0 - (double) decay;   // the usage of an expert used with probability p, at the round's decay: p / (1 - decay)
+    return keep > 0.0 ? (float) (p / keep) : 0.0f;
+}
+
+void FileExpertSource::la_claim_clear() {
+    if (!la_claim_cell_) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    for (size_t i = 0; i < n; ++i) la_claim_cell_[i].store(0, std::memory_order_relaxed);
+}
+
+// STRATA_LOOKAHEAD_PROMOTE_VRAM: the promotion's window (see the header).  The flag is per (layer, expert): one window per placement, so the first
+// VRAM hit in it counts once, and an eviction counts only a window that had no hit.
+void FileExpertSource::la_vram_hit_(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    if (la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].exchange(0, std::memory_order_relaxed) != 0)
+        la_vram_hits_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_mark(int64_t layer, int64_t expert) {
+    if (!la_vram_flag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].store(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_evicted(int64_t layer, int64_t expert) {
+    if (!la_vram_flag_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    if (la_vram_flag_[(size_t) layer * (size_t) n_expert_ + (size_t) expert].exchange(0, std::memory_order_relaxed) != 0)
+        la_vram_unused_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FileExpertSource::la_vram_close() {
+    if (!la_vram_flag_) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    for (size_t i = 0; i < n; ++i) la_vram_flag_[i].store(0, std::memory_order_relaxed);
 }
 
 void FileExpertSource::la_conf_note(int64_t layer, int64_t expert, int cell) {
@@ -2966,6 +3041,18 @@ bool FileExpertSource::la_conf_open(int cell) {
     const bool open = u * D >= w * W;
     if (!open) la_conf_gated_.fetch_add(1, std::memory_order_relaxed);
     return open;
+}
+
+// STRATA_LA_NEED: la_conf_open's answer, the same arithmetic, without the gated counter (the window's decision asks before the reads do)
+bool FileExpertSource::la_conf_would_open(int cell) {
+    if (!la_conf_ready() || cell < 0 || cell >= la_conf_cells_) return true;
+    const uint64_t s = la_conf_seen_[(size_t) cell].load(std::memory_order_relaxed);
+    const uint64_t ran = la_conf_ra_n_.load(std::memory_order_relaxed), dn = la_conf_dem_n_.load(std::memory_order_relaxed);
+    if (s == 0 || ran == 0 || dn == 0) return true;
+    const double u = (double) la_conf_used_[(size_t) cell].load(std::memory_order_relaxed), w = (double) s - u;
+    const double W = (double) la_conf_ra_us_.load(std::memory_order_relaxed) / (double) ran;
+    const double D = (double) la_conf_crit_us_.load(std::memory_order_relaxed) / (double) dn;
+    return u * D >= w * W;
 }
 
 std::string FileExpertSource::la_conf_state() const {
@@ -3033,7 +3120,12 @@ void FileExpertSource::la_sr_resolve(int64_t layer) {
 void FileExpertSource::la_sr_landed(int64_t layer, int64_t expert) {
     uint8_t* landed = strata::kernels::route_landed_host();
     if (landed == nullptr || !la_sr_tagged(layer, expert)) return;
-    landed[(size_t) layer * (size_t) n_expert_ + (size_t) expert] = 1;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (idx >= strata::kernels::route_landed_size()) {   // the router's table is smaller than this model's: never write past it
+        la_sr_bounds_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    landed[idx] = 1;
 }
 
 static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
@@ -3062,20 +3154,46 @@ void RouterLookahead::set_foresight(ForesightSwap* fs) {
     }
 }
 
-bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std::vector<std::vector<uint16_t>>& w,
-                        std::vector<std::vector<float>>& b, std::string& msg) {
+bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, int64_t n_expert, int64_t k, uint64_t model_fp,
+                        std::vector<std::vector<uint16_t>>& w, std::vector<std::vector<float>>& b, std::string& msg) {
+    // the same header rules as kernels::route_pred_model_load (native_router.cu): LAM1 = the 512 x 10 model's only, no identity; LAM2 =
+    // layers, experts, hidden size, top-k, then the identity (low, high words) that must be model_fp
+    constexpr uint32_t kLamV1Magic = 0x314D414Cu;   // "LAM1"
+    constexpr uint32_t kLamV2Magic = 0x324D414Cu;   // "LAM2"
+    constexpr int64_t kLamV1Experts = 512, kLamV1TopK = 10;   // the only shape a LAM1 file describes
     w.clear();
     b.clear();
     FILE* f = std::fopen(path, "rb");
     if (f == nullptr) { msg = std::string("cannot open ") + path; return false; }
-    uint32_t hdr[4] = {0, 0, 0, 0};
-    if (std::fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != 0x314D414Cu /* "LAM1" */ || (int64_t) hdr[1] != n_layers ||
-        hdr[2] != 512u || (int64_t) hdr[3] != n_embd) {
+    uint32_t hdr[7] = {0, 0, 0, 0, 0, 0, 0};
+    bool hdr_ok = std::fread(hdr, 4 * sizeof(uint32_t), 1, f) == 1 && (hdr[0] == kLamV1Magic || hdr[0] == kLamV2Magic);
+    if (hdr_ok && hdr[0] == kLamV2Magic) hdr_ok = std::fread(hdr + 4, 3 * sizeof(uint32_t), 1, f) == 1;
+    std::string refuse;
+    if (!hdr_ok) {
+        refuse = "not an LAM1 or LAM2 file";
+    } else {
+        const bool shape_ok = (int64_t) hdr[1] == n_layers && (int64_t) hdr[2] == n_expert && (int64_t) hdr[3] == n_embd;
+        if (hdr[0] == kLamV1Magic) {
+            if (!shape_ok || n_expert != kLamV1Experts || k != kLamV1TopK)
+                refuse = "a LAM1 file (512 experts, top-10, no model identity) for this model";
+        } else {
+            const uint64_t fp_file = (uint64_t) hdr[5] | ((uint64_t) hdr[6] << 32);
+            char a[24], bb[24];
+            std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp_file);
+            std::snprintf(bb, sizeof bb, "%016llx", (unsigned long long) model_fp);
+            if (model_fp == 0) refuse = "the model's identity is not set yet (a LAM2 file is keyed to it)";
+            else if (fp_file != model_fp) refuse = std::string("a LAM2 file of another model (identity ") + a + ", this model " + bb + ")";
+            else if (!shape_ok || (int64_t) hdr[4] != k)
+                refuse = "a LAM2 file for " + std::to_string(hdr[2]) + " experts, top-" + std::to_string(hdr[4]);
+        }
+    }
+    if (!refuse.empty()) {
         std::fclose(f);
-        msg = "not an LAM1 file for this model (layers, 512 experts, hidden size)";
+        msg = refuse + ": not loaded";
         return false;
     }
-    const size_t per_w = (size_t) 512 * (size_t) n_embd;
+    const size_t per_w = (size_t) n_expert * (size_t) n_embd;
+    const size_t per_b = (size_t) n_expert;
     w.resize((size_t) n_layers);
     b.resize((size_t) n_layers);
     bool ok = true;
@@ -3085,9 +3203,9 @@ bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std:
         ok = std::fread(&present, 1, 1, f) == 1;
         if (!ok || present == 0) continue;
         w[(size_t) l].resize(per_w);
-        b[(size_t) l].resize(512);
+        b[(size_t) l].resize(per_b);
         ok = std::fread(w[(size_t) l].data(), sizeof(uint16_t), per_w, f) == per_w &&
-             std::fread(b[(size_t) l].data(), sizeof(float), 512, f) == 512;
+             std::fread(b[(size_t) l].data(), sizeof(float), per_b, f) == per_b;
         n += ok ? 1 : 0;
     }
     std::fclose(f);
@@ -3097,7 +3215,7 @@ bool load_la_model_host(const char* path, int64_t n_layers, int64_t n_embd, std:
         msg = "the file is cut short";
         return false;
     }
-    msg = std::to_string(n) + " layers, " + std::to_string((uint64_t) n * (per_w * 2 + 512 * 4) >> 20) + " MiB of RAM";
+    msg = std::to_string(n) + " layers, " + std::to_string((uint64_t) n * (per_w * 2 + per_b * 4) >> 20) + " MiB of RAM";
     return true;
 }
 
@@ -3122,8 +3240,13 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
         pred_[j].assign(routers_.size() * (size_t) n_expert, 0);
         pred_valid_[j].assign(routers_.size(), 0);
     }
-    // set_model's predictors are 512 x n_embd per layer (load_la_model_host checked n_embd): another shape keeps the routers
-    if (!model_w_.empty() && (model_w_.size() != routers_.size() || model_b_.size() != routers_.size() || n_expert != 512)) {
+    // set_model's predictors are n_expert x n_embd per layer (load_la_model_host checked the file's shape): a predictor of another
+    // shape keeps the routers
+    bool model_shape = model_w_.size() == routers_.size() && model_b_.size() == routers_.size();
+    for (size_t l = 0; model_shape && l < model_w_.size(); ++l)
+        if (!model_w_[l].empty() && (model_w_[l].size() != (size_t) (n_embd * n_expert) || model_b_[l].size() != (size_t) n_expert))
+            model_shape = false;
+    if (!model_w_.empty() && !model_shape) {
         model_w_.clear();
         model_b_.clear();
     }
@@ -5855,16 +5978,17 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
     // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
-    if (n_embd != H) {
-        d.failed = true;
-        d.fail = "the expert kernel is compiled for a 2560-wide activation";
-        d.fail_layer = d.layers;
-        return;
-    }
     if (expert_layout().native) {
         // plan v0.3 P6: a native pack runs its experts in verify windows only (the driver guarantees it)
         d.failed = true;
         d.fail = "the single-token expert path does not take a native (IQ) pack";
+        d.fail_layer = d.layers;
+        return;
+    }
+    // The canonical Q2_0 kernels are compiled for the Qwen3.8 shape (expert_layout_load refuses any other canonical pack).
+    if (n_embd != H) {
+        d.failed = true;
+        d.fail = "the expert kernel is compiled for a 2560-wide activation";
         d.fail_layer = d.layers;
         return;
     }
@@ -5928,7 +6052,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         // A hit's row was zeroed by `Launch` and belongs to the GPU; the pool must not touch it.
         if (use_hits && (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
                                     : d.is_hit[(size_t) i] != 0)) {
-            if (graph_hits) ++d.cache_hits;
+            if (graph_hits) { ++d.cache_hits; if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e); }
             // The GPU owns this row and `hit_out` is zeroed, so the CPU's contribution is zero - but
             // `y_miss` is a REUSED pinned buffer, so the row must be written, not merely skipped.
             std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
@@ -5976,6 +6100,27 @@ static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify wi
 }  // namespace
 
 namespace {
+// The model's top-k (0 until the load sets it) and the one-time note for a user's rank range clamped to it.
+std::atomic<int> g_model_top_k{0};
+std::atomic<bool> g_rank_clamp_noted{false};
+}  // namespace
+void set_model_top_k(int k) { g_model_top_k.store(k > 0 ? k : 0, std::memory_order_relaxed); }
+int model_top_k() { return g_model_top_k.load(std::memory_order_relaxed); }
+int model_last_rank(int fallback) { const int k = model_top_k(); return k > 0 ? k - 1 : fallback; }
+int clamp_rank(int r) { const int k = model_top_k(); return k > 0 && r > k - 1 ? k - 1 : r; }
+void clamp_rank_range(int& lo, int& hi, const char* named_by) {
+    const int lo0 = lo, hi0 = hi;
+    lo = clamp_rank(lo);
+    hi = clamp_rank(hi);
+    if (named_by != nullptr && (lo != lo0 || hi != hi0) && !g_rank_clamp_noted.exchange(true))
+        std::fprintf(stderr, "strata serve: %s=%d-%d on a top-%d model: ranks %d-%d (the last rank is %d)\n", named_by, lo0, hi0, model_top_k(), lo, hi,
+                     model_last_rank(hi));
+}
+int rank_threshold(int r) {
+    const int k = model_top_k();
+    return r > 0 && (k <= 0 || r < k) ? r : 0;
+}
+namespace {
 // STRATA_ROUTE_TAIL_SKIP: the rank from which a missed expert that every token of the window routes that low is skipped.  An
 // explicit environment value is read once; the serve start-up (generate.cpp) sets the CUDA default where it applies.
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
@@ -5984,13 +6129,12 @@ int tail_skip_rank() {
     int r = g_tail_skip_rank.load(std::memory_order_relaxed);
     if (r < 0) {
         const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP");
-        r = v != nullptr ? std::atoi(v) : 0;
-        r = r > 0 && r < 10 ? r : 0;
+        r = v != nullptr ? rank_threshold(std::atoi(v)) : 0;
         g_tail_skip_rank.store(r, std::memory_order_relaxed);
     }
     return r;
 }
-void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+void set_tail_skip_rank(int r) { g_tail_skip_rank.store(rank_threshold(r), std::memory_order_relaxed); }
 namespace {
 std::atomic<int> g_rank_cutoff{-1};   // -1: not resolved yet
 }  // namespace
@@ -5998,13 +6142,12 @@ int rank_cutoff() {
     int r = g_rank_cutoff.load(std::memory_order_relaxed);
     if (r < 0) {
         const char* v = std::getenv("STRATA_RANK_CUTOFF");
-        r = v != nullptr ? std::atoi(v) : 0;
-        r = r > 0 && r < 10 ? r : 0;
+        r = v != nullptr ? rank_threshold(std::atoi(v)) : 0;
         g_rank_cutoff.store(r, std::memory_order_relaxed);
     }
     return r;
 }
-void set_rank_cutoff(int r) { g_rank_cutoff.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+void set_rank_cutoff(int r) { g_rank_cutoff.store(rank_threshold(r), std::memory_order_relaxed); }
 namespace {
 std::atomic<bool> g_tail_read_skip{false};
 }  // namespace
@@ -6031,9 +6174,10 @@ std::atomic<int> g_tail_weight_from{2};
 int tail_weight_from() { return g_tail_weight_from.load(std::memory_order_relaxed); }
 namespace {
 constexpr int kLayerMultCap = 256;
-// The per-expert tables (skip counts, shadow candidates) hold this many experts.  The LSK1 file keeps its 512 columns whatever the model
-// (the on-disk format is unchanged).  A model with more experts than this skips the out-of-range ones in these tables (warned once); no id is masked or wrapped.
+// The per-expert tables (skip counts, shadow candidates) hold this many experts.  The LSK1 file has the model's expert count as its columns
+// (layer_skip_set_experts; 512 for Qwen3.8, the same bytes as before).  A model with more experts than this skips the out-of-range ones in these tables (warned once); no id is masked or wrapped.
 constexpr int kMaxExperts = 512;
+std::atomic<int> g_skip_ne{kMaxExperts};   // the LSK1 columns: the model's routed experts, at most kMaxExperts
 std::atomic<uint32_t> g_mult_gen{1};   // bumped whenever the multiplier table really changes: whoever pushes it somewhere (the stand-in budgets) asks only when this moved
 std::atomic<int> g_mult_layers{0};   // how many layers the multiplier table covers (set by the table loader and by the live refresh)
 std::atomic<bool> g_earn{false}, g_earned{false};   // earn mode: no layer skips (multiplier 0) until the first complete table has been loaded
@@ -6092,7 +6236,17 @@ bool layer_live_on() { return g_live_on.load(std::memory_order_relaxed); }
 struct LowrankCopy { int rank = 0; std::vector<float> bg, ag, bu, au, bd, ad; };
 std::mutex g_lr_mu;
 std::unordered_map<uint32_t, LowrankCopy> g_lr;
-uint64_t g_lr_off = 8;            // how far into lowrank.bin has been read
+uint64_t g_lr_off = 0;            // how far into lowrank.bin has been read (0: the header is not read yet)
+// The model this process runs (lowrank_set_shape, lowrank_set_model: both before decode).  Every size on the low-rank path comes from these.
+std::atomic<int64_t> g_lr_nlayers{0}, g_lr_nexp{0}, g_lr_nembd{0}, g_lr_nff{0};
+uint64_t g_lr_model = 0;          // the model identity (guarded by g_lr_mu): an LRC2 file must carry it
+bool g_lr_refused = false;        // a file that does not fit this model is said once and not read again (guarded by g_lr_mu)
+bool g_lr_v2 = false;             // the file being read is LRC2 (guarded by g_lr_mu)
+uint32_t g_lr_rank_file = 0;      // LRC2: the rank every record has (guarded by g_lr_mu)
+// LRC1 is the legacy format: no shape and no identity in the file, fitted for 2560 x 640 experts only.  LRC2 carries its shape and the model's identity.
+constexpr int64_t kLrc1Embd = 2560, kLrc1Ff = 640;
+constexpr uint64_t kLrc1Header = 8;     // "LRC1", u32 version
+constexpr uint64_t kLrc2Header = 32;    // "LRC2", then u32 n_layers, n_expert, n_embd, n_ff, rank, identity low, identity high
 std::atomic<uint32_t> g_lr_calls{0};
 std::atomic<uint32_t> g_lr_next_check{0};
 std::atomic<uint64_t> g_lr_served{0};
@@ -6123,14 +6277,72 @@ size_t lr_matrix(const uint8_t* p, int rows, int cols, int group, std::vector<fl
         }
     return (size_t) rows * ng * 2 + (size_t) rows * ng * group / 2;
 }
+// Bytes of one record's three W ~ B A pairs for a model of n_embd x n_ff: gate and up (n_ff x rank B, rank x n_embd A), down (n_embd x rank B, rank x n_ff A).
+// A matrix of rows x cols is rows * ng fp16 scales then rows * ng * group / 2 nibble bytes, ng = ceil(cols / group) (lr_matrix reads the same layout).
+size_t lr_record_bytes(int rank, int group, int64_t n_embd, int64_t n_ff) {
+    const int64_t ng_r = (rank + group - 1) / group, ng_e = (n_embd + group - 1) / group, ng_f = (n_ff + group - 1) / group;
+    auto mat = [group](int64_t rows, int64_t ng) { return (size_t) rows * (size_t) ng * 2 + (size_t) rows * (size_t) ng * (size_t) group / 2; };
+    return 2 * mat(n_ff, ng_r) + 2 * mat(rank, ng_e) + mat(n_embd, ng_r) + mat(rank, ng_f);
+}
+// The header at offset 0 of the file (f is there).  true: accepted (g_lr_off, g_lr_v2 and g_lr_rank_file are set).  false with `why` empty: not complete yet, read again later.
+// false with `why`: not this model's copies (the caller says it once).
+bool lr_header_locked(FILE* f, std::string& why) {
+    const int64_t nl = g_lr_nlayers.load(std::memory_order_relaxed), ne = g_lr_nexp.load(std::memory_order_relaxed);
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
+    char mg[4];
+    if (std::fread(mg, 1, 4, f) != 4) return false;
+    if (std::memcmp(mg, "LRC1", 4) == 0) {
+        uint32_t version = 0;
+        if (std::fread(&version, 4, 1, f) != 1) return false;
+        if (nd != kLrc1Embd || nf != kLrc1Ff) {
+            why = "an LRC1 file has no shape and is for 2560 x 640 experts, this model is " + std::to_string(nd) + " x " + std::to_string(nf);
+            return false;
+        }
+        g_lr_v2 = false;
+        g_lr_off = kLrc1Header;
+        return true;
+    }
+    if (std::memcmp(mg, "LRC2", 4) != 0) { why = "not a low-rank copy file"; return false; }
+    uint32_t hd[7];
+    if (std::fread(hd, 4, 7, f) != 7) return false;
+    const uint64_t fp = (uint64_t) hd[5] | (uint64_t) hd[6] << 32;
+    char a[24], b[24];
+    if (g_lr_model == 0) why = "the model's identity is not set";
+    else if (fp != g_lr_model) {
+        std::snprintf(a, sizeof a, "%016llx", (unsigned long long) fp);
+        std::snprintf(b, sizeof b, "%016llx", (unsigned long long) g_lr_model);
+        why = std::string("a file of another model (identity ") + a + ", this model " + b + ")";
+    } else if ((int64_t) hd[0] != nl || (int64_t) hd[1] != ne || (int64_t) hd[2] != nd || (int64_t) hd[3] != nf)
+        why = "a file for " + std::to_string(hd[0]) + " layers, " + std::to_string(hd[1]) + " experts, " + std::to_string(hd[2]) + " x " +
+              std::to_string(hd[3]) + " (this model: " + std::to_string(nl) + " layers, " + std::to_string(ne) + " experts, " + std::to_string(nd) +
+              " x " + std::to_string(nf) + ")";
+    else if (hd[4] == 0 || hd[4] > 1024) why = "a rank of " + std::to_string(hd[4]);
+    if (!why.empty()) return false;
+    g_lr_v2 = true;
+    g_lr_rank_file = hd[4];
+    g_lr_off = kLrc2Header;
+    return true;
+}
 void lr_reload_locked(const std::string& path) {
+    if (g_lr_refused) return;
     std::error_code ec;
     const uint64_t sz = std::filesystem::file_size(path, ec);
     if (ec || sz <= g_lr_off) return;
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return;
-    char mg[8];
-    if (std::fread(mg, 1, 8, f) != 8 || std::memcmp(mg, "LRC1", 4) != 0) { std::fclose(f); return; }
+    if (g_lr_off == 0) {
+        std::string why;
+        if (!lr_header_locked(f, why)) {
+            std::fclose(f);
+            if (!why.empty()) {
+                g_lr_refused = true;
+                std::fprintf(stderr, "strata serve: low-rank copies not loaded from %s: %s (STRATA_LOWRANK=1 has no copies for this model)\n", path.c_str(), why.c_str());
+            }
+            return;
+        }
+    }
+    const int64_t nl = g_lr_nlayers.load(std::memory_order_relaxed), ne = g_lr_nexp.load(std::memory_order_relaxed);
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
     size_t added = 0;
     std::fseek(f, (long) g_lr_off, SEEK_SET);
     for (;;) {
@@ -6138,19 +6350,18 @@ void lr_reload_locked(const std::string& path) {
         if (std::fread(h, 2, 4, f) != 4) break;
         const int layer = h[0], expert = h[1], rank = h[2], group = h[3];
         if (rank <= 0 || rank > 1024 || group <= 0 || group > 256) break;
-        const int ng_r = (rank + group - 1) / group, ng_i = (2560 + group - 1) / group, ng_h = (640 + group - 1) / group;
-        const size_t bytes = (size_t) 640 * (ng_r * 2 + ng_r * group / 2) * 2 + (size_t) rank * (ng_i * 2 + ng_i * group / 2) * 2 +
-                             (size_t) 2560 * (ng_r * 2 + ng_r * group / 2) + (size_t) rank * (ng_h * 2 + ng_h * group / 2);
+        if (g_lr_v2 && (rank != (int) g_lr_rank_file || layer >= nl || expert >= ne)) break;   // a record that does not fit the header: the end
+        const size_t bytes = lr_record_bytes(rank, group, nd, nf);
         std::vector<uint8_t> buf(bytes);
         if (std::fread(buf.data(), 1, bytes, f) != bytes) break;   // a record cut short at the end: read when it is complete
         LowrankCopy lc; lc.rank = rank;
         size_t o = 0;
-        o += lr_matrix(buf.data() + o, 640, rank, group, lc.bg);
-        o += lr_matrix(buf.data() + o, rank, 2560, group, lc.ag);
-        o += lr_matrix(buf.data() + o, 640, rank, group, lc.bu);
-        o += lr_matrix(buf.data() + o, rank, 2560, group, lc.au);
-        o += lr_matrix(buf.data() + o, 2560, rank, group, lc.bd);
-        o += lr_matrix(buf.data() + o, rank, 640, group, lc.ad);
+        o += lr_matrix(buf.data() + o, (int) nf, rank, group, lc.bg);
+        o += lr_matrix(buf.data() + o, rank, (int) nd, group, lc.ag);
+        o += lr_matrix(buf.data() + o, (int) nf, rank, group, lc.bu);
+        o += lr_matrix(buf.data() + o, rank, (int) nd, group, lc.au);
+        o += lr_matrix(buf.data() + o, (int) nd, rank, group, lc.bd);
+        o += lr_matrix(buf.data() + o, rank, (int) nf, group, lc.ad);
         g_lr[(uint32_t) layer << 16 | (uint32_t) expert] = std::move(lc);
         g_lr_off += 8 + bytes;
         ++added;
@@ -6211,13 +6422,19 @@ bool write_file_atomic(const std::string& path, Fill fill) {
     return true;
 }
 std::string shadow_path() { return (std::filesystem::path(g_live_path).parent_path() / "layer-shadow.bin").string(); }
+// "SLH4": u32 magic, u32 layers (the model's, clamped to the table), u64 model identity (learned_identity), then one record per layer.
+// The older "SLH3" (no layer count, no identity) is not read: its layers are unknown, so it cannot be checked against this model.
+constexpr uint32_t kShadowMagic = 0x34484c53u;          // "SLH4"
+constexpr uint32_t kShadowLegacyMagic = 0x33484c53u;    // "SLH3"
 // callers hold g_sh_mu
 void shadow_save_locked() {
-    if (g_live_path.empty()) return;
-    const uint32_t mg = 0x33484c53u, nl = (uint32_t) kLayerMultCap;   // "SLH3"
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const uint32_t mg = kShadowMagic, nl = (uint32_t) std::min<int64_t>(id.n_layers, kLayerMultCap);
+    const uint64_t fp = id.fp;
     const bool ok = write_file_atomic(shadow_path(), [&](FILE* f) {
-        if (!put_bytes(f, &mg, 4, 1) || !put_bytes(f, &nl, 4, 1)) return false;
-        for (int l = 0; l < kLayerMultCap; ++l) {
+        if (!put_bytes(f, &mg, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &fp, sizeof fp, 1)) return false;
+        for (int l = 0; l < (int) nl; ++l) {
             const LearnLayer& L = g_sh[l];
             const uint8_t fl[2] = {(uint8_t) L.settled, (uint8_t) L.fast_done};
             if (!put_bytes(f, fl, 1, 2) || !put_bytes(f, &L.n, 4, 1) || !put_bytes(f, &L.sk, 8, 1) || !put_bytes(f, &L.us, 8, 1) ||
@@ -6229,20 +6446,28 @@ void shadow_save_locked() {
 }
 void shadow_load_locked() {
     g_sh_loaded = true;
-    if (g_live_path.empty()) return;
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const int n_sh = (int) std::min<int64_t>(id.n_layers, kLayerMultCap);
     FILE* f = std::fopen(shadow_path().c_str(), "rb");
     if (f == nullptr) return;
     uint32_t mg = 0, nl = 0;
+    uint64_t fp = 0;
     const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1;
-    if (!got_head || mg != 0x33484c53u || nl != (uint32_t) kLayerMultCap) {
+    const bool legacy = got_head && mg == kShadowLegacyMagic;
+    // the legacy file (no identity) is read only for the shape that wrote it; SLH4 must match this model's identity and layers
+    bool head_ok = got_head && (legacy ? (learned_legacy_shape(id) && nl == (uint32_t) kLayerMultCap)
+                                       : (mg == kShadowMagic && std::fread(&fp, sizeof fp, 1, f) == 1 && fp == id.fp && (int) nl == n_sh));
+    if (!got_head || (!legacy && mg != kShadowMagic)) { std::fclose(f); if (got_head) std::fprintf(stderr, "strata serve: layer learn: %s is not a layer-shadow file: starting fresh\n", shadow_path().c_str()); return; }
+    if (!head_ok) {
         std::fclose(f);
-        if (!got_head) std::fprintf(stderr, "strata serve: layer learn: %s is incomplete (shorter than its header says): rejected, starting fresh\n", shadow_path().c_str());
+        std::fprintf(stderr, "strata serve: layer learn: %s is for another model or shape: ignored, starting fresh\n", shadow_path().c_str());
         return;
     }
     // read everything first: a short file is rejected as a whole, the learner keeps its fresh state
     LearnLayer in[kLayerMultCap];
     bool full = true;
-    for (int l = 0; l < kLayerMultCap && full; ++l) {
+    for (int l = 0; l < n_sh && full; ++l) {
         LearnLayer& L = in[l];
         uint8_t fl[2] = {0, 0};
         full = std::fread(fl, 1, 2, f) == 2 && std::fread(&L.n, 4, 1, f) == 1 && std::fread(&L.sk, 8, 1, f) == 1 && std::fread(&L.us, 8, 1, f) == 1 &&
@@ -6255,7 +6480,8 @@ void shadow_load_locked() {
         return;
     }
     int settled = 0;
-    for (int l = 0; l < kLayerMultCap; ++l) { settled += in[l].settled ? 1 : 0; g_sh[l] = in[l]; }
+    for (int l = 0; l < n_sh; ++l) { settled += in[l].settled ? 1 : 0; g_sh[l] = in[l]; }
+    if (legacy) std::fprintf(stderr, "strata serve: legacy %s imported for this model; re-saved keyed\n", shadow_path().c_str());
     std::fprintf(stderr, "strata serve: layer learn: state loaded from %s (%d layers settled: they skip from the start)\n", shadow_path().c_str(), settled);
 }
 int learn_mode() {   // 0 off, 1 sample, 2 full (the default mode)
@@ -6404,39 +6630,55 @@ void slot_share_compute(int n_layers, float* f, double* nsm) {
     for (int l = 0; l < n_layers && l < kLayerMultCap; ++l)
         f[l] = (nsm[l] < 0 || mean <= 0.0) ? 1.0f : (float) std::min(2.0, std::max(0.5, nsm[l] / mean));
 }
-void slot_save_locked() {   // "SSH1", layers, settled, factors, shares
-    if (g_live_path.empty()) return;
-    const uint32_t mg = 0x31485353u, nl = (uint32_t) kLayerMultCap;
+// "SSH2": u32 magic, u32 layers (clamped to the table), u64 model identity, u8 settled, factors, shares.  "SSH1" (no layer count, no identity) is not read.
+constexpr uint32_t kSlotMagic = 0x32485353u;          // "SSH2"
+constexpr uint32_t kSlotLegacyMagic = 0x31485353u;    // "SSH1"
+void slot_save_locked() {
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const uint32_t mg = kSlotMagic, nl = (uint32_t) std::min<int64_t>(id.n_layers, kLayerMultCap);
+    const uint64_t fp = id.fp;
     const uint8_t st = g_slot_settled ? 1 : 0;
     const bool ok = write_file_atomic(slot_path(), [&](FILE* f) {
-        return put_bytes(f, &mg, 4, 1) && put_bytes(f, &nl, 4, 1) && put_bytes(f, &st, 1, 1) &&
-               put_bytes(f, g_slot_f, sizeof(float), kLayerMultCap) && put_bytes(f, g_slot_nsm_settle, sizeof(double), kLayerMultCap);
+        return put_bytes(f, &mg, 4, 1) && put_bytes(f, &nl, 4, 1) && put_bytes(f, &fp, sizeof fp, 1) && put_bytes(f, &st, 1, 1) &&
+               put_bytes(f, g_slot_f, sizeof(float), nl) && put_bytes(f, g_slot_nsm_settle, sizeof(double), nl);
     });
     if (!ok) std::fprintf(stderr, "strata serve: slot share: could not write %s (the file is unchanged)\n", slot_path().c_str());
 }
 void slot_load_locked() {
     g_slot_loaded = true;
     for (int l = 0; l < kLayerMultCap; ++l) { g_slot_f[l] = 1.0f; g_slot_prev[l] = 1.0f; g_slot_nsm_settle[l] = -1.0; }
-    if (g_live_path.empty()) return;
+    if (g_live_path.empty() || !learned_identity().known) return;
+    const LearnedIdentity& id = learned_identity();
+    const int n_sh = (int) std::min<int64_t>(id.n_layers, kLayerMultCap);
     FILE* f = std::fopen(slot_path().c_str(), "rb");
     if (f == nullptr) return;
     uint32_t mg = 0, nl = 0; uint8_t st = 0;
+    uint64_t fp = 0;
     float ff[kLayerMultCap]; double nn[kLayerMultCap];
-    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&st, 1, 1, f) == 1;
-    if (!got_head) {
+    const bool got_head = std::fread(&mg, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1;
+    const bool legacy = got_head && mg == kSlotLegacyMagic;   // SSH1: no identity; read only for the shape that wrote it
+    if (!got_head || (!legacy && mg != kSlotMagic)) {
         std::fclose(f);
-        std::fprintf(stderr, "strata serve: slot share: %s is incomplete (shorter than its header says): rejected, starting fresh\n", slot_path().c_str());
+        if (got_head) std::fprintf(stderr, "strata serve: slot share: %s is not a slot-share file: starting fresh\n", slot_path().c_str());
         return;
     }
-    if (mg != 0x31485353u || nl != (uint32_t) kLayerMultCap) { std::fclose(f); return; }
-    const bool ok = std::fread(ff, sizeof(float), kLayerMultCap, f) == (size_t) kLayerMultCap && std::fread(nn, sizeof(double), kLayerMultCap, f) == (size_t) kLayerMultCap;
+    const bool head_ok = legacy ? (learned_legacy_shape(id) && nl == (uint32_t) kLayerMultCap)
+                                : (std::fread(&fp, sizeof fp, 1, f) == 1 && fp == id.fp && (int) nl == n_sh);
+    if (!head_ok || std::fread(&st, 1, 1, f) != 1) {
+        std::fclose(f);
+        std::fprintf(stderr, "strata serve: slot share: %s is for another model or shape: ignored, starting fresh\n", slot_path().c_str());
+        return;
+    }
+    const bool ok = std::fread(ff, sizeof(float), (size_t) n_sh, f) == (size_t) n_sh && std::fread(nn, sizeof(double), (size_t) n_sh, f) == (size_t) n_sh;
     std::fclose(f);
     if (!ok) {
         std::fprintf(stderr, "strata serve: slot share: %s is incomplete (shorter than its header says): rejected, starting fresh\n", slot_path().c_str());
         return;
     }
-    for (int l = 0; l < kLayerMultCap; ++l) { g_slot_f[l] = ff[l]; g_slot_prev[l] = ff[l]; g_slot_nsm_settle[l] = nn[l]; }
+    for (int l = 0; l < n_sh; ++l) { g_slot_f[l] = ff[l]; g_slot_prev[l] = ff[l]; g_slot_nsm_settle[l] = nn[l]; }
     g_slot_settled = st != 0;
+    if (legacy) std::fprintf(stderr, "strata serve: legacy %s imported for this model; re-saved keyed\n", slot_path().c_str());
     std::fprintf(stderr, "strata serve: slot share: state loaded from %s (%s)\n", slot_path().c_str(), g_slot_settled ? "settled: the shares are applied, nothing is recomputed" : "still learning");
 }
 
@@ -6451,12 +6693,18 @@ void layer_live_note(int64_t layer, float w) {
     g_lhist[layer][b].fetch_add(1, std::memory_order_relaxed);
     g_lwsum[layer][b].fetch_add((uint64_t) ((double) w * 1e6), std::memory_order_relaxed);
 }
+// "LLH2": u32 magic, u32 layers, u32 bins, u64 model identity, then per layer the counts and the weight sums.  "LLH1" (no identity) is read only
+// for this model's layers and bins, and is saved as LLH2 at the next save.
+constexpr uint32_t kLiveMagic = 0x32484c4cu;         // "LLH2"
+constexpr uint32_t kLiveLegacyMagic = 0x31484c4cu;   // "LLH1"
+constexpr uint32_t kSkipMagic = 0x324b534cu;         // "LSK2": layer-skips.bin with the model identity (read by tools/lowrank_fit.py)
 bool layer_live_save() {
-    if (g_live_path.empty() || g_live_layers < 1) return false;
-    const uint32_t magic = 0x31484c4cu, nl = (uint32_t) g_live_layers, nb = (uint32_t) kBins;   // "LLH1"
+    if (g_live_path.empty() || g_live_layers < 1 || !learned_identity().known) return false;
+    const uint32_t magic = kLiveMagic, nl = (uint32_t) g_live_layers, nb = (uint32_t) kBins;
+    const uint64_t fp = learned_identity().fp;
     std::vector<uint32_t> cnt((size_t) kBins); std::vector<uint64_t> ws((size_t) kBins);
     const bool ok = write_file_atomic(g_live_path, [&](FILE* f) {
-        if (!put_bytes(f, &magic, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &nb, 4, 1)) return false;
+        if (!put_bytes(f, &magic, 4, 1) || !put_bytes(f, &nl, 4, 1) || !put_bytes(f, &nb, 4, 1) || !put_bytes(f, &fp, sizeof fp, 1)) return false;
         for (int l = 0; l < g_live_layers; ++l) {
             for (int b = 0; b < kBins; ++b) { cnt[(size_t) b] = g_lhist[l][b].load(std::memory_order_relaxed); ws[(size_t) b] = g_lwsum[l][b].load(std::memory_order_relaxed); }
             if (!put_bytes(f, cnt.data(), 4, (size_t) kBins) || !put_bytes(f, ws.data(), 8, (size_t) kBins)) return false;
@@ -6464,15 +6712,17 @@ bool layer_live_save() {
         return true;
     });
     if (!ok) std::fprintf(stderr, "strata serve: layer live: could not write %s (the file is unchanged)\n", g_live_path.c_str());
-    if (skipcnt_on()) {   // the skip counts: <dir>/layer-skips.bin, "LSK1", layers, 512, u32 [layers][512]
+    if (skipcnt_on() && learned_identity().known) {   // the skip counts: <dir>/layer-skips.bin, "LSK2", layers, experts, u64 model identity, u32 [layers][experts]
         const std::string sp = (std::filesystem::path(g_live_path).parent_path() / "layer-skips.bin").string();
-        const uint32_t m2 = 0x314b534cu, nl2 = (uint32_t) g_live_layers, ne2 = kMaxExperts;   // the file's 512 columns (kMaxExperts): the same header and layout as before
-        std::vector<uint32_t> row((size_t) kMaxExperts);
+        const int ne = g_skip_ne.load(std::memory_order_relaxed);
+        const uint32_t m2 = kSkipMagic, nl2 = (uint32_t) g_live_layers, ne2 = (uint32_t) ne;   // the model's columns
+        const uint64_t fp2 = learned_identity().fp;
+        std::vector<uint32_t> row((size_t) ne);
         const bool ok2 = write_file_atomic(sp, [&](FILE* g) {
-            if (!put_bytes(g, &m2, 4, 1) || !put_bytes(g, &nl2, 4, 1) || !put_bytes(g, &ne2, 4, 1)) return false;
+            if (!put_bytes(g, &m2, 4, 1) || !put_bytes(g, &nl2, 4, 1) || !put_bytes(g, &ne2, 4, 1) || !put_bytes(g, &fp2, sizeof fp2, 1)) return false;
             for (int l = 0; l < g_live_layers; ++l) {
-                for (int e = 0; e < kMaxExperts; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
-                if (!put_bytes(g, row.data(), 4, (size_t) kMaxExperts)) return false;
+                for (int e = 0; e < ne; ++e) row[(size_t) e] = g_skipcnt[l][e].load(std::memory_order_relaxed);
+                if (!put_bytes(g, row.data(), 4, (size_t) ne)) return false;
             }
             return true;
         });
@@ -6484,25 +6734,47 @@ bool layer_live_save() {
 void layer_live_persist(const std::string& path, int n_layers) {
     g_live_path = path;
     g_live_layers = std::min(n_layers, kLayerMultCap);
+    const LearnedIdentity& id = learned_identity();
+    if (!id.known) std::fprintf(stderr, "strata serve: layer live: the model identity is unknown: %s is neither loaded nor saved\n", path.c_str());
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (f != nullptr) {
+    if (f != nullptr && id.known) {
         uint32_t magic = 0, nl = 0, nb = 0;
-        const bool got_head = std::fread(&magic, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&nb, 4, 1, f) == 1;
-        const bool head = got_head && magic == 0x31484c4cu && (int) nl == g_live_layers && (int) nb == kBins;
-        bool ok = head;
-        // read everything first: a short file is rejected as a whole (the histogram stays empty)
-        std::vector<uint32_t> hc((size_t) kBins * (size_t) g_live_layers); std::vector<uint64_t> hw((size_t) kBins * (size_t) g_live_layers);
-        for (int l = 0; l < g_live_layers && ok; ++l) {
-            ok = std::fread(&hc[(size_t) l * kBins], 4, (size_t) kBins, f) == (size_t) kBins && std::fread(&hw[(size_t) l * kBins], 8, (size_t) kBins, f) == (size_t) kBins;
+        uint64_t fp = 0;
+        const bool got_head = std::fread(&magic, 4, 1, f) == 1 && std::fread(&nl, 4, 1, f) == 1 && std::fread(&nb, 4, 1, f) == 1 &&
+                              (magic != kLiveMagic || std::fread(&fp, sizeof fp, 1, f) == 1);
+        const bool v2 = got_head && magic == kLiveMagic, legacy = got_head && magic == kLiveLegacyMagic;
+        const bool shape = (int) nl == g_live_layers && (int) nb == kBins;
+        if (!got_head) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
+        } else if (!v2 && !legacy) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is not a layer histogram: starting fresh\n", path.c_str());
+        } else if (v2 && fp != id.fp) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is for another model: ignored, starting fresh\n", path.c_str());
+        } else if (!shape || (legacy && !learned_legacy_shape(id))) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata serve: layer live: %s is for another model or shape (layers or bins): ignored, starting fresh\n", path.c_str());
+        } else {
+            // read everything first: a short file is rejected as a whole (the histogram stays empty)
+            std::vector<uint32_t> hc((size_t) kBins * (size_t) g_live_layers); std::vector<uint64_t> hw((size_t) kBins * (size_t) g_live_layers);
+            bool ok = true;
+            for (int l = 0; l < g_live_layers && ok; ++l) {
+                ok = std::fread(&hc[(size_t) l * kBins], 4, (size_t) kBins, f) == (size_t) kBins && std::fread(&hw[(size_t) l * kBins], 8, (size_t) kBins, f) == (size_t) kBins;
+            }
+            std::fclose(f);
+            if (ok) {
+                for (int l = 0; l < g_live_layers; ++l)
+                    for (int b = 0; b < kBins; ++b) { g_lhist[l][b].store(hc[(size_t) l * kBins + b], std::memory_order_relaxed); g_lwsum[l][b].store(hw[(size_t) l * kBins + b], std::memory_order_relaxed); }
+                if (legacy) std::fprintf(stderr, "strata serve: legacy %s imported for this model; re-saved keyed\n", path.c_str());
+                std::fprintf(stderr, "strata serve: layer live: %s loaded: the thresholds start from where the last run left off\n", path.c_str());
+            } else {
+                std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
+            }
         }
+    } else if (f != nullptr) {
         std::fclose(f);
-        if (ok) {
-            for (int l = 0; l < g_live_layers; ++l)
-                for (int b = 0; b < kBins; ++b) { g_lhist[l][b].store(hc[(size_t) l * kBins + b], std::memory_order_relaxed); g_lwsum[l][b].store(hw[(size_t) l * kBins + b], std::memory_order_relaxed); }
-        }
-        if (ok) std::fprintf(stderr, "strata serve: layer live: %s loaded: the thresholds start from where the last run left off\n", path.c_str());
-        else if (!got_head || (head && !ok)) std::fprintf(stderr, "strata serve: layer live: %s is incomplete (shorter than its header says): rejected, starting fresh\n", path.c_str());
-        else std::fprintf(stderr, "strata serve: layer live: %s does not match this model, starting fresh\n", path.c_str());
     }
     static bool registered = false;
     if (!registered) { registered = true; std::atexit([] { layer_live_save(); }); }
@@ -6632,12 +6904,28 @@ bool layer_earned() { return !g_earn.load(std::memory_order_relaxed) || g_earned
 // The multipliers' shape alone, mean 1 over the layers: what the per-layer stand-in budget uses (its overall level is the user's budget, not the skip threshold's).
 
 /// A skipped missed expert's output from its low-rank copy (row = Hout floats, the raw expert output the router weight is applied to later); false when there is no copy (the row stays zero).
+void lowrank_set_shape(int64_t n_embd, int64_t n_ff, int64_t n_expert, int64_t n_layers) {
+    g_lr_nembd.store(n_embd, std::memory_order_relaxed);
+    g_lr_nff.store(n_ff, std::memory_order_relaxed);
+    g_lr_nexp.store(n_expert, std::memory_order_relaxed);
+    g_lr_nlayers.store(n_layers, std::memory_order_relaxed);
+}
+// The model identity (session_model_fingerprint, as LAL1 keys it): an LRC2 file is loaded only with this identity.  Set before decode.
+void lowrank_set_model(uint64_t fp) {
+    std::lock_guard<std::mutex> lk(g_lr_mu);
+    g_lr_model = fp;
+}
+void layer_skip_set_experts(int n_expert) {
+    g_skip_ne.store(n_expert >= 1 && n_expert <= kMaxExperts ? n_expert : kMaxExperts, std::memory_order_relaxed);
+}
+
 bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_t hout) {
     if (g_lr_on.load(std::memory_order_relaxed) < 0) {
         const char* e = std::getenv("STRATA_LOWRANK");
         g_lr_on.store(e != nullptr && e[0] == '1' && !g_live_path.empty() ? 1 : 0, std::memory_order_relaxed);
     }
-    if (g_lr_on.load(std::memory_order_relaxed) != 1 || hout != 2560) return false;
+    const int64_t nd = g_lr_nembd.load(std::memory_order_relaxed), nf = g_lr_nff.load(std::memory_order_relaxed);
+    if (g_lr_on.load(std::memory_order_relaxed) != 1 || nd <= 0 || hout != nd) return false;   // no shape set, or not this model's output width
     const uint32_t calls = g_lr_calls.fetch_add(1, std::memory_order_relaxed);
     const LowrankCopy* lc = nullptr;
     {
@@ -6652,14 +6940,14 @@ bool lowrank_apply(int64_t layer, int expert, const float* x, float* row, int64_
     if (lc == nullptr) return false;
     const int r = lc->rank;
     static thread_local std::vector<float> t, g, u, h, t2;
-    t.resize((size_t) r); g.resize(640); u.resize(640); h.resize(640); t2.resize((size_t) r);
-    lr_matvec(lc->ag.data(), r, 2560, x, t.data());
-    lr_matvec(lc->bg.data(), 640, r, t.data(), g.data());
-    lr_matvec(lc->au.data(), r, 2560, x, t.data());
-    lr_matvec(lc->bu.data(), 640, r, t.data(), u.data());
-    for (int i = 0; i < 640; ++i) h[(size_t) i] = g[(size_t) i] / (1.0f + std::exp(-g[(size_t) i])) * u[(size_t) i];
-    lr_matvec(lc->ad.data(), r, 640, h.data(), t2.data());
-    lr_matvec(lc->bd.data(), 2560, r, t2.data(), row);
+    t.resize((size_t) r); g.resize((size_t) nf); u.resize((size_t) nf); h.resize((size_t) nf); t2.resize((size_t) r);
+    lr_matvec(lc->ag.data(), r, (int) nd, x, t.data());
+    lr_matvec(lc->bg.data(), (int) nf, r, t.data(), g.data());
+    lr_matvec(lc->au.data(), r, (int) nd, x, t.data());
+    lr_matvec(lc->bu.data(), (int) nf, r, t.data(), u.data());
+    for (int64_t i = 0; i < nf; ++i) h[(size_t) i] = g[(size_t) i] / (1.0f + std::exp(-g[(size_t) i])) * u[(size_t) i];
+    lr_matvec(lc->ad.data(), r, (int) nf, h.data(), t2.data());
+    lr_matvec(lc->bd.data(), (int) nd, r, t2.data(), row);
     if ((g_lr_served.fetch_add(1, std::memory_order_relaxed) & 4095u) == 0)
         std::fprintf(stderr, "strata serve: low-rank copies: %llu skipped picks served by a copy so far\n", (unsigned long long) g_lr_served.load(std::memory_order_relaxed));
     return true;
@@ -6823,7 +7111,7 @@ float tail_weight_layer_mult(int64_t layer) {
     if (!g_layer_mult_init.load(std::memory_order_relaxed)) return 1.0f;
     return layer >= 0 && layer < kLayerMultCap ? g_layer_mult[layer].load(std::memory_order_relaxed) : 1.0f;
 }
-void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank >= 1 && rank < 10 ? rank : 2, std::memory_order_relaxed); }
+void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank_threshold(rank) > 0 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
 void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
 
@@ -6875,8 +7163,7 @@ inline uint16_t trace_f32_to_bf16(float v) {
     b += 0x7fffu + ((b >> 16) & 1u);                                              // round to nearest even
     return (uint16_t) (b >> 16);
 }
-void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k) {
-    constexpr int64_t kH = strata::kernels::cpu::H;
+void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, int64_t kH) {
     RouterTrace& t = router_trace();
     std::lock_guard<std::mutex> lk(t.mu);
     if (t.f == nullptr) return;
@@ -6957,12 +7244,12 @@ void layer_capture_configure(const std::string& dir, uint32_t every) {
     c.on = true;
 }
 
-void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k) {
+void layer_capture_write(int64_t layer, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, int64_t n_embd) {
     LayerCap& c = layer_cap();
     if (!c.on) return;
     if (layer == 0) c.sampled.store((c.win.fetch_add(1, std::memory_order_relaxed) + 1) % c.every == 0, std::memory_order_relaxed);
     if (!c.sampled.load(std::memory_order_relaxed)) return;
-    constexpr int64_t kH = strata::kernels::cpu::H;
+    const int64_t kH = n_embd;
     std::lock_guard<std::mutex> lk(c.mu);
     if (c.f != nullptr && layer == 0 && c.written >= kLayerCapSegBytes) layer_cap_close_segment(c, true);   // a segment ends at a window boundary
     if (c.f == nullptr) {
@@ -7043,9 +7330,9 @@ void router_trace_request(int64_t n_prompt) {
 }
 
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
-                          int64_t k) {
+                          int64_t k, int64_t n_embd) {
     if (!router_trace_prefill_on() || n_tok < 1 || n_tok > 65535 || k < 1 || k > 16) return;
-    constexpr int64_t kH = strata::kernels::cpu::H;
+    const int64_t kH = n_embd;
     RouterTrace& t = router_trace();
     std::lock_guard<std::mutex> lk(t.mu);
     if (t.f == nullptr) return;
@@ -7091,8 +7378,6 @@ static bool la_conf_on() {
     }();
     return on;
 }
-// the GPU look-ahead table's ranks per token (the warm loop reads them at stride 10: the 512 x 10 learner's top-k)
-static constexpr int kGpuPredTopK = 10;
 // STRATA_LA_STANDIN_READ (default on; =0 off).  A breadth the user set (STRATA_LOOKAHEAD_K=<n>) wins, as for the confident rule.
 bool standin_read_on() {
     static const bool on = [] {
@@ -7123,22 +7408,74 @@ static void tail_adapt_window_start() {
 }
 // layer d.layers' routed experts (ids: n_tok x k): a non-resident one predicted at a rank >= lo ends the restriction
 static void tail_adapt_observe(const ExpertDispatch& d, const int32_t* ids, int64_t n_tok, int64_t k, int64_t lo) {
-    if (k < 1 || lo <= 0 || g_ta_restricted.load(std::memory_order_relaxed) == 0) return;
+    if (k < 1 || lo <= 0 || d.gpu_pred_k <= 0 || g_ta_restricted.load(std::memory_order_relaxed) == 0) return;
     static const int kDists[3] = {1, 2, 4};
+    const uint32_t need = expert_pred_need_load();   // STRATA_LA_NEED: a dist this window does not compute has no picks to compare
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int32_t e = ids[i];
         const int64_t t = i / k;
         if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
         for (int di = 0; di < 3; ++di) {
             const size_t slot = (size_t) route_pred_slot(kDists[di]);
-            for (int64_t r = lo; r < 10; ++r)
-                if (d.gpu_pred[(((size_t) d.layers * kRoutePredDists + slot) * 8 + (size_t) t) * 10 + (size_t) r] == e) {
+            if (((need >> slot) & 1u) == 0u) continue;
+            for (int64_t r = lo; r < d.gpu_pred_k; ++r)   // the table's row stride: its picks per token (route_pred_k)
+                if (d.gpu_pred[(((size_t) d.layers * kRoutePredDists + slot) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r] == e) {
                     g_ta_restricted.store(0, std::memory_order_relaxed);
                     g_ta_quiet.store(0, std::memory_order_relaxed);
                     return;
                 }
         }
     }
+}
+
+// STRATA_LA_NEED: which look-ahead dists a window computes, decided from the readers' own state before the window launches.  A dist is
+// needed when a reader consumes it: the ring (dists 1 and 2, its targets' picks), the warm of the file tier (every dist, or without the
+// confident rule's gate only the dists with a cell open; a stand-in-rank read takes its candidates from the closed cells, so while it has an
+// idle I/O worker every dist is needed).  The learner's dist-4 head and its training windows are the verifier's (it needs every dist it learns).
+static constexpr int kWarmDist[3] = {1, 2, 4};   // the warm dispatch's distances, in slot order (route_pred_slot)
+static constexpr int kWarmCount = (int) (sizeof kWarmDist / sizeof kWarmDist[0]);
+static constexpr int kRingLastDist = 2;          // the ring feeds the targets of dists 1 and 2 (expert_pool_dispatch_multi)
+static bool pred_need_has(uint32_t bits, int dist) { return ((bits >> route_pred_slot(dist)) & 1u) != 0u; }
+static std::atomic<uint32_t> g_pred_need{~0u};   // every dist until a window's decision says otherwise
+static std::atomic<uint32_t> g_pred_why[kPredNeedSlots] = {};   // per slot: the reasons (1 << PredNeedReason) of the last decision
+void expert_pred_need_store(uint32_t bits) { g_pred_need.store(bits, std::memory_order_relaxed); }
+uint32_t expert_pred_need_load() { return g_pred_need.load(std::memory_order_relaxed); }
+uint32_t expert_pred_why_load(int slot) {
+    return slot >= 0 && slot < kPredNeedSlots ? g_pred_why[slot].load(std::memory_order_relaxed) : 0u;
+}
+uint32_t expert_pred_need_bits(const ExpertDispatch& d) {
+    // each reader that asks for a slot records its reason (no short-circuit: the log shows every reader that wanted it)
+    uint32_t why[kPredNeedSlots] = {};
+    uint32_t bits = 0;
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0) {   // (no table: nothing reads the look-ahead's picks)
+        FileExpertSource* fs = dynamic_cast<FileExpertSource*>(d.src);
+        const bool ring = d.fs != nullptr && d.fs->ring && d.host_res != nullptr;
+        const bool warm = d.gpu_pred_warm && d.src != nullptr && !d.src->all_in_ram();
+        const bool conf = la_conf_on() && fs != nullptr && fs->la_conf_ready();
+        const bool spare = fs != nullptr && fs->io_workers() > (int) fs->io_queue_depth();
+        const bool sr_read = standin_read_on() && spare && la_tail_read_mode.load(std::memory_order_relaxed) == 2;
+        const int n_warm = d.gpu_pred_d4 ? kWarmCount : kWarmCount - 1;   // dist 4 (the last entry) only with the learner's head
+        for (int di = 0; di < n_warm; ++di) {
+            const int slot = route_pred_slot(kWarmDist[di]);
+            if (ring && kWarmDist[di] <= kRingLastDist) why[slot] |= 1u << kNeedRing;
+            if (warm) {
+                if (!conf) why[slot] |= 1u << kNeedWarmUngated;
+                if (sr_read) why[slot] |= 1u << kNeedStandin;
+                if (conf && !sr_read)
+                    for (int r = 0; r < d.gpu_pred_k; ++r)
+                        if (fs->la_conf_would_open(di * d.gpu_pred_k + r)) {
+                            why[slot] |= 1u << kNeedWarmCell;
+                            break;
+                        }
+            }
+        }
+    }
+    for (int s = 0; s < kPredNeedSlots; ++s) {
+        if (why[s] != 0u) bits |= 1u << s;
+        g_pred_why[s].store(why[s], std::memory_order_relaxed);
+    }
+    expert_pred_need_store(bits);
+    return bits;
 }
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
@@ -7180,9 +7517,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         ids = ids_dec.data();
         reuse = reuse_dec.data();
     }
-    if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k);
+    if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k, d.n_embd);
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
-    if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k);   // the live capture: a few decode windows, bounded
+    if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
     if (d.fs != nullptr) d.fs->at_layer.store(d.layers, std::memory_order_release);   // STRATA_RING's refill guard
     // STRATA_LA_CONFIDENT: the candidates the GPU look-ahead tagged for this layer are resolved against the layer's routed experts
@@ -7193,19 +7530,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.gpu_pred_warm && standin_read_on()) {
         if (FileExpertSource* ss = dynamic_cast<FileExpertSource*>(d.src)) ss->la_sr_resolve(d.layers);
     }
-    if (d.gpu_pred != nullptr && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.fs != nullptr && d.fs->ring && d.host_res != nullptr && n_tok <= 8) {
         // the GPU look-ahead's picks for the next two layers (computed on this layer's input, before the doorbell this dispatch followed)
         // STRATA_RING_COST: each target's depth is its R_l, and the guesses are copied in order of the target's cost c_l (higher first,
         // stable); off, the order and the depth are the ones of the loop this replaces.
         static thread_local std::vector<std::pair<int64_t, int32_t>> guesses;
         guesses.clear();
-        for (int dist = 1; dist <= 2; ++dist) {
+        const uint32_t need = expert_pred_need_load();   // STRATA_LA_NEED: the dists this window computes
+        for (int dist = 1; dist <= kRingLastDist; ++dist) {
+            if (!pred_need_has(need, dist)) continue;
             const int64_t target = d.layers + dist;
             if (target >= d.fs->n_layers) break;
             const int ranks = d.fs->ring_depth(target, d.gpu_pred_ranks);
             for (int64_t t = 0; t < n_tok; ++t)
-                for (int r = 0; r < ranks && r < 10; ++r) {
-                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * 10 + (size_t) r];
+                for (int r = 0; r < ranks && r < d.gpu_pred_k; ++r) {
+                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r];
                     if (e < 0 || e >= d.n_expert || d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) continue;
                     guesses.emplace_back(target, e);
                 }
@@ -7219,7 +7558,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.pred_fed;
         }
     }
-    if (d.gpu_pred != nullptr && d.gpu_pred_warm && d.host_res != nullptr && n_tok <= 8 && d.src != nullptr && !d.src->all_in_ram()) {   // (all in VRAM/RAM: no guess to queue)
+    if (d.gpu_pred != nullptr && d.gpu_pred_k > 0 && d.gpu_pred_warm && d.host_res != nullptr && n_tok <= 8 && d.src != nullptr && !d.src->all_in_ram()) {   // (all in VRAM/RAM: no guess to queue)
         // SPEC-adaptive-la change 3: the host time of this dispatch (steady clock), its guesses considered and queued
         const auto ra_t0 = std::chrono::steady_clock::now();
         long long ra_cons = 0, ra_queued = 0;
@@ -7232,11 +7571,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_LOOKAHEAD_GPU: the GPU look-ahead's picks for the next two layers (computed on this layer's input before the doorbell),
         // warmed on the file tier as the CPU look-ahead's are - without recomputing the routers on the CPU
         // dists 1 and 2, then (STRATA_LA_LEARN: gpu_pred_d4) dist 4: queued after the nearer targets' guesses of this dispatch
-        static constexpr int kWarmDist[3] = {1, 2, 4};
+        // (kWarmDist, file scope; a dist this window does not compute (expert_pred_need_bits) has no picks and is skipped)
+        const uint32_t need = expert_pred_need_load();
         if (d.layers == 0) ++g_warm4_pass;   // a new window: the dist-4 marks of the last one are stale
         // STRATA_LA_CONFIDENT: each candidate is tagged in its (distance, rank) cell; a cell that has not paid is not read ahead
         FileExpertSource* conf_src = la_conf_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
-        if (conf_src != nullptr) conf_src->la_conf_setup((int) (sizeof kWarmDist / sizeof kWarmDist[0]), kGpuPredTopK);
+        const bool vram_claim_on = lookahead_promote_vram_on();   // STRATA_LOOKAHEAD_PROMOTE_VRAM (default off: nothing below runs)
+        if (conf_src != nullptr) conf_src->la_conf_setup((int) (sizeof kWarmDist / sizeof kWarmDist[0]), (int) d.gpu_pred_k);
         // STRATA_LA_STANDIN_READ: the open rule's stand-in-rank guesses of this window, read from spare capacity after the exact reads
         const bool sr_on = standin_read_on();
         static thread_local std::vector<StandinReadCand> sr_cands;
@@ -7244,6 +7585,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (d.gpu_pred_d4 && g_warm4_mark.size() != (size_t) d.n_layers * (size_t) d.n_expert) g_warm4_mark.assign((size_t) d.n_layers * (size_t) d.n_expert, 0);
         for (int di = 0; di < (d.gpu_pred_d4 ? 3 : 2); ++di) {
             const int dist = kWarmDist[di];
+            if (!pred_need_has(need, dist)) continue;
             const int64_t target = d.layers + dist;
             if (target >= d.n_layers) break;
             int64_t want[8 * 10];
@@ -7259,7 +7601,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             FileExpertSource* fs = tail_read ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
             const size_t tail_room = fs != nullptr ? (size_t) std::max(0, fs->io_workers() - (int) fs->io_queue_depth()) : 0;
             size_t tail_queued = 0;
-            int64_t n_ranks = tail_read ? 10 : std::min(d.gpu_pred_ranks, 10);
+            int64_t n_ranks = tail_read ? d.gpu_pred_k : std::min(d.gpu_pred_ranks, d.gpu_pred_k);
             if (tail_adapt && adapt_lo > 0 && g_ta_restricted.load(std::memory_order_relaxed) != 0) n_ranks = std::min<int64_t>(n_ranks, adapt_lo);
             const int64_t outer = rank_major ? n_ranks : n_tok, inner = rank_major ? n_tok : n_ranks;
             // STRATA_LA_TAIL_SKIP (decode, set per window by the verifier): the ids are ranked (r = the router's own order), so a
@@ -7270,11 +7612,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 for (int64_t b = 0; b < inner; ++b) {
                     const int64_t t = rank_major ? b : a, r = rank_major ? a : b;
                     ++ra_cons;
-                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * 10 + (size_t) r];
+                    const int32_t e = d.gpu_pred[(((size_t) target * kRoutePredDists + (size_t) route_pred_slot(dist)) * 8 + (size_t) t) * (size_t) d.gpu_pred_k + (size_t) r];
                     if (e < 0 || e >= d.n_expert || d.host_res[(size_t) target * (size_t) d.n_expert + (size_t) e] >= 0) continue;
                     if (conf_src != nullptr) {   // the cell (distance index, rank): tagged for the resolve, read ahead only while it pays
-                        const int cell = di * kGpuPredTopK + (int) r;
+                        const int cell = di * (int) d.gpu_pred_k + (int) r;
                         conf_src->la_conf_note(target, e, cell);
+                        if (vram_claim_on) conf_src->la_claim_note(target, e, cell);   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the claim's cell (the swap round reads it)
                         // (a stand-in-rank guess under the open rule is not gated here: it is read only from spare capacity, below)
                         if (!conf_src->la_conf_open(cell) && !(sr_on && tail_read && tail_mode == 2 && r >= tail_lo)) continue;
                     }
@@ -7288,7 +7631,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                         if (tail_mode == 2) {   // the open rule: a resident stand-in serves this rank in this window, so it is not read
                             // STRATA_LA_STANDIN_READ: unless it can go from spare capacity (queued after the exact reads, below)
                             if (sr_on && fs != nullptr && std::find(want, want + nw, (int64_t) e) == want + nw && !fs->la_sr_tagged(target, e)) {
-                                sr_cands.push_back({target, (int64_t) e, di * kGpuPredTopK + (int) r});
+                                sr_cands.push_back({target, (int64_t) e, di * (int) d.gpu_pred_k + (int) r});
                                 continue;
                             }
                             la_tail_read_open_skips.fetch_add(1, std::memory_order_relaxed);
@@ -7711,7 +8054,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself (dec_batch); STRATA_VERIFY_DEVICE_PLAN's
     // copy_or_zero_from_mapped copies every row, so there the host still zeroes them
     static const bool device_plan = [] { const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    // STRATA_HOST_ZERO_HITS=1 (debug): the host zeroes the GPU's rows itself as with STRATA_DEC_BATCH=0, so a row the host and the
+    // device disagree on (host: resident, device: missed) reads zeros instead of a stale row
+    static const bool host_zero_hits = [] { const char* v = std::getenv("STRATA_HOST_ZERO_HITS"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !host_zero_hits);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
@@ -7801,7 +8147,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote/peer result staged into this row below
-                if (kind[i] == 0) ++d.cache_hits;
+                if (kind[i] == 0) { ++d.cache_hits; if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e); }
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
@@ -7987,6 +8333,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 slot = cand;
             } else {
                 ++d.cache_hits;
+                if (lookahead_promote_vram_on()) if (auto* la = dynamic_cast<FileExpertSource*>(d.src)) la->la_vram_hit(d.layers, e);
             }
             d.is_hit[(size_t) i] = 1;
             d.h_slot[(size_t) d.n_hits] = slot;
@@ -8022,7 +8369,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales (R4.2h)";
             return;
         }
-        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, strata::kernels::cpu::H,
+        strata::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, d.n_embd,
                                               cs);
         if (d.hit_cpu_order)
             strata::kernels::moe_hit_grouped_s2_cpu_order(d.cache_base, d.d_slot, d.d_dst, d.n_hits,

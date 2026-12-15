@@ -1280,7 +1280,7 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                self.info.update({k: out[k] for k in ("expert_slots", "expert_cache_mib", "vram_free_mib") if k in out})
                 self.info["vram"] = out
                 return out
             if time.time() > deadline:
@@ -4354,8 +4354,9 @@ class Service:
             if lm is not None:
                 lm.start()
             from serve import lowrank_maint   # opt-in (STRATA_LOWRANK=1): fits low-rank copies of the most-skipped experts in idle time and stops when settled
+            # the engine's INFO model_identity (printed with STRATA_LOWRANK=1): the fit writes LRC2 for this model
             lr = lowrank_maint.from_engine_args(spawn[1], spawn[4], tools, lambda: bool(self.status.get("busy") or self.status.get("queued")), lambda: self.last_request_at,
-                                                log=lambda m: print(m, flush=True))
+                                                log=lambda m: print(m, flush=True), model_fp=(self.engine.info or {}).get("model_identity"))
             if lr is not None:
                 lr.start()
         except Exception as e:                      # never worth a failed start
@@ -5150,6 +5151,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+        close_continued = False                         # #1053: the reply went on after that close (a second pass)
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
@@ -5466,6 +5468,12 @@ class Service:
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
+                                # The continuation's prompt is prompt + this pass's tokens + the close, without the stop
+                                # token that ended the pass: the engine's state after it has no copy of that stop token,
+                                # so the saved list must not have one either (it is what the engine holds, as a save checks)
+                                if raw_ids and raw_ids[-1] in self.stop_ids:
+                                    del raw_ids[-1]
+                                close_continued = True
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
@@ -5612,9 +5620,11 @@ class Service:
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
                         if self.pcache is not None and not par:
+                            # one plain pass, or the one continuation of reasoning_close_retry (the closed thinking and the answer
+                            # are what the engine holds, and its read of the prompt is the first pass's: request_stats)
                             if (not emb and finish in ("stop", "length") and not cancel.is_set()
-                                    and len(segments) == 1 and not recovery_count):
-                                # one plain pass: the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
+                                    and len(segments) == 1 + int(close_continued) and not recovery_count):
+                                # the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
                                 def pcache_after():
                                     try:
                                         note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm)   # a warm saves nothing
@@ -7802,6 +7812,13 @@ def split_joined_args(cfg: dict) -> None:
               'flag and its value (write them as two elements, e.g. "--ple-io", "mmap")', flush=True)
 
 
+def port_for(cli_port, cfg: dict) -> int:
+    """The port to listen on: --port on the command line, else the run config's "port", else 8095."""
+    if cli_port is not None:
+        return cli_port
+    return int(cfg["port"]) if cfg.get("port") is not None else 8095
+
+
 def read_config(path) -> dict:
     """The run config's JSON.  A mistake in it (a missing comma between two args, a trailing comma) is said with its
     place in the file instead of a traceback (#2267: editing "args" by hand is where it happens)."""
@@ -8073,7 +8090,8 @@ def main() -> int:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--port", type=int, default=None,
+                    help="the port to listen on (also \"port\" in the config; default: 8095)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -8116,6 +8134,7 @@ def main() -> int:
         cfg["replicas"] = a.replicas
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    a.port = port_for(a.port, cfg)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()

@@ -23,8 +23,12 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+// Query heads per KV head. The prompt kernels take G as a template parameter (12 for Qwen3.8, 8 for Qwen4-35B-A3B, see
+// qsa_prompt_attn_batch); the parameter named G shadows this constant inside them. The constant itself still serves the
+// decode split kernels and the HIP WMMA kernel, which are compiled for 12 heads only.
+constexpr int G = 12;
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
+static_assert(HD == strata::core::kQwen4Geometry.head_dim && 8 == strata::core::kQwen4Geometry.n_head / strata::core::kQwen4Geometry.n_head_kv, "qsa_prompt_attn's G=8 instance is for core/geometry.hpp kQwen4Geometry");
 #ifndef D1_CH
 #define D1_CH 32
 #endif
@@ -110,7 +114,9 @@ struct Smem {
     long long row[CH];
 };
 
-template <int KV_MODE, bool PF = false>
+// G = query heads per KV head: the MMA tile is 16 rows (gid and gid + 8), rows G..15 are zero padding. Every row that
+// is written (gid < 8 always, gid + 8 under the `< G` guard) is a real head, and no reduction crosses rows.
+template <int G, int KV_MODE, bool PF = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
@@ -534,11 +540,17 @@ __device__ __forceinline__ void cp_async_wait1() {
 #endif
 }
 
+// GATE (STRATA_PF_QSA_FUSE_GATE, qsa_prompt_attn_batch_gated): the epilogue writes fp16(attn * sigmoid(gate)) to o16
+// instead of the fp32 attn, with gate = qf[t, head, HD + d] (qf rows are n_head * 2 * HD: q | gate per head). The
+// product and the sigmoid are the expressions gate_attn evaluates, so the bits are gate_attn's.
+template <int G, bool GATE = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
                                                                  int page_size, float scale_log2,
-                                                                 float* __restrict__ attn, int cap) {
+                                                                 float* __restrict__ attn, int cap,
+                                                                 const float* __restrict__ qf,
+                                                                 uint16_t* __restrict__ o16, int64_t ld16) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
 #if STRATA_PA_SM80
     Smem2& S = *reinterpret_cast<Smem2*>(smem_raw);
@@ -785,12 +797,31 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (GATE) {
+        // this KV head's G query rows: head = kvh * G + row; the output row of query qi is ld16 wide
+        const float* gq = qf + (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;
+        uint16_t* ob = o16 + (size_t) qi * ld16 + (size_t) kvh * G * HD;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int d = dim0 + j * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
-        if (gid + 8 < G)
-            *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        for (int j = 0; j < 8; ++j) {
+            const int d = dim0 + j * 8 + 2 * tig;
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float g0 = gq[(size_t) gid * 2 * HD + d + e];
+                ob[(size_t) gid * HD + d + e] = __half_as_ushort(__float2half_rn(acc[j][e] * i0 * (1.0f / (1.0f + expf(-g0)))));
+                if (gid + 8 < G) {
+                    const float g1 = gq[(size_t) (gid + 8) * 2 * HD + d + e];
+                    ob[(size_t) (gid + 8) * HD + d + e] = __half_as_ushort(__float2half_rn(acc[j][2 + e] * i1 * (1.0f / (1.0f + expf(-g1)))));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = dim0 + j * 8 + 2 * tig;
+            *reinterpret_cast<float2*>(attn + (size_t) gid * HD + d) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+            if (gid + 8 < G)
+                *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+        }
     }
 }
 
@@ -1040,8 +1071,10 @@ __global__ void __launch_bounds__(HD) decode_attn_merge_kernel(const float* __re
 
 
 
+template <int G, bool GATE = false>
 bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf = nullptr,
+               uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs this on several)
     static int t75[64] = {};     // 1: Turing (the kernel's single-stage layout, Smem2T), 2: not
     int dev = 0;
@@ -1054,7 +1087,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const int bytes = (int) (t75[dev] == 1 ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8_kernel<G, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1064,9 +1097,10 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8_kernel<G, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap,
+            GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * ld16 : nullptr, ld16);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1134,23 +1168,25 @@ __device__ __forceinline__ void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uin
 // p.v(c), V(c + 1) while it runs q.k(c + 1) and softmax(c + 1); and only the 12 real head rows of the partial sums
 // and p.  25.5 KB instead of v2's 45.6 KB: three blocks an SM instead of two (one block an SM ran 1.54x slower than
 // two - this kernel waits on latency, not on its MMAs).
+template <int G>
 struct Smem3 {
     int8_t kv[4][2][CH2][64];   // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell
     float sc[4][2][CH2];        // warp, K/V scale of the cell for the warp's group
-    float part[4][G][CH2 + 1];  // q.k per dim group (the 12 head rows)
+    float part[4][G][CH2 + 1];  // q.k per dim group (the G head rows: 12 for Qwen3.8, 8 for Qwen4)
     float p[G][CH2 + 1];
     float alpha[16];
     float lsum[16];
     float mrow[16];
 };
 
+template <int G>
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
                                                                       int page_size, float scale_log2,
                                                                       float* __restrict__ attn, int cap) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
+    Smem3<G>& S = *reinterpret_cast<Smem3<G>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
@@ -1391,28 +1427,29 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     }
 }
 
+template <int G>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
-    const int bytes = (int) sizeof(Smem3);
+    const int bytes = (int) sizeof(Smem3<G>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<G>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1424,7 +1461,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
-template <int KV_MODE, bool PF = false>
+template <int G, int KV_MODE, bool PF = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
             const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};   // per device, as above
@@ -1433,7 +1470,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const int bytes = (int) sizeof(Smem<KV_MODE, PF>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_kernel<G, KV_MODE, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1443,7 +1480,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE, PF><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_kernel<G, KV_MODE, PF><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1508,7 +1545,7 @@ struct Smem70 {
     long long row[CH];
 };
 
-template <int KV_MODE>
+template <int G, int KV_MODE>
 __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
@@ -1805,7 +1842,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         }
 }
 
-template <int KV_MODE>
+template <int G, int KV_MODE>
 bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};
@@ -1814,7 +1851,7 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     const int bytes = (int) sizeof(Smem70<KV_MODE>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_v70_kernel<KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_v70_kernel<G, KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1824,7 +1861,7 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_v70_kernel<KV_MODE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_v70_kernel<G, KV_MODE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1836,7 +1873,7 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     return true;
 }
 #else   // AMD, or a build without STRATA_EXPERIMENTAL_SM60: no m8n8k4 kernel (the caller keeps the old one)
-template <int KV_MODE>
+template <int G, int KV_MODE>
 bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&, float*,
               int64_t, cudaStream_t) {
     return false;
@@ -2251,8 +2288,12 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma = on < 0 ? -1 : (on ? 1 : 0); }
 
-bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+namespace {
+// The whole batch path for one G (query heads per KV head). qsa_prompt_attn_batch chooses G from the shape.
+template <int G>
+bool prompt_attn_batch_g(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    static_assert(G == 8 || G == 12, "prompt attention is instantiated for 12 heads per KV head (Qwen3.8) and 8 (Qwen4)");
     if (n_q <= 0) return true;
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
@@ -2287,7 +2328,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
     (void) turing; (void) volta;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && G == 12 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable())
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
     return false;
@@ -2307,12 +2348,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             return v != nullptr && v[0] == '1';
         }();
         if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
-        return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch<G, 4>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;
-        if (volta) return launch70<3>(q, pools, ids, steps, cap, s, attn, n_q, st);
-        return launch<3>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (volta) return launch70<G, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch<G, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
@@ -2320,7 +2361,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         // for how far the model amplifies an FP32-level change.  Turing always takes it: v2's cp.async does not
         // exist before sm_80.
         static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
-        if (volta) return launch70<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (volta) return launch70<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         // Turing: v2 with register staging instead of cp.async, opt-in (STRATA_PA_V2T=1) until measured
         static const bool v2t = [] { const char* e = std::getenv("STRATA_PA_V2T"); return e != nullptr && e[0] == '1'; }();
         if (v1 || (turing && !v2t)) {
@@ -2328,20 +2369,77 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             // SM), the same bits.  STRATA_PA_V1_PREFETCH=0 / 1 forces it off / on; unset: a Turing card with
             // STRATA_SM75_PERF=1.
             static const int pf_env = [] { const char* e = std::getenv("STRATA_PA_V1_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
-            if (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series())) return launch<1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
-            return launch<1>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            if (pf_env == 1 || (pf_env < 0 && t75 && strata::sm75_series())) return launch<G, 1, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
+            return launch<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
         // STRATA_PROMPT_ATTN_IMMA=1 (opt-in, sm_80+): both products on INT8 tensor cores (prompt_attn_i8v3_kernel)
         if (g_pa_imma < 0) {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
             g_pa_imma = v != nullptr && v[0] == '1' ? 1 : 0;
         }
-        if (g_pa_imma == 1 && !turing) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
-        return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (g_pa_imma == 1 && !turing) return launch_i8v3<G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch_i8<G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
-    if (volta) return launch70<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
-    return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    if (volta) return launch70<G, 0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    return launch<G, 0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+}
+
+// The gated batch for one G: only where the int8-KV kernel (launch_i8, sm_80+) is the one qsa_prompt_attn_batch would run.
+// Anything else returns false with nothing launched, and the caller runs qsa_prompt_attn_batch and gate_attn.
+template <int G>
+bool prompt_attn_gated_g(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                         const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, void* stream) {
+#if defined(__HIPCC__)
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
+    return false;   // the tensor-core kernels are compiled out on AMD
+#else
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table) return false;
+    if (ld16 < s.n_head * HD || qf == nullptr || o16 == nullptr) return false;
+    if (pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr) return false;
+    if (pools.k_q4 != nullptr || pools.v_q4 != nullptr) return false;
+    // the same routing as prompt_attn_batch_g: not the first version (STRATA_PROMPT_ATTN_V1), not the INT8 MMA kernel
+    // (STRATA_PROMPT_ATTN_IMMA=1), and a card of sm_80 or newer (STRATA_QSA_WARP=1|attn runs as a Turing card)
+    static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
+    if (v1) return false;
+    if (g_pa_imma < 0) {
+        const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
+        g_pa_imma = v != nullptr && v[0] == '1' ? 1 : 0;
+    }
+    if (g_pa_imma == 1) return false;
+    const char* w = std::getenv("STRATA_QSA_WARP");
+    if (w != nullptr && (!std::strcmp(w, "1") || !std::strcmp(w, "attn"))) return false;
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (strata::cc_major_of(major) < 8) return false;
+    return launch_i8<G, true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#endif
+}
+}  // namespace
+
+// G comes from the shape: 24 / 16 heads with 2 KV heads (Qwen3.8 / Qwen4-35B-A3B). Any other ratio: false, nothing launched.
+bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return true;
+    if (s.n_head_kv <= 0) return false;
+    if (s.n_head == 12 * s.n_head_kv) return prompt_attn_batch_g<12>(q, pools, ids, steps, cap, s, attn, n_q, stream);
+    if (s.n_head == 8 * s.n_head_kv) return prompt_attn_batch_g<8>(q, pools, ids, steps, cap, s, attn, n_q, stream);
+    return false;
+}
+
+// Same arguments as qsa_prompt_attn_batch except the output: o16[t * ld16 + h * HD + d] = fp16(attn * sigmoid(qf[t, h, HD + d]))
+// with qf the query rows (n_head * 2 * HD per token, q | gate per head), i.e. the bits qsa_prompt_attn_batch followed by
+// gate_attn gives. ld16 >= n_head * HD. Nothing is launched on false; the caller then runs the two-step path.
+bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
+                                 void* stream) {
+    if (n_q <= 0 || s.n_head_kv <= 0) return false;
+    if (s.n_head == 12 * s.n_head_kv) return prompt_attn_gated_g<12>(q, pools, ids, steps, cap, s, qf, o16, ld16, n_q, stream);
+    if (s.n_head == 8 * s.n_head_kv) return prompt_attn_gated_g<8>(q, pools, ids, steps, cap, s, qf, o16, ld16, n_q, stream);
+    return false;
 }
 
 }  // namespace strata::kernels

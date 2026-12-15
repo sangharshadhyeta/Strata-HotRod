@@ -372,4 +372,8 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+// The indexer's pins: key width, pooling block and rotary slice (D, R, ROT above).
+bool native_qsa_indexer_shape_supported(int64_t idx_key_dim, int64_t idx_block, int64_t n_rot) {
+    return idx_key_dim == D && idx_block == R && n_rot == ROT;
+}
 } // namespace strata::kernels

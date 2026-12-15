@@ -259,6 +259,12 @@ class ConversationCacheCard(unittest.TestCase):
         for el in ("cc-card", "cc-slots-text", "cc-mem-text", "cc-facts", "cc-note"):
             self.assertIn(f'id="{el}"', html)
             self.assertIn(f'"{el}"', js)
+        # the Context fill card's whole-VRAM bar: its segments, values and text, and the RAM and temperature rows
+        for el in ("vram-text", "vram-stack", "vram-seg-cache", "vram-seg-rest", "vram-seg-free", "vram-legend",
+                   "vram-val-cache", "vram-val-rest", "vram-val-free", "ram-text", "ram-bar", "temp-text", "temp-bar"):
+            self.assertIn(f'id="{el}"', html)
+            self.assertIn(f'"{el}"', js)
+        self.assertNotIn('id="slots-', html)                       # the old expert-only bar is gone
 
 
 if __name__ == "__main__":

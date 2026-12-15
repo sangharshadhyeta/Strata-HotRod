@@ -1162,6 +1162,9 @@ bool own_chunk_env(int sized_chunk, int& chunk, bool& env_set, std::string& err)
     return true;
 }
 
+// The model's core range default: the middle third of the layers (n_layers / kCoreThirds from each end).  Qwen3.8's 48 layers give 16 and 32.
+constexpr int64_t kCoreThirds = 3;
+
 // The own core range: the adapter's own fields (LoopAdapter's core_start / core_end, as a sidecar would set them), or STRATA_LOOP_OWN_CORE="lo-hi"
 // (checked against n_layers).  The engine holds no other loop geometry for a model without a file.
 bool own_core_env(LoopAdapter& cfg, std::string& err) {
@@ -1321,7 +1324,7 @@ void loop_adapter_free() {
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
-                       int64_t n_embd, int64_t hc, std::string& summary, std::string& err) {
+                       int64_t n_embd, int64_t hc, int64_t k, std::string& summary, std::string& err) {
     loop_adapter_free();
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
@@ -1339,7 +1342,17 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.n_embd = n_embd;
     cfg.hc = hc;
     cfg.hc_dim = n_embd * hc;
+    cfg.k = k;
     cfg.ckpt_path = safetensors_path;
+    // The record layout is the route's k: the loop's records and kernels are instances of it (native_router.cu), so any other k is refused here.
+    if (!loop_records_k_supported(k)) {
+        err = "loop_adapter: the loop has no record layout for top-" + std::to_string(k) + " routing (the route kernels: 8 and 10)";
+        return false;
+    }
+    // The default core range: the middle third of this model's layers (kCoreThirds), from n_layers alone.  Qwen3.8's 48 layers give [16, 32),
+    // the range this code always had; a sidecar (.json) or STRATA_LOOP_OWN_CORE still overrides it.
+    cfg.core_start = (int) (n_layers / kCoreThirds);
+    cfg.core_end = (int) (n_layers - n_layers / kCoreThirds);
     bool per_pass_cond = true;
     const bool own = safetensors_path == "own";
     int64_t own_free_bytes = 0;     // own mode: the free VRAM of the loading device at load (0 = not measured)
@@ -1425,7 +1438,12 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     } else {
         std::map<std::string, HostTensor> tensors;
         if (!load_safetensors_cpu(safetensors_path, tensors, err)) return false;
-        if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+        if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) {
+            // a file trained for another width or stream count (the borrowed adapter is Qwen3.8's): one line, and nothing is loaded
+            err = "loop_adapter: " + safetensors_path + " does not fit this model (n_embd " + std::to_string(n_embd) + ", " +
+                  std::to_string(hc) + " streams): " + err;
+            return false;
+        }
     }
 
     cfg.is_loaded = true;
@@ -2318,16 +2336,16 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 // is independent (its own ten picks, its own logits), so there is no reduction and no block-size assumption: any launch shape is correct.
 namespace {
 __global__ void loop_pin_picks_kernel(const float* __restrict__ logits, int64_t ne, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                      const int32_t* __restrict__ orig, int64_t T) {
+                                      const int32_t* __restrict__ orig, int64_t T, int k) {
     const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T) return;
-    loop_pin_row(logits + t * ne, orig + t * 10, ids + t * 10, weights + t * 10);
+    loop_pin_row(logits + t * ne, orig + t * k, ids + t * k, weights + t * k, k);
 }
 }  // namespace
 
-void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, void* stream) {
+void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, int k, void* stream) {
     if (T <= 0) return;
-    loop_pin_picks_kernel<<<(unsigned) ((T + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(logits, ne, ids, weights, orig, T);
+    loop_pin_picks_kernel<<<(unsigned) ((T + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(logits, ne, ids, weights, orig, T, k);
 }
 
 }  // namespace strata::kernels

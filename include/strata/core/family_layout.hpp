@@ -33,6 +33,14 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
     const std::string p = std::string(strata::model_family_arch(family)) + ".";
+    if (family != strata::ModelFamily::Qwen35Moe) {
+        // qwen4exp: ONE reader owns the geometry (gguf_reader.hpp read_geometry), including the layer count
+        // (block_count minus the nextn block) and every field the shape check compares.
+        err = strata::read_geometry(meta, g);
+        if (!err.empty()) return false;
+        top_k = g.n_expert_used;
+        return true;
+    }
     g = ModelGeometry{};
     g.family = family;
     // a key the file carries replaces the default; `required` keys were checked present by the guard
@@ -97,42 +105,30 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
-    if (g.family != c.family)
+    if (g.family != ModelFamily::Qwen4Exp)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
-               "for " + strata::model_family_title(c.family);
-    struct F {
-        const char* what;
-        int64_t got, want;
-    };
-    const F fields[] = {
-        {"embedding_length", g.n_embd, c.n_embd},
-        {"the layer count", g.n_layers, c.n_layers},
-        {"full_attention_interval", g.qsa_interval, c.qsa_interval},
-        {"ssm.state_size", g.ssm_state_size, c.ssm_state_size},
-        {"ssm.group_count", g.ssm_k_heads, c.ssm_k_heads},
-        {"ssm.time_step_rank", g.ssm_v_heads, c.ssm_v_heads},
-        {"ssm.conv_kernel", g.ssm_d_conv, c.ssm_d_conv},
-        {"the GDN conv channels", g.ssm_conv_channels, c.ssm_conv_channels},
-        {"ssm.inner_size", g.ssm_value_dim, c.ssm_value_dim},
-        {"attention.head_count", g.n_head, c.n_head},
-        {"attention.head_count_kv", g.n_head_kv, c.n_head_kv},
-        {"attention.key_length", g.head_dim, c.head_dim},
-        {"attention.indexer.head_count", g.idx_q_heads, c.idx_q_heads},
-        {"attention.indexer.key_length", g.idx_key_dim, c.idx_key_dim},
-        {"hyper_connection.count", g.hc, c.hc},
-        {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
-        {"expert_feed_forward_length", g.n_ff, c.n_ff},
-        {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
-    };
-    for (const F& f : fields)
-        if (f.got != f.want) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", f.what,
-                          (long long) f.got, (long long) f.want);
-            return buf;
-        }
+               "for " + strata::model_family_title(strata::ModelFamily::Qwen4Exp);
+    // The table (core/geometry.hpp) is the list of shapes this build runs.  A file passes when its shape equals one
+    // entry; the nextn count is not compared (the no-MTP path skips that block), nor are the expert count and top-k.
+    const GeometryMatch m = match_supported_geometry(g);
+    if (!m.ok) {
+        char buf[320];
+        if (m.eps)
+            std::snprintf(buf, sizeof buf, "%s is %g, this engine's kernels are built for %s (%g)", m.key, m.got_eps,
+                          supported_geometry_name(m.id), m.want_eps);
+        else
+            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %s (%lld)", m.key,
+                          (long long) m.got, supported_geometry_name(m.id), (long long) m.want);
+        return buf;
+    }
+    // the routed and shared expert widths are one width in both supported geometries (read_geometry checks the file)
+    const ModelGeometry& c = supported_geometry(m.id);
+    if (g.n_ff_shexp != c.n_ff_shexp) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "expert_shared_feed_forward_length is %lld, this engine's kernels are built for "
+                      "%s (%lld)", (long long) g.n_ff_shexp, supported_geometry_name(m.id), (long long) c.n_ff_shexp);
+        return buf;
+    }
     return {};
 }
 
@@ -267,7 +263,10 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    // The trunk is always walked.  The in-file MTP block is walked only by a family whose table names it (qwen35moe,
+    // layout_table_complete); a qwen4exp file's nextn block is skipped, so a pack without one checks the same.
+    const int64_t walk = g.n_layers + (layout_table_complete(g) ? g.n_mtp_layers : 0);
+    for (int64_t l = 0; l < walk; ++l)
         for (const TensorWant& w : layer_tensors(g, l))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
     if (layout_table_complete(g)) {

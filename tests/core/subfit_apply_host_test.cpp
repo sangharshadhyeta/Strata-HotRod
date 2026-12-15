@@ -66,6 +66,7 @@ struct World {
 
 Config cfg() {
     Config c;
+    c.experts = 512;
     c.ladder = false;   // these tests cover the pair level alone (subfit_ladder_test covers the ladder)
     c.n = N;
     c.rank = R;
@@ -139,14 +140,14 @@ void test_rule() {
 // ---- the packer, through a real learner
 void test_packer() {
     Learner L(cfg());
-    UploadPacker P(NL);
+    UploadPacker P(NL, 512);
     World learn(11, 0.5f), flip(11, 0.5f);
 
     // a fresh packer's mirror is all -1 and the counts are 0
-    CHECK(P.lut().size() == table_size(NL), "packer: the mirror holds the three levels (pairs, experts, layers)");
-    CHECK(P.lut()[UploadPacker::lut_index(1, 511, 511)] == -1, "packer: a fresh mirror is -1");
+    CHECK(P.lut().size() == table_size(NL, 512), "packer: the mirror holds the three levels (pairs, experts, layers)");
+    CHECK(P.lut()[P.index(1, 511, 511)] == -1, "packer: a fresh mirror is -1");
     CHECK(P.fit_n()[0] == 0 && P.fit_n()[1] == 0, "packer: a fresh count is 0");
-    CHECK(UploadPacker::lut_index(1, 2, 3) == ((size_t) 1 * 512 + 2) * 512 + 3, "packer: the index is (layer*512+e)*512+s");
+    CHECK(P.index(1, 2, 3) == ((size_t) 1 * 512 + 2) * 512 + 3, "packer: the index is (layer*512+e)*512+s");
 
     // fit (0, 1, 2) over two requests; the packer's writes carry the slot's fp16 B and c and the residual
     request(L, learn, 0, 1, 2, 100, 0.8f, false);
@@ -157,11 +158,11 @@ void test_packer() {
     P.pack(c2, lw, sw);
     CHECK(!lw.empty() && !sw.empty(), "packer: the fit gives LUT writes and a slot write");
     const int slot = L.lookup(0, 1, 2);
-    CHECK(P.lut()[UploadPacker::lut_index(0, 1, 2)] == slot, "packer: the mirror holds the learner's slot for the pair");
+    CHECK(P.lut()[P.index(0, 1, 2)] == slot, "packer: the mirror holds the learner's slot for the pair");
     CHECK(P.fit_n()[0] == 1 && P.fit_n()[1] == 0, "packer: the fitted count of layer 0 is 1");
     bool saw_lut = false;
     for (const LutWrite& w : lw)
-        if (w.index == UploadPacker::lut_index(0, 1, 2) && w.value == slot) saw_lut = true;
+        if (w.index == P.index(0, 1, 2) && w.value == slot) saw_lut = true;
     CHECK(saw_lut, "packer: the LUT write is (index of (0,1,2), slot)");
     const SlotWrite* s0 = nullptr;
     for (const SlotWrite& w : sw)
@@ -186,11 +187,11 @@ void test_packer() {
     for (int l = 0; l < NL; ++l)
         for (int e = 0; e < 512; ++e)
             for (int s = 0; s < 512; ++s)
-                if (P.lut()[UploadPacker::lut_index(l, e, s)] != (int16_t) L.lookup(l, e, s)) mirror_ok = false;
+                if (P.lut()[P.index(l, e, s)] != (int16_t) L.lookup(l, e, s)) mirror_ok = false;
     CHECK(mirror_ok, "packer: the mirror equals the learner's lookup for every key");
 
     // all_fitted() of a fresh packer gives the same state (the upload at start after a load)
-    UploadPacker P2(NL);
+    UploadPacker P2(NL, 512);
     std::vector<LutWrite> lw2;
     std::vector<SlotWrite> sw2;
     P2.pack(L.all_fitted(), lw2, sw2);
@@ -202,7 +203,7 @@ void test_packer() {
         std::vector<LutWrite> lw3;
         std::vector<SlotWrite> sw3;
         P.pack(c3, lw3, sw3);
-        CHECK(P.lut()[UploadPacker::lut_index(0, 1, 2)] == -1, "packer: a revoked pair's LUT entry is -1");
+        CHECK(P.lut()[P.index(0, 1, 2)] == -1, "packer: a revoked pair's LUT entry is -1");
         CHECK(P.fit_n()[0] == 0, "packer: a revoked pair leaves the layer's count at 0");
         bool freed = false;
         for (const SlotWrite& w : sw3)
