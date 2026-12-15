@@ -2692,6 +2692,12 @@ bool qdh_pool_rows_open() {
         if (d->pool()) return true;
     return false;
 }
+// QDH demand gate: some row of the spec has a `gate` key (the head then records the entropy launch).
+bool qdh_gate_entropy_on() {
+    for (auto& d : g_qdh_decs)
+        if (d->gated()) return true;
+    return false;
+}
 // SPEC-substitute-fit shadow samples: the idle-time CPU evaluation of the stand-in on the exact input (subfit_shadow.hpp)
 std::unique_ptr<strata::core::subfit_shadow::Queue> g_shadow;
 std::string g_subfit_pack;                                            // --pack (Verifier::subfit_set_pack)
@@ -3402,6 +3408,35 @@ std::string Verifier::qdh_row_report() {
     return out;
 }
 
+// QDH demand gate (between windows: the window has synced).  The signal is the entropy of row `last`: the last row the window emits (the
+// rule of emitted() in run(): the window ends at the first draft its row before did not confirm), i.e. the model's own next-token
+// distribution at the last accepted position.  The gate of every gated row observes it and sets its weight for the NEXT window.
+void Verifier::qdh_gate_window(int T, const int32_t* tokens, const int32_t* out) {
+    if (next_ != nullptr || gate_ent_ == nullptr || T <= 0 || !qdh_gate_entropy_on()) return;   // (only the head stage has the entropy)
+    if (!gate_ent_live_) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata qdh gate: the head's entropy is not in the window graph; the gated rows stay off\n");
+        }
+        return;
+    }
+    int last = T - 1;
+    for (int t = 1; t < T; ++t)
+        if (tokens[t] != out[t - 1]) {
+            last = t - 1;
+            break;
+        }
+    const OnDevice on(device_);
+    float h = std::nanf("");
+    if (cudaMemcpy(&h, gate_ent_ + last, sizeof h, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        h = std::nanf("");
+    }
+    for (auto& d : g_qdh_decs)
+        if (d->gated()) d->gate_window((double) h, T);
+}
+
 std::string Verifier::standin_learn_report() {
     if (lrn_st_ == nullptr) return "";
     StandinLearnState& st = *lrn_st_;
@@ -3990,6 +4025,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         dyn_gap_ = b.take<float>(route_resident_cfg().dyn_on || route_resident_cfg().fragile_on ? T : 0);   // STRATA_ROUTE_BUDGET_DYN, STRATA_FRAGILE_RECHECK
         dyn_top1_ = b.take<int32_t>(route_resident_cfg().dyn_on || route_resident_cfg().fragile_on ? T : 0);   // the rows' top-1 ids (the flips' argmax)
+        // QDH demand gate: the head's entropy per row (STRATA_QDH_ROW set; the launch is recorded only when a row is gated)
+        const char* qdh_env = std::getenv("STRATA_QDH_ROW");
+        const bool gate_arena = qdh_env != nullptr && qdh_env[0] != '\0';
+        gate_ent_ = b.take<float>(gate_arena ? T : 0);
+        if (!gate_arena) gate_ent_ = nullptr;
         row_shift_ = b.take<float>(route_resident_cfg().fragile_on ? T : 0);   // STRATA_FRAGILE_RECHECK: the stand-ins' moves per row (decode windows)
         // a zero-size take returns the NEXT buffer's address (Bump::take), not null: a switched-off feature must hold no pointer, or
         // a kernel that tests it for null writes into that buffer (row_shift_ into arg_scratch_ broke every token with the re-check off)
@@ -6776,6 +6816,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         // STRATA_ROUTE_BUDGET_DYN: each row's top-1 minus top-2 raw logit (read by route_budget_after, after the window's sync)
         if ((route_resident_cfg().dyn_on || route_resident_cfg().fragile_on) && dyn_gap_ != nullptr) strata::kernels::logits_margin_rows(head_logits_, T, (int) n_vocab_, dyn_gap_, dyn_top1_, cs);
+        // QDH demand gate: each row's entropy beside the pick (read by qdh_gate_window after the window's sync; nothing when no row is gated)
+        if (gate_ent_ != nullptr && qdh_gate_entropy_on()) {
+            strata::kernels::logits_entropy_rows(head_logits_, T, (int) n_vocab_, gate_ent_, cs);
+            gate_ent_live_ = true;
+        }
     }
     if (!stage_mark(cs, kStOther, err)) return false;   // the head
     stamp(g.n_layers, 1, 0);
@@ -8305,6 +8350,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             seg_probe_agree0_[j] = seg_probe_tok_[j][0] == out[0] ? 1 : 0;
         }
     }
+    if (!seg_probing_) qdh_gate_window(T, tokens, out);   // QDH demand gate (no-op unless a row is gated): the window has synced
     loop_skip_window();             // STRATA_LOOP_SKIP=measure (no-op when off): the window has synced
     own_learn_window();             // the own learner (no-op when off): this window's error and step bounds, then the next window's values
     note_nonfinite(T, nullptr);
@@ -11208,6 +11254,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (out != nullptr) stopp_window(T, last_tokens_, out);   // STRATA_LOOP_STOPP (no-op when off)
+    if (out != nullptr) qdh_gate_window(T, last_tokens_, out);   // QDH demand gate (no-op unless a row is gated): done() has seen the window finish
     loop_skip_window();                                        // STRATA_LOOP_SKIP=measure (no-op when off): done() has seen the window finish
     own_learn_window();                                        // the own learner (no-op when off): done() has seen the window finish
     note_nonfinite(T, nullptr);

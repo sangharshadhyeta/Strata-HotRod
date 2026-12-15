@@ -989,6 +989,57 @@ void logits_margin_rows(const float* logits, int n_rows, int n, float* gap, int3
     check("logits_margin_rows");
 }
 
+// QDH demand gate: H = log(S) - W / S with m = max logit, S = sum exp(l - m), W = sum exp(l - m) * (l - m).  One block a row; the sums are
+// double.  A term whose exp is 0 (or NaN) adds nothing, so a -inf logit (a banned token) is 0 * -inf never taken.
+namespace {
+constexpr int kEntropyThreads = 256;
+__global__ void logits_entropy_kernel(const float* __restrict__ logits, int n, float* __restrict__ ent) {
+    __shared__ float sm[kEntropyThreads];
+    __shared__ double ss[kEntropyThreads], sw[kEntropyThreads];
+    const float* l = logits + (size_t) blockIdx.x * (size_t) n;
+    float m = -INFINITY;
+    for (int v = (int) threadIdx.x; v < n; v += kEntropyThreads) m = fmaxf(m, l[v]);
+    sm[threadIdx.x] = m;
+    for (int s = kEntropyThreads / 2; s > 0; s >>= 1) {
+        __syncthreads();
+        if ((int) threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+    }
+    __syncthreads();
+    const float mx = sm[0];
+    double s1 = 0.0, s2 = 0.0;
+    for (int v = (int) threadIdx.x; v < n; v += kEntropyThreads) {
+        const float d = l[v] - mx;
+        const float e = expf(d);
+        if (e > 0.0f) {
+            s1 += (double) e;
+            s2 += (double) e * (double) d;
+        }
+    }
+    ss[threadIdx.x] = s1;
+    sw[threadIdx.x] = s2;
+    for (int s = kEntropyThreads / 2; s > 0; s >>= 1) {
+        __syncthreads();
+        if ((int) threadIdx.x < s) {
+            ss[threadIdx.x] += ss[threadIdx.x + s];
+            sw[threadIdx.x] += sw[threadIdx.x + s];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const double S = ss[0], W = sw[0];
+        const double h = log(S) - W / S;
+        ent[blockIdx.x] = (float) (h < 0.0 ? 0.0 : h);   // rounding can leave a tiny negative; a NaN stays NaN (the comparison is false)
+    }
+}
+
+}  // namespace
+
+void logits_entropy_rows(const float* logits, int n_rows, int n, float* ent, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    logits_entropy_kernel<<<dim3((unsigned) n_rows), kEntropyThreads, 0, (cudaStream_t) stream>>>(logits, n, ent);
+    check("logits_entropy_rows");
+}
+
 // STRATA_MASK=learn: KL(p || q), p = softmax(e), q = softmax(f): sum p (e - f) - lse(e) + lse(f). One block of 1024 threads; the sums are double.
 namespace {
 __device__ double logit_kl_block_sum(double v, double* sh) {

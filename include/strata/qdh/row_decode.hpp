@@ -18,12 +18,18 @@
 //   3. post_launch (captured, after the combine): ye is copied H2D (stream order: after the doorbell's wait), qdh_row_post computes
 //      y = bwd(ye) and bo += g * (y - routed) (skip flags honoured).
 //
+// Demand gate (spec key `gate`, demand_gate.hpp; v2 and pool rows): the row's weight g is 0 while the gate is off, so every launch of the
+// row returns before any work (the same path as g == 0) and, for a pool row, host_hop returns at once (no CPU compute, no SSD read).  The
+// gate state moves between windows only: gate_window() (called by the verifier after each window, with the window's signal) sets g to the
+// spec weight or 0 with set_weights.  An ungated row never calls it.
+//
 // Device memory (bytes), v2 rows: the table in qdh_row_apply's header.  Pool rows: maps 2 * (H * Q) dense or low rank, router 2 NE Q,
 // scratch for max_t rows (q, lr, logits, ye, yb, h is unused), picks, weights, slots, counters 32, skip flags 4 max_t, the means.  No
 // expert is on the device.  Pinned host (not VRAM): q [max_t][Q], ye [max_t][Q], picks and weights [max_t][K], skip [max_t].
 #pragma once
 
 #include "strata/kernels/qdh_row_apply.hpp"
+#include "strata/qdh/demand_gate.hpp"
 #include "strata/qdh/donor_tier.hpp"
 #include "strata/qdh/row.hpp"
 
@@ -89,6 +95,12 @@ public:
     /// blobs dropped, RAM tier use).  "" when the row is off.  Reads the device counters: call between windows only.
     std::string report();
 
+    /// Demand gate: whether this row has one (a `gate` key), and its state.  gate_window: one window has ended with signal sig (NaN: not
+    /// observed) and `rows` rows; a changed state rewrites g (between windows only).  Nothing happens to an ungated or a failed row.
+    bool gated() const { return gated_; }
+    bool gate_on() const { return !gated_ || gate_.on(); }
+    void gate_window(double sig, int64_t rows);
+
     /// With the dump on: writes the dump slots taken so far to <path>.decode when there are new ones.  Called between windows.
     void poll_dump();
 
@@ -100,6 +112,8 @@ private:
     bool router_ = false;
     bool pool_ = false;
     bool pool_off_ = false;               ///< the pool failed at a window: the row is off
+    bool gated_ = false;                  ///< the row has a demand gate (spec key `gate`)
+    DemandGate gate_;                     ///< its state machine (demand_gate.hpp); the state is mirrored in g
     int64_t host_layer_ = -1, donor_layer_ = -1, H_ = 0, Q_ = 0, F_ = 0, NE_ = 0, K_ = 0, C_ = 0, max_t_ = 0, rmax_ = 0;
     float weight_ = 0.0f;
     size_t device_bytes_ = 0, host_bytes_ = 0;

@@ -97,6 +97,8 @@ void DecodeRow::release() {
     picks_host_ = hits_ = misses_ = skipped_host_ = 0;
     pool_ = false;
     pool_off_ = false;
+    gated_ = false;
+    gate_ = DemandGate{};
     device_bytes_ = host_bytes_ = 0;
     open_ = false;
 }
@@ -134,6 +136,8 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     C_ = C;
     max_t_ = max_t;
     weight_ = s.weight;
+    gated_ = s.gate.signal != 0;
+    if (gated_) gate_.configure(s.gate);
     renorm_ = s.donor_renorm;
     min_prob_ = s.min_prob;
     size_t bytes = 0, pinned = 0;
@@ -254,7 +258,7 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     }
 
     // 6. the per-row weights: the spec's weight on every row (set_weights overwrites them between windows)
-    const std::vector<float> g0(T, s.weight);
+    const std::vector<float> g0(T, gated_ ? 0.0f : s.weight);   // a gated row starts off (its gate starts off)
     if (cudaMemcpy(g_, g0.data(), g0.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "qdh row: writing the row weights failed";
@@ -366,6 +370,14 @@ void DecodeRow::post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, 
     kernels::qdh_row_post(args(x_tb, bo_tb, routed_tb, tb, n), stream);
 }
 
+void DecodeRow::gate_window(double sig, int64_t rows) {
+    if (!open_ || !gated_ || pool_off_) return;
+    if (!gate_.observe(sig, rows)) return;
+    std::string err;
+    if (!set_weights(std::vector<float>((size_t) max_t_, gate_.on() ? weight_ : 0.0f), err))
+        std::fprintf(stderr, "strata qdh: the demand gate on layer %lld could not write its state (%s)\n", (long long) host_layer_, err.c_str());
+}
+
 void DecodeRow::pool_fail(const char* why) {
     std::fprintf(stderr, "strata qdh: the donor pool on layer %lld is off (%s); the decode row is off\n", (long long) host_layer_, why);
     pool_off_ = true;
@@ -375,6 +387,7 @@ void DecodeRow::pool_fail(const char* why) {
 
 void DecodeRow::host_hop(int64_t tb, int n) {
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    if (gated_ && !gate_.on()) return;   // demand gate off: no CPU compute, no SSD read (g is 0, so the device side adds nothing)
     strata::kernels::cpu::ExpertPool* pool = g_host_pool;
     if (pool == nullptr) {
         pool_fail("no host expert pool");
@@ -509,6 +522,20 @@ std::string DecodeRow::report() {
         std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n",
                       (long long) host_layer_, (double) weight_, applied, seen);
     std::string out = buf;
+    if (gated_) {   // the demand gate: windows and rows on / off, switches, the mean signal in each state (since open)
+        const DemandGate::Counters& gc = gate_.counters();
+        const DemandGateParams& gp = gate_.params();
+        char gb[420];
+        std::snprintf(gb, sizeof gb,
+                      "strata qdh gate: layer %lld (entropy on %.3f off %.3f ema %.3f dwell %lld warm %lld) since open: windows on %llu off %llu, "
+                      "rows on %llu off %llu, switches %llu, mean signal on %.4f (%llu) off %.4f (%llu), now %s\n",
+                      (long long) host_layer_, gp.t_on, gp.t_off, gp.ema, (long long) gp.dwell, (long long) gp.warm,
+                      (unsigned long long) gc.win_on, (unsigned long long) gc.win_off, (unsigned long long) gc.tok_on,
+                      (unsigned long long) gc.tok_off, (unsigned long long) gc.switches, gc.n_on ? gc.sum_on / (double) gc.n_on : 0.0,
+                      (unsigned long long) gc.n_on, gc.n_off ? gc.sum_off / (double) gc.n_off : 0.0, (unsigned long long) gc.n_off,
+                      gate_.on() ? "on" : "off");
+        out += gb;
+    }
     if (!pool_) return out;
     // pool: the cumulative host counters and the tier's (since open)
     const DonorTier::RowStats ts = tier_->stats(tier_row_);
