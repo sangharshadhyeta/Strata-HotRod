@@ -62,13 +62,31 @@ Decisions taken by the lead (reasons):
 
 ## 2. Per stage
 
-### 1. Record - tool written (`qdh-fit`, `tools/qdh/record_pair.py`), not run
+### 1. Record - WORKS (run 14 Dec 23:10-00:06, gate/record/)
+- Phase G: the 35B answered 60 prompts (max 3000 tokens, 8 min, trace 16.7 GB incl. decode windows); QFN answered 30
+  (max 1500, 23 min). Phase R: 94 conversations (both models' replies with reasoning + repo text, about 100K tokens)
+  replayed through both models with every token traced (QFN 22 min, 35B 3 min).
+- `align.py pairs`: 113,110 paired rows (host share 0.999, donor 0.974 - the donor's extra rows are its template
+  tokens), token-id mismatches 0 - PASS. 6.5x the old recording.
+- `decode-vs-prompt`: 64 decode windows of the 35B, 232 valid (accepted) rows paired with the replay rows of the same
+  tokens, mismatches 0 - PASS (per-layer cosines in gate/record/decode_vs_prompt.json).
+- These runs used the live learned folder (before the copy rule).
+- agnostic: yes - widths and layers from the GGUFs (host 2048 / 40, donor 2560 / 48 printed by the tool).
+### 1 (old heading) - tool written (`qdh-fit`, `tools/qdh/record_pair.py`)
 - gen (each model answers 60 prompts, reasoning kept) / replay-build / replay (max_tokens 1, every token traced). The
   35B's chat template renders a history turn's reasoning_content inside its think block (agent read the template), so
   the replay keeps the reasoning tokens. Self-test with a fake server passes. `align.py pairs` and `decode-vs-prompt`
   added (self-tests: 240/240 paired; 39 valid decode rows at cosine 1.0 on synthetic data).
 - agnostic: yes by reading (tags and URLs only).
-### 2. Pair and fit - streamed fit + return map on expert outputs written (`qdh-fit`), not run on real data
+### 2. Pair and fit - first real run done, split flawed; return map not yet run
+- Fit on the new recording (00:06-00:23, 113,110 rows, coarse scan 40x48 in 568 s): best pair host L0 <-> donor L0,
+  held-out R2 0.384 fwd / 0.340 bwd (val 0.439 / 0.405), train-mean null -0.112 / -0.138, cosine 0.83; then 1<->1
+  0.245/0.256, 2<->2 0.182/0.192. Lower than the 17K prompt-only fit (0.49/0.47). **Cause found by reading the
+  report: the split is consecutive blocks by request (train 1-56, test 71-94) and the replay file puts the model
+  replies first and the repo text last, so the test set is a different kind of text.** Fix (hash split, stratified by
+  kind) being written; refit on the same recording follows.
+- Return map and span did not run: the script called `/usr/bin/python3 -I`, which hides the user site-packages
+  holding numpy. Script fix in progress.
 - `align.py` now accumulates the fit statistics streaming (self-test: streamed = in-memory, test R2 0.978383 both,
   max |dW| 0); low-rank U/V output; train-mean null (replaces the shuffled-target null - to note against the M1 bar).
 - `expert_probe.py return-map`: host routed output (recorded picks, host gating, host GGUF experts) <- donor top-n
@@ -119,8 +137,13 @@ Decisions taken by the lead (reasons):
   runs unchanged. 9 unit tests pass (lead re-ran them).
 - `data/qdh_panel/panel.jsonl`: 144 items (80 old, d001 made unambiguous; 64 new, answers computed by the builder
   `tools/qdh/panel/build_panel.py`, uniqueness asserted by brute force). Lead re-computed d095, d105, d135: match.
-- Open: the three legs on 8095 (host, donor, hybrid); new items' difficulty unmeasured. agnostic: yes (legs are names
-  and URLs; nothing about a model in the tool).
+- **Host leg (35B, serving binary and config, 15 Dec 00:24-01:12, max_tokens 6000, T 0; answers read by the lead,
+  verdicts in /mnt/nvme/strata-data/qdh/panel/review/verdicts.tsv): 135 of 144 right (fit 68/73, held-out 67/71).**
+  One wrong answer: d060 (ordering puzzle) answered 4 after 6.6K characters of thinking that judged the puzzle
+  ambiguous; the lead brute-forced the 120 orderings: one solution, answer 1. Eight without an answer, all at the
+  6,000-token limit while thinking, no artefacts: d018, d081, d082, d083, d090, d091, d103, d133. So the new items do
+  separate (8 of 9 misses are new items). Ran on the live learned folder (queued before the copy rule).
+- Open: donor and hybrid legs. agnostic: yes (legs are names and URLs; nothing about a model in the tool).
 
 ## 2b. Gate runs
 
