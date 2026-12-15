@@ -9,6 +9,9 @@ Four subcommands, in the order the lead runs them.  Nothing here starts or stops
                 reasoning_content, one JSON line each.  Resumable: a prompt id already in --out is skipped.
   replay-build  build ONE replay file for both models: for each prompt, the conversation [user prompt, assistant reply]
                 of model A and then of model B (same order), then plain-text slices of repo files, until --target-tokens.
+  kinds         write the per-request kind sidecar (replay.kinds.jsonl: request, id, kind = model | repo, group) of a replay file;
+                replay-build writes it too.  align.py --kinds reads it.  group = the prompt group: both models' replies to one
+                prompt share it (gen:<tag>:fNNN -> fNNN); a repo slice is its own group (its source).
   replay  (R)   send every conversation of the replay file, in file order, with max_tokens 1 (the router trace, with
                 STRATA_ROUTER_TRACE_PREFILL=1 and _EVERY=1 set by the lead, records every prompt token).
 
@@ -26,6 +29,7 @@ Usage (the lead runs; the selftest uses a local fake server on an ephemeral port
                      [--max-tokens 4096] [--dry-run] [--tokenizer-dir DIR]
   record_pair.py replay-build --gen DIR/gen_A.jsonl --gen DIR/gen_B.jsonl --repo-file FILE [--repo-file FILE ...]
                      --target-tokens 100000 --tokenizer-dir DIR --out DIR/replay.jsonl [--dry-run]
+  record_pair.py kinds --replay DIR/replay.jsonl [--out DIR/replay.kinds.jsonl]   (writes the sidecar of an existing replay file)
   record_pair.py replay --replay DIR/replay.jsonl --key-file KEY.json [--url ...] [--out DIR/replay_log_A.txt] [--dry-run]
   record_pair.py --selftest [--out DIR]
 
@@ -124,6 +128,51 @@ def write_jsonl_line(f, obj):
 
 
 # ---------------------------------------------------------------- prompts
+def kind_of(conv):
+    """The kind of one replay conversation, from its source: 'model' (a model's reply to a prompt) or 'repo' (a slice of repo text)."""
+    src = conv["source"]
+    if src.startswith("gen:"):
+        return "model"
+    if src.startswith("repo:"):
+        return "repo"
+    raise ValueError("replay conversation %s has an unknown source %r" % (conv.get("id"), src))
+
+
+def group_of(conv):
+    """The prompt group of one replay conversation: the prompt id for a model reply (both models' replies to one prompt share it,
+    so a prompt is in one split whichever reply it is), the source itself for a repo slice (its own group)."""
+    src = conv["source"]
+    if src.startswith("gen:"):
+        return src.split(":")[-1]
+    if src.startswith("repo:"):
+        return src
+    raise ValueError("replay conversation %s has an unknown source %r" % (conv.get("id"), src))
+
+
+def kinds_rows(convs):
+    """The per-request kind sidecar of a replay file: one line per conversation, in file order.  The engine numbers the requests of a
+    replay 1, 2, ... in the order they are sent (the replay is sent in file order), so 'request' is the RTR2 request number."""
+    return [{"request": i + 1, "id": c["id"], "kind": kind_of(c), "group": group_of(c)} for i, c in enumerate(convs)]
+
+
+def kinds_path(replay_path):
+    return os.path.splitext(replay_path)[0] + ".kinds.jsonl"
+
+
+def write_kinds(replay_path, out_path=None):
+    """Writes the sidecar (kinds_path by default) from a replay file.  Returns (path, counts by kind)."""
+    convs = read_jsonl(replay_path)
+    rows = kinds_rows(convs)
+    out_path = out_path or kinds_path(replay_path)
+    with open(out_path, "w", encoding="utf-8") as f:
+        for r in rows:
+            write_jsonl_line(f, r)
+    counts = {}
+    for r in rows:
+        counts[r["kind"]] = counts.get(r["kind"], 0) + 1
+    return out_path, counts
+
+
 def cmd_prompts(args):
     panel = read_jsonl(args.panel) if args.panel else []
     rows = [{"id": "f%03d" % i, "category": cat, "prompt": text, "source": "fixed"}
@@ -240,7 +289,16 @@ def cmd_replay_build(args):
     with open(args.out, "w", encoding="utf-8") as f:
         for c in convs:
             write_jsonl_line(f, c)
-    print("wrote %d conversations to %s, total tokens about %d (%s)" % (len(convs), args.out, tokens, label))
+    kp, counts = write_kinds(args.out)
+    print("wrote %d conversations to %s, total tokens about %d (%s); kinds %s written to %s" % (
+        len(convs), args.out, tokens, label, counts, kp))
+    return 0
+
+
+def cmd_kinds(args):
+    """Writes the kind sidecar of an existing replay file (one line per conversation: request, id, kind), from the file itself."""
+    kp, counts = write_kinds(args.replay, args.out)
+    print("wrote %s: kinds %s" % (kp, counts))
     return 0
 
 
@@ -336,6 +394,16 @@ def selftest(out_dir):
         sent = seen[n_before:]
         ok &= len(sent) == len(convs) and all(b["max_tokens"] == 1 and b["temperature"] == 0 for b in sent)
         ok &= [b["messages"] for b in sent] == [c["messages"] for c in convs]      # same file, same order
+        kp = os.path.join(out_dir, "st_replay.kinds.jsonl")
+        ok &= os.path.exists(kp)                                                      # replay-build wrote the sidecar
+        side = read_jsonl(kp)
+        ok &= [s_["request"] for s_ in side] == list(range(1, len(convs) + 1)) and [s_["id"] for s_ in side] == [c["id"] for c in convs]
+        ok &= {s_["kind"] for s_ in side} == {"model", "repo"} and all(
+            s_["kind"] == ("model" if c["source"].startswith("gen:") else "repo") for s_, c in zip(side, convs))
+        ok &= all(s_["group"] == group_of(c) for s_, c in zip(side, convs))           # the group field, from the source
+        ok &= side[0]["group"] == side[1]["group"] and side[0]["group"] != side[2]["group"]   # A and B replies to one prompt
+        ns4 = argparse.Namespace(replay=rp, out=os.path.join(out_dir, "st_kinds_again.jsonl"))
+        ok &= cmd_kinds(ns4) == 0 and read_jsonl(ns4.out) == side                     # the kinds subcommand, same file
         print("RECORD_PAIR SELFTEST: gen rows %d, replay conversations %d, replay requests %d" % (len(rows), len(convs), len(sent)))
     finally:
         srv.shutdown()
@@ -374,6 +442,10 @@ def main(argv=None):
     p.add_argument("--out", default=os.path.join(DEFAULT_OUT, "replay.jsonl"))
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_replay_build)
+    p = sub.add_parser("kinds", help="write the per-request kind sidecar of an existing replay file")
+    p.add_argument("--replay", required=True)
+    p.add_argument("--out", default=None, help="default: the replay file's name with .kinds.jsonl")
+    p.set_defaults(fn=cmd_kinds)
     p = sub.add_parser("replay")
     p.add_argument("--replay", required=True)
     p.add_argument("--key-file")

@@ -10,7 +10,12 @@ Both sides are written by the same layout; the width is read from the GGUF or fr
 What it does
   1. reads both files; pairs requests by their token sequences (voting on (pos, token) keys, so request numbers may differ);
   2. keeps the (request, pos) rows present in every layer of both files (the same tokens on both sides, by construction);
-  3. splits by request: train (with a validation tail for the ridge penalty) and test (held out, whole requests);
+  3. splits by prompt group: train (with a validation tail for the ridge penalty) and test (held out, whole groups).  A group is
+     the prompt (both models' replies to one prompt, from the --kinds sidecar of record_pair.py) or one repo slice.  Default
+     --split hash: each group's key is a sha256 of its name salted by --split-seed; the groups of each kind are ordered by key and
+     cut by the same shares, so every kind is split in the same proportions, and every request takes its group's split (a prompt
+     is never in train for one reply and in test for the other).  Without a sidecar each request is its own group.
+     --split order: the old consecutive blocks by request number (kept for comparison; it does not respect the groups);
   4. coarse scan: every host layer x every donor layer, ridge on a per-layer PCA (--coarse-pca dims), score = mean held-out R^2
      of the two directions; every pair is one streamed statistics pass over the coordinates;
   5. refine the best coarse partner of every host layer (--top N: only the first N) with a reduced-rank ridge in both directions
@@ -23,6 +28,7 @@ What it does
 
 Usage
   align.py --a REC_HOST --b REC_DONOR --out DIR [--top 0] [--coarse-pca 128] [--factor-rank R] [--chunk 4096]
+                [--split hash|order] [--kinds REPLAY.kinds.jsonl] [--split-seed 0]
   align.py pairs --a REC_HOST --b REC_DONOR [--a-gguf GLOB --b-gguf GLOB | --a-h W --b-h W] [--out FILE.json]
   align.py decode-vs-prompt --trace DECODE_TRACE --replay PROMPT_REC [--h W | --gguf GLOB] [--max-windows 64] [--out FILE.json]
   align.py --selftest [--out DIR]          synthetic recordings with a planted layer correspondence and linear maps
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import math
 import os
@@ -394,6 +401,56 @@ def split_requests(reqs_sorted: list, test_frac: float, val_frac: float):
     return set(train), set(val), set(test)
 
 
+def read_sidecar(path: str):
+    """(kinds, groups): {request number: kind} and {request number: prompt group} from a kind sidecar (record_pair.py kinds /
+    replay-build): one JSON line per request.  An older sidecar without the group field gives groups = {} (each request its own)."""
+    kinds, groups = {}, {}
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                row = json.loads(ln)
+                kinds[int(row["request"])] = str(row["kind"])
+                if "group" in row:
+                    groups[int(row["request"])] = str(row["group"])
+    return kinds, groups
+
+
+def group_map(reqs: list, groups: dict) -> dict:
+    """{request: group key}.  A request without a group (no sidecar group field) is a group of its own."""
+    return {r: groups.get(r, "req:%d" % r) for r in reqs}
+
+
+def group_hash(group: str, seed: int = 0) -> int:
+    """The stable cut key of a group: 64 bits of the sha256 of its name, salted by the split seed."""
+    h = hashlib.sha256(b"qdh-split-group-v1:%d:" % seed + group.encode("utf-8")).digest()
+    return int.from_bytes(h[:8], "big")
+
+
+def split_stratified(reqs: list, group_of: dict, kinds: dict, test_frac: float, val_frac: float, seed: int = 0):
+    """Split by prompt group, stratified by kind: the groups of each kind are ordered by group_hash (ties by name) and cut with
+    split_requests' shares (last share test, next validation, rest train); every request takes the split of its group, so a group
+    is never in two splits.  A request without a kind (or with no kinds given) is in the stratum 'unknown'.  Returns (train, val,
+    test) as sets of request numbers."""
+    kind_of_group = {}
+    for r in reqs:
+        g, k = group_of[r], kinds.get(r, "unknown")
+        if kind_of_group.setdefault(g, k) != k:
+            raise ValueError("group %r has requests of two kinds (%r, %r)" % (g, kind_of_group[g], k))
+    by_kind = {}
+    for g, k in kind_of_group.items():
+        by_kind.setdefault(k, []).append(g)
+    split_of = {}
+    for kind in sorted(by_kind):
+        ordered = sorted(by_kind[kind], key=lambda g: (group_hash(g, seed), g))
+        for code, gs in zip(("train", "val", "test"), split_requests(ordered, test_frac, val_frac)):
+            for g in gs:
+                split_of[g] = code
+    out = {"train": set(), "val": set(), "test": set()}
+    for r in reqs:
+        out[split_of[group_of[r]]].add(r)
+    return out["train"], out["val"], out["test"]
+
+
 def r2(Y: np.ndarray, P: np.ndarray) -> float:
     sse = float(((Y - P) ** 2).sum())
     sst = float(((Y - Y.mean(0)) ** 2).sum())
@@ -685,9 +742,33 @@ def coords_of(rec: dict, layer: int, idx: np.ndarray, sub: np.ndarray, p: int, p
     return np.load(path, mmap_mode="r")
 
 
+def split_summary(reqs: list, keyA: np.ndarray, train: set, val: set, test: set, kinds: dict, group_of: dict, method: str,
+                  seed: int) -> dict:
+    """The split per kind, for report.json: prompt groups, requests and paired rows in each of train / val / test, for every kind."""
+    nrows = Counter(keyA.tolist())
+    per = {}
+    seen_group = {}
+    for r in reqs:
+        kind = kinds.get(r, "unknown")
+        e = per.setdefault(kind, {"groups": {"train": 0, "val": 0, "test": 0}, "requests": {"train": 0, "val": 0, "test": 0},
+                                  "rows": {"train": 0, "val": 0, "test": 0}})
+        name = "train" if r in train else "val" if r in val else "test"
+        e["requests"][name] += 1
+        e["rows"][name] += int(nrows[r])
+        if group_of[r] not in seen_group:
+            seen_group[group_of[r]] = name
+            e["groups"][name] += 1
+    return {"method": method, "seed": seed, "stratified_by": "kind" if kinds else None,
+            "grouped_by": ("prompt group" if any(g != "req:%d" % r for r, g in group_of.items()) else "request") if method == "hash"
+            else "request number order",
+            "key": "sha256 of the group name, salted by the split seed" if method == "hash" else "request number order",
+            "per_kind": {k: per[k] for k in sorted(per)}}
+
+
 def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse_pca: int, test_frac: float,
-        val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK) -> dict:
-    """The whole M1 fit, streamed: pairing (pair_recordings), a split by request, a coarse scan on per-layer PCA coordinates (one
+        val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK,
+        split: str = "hash", kinds: dict = None, groups: dict = None) -> dict:
+    """The whole M1 fit, streamed: pairing (pair_recordings), a split by prompt group, a coarse scan on per-layer PCA coordinates (one
     streamed statistics pass per pair, a few thousand rows of each layer in memory at a time), and the full-width refine of the
     best partner of every host layer.  Memory is bounded by chunk x width, so 100K+ paired rows fit in a small cap.
     The shuffled-target null of the earlier in-memory run is replaced by the train-mean null, which is exact from the statistics."""
@@ -699,7 +780,23 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     b2a = m["map"]
     keyA = common // KEY
     reqs = sorted(set(keyA.tolist()))
-    train, val, test = split_requests(reqs, test_frac, val_frac)
+    kinds = dict(kinds or {})
+    groups = dict(groups or {})
+    group_of = group_map(reqs, groups)
+    if split == "order":
+        train, val, test = split_requests(reqs, test_frac, val_frac)
+    elif split == "hash":
+        train, val, test = split_stratified(reqs, group_of, kinds, test_frac, val_frac, seed)
+    else:
+        raise ValueError("split must be 'hash' or 'order', not %r" % split)
+    unknown = [r for r in reqs if r not in kinds]
+    if kinds and unknown:
+        print("WARNING: %d of %d requests have no kind in the kinds file (stratum 'unknown'): %s" % (
+            len(unknown), len(reqs), unknown[:10]), flush=True)
+    if kinds and not groups:
+        print("WARNING: the kinds file has no group field: each request is its own group (regenerate it with record_pair.py kinds)",
+              flush=True)
+    split_info = split_summary(reqs, keyA, train, val, test, kinds, group_of, split, seed)
     codes = np.full(len(common), -1, np.int8)
     for code, rs in ((TR, train), (VA, val), (TE, test)):
         codes[np.isin(keyA, list(rs))] = code
@@ -769,9 +866,10 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     pairs.sort(key=lambda p: -(p["fwd"]["test_r2"] + p["bwd"]["test_r2"]))
     report = {"a": {"path": a_path, "H": a_h, "k": recA["k"], "layers": len(la)},
               "b": {"path": b_path, "H": b_h, "k": recB["k"], "layers": len(lb)},
-              "rows": rows, "params": {"top": top, "coarse_pca": coarse_pca, "test_frac": test_frac, "val_frac": val_frac,
+              "rows": rows, "split": split_info,
+              "params": {"top": top, "coarse_pca": coarse_pca, "test_frac": test_frac, "val_frac": val_frac,
                                        "lambdas": list(LAMBDAS), "chunk": chunk, "factor_rank": factor_rank,
-                                       "null": "train mean (exact from the statistics)"},
+                                       "null": "train mean (exact from the statistics)", "split": split, "split_seed": seed},
               "coarse_r2": {"a_layers": la, "b_layers": lb, "matrix": S.round(5).tolist()},
               "splits": {"train": sorted(train), "val": sorted(val), "test": sorted(test)},   # host request numbers
               "pairs": pairs, "seconds": round(time.time() - t0, 1)}
@@ -1193,6 +1291,71 @@ def write_gguf(path: str, kv: dict, tensors: list) -> None:
         f.write(head + b"\0" * pad)
 
 
+def selftest_split(out: str) -> bool:
+    """The split: prompt groups (both replies of one prompt, and a repo slice) are cut whole, the stratified cut gives every kind its
+    shares, the cut is deterministic and follows the salt, the sidecar reads back (with and without the group field), and the order
+    split is the old consecutive blocks."""
+    os.makedirs(out, exist_ok=True)
+    ok = True
+    # --- 40 model requests (20 prompts, each answered by two models: requests 2p-1, 2p) and 20 repo requests (one group each)
+    reqs = list(range(1, 61))
+    kinds = {r: ("model" if r <= 40 else "repo") for r in reqs}
+    group_of = {r: ("f%03d" % ((r + 1) // 2)) if r <= 40 else "repo:x.py@%d" % (r * 400) for r in reqs}
+    tr, va, te = split_stratified(reqs, group_of, kinds, 0.25, 0.2, seed=0)
+    # 20 model groups: test ceil(0.25*20)=5, val ceil(0.2*15)=3, train 12 -> requests 10 / 6 / 24; 20 repo groups: 5 / 3 / 12
+    want = {"model": (24, 6, 10), "repo": (12, 3, 5)}
+    got = {}
+    for kind in want:
+        mem = [r for r in reqs if kinds[r] == kind]
+        got[kind] = (len([r for r in mem if r in tr]), len([r for r in mem if r in va]), len([r for r in mem if r in te]))
+    cut_ok = got == want and not (tr & va) and not (tr & te) and not (va & te) and (tr | va | te) == set(reqs)
+    print("SELFTEST group cut (train, val, test requests) per kind: %s, want %s: %s" % (got, want, cut_ok))
+    ok &= cut_ok
+    # --- two requests of one group always in the same split (the two replies of a prompt), for several salts
+    together = True
+    for seed in (0, 1, 2, 3, 17):
+        t2, v2, e2 = split_stratified(reqs, group_of, kinds, 0.25, 0.2, seed=seed)
+        where = {}
+        for name, part in (("train", t2), ("val", v2), ("test", e2)):
+            for r in part:
+                where[r] = name
+        for p in range(1, 21):
+            together &= where[2 * p - 1] == where[2 * p]
+        together &= [sum(1 for r in part if kinds[r] == "model") for part in (t2, v2, e2)] == [24, 6, 10]
+    print("SELFTEST both replies of a prompt in one split, for 5 salts: %s" % together)
+    ok &= together
+    # --- deterministic, and another salt gives another cut of the groups
+    ok &= split_stratified(reqs, group_of, kinds, 0.25, 0.2, seed=0) == (tr, va, te)
+    print("SELFTEST cut is deterministic for a salt: %s" % (split_stratified(reqs, group_of, kinds, 0.25, 0.2, seed=0) == (tr, va, te)))
+    # --- a group with two kinds is refused
+    try:
+        split_stratified(reqs, {**group_of, 41: "f001"}, kinds, 0.25, 0.2)      # request 41 (repo) in a model group
+        mixed_ok = False
+    except ValueError:
+        mixed_ok = True
+    print("SELFTEST a group of two kinds is refused: %s" % mixed_ok)
+    ok &= mixed_ok
+    # --- the order split is the old one
+    order_ok = split_requests(reqs, 0.25, 0.2) == (set(reqs[:36]), set(reqs[36:45]), set(reqs[45:]))   # 60: test 15, val 9, train 36
+    print("SELFTEST order split is the consecutive blocks: %s" % order_ok)
+    ok &= order_ok
+    # --- the sidecar reads back: the group field, and an old sidecar without it gives no groups
+    path = os.path.join(out, "kinds.jsonl")
+    rows = [{"request": r, "id": "rp%04d" % (r - 1), "kind": kinds[r], "group": group_of[r]} for r in (1, 2, 41)]
+    with open(path, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+    k_, g_ = read_sidecar(path)
+    ok &= k_ == {1: "model", 2: "model", 41: "repo"} and g_ == {1: "f001", 2: "f001", 41: "repo:x.py@16400"}
+    old = os.path.join(out, "kinds_old.jsonl")
+    with open(old, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps({"request": row["request"], "id": row["id"], "kind": row["kind"]}) + "\n")
+    ok &= read_sidecar(old) == ({1: "model", 2: "model", 41: "repo"}, {}) and group_map([1, 2], {}) == {1: "req:1", 2: "req:2"}
+    print("SELFTEST split: groups cut whole, stratified cut, deterministic, order split, sidecar with and without groups: %s" % ok)
+    return ok
+
+
 def selftest(out: str) -> int:
     """Two synthetic recordings of the same 24 prompts: a host-like one (H=32, k=2, 5 layers) and a donor-like one (H=40, k=3, 6 layers).
     Planted correspondence: each matched pair of layers is a linear function of one shared latent (plus noise); the other layers
@@ -1224,7 +1387,13 @@ def selftest(out: str) -> int:
     seqs_b = [seqs[p] for p in perm]
     B_perm = {j: v[perm] for j, v in B_layers.items()}
     write_rtr2(pb, seqs_b, B_perm, Hb, kb, [100 + int(x) for x in range(n_seq)], rng)
-    rep = run(pa, Ha, pb, Hb, out, top=0, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4)
+    kinds = {r: ("model" if r <= 16 else "repo") for r in range(1, n_seq + 1)}      # two kinds, exercises the per-kind report
+    rep = run(pa, Ha, pb, Hb, out, top=0, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4, kinds=kinds)
+    per = rep["split"]["per_kind"]
+    split_rows_ok = (set(per) == {"model", "repo"} and sum(sum(v["rows"].values()) for v in per.values()) == rep["rows"]["common"]
+                     and all(per[k]["requests"]["test"] > 0 for k in per))
+    print("SELFTEST split per kind (requests / rows): %s; sums equal the rows: %s" % (
+        {k: (v["requests"], v["rows"]) for k, v in per.items()}, split_rows_ok))
     got = {(p["a_layer"], p["b_layer"]) for p in rep["pairs"][:len(planted)]}
     ok_pairs = got == planted
     planted_r2 = [p["fwd"]["test_r2"] for p in rep["pairs"] if (p["a_layer"], p["b_layer"]) in planted]
@@ -1234,7 +1403,8 @@ def selftest(out: str) -> int:
     print("SELFTEST other pairs' fwd test R2 (max): %s" % ("%.3f" % max(other_r2) if other_r2 else "n/a"))
     stream_ok = fit_rr_stream_selftest()
     print("SELFTEST streamed fit == in-memory fit:", stream_ok)
-    good = ok_pairs and min(planted_r2) > 0.95 and stream_ok and selftest_items2(os.path.join(out, "items2"))
+    good = (ok_pairs and min(planted_r2) > 0.95 and stream_ok and split_rows_ok and selftest_split(os.path.join(out, "split"))
+            and selftest_items2(os.path.join(out, "items2")))
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
@@ -1272,6 +1442,11 @@ def main(argv=None) -> int:
     ap.add_argument("--val-frac", type=float, default=0.2, help="share of the training requests used to pick the penalty")
     ap.add_argument("--factor-rank", type=int, default=0, help="also write the low-rank factors U [d_in, r], V [r, d_out] of this rank "
                     "(maps/<tag>_fwd_U.npy ...): W = U V; 0: none")
+    ap.add_argument("--split", choices=("hash", "order"), default="hash",
+                    help="hash: stratified by kind, the prompt groups cut by a hash of their name (default); order: consecutive blocks by "
+                         "request number (the first run's split)")
+    ap.add_argument("--kinds", default=None, help="the kind sidecar of the replay (kind, prompt group per request; record_pair.py kinds)")
+    ap.add_argument("--split-seed", type=int, default=0, help="salt of the hash of the groups (another seed, another split)")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="rows per streamed block (memory)")
     ap.add_argument("--selftest", action="store_true", help="run the synthetic test (writes its files under --out)")
     args = ap.parse_args(argv)
@@ -1281,8 +1456,9 @@ def main(argv=None) -> int:
         ap.error("--a and --b are required (or --selftest, or the subcommands pairs / decode-vs-prompt)")
     Ha, _ = resolve_width(args.a, args.a_h, None)
     Hb, _ = resolve_width(args.b, args.b_h, None)
+    kinds, groups = read_sidecar(args.kinds) if args.kinds else (None, None)
     run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac,
-        factor_rank=args.factor_rank, chunk=args.chunk)
+        seed=args.split_seed, factor_rank=args.factor_rank, chunk=args.chunk, split=args.split, kinds=kinds, groups=groups)
     return 0
 
 

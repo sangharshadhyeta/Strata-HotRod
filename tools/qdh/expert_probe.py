@@ -258,9 +258,7 @@ def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_
         idxA = {l: v[sub] for l, v in idxA.items()}
         idxB = {l: v[sub] for l, v in idxB.items()}
     keyA = common // align.KEY
-    codes = np.full(len(common), -1, np.int8)
-    for code, key in ((align.TR, "train"), (align.VA, "val"), (align.TE, "test")):
-        codes[np.isin(keyA, rep["splits"][key])] = code
+    codes = codes_from_report(rep, keyA)
     print("paired %d common tokens from %d host requests (report split: test %d requests)" % (
         len(common), len(set(keyA.tolist())), len(rep["splits"]["test"])), flush=True)
     tensA, tensB = lt.tensor_table(a_gguf), lt.tensor_table(b_gguf)
@@ -411,6 +409,19 @@ def fit_return_maps(rep: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, c
     return {"n": n, "rank": rank, "pairs": results, "seconds": round(time.time() - t0, 1)}
 
 
+def codes_from_report(rep: dict, keyA: np.ndarray) -> np.ndarray:
+    """The split code of every paired row, from the align report's split (host request numbers): the same split as align.py fitted
+    on, whatever method made it (report['split']).  Rows of requests in no split get -1 and are left out of every fit."""
+    codes = np.full(len(keyA), -1, np.int8)
+    for code, key in ((align.TR, "train"), (align.VA, "val"), (align.TE, "test")):
+        codes[np.isin(keyA, rep["splits"][key])] = code
+    info = rep.get("split") or {}
+    print("split from the report: method %s%s; unassigned rows %d of %d" % (
+        info.get("method", "order (report predates the split method)"),
+        ", stratified by kind" if info.get("stratified_by") else "", int((codes < 0).sum()), len(codes)), flush=True)
+    return codes
+
+
 def return_map(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, pairs: list, n: int, rank: int, out: str,
                stride: int = 1, chunk: int = align.CHUNK) -> dict:
     """The GGUF entry point of fit_return_maps: widths, gating, expert selection bias and the routers come from the files (align.
@@ -427,9 +438,7 @@ def return_map(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: 
         idxA = {l: v[sub] for l, v in idxA.items()}
         idxB = {l: v[sub] for l, v in idxB.items()}
     keyA = common // align.KEY
-    codes = np.full(len(common), -1, np.int8)
-    for code, key in ((align.TR, "train"), (align.VA, "val"), (align.TE, "test")):
-        codes[np.isin(keyA, rep["splits"][key])] = code
+    codes = codes_from_report(rep, keyA)
     tensA, tensB = lt.tensor_table(a_gguf), lt.tensor_table(b_gguf)
     infoA, infoB = align.model_info(a_gguf), align.model_info(b_gguf)
     if infoA["n_embd"] != ha or infoB["n_embd"] != hb:
