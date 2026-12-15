@@ -231,3 +231,6 @@ Step 1: `grad_chunk` returns g_bo (test_stage_a 7/7). Step 2: the offline expert
 ### 15 Dec: attention-weights recording (branch router-attn)
 Merged rt-attn (AAR module and ATTNW trace) onto router-jump f561370b5 with no conflicts. align.py read the ATTNW (0xFFF9) and MIXPART (0xFFFC) records as decode records; fixed (cba2b96f1, tools/qdh/test_align_rtr2.py 5/5). Layout and status: DESIGN-router.md 12.13. Header scan of the attn1 file (H = 2048) parses 181 records after byte 4770032. C++ read by hand: no definite compile errors; nothing built or run.
 
+
+### 15 Dec: decode attention window, stage 1 (branch decode-attnw; not compiled, not run)
+`STRATA_ATTNW_DECODE=M` (with STRATA_ROUTER_TRACE) writes the head-mean attention window of every decode row at every QSA layer to `<trace>.attnwd` (RAD1); recording only, default path unchanged (guards in DESIGN-router.md 16.7). Reader and tests: tools/router_grad/rad1.py, test_rad1.py (16/16 synthetic checks). Gate checker: tools/router_grad/check_attnwd.py (dump AWD1 vs attnw_reference.py; self-tested on synthetic data). Refused with one line for KV streaming, the split attention, and the lane-cell, pre-sm_75, INT8 v3 and gfx906 swizzle chunk variants. Open: the 35B serving variant and branch, the 1% overhead gate, the gate (a) comparison on the GPU. DESIGN-router.md 16.7 and 16.8.
