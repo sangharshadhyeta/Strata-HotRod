@@ -618,6 +618,87 @@ Limits (stated, not all measured).
 Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
 
 
+## 15. Router training: the window expert chooser (15 Dec 2026, branch router-train)
+
+**Plain words.** Given the attention window of a token at an attention layer, and the token's router input, the chooser says
+which experts of that layer the model will pick over the next W tokens. The answer is a set: the top-N of 256 scores, with N the
+cache budget. It exists so that the next window's experts can be fetched from the SSD and placed in RAM or VRAM before the
+engine needs them. It is the offline warm start of the live learner adapter (§14): the frozen router, then the adapter parts.
+
+**Task (as implemented, tools/router_train/).**
+- Input for layer L (an attention layer: 3, 7, ..., 39) and token t of a request: x_t (the router input of L, H = 2048 for the
+  35B, float16 storage), w_t (the head-mean attention of t over the last M = 40 positions of the same layer, float16), and the
+  layer (one cell per layer, §15.2). No new record is needed beyond the existing ATTNW window (§12.13).
+- Target: the SET of the model's own picks (the recorded top-8 ids of the router at L) for tokens t+1..t+W of the same request,
+  W in {1, 4, 8}. Multi-hot over 256 experts; the union of the window's picks. Self-supervised: the labels are the model's
+  own choices. `window_targets` in model.py; rows whose window runs past the request end are not used.
+- Output: a score per expert of layer L. The chosen set = top-N, N in {8, 16, 32, 64}.
+- Loss: binary cross entropy with logits, averaged over the batch and the 256 experts. Why BCE: the output is a set, not one
+  choice; a softmax would spread its mass over the 8W experts of the window and make them compete, while BCE gives each expert
+  its own probability of being in the window, and the top-N of those is the set.
+- Metric: recall@N = |true set and top-N| / |true set|, averaged over rows. Placement (cold start per request and layer): the
+  windows of W tokens start at 0, W, 2W, ..; at each start the cache is the top-N predicted set; the picks of the window's
+  tokens are hits or misses. The same accesses through an LRU cache of N experts give the LRU miss rate (misses / accesses).
+
+**Data (tools/router_train/build_dataset.py).** The trace is attnw_test/trace.rtr2 (the current recorder, 20 prompts, prefill
+only). It gives 126,600 rows: 10 attention layers x 12,660 prompt tokens. Shards: one file per request, 532 MB in total (budget
+3 GB), float16 for x and w. Split by request, seeded (seed 0): train 14 requests [1, 2, 4, 6, 8, 9, 10, 11, 12, 13, 15, 16, 18, 19],
+validation 3 [3, 14, 17], test 3 [5, 7, 20]. Sanity: the model's own router (the GGUF tensors blk.<l>.ffn_gate_inp.weight,
+F32, read with the gguf package) reproduces the recorded top-8 on 256 rows of every attention layer, exact (agreement 1.0 on all
+ten). The recorder writes the attention window at PREFILL only (trace_reader.py, the ATTNW record follows the prefill record):
+decode-time attention is not recorded, so this training uses prompt rows only.
+
+**Model (tools/router_train/model.py), on aar_router.py.**
+- g = (1 - alpha) W_r x + alpha phi(w) A + b, alpha = sigmoid(G [x || phi(w)]), phi(w) = [w || log(1 + |rfft w|)], M' = 61.
+- W_r is the model's own router of the layer, FROZEN (AarRouter train_router=False). The model's weights are never changed.
+- G is factored (rank 32, Linear(2109, 32, no bias) then Linear(32, 256)): the full G of AarRouter is 540k per layer.
+- Trainable: A (61 x 256), G (factored), output bias b (256), per layer: 91,808 each, 918,080 for ten layers (under the 5M cap).
+  The frozen copies are 5,242,880 (not trained, not counted).
+- INIT: alpha = 0.5 for every expert (the second gate layer is zero with bias 0), A = 0, b = 0. Not exact alpha = 0, because
+  AarRouter's exact init gives every gradient to A and G zero (aar_router.py). At this start the scores are 0.5 W_r x, so the
+  chooser ranks experts exactly as the model's router does (the top-N equals the own router's: tested), and every trainable part
+  gets a nonzero gradient (test_every_trainable_part_gets_gradient).
+- The layer id is implicit: each layer has its own cell.
+- x-only baseline: the same model with w = 0 (phi(w) = 0): the gate sees x only (use_attn=False; --no-attn).
+
+**Donor columns (open for later, §14 gates).** Every expert's score depends only on its own rows: W_r[e] (frozen), A[:, e],
+up.weight[e], up.bias[e], b[e]; the shared inputs and the shared bottleneck `down` mix no experts. So donor experts are appended
+as extra rows after the 256 host experts with `append_experts(model, n)`: the new rows start at score 0 (no effect on the host),
+their W_r rows are set from the donor's mapped router rows, and only they are trained. Host columns are bit-identical before and
+after (test_donor_columns_do_not_change_host_scores). Tonight's labels are only the host's own next-window experts. Donor labels
+(the router prefers the 35B's own experts for generic tasks and recruits donor experts for difficult or specialised ones)
+come from the donor value test and the jump-term price (§13, §12.12), which do not exist yet.
+
+**Adapter file (for the engine side later).** `save_adapter` writes adapter_W<w>[_noattn].npz (float32 arrays: cellNN_A, _down,
+_up_w, _up_b, _b, one set per attention layer) and .json (format, layer ids, M, M', rank, H, host and donor counts, use_attn,
+the combine formula, the init, the split, the seed, the best step and score). The model's own router is not in the file: the
+engine keeps it, and the adapter is added to it. The resumable training state (Adam, step) is a separate file, last.pt.
+
+**Training (tools/router_train/train.py, run_all.sh).** One layer per step, batch 256 rows drawn without replacement inside the
+layer; the batch order is a pure function of (seed, epoch), so a resumed run takes the same batches (test_resume_gives_the_same
+_loss_curve). Adam, lr 3e-3. Evaluation every 500 steps on all validation rows: BCE, recall@N for N = 8, 16, 32, 64, the mean
+alpha. Early stop: the score (mean recall over the four N) must rise by more than 1e-3 within 12 evaluations; the adapter of the
+best score is written at every new best. Measured speed on this CPU: about 3.3 ms per step (batch 256, 4 threads).
+
+**Baselines before training (validation requests 3, 14, 17; the same rows; recall@N, and the placement miss rate miss@N).** Full tables are written by eval.py to /mnt/nvme/strata-data/qdh/router/train/ (eval_W<w>_<split>.txt) after the runs.
+
+| W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | (a) frequency | 0.201 | 0.284 | 0.416 | 0.626 | 0.799 | 0.716 | 0.585 | 0.374 |
+| 1 | (b) own router, token t | 0.403 | 0.536 | 0.649 | 0.757 | 0.597 | 0.464 | 0.351 | 0.243 |
+| 1 | LRU, same N | | | | | 0.700 | 0.476 | 0.306 | 0.145 |
+| 4 | (a) frequency | 0.145 | 0.220 | 0.348 | 0.564 | 0.799 | 0.716 | 0.584 | 0.374 |
+| 4 | (b) own router, token t | 0.255 | 0.376 | 0.498 | 0.634 | 0.666 | 0.551 | 0.438 | 0.319 |
+| 4 | LRU, same N | | | | | 0.700 | 0.475 | 0.305 | 0.144 |
+| 8 | (a) frequency | 0.116 | 0.184 | 0.306 | 0.519 | 0.799 | 0.715 | 0.583 | 0.373 |
+| 8 | (b) own router, token t | 0.193 | 0.301 | 0.423 | 0.569 | 0.692 | 0.579 | 0.467 | 0.347 |
+| 8 | LRU, same N | | | | | 0.699 | 0.474 | 0.305 | 0.144 |
+
+Note the LRU column is reactive: it has no look-ahead, so it is only a reference for the cache policy, not for prediction.
+
+**Results.** Trained models and the x-only baseline: the results table is appended to this section when the runs finish, from
+/mnt/nvme/strata-data/qdh/router/train/eval_W<w>_test.txt (and the training log train.log).
+
 ## 16. Live attention features and the live adapter update (design study, 15 Dec 2026; no engine change)
 
 *Question (owner): why can the router not get the attention values live and train live, instead of from recordings?*
@@ -791,3 +872,32 @@ no model change.
 - Any timing: nothing was built or run.
 - The result of the offline run described as tonight's (with and without attention): not in the repository.
 - The AAR paper beyond the report summary in section 4a.
+
+**Trained results (15 Dec, test requests 5, 7, 20; recall@N, and miss@N the placement miss rate; from eval_W<w>_test.txt).**
+Single seed, 3 test requests: no confidence intervals were computed, so differences under about 0.02 are not established.
+
+| W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | attention window | 0.743 | 0.841 | 0.891 | 0.935 | 0.257 | 0.159 | 0.109 | 0.065 |
+| 1 | x only (no attention) | 0.725 | 0.847 | 0.888 | 0.927 | 0.275 | 0.153 | 0.112 | 0.073 |
+| 1 | own router (b) | 0.363 | 0.493 | 0.607 | 0.719 | 0.637 | 0.508 | 0.393 | 0.281 |
+| 4 | attention window | 0.333 | 0.600 | 0.822 | 0.915 | 0.587 | 0.338 | 0.148 | 0.068 |
+| 4 | x only (no attention) | 0.314 | 0.576 | 0.830 | 0.915 | 0.610 | 0.360 | 0.141 | 0.068 |
+| 4 | own router (b) | 0.229 | 0.342 | 0.460 | 0.596 | 0.708 | 0.595 | 0.487 | 0.365 |
+| 8 | attention window | 0.226 | 0.428 | 0.714 | 0.893 | 0.656 | 0.448 | 0.210 | 0.075 |
+| 8 | x only (no attention) | 0.215 | 0.408 | 0.703 | 0.897 | 0.680 | 0.471 | 0.219 | 0.072 |
+| 8 | own router (b) | 0.176 | 0.276 | 0.392 | 0.534 | 0.736 | 0.631 | 0.525 | 0.401 |
+| all | frequency (a) | 0.096-0.146 | 0.166-0.227 | 0.295-0.366 | 0.513-0.585 | 0.85 | 0.77 | 0.63 | 0.42 |
+| all | LRU, same N (reactive) | - | - | - | - | 0.74 (W1 0.735) | 0.52 | 0.34 | 0.18 |
+
+Reading. (1) Both learned choosers beat the router's own scores and the frequency baseline by a wide margin at every window and N,
+and the placement miss rate at N = 16 is about 0.34 (W=4) against 0.60 for the own router and 0.52 for the reactive LRU.
+(2) The attention window adds a small gain at small N only: +0.011 to +0.019 at R@8 and, for W=4 and W=8, +0.024 and +0.020 at
+R@16. At R@32 and R@64 the x-only model is level or better. On prompt rows of 20 requests the attention input is NOT what
+makes the chooser work: most of the gain comes from the learned gate and output bias on x. So the answer to "does the training
+need the attention recordings" is: not for this data; the x-only form is nearly as good. The recorder writes the attention window
+at PREFILL only (trace_reader.py: the ATTNW record follows the prefill record), so a live decode-time learner would need either a
+decode-time attention recording or the x-only form. The planted-rule test (synthetic, attention-defined targets) shows the model
+does use the window when the target needs it (R@16 0.21 vs 0.06 for x-only).
+(3) Early stop under the min-delta rule (1e-3) came at steps 13,000-19,000 (about 1 minute of CPU each).
+Adapters: /mnt/nvme/strata-data/qdh/router/train/ckpt/W<w>[_noattn]/adapter_W<w>[_noattn].{npz,json}.
