@@ -174,10 +174,31 @@ def dequant(raw: np.ndarray, ggml_type: int, rows: int, cols: int) -> np.ndarray
     return np.asarray(q, dtype=np.float32).reshape(rows, cols)
 
 
-def donor_dims(shard0: str) -> dict:
+def split_set(any_shard: str) -> list:
+    """The shards of one model, in order, from any one of them: name-0000K-of-000NN.gguf.  The first shard holds the metadata
+    and may hold no tensor at all (unsloth's UD-Q4_K_XL), so callers read metadata from [0] and tensors from whichever shard
+    holds them.  A name without "-of-" is a one-file model."""
+    d, b = os.path.split(any_shard)
+    if "-of-" not in b:
+        return [any_shard]
+    stem, tail = b.split("-of-", 1)
+    count = int(tail[:5])
+    ext = tail[5:]                     # ".gguf"
+    prefix = stem[:-5]                 # "<model>-" (the five digits of this shard's index are dropped)
+    shards = [os.path.join(d, "%s%05d-of-%05d%s" % (prefix, i + 1, count, ext)) for i in range(count)]
+    missing = [s for s in shards if not os.path.exists(s)]
+    if missing:
+        raise FileNotFoundError("missing shards: %s" % missing)
+    return shards
+
+
+def donor_dims(shards: list) -> dict:
     """The donor's widths from its GGUF metadata, under the file's own architecture prefix (general.architecture): the keys
-    src/qdh/row.cpp reads through the engine's geometry_from_gguf.  Only the four keys the reference needs are read here."""
+    src/qdh/row.cpp reads through the engine's geometry_from_gguf.  The metadata is read from the first shard of the set (shards[0]),
+    not from the shard the pack names.  n_layers is block_count minus <arch>.nextn_predict_layers (the in-file MTP/draft block is the
+    last of block_count's blocks; family_layout.hpp and gguf_reader.hpp read it the same way).  Only the keys the reference needs."""
     gguf = gguf_mod()
+    shard0 = shards[0]
     r = gguf.GGUFReader(shard0, "r")
 
     def get(key):
@@ -190,33 +211,44 @@ def donor_dims(shard0: str) -> dict:
     if arch_field is None:
         raise KeyError("%s: no general.architecture" % shard0)
     arch = arch_field.contents()
-    return {"n_layers": get(arch + ".block_count"), "n_embd": get(arch + ".embedding_length"),
+    nextn_field = r.fields.get(arch + ".nextn_predict_layers")
+    nextn = int(nextn_field.contents()) if nextn_field is not None else 0
+    block = get(arch + ".block_count")
+    if nextn < 0 or nextn >= block:
+        raise ValueError("%s: nextn_predict_layers %d not below block_count %d" % (shard0, nextn, block))
+    return {"n_layers": block - nextn, "n_embd": get(arch + ".embedding_length"),
             "n_ff": get(arch + ".expert_feed_forward_length"), "n_expert": get(arch + ".expert_count"),
             "top_k": get(arch + ".expert_used_count")}
 
 
-def donor_router(shard0: str, layer: int, NE: int, Q: int) -> np.ndarray:
+def donor_router(shards: list, layer: int, NE: int, Q: int) -> np.ndarray:
     """The donor's router of `layer`: the GGUF tensor blk.<layer>.ffn_gate_inp.weight, [NE, Q] float32 (GGUF dims [Q, NE], dim 0
-    fastest).  F32, F16 and BF16 are read; another type is refused (the engine reads any type with ggml's to_float)."""
+    fastest), read from whichever shard of the set holds it.  F32, F16 and BF16 are read; another type is refused (the engine
+    reads any type with ggml's to_float)."""
     gguf = gguf_mod()
-    r = gguf.GGUFReader(shard0, "r")
     name = "blk.%d.ffn_gate_inp.weight" % layer
-    for t in r.tensors:
-        if t.name == name:
-            if list(t.shape) not in ([Q, NE], [NE, Q]):
-                raise ValueError("%s has shape %s, want [%d, %d]" % (name, list(t.shape), Q, NE))
-            raw = np.asarray(t.data)
-            if t.tensor_type == GGML_F32:
-                a = raw.astype("<f4").reshape(-1)
-            elif t.tensor_type == GGML_F16:
-                a = raw.astype("<f2").astype(np.float32).reshape(-1)
-            elif t.tensor_type == GGML_BF16:
-                u = np.ascontiguousarray(raw).view("<u2").astype(np.uint32) << 16
-                a = u.view(np.float32).reshape(-1)
-            else:
-                raise ValueError("%s is ggml type %d; this reference reads F32, F16 and BF16" % (name, int(t.tensor_type)))
-            return np.ascontiguousarray(a.reshape(NE, Q)).astype(np.float32)
-    raise ValueError("%s: no tensor %s" % (shard0, name))
+    for shard in shards:
+        r = gguf.GGUFReader(shard, "r")
+        for t in r.tensors:
+            if t.name == name:
+                return _router_array(t, name, NE, Q)
+    raise ValueError("%s: no tensor %s in any of %d shards" % (shards[0], name, len(shards)))
+
+
+def _router_array(t, name: str, NE: int, Q: int) -> np.ndarray:
+    if list(t.shape) not in ([Q, NE], [NE, Q]):
+        raise ValueError("%s has shape %s, want [%d, %d]" % (name, list(t.shape), Q, NE))
+    raw = np.asarray(t.data)
+    if t.tensor_type == GGML_F32:
+        a = raw.astype("<f4").reshape(-1)
+    elif t.tensor_type == GGML_F16:
+        a = raw.astype("<f2").astype(np.float32).reshape(-1)
+    elif t.tensor_type == GGML_BF16:
+        u = np.ascontiguousarray(raw).view("<u2").astype(np.uint32) << 16
+        a = u.view(np.float32).reshape(-1)
+    else:
+        raise ValueError("%s is ggml type %d; this reference reads F32, F16 and BF16" % (name, int(t.tensor_type)))
+    return np.ascontiguousarray(a.reshape(NE, Q)).astype(np.float32)
 
 
 def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) -> list:
@@ -349,8 +381,8 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
     Widths, expert and layer counts come from the donor's GGUF (donor_dims), as in src/qdh/row.cpp."""
     L = pack_line(spec["donor_pack"], spec["donor_layer"], spec["donor_native"])
     shard_dir = spec["donor_shard_dir"] or spec["donor_pack"]
-    shard0 = os.path.join(shard_dir, L["shard"][0])
-    D = donor_dims(shard0)   # the donor's own GGUF, as the engine reads it
+    shards = split_set(os.path.join(shard_dir, L["shard"][0]))   # the whole model; the pack's shard names any one of them
+    D = donor_dims(shards)   # the donor's own GGUF (metadata from shards[0]), as the engine reads it
     H, Q, F, NE = host_n_embd, D["n_embd"], D["n_ff"], D["n_expert"]
     if spec["donor_layer"] >= D["n_layers"] or spec["donor_expert"] >= NE or max(spec["donor_experts"] or [0]) >= NE:
         raise ValueError("donor layer or expert is out of the donor's range")
@@ -374,7 +406,7 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
     return {
         "H": H, "Q": Q, "F": F, "NE": NE, "router": router, "top_n": spec["donor_top_n"], "renorm": spec["donor_renorm"],
         "cand": cand, "experts": experts,
-        "router_W": donor_router(shard0, spec["donor_layer"], NE, Q) if router else None,
+        "router_W": donor_router(shards, spec["donor_layer"], NE, Q) if router else None,
         "fwd": load_map(spec, "fwd", H, Q), "bwd": load_map(spec, "bwd", Q, H),
         "fwd_in": load_npy(spec["fwd_in_mean"], (H,)), "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)),
         "bwd_in": load_npy(spec["bwd_in_mean"], (Q,)), "bwd_out": load_npy(spec["bwd_out_mean"], (H,)),
@@ -435,16 +467,21 @@ def apply_row(R: dict, x: np.ndarray, routed: np.ndarray, bo: np.ndarray) -> np.
 
 # ---------------------------------------------------------------------------------------------------------------------------
 def write_meta_gguf(path: str, arch: str, n_layers: int, Q: int, F: int, NE: int, raw: bytes = b"", router: tuple = None,
-                    top_k: int = 3) -> int:
-    """A GGUF holding the keys donor_dims reads and, optionally, one router tensor (name, float32 [NE, Q]); then `raw` (the expert
-    bytes, as a shard's tensor data would be).  Returns the byte offset where `raw` starts: the pack's offsets are absolute."""
+                    top_k: int = 3, nextn: int = 0, meta: bool = True) -> int:
+    """A GGUF holding the keys donor_dims reads (block_count counts the nextn block when nextn > 0) and, optionally, one router
+    tensor (name, float32 [NE, Q]); then `raw` (the expert bytes, as a shard's tensor data would be).  meta=False writes no
+    general.architecture and no keys: a tensor-only shard of a split model.  Returns the byte offset where `raw` starts: the
+    pack's offsets are absolute."""
     gguf = gguf_mod()
-    w = gguf.GGUFWriter(path, arch)
-    w.add_uint32(arch + ".block_count", n_layers)
-    w.add_uint32(arch + ".embedding_length", Q)
-    w.add_uint32(arch + ".expert_feed_forward_length", F)
-    w.add_uint32(arch + ".expert_count", NE)
-    w.add_uint32(arch + ".expert_used_count", top_k)
+    w = gguf.GGUFWriter(path, arch if meta else None)
+    if meta:
+        w.add_uint32(arch + ".block_count", n_layers)
+        w.add_uint32(arch + ".embedding_length", Q)
+        w.add_uint32(arch + ".expert_feed_forward_length", F)
+        w.add_uint32(arch + ".expert_count", NE)
+        w.add_uint32(arch + ".expert_used_count", top_k)
+        if nextn:
+            w.add_uint32(arch + ".nextn_predict_layers", nextn)
     if router is not None:
         w.add_tensor(router[0], router[1].astype(np.float32))
     w.write_header_to_file()
@@ -470,13 +507,16 @@ def selftest() -> None:
         # form 1: one shard with the three roles back to back (layer 0 offsets: base, base + gate bytes, base + gate + up bytes)
         raw1 = gate.astype("<f4").tobytes() + up.astype("<f4").tobytes() + down.astype("<f4").tobytes()
         rW = rng.standard_normal((NE, Q)).astype(np.float32) * 0.5   # the donor router of layer 0 (form 1) and layer 1 (form 2)
-        base1 = write_meta_gguf(os.path.join(tmp, "one.gguf"), arch, NL, Q, F, NE, raw1, router=("blk.0.ffn_gate_inp.weight", rW))
+        # block_count counts one nextn (draft) block on top of the NL trunk blocks, as a qwen35moe / qwen4exp file does
+        base1 = write_meta_gguf(os.path.join(tmp, "one.gguf"), arch, NL + 1, Q, F, NE, raw1,
+                                router=("blk.0.ffn_gate_inp.weight", rW), nextn=1)
         # form 2: the three roles in three shards (layer 1, the "gate,up,down" column)
         bases = []
         rW1 = rng.standard_normal((NE, Q)).astype(np.float32) * 0.5
         for nm, arr in zip(("g.gguf", "u.gguf", "d.gguf"), (gate, up, down)):
             rt = ("blk.1.ffn_gate_inp.weight", rW1) if nm == "g.gguf" else None
-            bases.append(write_meta_gguf(os.path.join(tmp, nm), arch, NL, Q, F, NE, arr.astype("<f4").tobytes(), router=rt))
+            bases.append(write_meta_gguf(os.path.join(tmp, nm), arch, NL + 1, Q, F, NE, arr.astype("<f4").tobytes(), router=rt,
+                                         nextn=1))
         blob = 2 * (F * Q * 4) + Q * F * 4
         with open(os.path.join(tmp, "native_experts.txt"), "w") as f:
             f.write("# strata native experts v4: test pack (n_expert %d)\n" % NE)
@@ -694,6 +734,35 @@ def selftest() -> None:
             raise AssertionError("g = 1.5 was accepted")
         except ValueError as e:
             print("ok  g = 1.5 refused: %s" % str(e)[:90])
+
+        # (m) the nextn block is in block_count: one.gguf has NL + 1 blocks and nextn 1, so the donor has NL layers
+        D1 = donor_dims(split_set(os.path.join(tmp, "one.gguf")))
+        assert D1["n_layers"] == NL, D1
+        print("ok  nextn block counted in block_count: donor layers %d = block_count %d - nextn 1" % (D1["n_layers"], NL + 1))
+
+        # (n) metadata in a tensor-less first shard: ss-00001 has the keys and no tensor; ss-00002 has the router and the expert
+        # bytes and no general.architecture (the pack names ss-00002, as the UD-Q4_K_XL pack names shard 2)
+        sd = os.path.join(tmp, "split")
+        os.mkdir(sd)
+        write_meta_gguf(os.path.join(sd, "ss-00001-of-00002.gguf"), arch, NL + 1, Q, F, NE, nextn=1)
+        b2 = write_meta_gguf(os.path.join(sd, "ss-00002-of-00002.gguf"), arch, NL, Q, F, NE, raw1,
+                             router=("blk.0.ffn_gate_inp.weight", rW), meta=False)
+        with open(os.path.join(sd, "native_experts.txt"), "w") as f:
+            f.write("# strata native experts v4: test pack (n_expert %d)\n" % NE)
+            f.write("0 0 0 0 %d %d %d %d ss-00002-of-00002.gguf\n" % (blob, b2, b2 + g_bytes, b2 + 2 * g_bytes))
+        for k, v in maps.items():
+            np.save(os.path.join(sd, k + ".npy"), v)
+        head = ["host_layer 3", "donor_layer 0", "weight 0.5", "donor_pack %s" % sd] + ["%s %s.npy" % (k, k) for k in maps]
+        with open(os.path.join(sd, "fixed.txt"), "w") as f:
+            f.write("\n".join(head + ["donor_expert 1"]) + "\n")
+        Rs = load_row(load_spec(os.path.join(sd, "fixed.txt")), H)
+        assert Rs["Q"] == Q and Rs["F"] == F and Rs["NE"] == NE, (Rs["Q"], Rs["F"], Rs["NE"])
+        assert np.array_equal(Rs["experts"][1][0], gate[1]) and np.array_equal(Rs["experts"][1][2], down[1])
+        with open(os.path.join(sd, "router.txt"), "w") as f:
+            f.write("\n".join(head + ["donor_top_n 2", "donor_experts 0 1 2"]) + "\n")
+        Rsr = load_row(load_spec(os.path.join(sd, "router.txt")), H)
+        assert np.array_equal(Rsr["router_W"], rW.astype(np.float32)), "router read from the tensor-only shard differs"
+        print("ok  metadata in a tensor-less first shard: experts and router read from the shard that holds them")
     print("row_ref selftest OK")
 
 
