@@ -131,10 +131,145 @@ def pack_check(pack, native, label):
     return "%s: %d with a shard column, %d without (donor_native %s)" % (label, n_with, n_without, native)
 
 
+# ---- v3: several rows, and the donor pool (`pick router`) ---------------------------------------------------------------------------------
+# The engine's spec v3 (src/qdh/row.cpp load_spec_rows): a file with no `row` line is one v2 row; blocks separated by a line `row` are
+# the rows of a v3 spec.  A pool row (`pick router`) takes topk, pool_cache, min_prob and scale instead of the v2 router keys.
+
+# the five host layers with a fitted map (align1/report.json, the best fit per host layer: fwd test_r2 .49, .35, .29, .25, .23).
+# (host layer, donor layer, map tag).  The brief's a04_b04 / a14_b14 do not exist: host 4 is fitted to donor 5, host 14 to donor 22.
+POOL_PAIRS = [(0, 0, "a00_b00"), (1, 1, "a01_b01"), (2, 2, "a02_b02"), (4, 5, "a04_b05"), (14, 22, "a14_b22")]
+POOL_KEYS = ("topk", "pool_cache", "min_prob", "scale")
+V2_ROUTER_KEYS = ("donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
+V3_KEYS = ("host_layer", "donor_layer", "weight", "donor_pack", "donor_shard_dir", "donor_native", "dump_rows",
+           "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank", "fwd_in_mean", "fwd_out_mean",
+           "bwd_in_mean", "bwd_out_mean", "donor_n_embd", "donor_n_ff", "donor_n_expert", "pick", "topk", "pool_cache",
+           "min_prob", "scale", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
+           "donor_profile")
+REQUIRED = ("host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
+
+
+def pool_block(host_layer, donor_layer, maps, donor_pack, donor_gguf, native, weight, topk, pool_cache, min_prob, scale):
+    """One pool row's lines (a block of a v3 spec, no `row` line in it).  scale True: the router's softmax weights; False: unit weights."""
+    lines = ["host_layer %d" % host_layer, "donor_layer %d" % donor_layer, "pick router", "topk %d" % topk,
+             "pool_cache %d" % pool_cache]
+    if min_prob:
+        lines.append("min_prob %s" % min_prob)
+    if scale:
+        lines.append("scale router")
+    lines += ["weight %s" % weight, "donor_pack %s" % donor_pack, "donor_shard_dir %s" % donor_gguf]
+    if native:
+        lines.append("donor_native %s" % native)
+    for k in ("fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean"):
+        lines.append("%s %s" % (k, maps[k]))
+    return lines
+
+
+def pool_maps(tag):
+    """The six map files of one fitted pair (forward and backward), by their names in align1/maps (no file is opened)."""
+    def f(name):
+        return os.path.join(MAPS, "%s_%s.npy" % (tag, name))
+    return {k: f(k) for k in ("fwd_W", "fwd_in_mean", "fwd_out_mean", "bwd_W", "bwd_in_mean", "bwd_out_mean")}
+
+
+def pool_spec_v3(title, weight=0.1, topk=1, pool_cache=64, min_prob=0.0, scale=False, pairs=None, donor_pack=DONOR_PACK,
+                 donor_gguf=DONOR_GGUF, native=DONOR_NATIVE):
+    """A v3 spec text: one `pick router` row per (host layer, donor layer, map tag) in `pairs` (default: the five fitted pairs), the rows
+    separated by a line `row`.  Returns the text (nothing is written, no map is read)."""
+    pairs = POOL_PAIRS if pairs is None else pairs
+    out = ["# %s" % title, "# written by tools/qdh/gate/row_specs.py: spec v3, donor pool (pick router)"]
+    for i, (h, d, tag) in enumerate(pairs):
+        if i > 0:
+            out.append("row")
+        out += pool_block(h, d, pool_maps(tag), donor_pack, donor_gguf, native, weight, topk, pool_cache, min_prob, scale)
+    return "\n".join(out) + "\n"
+
+
+def parse_spec_v3(text):
+    """Reference reader for the spec text (the rules of src/qdh/row.cpp load_spec_rows, not the engine itself): returns a list of
+    rows, each a dict of its keys (values as strings), with the pool rule checked.  Raises ValueError with the reason."""
+    blocks = [{}]
+    for raw in text.splitlines():
+        t = raw.strip()
+        if not t or t.startswith("#"):
+            continue
+        if t == "row":
+            blocks.append({})
+            continue
+        parts = t.split(None, 1)
+        key = parts[0]
+        value = parts[1].strip() if len(parts) > 1 else ""
+        if key not in REQUIRED and key not in V3_KEYS:
+            raise ValueError("unknown spec key '%s'" % key)
+        if key in blocks[-1]:
+            raise ValueError("spec key '%s' given twice" % key)
+        if not value:
+            raise ValueError("spec key '%s' has no value" % key)
+        blocks[-1][key] = value
+    rows = []
+    for kv in blocks:
+        for k in REQUIRED:
+            if k not in kv:
+                raise ValueError("spec has no '%s'" % k)
+        pick = kv.get("pick")
+        if pick is not None and pick not in ("fixed", "router"):
+            raise ValueError("pick is fixed or router: %s" % pick)
+        pool = pick == "router"
+        if pool:
+            for k in V2_ROUTER_KEYS:
+                if k in kv:
+                    raise ValueError("pick router takes topk and scale, not the v2 key '%s'" % k)
+            topk = int(kv.get("topk", "1"))
+            if topk < 1:
+                raise ValueError("topk must be at least 1")
+            pc = int(kv.get("pool_cache", "64"))
+            if pc < 1:
+                raise ValueError("pool_cache must be at least 1")
+            mp = float(kv.get("min_prob", "0"))
+            if not 0.0 <= mp <= 1.0:
+                raise ValueError("min_prob must be a number in [0, 1]")
+            if "scale" in kv and kv["scale"] != "router":
+                raise ValueError("scale takes the word router")
+        else:
+            for k in POOL_KEYS:
+                if k in kv:
+                    raise ValueError("'%s' is a pool key; give pick router" % k)
+        w = float(kv["weight"])
+        if not 0.0 <= w <= 1.0:
+            raise ValueError("weight must be in [0, 1]")
+        rows.append(dict(kv))
+    hosts = [int(r["host_layer"]) for r in rows]
+    for i in range(len(hosts)):
+        for j in range(i):
+            if hosts[i] == hosts[j]:
+                raise ValueError("two rows on host layer %d" % hosts[i])
+    return rows
+
+
+def dump_rows_v3(rows):
+    """The canonical text of parsed rows (the inverse of parse_spec_v3 for the rows it returns): keys in their given order."""
+    blocks = []
+    for r in rows:
+        blocks.append("\n".join("%s %s" % (k, v) for k, v in r.items()))
+    return "\nrow\n".join(blocks) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--pool-v3", metavar="PATH", help="write the v3 donor-pool spec (the five fitted pairs, pick router) to PATH and exit")
+    ap.add_argument("--weight", default="0.1")
+    ap.add_argument("--topk", type=int, default=1)
+    ap.add_argument("--pool-cache", type=int, default=64)
+    ap.add_argument("--min-prob", type=float, default=0.0)
+    ap.add_argument("--scale", action="store_true", help="softmax weights (scale router) instead of unit weights")
     a = ap.parse_args()
+    if a.pool_v3:
+        text = pool_spec_v3("donor pool: five fitted pairs", weight=a.weight, topk=a.topk, pool_cache=a.pool_cache,
+                            min_prob=a.min_prob, scale=a.scale)
+        with open(a.pool_v3, "w") as f:
+            f.write(text)
+        print("wrote", a.pool_v3)
+        return 0
     specs, shapes = build()
     for s in shapes:
         print(s)
