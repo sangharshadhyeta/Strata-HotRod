@@ -8,8 +8,8 @@
 //              are bit-identical to what they were before the generic tier existed.
 //   * generic: every other (experts, k) with 1 <= experts <= kRouteMaxExperts and 1 <= k <= kRouteMaxK.  The plain routing and
 //              combine run the runtime-k code (router_top10, route_kernel with a run-time K, the generic combine, the generic
-//              route prior).  The features that need their own kernel instances (the stand-ins: k 10 or 8, route_k_supported; the
-//              mask, post, look-ahead, MTP zero-copy and loop records: the pinned pairs, or k 10 / 8 for the loop) are switched
+//              route prior).  The features that need their own kernel instances (the stand-ins: any k, route_resident_k_supported; the
+//              mask, post, look-ahead, MTP zero-copy: the pinned pairs; the loop records: k 10 / 8, route_k_supported) are switched
 //              off for a generic shape with a note (route_shape_off_note / the start-up notes), not refused.
 #pragma once
 

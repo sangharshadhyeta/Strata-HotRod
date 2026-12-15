@@ -13226,7 +13226,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (rounds_seen % 5 == 0) {
-                    unsigned long long dt[48];
+                    unsigned long long dt[strata::kernels::kRouteDetailEntries];
                     strata::kernels::route_detail_read(dt);
                     if (dt[11] > 0) {
                         std::fprintf(stderr, "strata serve: ROUTE router weight at rank 0..9 (%% of the row):");
@@ -20244,8 +20244,8 @@ int main(int argc, char** argv) {
             // STRATA_TRACE_ADAPT: how many picks a stand-in served in this request's decode windows (the kernel's detail counters: the replaced picks by
             // weight bucket [16..21] over the layer-rows [11]) - the number the quality swaps (STRATA_SWAP2_MAX) are meant to lower
             if (static const bool trace_standin = std::getenv("STRATA_TRACE_ADAPT") != nullptr; trace_standin && produced_n > 0) {
-                static unsigned long long prev_det[48] = {};
-                unsigned long long det[48] = {};
+                static unsigned long long prev_det[strata::kernels::kRouteDetailEntries] = {};
+                unsigned long long det[strata::kernels::kRouteDetailEntries] = {};
                 strata::kernels::route_detail_read(det);
                 unsigned long long repl = 0, poor = 0;
                 for (int b = 16; b < 22; ++b) repl += det[b] - prev_det[b];
@@ -20259,7 +20259,7 @@ int main(int argc, char** argv) {
                     for (int r = 0; r < 10; ++r) o += std::snprintf(by + o, sizeof by - (size_t) o, " r%d %llu", r, det[r] - prev_det[r]);
                     std::fprintf(stderr, "strata serve: non-resident router picks by rank (before stand-ins), %llu layer-rows:%s\n", rows, by);
                 }
-                for (int b = 0; b < 48; ++b) prev_det[b] = det[b];
+                for (int b = 0; b < strata::kernels::kRouteDetailEntries; ++b) prev_det[b] = det[b];
                 if (rows > 0)
                     std::fprintf(stderr, "strata serve: stand-ins: %llu replaced picks in %llu layer-rows = %.4f per layer-row (%.2f per generated token over %lld layers); "
                                          "poor (>= 1 logit below the pick) %llu = %.4f per layer-row\n",
