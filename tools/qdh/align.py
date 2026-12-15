@@ -10,7 +10,11 @@ Both sides are written by the same layout; the width is read from the GGUF or fr
 What it does
   1. reads both files; pairs requests by their token sequences (voting on (pos, token) keys, so request numbers may differ);
   2. keeps the (request, pos) rows present in every layer of both files (the same tokens on both sides, by construction);
-  3. splits by request: train (with a validation tail for the ridge penalty) and test (held out, whole requests);
+  3. splits by request: train (with a validation tail for the ridge penalty) and test (held out, whole requests).  Default
+     --split hash: each request's key is a sha256 of its token ids (so the same request keeps its key whatever its number or the
+     file order), the requests of each kind (--kinds: model reply or repo slice, the sidecar of record_pair.py) are ordered by key
+     and cut by the same shares, so every kind is split in the same proportions.  --split order: the old consecutive blocks by
+     request number (kept for comparison; it puts the model replies and the repo slices in different splits when they are sorted);
   4. coarse scan: every host layer x every donor layer, ridge on a per-layer PCA (--coarse-pca dims), score = mean held-out R^2
      of the two directions; every pair is one streamed statistics pass over the coordinates;
   5. refine the best coarse partner of every host layer (--top N: only the first N) with a reduced-rank ridge in both directions
@@ -23,6 +27,7 @@ What it does
 
 Usage
   align.py --a REC_HOST --b REC_DONOR --out DIR [--top 0] [--coarse-pca 128] [--factor-rank R] [--chunk 4096]
+                [--split hash|order] [--kinds REPLAY.kinds.jsonl] [--split-seed 0]
   align.py pairs --a REC_HOST --b REC_DONOR [--a-gguf GLOB --b-gguf GLOB | --a-h W --b-h W] [--out FILE.json]
   align.py decode-vs-prompt --trace DECODE_TRACE --replay PROMPT_REC [--h W | --gguf GLOB] [--max-windows 64] [--out FILE.json]
   align.py --selftest [--out DIR]          synthetic recordings with a planted layer correspondence and linear maps
@@ -33,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import json
 import math
 import os
@@ -394,6 +400,54 @@ def split_requests(reqs_sorted: list, test_frac: float, val_frac: float):
     return set(train), set(val), set(test)
 
 
+def read_kinds(path: str) -> dict:
+    """{request number: kind} from a kind sidecar (record_pair.py kinds / replay-build): one JSON line per request."""
+    kinds = {}
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                row = json.loads(ln)
+                kinds[int(row["request"])] = str(row["kind"])
+    return kinds
+
+
+def request_hashes(rec: dict, layer: int, seed: int = 0) -> dict:
+    """The stable key of each request: a 64-bit integer from the sha256 of its token ids in position order (int32, little-endian),
+    read from one layer of the recording.  Why the token ids: they are the same on the host and the donor side, they do not depend
+    on the request number or the order of the replay file, and two requests share a key only when their text is identical."""
+    d = rec[layer]
+    req = np.asarray(d["req"], dtype=np.int64)
+    pos = np.asarray(d["pos"], dtype=np.int64)
+    tok = np.asarray(d["tok"]).astype("<i4")
+    keys = {}
+    if req.size == 0:
+        return keys
+    order = np.lexsort((pos, req))
+    req, tok = req[order], tok[order]
+    bounds = np.flatnonzero(np.diff(req)) + 1
+    for r, t in zip(req[np.r_[0, bounds]].tolist(), np.split(tok, bounds)):
+        h = hashlib.sha256(b"qdh-split-v1:%d:" % seed + t.tobytes()).digest()
+        keys[int(r)] = int.from_bytes(h[:8], "big")
+    return keys
+
+
+def split_stratified(reqs: list, keys: dict, kinds: dict, test_frac: float, val_frac: float):
+    """Split by request, stratified by kind: within each kind the requests are ordered by their key (ties by request number) and
+    cut with split_requests' shares (last share test, next validation, rest train), so each kind has the same proportions.  A
+    request without a kind (or with no kinds given) is in the stratum 'unknown'.  Returns (train, val, test) as sets."""
+    groups = {}
+    for r in reqs:
+        groups.setdefault(kinds.get(r, "unknown"), []).append(r)
+    train, val, test = set(), set(), set()
+    for kind in sorted(groups):
+        ordered = sorted(groups[kind], key=lambda r: (keys[r], r))
+        a, b, c = split_requests(ordered, test_frac, val_frac)
+        train |= a
+        val |= b
+        test |= c
+    return train, val, test
+
+
 def r2(Y: np.ndarray, P: np.ndarray) -> float:
     sse = float(((Y - P) ** 2).sum())
     sst = float(((Y - Y.mean(0)) ** 2).sum())
@@ -685,8 +739,24 @@ def coords_of(rec: dict, layer: int, idx: np.ndarray, sub: np.ndarray, p: int, p
     return np.load(path, mmap_mode="r")
 
 
+def split_summary(reqs: list, keyA: np.ndarray, train: set, val: set, test: set, kinds: dict, method: str, seed: int) -> dict:
+    """The split per kind, for report.json: requests and paired rows in each of train / val / test, for every kind present."""
+    nrows = Counter(keyA.tolist())
+    per = {}
+    for r in reqs:
+        kind = kinds.get(r, "unknown")
+        e = per.setdefault(kind, {"requests": {"train": 0, "val": 0, "test": 0}, "rows": {"train": 0, "val": 0, "test": 0}})
+        name = "train" if r in train else "val" if r in val else "test"
+        e["requests"][name] += 1
+        e["rows"][name] += int(nrows[r])
+    return {"method": method, "seed": seed, "stratified_by": "kind" if kinds else None,
+            "key": "sha256 of the token ids of the request (host, first layer)" if method == "hash" else "request number order",
+            "per_kind": {k: per[k] for k in sorted(per)}}
+
+
 def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse_pca: int, test_frac: float,
-        val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK) -> dict:
+        val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK,
+        split: str = "hash", kinds: dict = None) -> dict:
     """The whole M1 fit, streamed: pairing (pair_recordings), a split by request, a coarse scan on per-layer PCA coordinates (one
     streamed statistics pass per pair, a few thousand rows of each layer in memory at a time), and the full-width refine of the
     best partner of every host layer.  Memory is bounded by chunk x width, so 100K+ paired rows fit in a small cap.
@@ -699,7 +769,18 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     b2a = m["map"]
     keyA = common // KEY
     reqs = sorted(set(keyA.tolist()))
-    train, val, test = split_requests(reqs, test_frac, val_frac)
+    kinds = dict(kinds or {})
+    if split == "order":
+        train, val, test = split_requests(reqs, test_frac, val_frac)
+    elif split == "hash":
+        train, val, test = split_stratified(reqs, request_hashes(recA, la[0], seed), kinds, test_frac, val_frac)
+    else:
+        raise ValueError("split must be 'hash' or 'order', not %r" % split)
+    unknown = [r for r in reqs if r not in kinds]
+    if kinds and unknown:
+        print("WARNING: %d of %d requests have no kind in the kinds file (stratum 'unknown'): %s" % (
+            len(unknown), len(reqs), unknown[:10]), flush=True)
+    split_info = split_summary(reqs, keyA, train, val, test, kinds, split, seed)
     codes = np.full(len(common), -1, np.int8)
     for code, rs in ((TR, train), (VA, val), (TE, test)):
         codes[np.isin(keyA, list(rs))] = code
@@ -769,9 +850,10 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
     pairs.sort(key=lambda p: -(p["fwd"]["test_r2"] + p["bwd"]["test_r2"]))
     report = {"a": {"path": a_path, "H": a_h, "k": recA["k"], "layers": len(la)},
               "b": {"path": b_path, "H": b_h, "k": recB["k"], "layers": len(lb)},
-              "rows": rows, "params": {"top": top, "coarse_pca": coarse_pca, "test_frac": test_frac, "val_frac": val_frac,
+              "rows": rows, "split": split_info,
+              "params": {"top": top, "coarse_pca": coarse_pca, "test_frac": test_frac, "val_frac": val_frac,
                                        "lambdas": list(LAMBDAS), "chunk": chunk, "factor_rank": factor_rank,
-                                       "null": "train mean (exact from the statistics)"},
+                                       "null": "train mean (exact from the statistics)", "split": split, "split_seed": seed},
               "coarse_r2": {"a_layers": la, "b_layers": lb, "matrix": S.round(5).tolist()},
               "splits": {"train": sorted(train), "val": sorted(val), "test": sorted(test)},   # host request numbers
               "pairs": pairs, "seconds": round(time.time() - t0, 1)}
@@ -1193,6 +1275,56 @@ def write_gguf(path: str, kv: dict, tensors: list) -> None:
         f.write(head + b"\0" * pad)
 
 
+def selftest_split(out: str) -> bool:
+    """The split: the request keys follow the token ids (not the request numbers or the row order), the stratified cut gives every
+    kind its shares, the cut is deterministic, the kinds sidecar reads back, and the order split is the old consecutive blocks."""
+    os.makedirs(out, exist_ok=True)
+    rng = np.random.default_rng(7)
+    ok = True
+    # --- keys follow the content: the same tokens under other request numbers and another row order get the same keys
+    seqs = {r: rng.integers(0, 1000, size=9 + r).tolist() for r in range(1, 6)}
+    def rec_of(numbers, shuffle):
+        req, pos, tok = [], [], []
+        for r, n in zip(range(1, 6), numbers):
+            for p, t in enumerate(seqs[r]):
+                req.append(n), pos.append(p), tok.append(t)
+        idx = np.arange(len(req))
+        if shuffle:
+            idx = rng.permutation(idx)
+        return {0: {"req": np.array(req)[idx], "pos": np.array(pos)[idx], "tok": np.array(tok)[idx]}}
+    k1 = request_hashes(rec_of([1, 2, 3, 4, 5], False), 0)
+    k2 = request_hashes(rec_of([51, 52, 53, 54, 55], True), 0)
+    same = all(k1[r] == k2[r + 50] for r in range(1, 6)) and len(set(k1.values())) == 5
+    print("SELFTEST split keys follow the token ids (numbers and row order do not matter): %s" % same)
+    ok &= same
+    # --- stratified cut: 40 model + 20 repo requests, shares 0.25 / 0.2 (split_requests' counts within each kind)
+    reqs = list(range(1, 61))
+    kinds = {r: ("model" if r <= 40 else "repo") for r in reqs}
+    keys = {r: int(rng.integers(0, 2 ** 62)) for r in reqs}
+    tr, va, te = split_stratified(reqs, keys, kinds, 0.25, 0.2)
+    want = {"model": (24, 6, 10), "repo": (12, 3, 5)}
+    got = {}
+    for kind in want:
+        mem = [r for r in reqs if kinds[r] == kind]
+        got[kind] = (len([r for r in mem if r in tr]), len([r for r in mem if r in va]), len([r for r in mem if r in te]))
+    cut_ok = got == want and not (tr & va) and not (tr & te) and not (va & te) and (tr | va | te) == set(reqs)
+    print("SELFTEST stratified cut (train, val, test) per kind: %s, want %s: %s" % (got, want, cut_ok))
+    ok &= cut_ok
+    ok &= split_stratified(reqs, keys, kinds, 0.25, 0.2) == (tr, va, te)
+    # --- the order split is the old one
+    order_ok = split_requests(reqs, 0.25, 0.2) == (set(reqs[:36]), set(reqs[36:45]), set(reqs[45:]))   # 60: test 15, val 9, train 36
+    print("SELFTEST order split is the consecutive blocks: %s" % order_ok)
+    ok &= order_ok
+    # --- the sidecar reads back
+    path = os.path.join(out, "kinds.jsonl")
+    with open(path, "w", encoding="utf-8") as fh:
+        for r in reqs[:3]:
+            fh.write(json.dumps({"request": r, "id": "rp%04d" % (r - 1), "kind": kinds[r]}) + "\n")
+    ok &= read_kinds(path) == {1: "model", 2: "model", 3: "model"}
+    print("SELFTEST split: keys, stratified cut, order split, kinds sidecar: %s" % ok)
+    return ok
+
+
 def selftest(out: str) -> int:
     """Two synthetic recordings of the same 24 prompts: a host-like one (H=32, k=2, 5 layers) and a donor-like one (H=40, k=3, 6 layers).
     Planted correspondence: each matched pair of layers is a linear function of one shared latent (plus noise); the other layers
@@ -1224,7 +1356,13 @@ def selftest(out: str) -> int:
     seqs_b = [seqs[p] for p in perm]
     B_perm = {j: v[perm] for j, v in B_layers.items()}
     write_rtr2(pb, seqs_b, B_perm, Hb, kb, [100 + int(x) for x in range(n_seq)], rng)
-    rep = run(pa, Ha, pb, Hb, out, top=0, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4)
+    kinds = {r: ("model" if r <= 16 else "repo") for r in range(1, n_seq + 1)}      # two kinds, exercises the per-kind report
+    rep = run(pa, Ha, pb, Hb, out, top=0, coarse_pca=d + 4, test_frac=0.25, val_frac=0.2, min_requests=4, kinds=kinds)
+    per = rep["split"]["per_kind"]
+    split_rows_ok = (set(per) == {"model", "repo"} and sum(sum(v["rows"].values()) for v in per.values()) == rep["rows"]["common"]
+                     and all(per[k]["requests"]["test"] > 0 for k in per))
+    print("SELFTEST split per kind (requests / rows): %s; sums equal the rows: %s" % (
+        {k: (v["requests"], v["rows"]) for k, v in per.items()}, split_rows_ok))
     got = {(p["a_layer"], p["b_layer"]) for p in rep["pairs"][:len(planted)]}
     ok_pairs = got == planted
     planted_r2 = [p["fwd"]["test_r2"] for p in rep["pairs"] if (p["a_layer"], p["b_layer"]) in planted]
@@ -1234,7 +1372,8 @@ def selftest(out: str) -> int:
     print("SELFTEST other pairs' fwd test R2 (max): %s" % ("%.3f" % max(other_r2) if other_r2 else "n/a"))
     stream_ok = fit_rr_stream_selftest()
     print("SELFTEST streamed fit == in-memory fit:", stream_ok)
-    good = ok_pairs and min(planted_r2) > 0.95 and stream_ok and selftest_items2(os.path.join(out, "items2"))
+    good = (ok_pairs and min(planted_r2) > 0.95 and stream_ok and split_rows_ok and selftest_split(os.path.join(out, "split"))
+            and selftest_items2(os.path.join(out, "items2")))
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
@@ -1272,6 +1411,11 @@ def main(argv=None) -> int:
     ap.add_argument("--val-frac", type=float, default=0.2, help="share of the training requests used to pick the penalty")
     ap.add_argument("--factor-rank", type=int, default=0, help="also write the low-rank factors U [d_in, r], V [r, d_out] of this rank "
                     "(maps/<tag>_fwd_U.npy ...): W = U V; 0: none")
+    ap.add_argument("--split", choices=("hash", "order"), default="hash",
+                    help="hash: stratified by kind, ordered by a hash of each request's tokens (default); order: consecutive blocks by "
+                         "request number (the first run's split)")
+    ap.add_argument("--kinds", default=None, help="the kind sidecar of the replay (model / repo per request, record_pair.py kinds)")
+    ap.add_argument("--split-seed", type=int, default=0, help="salt of the hash order (another seed, another split)")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="rows per streamed block (memory)")
     ap.add_argument("--selftest", action="store_true", help="run the synthetic test (writes its files under --out)")
     args = ap.parse_args(argv)
@@ -1281,8 +1425,9 @@ def main(argv=None) -> int:
         ap.error("--a and --b are required (or --selftest, or the subcommands pairs / decode-vs-prompt)")
     Ha, _ = resolve_width(args.a, args.a_h, None)
     Hb, _ = resolve_width(args.b, args.b_h, None)
+    kinds = read_kinds(args.kinds) if args.kinds else None
     run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac,
-        factor_rank=args.factor_rank, chunk=args.chunk)
+        seed=args.split_seed, factor_rank=args.factor_rank, chunk=args.chunk, split=args.split, kinds=kinds)
     return 0
 
 
