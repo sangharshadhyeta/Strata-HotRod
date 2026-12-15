@@ -30,7 +30,7 @@ One-sided Fisher p about 0.12: not significant.
 | pert (g) | 6 | 0 | 6 (d103 too) | 114.2 |
 | off2 | 6 | 0 | 6 (d103 too) | 124.0 |
 Unfinished in every arm: d081, d082, d083, d091, d133 (big-integer, modular, counting). d103 finishes in off1 and on only.
-Thinking tokens on the six questions finished by all arms (d018, d090, d060, d116, d120, d110): off1 20.8K, on 15.2K, pert 30.8K, off2 24.0K;
+Completion tokens (thinking + answer; first written here as 'thinking tokens', corrected 15 Dec evening: tools/qdh/gate/read_hard_tokens.py sums them exactly) on the six questions finished by all arms (d018, d090, d060, d116, d120, d110): off1 20.8K, on 15.2K, pert 30.8K, off2 24.0K. Exact THINKING tokens (reasoning text retokenised with the reference BPE): off1 19.2K, on 13.7K, pert 28.6K, off2 21.6K; answer tokens off1 1.6K, on 1.4K, pert 2.2K, off2 2.3K;
 per question mixed (d090: on 1,040 vs 3.6-5.1K; d116, d060: on longer than off).
 
 ## Reading
