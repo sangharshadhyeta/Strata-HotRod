@@ -4825,8 +4825,8 @@ def carry_over(old: dict, cfg: dict) -> list[str]:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
     if isinstance(old.get("env"), dict):      # the person's profile-history values win over setup's
-        for k in PROFILE_HISTORY_SETTINGS:
-            if k in old["env"] and k in (cfg.get("env") or {}):
+        for k in PROFILE_HISTORY_SETTINGS:      # (a value equal to setup's own is not a kept one: no "kept from" line)
+            if k in old["env"] and k in (cfg.get("env") or {}) and old["env"][k] != cfg["env"][k]:
                 cfg["env"][k] = old["env"][k]
                 kept.append(f"env {k}")
     ov, nv = old.get("vision"), cfg.get("vision")
