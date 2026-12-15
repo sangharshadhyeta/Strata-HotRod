@@ -196,3 +196,22 @@ engine work that makes it faithful is a backward path for the router's logits th
 
 ## Decisions needed from the owner
 (collected in the final report)
+
+## 15 Dec 2026 (main session): gradient check, final numbers
+Layer 39 (last), expert 162, rank-1 side file along its own gradient, 20 prompt chunks (5 texts x 256/512/768/1000 rows), Unsloth UD-Q4_K_XL 35B.
+**A. Measured with the torch head on the engine's recorded final residual** (`stage_a.py loss`; grad2/loss_delta_*.json; base total 24401.267):
+| alpha | measured change | predicted | ratio |
+| --- | --- | --- | --- |
+| -0.010 / +0.010 | -135.7 / +104.7 | -53.8 / +53.7 | 2.52 / 1.95 |
+| -0.003 / +0.003 | -34.9 / +24.8 | -15.7 / +15.7 | 2.22 / 1.57 |
+| -0.001 / +0.001 | -7.3 / +7.2 | -4.3 / +4.3 | 1.68 / 1.66 |
+Curvature term at 0.001 is -0.04 (nothing): not curvature, a factor of about 1.7 in the linear regime. The f32 check of the torch head was killed at the 2 GB cap (exit 137): not yet done.
+**B. Independent forward-only measurement with the engine's own teacher-forced NLL** (`rt_fd.sh`, `quant_quality run`, exact regime: stand-ins/mask/learners/layer-live/tuner off, expert-cache 1, fp16 K/V; two base runs bit-identical, base NLL 24453.148; outputs `router/fd1/`, tool `tools/router_grad/fd_engine.py` on branch rt-spsa `eca653a90`):
+| analytic direction | measured odd part | predicted | ratio |
+| --- | --- | --- | --- |
+| alpha 0.01 | +115.6 | +53.7 | 2.15 |
+| alpha 0.003 | +34.3 | +15.7 | 2.18 |
+| alpha 0.001 | +6.1 | +4.3 | 1.41 (noisy: bf16-realised delta) |
+Random rank-1 direction (rand0): predicted odd part 0.001-0.017, measured +0.014 (0.001), +0.458 (0.003), -1.213 (0.01), i.e. 30-80x the smooth prediction.
+**Reading:** the torch head is not the cause; the gap is real and about 2x; the smooth gradient is missing an effect that is much larger than predicted for random directions: top-k set changes are the prime suspect (agent a308 is comparing the picks base vs perturbed on the recorded traces; findings go to docs/qdh-proposals/router_grad_discrepancy.md on rt-bwd, `b7979ec2e` has the factor table: no wrong term found by reading). The driver's `table` subcommand printed only its header on this data (bug to fix); the table above was computed by hand from nll.json and plan/plan.json.
+**Gate (design 10.2.1):** not passed; no router is trained on this gradient.
