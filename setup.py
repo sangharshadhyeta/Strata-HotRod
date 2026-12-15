@@ -2029,6 +2029,12 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+# the text patch_llama_cpp makes (old -> new): part of the vision helper's fingerprint (source_hash), so a helper compiled
+# before the patch existed, or from a tree without it, is built again (the helper's own sources did not change, #16)
+LLAMA_PATCH = ('tokenizer_pre == "qwen35") {',
+               'tokenizer_pre == "qwen35" ||\n                    tokenizer_pre == "qwen4") {')
+
+
 def patch_llama_cpp(llama: Path) -> None:
     """Our one change to the pinned llama.cpp (13 Dec): Qwen4-35B-A3B's GGUF declares the pre-tokenizer "qwen4"; its
     vocabulary (248,320 tokens) and merges (247,587) are identical to Qwen3.5/3.8's "qwen35", so the vision encoder's
@@ -2038,11 +2044,10 @@ def patch_llama_cpp(llama: Path) -> None:
         src = f.read_text(encoding="utf-8")
     except OSError:
         return
-    old = 'tokenizer_pre == "qwen35") {'
+    old, new = LLAMA_PATCH
     if '"qwen4"' in src or old not in src:
         return
-    f.write_text(src.replace(old, 'tokenizer_pre == "qwen35" ||\n                    tokenizer_pre == "qwen4") {', 1),
-                 encoding="utf-8")
+    f.write_text(src.replace(old, new, 1), encoding="utf-8")
 
 
 def get_llama_cpp():
@@ -4219,6 +4224,8 @@ def source_hash(parts) -> str:
     """A fingerprint of the files a compiled engine is built from, kept in engine/BUILD.json: when a `git pull`
     changes them, the engine is compiled again (issue #31)."""
     h = hashlib.sha256(LLAMA_CPP_COMMIT.encode())
+    if "tools/vision" in parts:                        # the helper is built from llama.cpp's mtmd and vocab code
+        h.update("\0".join(LLAMA_PATCH).encode())
     for part in parts:
         base = ROOT / part
         for f in [base] if base.is_file() else sorted(x for x in base.rglob("*") if x.is_file()):
