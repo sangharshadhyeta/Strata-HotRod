@@ -608,3 +608,71 @@ Gate thresholds (leave-one-prompt-out): the margin gate chose the smallest thres
 Caveats: the grad1 set is five distinct prompts (four lengths each), so the group bootstrap is coarse and the cheap-gate intervals are wide; the forward map was fitted on all replay rows, the return map on a stride-4 subsample (disk limit: nothing large written); the donor uses 4 experts per token; the value numbers are first-order (the exact check covers 200 rows only).
 
 Tests: tools/router_grad/test_donor_value.py: 9 passed, 0 failed (synthetic: first-order change equals brute force to 1e-12 for a linear loss, the replacement variant likewise, bo formula, R identity, leave-one-prompt-out gate).
+
+## 17. The stand-in test: does a donor expert beat the host's resident stand-in? (16 Dec 2026)
+
+Question: for a host expert that is cold (not resident), does the donor expert, mapped through the fitted maps, stand in for it
+better than the best resident host stand-in the engine already uses? Plan wording: section 14.1 and its "same rank and weight
+rules" paragraph are NOT in this file (sections 14 and 13 are; there is no 14.1 heading); the rules used here are the engine's
+defaults (STRATA_ROUTE_WMAX 0.099 = kStandinWmaxDefault, include/strata/kernels/native_router.hpp:85; the rank rule of the
+test: ranks 3-7, as asked).
+
+### 17.1 Inventory of the host's stand-in events (16 Dec, read-only; tools/router_grad/standin_inventory.py)
+
+- **The sample files (SPEC-substitute-fit stage 1a, src/core/subfit_samples.cpp).** Each stand-in event is one tag-1 record
+  (layer, wanted e, stand-in s, rank, x, ys, ye as bf16); probes are tag-2 records (layer, e, rank, w, x, ye). Nine files
+  named `subfit-samples-5400e1aece241c0f.bin`, all 46,120,266 bytes, all the same sha1 (2bcaca14...): one file, nine copies
+  (proftest/{base,both,cost,keep,served,wanted}, proftest-backup/data, /home/Projects/hotrod/Strata/data, and a /root/.claude
+  job backup). Header: n_embd 2560, n_layers 48, version 1. **Not the 35B** (35B is H 2048, 40 layers, 256 experts).
+- **Content of that file (one copy, all records read):** 2,875 stand-in records and 189 probe records; the byte count matches
+  exactly (2,875 x 15,368 + 189 x 10,250 + 16). Stand-in layers: 0 (2,801), 1 (68), 2 (5), 3 (1). Stand-in ranks: 2 (842),
+  3 (566), 4 (382), 5 (333), 6 (316), 7 (232), 8 (137), 9 (67). Probe layers: 26 distinct layers, 0 (147) the most.
+- **No sample file exists for the 35B.** A full search of /mnt/nvme, /home and /root (`find -name 'subfit-samples*'`) finds
+  only the 2560/48 files above.
+- **The learned files (SFLN, not events; they hold the fitted pair state).** Every learned file with fingerprint e4a5b7c1fddfcbf0
+  (n 2048, 40 layers) found under /mnt/nvme (qwen4-pack, qdh/gate, qdh/router, geo/w1-w3) has a pair count of 0 in the header (read by the layout of subfit_learn.cpp:626-720). The Qwen file
+  (`proftest/both/subfit-learn-5400e1aece241c0f.bin`, n 2560, 48 layers) has 560 pairs. So no 35B stand-in pair was ever learned.
+- **Who writes the sample file.** `STRATA_SUBFIT_LOG=1` (src/program/generate.cpp:15167-15172) puts `subfit-samples-<model
+  fingerprint>.bin` in the directory of the expert profile (`--expert-profile`, else `--expert-profile-save`). A record is
+  written for each stand-in whose exact successor window ran (verify.cpp:2916-2943). The cap is 300 MB (subfit_samples.hpp:24):
+  for the 35B that is about 25,000 stand-in records (12,296 bytes each). The same switch turns the learn tap on in observe mode
+  (verify.cpp:2655-2660): no correction is applied, the answers stay the default's.
+- **Serving config of the 35B that the sampler would need** (the grad1 config, /mnt/nvme/strata-data/qdh/router/grad1/grad_cfg.json,
+  with stand-ins OFF there: `STRATA_ROUTE_RESIDENT=0`): pack /mnt/nvme/qwen4-pack/ud-q4_k_xl, native GGUF
+  Qwen4-35B-A3B-UD-Q4_K_XL, `--max-context 262144`, `STRATA_LEARN_PROFILE=0`.
+
+**Recording needed (not run: this worktree runs no engine and the GPU and port 8095 are not used here).** For the main session
+to run on the GPU when it is free:
+1. The 35B serving config with the stand-ins ON and the sampler on: the grad1 config's args and env, plus
+   `STRATA_SUBFIT_LOG=1`, and `STRATA_ROUTE_RESIDENT` set to a positive stand-in margin (the value is not in this tree; the
+   engine default is 0 = off, serve/engine_switches.py:100; the main session picks it). Keep `STRATA_ROUTE_WMAX` unset (0.099).
+   Set `STRATA_ROUTE_RESIDENT_RANKS` to cover rank 3-7 (the default is 6-9). `--expert-profile` points into a fresh directory, so
+   the file is `subfit-samples-e4a5b7c1fddfcbf0.bin` there.
+2. The prompts: the grad1 set (20 prompts) or the 80-question set, whichever is used for the other 35B legs. The sample write is on
+   the decode stand-in path (verify.cpp:2943); whether prefill stand-ins write records was not checked, so the run must be decode.
+3. How many: at least 2,000 stand-in records with rank 3-7 at each of the five map layers (0, 1, 2, 4, 14), so the per-layer
+   medians have a usable count. The run length in minutes is NOT known (the Qwen file's run length is not recorded); measure it
+   by the record count while it runs (the file grows by 12,296 bytes per record).
+4. The output: the sampler file, plus its header check with `standin_inventory.py`. Then the step-2 comparison can run offline
+   (the donor's forward and return maps are in /mnt/nvme/strata-data/qdh/align1/maps/).
+
+### 17.2 Results
+
+Not run. Step 2 needs 35B sample records with x, ys, ye (17.1); none exist. Table left empty on purpose: no number here comes
+from the stand-in test.
+
+| layer | events in rank 3-7 with W < 0.099 | host stand-in rel. err median | donor closer than host (share) | donor inside host budget (share) |
+| --- | --- | --- | --- | --- |
+| all | not measured | not measured | not measured | not measured |
+
+### 17.3 Reading in plain words
+
+Nothing about the donor's stand-in value can be said from the 35B yet. The 2560/48 file that does exist has the donor's shape (H 2560, 48 layers) and
+the fingerprint of the November Qwen serving model; the header alone does not say which, and it is not the host, so it is not used for the 35B question. The only fact that follows from 17.1 is
+that the 35B's stand-in pairs were never learned (count 0) and its sample file was never written.
+
+### 17.4 Tests
+
+tools/router_grad/test_standin_inventory.py: 9 checks, all pass (a synthetic file in the subfit byte layout; record counts,
+layers, ranks, probe layers and sha1 equal a brute-force reference; a cut file is flagged; a foreign magic is refused). The
+comparison code of step 2 was not written, since its input does not exist.
