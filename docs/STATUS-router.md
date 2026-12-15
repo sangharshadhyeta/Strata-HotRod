@@ -74,9 +74,13 @@ state between). Nothing restored.
   call it. Look-ahead, its 8-bit copy, the RAM copy, drafter, q36 keep the arena (no other reader builds its own router
   matrix: grep). Unset: one empty() check on the host before the same lookup. Row in engine_switches.py. No
   fingerprint change (same computed state); a trained module must fold a digest like router_delta.
-- **Test queued** (`/root/.claude/jobs/743230e4/tmp/rt_ident.sh`, outputs `/mnt/nvme/strata-data/qdh/router/ident/`):
-  build, teacher-forced scorer `run` (decode windows) and `prompt` (batched prompt path, full-vocabulary logits) x3:
-  unset, unset, copy; exact experts; `cmp` of the outputs and the tool's compare.
+- **Identity test PASSED (15 Dec 00:23-00:34; `/mnt/nvme/strata-data/qdh/router/ident/`):** build of rt-commit
+  bbf344d08; teacher-forced scorer, exact experts, learner off, own learned copy. Decode windows (`run`, 4,995 positions,
+  log-prob of the text's token + top-64 per position): run_u2.tsv and run_cp.tsv byte-identical to run_u1.tsv (cmp exit 0;
+  top-1 agreement 100.00%, KL 0.00000). Batched prompt path (`prompt`, 20 prompts, full-vocabulary logits): all 20 files
+  byte-identical across unset / unset / copy. Engine line in both copy runs: "STRATA_ROUTER_MODULE=copy: routers of 40
+  layers committed from the module's copy (40.0 MiB on 1 devices; bytes identical to the model's)". Not merged (it is the
+  scaffold for the trained router; merge with the first trained module or when the owner says).
 
 ## Look-ahead learner loss fix (owner, 14 Dec: "fix the learner's loss in other branches too")
 - **Defect** (native_router.cu la_b_grad_k): with STRATA_LA_EXACT_W = w != 1 the rank weight multiplied each top-32
@@ -100,7 +104,21 @@ state between). Nothing restored.
   /mnt/nvme/qwen4-pack/learned/predictor-e4a5b7c1fddfcbf0.bin). Tests will run from a copied learned dir (harness being
   written, /root/.claude/jobs/743230e4/tmp/lafix/). Note: my tap recording (14 Dec 23:04-23:10, 1-token replies) ran
   with the learner on and the owner's dir; the identity test now sets STRATA_LA_LEARN=0.
-- **Not tested yet; nothing merged or pushed.**
+- **Ported, not built:** `rt-lafix-main` fcc8fa28f (hotrod main, kLaE form) and `rt-lafix-ds` 75645136f (ds4_lalearn.cu,
+  flo form), host tests in each; reviewed.
+- **Test on qwen4-load (15 Dec 01:12-01:38, `/mnt/nvme/strata-data/qdh/router/lafix/ab_q4/`):** the 80 panel questions,
+  old (Strata-q4 serving binary) vs new (rt-lafix-q4), 2 runs each, alternating old/new/new/old, every run from the SAME
+  copied learned folder (owner's folder hashes unchanged before/after; the engine's own log names the copy). Plain router
+  hit rates equal in all runs (76/62/56): same traffic.
+  | | d=1 leader | d=2 leader | d=4 leader | resets | answer tok/s |
+  | old run 1 / 2 | 89.0 / 89.0 | 81.4 / 81.4 | 74.6 / 74.7 | 0 / 0 | 104.52 / 104.98 |
+  | new run 1 / 2 | 88.5 / 88.4 | 80.1 / 80.0 | 73.4 / 73.0 | 0 / 0 | 103.94 / 103.54 |
+  Answers: 78 of 80 in every run, the same two items as the baseline (d001 = 34 everywhere, the known ambiguity; d018
+  out of tokens), d001 read by hand. **The true gradient predicts worse (-0.5 / -1.4 / -1.5 points, about 5x the
+  run-to-run spread) and answers about 1% slower (beyond the spread); the guard fired in neither arm.** Reading: the old
+  update = the gradient of the unweighted-centre loss plus a uniform shift on the whole top-32 block, which lifts the top
+  block above the hinge set - an unstated term that helps ranking. **Not merged, not pushed** (fails "speed not lower");
+  question to the owner. ctl and living builds exist (rt-lafix-ctl, la-loss-fix-living), not tested.
 
 ## The router's training signal from published methods (owner, 14 Dec: "take from the published method")
 Recipes read (evidence `/mnt/nvme/strata-data/qdh/router/papers/H_*.md`, `I_*.md`; summariser excerpts, to be checked
