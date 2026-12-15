@@ -39,7 +39,13 @@ struct RowSpec {
     int64_t donor_layer = -1;       ///< the donor layer the expert belongs to (its line in native_experts.txt)
     int64_t donor_expert = -1;      ///< fixed mode: the expert index within that layer (required when donor_top_n is not given)
     int64_t donor_top_n = 0;        ///< router mode: the donor router's picks per token (1..donor top-k); 0 = fixed mode
-    int donor_renorm = 0;           ///< router mode: 1 = the picks' weights are renormalised (the engine's router rule); 0 = softmax weights
+    int donor_renorm = 0;           ///< router mode: 1 = the picks' weights are renormalised (the engine's router rule); 0 = softmax weights.
+                                    ///< pool mode: 0 = softmax weights (`scale router`), 2 = unit weights (no scale)
+    /// pool mode (spec v3 `pick router`): the donor layer's WHOLE expert pool, picked per token by the donor router (donor_top_n = topk
+    /// picks, the candidate set is every expert, held on the device in pool_cache slots and refreshed between windows, see DecodeRow).
+    bool pool = false;
+    int64_t pool_cache = 64;        ///< pool mode: device slots (experts of the layer resident at once), 1..donor experts
+    float min_prob = 0.0f;          ///< pool mode: a token whose top pick has p < min_prob is skipped (0: never)
     std::vector<int64_t> donor_experts;   ///< router mode: the candidate set of the donor layer (explicit list), or
     int64_t donor_resident = 0;     ///< router mode: the first M experts of this layer in donor_profile (STRP rank order), instead
     std::string donor_profile;      ///< of donor_experts
@@ -61,8 +67,12 @@ struct RowSpec {
     int64_t bwd_rank = 0;
 };
 
-/// Reads and checks the spec file (no file of the maps or the pack is opened here).
+/// Reads and checks the spec file (no file of the maps or the pack is opened here).  One row only, and not a pool row: the prompt path.
 bool load_spec(const std::string& path, RowSpec& s, std::string& err);
+
+/// Reads the spec file as its rows: a file without a `row` line is one row (v2, the same keys and checks as load_spec); blocks separated
+/// by a line `row` are the rows of a v3 spec.  Two rows on one host layer are refused.
+bool load_spec_rows(const std::string& path, std::vector<RowSpec>& rows, std::string& err);
 
 /// Reads a float32 .npy file whose data holds exactly `n_elems` values (C order; the header is skipped by its own length).
 /// The byte count of the file must match n_elems exactly, which also rejects a float64 or a wrong shape.
@@ -128,6 +138,9 @@ public:
     bool dense_expert(size_t c, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down) const;
     /// Router mode: the donor router [NE][Q] (fp32, from ggml's to_float).
     const std::vector<float>& router_dense() const { return router_f_; }
+    /// Pool mode: reads expert e of the donor layer from the pack (its three slices, on demand) and dequantises it: gate and up [F][Q],
+    /// down [Q][F] (fp32).  Reads nothing else.  False with err on a read or a dequantiser failure.
+    bool read_expert(int64_t e, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down, std::string& err) const;
 
     /// After compute() / apply_corrected(): the unweighted y of the last call (host_n_embd floats), the picks it used and their weights
     /// (fixed mode: the one expert with weight 1; router mode: the top-n picks, weight 0 for a miss).
@@ -153,6 +166,11 @@ private:
     std::vector<int64_t> cand_;    ///< the candidate experts; blob c (c-th candidate) is at blob_ + c * fmt_.bytes
     std::vector<uint8_t> raw_;     ///< the candidate blobs, with slack for the 64-byte alignment below
     uint8_t* blob_ = nullptr;      ///< raw_ aligned to 64 bytes: each blob [gate | up | down] contiguous, fmt_.bytes long
+    // pool mode (read_expert): the shard file, the GGUF offset of expert 0, the bytes per expert and the blob position of each role
+    std::string pack_shard_[3];
+    uint64_t pack_off_[3] = {0, 0, 0};
+    uint64_t role_bytes_[3] = {0, 0, 0};
+    uint64_t role_dst_[3] = {0, 0, 0};
     std::vector<float> router_f_;  ///< router mode: the donor router, [NE][Q] float (the GGUF tensor, to_float)
     Map fwd_, bwd_;
     std::vector<float> q_, h_, ye_, y_, acc_, tmp_;   ///< scratch: Q, F, Q, H, Q, rank (preallocated in open)

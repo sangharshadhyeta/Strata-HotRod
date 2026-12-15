@@ -187,6 +187,23 @@ bool read_pack_line(const std::string& txt, int64_t layer, const std::string& na
     return true;
 }
 
+// One expert's blob [gate | up | down] (fmt.bytes long) dequantised with ggml's to_float: gate and up [F][Q], down [Q][F] (fp32).
+bool dequant_blob(const NativeFmt& fmt, const uint8_t* b, int64_t Q, int64_t F, std::vector<float>& gate, std::vector<float>& up,
+                  std::vector<float>& down) {
+    const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt.gu_type);
+    const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt.d_type);
+    if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) return false;
+    gate.assign((size_t) (F * Q), 0.0f);
+    up.assign((size_t) (F * Q), 0.0f);
+    down.assign((size_t) (Q * F), 0.0f);
+    for (int64_t r = 0; r < F; ++r) {
+        tg->to_float(b + (size_t) r * fmt.gu_row, gate.data() + r * Q, Q);
+        tg->to_float(b + fmt.up_off + (size_t) r * fmt.gu_row, up.data() + r * Q, Q);
+    }
+    for (int64_t r = 0; r < Q; ++r) td->to_float(b + fmt.down_off + (size_t) r * fmt.d_row, down.data() + r * F, F);
+    return true;
+}
+
 // Reads n bytes at `at` of `path` into dst.  Reads only what is asked for.
 bool read_at(const std::string& path, uint64_t at, uint8_t* dst, size_t n, std::string& err) {
     std::ifstream in(path, std::ios::binary);
@@ -205,56 +222,55 @@ bool read_at(const std::string& path, uint64_t at, uint8_t* dst, size_t n, std::
 
 }  // namespace
 
-bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
-    std::ifstream in(path);
-    if (!in) {
-        err = "qdh row: cannot open spec " + path;
-        return false;
-    }
-    const std::string dir = dir_of(path);
-    // required keys; the three donor_n_* keys and donor_shard_dir are optional (the first three are checks, see RowSpec)
-    // required in both modes; donor_expert (fixed mode) or donor_top_n (router mode) and the router keys are checked below
+namespace {
+
+// The keys a spec may hold: the v2 keys, and the v3 pool keys (pick, topk, scale, min_prob, pool_cache).
+bool known_key(const std::string& key) {
+    static const char* const kKeys[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean",
+                                        "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
+                                        "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
+                                        "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
+                                        "pick", "topk", "scale", "min_prob", "pool_cache"};
+    for (const char* k : kKeys)
+        if (key == k) return true;
+    return false;
+}
+
+// One row's keys (kv, read and checked for unknown and repeated keys) into s.  The v2 rules and messages are unchanged; `pick router`
+// (pool mode) takes topk / scale / min_prob / pool_cache instead of the v2 router keys.
+bool parse_row(const std::map<std::string, std::string>& kv, const std::string& dir, RowSpec& s, std::string& err) {
     static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean",
                                             "bwd_in_mean", "bwd_out_mean"};
-    static const char* const kOptional[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
-                                            "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
-                                            "dump_rows",
-                                            "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank"};
-    std::map<std::string, std::string> kv;
-    std::string line;
-    while (std::getline(in, line)) {
-        const std::string t = trim(line);
-        if (t.empty() || t[0] == '#') continue;
-        std::istringstream ss(t);
-        std::string key;
-        ss >> key;
-        std::string value;
-        std::getline(ss, value);
-        value = trim(value);
-        bool known = false;
-        for (const char* k : kRequired) known = known || key == k;
-        for (const char* k : kOptional) known = known || key == k;
-        if (!known) {
-            err = "qdh row: unknown spec key '" + key + "'";
-            return false;
-        }
-        if (kv.count(key) != 0) {
-            err = "qdh row: spec key '" + key + "' given twice";
-            return false;
-        }
-        if (value.empty()) {
-            err = "qdh row: spec key '" + key + "' has no value";
-            return false;
-        }
-        kv[key] = value;
-    }
     for (const char* k : kRequired) {
         if (kv.count(k) == 0) {
             err = std::string("qdh row: spec has no '") + k + "'";
             return false;
         }
     }
-    const bool router = kv.count("donor_top_n") != 0;
+    if (kv.count("pick") != 0 && kv.at("pick") != "fixed" && kv.at("pick") != "router") {
+        err = "qdh row: pick is fixed or router: " + kv.at("pick");
+        return false;
+    }
+    const bool pool = kv.count("pick") != 0 && kv.at("pick") == "router";
+    static const char* const kPoolKeys[] = {"topk", "scale", "min_prob", "pool_cache"};
+    static const char* const kV2RouterKeys[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
+                                                "donor_profile"};
+    if (pool) {
+        for (const char* k : kV2RouterKeys) {
+            if (kv.count(k) != 0) {
+                err = std::string("qdh row: pick router takes topk and scale, not the v2 key '") + k + "'";
+                return false;
+            }
+        }
+    } else {
+        for (const char* k : kPoolKeys) {
+            if (kv.count(k) != 0) {
+                err = std::string("qdh row: '") + k + "' is a pool key; give pick router";
+                return false;
+            }
+        }
+    }
+    const bool router = !pool && kv.count("donor_top_n") != 0;
     if (router) {
         const bool has_list = kv.count("donor_experts") != 0, has_res = kv.count("donor_resident") != 0 || kv.count("donor_profile") != 0;
         if (kv.count("donor_expert") != 0) {
@@ -265,7 +281,7 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
             err = "qdh row: router mode needs donor_experts (a list) or donor_resident M with donor_profile (not both, not one half)";
             return false;
         }
-    } else {
+    } else if (!pool) {
         if (kv.count("donor_expert") == 0) {
             err = "qdh row: spec has no 'donor_expert' (fixed mode) and no 'donor_top_n' (router mode)";
             return false;
@@ -279,8 +295,8 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
     RowSpec r;
     auto as_int = [&](const char* k, int64_t& out) {
         if (kv.count(k) == 0) return true;
-        if (!parse_int(kv[k], out)) {
-            err = std::string("qdh row: '") + k + "' is not a whole number: " + kv[k];
+        if (!parse_int(kv.at(k), out)) {
+            err = std::string("qdh row: '") + k + "' is not a whole number: " + kv.at(k);
             return false;
         }
         return true;
@@ -294,6 +310,33 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         err = "qdh row: dump_rows must be at least 1";
         return false;
     }
+    if (pool) {   // v3 pool keys: topk is the picks (donor_top_n in the engine), pool_cache the device slots, scale the weights
+        r.pool = true;
+        r.donor_top_n = 1;
+        if (!as_int("topk", r.donor_top_n)) return false;
+        if (r.donor_top_n < 1) {
+            err = "qdh row: topk must be at least 1";
+            return false;
+        }
+        if (!as_int("pool_cache", r.pool_cache)) return false;
+        if (r.pool_cache < 1) {
+            err = "qdh row: pool_cache must be at least 1";
+            return false;
+        }
+        if (kv.count("min_prob") != 0 && (!parse_float(kv.at("min_prob"), r.min_prob) || r.min_prob < 0.0f || r.min_prob > 1.0f)) {
+            err = "qdh row: min_prob must be a number in [0, 1]: " + kv.at("min_prob");
+            return false;
+        }
+        if (kv.count("scale") != 0) {
+            if (kv.at("scale") != "router") {
+                err = "qdh row: scale takes the word router (softmax weights): " + kv.at("scale");
+                return false;
+            }
+            r.donor_renorm = 0;
+        } else {
+            r.donor_renorm = 2;   // unit weights
+        }
+    }
     if (r.host_layer < 0 || r.donor_layer < 0 || (r.donor_top_n == 0 && r.donor_expert < 0) || r.donor_top_n < 0 || r.donor_resident < 0 ||
         r.donor_n_embd_req < 0 || r.donor_n_ff_req < 0 || r.donor_n_expert_req < 0) {
         err = "qdh row: a layer, an expert, a count or an optional check is negative";
@@ -304,13 +347,13 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
             err = "qdh row: donor_top_n must be at least 1";
             return false;
         }
-        if (kv.count("donor_renorm") != 0 && !(kv["donor_renorm"] == "0" || kv["donor_renorm"] == "1")) {
-            err = "qdh row: donor_renorm is 0 or 1: " + kv["donor_renorm"];
+        if (kv.count("donor_renorm") != 0 && !(kv.at("donor_renorm") == "0" || kv.at("donor_renorm") == "1")) {
+            err = "qdh row: donor_renorm is 0 or 1: " + kv.at("donor_renorm");
             return false;
         }
-        r.donor_renorm = kv.count("donor_renorm") != 0 ? (kv["donor_renorm"] == "1" ? 1 : 0) : 0;
+        r.donor_renorm = kv.count("donor_renorm") != 0 ? (kv.at("donor_renorm") == "1" ? 1 : 0) : 0;
         if (kv.count("donor_experts") != 0) {
-            std::string list = kv["donor_experts"];
+            std::string list = kv.at("donor_experts");
             for (char& c : list)
                 if (c == ',') c = ' ';   // a separator, not a pattern: the list is read as whole numbers
             std::istringstream ls(list);
@@ -332,17 +375,17 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
                 err = "qdh row: donor_resident needs M >= 1 and donor_profile";
                 return false;
             }
-            r.donor_profile = resolve(dir, kv["donor_profile"]);
+            r.donor_profile = resolve(dir, kv.at("donor_profile"));
         }
     }
-    if (!parse_float(kv["weight"], r.weight) || r.weight < 0.0f || r.weight > 1.0f) {
-        err = "qdh row: 'weight' must be a number in [0, 1]: " + kv["weight"];
+    if (!parse_float(kv.at("weight"), r.weight) || r.weight < 0.0f || r.weight > 1.0f) {
+        err = "qdh row: 'weight' must be a number in [0, 1]: " + kv.at("weight");
         return false;
     }
-    r.donor_pack = resolve(dir, kv["donor_pack"]);
-    r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv["donor_shard_dir"]) : std::string();
-    r.donor_native = kv.count("donor_native") != 0 ? kv["donor_native"] : std::string();   // a name beside the shard dir, as the pack names shards
-    auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv[k]) : std::string(); };
+    r.donor_pack = resolve(dir, kv.at("donor_pack"));
+    r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv.at("donor_shard_dir")) : std::string();
+    r.donor_native = kv.count("donor_native") != 0 ? kv.at("donor_native") : std::string();   // a name beside the shard dir, as the pack names shards
+    auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv.at(k)) : std::string(); };
     r.fwd_W = path_of("fwd_W");
     r.fwd_U = path_of("fwd_U");
     r.fwd_V = path_of("fwd_V");
@@ -373,6 +416,78 @@ bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
         return false;
     }
     s = r;
+    return true;
+}
+
+}  // namespace
+
+// The spec file as its rows.  Lines are read as before (`key value`, `#` comments, blank lines skipped); a line `row` starts the next row.
+bool load_spec_rows(const std::string& path, std::vector<RowSpec>& rows, std::string& err) {
+    rows.clear();
+    std::ifstream in(path);
+    if (!in) {
+        err = "qdh row: cannot open spec " + path;
+        return false;
+    }
+    const std::string dir = dir_of(path);
+    std::vector<std::map<std::string, std::string>> blocks(1);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string t = trim(line);
+        if (t.empty() || t[0] == '#') continue;
+        if (t == "row") {
+            blocks.emplace_back();
+            continue;
+        }
+        std::istringstream ss(t);
+        std::string key;
+        ss >> key;
+        std::string value;
+        std::getline(ss, value);
+        value = trim(value);
+        if (!known_key(key)) {
+            err = "qdh row: unknown spec key '" + key + "'";
+            return false;
+        }
+        std::map<std::string, std::string>& kv = blocks.back();
+        if (kv.count(key) != 0) {
+            err = "qdh row: spec key '" + key + "' given twice";
+            return false;
+        }
+        if (value.empty()) {
+            err = "qdh row: spec key '" + key + "' has no value";
+            return false;
+        }
+        kv[key] = value;
+    }
+    for (const auto& kv : blocks) {
+        RowSpec r;
+        if (!parse_row(kv, dir, r, err)) return false;
+        rows.push_back(r);
+    }
+    for (size_t i = 0; i < rows.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (rows[i].host_layer == rows[j].host_layer) {
+                err = "qdh row: rows " + std::to_string(j) + " and " + std::to_string(i) + " are both on host layer " +
+                      std::to_string(rows[i].host_layer) + "; one row per host layer";
+                return false;
+            }
+    return true;
+}
+
+// The prompt path's reader: one row, and not a pool row (the donor pool is decode only).
+bool load_spec(const std::string& path, RowSpec& s, std::string& err) {
+    std::vector<RowSpec> rows;
+    if (!load_spec_rows(path, rows, err)) return false;
+    if (rows.size() != 1) {
+        err = "qdh row: the spec holds " + std::to_string(rows.size()) + " rows; the prompt path takes one";
+        return false;
+    }
+    if (rows[0].pool) {
+        err = "qdh row: pick router (the donor pool) is decode only; the prompt path takes a fixed or router row";
+        return false;
+    }
+    s = rows[0];
     return true;
 }
 
@@ -497,8 +612,21 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         return false;
     }
 
+    // the pack's slices of this layer, kept for read_expert() (pool mode reads its experts on demand): the shard, the offset of expert 0,
+    // the bytes per expert of each role and the role's place in the blob [gate | up | down]
+    for (int r = 0; r < 3; ++r) {
+        pack_shard_[r] = resolve(dir, L.shard[r]);
+        pack_off_[r] = L.off[r];
+    }
+    role_bytes_[0] = role_bytes_[1] = (uint64_t) fmt.up_off;
+    role_bytes_[2] = (uint64_t) fmt.bytes - (uint64_t) fmt.down_off;
+    role_dst_[0] = 0;
+    role_dst_[1] = (uint64_t) fmt.up_off;
+    role_dst_[2] = (uint64_t) fmt.down_off;
+
     // 4. the candidate experts: fixed mode: donor_expert; router mode: donor_experts, or the first donor_resident of the profile for this
-    //    layer (STRP rank order).  Each blob [gate | up | down] is read from the pack's three slices; nothing else is read.
+    //    layer (STRP rank order).  Each blob [gate | up | down] is read from the pack's three slices; nothing else is read.  Pool mode
+    //    reads no candidate here: read_expert() reads the experts the router picks, on demand.
     router_ = s.donor_top_n > 0;
     cand_.clear();
     if (!router_) {
@@ -512,7 +640,9 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
             err = "qdh row: donor_top_n " + std::to_string(s.donor_top_n) + " is above the donor's top-k " + std::to_string(top_k);
             return false;
         }
-        if (!s.donor_profile.empty()) {
+        if (s.pool) {
+            // pool mode: no candidate list (the device slots are managed by DecodeRow)
+        } else if (!s.donor_profile.empty()) {
             std::vector<std::pair<int32_t, int32_t>> ranked;
             int64_t slots = 0;
             if (!core::read_expert_profile(s.donor_profile, geo.n_layers, NE, ranked, slots, err)) return false;
@@ -655,18 +785,25 @@ void QdhRow::apply_map(const Map& m, const float* in, float* out, float* tmp) {
 
 bool QdhRow::dense_expert(size_t c, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down) const {
     if (c >= cand_.size()) return false;
-    const ggml_type_traits* tg = ggml_get_type_traits((ggml_type) fmt_.gu_type);
-    const ggml_type_traits* td = ggml_get_type_traits((ggml_type) fmt_.d_type);
-    if (tg == nullptr || td == nullptr || tg->to_float == nullptr || td->to_float == nullptr) return false;
-    const uint8_t* b = blob_ + c * fmt_.bytes;
-    gate.assign((size_t) (F_ * Q_), 0.0f);
-    up.assign((size_t) (F_ * Q_), 0.0f);
-    down.assign((size_t) (Q_ * F_), 0.0f);
-    for (int64_t r = 0; r < F_; ++r) {
-        tg->to_float(b + (size_t) r * fmt_.gu_row, gate.data() + r * Q_, Q_);
-        tg->to_float(b + fmt_.up_off + (size_t) r * fmt_.gu_row, up.data() + r * Q_, Q_);
+    return dequant_blob(fmt_, blob_ + c * fmt_.bytes, Q_, F_, gate, up, down);
+}
+
+bool QdhRow::read_expert(int64_t e, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down, std::string& err) const {
+    if (!spec_.pool || e < 0 || e >= NE_) {
+        err = "qdh row: read_expert needs a pool row and an expert of the donor layer";
+        return false;
     }
-    for (int64_t r = 0; r < Q_; ++r) td->to_float(b + fmt_.down_off + (size_t) r * fmt_.d_row, down.data() + r * F_, F_);
+    std::vector<uint8_t> raw((size_t) fmt_.bytes + 64, 0);   // 64-byte aligned like blob_
+    const uintptr_t p = reinterpret_cast<uintptr_t>(raw.data());
+    uint8_t* b = raw.data() + ((64 - (p & 63)) & 63);
+    for (int r = 0; r < 3; ++r) {
+        const uint64_t at = pack_off_[r] + (uint64_t) e * role_bytes_[r];
+        if (!read_at(pack_shard_[r], at, b + role_dst_[r], (size_t) role_bytes_[r], err)) return false;
+    }
+    if (!dequant_blob(fmt_, b, Q_, F_, gate, up, down)) {
+        err = "qdh row: an expert has no ggml dequantiser";
+        return false;
+    }
     return true;
 }
 

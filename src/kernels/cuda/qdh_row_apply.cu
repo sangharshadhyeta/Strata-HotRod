@@ -63,8 +63,10 @@ __global__ void k_logits(const float* q, const uint16_t* wr, int Q, int NE, floa
 // Softmax over the NE logits and the K picks in the stable order of -p (lowest index on ties), the renormalisation, and the weights
 // of the misses (experts outside the candidate set) set to 0.  Grid n, one block per row; thread 0 does the selection in shared
 // memory (NE and K are small: the whole selection is a few thousand operations).
+// Pool mode (min_prob, skip, hist): a row whose top pick has p < min_prob is skipped (weights 0, skip flag 1, counter 4, no pick counted);
+// hist (when set) counts every pick of a row that is not skipped.  renorm 2: unit weights (w = 1 per pick), then the misses as above.
 __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int32_t* slot_of, int32_t* pick, float* wpick, uint32_t* counters,
-                       const float* g) {
+                       const float* g, float min_prob, int32_t* skip, uint32_t* hist) {
     const int t = (int) blockIdx.x;
     if (g[t] == 0.0f) return;
     extern __shared__ float sp[];   // [NE] the probabilities
@@ -93,11 +95,20 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
             pk[k] = best;
             wp[k] = sp[best];
         }
-        if (renorm != 0) {   // the engine's router rule: divide by the picks' sum, clamped below at 2^-14
+        if (skip != nullptr) skip[t] = 0;
+        if (wp[0] < min_prob) {   // pool: no pick above min_prob; the row is skipped (no weights, no add)
+            for (int k = 0; k < K; ++k) wp[k] = 0.0f;
+            if (skip != nullptr) skip[t] = 1;
+            atomicAdd(counters + 4, 1u);
+            return;
+        }
+        if (renorm == 1) {   // the engine's router rule: divide by the picks' sum, clamped below at 2^-14
             float s = 0.0f;
             for (int k = 0; k < K; ++k) s += wp[k];
             const float d = s > 0x1p-14f ? s : 0x1p-14f;
             for (int k = 0; k < K; ++k) wp[k] /= d;
+        } else if (renorm == 2) {   // pool, no scale: unit weights
+            for (int k = 0; k < K; ++k) wp[k] = 1.0f;
         }
         for (int k = 0; k < K; ++k) {
             if (slot_of[pk[k]] < 0) {   // a miss: weight 0, counted
@@ -105,6 +116,7 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
                 atomicAdd(counters + 3, 1u);
             }
             atomicAdd(counters + 2, 1u);
+            if (hist != nullptr) atomicAdd(hist + pk[k], 1u);
         }
     }
 }
@@ -157,7 +169,8 @@ __global__ void k_down(const float* h, int Q, int F, int K, const uint16_t* down
 
 // bo[t][i] += g[t] * (y[t][i] - routed[t][i]); with the dump: the row's x, routed, y, picks and weights.  Grid (ceil(H / kThreads), n).
 __global__ void k_add(const float* x, const float* routed, const float* yb, int H, int K, float* bo, const float* g, const int32_t* slot,
-                      const int32_t* pick, const float* wpick, float* dump_x, float* dump_r, float* dump_y, int32_t* dump_pick, float* dump_w) {
+                      const int32_t* pick, const float* wpick, float* dump_x, float* dump_r, float* dump_y, int32_t* dump_pick, float* dump_w,
+                      const int32_t* skip) {
     const int t = (int) blockIdx.y;
     const float gt = g[t];
     if (gt == 0.0f) return;
@@ -176,7 +189,7 @@ __global__ void k_add(const float* x, const float* routed, const float* yb, int 
         dump_r[so] = routed[at];
         dump_y[so] = y;
     }
-    bo[at] += gt * (y - routed[at]);
+    if (skip == nullptr || skip[t] == 0) bo[at] += gt * (y - routed[at]);   // a pool row skipped by min_prob adds nothing
 }
 
 inline void launch_map(const QdhMapDev& m, const float* in, float* out, const float* g, int n, void* stream) {
@@ -215,7 +228,7 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
         if (a.logits == nullptr) return;
         k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
         k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick,
-                                                                                    a.counters, a.g);
+                                                                                    a.counters, a.g, a.min_prob, a.skip, a.hist);
     }
     k_gu<<<dim3((unsigned) ((a.F + kThreads - 1) / kThreads), (unsigned) a.K, (unsigned) n), kThreads, (size_t) a.Q * sizeof(float), st>>>(
         a.q, a.Q, a.F, a.K, a.gate, a.up, a.slot_of, a.pick, a.wpick, a.h, a.g);
@@ -238,7 +251,7 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     }
     k_add<<<dim3((unsigned) ((a.H + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.routed, a.yb, a.H, a.K, a.bo, a.g,
                                                                                                a.slot, a.pick, a.wpick, a.dump_x, a.dump_r,
-                                                                                               a.dump_y, a.dump_pick, a.dump_w);
+                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip);
 }
 
 }  // namespace strata::kernels

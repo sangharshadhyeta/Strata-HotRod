@@ -46,7 +46,10 @@ struct QdhRowArgs {
     const uint16_t* down = nullptr;  ///< [C][Q][F]
     const int32_t* slot_of = nullptr;///< [NE] the candidate slot of each donor expert, -1 when not a candidate
     const uint16_t* router = nullptr;///< [NE][Q] (router mode; null in fixed mode)
-    int renorm = 0;                  ///< donor_renorm
+    int renorm = 0;                  ///< 0: softmax weights p; 1: renormalised (donor_renorm 1); 2: unit weights w = 1 per pick (pool mode, no scale)
+    float min_prob = 0.0f;           ///< router mode: a row whose top pick has p < min_prob is skipped (no weights, no add; counter 4); 0: never
+    int32_t* skip = nullptr;         ///< [n] (router mode, pool): 1 when the row was skipped by min_prob; null: no skip flag
+    uint32_t* hist = nullptr;        ///< [NE] (router mode, pool): the picks of each donor expert, accumulated (null: none)
     int H = 0, Q = 0, F = 0, NE = 0, K = 0;   ///< host width, donor residual and FFN widths, donor experts, picks per token (1 in fixed mode)
     // per-window scratch (pointers offset by the window's first row)
     float* q = nullptr;              ///< [n][Q]
@@ -59,7 +62,7 @@ struct QdhRowArgs {
     float* wpick = nullptr;          ///< [n][K] the weights (fixed mode: 1, written by the host once)
     int32_t* slot = nullptr;         ///< [n] the dump slot of the row (-1: none)
     // counters and dump (not offset)
-    uint32_t* counters = nullptr;    ///< [4]: rows applied, rows seen, picks, picks missed (accumulated)
+    uint32_t* counters = nullptr;    ///< [8]: rows applied, rows seen, picks, picks missed, rows skipped by min_prob (accumulated); 5-7 unused
     uint32_t* dump_n = nullptr;      ///< the dump slot counter (null: no dump)
     float* dump_x = nullptr;         ///< [dump_slots][H]
     float* dump_r = nullptr;         ///< [dump_slots][H]

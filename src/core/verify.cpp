@@ -2618,7 +2618,7 @@ uint64_t g_sub_learn_req = 0;                                         // the lea
 
 // QDH phase 2, M5 (STRATA_QDH_ROW on the window path; docs/qdh-proposals/engine_m5_notes.md).  Opened once, from Verifier::run (host code,
 // before any window is captured: the device allocations must not happen under a capture).  Unset: nothing is opened or allocated.
-std::unique_ptr<strata::qdh::DecodeRow> g_qdh_dec;
+std::vector<std::unique_ptr<strata::qdh::DecodeRow>> g_qdh_decs;   // one per row of the spec (v3 rows; one for v2)
 bool g_qdh_dec_tried = false;
 void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool blocked) {
     if (g_qdh_dec_tried) return;
@@ -2634,15 +2634,39 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
                              "option is on); the decode row is off\n");
         return;
     }
-    auto d = std::make_unique<strata::qdh::DecodeRow>();
+    std::vector<strata::qdh::RowSpec> rows;
     std::string err;
-    if (!d->open(spec, n_embd, n_layers, max_t, err)) {
+    if (!strata::qdh::load_spec_rows(spec, rows, err)) {
         std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
         return;
     }
-    std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window, device memory %.1f MB)\n",
-                 (long long) d->host_layer(), (double) d->spec_weight(), (long long) max_t, (double) d->device_bytes() / 1048576.0);
-    g_qdh_dec = std::move(d);
+    std::vector<std::unique_ptr<strata::qdh::DecodeRow>> ds;
+    for (const auto& rs : rows) {
+        auto d = std::make_unique<strata::qdh::DecodeRow>();
+        if (!d->open(rs, n_embd, n_layers, max_t, err)) {
+            std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
+            return;
+        }
+        ds.push_back(std::move(d));
+    }
+    for (const auto& d : ds) {
+        if (d->pool()) {
+            std::fprintf(stderr, "strata qdh: donor pool on layer %lld (donor layer %lld, weight %.3f, device memory %.1f MB)\n",
+                         (long long) d->host_layer(), (long long) d->donor_layer(), (double) d->spec_weight(),
+                         (double) d->device_bytes() / 1048576.0);
+        } else {
+            std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window, device memory %.1f MB)\n",
+                         (long long) d->host_layer(), (double) d->spec_weight(), (long long) max_t, (double) d->device_bytes() / 1048576.0);
+        }
+    }
+    g_qdh_decs = std::move(ds);
+}
+// Between windows (before the window's graph is launched on `cs`): each row's dump poll, and the pool update (no-op for a v2 row).
+void qdh_between_windows(cudaStream_t cs) {
+    for (auto& d : g_qdh_decs) {
+        d->poll_dump();
+        d->pool_update(cs);
+    }
 }
 // SPEC-substitute-fit shadow samples: the idle-time CPU evaluation of the stand-in on the exact input (subfit_shadow.hpp)
 std::unique_ptr<strata::core::subfit_shadow::Queue> g_shadow;
@@ -3348,7 +3372,11 @@ std::string Verifier::subfit_learn_report() {
 
 // QDH M5: the donor row's counter line for the request (rows applied / seen, and in router mode the picks and misses), "" when the row is
 // off.  Its own function, not part of the stand-in line: the row runs without the stand-in learner.
-std::string Verifier::qdh_row_report() { return g_qdh_dec ? g_qdh_dec->report() : std::string(); }
+std::string Verifier::qdh_row_report() {
+    std::string out;
+    for (auto& d : g_qdh_decs) out += d->report();
+    return out;
+}
 
 std::string Verifier::standin_learn_report() {
     if (lrn_st_ == nullptr) return "";
@@ -6326,9 +6354,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // QDH phase 2, M5 (STRATA_QDH_ROW): the donor row of the host layer, after the combine (bo_ is whole) and before the stream write.
         // The routed part is the same combine with the shared row zeroed (the same variant as above, so the same hit rows); then
-        // bo_ += g[t] * (y - routed) on the device (rows with g == 0 untouched).  Unset: g_qdh_dec is null and nothing here runs.
-        if (g_qdh_dec && g_qdh_dec->host_layer() == l && n > 0) {
-            strata::qdh::DecodeRow& qd = *g_qdh_dec;
+        // bo_ += g[t] * (y - routed) on the device (rows with g == 0 untouched).  Unset: g_qdh_decs is empty and nothing here runs.
+        for (auto& dp : g_qdh_decs) {   // (one row per host layer: at most one matches l)
+            if (dp->host_layer() != l || n <= 0) continue;
+            strata::qdh::DecodeRow& qd = *dp;
             float* const rt = qd.routed_dev() + (size_t) tb * N;
             if (sg_gated_[grp]) {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, qd.zero_dev(), sh_g_ + tb, rt, N, K, n, cs, nullptr);
@@ -7724,7 +7753,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     // QDH phase 2, M5: the donor row's device state, allocated here (host code, before any window of this call is captured)
     qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
-    if (g_qdh_dec) g_qdh_dec->poll_dump();   // QDH M5: the dump slots taken by the last window (between windows: the last window has ended)
+    qdh_between_windows(cs_);   // QDH M5: the dump slots taken by the last window, and the pool update (between windows: the last window has ended)
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -10458,7 +10487,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());   // QDH M5 (host, before capture)
-    if (g_qdh_dec) g_qdh_dec->poll_dump();   // QDH M5: the dump slots taken by the last window
+    qdh_between_windows(cs_);   // QDH M5: the dump slots taken by the last window, and the pool update
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;

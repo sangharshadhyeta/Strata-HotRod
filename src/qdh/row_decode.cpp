@@ -1,6 +1,7 @@
-// src/qdh/row_decode.cpp - QDH phase 2, step M5 (v2): the donor row's device state (see include/strata/qdh/row_decode.hpp).
+// src/qdh/row_decode.cpp - QDH phase 2, step M5 (v2) and its v3 pool: the donor row's device state (see include/strata/qdh/row_decode.hpp).
 // Built into strata_engine (verify.cpp calls it).  The experts, router and maps are read and dequantised by QdhRow (row.cpp) on the host,
-// once, converted to fp16 (f16_bits.hpp) and copied to the device; no host work happens inside a window.
+// converted to fp16 (f16_bits.hpp) and copied to the device.  In pool mode the experts are also read between windows (pool_update).
+// No host work happens inside a window.
 #include "strata/qdh/row_decode.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace strata::qdh {
@@ -49,6 +51,12 @@ bool upload_half(uint16_t** dev, const std::vector<float>& v, const char* what, 
     return upload<uint16_t>(dev, h.data(), h.size(), what, err);
 }
 
+// A float vector as fp16 (host), for a copy into a slot of the device pool.
+void to_half(const std::vector<float>& v, std::vector<uint16_t>& h) {
+    h.resize(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h[i] = strata::kernels::f16_from_f32(v[i]);
+}
+
 }  // namespace
 
 DecodeRow::~DecodeRow() { release(); }
@@ -58,36 +66,69 @@ void DecodeRow::release() {
                     (void**) &fwd_V_, (void**) &bwd_W_, (void**) &bwd_U_, (void**) &bwd_V_, (void**) &gate_, (void**) &up_, (void**) &down_,
                     (void**) &router_w_, (void**) &slot_of_, (void**) &routed_, (void**) &zero_, (void**) &g_, (void**) &q_, (void**) &lr_,
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
-                    (void**) &counters_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_, (void**) &dump_pick_,
-                    (void**) &dump_n_};
+                    (void**) &counters_, (void**) &hist_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_,
+                    (void**) &dump_w_, (void**) &dump_pick_, (void**) &dump_n_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
     fwd_dev_ = kernels::QdhMapDev{};
     bwd_dev_ = kernels::QdhMapDev{};
+    src_.reset();
+    slot_expert_.clear();
+    slot_of_host_.clear();
+    slot_used_.clear();
+    hist_seen_.clear();
+    hist_now_.clear();
+    pool_ = false;
+    pool_off_ = false;
     device_bytes_ = 0;
     open_ = false;
 }
 
-bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t host_n_layers, int64_t max_t, std::string& err) {
+bool DecodeRow::load_slot(int64_t slot, int64_t e, std::string& err) {
+    if (!src_ || slot < 0 || slot >= (int64_t) slot_expert_.size()) {
+        err = "qdh row: no pool slot " + std::to_string(slot);
+        return false;
+    }
+    std::vector<float> gf, uf, df;
+    if (!src_->read_expert(e, gf, uf, df, err)) return false;
+    std::vector<uint16_t> gh, uh, dh;
+    to_half(gf, gh);
+    to_half(uf, uh);
+    to_half(df, dh);
+    const size_t gsz = (size_t) (F_ * Q_), dsz = (size_t) (Q_ * F_), s = (size_t) slot;
+    if (cudaMemcpy(gate_ + s * gsz, gh.data(), gsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(up_ + s * gsz, uh.data(), gsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(down_ + s * dsz, dh.data(), dsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "qdh row: copying an expert into its pool slot failed";
+        return false;
+    }
+    return true;
+}
+
+bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layers, int64_t max_t, std::string& err) {
     release();
-    RowSpec s;
-    if (!load_spec(spec_path, s, err)) return false;
     if (s.host_layer >= host_n_layers) {
         err = "qdh row: host layer " + std::to_string(s.host_layer) + " is past the model's " + std::to_string(host_n_layers) + " layers";
         return false;
     }
-    QdhRow row;   // host copies: converted and uploaded below, then dropped
-    if (!row.open(s, host_n_embd, err)) return false;
+    auto rowp = std::make_unique<QdhRow>();   // host copies: converted and uploaded below; kept in pool mode (src_)
+    if (!rowp->open(s, host_n_embd, err)) return false;
+    QdhRow& row = *rowp;
+    const bool pool = s.pool;
     const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff(), NE = row.donor_n_expert();
     router_ = row.router_mode();
+    pool_ = pool;
     const Map& fm = row.fwd();
     const Map& bm = row.bwd();
     const int64_t K = router_ ? s.donor_top_n : 1;
-    const int64_t C = (int64_t) row.candidates().size();
+    const int64_t S = pool ? std::min<int64_t>(s.pool_cache, NE) : 0;   // pool mode: the device slots
+    const int64_t C = pool ? S : (int64_t) row.candidates().size();
     rmax_ = std::max<int64_t>(1, std::max(fm.rank, bm.rank));
     host_layer_ = s.host_layer;
+    donor_layer_ = s.donor_layer;
     H_ = H;
     Q_ = Q;
     F_ = F;
@@ -97,35 +138,57 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
     max_t_ = max_t;
     weight_ = s.weight;
     renorm_ = s.donor_renorm;
+    min_prob_ = s.min_prob;
     size_t bytes = 0;
     auto count = [&](size_t n, size_t elt) { bytes += n * elt; };
+    if (pool) src_ = std::move(rowp);   // the pack reader of the pool's loads (the row object is the same; `row` still refers to it)
 
-    // 1. the candidate experts, fp16: gate and up [C][F][Q], down [C][Q][F]
-    std::vector<float> gate, up, down;
-    std::vector<float> gh, uh, dh;
-    gh.reserve((size_t) (C * F * Q));
-    uh.reserve((size_t) (C * F * Q));
-    dh.reserve((size_t) (C * Q * F));
-    for (size_t c = 0; c < (size_t) C; ++c) {
-        if (!row.dense_expert(c, gate, up, down)) {
-            err = "qdh row: a candidate expert has no ggml dequantiser";
-            return false;
+    // 1. the experts, fp16: gate and up [C][F][Q], down [C][Q][F].  Router pool: S slots, filled with experts 0..S-1 here (the first
+    //    window's picks load the rest); the slot table below maps them.
+    if (!pool) {
+        std::vector<float> gate, up, down;
+        std::vector<float> gh, uh, dh;
+        gh.reserve((size_t) (C * F * Q));
+        uh.reserve((size_t) (C * F * Q));
+        dh.reserve((size_t) (C * Q * F));
+        for (size_t c = 0; c < (size_t) C; ++c) {
+            if (!row.dense_expert(c, gate, up, down)) {
+                err = "qdh row: a candidate expert has no ggml dequantiser";
+                return false;
+            }
+            gh.insert(gh.end(), gate.begin(), gate.end());
+            uh.insert(uh.end(), up.begin(), up.end());
+            dh.insert(dh.end(), down.begin(), down.end());
         }
-        gh.insert(gh.end(), gate.begin(), gate.end());
-        uh.insert(uh.end(), up.begin(), up.end());
-        dh.insert(dh.end(), down.begin(), down.end());
+        if (!upload_half(&gate_, gh, "the donor experts (gate)", err) || !upload_half(&up_, uh, "the donor experts (up)", err) ||
+            !upload_half(&down_, dh, "the donor experts (down)", err))
+            return false;
+        std::vector<float>().swap(gh);
+        std::vector<float>().swap(uh);
+        std::vector<float>().swap(dh);
+    } else {
+        if (!alloc_zero((void**) &gate_, (size_t) (S * F * Q) * 2, "the pool experts (gate)", err) ||
+            !alloc_zero((void**) &up_, (size_t) (S * F * Q) * 2, "the pool experts (up)", err) ||
+            !alloc_zero((void**) &down_, (size_t) (S * Q * F) * 2, "the pool experts (down)", err))
+            return false;
+        slot_expert_.assign((size_t) S, -1);
+        slot_of_host_.assign((size_t) NE, -1);
+        slot_used_.assign((size_t) S, 0);
+        for (int64_t c = 0; c < S; ++c) {
+            if (!load_slot(c, c, err)) return false;
+            slot_expert_[(size_t) c] = c;
+            slot_of_host_[(size_t) c] = (int32_t) c;
+        }
     }
-    if (!upload_half(&gate_, gh, "the donor experts (gate)", err) || !upload_half(&up_, uh, "the donor experts (up)", err) ||
-        !upload_half(&down_, dh, "the donor experts (down)", err))
-        return false;
     count((size_t) (2 * C * F * Q + C * Q * F), 2);
-    std::vector<float>().swap(gh);
-    std::vector<float>().swap(uh);
-    std::vector<float>().swap(dh);
 
-    // 2. the slot of each donor expert (the candidate's index; -1 when it is not a candidate)
+    // 2. the slot of each donor expert (the candidate's index, or the pool's slot; -1 when not resident)
     std::vector<int32_t> slot((size_t) NE, -1);
-    for (size_t c = 0; c < row.candidates().size(); ++c) slot[(size_t) row.candidates()[c]] = (int32_t) c;
+    if (pool) {
+        slot = slot_of_host_;
+    } else {
+        for (size_t c = 0; c < row.candidates().size(); ++c) slot[(size_t) row.candidates()[c]] = (int32_t) c;
+    }
     if (!upload<int32_t>(&slot_of_, slot.data(), slot.size(), "the candidate slots", err)) return false;
     count((size_t) NE, 4);
 
@@ -175,12 +238,21 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
         !alloc_zero((void**) &wpick_, T * (size_t) K * 4, "the picks' weights", err) ||
         !alloc_zero((void**) &pick_, T * (size_t) K * 4, "the picks", err) ||
         !alloc_zero((void**) &slot_, T * 4, "the row slots", err) ||
-        !alloc_zero((void**) &counters_, 4 * sizeof(uint32_t), "the counters", err))
+        !alloc_zero((void**) &counters_, 8 * sizeof(uint32_t), "the counters", err))
         return false;
     count(T * (size_t) H * 2, 4);
     count(T * (size_t) (Q + rmax_ + (router_ ? NE : 1) + K * F + Q + H), 4);
     count(T * (size_t) K, 8);
     count(T + 4, 4);
+    count(8, 4);
+    if (pool) {   // the pick histogram (device), the skip flags (device), the host's histograms
+        if (!alloc_zero((void**) &hist_, (size_t) NE * 4, "the pick histogram", err) || !alloc_zero((void**) &skip_, T * 4, "the skip flags", err))
+            return false;
+        count((size_t) NE, 4);
+        count(T, 4);
+        hist_seen_.assign((size_t) NE, 0);
+        hist_now_.assign((size_t) NE, 0);
+        }
     if (!router_) {   // fixed mode: every row's pick is the one expert, weight 1
         std::vector<int32_t> pk(T * (size_t) K, (int32_t) s.donor_expert);
         std::vector<float> wp(T * (size_t) K, 1.0f);
@@ -208,18 +280,18 @@ bool DecodeRow::open(const std::string& spec_path, int64_t host_n_embd, int64_t 
     dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
     dump_written_ = 0;
     if (!dump_path_.empty()) {
-        const size_t S = (size_t) dump_slots_;
-        if (!alloc_zero((void**) &dump_x_, S * (size_t) H * 4, "the dump (x)", err) ||
-            !alloc_zero((void**) &dump_r_, S * (size_t) H * 4, "the dump (routed)", err) ||
-            !alloc_zero((void**) &dump_y_, S * (size_t) H * 4, "the dump (y)", err) ||
-            !alloc_zero((void**) &dump_w_, S * (size_t) K * 4, "the dump (weights)", err) ||
-            !alloc_zero((void**) &dump_pick_, S * (size_t) K * 4, "the dump (picks)", err) ||
+        const size_t S_d = (size_t) dump_slots_;
+        if (!alloc_zero((void**) &dump_x_, S_d * (size_t) H * 4, "the dump (x)", err) ||
+            !alloc_zero((void**) &dump_r_, S_d * (size_t) H * 4, "the dump (routed)", err) ||
+            !alloc_zero((void**) &dump_y_, S_d * (size_t) H * 4, "the dump (y)", err) ||
+            !alloc_zero((void**) &dump_w_, S_d * (size_t) K * 4, "the dump (weights)", err) ||
+            !alloc_zero((void**) &dump_pick_, S_d * (size_t) K * 4, "the dump (picks)", err) ||
             !alloc_zero((void**) &dump_n_, sizeof(uint32_t), "the dump counter", err)) {
             release();
             return false;
         }
-        count(S * (size_t) (3 * H) , 4);
-        count(S * (size_t) (2 * K), 4);
+        count(S_d * (size_t) (3 * H), 4);
+        count(S_d * (size_t) (2 * K), 4);
         count(1, 4);
     }
     device_bytes_ = bytes;
@@ -242,6 +314,9 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.slot_of = slot_of_;
     a.router = router_ ? router_w_ : nullptr;
     a.renorm = renorm_;
+    a.min_prob = min_prob_;
+    a.skip = skip_ != nullptr ? skip_ + tb : nullptr;
+    a.hist = hist_;
     a.H = (int) H_;
     a.Q = (int) Q_;
     a.F = (int) F_;
@@ -281,6 +356,71 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
     return true;
 }
 
+void DecodeRow::pool_fail(const char* why) {
+    std::fprintf(stderr, "strata qdh: the donor pool on layer %lld is off (%s); the decode row is off\n", (long long) host_layer_, why);
+    pool_off_ = true;
+    std::string err;
+    set_weights(std::vector<float>((size_t) max_t_, 0.0f), err);   // g = 0: the row adds nothing from now on
+}
+
+void DecodeRow::pool_update(void* stream) {
+    if (!open_ || !pool_ || pool_off_) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (cudaStreamSynchronize(cs) != cudaSuccess) {   // the last window must have ended: its picks and the slots are read and written here
+        (void) cudaGetLastError();
+        pool_fail("the stream did not finish the window");
+        return;
+    }
+    if (cudaMemcpy(hist_now_.data(), hist_, hist_now_.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        pool_fail("reading the pick histogram failed");
+        return;
+    }
+    ++win_;
+    // the experts picked since the last update, most picks first (ties: the lower index)
+    std::vector<std::pair<uint32_t, int64_t>> picked;
+    for (int64_t e = 0; e < NE_; ++e) {
+        const uint32_t d = hist_now_[(size_t) e] - hist_seen_[(size_t) e];
+        if (d > 0) picked.push_back({d, e});
+    }
+    hist_seen_ = hist_now_;
+    std::sort(picked.begin(), picked.end(), [](const std::pair<uint32_t, int64_t>& a, const std::pair<uint32_t, int64_t>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    const int64_t S = (int64_t) slot_expert_.size();
+    for (const auto& pe : picked) {   // a resident expert picked in this window keeps its slot
+        const int32_t s = slot_of_host_[(size_t) pe.second];
+        if (s >= 0) slot_used_[(size_t) s] = win_;
+    }
+    bool changed = false;
+    for (const auto& pe : picked) {
+        const int64_t e = pe.second;
+        if (slot_of_host_[(size_t) e] >= 0) continue;   // resident
+        int64_t victim = -1;   // an empty slot, else the least recently used slot that this update did not touch
+        for (int64_t s = 0; s < S && victim < 0; ++s)
+            if (slot_expert_[(size_t) s] < 0) victim = s;
+        for (int64_t s = 0; victim < 0 && s < S; ++s)
+            if (slot_used_[(size_t) s] < win_ && (victim < 0 || slot_used_[(size_t) s] < slot_used_[(size_t) victim])) victim = s;
+        if (victim < 0) break;   // every slot was picked in this window: the rest wait for a later window
+        std::string err;
+        if (!load_slot(victim, e, err)) {
+            pool_fail(err.c_str());
+            return;
+        }
+        if (slot_expert_[(size_t) victim] >= 0) slot_of_host_[(size_t) slot_expert_[(size_t) victim]] = -1;
+        slot_expert_[(size_t) victim] = e;
+        slot_of_host_[(size_t) e] = (int32_t) victim;
+        slot_used_[(size_t) victim] = win_;
+        ++loads_;
+        changed = true;
+    }
+    if (changed && cudaMemcpy(slot_of_, slot_of_host_.data(), slot_of_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        pool_fail("uploading the slot table failed");
+    }
+}
+
 void DecodeRow::copy_dump_out(uint32_t have) {
     const size_t H = (size_t) H_, K = (size_t) K_, n = (size_t) have;
     std::vector<float> x(n * H), r(n * H), y(n * H), w(n * K);
@@ -315,13 +455,13 @@ void DecodeRow::poll_dump() {
 
 std::string DecodeRow::report() {
     if (!open_ || counters_ == nullptr) return "";
-    uint32_t c[4] = {0, 0, 0, 0};
+    uint32_t c[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (cudaMemcpy(c, counters_, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
         return "";
     }
     const uint32_t applied = c[0] - last_[0], seen = c[1] - last_[1], picks = c[2] - last_[2], missed = c[3] - last_[3];
-    for (int i = 0; i < 4; ++i) last_[i] = c[i];
+    for (int i = 0; i < 8; ++i) last_[i] = c[i];
     poll_dump();   // the dump: the slots taken so far
     char buf[224];
     if (router_)
@@ -331,7 +471,19 @@ std::string DecodeRow::report() {
     else
         std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n",
                       (long long) host_layer_, (double) weight_, applied, seen);
-    return buf;
+    std::string out = buf;
+    if (!pool_) return out;
+    // pool: the cumulative counters since open(): picks, hits (picks that were resident), misses (weight 0), rows skipped by min_prob
+    const uint32_t cum_picks = c[2], cum_missed = c[3], cum_skipped = c[4];
+    const uint32_t cum_hits = cum_picks >= cum_missed ? cum_picks - cum_missed : 0;
+    char pb[256];
+    std::snprintf(pb, sizeof pb,
+                  "strata qdh pool: layer %lld (donor %lld) since open: picks %u, hits %u, misses %u, rows skipped %u (min_prob %.3f); "
+                  "loads %llu, slots %zu\n",
+                  (long long) host_layer_, (long long) donor_layer_, cum_picks, cum_hits, cum_missed, cum_skipped, (double) min_prob_,
+                  (unsigned long long) loads_, slot_expert_.size());
+    out += pb;
+    return out;
 }
 
 }  // namespace strata::qdh
