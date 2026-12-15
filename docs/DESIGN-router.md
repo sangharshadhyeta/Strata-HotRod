@@ -437,3 +437,21 @@ Engine source (read only): the expert GEMMs read `m.mixed` (f32), not the record
 **Why it stops here.** The offline path is not within bf16 noise, so step 3 (the real-data run) is not run; the `run` subcommand in jump_real.py is written but UNTESTED and was not run. Best reading, not verified: the engine computes the routed experts from weights that are not the GGUF's Q5_K/Q6_K blocks (the engine has NVFP4 expert paths: src/prefill/mmq_nvfp4_w4a8.cu, prefill.cpp:1592 row_sd), so the error is a per-expert weight difference of about 2% (random in sign, slope 1), not a scale. To test: find whether this model's routed experts go through an NVFP4 or other requantised format (read the loader), then dequantise those bytes offline. Until the offline path matches, the jump term cannot be checked against the measured losses with the recorded y, or with any offline y_of.
 
 **Environment note.** Torch and gguf: /home/Projects/hotrod/torch-cuda-venv has torch 2.8 but no gguf; /home/Projects/hotrod/Strata/.venv has neither. The gguf package is in /usr/local/lib/python3.9/site-packages; the run used a symlink shim at /tmp/ggufshim (gguf plus a yaml stub, because the system python has no yaml; yaml is only used by gguf's metadata writer). /usr/bin/python3 (torch 2.8 cpu, gguf) is what flip_analysis.py used on 15 Dec.
+
+**12.9 Stage 2, follow-up (15 Dec): activation quantisation is NOT the cause; the weight-format reading is refuted; step 3 still not run**
+
+Staged test (64 rows of chunk 0, all 8 picks, 512 expert outputs; "err vs y" = |offline - y| / |y| median; "shift" = |quantised - unquantised offline| / |unquantised| median; Q8 = round-to-nearest, scale = max|block|/127, per block):
+
+| variant | err vs y median | err vs y max | shift from unquantised, median |
+| --- | --- | --- | --- |
+| no quantisation (12.8) | 1.84% | 4.94% | 0 |
+| Q8 32-block, input only (gate/up) | 1.79% | 5.14% | 0.80% |
+| Q8 32-block, hidden only (down) | 1.96% | 5.11% | 0.91% |
+| Q8 32-block, input and hidden | 1.91% | 5.17% | 1.23% |
+| Q8 256-block, input and hidden | 2.76% | 5.91% | 2.09% |
+
+Reading: Q8 rounding moves the offline output by about 1% but does not move it towards y (the error stays 1.8-2.0%). The earlier statement in 12.8 that the Q8 test "does not close the gap" stands; a coincidence of two numbers (1.84% and 1.91%) is not a match. Both stages are stated: neither reduces the error, so neither accounts for the gap.
+
+Weight format refuted: the engine reads the pack /mnt/nvme/qwen4-pack/ud-q4_k_xl/native_experts.txt, whose layer 39 line is gate/up type 13 (Q5_K), down type 14 (Q6_K), blob 2301952 bytes; this equals the GGUF's Q5_K/Q6_K bytes for the three expert matrices (2 x 512x2048 Q5_K + 2048x512 Q6_K). So the expert weights are the same bytes as the offline dequantisation, and the NVFP4 reading in 12.8 has no support.
+
+Still unexplained: a ~2% per-expert error, random in sign, slope 1.000, with identical weight bytes and an input that matches to one bf16 rounding (0.14%). Not yet tested: the hidden-state rounding inside the MMQ dot products (fp16 hidden or scales), the exact Q8_1 layout, and whether y is the output of the same row's expert input (a row-level mismatch would show larger errors than 2%, so unlikely). Step 3 is not run; the pass bar (median error near 0.14%, or an order-of-magnitude drop) is not met.

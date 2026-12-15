@@ -221,3 +221,4 @@ Top-k switches (expert 162 entering/leaving the 8 picks) explain 85-104% of the 
 
 ### 15 Dec: jump term, stage 2 (branch router-jump)
 Step 1: `grad_chunk` returns g_bo (test_stage_a 7/7). Step 2: the offline expert output from the GGUF does not match the recorded y within bf16 noise (median 1.84%, max 4.9%, slope 1.000; input bf16 rounding alone 0.14%; Q8 activation rounding does not explain it). Real-data jump run NOT done (stopped at the gate). Details and the next test: DESIGN-router.md 12.8.
+15 Dec (follow-up): Q8 activation rounding does not reduce the offline error (1.84% -> 1.79-1.96%); the engine's layer-39 expert bytes equal the GGUF's Q5_K/Q6_K (native_experts.txt), so the weight-format reading is refuted. The 1.8-2% per-expert error is still unexplained; step 3 not run. See DESIGN-router.md 12.9.
