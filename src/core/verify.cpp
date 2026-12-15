@@ -5032,8 +5032,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+                // a plain BF16 K or V (bf16_projection) is served by the BF16 GEMV below, not by native blocks
+                if (!native_of(wq, v.name("attn_q.weight"), err) || (!wk->bf16_projection() && !native_of(wk, v.name("attn_k.weight"), err)) ||
+                    (!wv->bf16_projection() && !native_of(wv, v.name("attn_v.weight"), err)) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
@@ -5208,8 +5209,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                // a plain BF16 K or V: the window's float rows (xm, as the indexer's keys read them) through the BF16 GEMV,
+                // one launch over the group's rows (idx_key's form); quantized K/V keep the native mm
+                if (wk->bf16_projection()) bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wk->data, kcur_ + tb * NKV * HD, NKV * HD, N, NKV * HD, n, cs);
+                else mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (wv->bf16_projection()) bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wv->data, vcur_ + tb * NKV * HD, NKV * HD, N, NKV * HD, n, cs);
+                else mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaK, n, cs);
