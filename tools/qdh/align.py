@@ -40,6 +40,7 @@ import numpy as np
 print = functools.partial(print, flush=True)   # progress is read from a log file while it runs
 
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
+MARK_MIXPART, MARK_ATTNW = 0xFFFC, 0xFFF9     # trace_reader.py docstring: MIXPART and ATTNW records, both skipped by size here
 KEY = 1 << 24          # pos < 16M: key = request * KEY + pos
 LAMBDAS = (1e-4, 1e-3, 1e-2, 1e-1, 1.0)   # ridge penalty, relative to the mean diagonal of the Gram matrix
 
@@ -75,6 +76,15 @@ def read_rtr2(path: str, H: int) -> dict:
             off += 12 + n * dt.itemsize
         elif marker == MARK_TOKENS:
             off += 8 + 4 * int(buf[off + 6])
+        elif marker == MARK_MIXPART:   # u32 request | u16 0xFFFC | u16 layer | u16 n_tok | 2 bytes; per token i32 pos | i32 tok | u16[H]
+            n = struct.unpack_from("<H", buf, off + 8)[0]
+            off += 12 + n * (8 + 2 * H)
+        elif marker == MARK_ATTNW:     # u32 request | u16 0xFFF9 | u16 layer | u16 n_tok | u16 M; per token i32 pos | i32 tok | f32[M]
+            n, mw = struct.unpack_from("<HH", buf, off + 8)
+            off += 12 + n * (8 + 4 * mw)
+        elif marker >= 0xFFF0:         # the other reserved markers (GRAD 0xFFFA/0xFFFB, ...) have sizes this reader does not know
+            raise ValueError("%s: unknown record marker 0x%04X at byte %d (align.py reads RTR2 request, prefill, tokens, mixpart, attnw "
+                             "and decode records)" % (path, marker, off))
         else:   # a decode record: u32 step | u16 layer | u8 n_tok | u8 k | per token u16[H] + i16[k]
             nt, k = int(buf[off + 6]), int(buf[off + 7])
             off += 8 + nt * (2 * H + 2 * k)
