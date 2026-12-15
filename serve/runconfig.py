@@ -18,46 +18,45 @@ from pathlib import Path
 from serve import engine_switches
 
 ROOT = Path(__file__).resolve().parents[1]
-_headers: dict = {}          # path -> (size, mtime_ns, GGUFFile): one header read per model file, re-read when it changes
+_top_k_cache: dict = {}      # abspath of the model file -> ((size, mtime_ns), top-k or None): one header read per file version
 
 
-def model_header(cfg: dict | None):
-    """The GGUF header (metadata only, tools/gguf_reader.py) of the config's model: its "--native" file, relative to the
-    config's "cwd" as the engine is started.  None when the config names no such file or it does not read.  The engine
-    prints no geometry and /props carries no top-k, so the file is the only place a loaded model's facts can be read."""
-    args = (cfg or {}).get("args") or []
-    if "--native" not in args or args.index("--native") + 1 >= len(args):
-        return None
-    path = os.path.join((cfg or {}).get("cwd") or ".", args[args.index("--native") + 1])
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    key = os.path.abspath(path)
-    hit = _headers.get(key)
-    if hit is not None and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
-        return hit[2]
+def _read_top_k(path: str):
+    """<arch>.expert_used_count from the GGUF header (metadata only, tools/gguf_reader.py), arch from general.architecture;
+    None when the file does not read or does not give it."""
     tools = str(ROOT / "tools")
     if tools not in sys.path:
         sys.path.insert(0, tools)
     import gguf_reader
     try:
-        gg = gguf_reader.GGUFFile(Path(key))
+        gg = gguf_reader.GGUFFile(Path(path))
     except (OSError, ValueError, KeyError):
-        return None
-    _headers[key] = (st.st_size, st.st_mtime_ns, gg)
-    return gg
-
-
-def model_top_k(cfg: dict | None):
-    """The loaded model's experts per token (<arch>.expert_used_count, arch from general.architecture), or None when the
-    file does not give it."""
-    gg = model_header(cfg)
-    if gg is None:
         return None
     arch = gg.metadata.get("general.architecture")
     k = gg.metadata.get(f"{arch}.expert_used_count") if isinstance(arch, str) else None
     return k if isinstance(k, int) and not isinstance(k, bool) and k > 0 else None
+
+
+def model_top_k(cfg: dict | None):
+    """The loaded model's experts per token: the header of the config's "--native" file (relative to the config's "cwd", as the
+    engine is started).  None when the config names no such file, the file does not read, or the header gives no top-k.  The
+    engine prints no top-k and /props carries none, so the file is the only place it can be read.  The header is read once per
+    (path, size, mtime_ns): a view() call does not re-open the model file."""
+    args = (cfg or {}).get("args") or []
+    if "--native" not in args or args.index("--native") + 1 >= len(args):
+        return None
+    key = os.path.abspath(os.path.join((cfg or {}).get("cwd") or ".", args[args.index("--native") + 1]))
+    try:
+        st = os.stat(key)
+    except OSError:
+        return None
+    stamp = (st.st_size, st.st_mtime_ns)
+    hit = _top_k_cache.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    k = _read_top_k(key)
+    _top_k_cache[key] = (stamp, k)
+    return k
 
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key

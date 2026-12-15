@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "/home/Projects/Strata-train/tools/predictor")
-from trace_reader import iter_records
+from trace_reader import H, iter_records     # H: Qwen3.8's width, this script's width before the reader took one
 
 torch.set_num_threads(4)
 torch.manual_seed(0)
@@ -41,7 +41,7 @@ log = lambda *a: print(f"[{time.time()-t0:5.0f}s]", *a, flush=True)
 
 # ---- load (decode and prefill rows of the layers in NEED; request records give the request order)
 dec, pre, reqs, cur = {}, {}, [], None
-for r in iter_records(TRACE, want_x=True):
+for r in iter_records(TRACE, want_x=True, hidden=H):
     k = r["kind"]
     if k == "request":
         cur = r["request"]

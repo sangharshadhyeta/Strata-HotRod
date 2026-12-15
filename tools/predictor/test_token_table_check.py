@@ -41,14 +41,14 @@ def test_reader_pairs_tokens():
         p = os.path.join(d, "t.bin")
         windows = [[1, 2, 3], [4, 5], [6, 7, 8, 9]]
         write_trace(p, windows, bad_window=2)
-        r = read_trace(p, want_x=False)
+        r = read_trace(p, want_x=False, hidden=H)
         assert r["tok_paired"] == 2 and r["tok_mismatch"] == 1, (r["tok_paired"], r["tok_mismatch"])
         assert len(r["x"]) == 0 and len(r["ids"]) == LAYERS * 9
         m = r["step"] == 3
         assert sorted(set(r["tok"][m].tolist())) == [6, 7, 8, 9]
         assert (r["tok"][r["step"] == 2] == -1).all()                   # the mismatched window keeps no tokens
         assert (r["tok"][(r["step"] == 1) & (r["layer"] == 2)] == [1, 2, 3]).all()
-        full = read_trace(p)                                            # with the inputs: same rows
+        full = read_trace(p, hidden=H)                                  # with the inputs: same rows
         assert full["x"].shape == (LAYERS * 9, H) and (full["tok"] == r["tok"]).all()
 
 
@@ -56,7 +56,7 @@ def test_old_trace_has_no_tokens():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_trace(p, [[1, 2], [3, 4]], with_tokens=False)
-        r = read_trace(p, want_x=False)
+        r = read_trace(p, want_x=False, hidden=H)
         assert r["tok_paired"] == 0 and (r["tok"] == -1).all() and r["records"] == 2 * LAYERS
 
 
@@ -66,7 +66,7 @@ def test_table_finds_token_routing():
         p = os.path.join(d, "t.bin")
         windows = [rng.integers(0, 40, size=4).tolist() for _ in range(300)]   # 40 distinct tokens: all seen in training
         write_trace(p, windows, rng=rng)
-        res = ttc.check(read_trace(p, want_x=False), [0, 3], train_share=0.7)
+        res = ttc.check(read_trace(p, want_x=False, hidden=H), [0, 3], train_share=0.7)
         assert res[0]["seen"] > 0.99
         assert res[0]["table"][2] > 0.99, res[0]                        # layer 0 follows the token: the table is exact
         assert res[0]["table"][2] > res[0]["freq"][2] + 0.5

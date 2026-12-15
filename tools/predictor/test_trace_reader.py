@@ -66,7 +66,7 @@ def test_iter_rtr2_kinds_and_requests():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_rtr2(p)
-        recs = list(iter_records(p))
+        recs = list(iter_records(p, hidden=H))
         kinds = [r["kind"] for r in recs]
         assert kinds == ["request", "prefill", "prefill", "tokens", "decode", "decode",
                          "request", "prefill", "tokens", "decode"], kinds
@@ -78,7 +78,7 @@ def test_iter_prefill_contents():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_rtr2(p)
-        pf = [r for r in iter_records(p) if r["kind"] == "prefill"]
+        pf = [r for r in iter_records(p, hidden=H) if r["kind"] == "prefill"]
         a, b, c = pf
         assert (a["layer"], b["layer"], c["layer"]) == (0, 1, 1) and a["n_tok"] == 2 and a["k"] == K
         assert a["pos"].tolist() == [0, 4] and a["tok"].tolist() == [100, 104]
@@ -88,7 +88,7 @@ def test_iter_prefill_contents():
         assert b["ids"][0].tolist() == list(range(100, 110))
         assert c["request"] == 2 and c["pos"].tolist() == [6] and c["tok"].tolist() == [777]
         assert (c["x"][0] == bf16_row(77)).all() and c["ids"][0].tolist() == list(range(K))
-        no_x = [r for r in iter_records(p, want_x=False) if r["kind"] == "prefill"]
+        no_x = [r for r in iter_records(p, want_x=False, hidden=H) if r["kind"] == "prefill"]
         assert all(r["x"] is None for r in no_x) and no_x[0]["pos"].tolist() == [0, 4]
 
 
@@ -96,11 +96,11 @@ def test_iter_decode_and_tokens_after_request():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_rtr2(p)
-        dec = [r for r in iter_records(p) if r["kind"] == "decode"]
+        dec = [r for r in iter_records(p, hidden=H) if r["kind"] == "decode"]
         assert len(dec) == 3 and [r["request"] for r in dec] == [1, 1, 2]
         assert dec[0]["layer"] == 0 and dec[0]["n_tok"] == 2 and (dec[0]["x"][1] == bf16_row(51)).all()
         assert dec[2]["step"] == 2 and dec[2]["ids"][0].tolist() == [9] * K
-        toks = [r for r in iter_records(p) if r["kind"] == "tokens"]
+        toks = [r for r in iter_records(p, hidden=H) if r["kind"] == "tokens"]
         assert toks[0]["tok"].tolist() == [11, 12] and toks[1]["tok"].tolist() == [55]
 
 
@@ -108,14 +108,14 @@ def test_read_trace_skips_rtr2_only_records():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_rtr2(p)
-        r = read_trace(p, want_x=False)
+        r = read_trace(p, want_x=False, hidden=H)
         # 3 decode records (request 1: layers 0 and 1 of 2 rows; request 2: layer 0 of 1 row), prefill and request records skipped
         assert r["records"] == 3 and r["step"].tolist() == [1, 1, 1, 1, 2]
         assert r["layer"].tolist() == [0, 0, 1, 1, 0]
         # both token records pair with their layer-0 records (2 rows and 1 row)
         assert r["tok_paired"] == 2 and r["tok_mismatch"] == 0
         assert r["tok"].tolist() == [11, 12, 11, 12, 55]
-        full = read_trace(p)
+        full = read_trace(p, hidden=H)
         assert full["x"].shape == (5, H) and (full["tok"] == r["tok"]).all()
         assert (full["x"][0] == bf16_row(50)).all() and (full["x"][1] == bf16_row(51)).all()
 
@@ -124,9 +124,9 @@ def test_rtr1_still_reads():
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.bin")
         write_rtr1(p)
-        recs = list(iter_records(p))
+        recs = list(iter_records(p, hidden=H))
         assert [r["kind"] for r in recs] == ["decode"] and recs[0]["request"] == 0
-        r = read_trace(p)
+        r = read_trace(p, hidden=H)
         assert r["records"] == 1 and r["layer"].tolist() == [0] and (r["x"][0] == bf16_row(3)).all()
         assert r["ids"][0].tolist() == [5] * K
 
@@ -149,10 +149,38 @@ def test_bad_magic_is_refused():
         with open(p, "wb") as f:
             f.write(b"XXXX" + b"\0" * 16)
         try:
-            list(iter_records(p))
+            list(iter_records(p, hidden=H))
         except ValueError:
             return
         raise AssertionError("bad magic was accepted")
+
+
+def test_a_reader_call_without_the_width_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2(p)
+        for call in (lambda: iter_records(p), lambda: list(iter_records(p, hidden=None)), lambda: read_trace(p, want_x=False)):
+            try:
+                call()
+            except ValueError as e:
+                assert "pass hidden=" in str(e), str(e)
+                continue
+            raise AssertionError("a call without the width was accepted")
+        assert len(list(iter_records(p, hidden=H))) == 10              # with the width the same file reads
+
+
+def test_a_width_other_than_the_files_is_not_guessed_from_the_records():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr1_many(p, 2048)
+        assert len(list(iter_records(p, hidden=2048))) == 200          # the width given: every record reads
+        assert read_trace(p, want_x=False, hidden=2048)["records"] == 200
+        try:
+            read_trace(p)                                               # no width: refused, not inferred as 2048
+        except ValueError as e:
+            assert "pass hidden=" in str(e)
+            return
+        raise AssertionError("a trace was read without its width")
 
 
 def write_rtr1_many(path, width, records=200):
@@ -163,23 +191,6 @@ def write_rtr1_many(path, width, records=200):
             f.write(struct.pack("<IHBB", 1 + s // 48, s % 48, 2, K))
             f.write(rng.integers(0, 65535, size=(2, width), dtype=np.uint16).tobytes())
             f.write(rng.integers(0, 512, size=(2, K)).astype(np.int16).tobytes())
-
-
-def test_width_is_read_from_the_records_and_a_cut_file_is_refused():
-    from trace_reader import infer_hidden
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "t.bin")
-        write_rtr1_many(p, 2048)
-        assert infer_hidden(p) == 2048
-        assert len(list(iter_records(p))) == 200                 # no width given: read from the file
-        with open(p, "r+b") as f:
-            f.truncate(os.path.getsize(p) - 100)
-        try:
-            infer_hidden(p)
-        except ValueError as e:
-            assert "pass hidden=" in str(e)
-            return
-        raise AssertionError("a cut trace gave a width")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ import sys
 
 import numpy as np
 
-from trace_reader import read_trace
+from trace_reader import H, read_trace      # H: Qwen3.8's width, this script's width before the reader took one
 
 E = 512
 KS = (2, 4, 8)
@@ -84,7 +84,7 @@ def main():
     ap.add_argument("--train", type=float, default=0.7)
     ap.add_argument("--min-count", type=int, default=1)
     a = ap.parse_args()
-    d = read_trace(a.trace, want_x=False)
+    d = read_trace(a.trace, want_x=False, hidden=H)
     print("windows with tokens: %d paired, %d not (row counts differ)" % (d["tok_paired"], d["tok_mismatch"]))
     if d["tok_paired"] == 0:
         sys.exit("this trace has no token records: record it again with an engine that writes them (router_trace_tokens)")

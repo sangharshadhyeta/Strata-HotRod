@@ -1,6 +1,6 @@
-"""serve/test_model_header.py - the server reads the loaded model's facts from its GGUF header (header only): the rank range
-the route-resident switch offers is the model's top-k (<arch>.expert_used_count), and a config without "model_name" takes
-the file's general.name.  The two served models keep what they had: a 10-pick model offers ranks 0..9, and its configs name it.
+"""serve/test_model_header.py - the server reads the loaded model's top-k from its GGUF header (header only, read once per
+file version): the rank range the route-resident switch offers is the model's top-k (<arch>.expert_used_count).  A config's
+served name does not come from the file: default_model_name is unchanged.  A 10-pick model offers ranks 0..9.
 
     python -m unittest serve.test_model_header
 """
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve import runconfig
 from serve.server import default_model_name
@@ -18,6 +19,7 @@ from serve.server import default_model_name
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from gguf_writer import GGUFWriter  # noqa: E402
+import gguf_reader  # noqa: E402
 
 
 def header(path, arch="qwen4exp", top_k=None, name=None):
@@ -42,10 +44,10 @@ class ModelHeaderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = self._tmp.name
-        runconfig._headers.clear()
+        runconfig._top_k_cache.clear()
 
     def tearDown(self):
-        runconfig._headers.clear()
+        runconfig._top_k_cache.clear()
         self._tmp.cleanup()
 
     def cfg(self, model, **kw):
@@ -79,18 +81,42 @@ class ModelHeaderTests(unittest.TestCase):
         p = header(os.path.join(self.dir, "nok.gguf"), top_k=None)
         self.assertIsNone(runconfig.model_top_k(self.cfg(p)))
 
-    def test_name_comes_from_the_file_only_without_model_name(self):
+    def test_the_file_name_is_not_the_served_name(self):
+        # an unnamed config of an existing model keeps its family name, even when the file carries general.name
         p = header(os.path.join(self.dir, "named.gguf"), top_k=8, name="Qwen3-Test-Eight")
-        self.assertEqual(default_model_name(self.cfg(p)), "Qwen3-Test-Eight")
-        self.assertEqual(default_model_name(self.cfg(p, model_name="my-served-name")), "my-served-name")
-
-    def test_no_name_in_the_file_keeps_the_family_name(self):
-        p = header(os.path.join(self.dir, "bare.gguf"), top_k=8)
         self.assertEqual(default_model_name(self.cfg(p)), "qwen3.8-flash-next")
+        self.assertEqual(default_model_name(self.cfg(p, model_name="my-served-name")), "my-served-name")
         self.assertEqual(default_model_name(self.cfg(p, arch="qwen35moe")), "qwen3.6-35b-a3b")
 
     def test_no_file_keeps_the_family_name(self):
         self.assertEqual(default_model_name(self.cfg(os.path.join(self.dir, "none.gguf"))), "qwen3.8-flash-next")
+
+    def test_the_header_is_not_re_read_on_every_view(self):
+        p = header(os.path.join(self.dir, "once.gguf"), top_k=8)
+        with mock.patch.object(gguf_reader, "GGUFFile", wraps=gguf_reader.GGUFFile) as opened:
+            self.assertEqual(ranks_item(self.cfg(p))["rank_max"], 7)
+            self.assertEqual(runconfig.model_top_k(self.cfg(p)), 8)
+            self.assertEqual(ranks_item(self.cfg(p))["rank_max"], 7)
+        self.assertEqual(opened.call_count, 1)
+
+    def test_a_changed_file_is_read_again(self):
+        p = header(os.path.join(self.dir, "chg.gguf"), top_k=8)
+        with mock.patch.object(gguf_reader, "GGUFFile", wraps=gguf_reader.GGUFFile) as opened:
+            self.assertEqual(runconfig.model_top_k(self.cfg(p)), 8)
+            header(p, top_k=10)                                          # the same path, a new file version
+            os.utime(p, ns=(1_000_000_000, 2_000_000_000))               # a new mtime, so the version changed
+            self.assertEqual(runconfig.model_top_k(self.cfg(p)), 10)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_an_unreadable_file_falls_back_and_is_not_re_opened(self):
+        p = os.path.join(self.dir, "junk.gguf")
+        with open(p, "wb") as f:
+            f.write(b"not a gguf file at all")
+        with mock.patch.object(gguf_reader, "GGUFFile", wraps=gguf_reader.GGUFFile) as opened:
+            self.assertIsNone(runconfig.model_top_k(self.cfg(p)))
+            self.assertEqual(ranks_item(self.cfg(p))["rank_max"], 9)     # the ten-pick fallback
+            self.assertIsNone(runconfig.model_top_k(self.cfg(p)))
+        self.assertEqual(opened.call_count, 1)
 
 
 if __name__ == "__main__":
