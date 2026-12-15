@@ -109,18 +109,22 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(strata::ModelFamily::Qwen4Exp);
     // The table (core/geometry.hpp) is the list of shapes this build runs.  A file passes when its shape equals one
-    // entry; the nextn count is not compared (the no-MTP path skips that block), nor are the expert count and top-k.
+    // entry; the nextn count is not compared (the no-MTP path skips that block), nor is the top-k; the expert count and
+    // the depth are checked against their limits below, not compared.
     const GeometryMatch m = match_supported_geometry(g);
     if (!m.ok) {
-        char buf[320];
+        char buf[384];
         if (m.eps)
-            std::snprintf(buf, sizeof buf, "%s is %g, this engine's kernels are built for %s (%g)", m.key, m.got_eps,
+            std::snprintf(buf, sizeof buf, "%s is %g; the compiled trunk (%s) has %g", m.key, m.got_eps,
                           supported_geometry_name(m.id), m.want_eps);
         else
-            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %s (%lld)", m.key,
-                          (long long) m.got, supported_geometry_name(m.id), (long long) m.want);
+            std::snprintf(buf, sizeof buf, "%s is %lld; the compiled trunk (%s) has %lld", m.key, (long long) m.got,
+                          supported_geometry_name(m.id), (long long) m.want);
         return buf;
     }
+    // the depth and expert limits (block_count, expert_count): checked values, not table entries
+    char limit[384];
+    if (geometry_limit_refusal(g, limit, sizeof limit)) return limit;
     // the routed and shared expert widths are one width in both supported geometries (read_geometry checks the file)
     const ModelGeometry& c = supported_geometry(m.id);
     if (g.n_ff_shexp != c.n_ff_shexp) {

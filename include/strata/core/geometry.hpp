@@ -13,7 +13,9 @@
 
 #include "strata/artifact/model_family.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace strata::core {
 
@@ -139,11 +141,11 @@ struct GeometryField {
     int64_t ModelGeometry::*field;
 };
 
-/// The integer fields every supported geometry must match exactly.  The expert count, the top-k, the MTP count and
-/// the vocabulary are left out: they are run-time sizes or follow from the tensors, as before.
+/// The integer fields every supported geometry must match exactly: the trunk (attention, GDN, residual, indexer, the
+/// MoE expert width).  The depth (block_count) is not here: it is a checked limit, `geometry_limit_refusal`.  The expert
+/// count, the top-k, the MTP count and the vocabulary are left out too: they are run-time sizes or follow from the tensors.
 inline constexpr GeometryField kShapeFields[] = {
     {"embedding_length", &ModelGeometry::n_embd},
-    {"block_count", &ModelGeometry::n_layers},
     {"full_attention_interval", &ModelGeometry::qsa_interval},
     {"ssm.state_size", &ModelGeometry::ssm_state_size},
     {"ssm.group_count", &ModelGeometry::ssm_k_heads},
@@ -212,6 +214,30 @@ inline GeometryMatch match_supported_geometry(const ModelGeometry& g) {
         }
     }
     return best;
+}
+
+/// The depth and expert-count limits: the checked values that are not table entries.  Call it after
+/// `match_supported_geometry` (the trunk), so a trunk mismatch is named first.  When `g` breaks a limit, writes the
+/// refusal (the GGUF key, the value, and the bound it breaks) into `buf` and returns true; else returns false.
+inline bool geometry_limit_refusal(const ModelGeometry& g, char* buf, std::size_t cap) {
+    if (g.n_layers < 1 || g.n_layers > kBuildMaxLayers) {
+        std::snprintf(buf, cap, "qwen4exp.block_count gives %lld trunk layers, this build holds 1..%lld (kBuildMaxLayers)",
+                      (long long) g.n_layers, (long long) kBuildMaxLayers);
+        return true;
+    }
+    // the layers come in groups of qsa_interval (one full attention layer per group), so a count that is not a multiple
+    // ends in a partial group.  (qsa_interval >= 1 here: the trunk match checked it.)
+    if (g.qsa_interval >= 1 && g.n_layers % g.qsa_interval) {
+        std::snprintf(buf, cap, "qwen4exp.block_count gives %lld trunk layers, not a multiple of full_attention_interval (%lld)",
+                      (long long) g.n_layers, (long long) g.qsa_interval);
+        return true;
+    }
+    if (g.n_expert < 1 || g.n_expert > kBuildMaxExperts) {
+        std::snprintf(buf, cap, "qwen4exp.expert_count = %lld, this build holds 1..%lld (kBuildMaxExperts)",
+                      (long long) g.n_expert, (long long) kBuildMaxExperts);
+        return true;
+    }
+    return false;
 }
 
 /// The block geometry of a ggml type an expert's matrix can carry: elements per block and bytes per block.  These are

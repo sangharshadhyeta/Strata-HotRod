@@ -793,25 +793,30 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     return {};
 }
 
-/// Returns "" when the compiled kernels can run `g`, else the first metadata key whose value they are not
-/// compiled for.  Only the expert count and the experts per token are free (the router and the expert paths
-/// take them at run time); the vocabulary is free because the head and the embedding take their tensors' shapes.
+/// Returns "" when the compiled kernels can run `g`, else the refusal naming the first metadata key whose value they are
+/// not built for.  The trunk (kShapeFields) must equal one supported trunk; the depth (block_count) and the expert count
+/// are checked against their limits (geometry_limit_refusal).  The experts per token are free (the router takes them at
+/// run time), and so is the vocabulary (the head and the embedding take their tensors' shapes).
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     // The table is core/geometry.hpp's (kSupportedGeometries); a file passes when its shape equals one entry.
+    char buf[384];
     const core::GeometryMatch m = core::match_supported_geometry(g);
-    if (m.ok) return {};
-    char buf[320];
-    if (m.eps)
-        std::snprintf(buf, sizeof buf,
-                      "qwen4exp.%s = %g, the kernels are built for %s (%g); the supported geometries are "
-                      "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
-                      m.key, m.got_eps, core::supported_geometry_name(m.id), m.want_eps);
-    else
-        std::snprintf(buf, sizeof buf,
-                      "qwen4exp.%s = %lld, the kernels are built for %s (%lld); the supported geometries are "
-                      "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
-                      m.key, (long long) m.got, core::supported_geometry_name(m.id), (long long) m.want);
-    return buf;
+    if (!m.ok) {
+        if (m.eps)
+            std::snprintf(buf, sizeof buf,
+                          "qwen4exp.%s = %g, the compiled trunk (%s) has %g; the supported trunks are "
+                          "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
+                          m.key, m.got_eps, core::supported_geometry_name(m.id), m.want_eps);
+        else
+            std::snprintf(buf, sizeof buf,
+                          "qwen4exp.%s = %lld, the compiled trunk (%s) has %lld; the supported trunks are "
+                          "Qwen3.8-Flash-Next and Qwen4-35B-A3B",
+                          m.key, (long long) m.got, core::supported_geometry_name(m.id), (long long) m.want);
+        return buf;
+    }
+    // the depth and expert limits: a trunk the build runs, at a depth or expert count it holds
+    if (core::geometry_limit_refusal(g, buf, sizeof buf)) return buf;
+    return {};
 }
 
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next

@@ -245,11 +245,8 @@ int main(int argc, char** argv) {
         const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
         const Result r = run(d.path, with(with(full_keys(), bc.key, &bc), cr.key, &cr));
         check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_qsa_layers() == 10, "40 layers read: 10 QSA, 30 GDN");
-        // 40 trunk layers with Qwen3.8's other keys matches neither table entry: refused, naming block_count against
-        // the closer entry (Qwen3.8, which agrees on the embedding width)
-        check(has(r.unsupported, "qwen4exp.block_count = 40") && has(r.unsupported, "Qwen3.8-Flash-Next (48)") &&
-                  r.guard == r.unsupported,
-              "  and refused: " + r.unsupported);
+        // the depth is a checked limit, not a table entry: Qwen3.8's trunk at 40 layers is within it, so it is accepted
+        check(r.unsupported.empty() && r.guard.empty(), "  and the trunk accepts it (depth is a limit): " + r.unsupported);
         {
             // Qwen4-35B-A3B: 41 blocks with one nextn block is 40 trunk layers, and it matches the second entry
             std::vector<fixture::Kv> q4 = full_keys();
@@ -304,6 +301,52 @@ int main(int argc, char** argv) {
               "a dense qwen35 file is refused by its architecture: " + r.read_err);
         const Result none = run(d.path, with(dense, "general.architecture", nullptr));
         check(none.read_err == "missing general.architecture", "a file without general.architecture says so");
+    }
+    {
+        // the depth and the trunk are separate checks: both compiled trunks pass at their own depth and at 24 layers
+        char buf[384];
+        for (int i = 0; i < strata::core::kSupportedGeometryCount; ++i) {
+            const auto id = (strata::core::GeometryId) i;
+            const ModelGeometry& own = strata::core::supported_geometry(id);
+            ModelGeometry shallow = own;
+            shallow.n_layers = 24;
+            const std::string name = strata::core::supported_geometry_name(id);
+            check(strata::core::match_supported_geometry(own).ok && !strata::core::geometry_limit_refusal(own, buf, sizeof buf),
+                  name + " passes the trunk and the limits");
+            check(strata::core::match_supported_geometry(shallow).ok &&
+                      !strata::core::geometry_limit_refusal(shallow, buf, sizeof buf),
+                  name + " at 24 layers passes the trunk and the limits");
+        }
+        // a file of 24 layers of Qwen3.8's trunk reads and is accepted
+        const fixture::Kv bc24 = fixture::u32(p + "block_count", 24);
+        const fixture::Kv cr24 = fixture::u32s(p + "attention.compress_ratios", ratios(24, 4, 4));
+        const Result s = run(d.path, with(with(full_keys(), bc24.key, &bc24), cr24.key, &cr24));
+        check(s.read_err.empty() && s.g.n_layers == 24 && s.unsupported.empty() && s.guard.empty(),
+              "a 24-layer file of the Qwen3.8 trunk is accepted: " + s.unsupported);
+        // 52 layers: deeper than the build holds (kBuildMaxLayers 48), refused by the limit and named
+        const fixture::Kv bc52 = fixture::u32(p + "block_count", 52);
+        const fixture::Kv cr52 = fixture::u32s(p + "attention.compress_ratios", ratios(52, 4, 4));
+        const Result deep = run(d.path, with(with(full_keys(), bc52.key, &bc52), cr52.key, &cr52));
+        check(deep.read_err.empty() && has(deep.unsupported, "block_count gives 52 trunk layers") &&
+                  has(deep.unsupported, "kBuildMaxLayers") && deep.guard == deep.unsupported,
+              "52 layers is refused by the depth limit: " + deep.unsupported);
+        // 26 layers: not a multiple of full_attention_interval (4), refused by the limit
+        const fixture::Kv bc26 = fixture::u32(p + "block_count", 26);
+        const fixture::Kv cr26 = fixture::u32s(p + "attention.compress_ratios", ratios(26, 4, 4));
+        const Result odd = run(d.path, with(with(full_keys(), bc26.key, &bc26), cr26.key, &cr26));
+        check(odd.read_err.empty() && has(odd.unsupported, "block_count gives 26 trunk layers, not a multiple of") &&
+                  odd.guard == odd.unsupported,
+              "26 layers is refused (not a multiple of full_attention_interval): " + odd.unsupported);
+        // a trunk change is still refused by the table, and the message names the key
+        const fixture::Kv hc = fixture::u32(p + "hyper_connection.low_rank", 192);
+        const Result t = run(d.path, with(full_keys(), hc.key, &hc));
+        check(has(t.unsupported, "qwen4exp.hyper_connection.low_rank = 192") && t.guard == t.unsupported,
+              "hc_lr 192 (a trunk change) is refused, naming hyper_connection.low_rank: " + t.unsupported);
+        // an expert count above the build's kBuildMaxExperts (512) is refused by the limit
+        const fixture::Kv ex = fixture::u32(p + "expert_count", 513);
+        const Result e = run(d.path, with(full_keys(), ex.key, &ex));
+        check(has(e.unsupported, "qwen4exp.expert_count = 513") && e.guard == e.unsupported,
+              "513 experts is refused by the expert limit: " + e.unsupported);
     }
     std::printf(g_fail ? "gguf_geometry_test: %d FAILED\n" : "gguf_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

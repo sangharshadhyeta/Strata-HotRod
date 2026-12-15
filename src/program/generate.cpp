@@ -9352,7 +9352,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
+        std::fprintf(stderr, "strata generate: token graph captured (%lld layers, one launch per token)\n",
+                     (long long) g.n_layers);
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
