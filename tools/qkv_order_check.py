@@ -180,10 +180,42 @@ def block_of(j, qkv, key_dim):
     return "v"
 
 
+ZERO_NONE, ZERO_BOTH, ZERO_ONE = 0, 1, 2
+
+
 def cosines(a, b):
-    num = np.sum(a * b, axis=1)
-    den = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) + 1e-12
-    return num / den
+    """Per-row cosine (float64) and a per-row zero code.
+
+    A row that is all-zero on BOTH sides has no direction: its cosine is NaN, it is left out of every mean and
+    minimum, and it is counted as ZERO_BOTH. A row that is all-zero on ONE side only is a real mismatch and scores 0
+    (ZERO_ONE). Every other row is the exact cosine, so a row compared with itself scores 1.
+    """
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    na, nb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+    za, zb = na == 0, nb == 0
+    code = np.full(len(a), ZERO_NONE, dtype=np.int64)
+    code[za & zb] = ZERO_BOTH
+    code[za ^ zb] = ZERO_ONE
+    cos = np.zeros(len(a), dtype=np.float64)
+    ok = code == ZERO_NONE
+    cos[ok] = np.clip(np.sum(a[ok] * b[ok], axis=1) / (na[ok] * nb[ok]), -1.0, 1.0)
+    cos[code == ZERO_BOTH] = np.nan
+    return cos, code
+
+
+def stats(c):
+    """(mean, min) over the valid rows of a cosine vector; NaN when no row is valid."""
+    v = c[~np.isnan(c)]
+    if v.size == 0:
+        return float("nan"), float("nan")
+    return float(v.mean()), float(v.min())
+
+
+def zero_note(code):
+    """Text for the zero rows of one comparison: both-zero rows excluded, one-sided zero rows scored 0."""
+    return "zero rows: %d both-zero excluded, %d one-sided scored 0" % (int(np.sum(code == ZERO_BOTH)),
+                                                                     int(np.sum(code == ZERO_ONE)))
 
 
 def check_layer(layer, ref_reader, test_src_fn, rows):
@@ -226,25 +258,34 @@ def check_layer(layer, ref_reader, test_src_fn, rows):
              nk, hk, nv, hv, len(sample), " ".join("%s=%d" % (b, int(np.sum(blocks == b))) for b in BLOCKS)))
     print("  %-24s %8s %8s  %s" % ("order", "mean", "min", "  ".join("%-7s" % b for b in BLOCKS)))
     results = {}
+    codes = {}
     for name, perm in perms.items():
         inv = np.empty(total, dtype=np.int64)
         inv[perm] = np.arange(total)
         T = test.get(inv[sample])
-        c = cosines(R, T)
+        c, code = cosines(R, T)
         results[name] = c
-        per_block = ["%7.4f" % float(np.mean(c[blocks == b])) if np.any(blocks == b) else "   n/a " for b in BLOCKS]
-        print("  %-24s %8.4f %8.4f  %s" % (name, float(c.mean()), float(c.min()), "  ".join(per_block)))
-    ranked = sorted(results.items(), key=lambda kv: -kv[1].mean())
+        codes[name] = code
+        per_block = []
+        for b in BLOCKS:
+            m = blocks == b
+            per_block.append("%7.4f" % stats(c[m])[0] if np.any(m) and not np.all(np.isnan(c[m])) else "   n/a ")
+        mean, mn = stats(c)
+        print("  %-24s %8.4f %8.4f  %s" % (name, mean, mn, "  ".join(per_block)))
+    print("  identity " + zero_note(codes[next(iter(perms))]) + " (of %d sampled rows)" % len(sample))
+    ranked = sorted(results.items(), key=lambda kv: -np.nan_to_num(stats(kv[1])[0], nan=-1.0))
     best, second = ranked[0], ranked[1]
-    bm, sm = float(best[1].mean()), float(second[1].mean())
-    if bm >= MATCH_MEAN and sm < RUNNER_UP_MAX:
+    bm, sm = stats(best[1])[0], stats(second[1])[0]
+    if np.isnan(bm):
+        verdict = "NO COMPARABLE ROWS (every sampled row is zero on both sides)"
+    elif bm >= MATCH_MEAN and (np.isnan(sm) or sm < RUNNER_UP_MAX):
         verdict = "MATCH %s" % best[0]
     elif bm >= MATCH_MEAN:
         verdict = "AMBIGUOUS %s (runner-up %s at %.4f)" % (best[0], second[0], sm)
     else:
         verdict = "NO ORDER MATCHES (best %s at %.4f)" % (best[0], bm)
     print("  verdict: %s" % verdict)
-    return best[0] if bm >= MATCH_MEAN and sm < RUNNER_UP_MAX else None
+    return best[0] if verdict.startswith("MATCH") else None
 
 
 def fused_check(label, ref_t, test_t, perms, rows, rng):
@@ -259,28 +300,34 @@ def fused_check(label, ref_t, test_t, perms, rows, rng):
     R = tensor_rows(ref_t, sample)
     print("  %s: ref %s, test %s, [%d x %d], %d rows sampled"
           % (label, ref_t.tensor_type.name, test_t.tensor_type.name, n_out, n_in, len(sample)))
-    print("    %-30s %8s %8s" % ("order", "mean", "min"))
+    print("    %-30s %8s %8s %10s" % ("order", "mean", "min", "zero rows"))
     means = {}
+    zeros = {}
     for name, perm in perms.items():
         perm = np.asarray(perm, dtype=np.int64)
         if perm.shape != (n_out,) or len(np.unique(perm)) != n_out:
             raise SystemExit("%s: order %s is not a permutation of %d rows" % (label, name, n_out))
         inv = np.empty(n_out, dtype=np.int64)
         inv[perm] = np.arange(n_out)
-        c = cosines(R, tensor_rows(test_t, inv[sample]))
-        means[name] = float(c.mean())
-        print("    %-30s %8.4f %8.4f" % (name, float(c.mean()), float(c.min())))
+        c, code = cosines(R, tensor_rows(test_t, inv[sample]))
+        mean, mn = stats(c)
+        means[name] = mean
+        zeros[name] = (int(np.sum(code == ZERO_BOTH)), int(np.sum(code == ZERO_ONE)))
+        print("    %-30s %8.4f %8.4f %4d both %2d one" % (name, mean, mn, zeros[name][0], zeros[name][1]))
     names = list(perms)
     ident = names[0]
+    if np.isnan(means[ident]):
+        return "NO COMPARABLE ROWS (every sampled row is zero on both sides)"
     controls = [n for n in names if n.startswith("control")]
     # an alternative equal to the identity is indistinguishable from it, so it is not a candidate
     alts = [n for n in names[1:] if n not in controls and not np.array_equal(perms[n], perms[ident])]
-    ctrl_max = max((means[n] for n in controls), default=0.0)
+    ctrl_max = max((means[n] for n in controls if not np.isnan(means[n])), default=0.0)
     if ctrl_max >= CONTROL_MAX:
         return "INCONCLUSIVE (shuffled control %.3f: the rows do not discriminate)" % ctrl_max
     if means[ident] >= MATCH_MEAN:
-        return "SAME ORDER (identity %.4f, control %.4f)" % (means[ident], ctrl_max)
-    ranked = sorted(alts, key=lambda n: -means[n])
+        return "SAME ORDER (identity %.4f, control %.4f; zero rows %d both, %d one-sided)" % (
+            means[ident], ctrl_max, zeros[ident][0], zeros[ident][1])
+    ranked = sorted((n for n in alts if not np.isnan(means[n])), key=lambda n: -means[n])
     if ranked and means[ranked[0]] >= MATCH_MEAN and (len(ranked) < 2 or means[ranked[1]] < RUNNER_UP_MAX):
         return "DIFFERENT ORDER: %s (%.4f; identity %.4f)" % (ranked[0], means[ranked[0]], means[ident])
     best = ranked[0] if ranked else ident
