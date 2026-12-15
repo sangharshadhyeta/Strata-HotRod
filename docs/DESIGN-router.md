@@ -412,3 +412,28 @@ What the engine must additionally record for the live (non-GRAD) path: the score
 - The record bodies were not read; sizes come from the formulas in 12.2 and matched the file lengths for the GRAD files (the walk of grad1/grad.rtr2 by record size ended exactly at end of file: 1680 records).
 - attn1/pairs_attn.rtr2 contains a marker (0xFFF9) with no reader in the tree; what it is was not found.
 - The estimator was run on synthetic data only (tools/router_grad/test_jump_term.py). It has not been run on grad1/grad2 because g_bo and candidate outputs are not stored.
+
+**12.8 Stage 2 (15 Dec, branch router-jump): offline expert path checked; real-data jump run NOT done (stopped at the step-2 gate)**
+
+Step 1 (done): `grad_chunk` (tools/router_grad/stage_a.py) now also returns `g_bo` = dL/dbo per row (the existing `dbo`; no existing key changed). `test_stage_a.py` (torch-cuda-venv with a gguf shim, see below): 7 of 7 pass. g_bo itself is not checked against autograd; it is exercised only by the step-2 code.
+
+Step 2 (done, does NOT match): tools/router_grad/jump_real.py `offline`. Layer 39, 64 evenly spaced rows of chunk 0 of grad1/grad.rtr2 (255 rows in that chunk, 136 experts dequantised from the UD-Q4_K_XL GGUF: gate/up Q5_K, down Q6_K), each of the 8 picks computed from the recorded x with silu(x Wg^T) * (x Wu^T) Wd^T (layer_table.py:146-148), compared with the recorded y:
+
+| rank | max abs err | rms of y | rel err median | rel err max | slope offline/recorded |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0.287 | 0.846 | 1.67% | 3.99% | 1.0006 |
+| 2 | 0.185 | 0.797 | 1.73% | 3.74% | 1.0011 |
+| 3 | 0.193 | 0.773 | 1.75% | 4.50% | 1.0011 |
+| 4 | 0.203 | 0.640 | 1.85% | 3.74% | 1.0009 |
+| 5 | 0.157 | 0.675 | 1.89% | 4.59% | 0.9994 |
+| 6 | 0.171 | 0.533 | 1.94% | 4.05% | 1.0002 |
+| 7 | 0.188 | 0.514 | 1.91% | 4.11% | 1.0007 |
+| 8 | 0.134 | 0.362 | 2.04% | 4.94% | 1.0020 |
+
+All ranks: median 1.84%, max 4.94%, global 1.85%. Reference for "bf16 noise": one bf16 half-ulp per input element (x * (1 + U(-1,1) 2^-9)) moves the offline output by median 0.14%, max 0.20%. So the offline path is about 13x further from y than the input's bf16 rounding. The slope is 1.000 on every rank: no row-scale or sign convention is off. Diagnostic (not committed, /tmp/q8diag.py): simulating the engine's Q8 activation rounding of the input and of the hidden vector (32-element blocks: median 1.91%; 256-element blocks: 2.76%) does not close the gap, so activation rounding is not the cause.
+
+Engine source (read only): the expert GEMMs read `m.mixed` (f32), not the recorded x: MMQ `mmq::quantize_scatter(m.mixed, ...)` (prefill.cpp:5749-5752), fused path `fused::quantize_act(m.mixed, ...)` (prefill.cpp:5258-5259). The recorded x is `m.mixed_bf` (prefill.cpp:5015), and `mixed16 = act16(mixed)` where act16 is bf16 on CUDA (kernels.cu:91, 2726). So the expert input equals the recorded x up to one bf16 rounding (checked: that rounding moves the output 0.14%, not 1.8%). The y slope of 1.000 is consistent with the row-scale convention of 12.2 (y = Dm * row_sd where that applies).
+
+**Why it stops here.** The offline path is not within bf16 noise, so step 3 (the real-data run) is not run; the `run` subcommand in jump_real.py is written but UNTESTED and was not run. Best reading, not verified: the engine computes the routed experts from weights that are not the GGUF's Q5_K/Q6_K blocks (the engine has NVFP4 expert paths: src/prefill/mmq_nvfp4_w4a8.cu, prefill.cpp:1592 row_sd), so the error is a per-expert weight difference of about 2% (random in sign, slope 1), not a scale. To test: find whether this model's routed experts go through an NVFP4 or other requantised format (read the loader), then dequantise those bytes offline. Until the offline path matches, the jump term cannot be checked against the measured losses with the recorded y, or with any offline y_of.
+
+**Environment note.** Torch and gguf: /home/Projects/hotrod/torch-cuda-venv has torch 2.8 but no gguf; /home/Projects/hotrod/Strata/.venv has neither. The gguf package is in /usr/local/lib/python3.9/site-packages; the run used a symlink shim at /tmp/ggufshim (gguf plus a yaml stub, because the system python has no yaml; yaml is only used by gguf's metadata writer). /usr/bin/python3 (torch 2.8 cpu, gguf) is what flip_analysis.py used on 15 Dec.

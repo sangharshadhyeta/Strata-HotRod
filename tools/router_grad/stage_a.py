@@ -439,7 +439,8 @@ def grad_chunk(ch: Chunk, head, wts, dtype, rounding: bool = True, rows=None) ->
     dpk = dw / Sc[:, None] - ind[:, None] * a[:, None] / (Sc ** 2)[:, None]
     dp = torch.zeros_like(p).scatter(1, ids, dpk)
     dz = p * (dp - (p * dp).sum(1, keepdim=True))
-    return dict(loss=float(loss), dz=dz, w_max_abs_diff=w_diff, n_targets=int(mask_np.sum()))
+    # g_bo = dL/dbo per row (the head's gradient at the routed-plus-shared output), returned for jump_term.py (section 12.6); not used above
+    return dict(loss=float(loss), dz=dz, g_bo=dbo, w_max_abs_diff=w_diff, n_targets=int(mask_np.sum()))
 
 
 def ref_loss_rows(z_rows: torch.Tensor, ch: Chunk, rows: np.ndarray, head, wts, dtype) -> torch.Tensor:

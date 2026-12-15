@@ -218,3 +218,6 @@ Random rank-1 direction (rand0): predicted odd part 0.001-0.017, measured +0.014
 
 ### Update (15 Dec, evening): the gradient gap explained
 Top-k switches (expert 162 entering/leaving the 8 picks) explain 85-104% of the measured-minus-predicted gap at every alpha; on rows with unchanged picks measured/predicted is 0.95-1.10: the analytic gradient is correct for the smooth path. Details and consequences: DESIGN-router.md 10.4; data `router/flips/`, tool and note on rt-bwd `d34d871ed`. Open: flip_analysis on the random direction; the jump term for training (record ranks 9-12 outputs near the boundary, or forward-only estimates).
+
+### 15 Dec: jump term, stage 2 (branch router-jump)
+Step 1: `grad_chunk` returns g_bo (test_stage_a 7/7). Step 2: the offline expert output from the GGUF does not match the recorded y within bf16 noise (median 1.84%, max 4.9%, slope 1.000; input bf16 rounding alone 0.14%; Q8 activation rounding does not explain it). Real-data jump run NOT done (stopped at the gate). Details and the next test: DESIGN-router.md 12.8.
