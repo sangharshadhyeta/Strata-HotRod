@@ -2952,6 +2952,112 @@ void gr_mix_part(const float* bo, const float* inj, const float* rs, const float
     mix_part_kernel<<<blocks_for(T * n_e), 256, 0, (cudaStream_t) stream>>>(bo, inj, rs, w_norm, gated, mix16, T, (int) n_e);
     check("gr_mix_part");
 }
+// STRATA_ROUTER_TRACE_ATTNW (measurement only; docs/qdh-proposals/attnw_tap_notes.md): the head-mean attention probability of each query row
+// over its last M positions, recomputed from the layer's Q, its KV pools and its selection. One block per row; the block walks the query heads
+// in order. Per head: the scores of the row's selected cells (K dequantised as the attention kernels read it), the softmax over the selected set
+// (the real attention's normalisation), and the window's probabilities (0 where the window position is not selected) added to the window's
+// accumulator. The output is that sum divided by the number of query heads. Deterministic: no atomics; the sums run in a fixed order.
+__device__ __forceinline__ float attnw_k_elem(const strata::kernels::QsaAttnPools& p, int fmt, int64_t row, int64_t d, int64_t D) {
+    if (fmt == 0) return __half2float(__ushort_as_half(p.k_pool[row * D + d]));                       // fp16 cells
+    if (fmt == 1) return (float) p.k_q[row * D + d] * __half2float(__ushort_as_half(p.k_scale[row * (D / 64) + d / 64]));   // int8, fp16 scale per 64
+    const uint8_t* blk = p.k_q4 + row * (D / 32) * 18 + (d / 32) * 18;                                  // q4_0 block: fp16 d, 16 bytes of nibbles
+    const uint16_t db = (uint16_t) (blk[0] | (blk[1] << 8));
+    const int j = (int) (d % 32);
+    const uint8_t byte = blk[2 + (j % 16)];
+    const int nib = j < 16 ? (byte & 0x0F) : (byte >> 4);
+    return (float) (nib - 8) * __half2float(__ushort_as_half(db));
+}
+// Block reduction over the 128 threads (blockDim must be a power of two); every thread gets the result.
+__device__ float attnw_block_reduce(float v, float* red, bool use_max) {
+    const int t = threadIdx.x;
+    red[t] = v;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (t < s) red[t] = use_max ? fmaxf(red[t], red[t + s]) : red[t] + red[t + s];
+        __syncthreads();
+    }
+    const float r = red[0];
+    __syncthreads();
+    return r;
+}
+__global__ void attnw_kernel(const float* __restrict__ q, const strata::kernels::QsaAttnPools pools, const int32_t* __restrict__ ids,
+                             const int32_t* __restrict__ steps, int64_t cap, int64_t n_head, int64_t n_head_kv, int64_t D,
+                             int64_t page_size, int fmt, int64_t M, float* __restrict__ w) {
+    extern __shared__ float sh[];
+    float* sc = sh;            // [cap]: this head's scores, then its probabilities
+    float* wacc = sc + cap;    // [M]: the window's sum over the heads so far
+    float* qs = wacc + M;      // [D]: this head's query
+    float* red = qs + D;       // [blockDim]
+    const int64_t t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    const int64_t pos = (int64_t) steps[t * strata::kernels::kStepCount + strata::kernels::kStepPos];
+    int64_t width = (int64_t) steps[t * strata::kernels::kStepCount + strata::kernels::kStepWidth];
+    if (width > cap) width = cap;
+    if (width < 0) width = 0;
+    const int32_t* idt = ids + t * cap;   // ascending logical cells (= positions) of this row's selection
+    const int64_t G = n_head / n_head_kv;
+    const float scale = 1.0f / sqrtf((float) D);
+    for (int64_t m = tid; m < M; m += nt) wacc[m] = 0.0f;
+    __syncthreads();
+    for (int64_t h = 0; h < n_head; ++h) {
+        const int64_t kvh = h / G;   // the query head's KV head: q / (n_head / n_head_kv)
+        for (int64_t d = tid; d < D; d += nt) qs[d] = q[t * n_head * D + h * D + d];
+        __syncthreads();
+        for (int64_t j = tid; j < width; j += nt) {
+            const int64_t cell = (int64_t) idt[j];
+            const int64_t row = ((int64_t) pools.page_table[cell / page_size] * n_head_kv + kvh) * page_size + (cell % page_size);
+            float acc = 0.0f;
+            for (int64_t d = 0; d < D; ++d) acc = fmaf(qs[d], attnw_k_elem(pools, fmt, row, d, D), acc);
+            sc[j] = acc * scale;
+        }
+        __syncthreads();
+        float mx = -FLT_MAX;
+        for (int64_t j = tid; j < width; j += nt) mx = fmaxf(mx, sc[j]);
+        mx = attnw_block_reduce(mx, red, true);
+        float sum = 0.0f;
+        for (int64_t j = tid; j < width; j += nt) {
+            const float e = expf(sc[j] - mx);
+            sc[j] = e;
+            sum += e;
+        }
+        sum = attnw_block_reduce(sum, red, false);
+        for (int64_t j = tid; j < width; j += nt) sc[j] = sc[j] / sum;
+        __syncthreads();
+        // window position p - M + 1 + m: its probability when it is in the selection, else 0 (binary search in the ascending ids)
+        for (int64_t m = tid; m < M; m += nt) {
+            const int64_t wp = pos - (M - 1) + m;
+            if (wp < 0) continue;
+            int64_t lo = 0, hi = width;
+            while (lo < hi) {
+                const int64_t mid = (lo + hi) / 2;
+                if ((int64_t) idt[mid] < wp) lo = mid + 1; else hi = mid;
+            }
+            if (lo < width && (int64_t) idt[lo] == wp) wacc[m] += sc[lo];
+        }
+        __syncthreads();
+    }
+    for (int64_t m = tid; m < M; m += nt) w[t * M + m] = wacc[m] / (float) n_head;
+}
+// Recomputation for STRATA_ROUTER_TRACE_ATTNW: w[t * M + m] for the T rows of a chunk, from the Q the attention used (q: T x n_head x head_dim,
+// rotated and normed as the attention reads it), the pools it reads (pools as the attention call got them), the selection (ids: T x cap; steps:
+// the step buffer) and the same shape. Returns false, launching nothing, for a KV format or a shape it does not recompute.
+bool attn_window_record(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const strata::kernels::QsaShapes& s, int64_t M, float* w, int64_t T, void* stream) {
+    int fmt = 0;
+    if (pools.k_q4 != nullptr) fmt = 2;
+    else if (pools.k_q != nullptr && pools.k_scale != nullptr) fmt = 1;
+    else if (pools.k_pool != nullptr) fmt = 0;
+    else return false;
+    const int64_t D = s.head_dim;
+    if (q == nullptr || ids == nullptr || steps == nullptr || w == nullptr || pools.page_table == nullptr) return false;
+    if (M < 1 || M > 512 || T < 1 || cap < 1 || s.page_size < 1) return false;
+    if (s.n_head < 1 || s.n_head_kv < 1 || s.n_head % s.n_head_kv != 0 || D < 64 || D % 64 != 0) return false;
+    const size_t shmem = (size_t) (cap + M + D + 128) * sizeof(float);   // blockDim 128
+    if (shmem > 48 * 1024) return false;
+    attnw_kernel<<<(unsigned) T, 128, shmem, (cudaStream_t) stream>>>(q, pools, ids, steps, cap, s.n_head, s.n_head_kv, D, s.page_size, fmt,
+                                                                       M, w);
+    check("attn_window_record");
+    return true;
+}
 // The compiled instances of the fused up projection, as (residual width, hc_lr) pairs: Qwen3.8 and Qwen4-35B-A3B. The
 // tiles divide both shapes (gr_upmix_launch's static_asserts). um_instance: 1 = Qwen3.8, 2 = Qwen4, 0 = no instance.
 constexpr int UM_N_Q38 = 2560, UM_LR_Q38 = 320, UM_N_Q4 = 2048, UM_LR_Q4 = 256;

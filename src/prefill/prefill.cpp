@@ -508,6 +508,14 @@ inline bool pf_qsa_fuse_nr() {
 // STRATA_ROUTER_TRACE_MIXPART=1 (measurement, with the prompt trace): the mixing half's share of each layer's MoE input is formed beside it
 // (gr_mix_part).  Off: nothing is allocated, saved or launched.
 inline bool mix_part_on() { return strata::core::router_trace_mixpart_on(); }
+// STRATA_ROUTER_TRACE_ATTNW=M (measurement; docs/qdh-proposals/attnw_tap_notes.md): the window M, 0 when off (nothing allocated or launched)
+inline int64_t attnw_window() { return strata::core::router_trace_attnw_window(); }
+// Per Prefill::run: the layer-chunk attention windows recorded, and refused per reason
+struct AttnwCount { int recorded = 0, refused = 0; int refused_by[2] = {0, 0}; };
+inline AttnwCount& attnw_count() { static AttnwCount c; return c; }
+static const char* const kAttnwReason[2] = {
+    "the looped checkpoint alias shares the attention region with the residual checkpoints",
+    "the KV format or the shape has no recomputation"};
 // Per Prefill::run: the layer-chunk shares recorded, and refused per reason (the first refusal of each reason prints its layer)
 struct MixPartCount { int recorded = 0, refused = 0; int refused_by[2] = {0, 0}; };
 inline MixPartCount& mix_part_count() { static MixPartCount c; return c; }
@@ -1559,6 +1567,8 @@ struct Prefill::Impl {
     float* mix_inj = nullptr;                       // MIXPART only: the mixing half's inject, saved before its write (m.bo is read in place)
     uint16_t* mix_part16 = nullptr;                 // MIXPART only: the mixing half's share of this layer's MoE input (bf16)
     bool mix_done = false;                          // MIXPART: this layer's share was formed (false: refused, or not asked)
+    float* attnw = nullptr;                         // ATTNW only: the attention window probabilities of the chunk, T x M (set in carve when on)
+    bool attnw_done = false;                        // ATTNW: this layer's attention window was recorded (set by its attention half, read by its MoE half's trace)
     bool f16_io = false;   // HIP, STRATA_HIP_PROMPT_F16=1: this stage's 16-bit GEMMs run FP16 in and out (set in init)
     bool xn_f16 = false;   // Turing, BF16 on FP16 tensor cores: xn16 written as the FP16 values the GEMM would convert
     uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
@@ -2200,6 +2210,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
     if (mix_part_on()) { m.mix_inj = o.take<float>(T * HC, ok); m.mix_part16 = o.take<uint16_t>(T * N, ok); }
+    if (attnw_window() > 0) m.attnw = o.take<float>(T * (size_t) attnw_window(), ok);   // ATTNW: T x M window probabilities (also in bytes_needed_impl)
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
     if (bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
@@ -3062,6 +3073,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
     f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     if (mix_part_on()) { f(T * HC); o.take<uint16_t>(T * N, ok); }   // MIXPART: mix_inj, mix_part16 (carve's order)
+    if (attnw_window() > 0) f(T * (size_t) attnw_window());   // ATTNW: attnw (carve's order)
     if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
@@ -4643,6 +4655,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
+                if (half == 0) m.attnw_done = false;   // ATTNW: set again by this layer's attention half only (its MoE half traces it)
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
                     ph(PT_GDN);
@@ -4934,6 +4947,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
+                    // STRATA_ROUTER_TRACE_ATTNW=M (measurement): the window's attention probabilities, recomputed from this layer's Q (rotated and
+                    // normed, as the attention below reads it), the same pools and the same selection, before the attention (attnw_tap_notes.md)
+                    if (m.attnw != nullptr) {
+                        AttnwCount& ac = attnw_count();
+                        int reason = -1;
+                        if (checkpoint_alias_on()) reason = 0;
+                        else if (!attn_window_record(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, attnw_window(), m.attnw, T, m.cs))
+                            reason = 1;
+                        if (reason < 0) {
+                            ++ac.recorded;
+                            m.attnw_done = true;
+                        } else {
+                            ++ac.refused;
+                            if (++ac.refused_by[reason] == 1)
+                                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_ATTNW: layer %lld not recorded (%s); the request summary counts the rest\n",
+                                             (long long) l, kAttnwReason[reason]);
+                        }
+                    }
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -5007,6 +5038,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // MIXPART: the mixing half's share of the same rows, when it was formed for this layer (mix_done); refused: not written
                             const bool mixpart = m.mix_done && strata::core::router_trace_mixpart_on();
                             std::vector<uint16_t> rxm(mixpart ? (size_t) (S * N) : 0);
+                            // ATTNW: the window's probabilities of the same rows, when this layer's attention half recorded them (attnw_done)
+                            const int64_t aw = attnw_window();
+                            const bool attnw_rec = m.attnw_done && aw > 0 && strata::core::router_trace_prefill_on();
+                            std::vector<float> rwin(attnw_rec ? (size_t) (S * aw) : 0);
                             cudaStreamSynchronize((cudaStream_t) m.cs);
                             for (int64_t j = 0; j < S; ++j) {
                                 const int64_t t = sel[(size_t) j];
@@ -5015,9 +5050,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaMemcpy(rx.data() + j * N, m.mixed_bf + t * N, (size_t) N * 2, cudaMemcpyDeviceToHost);
                                 cudaMemcpy(rids.data() + j * K, m.ids + t * K, (size_t) K * 4, cudaMemcpyDeviceToHost);
                                 if (mixpart) cudaMemcpy(rxm.data() + j * N, m.mix_part16 + t * N, (size_t) N * 2, cudaMemcpyDeviceToHost);
+                                if (attnw_rec) cudaMemcpy(rwin.data() + j * aw, m.attnw + t * aw, (size_t) aw * 4, cudaMemcpyDeviceToHost);
                             }
                             strata::core::router_trace_prefill(l, rpos.data(), rtok.data(), rx.data(), rids.data(), S, K, N);
                             if (mixpart) strata::core::router_trace_mixpart(l, rpos.data(), rtok.data(), rxm.data(), S, N);
+                            if (attnw_rec) strata::core::router_trace_attnw(l, rpos.data(), rtok.data(), rwin.data(), S, aw);
                         }
                     }
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
@@ -7897,6 +7934,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     t_lm_choice = {};
     strata::core::router_trace_request(n);   // STRATA_ROUTER_TRACE_PREFILL: a request record, so its prefill records and decode windows can be grouped
     mix_part_count() = MixPartCount{};
+    attnw_count() = AttnwCount{};
     grad_count() = GradCount{};
     const auto t_run0 = std::chrono::steady_clock::now();
     // a cyclic split's first stage runs the whole prompt's visits (run_cyclic), then the same drain as a stock run
@@ -7974,6 +8012,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const MixPartCount& mc = mix_part_count();
         std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_MIXPART request summary: layers recorded %d, layers refused %d (gr_unfused %d, looped alias %d)\n",
                      mc.recorded, mc.refused, mc.refused_by[1], mc.refused_by[0]);
+    }
+    if (attnw_window() > 0) {   // STRATA_ROUTER_TRACE_ATTNW: this request's count (layer-chunk visits)
+        const AttnwCount& ac = attnw_count();
+        std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_ATTNW request summary: layer-chunks recorded %d, refused %d (looped alias %d, format or shape %d)\n",
+                     ac.recorded, ac.refused, ac.refused_by[0], ac.refused_by[1]);
     }
     if (grad_on()) {   // STRATA_ROUTER_TRACE_GRAD: this request's count (chunks of the last layer)
         const GradCount& gc = grad_count();
