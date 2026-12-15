@@ -318,3 +318,17 @@ Records: `Strata-qdh-stage/docs/RESULTS-hybrid-small-tests-15dec.md` (hybrid tes
 - **Held-out evaluation:** text kinds not used for training; report gain on the tokens the gate selects against a random selection of the same size and against the
   always-on row; any exact-answer question that turns wrong disqualifies the setting (panel rule).
 - **Later, end to end:** once the gradient gate (10.2.1) passes, the same gate can be trained on the next-token loss through the frozen model instead of the label.
+
+## 11. A living router: where its labels come from without slowing serving (owner, 15 Dec: "values should come out of the system"; "speed is the only reason")
+
+Rule: nothing that checks against "what it should have been" runs per token on the serving path. Speed (answer tok/s) is the objective, intelligence the constraint; a learned piece that costs more speed than it returns parks itself.
+
+**Tier 0 - labels the engine already computes (cost zero).**
+- the real router's logits at layer l (the look-ahead learner's label for the prediction made d layers earlier; LAL1 already trains this way);
+- the verifier's exact logits on every speculative window (the exact distribution at several positions against the draft);
+- the exact input/output of every cold-expert fetch (stand-in and subfit learners).
+**Tier 1 - sampled exact checks under a fixed overhead budget.** An exact path (real router, exact experts) runs on a small sample of windows; the rate is set by an overhead budget (proposed <= 1% of window time, a setting) and spent where the estimator is most uncertain; as estimates settle the rate decays toward zero. (Today's stand-in re-check runs every window and costs 22-27%: it is the example of what not to do.)
+**Tier 2 - idle time.** The idle exact pass re-scores the model's own replies with the exact path (replay in place, recurrent state snapshotted); logged router inputs of sampled windows are used for next-token-loss gradient steps (analytic once the gradient gate passes, otherwise forward-only SPSA); each proposal is accepted only if held-out NLL improves beyond the measured noise floor, else rolled back; every proposal, prediction, measurement and decision goes into a ledger (the record of progress).
+**On the serving path itself: bounded change, not verification.** The learned router is the original matrix plus a low-rank correction (same GEMM cost); its effect on routing is capped by a trust region whose size comes from the ledger (largest nudge whose measured harm stays under the noise floor); the original router remains the fallback; delayed audits (Tier 2) and the harm signal decide whether the cap grows or shrinks.
+**Constants come from the ledger:** calibration ratios (predicted vs measured effect, per layer and direction), step sizes (trust-region rule on that ratio), gate thresholds (noise floor from repeat runs and the perturbation-only control), window and rank choices (held-out score among a few candidates). The 15 Dec gradient discrepancy (measured/predicted about 1.7 in the linear regime) is the first ledger entry; it is explained, not multiplied away.
+**Speed accounting:** each feature logs overhead (ms per window) and gain (tok/s, resident-pick rate, stall time); the engine's existing rule applies: a feature that does not pay parks itself. Better routing pays through resident picks (fewer stand-in errors at the same quality, hence more stand-ins allowed) and earlier loads.
