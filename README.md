@@ -19,7 +19,7 @@ pull requests are welcome.</p>
 
 <h1 align="center">Strata-HotRod</h1>
 
-<h2 align="center">Qwen4-35B-A3B. 12 GB of VRAM. 31 GB of RAM. Zero cloud.</h2>
+<h2 align="center">111 GB of model. 30 GB of RAM. 12 GB of VRAM. Zero cloud.</h2>
 
 <p align="center"><b>A 125-billion-parameter AI (Qwen3.8-Flash-Next) on one gaming card, streaming from your SSD.</b><br>
 <b>The same engine runs Qwen4-35B-A3B, a 35-billion-parameter mixture-of-experts model: 140+ tokens/s with MTP drafts, at a 262K-token context.</b><br>
@@ -872,6 +872,12 @@ Qwen3.8-Flash-Next by the Qwen team, compressed by ISTA-DASLab. Qwen4-35B-A3B by
   [docs/INTEL_ARC.md](docs/INTEL_ARC.md#hotrod-results-from-the-community)).
 - [mpisat](https://github.com/mpisat): benchmarked this fork on an RTX 3060 and carried the Arc Pro B50 testing through the
   SYCL fixes and the prompt-reading port ([#7](https://github.com/sangharshadhyeta/Strata-HotRod/issues/7)).
+
+- [lombalo](https://github.com/lombalo): asked for Qwen4-35B-A3B and the ISTA-DASLab GSQ-RCO builds, ran the first GSQ-RCO file on this engine with its
+  own MTP head on an RTX 4060 Ti 8 GB (114 tok/s,
+  [bench/results/2026-12-13-community-rtx-4060ti-qwen4-gsq-rco](bench/results/2026-12-13-community-rtx-4060ti-qwen4-gsq-rco/README.md)),
+  and reported the format and CUDA changes it needed ([#16](https://github.com/sangharshadhyeta/Strata-HotRod/issues/16)) and the optional MTP
+  download ([#21](https://github.com/sangharshadhyeta/Strata-HotRod/issues/21), `--no-mtp`).
 
 The author has no Intel hardware; Intel Arc testing is community work.
 
