@@ -2,12 +2,16 @@
 # Shared helpers for the QDH gate scripts (tools/qdh/gate/). SOURCED, never run on its own.
 #
 # Rules every gate script follows (the owner's, 14 Dec, and 15 Dec for learned state):
-#   - 8095 lock: a script that stops, starts, builds or tests on 8095 holds $T/8095.lock for its whole run (take_lock).
+#   - 8095 lock (OWNER RULE, 15 Dec): either a test runs on 8095 or it serves.  The lock ($T/8095.lock, fd 9) is held ONLY
+#     around the GPU part of a script: take_lock at its start, then builds, engine starts and requests, then gpu_done.
+#     gpu_done runs the end-of-GPU sequence once (stop an open arm, learned_before_serving, restore_serving, learned_end)
+#     and closes fd 9.  Offline analysis comes after gpu_done, without the lock, beside the running server.  Scripts with
+#     no GPU part never call take_lock and never stop or restore the server.
 #   - one output dir per script under $QDH/gate/<name>/; all output is logged there (setup_out); DONE is written last.
-#   - the server is restored at the end whatever happened (finish, a trap on EXIT): the normal serving config
-#     (q4_variant_mtp.json, empty extra env, start_8095_q4model.sh with the default binary).
+#   - finish (EXIT trap) runs gpu_done if it has not run (a no-op when the lock was never taken), then writes DONE.
 #   - engine arms take their env from $T/q4_extra_env.json (envjson writes it); STRATA_LEARN_PROFILE=0 always.
-#   - offline Python jobs run only if MemAvailable >= 6000 MB (offline_py), capped by systemd-run, one at a time.
+#   - offline Python jobs (offline_py) start when MemAvailable >= 3500 MB, waiting (polling every 30 s, up to
+#     OFFLINE_WAIT_MAX s, default 3600) when memory is short; capped by systemd-run; one at a time (flock $T/offline.lock).
 #   - learned files are never deleted (a file that would be replaced is moved aside, fresh_dir).
 #
 # LEARNED STATE (15 Dec, owner's rule, no exceptions).  No test engine writes into a served model's live folder:
@@ -67,6 +71,9 @@ PACK_WRITTEN="online-tune.txt prefill-chunk.txt"   # the pack-dir files the engi
 
 LEARNED_BEGUN=0     # set by learned_begin
 ARM_OPEN=0          # a test engine was started and not yet stopped
+LOCK_HELD=0         # fd 9 holds the 8095 lock (take_lock .. gpu_done)
+GPU_DONE=0          # gpu_done has run (or the script never took the lock)
+OFFLINE_WAIT_MAX=${OFFLINE_WAIT_MAX:-3600}   # seconds offline_py waits for memory before it skips a job
 CACHE_DIRTY=0       # the 35B's live prompt cache holds test entries (to be restored from CACHE_BK)
 CACHE_BK=""         # the 35B's prompt-cache backup (learned_begin)
 QFN_MAP_JSON='[]'   # the QFN config's live -> copy roots (learned_begin)
@@ -81,12 +88,33 @@ setup_out() {
   stamp "start $1 (pid $$)"
 }
 
-# take_lock: the 8095 lock (shared with the main session), held until the script exits
+# take_lock: the 8095 lock (shared with the main session), at the start of the GPU part only; gpu_done releases it
 take_lock() {
   exec 9> "$T/8095.lock"
   flock 9
-  stamp "8095 lock taken"
+  LOCK_HELD=1
+  GPU_DONE=0
+  stamp "8095 lock taken (GPU part)"
 }
+
+# gpu_done: the end of the GPU part, run once.  An open arm is stopped, the learned state is checked, serving is restored
+# (the normal config), the learned verdict is written, and the lock is released (fd 9 closed).  A script that never took
+# the lock has nothing to do here (it never touched the server).  finish calls this too when it has not run.
+gpu_done() {
+  [ "$GPU_DONE" = 1 ] && return 0
+  GPU_DONE=1
+  if declare -F cleanup_extra >/dev/null; then cleanup_extra; fi
+  if [ "$LOCK_HELD" != 1 ]; then return 0; fi
+  if [ "$ARM_OPEN" = 1 ]; then stop_server; fi
+  learned_before_serving
+  restore_serving
+  learned_end
+  exec 9>&-
+  LOCK_HELD=0
+  stamp "8095 lock released (GPU part done, serving restored)"
+}
+
+mem_avail_mb() { awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo; }
 
 clear_dir() {   # clear_dir DIR: the contents of a gate-owned folder (a copy or a test cache) are emptied, the folder kept
   [ -d "$1" ] && find "$1" -mindepth 1 -delete 2>/dev/null
@@ -98,19 +126,28 @@ envjson() {
   python3 -I -c "import json,sys; print(json.dumps(dict(a.split('=', 1) for a in sys.argv[1:])))" "$@"
 }
 
-# offline_py NAME CMD...: one offline job, only when MemAvailable >= 6000 MB; peak RSS from /usr/bin/time -v
+# offline_py NAME CMD...: one offline job, capped (2 GB anonymous via systemd-run); peak RSS from /usr/bin/time -v.
+# Starts only when MemAvailable >= 3500 MB.  When memory is short it WAITS (polls every 30 s, up to OFFLINE_WAIT_MAX s,
+# logging), then skips with a log line.  One job at a time across the gate scripts (flock on $T/offline.lock).
 offline_py() {
   local name=$1; shift
-  local avail
-  avail=$(free -m | awk '/^Mem:/{print $7}')
-  if [ "${avail:-0}" -lt 6000 ]; then
-    stamp "SKIPPED $name: only ${avail} MB available (< 6000)"
-    return 1
-  fi
+  local avail waited=0
+  avail=$(mem_avail_mb)
+  while [ "${avail:-0}" -lt 3500 ]; do
+    if [ "$waited" -ge "$OFFLINE_WAIT_MAX" ]; then
+      stamp "SKIPPED $name: only ${avail} MB available (< 3500) after waiting ${waited} s"
+      return 1
+    fi
+    [ "$waited" -eq 0 ] && stamp "WAIT $name: only ${avail:-0} MB available (< 3500); polling every 30 s, up to $OFFLINE_WAIT_MAX s"
+    sleep 30
+    waited=$((waited + 30))
+    avail=$(mem_avail_mb)
+  done
+  [ "$waited" -gt 0 ] && stamp "$name: memory is back after ${waited} s"
   stamp "run $name (available ${avail} MB)"
   local t0 t1 rc
   t0=$(date '+%F %T')
-  systemd-run --scope -q -p MemoryMax=2G -p MemorySwapMax=0 nice -n 15 env OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+  flock "$T/offline.lock" systemd-run --scope -q -p MemoryMax=2G -p MemorySwapMax=0 nice -n 15 env OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
     /usr/bin/time -v -o "$OUT/time_$name.txt" "$@"
   rc=$?
   t1=$(date '+%F %T')
@@ -248,7 +285,7 @@ checkqfn() {
 
 stop_server() {
   stamp "stop 8095"
-  bash "$T/stop_8095.sh" 2>&1
+  bash "$T/stop_8095.sh" 9>&- 2>&1          # 9>&-: the server never inherits the 8095 lock
   ARM_OPEN=0
   cache_restore
 }
@@ -270,7 +307,7 @@ start35() {
   cat "$OUT/cfgcheck_pre_$2.txt"
   LOGN=$(wc -l < "$SERVER_LOG" 2>/dev/null || echo 0)
   ARM_OPEN=1
-  Q4_VARIANT="$OUT/variant35.json" Q4_PACK="$OUT/pack_host" Q4_NOFLAG=1 bash start_8095_q4model.sh > "$OUT/start_$2.txt" 2>&1
+  Q4_VARIANT="$OUT/variant35.json" Q4_PACK="$OUT/pack_host" Q4_NOFLAG=1 bash start_8095_q4model.sh 9>&- > "$OUT/start_$2.txt" 2>&1
   unset Q4TREE
   grep -a -E '^(READY|NOT READY)' "$OUT/start_$2.txt" | head -1
   if grep -q '^READY' "$OUT/start_$2.txt" && check35 "$2 (after start)" > "$OUT/cfgcheck_$2.txt" 2>&1; then
@@ -303,7 +340,7 @@ startqfn() {
   cat "$OUT/cfgcheck_pre_$2.txt"
   LOGN=$(wc -l < "$SERVER_LOG" 2>/dev/null || echo 0)
   ARM_OPEN=1
-  bash start_8095_qfn.sh > "$OUT/start_$2.txt" 2>&1
+  bash start_8095_qfn.sh 9>&- > "$OUT/start_$2.txt" 2>&1
   unset QFN_TREE QFN_CFG_SCRIPT QFN_GATE_ORIG QFN_GATE_MAP QFN_GATE_CACHE
   grep -a -E '^(READY|NOT READY)' "$OUT/start_$2.txt" | head -1
   if grep -q '^READY' "$OUT/start_$2.txt" && checkqfn "$2 (after start)" > "$OUT/cfgcheck_$2.txt" 2>&1; then
@@ -334,20 +371,16 @@ restore_serving() {
   unset Q4TREE QFN_TREE QFN_CFG_SCRIPT QFN_GATE_ORIG QFN_GATE_MAP QFN_GATE_CACHE
   command cp -f q4_variant_mtp.json q4_variant.json
   echo '{}' > q4_extra_env.json
-  Q4_NOFLAG=1 bash start_8095_q4model.sh > "$OUT/restore_serving.txt" 2>&1
+  Q4_NOFLAG=1 bash start_8095_q4model.sh 9>&- > "$OUT/restore_serving.txt" 2>&1
   grep -a -E '^(READY|NOT READY)' "$OUT/restore_serving.txt" | head -1
   curl -s -m 20 localhost:8095/health; echo
 }
 
-# finish: EXIT trap. cleanup_extra (set by the script, optional) runs first; an open arm is stopped; the prompt cache is
-# restored; the live learned state is hashed before the serving restore and after it; serving is restored; DONE is written.
+# finish: EXIT trap.  gpu_done runs here when the script did not reach it (an early exit inside the GPU part restores serving;
+# a script with no lock does nothing to the server).  Then DONE is written.
 finish() {
   local rc=$?
-  if declare -F cleanup_extra >/dev/null; then cleanup_extra; fi
-  if [ "$ARM_OPEN" = 1 ]; then stop_server; fi
-  learned_before_serving
-  restore_serving
-  learned_end
+  gpu_done
   stamp "end (exit $rc)"
   echo DONE > "$OUT/DONE"
 }

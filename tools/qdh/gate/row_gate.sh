@@ -1,5 +1,8 @@
 #!/bin/bash
 # QDH gate, stage 3: the row tests on the stage binary (QDH_STAGE_BIN = $BIN_STAGE, built by build_stage.sh).
+# LOCK (15 Dec): the 8095 lock is held ONLY for the GPU part: the quant runs, the reference and small-weight server arms,
+# the exchanged-roles arms.  Everything else is offline and runs after gpu_done, without the lock, beside the server:
+# specs and the research slice (before the lock), quant compare and bitcheck, the row_ref checks of the dumps, speed_summary.
 #   (i)   raw scores, in an EXACT regime (14 Dec): tools/quant_quality.py run (teacher-forced STRATA_LOGPOS, starts its own
 #         engine) with the 35B serving config (make_qwen4_cfg.py + q4_variant_mtp.json), with every learner, stand-in,
 #         mask, tuner and PCIe-share switch that changes the answer from run to run turned off (EXACT_ENV below, each
@@ -28,19 +31,17 @@
 # quant_quality engine starts; each 35B start is up to ~15 min for the load). Output: /mnt/nvme/strata-data/qdh/gate/row_gate/.
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
-take_lock
-setup_out row_gate
-trap finish EXIT
-cleanup_extra() { :; }
-
-[ -x "$BIN_STAGE/build-cuda/strata" ] || { stamp "no stage binary at $BIN_STAGE/build-cuda/strata: run build_stage.sh first"; exit 1; }
+[ -x "$BIN_STAGE/build-cuda/strata" ] || { echo "no stage binary at $BIN_STAGE/build-cuda/strata: run build_stage.sh first"; exit 1; }
+: "${IDS:?IDS (16 panel ids, comma list) is required for (iii)}"
 QT=$STAGE/tools/quant_quality.py
 SP=$ROW2
 PY=$VENV_PY
+setup_out row_gate
+trap finish EXIT
+cleanup_extra() { :; }
 mkdir -p "$OUT/quant" "$OUT/ref" "$OUT/exch" "$OUT/small"
 
-stop_server
-learned_begin
+# ---------------------------------------------------------------- offline before the lock (CPU only, the server keeps serving)
 cat > "$OUT/prompt.txt" <<'PROMPT'
 A mixture-of-experts layer sends each token to a small number of experts chosen by a learned router. The point of
 the design is that only a few expert networks run per token, so the model can hold many more parameters than it spends
@@ -52,9 +53,28 @@ person could run on a training log to detect router collapse early, and explain 
 a short paragraph on how the same trade-off between load balance and specialisation shows up at inference time, when
 the experts are read from slow storage and only some of them fit in fast memory.
 PROMPT
-
+PROMPT
 # ---------------------------------------------------------------- specs
 offline_py specs "$PY" -I "$STAGE/tools/qdh/gate/row_specs.py" | tail -n 3
+
+python3 -I - "$IDS" "$STAGE/data/qdh_panel/panel.jsonl" "$OUT/small/slice.jsonl" <<'PY'
+import json, sys
+want = [s for s in sys.argv[1].split(",") if s]
+rows = {}
+for line in open(sys.argv[2], encoding="utf-8"):
+    if line.strip():
+        r = json.loads(line)
+        rows[r["id"]] = r
+missing = [i for i in want if i not in rows]
+if missing:
+    raise SystemExit("ids not in the panel: %s" % missing)
+with open(sys.argv[3], "w", encoding="utf-8") as f:
+    for i in want:
+        f.write(json.dumps(rows[i]) + "\n")
+print("slice:", len(want), "items")
+PY
+PY
+stamp "(iii) slice written: $OUT/small/slice.jsonl"
 
 # The exact regime for the quant arms (i).  Each name was grepped in the source (14 Dec); the value turns the switch off:
 #   STRATA_ROUTE_RESIDENT=0   stand-ins off: prefill.cpp:3391 and verify.cpp route_resident_cfg (margin <= 0 is off, verify.cpp:441)
@@ -76,6 +96,11 @@ offline_py specs "$PY" -I "$STAGE/tools/qdh/gate/row_specs.py" | tail -n 3
 # not drafted - checked by reading only), --kv-grow (buffer growth, same values), the SM86 defaults (deterministic kernels).
 # The unset/unset2 bit-identity test (tsv_bitcheck) is what shows whether this list is complete.
 EXACT_ENV='{"STRATA_ROUTE_RESIDENT":"0","STRATA_MASK":"0","STRATA_LA_LEARN":"0","STRATA_LOOKAHEAD":"0","STRATA_STANDIN_LEARN":"0","STRATA_STANDIN_BALANCE":"0","STRATA_SUBFIT_APPLY":"off","STRATA_PCIE_BALANCE":"0","STRATA_ONLINE_TUNE":"0","STRATA_LAYER_LIVE":"0","STRATA_TAIL_WEIGHT":"0","STRATA_LEARN_PROFILE":"0","STRATA_OWN_SAVE":"0"}'
+
+# ---------------------------------------------------------------- GPU part (the 8095 lock)
+take_lock
+stop_server
+learned_begin
 
 # ---------------------------------------------------------------- (i) raw scores
 stamp "(i) raw scores"
@@ -99,7 +124,6 @@ json.dump(c, sys.stdout, indent=1)
 PY
 check35_file "$OUT/quant/qwen4_gate_cfg.json" quant-derived || { stamp "REFUSED: the quant config names a live path"; exit 1; }
 stamp "derived quant config: $OUT/quant/qwen4_gate_cfg.json"
-
 run_q() {   # run_q NAME [--env K=V]: one quant_quality run (its own engine, the cache cleared first)
   local name=$1; shift
   clear_dir "$OUT/cache_quant"
@@ -115,11 +139,6 @@ run_q unset2
 run_q spec_a --env "STRATA_QDH_ROW=$SP/spec_a_fixed_w0.spec"
 run_q spec_c --env "STRATA_QDH_ROW=$SP/spec_c_router_w1.spec"
 run_q spec_f --env "STRATA_QDH_ROW=$SP/spec_f_fixed_w01.spec"
-offline_py quant_compare /usr/bin/python3 "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
-  "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" "$OUT/quant/spec_f.tsv" --segments --json "$OUT/quant/compare.json"
-# bit identity: unset2 and spec_a against unset1 (the file's own report: $OUT/quant/bitcheck.json)
-offline_py quant_bitcheck /usr/bin/python3 "$STAGE/tools/qdh/gate/tsv_bitcheck.py" "$OUT/quant/bitcheck.json" \
-  "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" "$OUT/quant/unset1.tsv" "$OUT/quant/spec_a.tsv"
 
 # ---------------------------------------------------------------- ask: one request, 32 tokens (prompt and decode paths)
 ask() {   # ask OUTFILE: the fixed prompt, 32 new tokens, greedy, on 8095
@@ -132,8 +151,7 @@ PY
     -H "Authorization: Bearer $KEY" --data-binary @"$1.req.json" > "$1"
   stamp "answer: $(head -c 240 "$1" | tr '\n' ' ')"
 }
-
-# ---------------------------------------------------------------- (ii) reference, weight 1
+# ---------------------------------------------------------------- (ii) reference, weight 1 (dumps; checked after gpu_done)
 for arm in b c; do
   case $arm in b) SPEC=spec_b_fixed_w1.spec ;; c) SPEC=spec_c_router_w1.spec ;; esac
   stamp "(ii) reference arm $arm ($SPEC)"
@@ -142,33 +160,12 @@ for arm in b c; do
   if [ "$READY_OK" = 1 ]; then
     ask "$OUT/ref/answer_$arm.json"
     switch_check "ref_$arm"
-    stop_server
-    offline_py check_prompt_$arm "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_$arm" --spec "$SP/$SPEC"
-    offline_py check_decode_$arm "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_$arm.decode" --spec "$SP/$SPEC"
-  else
-    stop_server
   fi
+  stop_server
 done
 
-# ---------------------------------------------------------------- (iii) small weight: answers and speed
+# ---------------------------------------------------------------- (iii) small weight: answers (speed after gpu_done)
 stamp "(iii) spec (d) and spec (f) on the server, research_run on the slice"
-: "${IDS:?IDS (16 panel ids, comma list) is required for (iii)}"
-python3 -I - "$IDS" "$STAGE/data/qdh_panel/panel.jsonl" "$OUT/small/slice.jsonl" <<'PY'
-import json, sys
-want = [s for s in sys.argv[1].split(",") if s]
-rows = {}
-for line in open(sys.argv[2], encoding="utf-8"):
-    if line.strip():
-        r = json.loads(line)
-        rows[r["id"]] = r
-missing = [i for i in want if i not in rows]
-if missing:
-    raise SystemExit("ids not in the panel: %s" % missing)
-with open(sys.argv[3], "w", encoding="utf-8") as f:
-    for i in want:
-        f.write(json.dumps(rows[i]) + "\n")
-print("slice:", len(want), "items")
-PY
 for arm in d f; do
   case $arm in d) SPEC=spec_d_router_w01.spec ;; f) SPEC=spec_f_fixed_w01.spec ;; esac
   envjson STRATA_LEARN_PROFILE=0 STRATA_QDH_ROW="$SP/$SPEC" > "$T/q4_extra_env.json"
@@ -181,10 +178,9 @@ for arm in d f; do
     switch_check "small_$arm"
   fi
   stop_server
-  [ -f "$OUT/small/results_$arm.json" ] && python3 -I "$STAGE/tools/qdh/gate/speed_summary.py" "$OUT/small/results_$arm.json"
 done
 
-# ---------------------------------------------------------------- (iv) exchanged roles: QFN as host
+# ---------------------------------------------------------------- (iv) exchanged roles: QFN as host (dumps; checked after gpu_done)
 stamp "(iv) exchanged roles: QFN host, 35B donor"
 for w in 0 1; do
   if [ "$w" = 0 ]; then
@@ -200,8 +196,27 @@ for w in 0 1; do
   fi
   stop_server
 done
+
+gpu_done        # serving restored, the lock released: the analysis below runs beside the server
+
+# ---------------------------------------------------------------- offline analysis (no lock)
+offline_py quant_compare /usr/bin/python3 "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
+  "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" "$OUT/quant/spec_f.tsv" --segments --json "$OUT/quant/compare.json"
+# bit identity: unset2 and spec_a against unset1 (the file's own report: $OUT/quant/bitcheck.json)
+offline_py quant_bitcheck /usr/bin/python3 "$STAGE/tools/qdh/gate/tsv_bitcheck.py" "$OUT/quant/bitcheck.json" \
+  "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" "$OUT/quant/unset1.tsv" "$OUT/quant/spec_a.tsv"
+
+# row_ref checks of the dumps (prompt path and decode path)
+offline_py check_prompt_b "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_b" --spec "$SP/spec_b_fixed_w1.spec"
+offline_py check_decode_b "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_b.decode" --spec "$SP/spec_b_fixed_w1.spec"
+offline_py check_prompt_c "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_c" --spec "$SP/spec_c_router_w1.spec"
+offline_py check_decode_c "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/ref/dump_c.decode" --spec "$SP/spec_c_router_w1.spec"
 offline_py check_prompt_exch "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/exch/dump_w1" --spec "$SP/spec_e1_exch_router_w1.spec"
 offline_py check_decode_exch "$PY" -I "$STAGE/tools/qdh/row_ref.py" check --dump "$OUT/exch/dump_w1.decode" --spec "$SP/spec_e1_exch_router_w1.spec"
 
-# ---------------------------------------------------------------- restore: finish (trap)
+# speed of the small-weight answers
+for arm in d f; do
+  [ -f "$OUT/small/results_$arm.json" ] && python3 -I "$STAGE/tools/qdh/gate/speed_summary.py" "$OUT/small/results_$arm.json"
+done
+
 stamp "row gate done"

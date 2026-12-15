@@ -6,29 +6,38 @@
 #   Phase R  replay-build (target 100000 tokens, only the prompts BOTH models answered - record_pair.py takes that
 #            intersection), then the replay through QFN and through the 35B, each with the router trace (prefill, every
 #            row) and the learners off exactly as qdh_rec.sh sets them.  Prompt caches cleared before each.
-#   Offline, 8095 STOPPED (memory check per job, offline_py): align.py pairs; align.py decode-vs-prompt (q4_gen vs
-#            q4_replay); the fit (align.py --chunk 2048 --factor-rank 256 --top 8); expert_probe.py return-map on the best
-#            2 pairs (--n 4); expert_probe.py --span on the best pair with --stride 4.
-#   Then serving is restored (finish).
+#   Then gpu_done (serving restored, lock released).  Offline, WITHOUT the lock, beside the running server, one job at a
+#            time (offline_py): align.py pairs; align.py decode-vs-prompt (q4_gen vs q4_replay); the fit (align.py --chunk 2048
+#            --factor-rank 256 --top 8); expert_probe.py return-map on the best 2 pairs (--n 4); expert_probe.py --span on the
+#            best pair with --stride 4.
 #
-# RECORD_STAGES (env): all (default) runs G, R and the offline steps, output in gate/record/.
-#   offline: G and R are skipped (their recordings exist in gate/record/); only O1-O5 run, with 8095 stopped, reading the
-#            recordings from gate/record/ (q4_gen.rtr2, q4_replay.rtr2, qfn_replay.rtr2) and writing to gate/record_offline/.
-#            Serving is still restored at the end (finish), as in every gate script.
+# RECORD_STAGES (env): all (default) runs G and R under the lock, then the offline steps.  Output in gate/record/.
+#   offline: G and R are skipped (their recordings exist in gate/record/).  NO lock is taken and the server is not stopped
+#            or restored at all; the offline steps read the recordings in gate/record/ and write to gate/record_offline/.
+# RECORD_STEPS (env, comma list of pairs,dvp,fit,return_map,span; default all): which offline steps run (a re-run can do
+#            only the missing ones).  return_map and span need a fit report: FIT_DIR (env, default the step's own fit dir,
+#            $OUT/fit) names an existing fit folder; when fit is not in RECORD_STEPS its report.json is read from there.
+#            fit refuses to write over an existing report in FIT_DIR.
+#            Known complete fit: /mnt/nvme/strata-data/qdh/gate/record_offline/fit (RECORD_STEPS=return_map,span).
 #
 # Roles: host = 35B (a: H 2048, 256 experts), donor = QFN (b: H 2560, 512 experts). Files: common.sh.
 # LEARNED STATE (15 Dec): the test engine starts (G1, G2, R2, R3) use the copies made by learned_begin (common.sh); each
 # start's config is checked for live paths; the live folders are hashed before and after (the verdict line).
-# Downtime on 8095 (all): from the first start to the restore: five engine starts (35B gen, QFN gen, QFN replay, 35B replay,
-# plus the restore), the generations (the 35B gen is the long part: up to 60 x 3000 tokens), and the offline steps (8095
-# stopped). Expected: hours, mostly the 35B generation.
+# Downtime on 8095 (all): from the first start of phase G to gpu_done: four engine starts (35B gen, QFN gen, QFN replay, 35B
+# replay) plus the restore, the generations (the 35B gen is the long part: up to 60 x 3000 tokens), and the replay-build (a CPU
+# job run between G and R, with the server stopped).  The offline steps run after gpu_done, with the server serving.
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
 MODE=${RECORD_STAGES:-all}
 case "$MODE" in all|offline) ;; *) echo "RECORD_STAGES must be all or offline (got '$MODE')"; exit 1 ;; esac
-take_lock
+STEPS=${RECORD_STEPS:-pairs,dvp,fit,return_map,span}
+for st in $(echo "$STEPS" | tr ',' ' '); do
+  case "$st" in pairs|dvp|fit|return_map|span) ;; *) echo "RECORD_STEPS: unknown step '$st'"; exit 1 ;; esac
+done
+want() { case ",$STEPS," in *,$1,*) return 0 ;; esac; return 1; }
 if [ "$MODE" = offline ]; then setup_out record_offline; else setup_out record; fi
 trap finish EXIT
+if [ "$MODE" = all ]; then take_lock; fi     # the lock: phases G and R only (offline mode takes no lock)
 
 RP=$STAGE/tools/qdh/record_pair.py
 AL=$STAGE/tools/qdh/align.py
@@ -48,12 +57,14 @@ else
 fi
 GA="$HOST_GGUF_DIR/*.gguf"
 GB="$DONOR_GGUF_DIR/*.gguf"
+FITDIR=${FIT_DIR:-$OUT/fit}        # the fit folder (report.json); return_map and span read it
 
 cleanup_extra() { :; }
+
+if [ "$MODE" = all ]; then
 stop_server
 learned_begin
 
-if [ "$MODE" = all ]; then
 # ---------------------------------------------------------------- Phase G
 stamp "G1: gen on the 35B (serving binary, default config, trace on)"
 envjson STRATA_LEARN_PROFILE=0 STRATA_ROUTER_TRACE_PREFILL=1 STRATA_ROUTER_TRACE_PREFILL_EVERY=1 \
@@ -119,43 +130,61 @@ if [ "$READY_OK" = 1 ]; then
   stamp "replay q4 exit $?"
 fi
 stop_server
-else
-  stamp "offline: G and R skipped; recordings from $REC"
+fi
+
+gpu_done        # serving restored, the lock released: everything below is offline, beside the running server
+
+# ---------------------------------------------------------------- offline steps (no lock, no server change)
+if [ "$MODE" = offline ]; then
   for f in "$GEN_RTR" "$A_RTR" "$B_RTR"; do
     [ -s "$f" ] || { stamp "no recording at $f: nothing to fit"; exit 1; }
   done
   stamp "recordings: $(ls -la "$GEN_RTR" "$A_RTR" "$B_RTR" | awk '{print $5, $9}' | tr '\n' ' ')"
 fi
+stamp "offline steps: $STEPS (fit folder $FITDIR)"
 
-# ---------------------------------------------------------------- offline, 8095 stopped
-stamp "O1: align pairs"
-offline_py align_pairs "$VENV_PY" "$AL" pairs --a "$A_RTR" --b "$B_RTR" --a-gguf "$GA" --b-gguf "$GB" --out "$OUT/pairs.json"
-
-stamp "O2: decode vs prompt (35B gen decode rows against its replay rows)"
-offline_py decode_vs_prompt "$VENV_PY" "$AL" decode-vs-prompt --trace "$GEN_RTR" --replay "$A_RTR" \
-  --gguf "$GA" --out "$OUT/decode_vs_prompt.json"
-
-stamp "O3: fit (--chunk 2048 --factor-rank 256 --top 8)"
-# the prompt-group split sidecar: replay-build writes replay.kinds.jsonl beside replay.jsonl (in "all" mode that is
-# $OUT = $REC; in offline mode it is the recording dir $REC, the same file)
-KINDS_ARG=()
-if [ -s "$REC/replay.kinds.jsonl" ]; then
-  KINDS_ARG=(--kinds "$REC/replay.kinds.jsonl")
-  stamp "O3: kinds sidecar $REC/replay.kinds.jsonl"
-else
-  stamp "O3: no kinds sidecar at $REC/replay.kinds.jsonl: fit runs without the prompt-group split (align.py warns)"
+if want pairs; then
+  stamp "O1: align pairs"
+  offline_py align_pairs "$VENV_PY" "$AL" pairs --a "$A_RTR" --b "$B_RTR" --a-gguf "$GA" --b-gguf "$GB" --out "$OUT/pairs.json"
 fi
-offline_py fit "$VENV_PY" "$AL" --a "$A_RTR" --b "$B_RTR" --out "$OUT/fit" --chunk 2048 --factor-rank 256 --top 8 "${KINDS_ARG[@]}"
 
-if [ -f "$OUT/fit/report.json" ]; then
-  stamp "O4: expert_probe return-map on the best 2 pairs (--n 4)"
-  offline_py return_map /usr/bin/python3 "$EP" return-map --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
+if want dvp; then
+  stamp "O2: decode vs prompt (35B gen decode rows against its replay rows)"
+  offline_py decode_vs_prompt "$VENV_PY" "$AL" decode-vs-prompt --trace "$GEN_RTR" --replay "$A_RTR" \
+    --gguf "$GA" --out "$OUT/decode_vs_prompt.json"
+fi
+
+if want fit; then
+  if [ -e "$FITDIR/report.json" ]; then
+    stamp "O3 refused: $FITDIR/report.json exists (the fit is not re-run over it; drop fit from RECORD_STEPS or unset FIT_DIR)"
+    exit 1
+  fi
+  stamp "O3: fit (--chunk 2048 --factor-rank 256 --top 8) -> $FITDIR"
+  # the prompt-group split sidecar: replay-build writes replay.kinds.jsonl beside replay.jsonl (in "all" mode that is
+  # $OUT = $REC; in offline mode it is the recording dir $REC, the same file)
+  KINDS_ARG=()
+  if [ -s "$REC/replay.kinds.jsonl" ]; then
+    KINDS_ARG=(--kinds "$REC/replay.kinds.jsonl")
+    stamp "O3: kinds sidecar $REC/replay.kinds.jsonl"
+  else
+    stamp "O3: no kinds sidecar at $REC/replay.kinds.jsonl: fit runs without the prompt-group split (align.py warns)"
+  fi
+  offline_py fit "$VENV_PY" "$AL" --a "$A_RTR" --b "$B_RTR" --out "$FITDIR" --chunk 2048 --factor-rank 256 --top 8 "${KINDS_ARG[@]}"
+fi
+
+if want return_map || want span; then
+  [ -f "$FITDIR/report.json" ] || { stamp "return_map/span need $FITDIR/report.json (run fit, or set FIT_DIR)"; exit 1; }
+fi
+
+if want return_map; then
+  stamp "O4: expert_probe return-map on the best 2 pairs (--n 4), fit report $FITDIR/report.json"
+  offline_py return_map /usr/bin/python3 "$EP" return-map --report "$FITDIR/report.json" --a-rtr2 "$A_RTR" \
     --a-gguf "$GA" --b-rtr2 "$B_RTR" --b-gguf "$GB" --pairs 2 --n 4 --out "$OUT/return_map"
-
-  stamp "O5: expert_probe --span on the best pair (--stride 4)"
-  offline_py span /usr/bin/python3 "$EP" --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
-    --a-gguf "$GA" --b-rtr2 "$B_RTR" --b-gguf "$GB" --pairs 1 --span --stride 4 --out "$OUT/span"
-else
-  stamp "O4/O5 skipped: no fit report"
 fi
-stamp "record done (mode $MODE)"
+
+if want span; then
+  stamp "O5: expert_probe --span on the best pair (--stride 4)"
+  offline_py span /usr/bin/python3 "$EP" --report "$FITDIR/report.json" --a-rtr2 "$A_RTR" \
+    --a-gguf "$GA" --b-rtr2 "$B_RTR" --b-gguf "$GB" --pairs 1 --span --stride 4 --out "$OUT/span"
+fi
+stamp "record done (mode $MODE, steps $STEPS)"

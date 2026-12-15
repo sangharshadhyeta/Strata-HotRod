@@ -58,4 +58,5 @@ if [ "$rc" = 0 ] && [ -x "$B/strata" ] && [ -n "$SUBFIT" ]; then
 else
   stamp "NOT COPIED: build exit $rc, subfit_fit found: '${SUBFIT:-none}'"
 fi
+gpu_done                      # the checkout is put back and serving restored, lock released
 stamp "build_stage done"

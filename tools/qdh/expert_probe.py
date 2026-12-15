@@ -188,37 +188,36 @@ def probe_pair(pair: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, codes
     for k in Ym:
         Ym[k].flush()
     te = np.flatnonzero(codes == align.TE)
-    H_te = np.asarray(Hm[te]).astype(np.float64)
     res["checks"] = {"host_picks_are_router_topk": checks["host"] / N, "donor_picks_are_router_topk": checks["donor"] / N}
-    acc = MetricAcc()
-    acc.add(H_te, np.asarray(Dm[te]))
-    res["host_drop_weakest_pick"] = acc.value()
-    acc = MetricAcc()
-    acc.add(H_te, np.broadcast_to(bwd_out, H_te.shape))
-    res["bwd_zero_map"] = acc.value()
-    # the bwd map applied to every test row, per (input, n); the span measurement on the same blocks
+
+    def back_rows(Y, rows):
+        """the bwd map of the donor outputs of `rows` (row by row; float32, as the stored back-mapped rows were)"""
+        return ((np.asarray(Y[rows]).astype(np.float64) - bwd_in) @ bwd_W + bwd_out).astype(np.float32)
+
+    # the held-out metrics in blocks of `chunk` test rows: the test set is never held whole (anonymous memory is one block)
+    acc_drop, acc_zero = MetricAcc(), MetricAcc()
     accs = {k: MetricAcc() for k in Ym}
-    backs_te = {}
-    span_acc, span_rng = {}, np.random.default_rng(a * 1000 + b)
+    for i in range(0, len(te), chunk):
+        rows = te[i:i + chunk]
+        Hc = np.asarray(Hm[rows]).astype(np.float64)
+        acc_drop.add(Hc, np.asarray(Dm[rows]))
+        acc_zero.add(Hc, np.broadcast_to(bwd_out, Hc.shape))
+        for k in Ym:
+            accs[k].add(Hc, back_rows(Ym[k], rows))
+    res["host_drop_weakest_pick"] = acc_drop.value()
+    res["bwd_zero_map"] = acc_zero.value()
     for name in ("mapped", "real"):
         for n in ntop:
-            Y = Ym[(name, n)]
-            back_all = np.zeros((len(te), ha), np.float32)
-            for i in range(0, len(te), chunk):
-                rows = te[i:i + chunk]
-                back = (np.asarray(Y[rows]).astype(np.float64) - bwd_in) @ bwd_W + bwd_out
-                back_all[i:i + chunk] = back.astype(np.float32)
-            accs[(name, n)].add(H_te, back_all)
             res.setdefault("n%d" % n, {})[name] = {"bwd_map": accs[(name, n)].value(),
                                                   "distinct_experts": len(distinct[(name, n)])}
-            if span and name == "mapped":
-                backs_te["donor_top%d_mapped" % n] = back_all
     if span:
         sp_spans = tuple(sorted(s_ for s_ in spans if s_ + 1 <= WrA.shape[0]))
+        span_acc, span_rng = {}, np.random.default_rng(a * 1000 + b)
         for i in range(0, len(te), SPAN_BLOCK):
             rows = te[i:i + SPAN_BLOCK]
             xc = align.bf16_to_f32(align.gather(recA, a, idxA[a][rows], "x"))
-            span_block(deqA, a, WrA, xc, {k: v[i:i + SPAN_BLOCK] for k, v in backs_te.items()}, span_acc, span_rng, sp_spans, biasA)
+            backs = {"donor_top%d_mapped" % n: back_rows(Ym[("mapped", n)], rows) for n in ntop}
+            span_block(deqA, a, WrA, xc, backs, span_acc, span_rng, sp_spans, biasA)
         res["span"] = span_finish(span_acc, len(te))
         print("  L%02d<-L%02d span share outside host experts (mean over tokens): %s" % (
             a, b, ", ".join("%s %.3f" % (k, v["mean"]) for k, v in list(res["span"].items())[:4])), flush=True)
@@ -381,15 +380,19 @@ def fit_return_maps(rep: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, c
             Bm[s + sel] = ((yq.astype(np.float64) - bin_) @ Wb + bout).astype(np.float32)
         Bm.flush()
         te_idx = np.flatnonzero(codes == align.TE)
-        H_te = np.asarray(Hm[te_idx]).astype(np.float64)
-        B_te = np.asarray(Bm[te_idx]).astype(np.float64)
-        e2e = metrics_rows(H_te, B_te)
-        e2e["null_zero"] = metrics_rows(H_te, np.zeros_like(H_te))
-        e2e["null_mean"] = metrics_rows(H_te, np.broadcast_to(bout, H_te.shape))
-        perm = np.random.default_rng(a * 1000 + b).permutation(len(te_idx))
-        e2e["null_shuffled"] = metrics_rows(H_te[perm], B_te)
+        T = len(te_idx)
+        # the held-out metrics in blocks of `chunk` rows: the test set is never held whole (same values as metrics_rows)
+        def hrows(s, e):
+            return np.asarray(Hm[te_idx[s:e]]).astype(np.float64)
+        def brows(s, e):
+            return np.asarray(Bm[te_idx[s:e]]).astype(np.float64)
+        e2e = rows_metrics(hrows, brows, T, chunk)
+        e2e["null_zero"] = rows_metrics(hrows, lambda s, e: np.zeros((e - s, ha)), T, chunk)
+        e2e["null_mean"] = rows_metrics(hrows, lambda s, e: np.broadcast_to(bout, (e - s, ha)), T, chunk)
+        perm = np.random.default_rng(a * 1000 + b).permutation(T)
+        e2e["null_shuffled"] = rows_metrics(lambda s, e: np.asarray(Hm[te_idx[perm[s:e]]]).astype(np.float64), brows, T, chunk)
         fit_out = {k: fit["fwd"][k] for k in ("rank", "lambda", "val_r2", "test_r2", "test_cos", "test_rel_err", "null_test_r2")}
-        results.append({"a_layer": a, "b_layer": b, "n": n, "rows_test": int(len(te_idx)), "fit": fit_out, "end_to_end": e2e,
+        results.append({"a_layer": a, "b_layer": b, "n": n, "rows_test": int(T), "fit": fit_out, "end_to_end": e2e,
                         "files": rd})
         print("  L%02d<-L%02d n=%d fit y->h (held out): rank %d R2 %.3f cos %.3f relerr %.3f (train-mean null R2 %.3f)" % (
             a, b, n, fit_out["rank"], fit_out["test_r2"], fit_out["test_cos"], fit_out["test_rel_err"], fit_out["null_test_r2"]),
@@ -420,6 +423,32 @@ def codes_from_report(rep: dict, keyA: np.ndarray) -> np.ndarray:
         info.get("method", "order (report predates the split method)"),
         ", stratified by kind" if info.get("stratified_by") else "", int((codes < 0).sum()), len(codes)), flush=True)
     return codes
+
+
+def rows_metrics(hrows, prows, count: int, chunk: int) -> dict:
+    """metrics_rows over blocks (anonymous memory is one block, not the test set): hrows(s, e) and prows(s, e) give the target and
+    the prediction rows [s, e) as float64.  Two passes (the target mean, then the sums); the same values as metrics_rows."""
+    if count == 0:
+        return {"r2": float("nan"), "cos": float("nan"), "rel_err": float("nan")}
+    step = max(1, int(chunk))
+    total = None
+    for s in range(0, count, step):
+        part = hrows(s, min(s + step, count)).sum(0)
+        total = part if total is None else total + part
+    mu = total / count
+    sse = sst = sumsq = cos = 0.0
+    for s in range(0, count, step):
+        e = min(s + step, count)
+        H = hrows(s, e)
+        P = np.asarray(prows(s, e), np.float64)
+        sse += float(((H - P) ** 2).sum())
+        sst += float(((H - mu) ** 2).sum())
+        sumsq += float((H ** 2).sum())
+        num = (H * P).sum(1)
+        den = np.linalg.norm(H, axis=1) * np.linalg.norm(P, axis=1) + 1e-12
+        cos += float((num / den).sum())
+    return {"r2": 1.0 - sse / sst if sst > 0 else float("nan"), "cos": cos / count,
+            "rel_err": float(np.sqrt(sse / max(sumsq, 1e-300)))}
 
 
 def return_map(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, pairs: list, n: int, rank: int, out: str,

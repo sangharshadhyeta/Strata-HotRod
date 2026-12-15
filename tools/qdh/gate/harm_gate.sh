@@ -35,22 +35,24 @@ grep -q 'harm pass: positions' "$BIN_STAGE/build-cuda/strata" || {
 grep -q '_harm_idle_loop' "$STAGE/serve/server.py" || { echo "REFUSED: $STAGE/serve/server.py has no _harm_idle_loop"; exit 1; }
 /usr/bin/python3 -I "$HREQ" selftest > /dev/null || { echo "REFUSED: harm_req.py selftest failed"; exit 1; }
 
-take_lock
 setup_out harm_gate
 trap finish EXIT
-cleanup_extra() { unset Q4_SERVE; }     # finish: the stage tree is not used for the serving restore
+cleanup_extra() { unset Q4_SERVE; }     # gpu_done: the stage tree is not used for the serving restore
 
+# the fixed requests (CPU, before the lock): C (3-6K tokens of repo notes, greedy, 300 tokens) and F (greedy, 200 tokens), F
+# built per arm from that arm's own C reply
 mkdir -p "$OUT/req" "$OUT/answers"
-stop_server
-learned_begin
-
-# the fixed requests: C (3-6K tokens of repo notes, greedy, 300 tokens) and F (greedy, 200 tokens), F built per arm from that
-# arm's own C reply
 SRC=$(ls "$STAGE"/docs/qdh-proposals/*.md | sort)
-/usr/bin/python3 -I "$HREQ" build-c "$OUT/req/C.json" --chars 16000 --sources $SRC | tee -a "$OUT/req/build.txt"
+offline_py build_c /usr/bin/python3 -I "$HREQ" build-c "$OUT/req/C.json" --chars 16000 --sources $SRC \
+  || { stamp "REFUSED: build-c did not run (no lock taken)"; exit 1; }
 cat > "$OUT/req/F_question.txt" <<'Q'
 Without repeating the notes, say in two sentences what the idle harm pass measures, and what a flip would mean for the router.
 Q
+
+# ---------------------------------------------------------------- GPU part (the 8095 lock)
+take_lock
+stop_server
+learned_begin
 # C's request file name is recorded in every C.json (send writes req_path), which "next" reads
 
 # run_arm NAME MODE: one fresh server start (start35 clears the 35B prompt cache), then the arm's requests
@@ -108,6 +110,8 @@ run_arm N3 N
 run_arm H3 H
 run_arm R1 R
 
-# the summary (offline, memory rule: offline_py)
+gpu_done        # serving restored, lock released: the summary is offline, beside the running server
+
+# the summary (offline, no lock, offline_py)
 offline_py harm_summary /usr/bin/python3 -I "$HREQ" summary "$OUT"
 stamp "harm gate done: $OUT/summary.txt"

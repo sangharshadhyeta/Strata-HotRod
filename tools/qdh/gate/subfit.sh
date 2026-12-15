@@ -8,9 +8,9 @@
 #                     MAXTOK, temperature 0 via research_run, the API key), then the server stopped.
 #   arm donor  (QFN): the same switches and the same prompts (startqfn "" make_qfn_full_cfg.py, the copy of QFN's folder,
 #                     $OUT/learned_donor).
-#   offline    (8095 stopped, offline_py): subfit_fit --dump 5, then subfit_fit --samples --gguf --pack --profile
+#   offline    (after gpu_done, no lock, beside the server; offline_py): subfit_fit --dump 5, then subfit_fit --samples --gguf --pack --profile
 #              --max-samples 2000, for each model (no GPU; it runs on the CPU).
-#   then serving is restored (finish).  Output: $QDH/gate/subfit/ (log.txt, requests, samples/).
+#   then gpu_done (serving restored, lock released), then the offline fits.  Output: $QDH/gate/subfit/ (log.txt, requests, samples/).
 #
 # LEARNED STATE (15 Dec): the engine writes its sample file, subfit-samples-<model fingerprint>.bin, into the folder of the
 # expert profile it runs with (standin_tune_path, generate.cpp).  Both arms run with that folder's COPY (common.sh:
@@ -108,13 +108,13 @@ subfit_lines() {   # subfit_lines ARM: the engine's subfit lines since the start
 [ -f "$HOST_PACK/experts.bin" ] || echo "note: $HOST_PACK has no experts.bin (native shards read in place)"
 [ -f "$DONOR_PACK/experts.bin" ] || echo "note: $DONOR_PACK has NO experts.bin (native shards named in native_experts.txt): the donor fit may fail to open it"
 
-take_lock
 setup_out subfit
 trap finish EXIT
+panel_slice                      # offline (CPU): the slice is written before the lock
 
+take_lock                        # the lock: the sample arms only (GPU part)
 stop_server
 learned_begin
-panel_slice
 
 # ---------------------------------------------------------------- arm host (35B)
 stamp "arm host (35B): serving binary, the copy of the learned folder, sample switches on: ${SUB_ENV[*]}"
@@ -139,8 +139,9 @@ if [ "$READY_OK" = 1 ]; then
 fi
 stop_server
 collect_samples donor "$OUT/learned_donor"
+gpu_done                         # serving restored, lock released: the fits run beside the server
 
-# ---------------------------------------------------------------- offline, 8095 stopped
+# ---------------------------------------------------------------- offline (no lock)
 for arm in host donor; do
   if [ "$arm" = host ]; then
     GG=$(ls "$HOST_GGDIR"/*-00001-of-*.gguf 2>/dev/null | head -1); PK=$HOST_PACK; PR=$HOST_PROFILE
@@ -153,4 +154,4 @@ for arm in host donor; do
   offline_py fit_$arm "$BIN_SUBFIT" --samples "$S" --gguf "$GG" --pack "$PK" --profile "$PR" --max-samples 2000
 done
 stamp "subfit gate done"
-# restore: finish (trap): serving is restored, then the live learned state is checked (learned_end)
+# finish (trap): gpu_done has already restored serving; DONE is written

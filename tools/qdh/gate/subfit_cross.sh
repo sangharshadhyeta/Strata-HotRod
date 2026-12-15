@@ -1,12 +1,12 @@
 #!/bin/bash
 # QDH gate, subfit cross-check: tools/subfit_fit on the samples that subfit.sh wrote, with --crosscheck (the record's x, y_s
 # and y_e recomputed from the native shards) and with --native (the native shard opened in place, no experts.bin needed).
-# Offline only: 8095 is stopped for the whole run and restored at the end (finish, the EXIT trap).  No GPU, no engine.
-# LEARNED STATE (15 Dec): no engine starts here; subfit_fit only reads the live profile folder.  learned_begin hashes the
-# live learned folders before the run and learned_end (the verdict line) after it.
+# Offline only (CPU): NO 8095 lock, the server is never stopped or restored.  No GPU, no engine.
+# LEARNED STATE (15 Dec): no engine starts here and nothing is copied; subfit_fit only reads the live profile folder.  The live
+# learned paths are hashed (read only) before the run and after it; a change is reported in the log (the verdict line).
 #
 #   step 0  run-time check: subfit_fit with no arguments; its usage text must name --crosscheck and --native, else the
-#           binary is not rebuilt and the script exits (the trap restores serving).
+#           binary is not rebuilt and the script exits (no server was touched).
 #   step 1  host (35B):  samples/host.bin, --crosscheck, --max-samples 4000
 #   step 2  donor (QFN): samples/donor.bin, --crosscheck, --max-samples 4000, then the same without --crosscheck, 2000
 #   step 3  host (35B):  samples/host.bin, without --crosscheck, --max-samples 2000
@@ -37,13 +37,16 @@ first_shard() {   # first_shard DIR: the first shard of a split GGUF (the one wi
   ls "$1"/*-00001-of-*.gguf 2>/dev/null | head -1
 }
 
-# ---------------------------------------------------------------- lock, output, serving (the trap restores serving on any exit)
-take_lock
+# ---------------------------------------------------------------- output, read-only learned check (no lock, no server change)
+cleanup_extra() {   # run by finish (gpu_done): the read-only verdict on the live learned paths
+  live_hashes "$OUT/live_hashes_end.txt"
+  local d
+  d=$(python3 -I "$GATE/learned_guard.py" diff "$OUT/live_hashes_begin.txt" "$OUT/live_hashes_end.txt")
+  if [ "$d" = UNCHANGED ]; then stamp "LIVE LEARNED UNCHANGED (read-only run)"; else stamp "LIVE LEARNED CHANGED: $(echo "$d" | tr '\n' ' ')"; fi
+}
 setup_out subfit_cross
 trap finish EXIT
-
-stop_server
-learned_begin
+live_hashes "$OUT/live_hashes_begin.txt"
 
 # ---------------------------------------------------------------- step 0: the binary must be rebuilt (--crosscheck, --native)
 [ -x "$BIN_SUBFIT" ] || { stamp "binary not rebuilt: no executable $BIN_SUBFIT"; exit 1; }
@@ -79,4 +82,4 @@ step host_fit "$BIN_SUBFIT" --samples "$HOST_SAMPLES" --gguf "$HOST_GG" --pack "
   --profile "$HOST_PROFILE" --max-samples 2000
 
 stamp "subfit cross-check done"
-# restore: finish (trap): serving is restored, then DONE is written
+# finish (trap): the read-only check runs (cleanup_extra); no server change; DONE is written

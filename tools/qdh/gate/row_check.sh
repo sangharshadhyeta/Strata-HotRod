@@ -1,8 +1,8 @@
 #!/bin/bash
 # QDH gate, row check: tools/qdh/row_ref.py check on the engine dumps that the last row gate run (row_gate.sh) wrote.
-# Offline only: 8095 is stopped for the whole run and restored at the end (finish, the EXIT trap).  No GPU, no engine start.
-# LEARNED STATE (15 Dec): no engine starts here; the spec's donor profile (if a spec names one) is only read.  learned_begin is
-# not needed (nothing is written to a learned folder), so it is not called; finish reports that the learned check did not run.
+# Offline only (CPU): NO 8095 lock, the server is never stopped or restored.  No GPU, no engine start.
+# LEARNED STATE (15 Dec): no engine starts here and no learned file is read or written by row_ref.py check (the specs' donor
+# profile, if a spec names one, is only read by the engine, not by this check), so no learned check is made.
 #
 #   ref/dump_b  (+ .decode)  with spec_b_fixed_w1.spec     (fixed, weight 1)
 #   ref/dump_c  (+ .decode)  with spec_c_router_w1.spec    (router, weight 1)
@@ -27,12 +27,9 @@ step() {   # step NAME DUMP SPEC: one offline check; its output to $OUT/NAME.txt
   return "$rc"
 }
 
-# ---------------------------------------------------------------- lock, output, serving (the trap restores serving on any exit)
-take_lock
+# ---------------------------------------------------------------- output (no lock, no server change)
 setup_out row_check
 trap finish EXIT
-
-stop_server
 
 # ---------------------------------------------------------------- inputs must exist
 for f in "$ROW_CHECK" "$ROW_GATE/ref/dump_b" "$ROW_GATE/ref/dump_b.decode" "$ROW_GATE/ref/dump_c" "$ROW_GATE/ref/dump_c.decode" \
@@ -51,4 +48,4 @@ step exch_prompt   "$ROW_GATE/exch/dump_w1"        "$SPECS/spec_e1_exch_router_w
 step exch_decode   "$ROW_GATE/exch/dump_w1.decode" "$SPECS/spec_e1_exch_router_w1.spec"
 
 stamp "row check done"
-# restore: finish (trap): serving is restored, then DONE is written
+# finish (trap): DONE is written; the server was not touched

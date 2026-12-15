@@ -8,7 +8,8 @@
 # Results: /mnt/nvme/strata-data/qdh/panel/results-<leg>.json (research_run --json). Output dir: gate/panel_legs/<leg>/.
 # LEARNED STATE (15 Dec): the test starts use copies of the live learned folders (learned_begin, common.sh); the live
 # folders are hashed before and after (live_hashes_*.txt, the verdict line at the end).
-# Restore serving at the end (finish). Downtime on 8095: one engine start (up to ~15 min for the 35B load) plus the
+# Lock: the GPU part only (start to the end of the research run); gpu_done restores serving and releases the lock.
+# Downtime on 8095: one engine start (up to ~15 min for the 35B load) plus the
 # panel run (144 items, up to 6000 tokens each: hours on the 35B, longer on QFN at ~20 tok/s).
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
@@ -51,4 +52,5 @@ if [ "$READY_OK" = 1 ]; then
 else
   stamp "leg $LEG not run: the server did not start"
 fi
+gpu_done                      # serving restored, lock released (no offline analysis in this script)
 stamp "panel leg $LEG done"
