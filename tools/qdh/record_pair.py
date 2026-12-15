@@ -9,8 +9,9 @@ Four subcommands, in the order the lead runs them.  Nothing here starts or stops
                 reasoning_content, one JSON line each.  Resumable: a prompt id already in --out is skipped.
   replay-build  build ONE replay file for both models: for each prompt, the conversation [user prompt, assistant reply]
                 of model A and then of model B (same order), then plain-text slices of repo files, until --target-tokens.
-  kinds         write the per-request kind sidecar (replay.kinds.jsonl: request, id, kind = model | repo) of a replay file; replay-build
-                writes it too.  align.py --kinds reads it.
+  kinds         write the per-request kind sidecar (replay.kinds.jsonl: request, id, kind = model | repo, group) of a replay file;
+                replay-build writes it too.  align.py --kinds reads it.  group = the prompt group: both models' replies to one
+                prompt share it (gen:<tag>:fNNN -> fNNN); a repo slice is its own group (its source).
   replay  (R)   send every conversation of the replay file, in file order, with max_tokens 1 (the router trace, with
                 STRATA_ROUTER_TRACE_PREFILL=1 and _EVERY=1 set by the lead, records every prompt token).
 
@@ -137,10 +138,21 @@ def kind_of(conv):
     raise ValueError("replay conversation %s has an unknown source %r" % (conv.get("id"), src))
 
 
+def group_of(conv):
+    """The prompt group of one replay conversation: the prompt id for a model reply (both models' replies to one prompt share it,
+    so a prompt is in one split whichever reply it is), the source itself for a repo slice (its own group)."""
+    src = conv["source"]
+    if src.startswith("gen:"):
+        return src.split(":")[-1]
+    if src.startswith("repo:"):
+        return src
+    raise ValueError("replay conversation %s has an unknown source %r" % (conv.get("id"), src))
+
+
 def kinds_rows(convs):
     """The per-request kind sidecar of a replay file: one line per conversation, in file order.  The engine numbers the requests of a
     replay 1, 2, ... in the order they are sent (the replay is sent in file order), so 'request' is the RTR2 request number."""
-    return [{"request": i + 1, "id": c["id"], "kind": kind_of(c)} for i, c in enumerate(convs)]
+    return [{"request": i + 1, "id": c["id"], "kind": kind_of(c), "group": group_of(c)} for i, c in enumerate(convs)]
 
 
 def kinds_path(replay_path):
@@ -388,6 +400,8 @@ def selftest(out_dir):
         ok &= [s_["request"] for s_ in side] == list(range(1, len(convs) + 1)) and [s_["id"] for s_ in side] == [c["id"] for c in convs]
         ok &= {s_["kind"] for s_ in side} == {"model", "repo"} and all(
             s_["kind"] == ("model" if c["source"].startswith("gen:") else "repo") for s_, c in zip(side, convs))
+        ok &= all(s_["group"] == group_of(c) for s_, c in zip(side, convs))           # the group field, from the source
+        ok &= side[0]["group"] == side[1]["group"] and side[0]["group"] != side[2]["group"]   # A and B replies to one prompt
         ns4 = argparse.Namespace(replay=rp, out=os.path.join(out_dir, "st_kinds_again.jsonl"))
         ok &= cmd_kinds(ns4) == 0 and read_jsonl(ns4.out) == side                     # the kinds subcommand, same file
         print("RECORD_PAIR SELFTEST: gen rows %d, replay conversations %d, replay requests %d" % (len(rows), len(convs), len(sent)))
