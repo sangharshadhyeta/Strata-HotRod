@@ -821,6 +821,13 @@ void expert_dispatch_set_counting(bool counts);
 void expert_dispatch_set_scores(const uint16_t* ids, const float* lg);
 /// STRATA_ROUTER_TRACE_SCORES=N (9..16) with STRATA_ROUTER_TRACE on: N when the side file <trace>.scores is open, else 0 (off, or ignored with a note).
 int router_trace_scores_n();
+/// STRATA_ATTNW_DECODE=M (8..64, stage 1, docs/DESIGN-router.md 16.7) with STRATA_ROUTER_TRACE on: M when the side file <trace>.attnwd (RAD1)
+/// is open, else 0 (off; a note when it is set without the trace).  Nothing is opened or written when it is 0.
+int64_t router_trace_attnw_decode_m();
+/// STRATA_ATTNW_DECODE: the head-mean window of the next pool call's rows (w: n_tok x M floats, pos: n_tok int32, both host-readable; the
+/// call's own layer and rows).  Verify sets them beside the router scores, for the layers it recorded, and clears them (null, 0) after the
+/// call.  The call writes one RAD1 record beside its RTR1 record when both are on.
+void expert_dispatch_set_attnw(const float* w, const int32_t* pos, int64_t n_tok);
 /// E14 (latent experts with a loop): the visit (the step's index in the window's plan; the layer without a loop) whose D rows the next
 /// pool call's latent CPU share waits for.  Verify sets it on its thread before each pool call, as the weights above.  The D stage's
 /// doorbell counts visits too, so the wait is "doorbell >= visit + 1".

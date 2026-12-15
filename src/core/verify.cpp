@@ -3,6 +3,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"   // STRATA_ATTNW_DECODE: qsa_decode_attn_window and its dump
 #include "strata/core/standin_pool.hpp"
 #include "strata/core/subfit_samples.hpp"
 #include "strata/core/subfit_shadow.hpp"
@@ -2538,7 +2539,7 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_, h_stopid_, h_stopp_,
-                     h_rs_ids_, h_rs_lg_};
+                     h_rs_ids_, h_rs_lg_, h_aw_, h_aw_pos_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
     h_stopid_ = nullptr;
@@ -3814,6 +3815,31 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: router scores allocation failed";
         return false;
     }
+    // STRATA_ATTNW_DECODE=M (stage 1, recording only; docs/DESIGN-router.md 16.7): nothing is allocated when it is off.  Refused with one line
+    // (the switch is then off) for KV streaming or a ring, the split attention, or a chunk variant the window does not cover.
+    aw_M_ = strata::core::router_trace_attnw_decode_m();
+    if (aw_M_ > 0) {
+        aw_shapes_ = shapes_of(g);
+        aw_layers_ = (int) g.n_layers;
+        const char* why = nullptr;
+        for (int64_t i = ss.qsa_ord0; i < ss.qsa_ord0 + ss.qsa_alloc; ++i)   // the allocated QSA states (global ordinals)
+            if (ss.qsa_states[i].kv_mode != 0) why = "KV streaming or a ring keeps the cells elsewhere (cell id == position is not guaranteed)";
+        const char* spl = std::getenv("STRATA_QSA_SPLIT_ATTN");
+        if (why == nullptr && spl != nullptr && std::atoi(spl) != 0) why = "STRATA_QSA_SPLIT_ATTN selects the split attention (not covered)";
+        if (why == nullptr)
+            why = strata::kernels::qsa_decode_attn_window_refusal(qsa_attn_pools(ss.qsa_states[(size_t) ss.qsa_primary()]), aw_shapes_, aw_M_);
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE=%lld: off: %s\n", (long long) aw_M_, why);
+            aw_M_ = 0;
+        } else {
+            aw_have_.assign((size_t) aw_layers_, 0);
+            if (!mapped((size_t) aw_layers_ * (size_t) max_t_ * (size_t) aw_M_ * 4, (void**) &h_aw_, (void**) &m_aw_) ||
+                !mapped((size_t) aw_layers_ * (size_t) max_t_ * 4, (void**) &h_aw_pos_, (void**) &m_aw_pos_)) {
+                err = "verify: decode window allocation failed";
+                return false;
+            }
+        }
+    }
     if (g_dbg_sums && !mapped((size_t) g.n_layers * 2 * max_t_ * 8, (void**) &h_dbg_, (void**) &m_dbg_)) {
         err = "verify: mapped debug sums allocation failed";
         return false;
@@ -4461,6 +4487,120 @@ bool Verifier::la_learn_after_launch(int T, std::string& err) {
         strata::kernels::la_learn_post_launch(cs_, hits_.d_res, T);
     } catch (const std::exception& e) { err = "verify look-ahead learner: " + std::string(e.what()); return false; }
     return true;
+}
+
+// ---- STRATA_ATTNW_DECODE (stage 1; docs/DESIGN-router.md 16.7): the decode window's recording.  Everything here runs only when aw_M_ > 0.
+namespace {
+// STRATA_ATTNW_DECODE_DUMP=<file> (debug, the stage-1 gate): AWD1 records, one per dumped row (see docs/DESIGN-router.md 16.7); the
+// window must be eager (not captured): a captured window skips the dump with one note.  Env: STRATA_ATTNW_DECODE_DUMP_LAYER (default:
+// the first recorded layer), STRATA_ATTNW_DECODE_DUMP_N (rows, default 4).
+struct AttnwDump {
+    FILE* f = nullptr;
+    bool init = false;
+    bool said = false;
+    int64_t left = 0;
+    int64_t layer = -1;
+    float* dev = nullptr;
+    size_t dev_floats = 0;
+};
+AttnwDump& attnw_dump() {
+    static AttnwDump d;
+    return d;
+}
+void attnw_dump_init(AttnwDump& d, int64_t M, const strata::kernels::QsaShapes& s) {
+    d.init = true;
+    const char* path = std::getenv("STRATA_ATTNW_DECODE_DUMP");
+    if (path == nullptr || *path == 0) return;
+    const char* lv = std::getenv("STRATA_ATTNW_DECODE_DUMP_LAYER");
+    const char* nv = std::getenv("STRATA_ATTNW_DECODE_DUMP_N");
+    d.layer = lv != nullptr ? (int64_t) std::atoll(lv) : -1;
+    d.left = nv != nullptr ? std::max<int64_t>(1, (int64_t) std::atoll(nv)) : 4;
+    d.f = std::fopen(path, "wb");
+    if (d.f == nullptr) {
+        std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE_DUMP: cannot open %s, off\n", path);
+        return;
+    }
+    const uint32_t magic = 0x31445741u;   // "AWD1"
+    const uint32_t hdr[5] = {(uint32_t) M, (uint32_t) s.n_head, (uint32_t) s.n_head_kv, (uint32_t) s.head_dim, 0xFFFFFFFFu};   // count: read to EOF
+    std::fwrite(&magic, 4, 1, d.f);
+    std::fwrite(hdr, 4, 5, d.f);
+    std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE_DUMP: %lld rows of layer %lld in %s\n", (long long) d.left, (long long) d.layer, path);
+}
+// one record: u32 layer | i32 pos | u32 width | i32 ids[width] | f32 q[n_head][256] | f32 k[width][n_kv][256] (the selection's K rows,
+// dequantised as the attention reads them, in ids order) | f32 w[M] (the kernel's output for the row)
+void attnw_dump_row(AttnwDump& d, const float* q_dev, const int32_t* sel_dev, const int32_t* step_dev, int64_t cap,
+                    const strata::kernels::QsaShapes& s, const strata::kernels::QsaAttnPools& p, const float* w_host, int64_t M,
+                    int64_t layer, cudaStream_t cs) {
+    const size_t NH = (size_t) s.n_head, HDn = (size_t) s.head_dim, NKV = (size_t) s.n_head_kv;
+    std::vector<int32_t> stp((size_t) kStepCount, 0);
+    cudaMemcpy(stp.data(), step_dev, stp.size() * 4, cudaMemcpyDeviceToHost);
+    const int32_t pos = stp[(size_t) kStepPos];
+    int64_t width = stp[(size_t) kStepWidth];
+    if (width > cap) width = cap;
+    if (width < 0) width = 0;
+    std::vector<int32_t> ids((size_t) width, 0);
+    if (width > 0) cudaMemcpy(ids.data(), sel_dev, (size_t) width * 4, cudaMemcpyDeviceToHost);
+    std::vector<float> q(NH * HDn);
+    cudaMemcpy(q.data(), q_dev, q.size() * 4, cudaMemcpyDeviceToHost);
+    const size_t need = (size_t) cap * NKV * HDn;
+    if (d.dev_floats < need) {
+        if (d.dev != nullptr) cudaFree(d.dev);
+        d.dev = nullptr;
+        if (cudaMalloc((void**) &d.dev, need * 4) != cudaSuccess) { d.dev = nullptr; d.dev_floats = 0; return; }
+        d.dev_floats = need;
+    }
+    strata::kernels::qsa_decode_attn_window_dump_k(p, sel_dev, step_dev, cap, s, d.dev, cs);
+    cudaStreamSynchronize(cs);
+    std::vector<float> kc((size_t) width * NKV * HDn);
+    if (width > 0) cudaMemcpy(kc.data(), d.dev, kc.size() * 4, cudaMemcpyDeviceToHost);
+    const uint32_t l32 = (uint32_t) layer, w32 = (uint32_t) width;
+    std::fwrite(&l32, 4, 1, d.f);
+    std::fwrite(&pos, 4, 1, d.f);
+    std::fwrite(&w32, 4, 1, d.f);
+    std::fwrite(ids.data(), 4, ids.size(), d.f);
+    std::fwrite(q.data(), 4, q.size(), d.f);
+    std::fwrite(kc.data(), 4, kc.size(), d.f);
+    std::fwrite(w_host, 4, (size_t) M, d.f);
+}
+}  // namespace
+
+void Verifier::attnw_dispatch(int64_t l, int tb, int n) {
+    const bool have = l >= 0 && l < aw_layers_ && (size_t) l < aw_have_.size() && aw_have_[(size_t) l] != 0 && n > 0;
+    if (!have) {
+        strata::core::expert_dispatch_set_attnw(nullptr, nullptr, 0);
+        return;
+    }
+    const size_t slot = (size_t) l * (size_t) max_t_ + (size_t) tb;
+    strata::core::expert_dispatch_set_attnw(h_aw_ + slot * (size_t) aw_M_, h_aw_pos_ + slot, n);
+}
+
+void Verifier::attnw_decode_record(int64_t l, int t0, int n, const strata::kernels::QsaAttnPools& p, cudaStream_t cs) {
+    if (aw_M_ <= 0 || n <= 0 || l < 0 || l >= aw_layers_ || t0 < 0 || t0 + n > max_t_) return;
+    const size_t NH = (size_t) aw_shapes_.n_head, HDn = (size_t) aw_shapes_.head_dim, M = (size_t) aw_M_;
+    const size_t slot = (size_t) l * (size_t) max_t_ + (size_t) t0;
+    strata::kernels::qsa_decode_attn_window(qcur_ + (size_t) t0 * NH * HDn, p, sel_ + (size_t) t0 * (size_t) cap_,
+                                            step_ + (size_t) t0 * kStepCount, cap_, aw_shapes_,
+                                            attn_scratch_ + (size_t) t0 * (size_t) attn_scratch_floats_, aw_M_, m_aw_ + slot * M,
+                                            m_aw_pos_ + slot, n, cs);
+    aw_have_[(size_t) l] = 1;
+    AttnwDump& d = attnw_dump();
+    if (!d.init) attnw_dump_init(d, aw_M_, aw_shapes_);
+    if (d.f == nullptr || d.left <= 0 || (d.layer >= 0 && d.layer != l)) return;
+    cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs, &cst) == cudaSuccess && cst != cudaStreamCaptureStatusNone) {
+        if (!d.said) {
+            d.said = true;
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE_DUMP: skipped, the window is captured (the dump needs an eager window)\n");
+        }
+        return;
+    }
+    cudaStreamSynchronize(cs);
+    d.layer = l;
+    for (int r = t0; r < t0 + n && d.left > 0; ++r) {
+        attnw_dump_row(d, qcur_ + (size_t) r * NH * HDn, sel_ + (size_t) r * (size_t) cap_, step_ + (size_t) r * kStepCount, cap_,
+                       aw_shapes_, p, h_aw_ + ((size_t) l * (size_t) max_t_ + (size_t) r) * M, aw_M_, l, cs);
+        --d.left;
+    }
 }
 
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
@@ -5354,6 +5494,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
+                    if (aw_M_ > 0)   // STRATA_ATTNW_DECODE: each row's window over its own pools (off: nothing)
+                        for (int t = tb; t < te; ++t) attnw_decode_record(l, t, 1, pr.p[t - tb], cs);
                 } else
                 if (batch_rec_ && g_qsa_slots && !streamed) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
@@ -5387,6 +5529,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       step_ + t * kStepCount, cap_, s,
                                                       attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                                       attn_ + t * NH * HD, 1, cs);
+                        if (aw_M_ > 0)   // STRATA_ATTNW_DECODE: each row's window over its own pools (off: nothing)
+                            for (int t = t0; t < t0 + m; ++t) attnw_decode_record(l, t, 1, px.p[t - t0], cs);
                     }
                 } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
@@ -5400,6 +5544,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_decode_attn_batch(qcur_ + t * NH * HD, px, sel_ + (size_t) t * cap_, step_ + t * kStepCount,
                                               cap_, s, attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                               attn_ + t * NH * HD, 1, cs);
+                        if (aw_M_ > 0) attnw_decode_record(l, t, 1, px, cs);   // STRATA_ATTNW_DECODE (off: nothing)
                     }
                 } else {
                 if (!sidem) idx_select(cs);
@@ -5425,6 +5570,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                if (aw_M_ > 0) attnw_decode_record(l, tb, n, pools, cs);   // STRATA_ATTNW_DECODE: the rows' window (off: nothing)
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -7975,6 +8121,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_ + (size_t) tb * rs_n_, h_rs_lg_ + (size_t) tb * rs_n_);   // STRATA_ROUTER_TRACE_SCORES
+        if (aw_M_ > 0) attnw_dispatch(l, tb, n);   // STRATA_ATTNW_DECODE: this layer's rows' window (off: nothing)
         strata::core::expert_dispatch_set_counting(loop_counts_step(run_plan[(size_t) (k / G)].pass));
         // --loop-adapter later passes: whether this step's pool made a CPU job (STRATA_DECODE_STAGE_TIMERS; host counter, no device sync)
         const bool lp_host_k = run_plan[(size_t) (k / G)].pass > 0;   // (a later pass exists only with the loop adapter)
@@ -7985,6 +8132,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
+        if (aw_M_ > 0) strata::core::expert_dispatch_set_attnw(nullptr, nullptr, 0);   // STRATA_ATTNW_DECODE: cleared after the call
         if (lp_host_k && sink_.cpu_jobs > 0) ++lp_host_jobs_;
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
@@ -10455,10 +10603,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         strata::core::expert_dispatch_set_weights(h_w_);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_, h_rs_lg_);   // STRATA_ROUTER_TRACE_SCORES
+        if (aw_M_ > 0) attnw_dispatch(l, 0, S);   // STRATA_ATTNW_DECODE (off: nothing)
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) k].pass));   // E11: as the solo walk's steps
         strata::core::latent_visit_current() = (int64_t) k;   // E14: the step is the visit (the same index the D stage's doorbell counts)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
+        if (aw_M_ > 0) strata::core::expert_dispatch_set_attnw(nullptr, nullptr, 0);   // STRATA_ATTNW_DECODE: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
@@ -10646,9 +10796,11 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         strata::core::expert_dispatch_set_weights(h_w_);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_, h_rs_lg_);   // STRATA_ROUTER_TRACE_SCORES
+        if (aw_M_ > 0) attnw_dispatch(lb_ + k, 0, S);   // STRATA_ATTNW_DECODE (off: nothing)
         strata::core::latent_visit_current() = (int64_t) (lb_ + k);   // E14: the layer walk's visit (lb_ == 0 with a latent share)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
+        if (aw_M_ > 0) strata::core::expert_dispatch_set_attnw(nullptr, nullptr, 0);   // STRATA_ATTNW_DECODE: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
@@ -11001,12 +11153,14 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_ + (size_t) tb * rs_n_, h_rs_lg_ + (size_t) tb * rs_n_);   // STRATA_ROUTER_TRACE_SCORES
+        if (aw_M_ > 0) attnw_dispatch(l, tb, n);   // STRATA_ATTNW_DECODE: this layer's rows' window (off: nothing)
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) (fl_k_ / G)].pass));
         strata::core::latent_visit_current() = (int64_t) (fl_k_ / G);   // E14: the plan step whose D rows the latent share waits for
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
+        if (aw_M_ > 0) strata::core::expert_dispatch_set_attnw(nullptr, nullptr, 0);   // STRATA_ATTNW_DECODE: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,

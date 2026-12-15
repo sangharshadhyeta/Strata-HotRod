@@ -1098,6 +1098,144 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
     launch_merge<G>(v2, part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head, (unsigned) n_q, st);
 }
 
+// ---- STRATA_ATTNW_DECODE (stage 1 of docs/DESIGN-router.md section 16.6; recording only, nothing reads the output in the engine).
+// The head-mean attention window of each query row over its last M positions, after the chunk pass and the merge of the same call.
+// The M window cells' scores are recomputed as the chunk kernel computes them (q . k * scale, the same K dequantisation, load8), and
+// p = exp(s - M_h) / L_h with M_h and L_h taken from the chunk partials in `scratch` exactly as attn_merge_kernel takes them (the same
+// max, and the same sum of part_l * exp(part_m - M_h) over the chunks in order).  A window cell that is not in the selection, or whose
+// block the KV streaming did not make resident (page < 0), has probability 0.  Output w[m] = (1 / n_head) sum_h p[h][m]; window entry m
+// is position pos - M + 1 + m (zero-padded before position 0).  The inputs are the step table (device), the selection and the pools,
+// so the launch is graph-capture safe: fixed grid (one block per query row), no host work, no allocation.
+constexpr int kAwMax = 64;     // the window M is 1..64 (the engine's switch takes 8..64)
+constexpr int kAwHeads = 32;   // query heads the kernel holds (16 for Qwen4-35B-A3B, 24 for Qwen3.8)
+
+template <int G, int KV_MODE>
+__global__ void __launch_bounds__(THREADS) attnw_window_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                               const int32_t* __restrict__ ids,
+                                                               const int32_t* __restrict__ step, int n_kv_heads,
+                                                               int page_size, float scale,
+                                                               const float* __restrict__ part_m,
+                                                               const float* __restrict__ part_l, int n_chunks, int cap,
+                                                               long long scratch_stride, int M,
+                                                               float* __restrict__ w, int32_t* __restrict__ pos_out) {
+    const int n_head = G * n_kv_heads;
+    const int z = blockIdx.x;   // the query row
+    q += (size_t) z * (size_t) n_head * HD;
+    ids += (size_t) z * (size_t) cap;
+    step += (size_t) z * kStepCount;
+    part_m += (size_t) z * (size_t) scratch_stride;
+    part_l += (size_t) z * (size_t) scratch_stride;
+    w += (size_t) z * (size_t) M;
+    __shared__ __align__(16) float sq[G][HD];      // this KV head's query heads (one at a time)
+    __shared__ float sP[kAwHeads][kAwMax];         // the window's probabilities per query head
+    __shared__ float sMh[kAwHeads], sLh[kAwHeads];
+    __shared__ int wsel[kAwMax];                   // window entry m is in the selection
+    const int t = threadIdx.x;
+    const int pos = __ldg(step + kStepPos);
+    int width = __ldg(step + kStepWidth);
+    if (width > cap) width = cap;
+    if (width < 0) width = 0;
+    const int lo = pos - M + 1;   // position of window entry 0
+    if (t == 0) pos_out[z] = pos;
+    for (int m = t; m < M; m += THREADS) wsel[m] = 0;
+    __syncthreads();
+    for (int j = t; j < width; j += THREADS) {
+        const int cell = ids[j];
+        if (cell >= lo && cell <= pos) wsel[cell - lo] = 1;   // a cell appears once in a selection: the writes agree
+    }
+    // per head: the merge's max M_h and sum L_h over the chunk partials (attn_merge_kernel, the same expressions)
+    for (int h = t; h < n_head; h += THREADS) {
+        const int kvh = h / G, hl = h % G;
+        float Mh = -FLT_MAX;
+        for (int c = 0; c < n_chunks; ++c) Mh = fmaxf(Mh, part_m[(kvh * n_chunks + c) * G + hl]);
+        float Lh = 0.0f;
+        for (int c = 0; c < n_chunks; ++c) {
+            const int slot = kvh * n_chunks + c;
+            const float mc = part_m[slot * G + hl];
+            if (mc == -FLT_MAX) continue;
+            Lh = fmaf(part_l[slot * G + hl], __expf(mc - Mh), Lh);
+        }
+        sMh[h] = Mh;
+        sLh[h] = Lh;
+    }
+    __syncthreads();
+    for (int kvh = 0; kvh < n_kv_heads; ++kvh) {
+        for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+        __syncthreads();
+        for (int pi = t; pi < M * G; pi += THREADS) {
+            const int m = pi / G, hl = pi % G;
+            const int h = kvh * G + hl;
+            float pr = 0.0f;
+            if (wsel[m] != 0 && sLh[h] > 0.0f) {
+                const int cell = lo + m;
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) {   // a block not resident (page -1) is masked in the attention too: weight 0
+                    const long long row = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                    float acc = 0.0f;
+                    for (int d0 = 0; d0 < HD; d0 += 8) {
+                        float k8[8];
+                        load8<KV_MODE>(p, false, row, d0, k8);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc = fmaf(sq[hl][d0 + j], k8[j], acc);
+                    }
+                    const float s = acc * scale;
+                    pr = expf(s - sMh[h]) / sLh[h];
+                }
+            }
+            sP[h][m] = pr;
+        }
+        __syncthreads();   // sq is reloaded for the next KV head
+    }
+    for (int m = t; m < M; m += THREADS) {
+        float a = 0.0f;
+        for (int h = 0; h < n_head; ++h) a += sP[h][m];
+        w[m] = a / (float) n_head;
+    }
+}
+
+// The window's K for the debug dump (STRATA_ATTNW_DECODE_DUMP): out[j][kvh][HD] = the dequantised K row of the j-th selected cell, the
+// row the attention reads (zero for a cell with page -1).  Grid (cap, n_kv_heads), 32 threads: each reads 8 dimensions.
+template <int KV_MODE>
+__global__ void __launch_bounds__(32) attnw_dumpk_kernel(QsaAttnPools p, const int32_t* __restrict__ ids,
+                                                         const int32_t* __restrict__ step, int n_kv_heads, int page_size,
+                                                         float* __restrict__ out) {
+    const int j = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x;
+    const int width = min(max(__ldg(step + kStepWidth), 0), (int) gridDim.x);
+    if (j >= width) return;
+    float* o = out + ((size_t) j * n_kv_heads + kvh) * HD + lane * 8;
+    const int cell = ids[j];
+    const long long page = (long long) p.page_table[cell / page_size];
+    if (page < 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = 0.0f;
+        return;
+    }
+    const long long row = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+    float k8[8];
+    load8<KV_MODE>(p, false, row, lane * 8, k8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = k8[i];
+}
+
+template <int G>
+void launch_attnw_window(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                         const QsaShapes& s, const float* scratch, int64_t M, float* w, int32_t* pos_out, int64_t n_q,
+                         cudaStream_t st) {
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    const float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    const float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_q);
+    const int kv_mode = attn_kv_mode(pools);
+#define STRATA_AW_LAUNCH(K) attnw_window_kernel<G, K><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_m, part_l, n_chunks, (int) cap, stride, (int) M, w, pos_out)
+    if (kv_mode == 3) STRATA_AW_LAUNCH(3);
+    else if (kv_mode == 2) STRATA_AW_LAUNCH(2);
+    else if (kv_mode == 1) STRATA_AW_LAUNCH(1);
+    else STRATA_AW_LAUNCH(0);
+#undef STRATA_AW_LAUNCH
+}
+
 }  // namespace
 
 template <int G>
@@ -1333,6 +1471,59 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (group_of(s) == 8) qsa_decode_attn_batch_g<8>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
     else qsa_decode_attn_batch_g<12>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
+}
+
+// STRATA_ATTNW_DECODE: why the window cannot be recorded for these pools and shape (nullptr: it can).  The window reads the partials
+// the default chunk kernel leaves in scratch, so it covers the default variant only; each refused variant is named.  The variant check
+// follows the chunk launch (launch_chunks_batch) for the environment and the device of the calling thread.
+const char* qsa_decode_attn_window_refusal(const QsaAttnPools& pools, const QsaShapes& s, int64_t M) {
+    if (M < 1 || M > kAwMax) return "the window M is outside 1..64";
+    if (!qsa_attn_shape_supported(s.head_dim, s.n_head, s.n_head_kv)) return "the shape has no compiled QSA kernel";
+    if (s.n_head > kAwHeads) return "more query heads than the window kernel holds";
+    if (lane_cell_attn()) return "STRATA_ATTN_LANECELL=1 selects the lane-cell chunk kernel (not covered)";
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    if (pre75_attn()) return "the pre-sm_75 / Daily chunk kernel (PR #540) is selected (not covered)";
+#endif
+#if !defined(__HIPCC__)
+    if (attn_kv_mode(pools) == 1 && attn_v3_on()) return "the INT8 v3 chunk kernel (STRATA_ATTN_V3, Turing) is selected (not covered)";
+#endif
+#if defined(STRATA_HIP_GFX906)
+    {
+        const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE");
+        if (v && v[0] == '1') return "the gfx906 query-swizzle chunk kernel is selected (not covered)";
+    }
+#endif
+    return nullptr;
+}
+
+// The head-mean window of `n_q` query rows (q [n_q][n_head][HD], the rows' selections, steps and pools as the attention call got them)
+// into w [n_q][M] and pos_out [n_q]; `scratch` must hold the chunk partials of THIS call (the same scratch the attention just used).
+// Launches nothing (and writes nothing) when the window cannot be recorded for these inputs (see the refusal above).
+void qsa_decode_attn_window(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                            const QsaShapes& s, const float* scratch, int64_t M, float* w, int32_t* pos_out, int64_t n_q,
+                            void* stream) {
+    if (n_q <= 0 || n_q > 65535 || q == nullptr || ids == nullptr || steps == nullptr || scratch == nullptr || w == nullptr ||
+        pos_out == nullptr || pools.page_table == nullptr || cap <= 0)
+        return;
+    if (qsa_decode_attn_window_refusal(pools, s, M) != nullptr) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (group_of(s) == 8) launch_attnw_window<8>(q, pools, ids, steps, cap, s, scratch, M, w, pos_out, n_q, st);
+    else launch_attnw_window<12>(q, pools, ids, steps, cap, s, scratch, M, w, pos_out, n_q, st);
+}
+
+// STRATA_ATTNW_DECODE_DUMP (debug): out[j][kvh][HD] = the K rows of the selection of one query row (see attnw_dumpk_kernel).
+void qsa_decode_attn_window_dump_k(const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                                   const QsaShapes& s, float* out, void* stream) {
+    if (ids == nullptr || steps == nullptr || out == nullptr || pools.page_table == nullptr || cap <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const dim3 grid((unsigned) cap, (unsigned) s.n_head_kv);
+    const int kv_mode = attn_kv_mode(pools);
+#define STRATA_AW_DUMP(K) attnw_dumpk_kernel<K><<<grid, 32, 0, st>>>(pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, out)
+    if (kv_mode == 3) STRATA_AW_DUMP(3);
+    else if (kv_mode == 2) STRATA_AW_DUMP(2);
+    else if (kv_mode == 1) STRATA_AW_DUMP(1);
+    else STRATA_AW_DUMP(0);
+#undef STRATA_AW_DUMP
 }
 
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
