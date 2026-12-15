@@ -2468,11 +2468,13 @@ def shared_serving_env(shape: dict, intel: bool = False) -> dict:
     return env
 
 
-def shared_serving_args(args: list) -> list:
+def shared_serving_args(args: list, drafts: bool = True) -> list:
     """The pack path's shared args added to `args` (changed in place and returned): the adaptive cadence, the elastic K/V,
-    the speculative floor and the prompt chunk cap of auto.  --vram-reserve-mib is not one of them: it is written only when
-    the person gives it (#493)."""
+    the speculative floor (not with drafts=False: --no-mtp) and the prompt chunk cap of auto.  --vram-reserve-mib is not
+    one of them: it is written only when the person gives it (#493)."""
     for flag, value in SHARED_ARGS:
+        if flag == "--spec-min-p" and not drafts:
+            continue
         if flag not in args:                           # a value the person or the model's flow set stays
             args.extend([flag] if value is None else [flag, value])
     if "--prefill" in args and args[args.index("--prefill") + 1] == "auto":
@@ -6154,7 +6156,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
-    args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto", "--mtp", str(fam["mtp"])]
+    args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto",
+            *([] if a.no_mtp else ["--mtp", str(fam["mtp"])])]          # --no-mtp: no drafts (the file's own block unused)
     if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
         vram = gpu.get("vram_gb", 0.0)
         if vram > 0:
@@ -6354,6 +6357,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--no-calibrate", action="store_true",
                     help="do not tune the engine's settings for this PC after the install (the default tunes: about 15-30 minutes)")
+    ap.add_argument("--no-mtp", action="store_true",
+                    help="no MTP draft layer (speculative decoding, ~2x faster output): its ~5 GB of tensors are not "
+                         "downloaded or converted, and the start line has no drafts; a setup run again without it "
+                         "adds the layer (issue 21)")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
@@ -6995,7 +7002,7 @@ def main() -> int:
     pack_bin = ready or ((pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists())   # ready: in the download
     mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
-    need = to_fetch + (2 if mtp_have else 8) + \
+    need = to_fetch + (0 if a.no_mtp else (2 if mtp_have else 8)) + \
         (40 if q2_avx and not pack_bin else 0) + (1 if vision != "none" else 0) + \
         (MODELS[model]["arena_gb"] + 1 if low_ram and not q2_avx and not pack_bin else 0)
     if free_gb(models_dir) < need:
@@ -7124,31 +7131,36 @@ def main() -> int:
         # the file's own draft block (blk.40), in a folder of its own: the checkpoint's MTP tensors are Qwen3.8's
         mtp = data / f"mtp-{tag.lower()}"
     rt = mtp / "rt"
-    corrupt = not fam.get("mtp_layout") and (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
-    if corrupt:
-        warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
-             "fetching them again and rebuilding the draft layer")
-    if corrupt or not (rt / "experts.bin").exists():
-        if fam.get("mtp_layout"):
-            say("  The MTP draft layer (speculative decoding) is this file's own block 40, converted:")
-            run([sys.executable, str(ROOT / "tools" / "mtp_rt_any.py"), "--layout", fam["mtp_layout"],
-                 "--gguf", str(shards[0]), "--out", str(rt)], env=env)
-        else:
-            say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen "
-                "checkpoint:")
-            say("  only its ~5 GB of MTP tensors are downloaded.")
-            run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)],
-                env={**env, "STRATA_SOURCE": model_source()})
-            run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-                 "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
-            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
-                 "--out", str(rt)], env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(ROOT / f"strata-{tag.lower()}.json")
-    refresh_draft_vocab(rt, draft_vocab or "cjk")
-    ok(f"MTP draft layer: {rt}")
-    for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
-        say("  " + line)
+    if a.no_mtp:                                       # --no-mtp: no draft layer; nothing is fetched or converted
+        rt = None
+        say("  no MTP draft layer (--no-mtp): the start has no speculative decoding (a setup run again without "
+            "--no-mtp adds the layer)")
+    else:
+        corrupt = not fam.get("mtp_layout") and (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
+        if corrupt:
+            warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
+                 "fetching them again and rebuilding the draft layer")
+        if corrupt or not (rt / "experts.bin").exists():
+            if fam.get("mtp_layout"):
+                say("  The MTP draft layer (speculative decoding) is this file's own block 40, converted:")
+                run([sys.executable, str(ROOT / "tools" / "mtp_rt_any.py"), "--layout", fam["mtp_layout"],
+                     "--gguf", str(shards[0]), "--out", str(rt)], env=env)
+            else:
+                say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen "
+                    "checkpoint:")
+                say("  only its ~5 GB of MTP tensors are downloaded.")
+                run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)],
+                    env={**env, "STRATA_SOURCE": model_source()})
+                run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
+                     "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+                run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
+                     "--out", str(rt)], env=env)
+        refresh_draft_vocab(rt, draft_vocab or "cjk")
+        ok(f"MTP draft layer: {rt}")
+        for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
+            say("  " + line)
     # --expert-predictor (opt-in): the look-ahead's next-layer guess from the published predictors (LA_MODEL above)
     la_model = None
     la_choice = expert_predictor_choice(a.expert_predictor, ROOT / f"strata-{tag.lower()}.json")
@@ -7187,7 +7199,7 @@ def main() -> int:
                       *(["--ple-gguf", str(ple)] if len(shards) <= 2 else [])]
     args = [*model_args,
             "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")), "--expert-cache", "auto",
-            "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt),
+            "--prefill", "auto", *([] if rt is None else ["--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt)]),
             "--max-context", str(ctx)]
     if scaling is not None:     # the resolved config: explicit flags as given, or the automatic yarn+factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
@@ -7361,7 +7373,7 @@ def main() -> int:
     intel_card = hip and not str(gpu.get("arch") or "").startswith("gfx")
     if (senv := shared_serving_env(shape, intel_card)):
         cfg["env"] = {**(cfg.get("env") or {}), **senv}
-        args = shared_serving_args(args)
+        args = shared_serving_args(args, drafts=rt is not None)
         cfg["args"] = args
         # no --pcie-frac: any --pcie-frac (0 included) turns STRATA_PCIE_BALANCE off, and the balance sets each layer's PCIe share from
         # measured costs. On the RTX 3060 PC (8 Nov, against --pcie-frac 0): 34.3 vs 31.5 tok/s at 60-120K prompts, 32.9 vs 32.2 at
