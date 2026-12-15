@@ -226,6 +226,11 @@ Decisions taken by the lead (reasons):
   only taken with fragile_on) - METHOD W8's "probes need no re-check" is wrong; learned folders snapshotted and
   restored by the script.
 
+**GPU queue (15 Dec 11:45):** donor panel leg (QFN, served config, 144 items) then hybrid leg (35B stage binary,
+fixed donor expert at weight 0.1 on layer 0, spec_f), both from the frozen run tree `/home/Projects/Strata-qdh-run`
+(stage commit c22efe64e) so script edits cannot reach a running script; waiting on the lock behind another lead's
+build. Next GPU item: the idle-pass gate once its request helper is fixed.
+
 ## 3. Merges
 
 (none yet)
