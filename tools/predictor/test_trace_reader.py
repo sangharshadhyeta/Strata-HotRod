@@ -330,6 +330,84 @@ def test_grad_want_x_false_skips_and_cut_is_dropped():
         assert all("grad" not in r for r in iter_records(q))
 
 
+M_WIN = 3
+
+
+def attnw_row(j):
+    """The float32 window row of token j: element m holds j * 10 + m + 0.25 (so each value can be told apart)."""
+    return (np.arange(M_WIN, dtype=np.float32) + j * 10 + 0.25).astype("<f4")
+
+
+def write_rtr2_attnw(path, cut_at_attnw=False):
+    """Request 1, 2 prompt tokens at positions 0, 1. Layer 0: prefill, then its MIXPART record, then its ATTNW record (M = 3, the same rows).
+    Layer 1: prefill only (no attention record). Layer 5: an ATTNW record with no prefill record before it (an orphan: skipped by size).
+    Then a decode window of one row. With cut_at_attnw the file ends 4 bytes into layer 0's ATTNW record."""
+    with open(path, "wb") as f:
+        f.write(b"RTR2")
+        f.write(struct.pack("<IHHI", 1, 0xFFFE, 0, 2))
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFD, 0, 2, K, 0))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(10 + j).tobytes())
+            f.write(np.arange(K, dtype=np.int16).tobytes())
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFC, 0, 2, 0, 0))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(200 + j).tobytes())
+        cut = f.tell() + 12 + 4 if cut_at_attnw else None
+        f.write(struct.pack("<IHHHH", 1, 0xFFF9, 0, 2, M_WIN))
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(attnw_row(j).tobytes())
+        f.write(struct.pack("<IHHHBB", 1, 0xFFFD, 1, 2, K, 0))           # layer 1: no attention record
+        for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+            f.write(struct.pack("<ii", pos, tok))
+            f.write(bf16_row(20 + j).tobytes())
+            f.write(np.arange(K, dtype=np.int16).tobytes())
+        f.write(struct.pack("<IHHHH", 1, 0xFFF9, 5, 1, M_WIN))          # orphan: no prefill record of layer 5 before it
+        f.write(struct.pack("<ii", 0, 9))
+        f.write(attnw_row(99).tobytes())
+        f.write(struct.pack("<IHBB", 0, 0xFFFF, 1, 0))
+        f.write(np.array([55], np.int32).tobytes())
+        f.write(struct.pack("<IHBB", 1, 0, 1, K))
+        f.write(bf16_row(90).tobytes())
+        f.write(np.array([9] * K, np.int16).tobytes())
+    if cut is not None:
+        with open(path, "r+b") as f:
+            f.truncate(cut)
+
+
+def test_attnw_attaches_to_its_prefill_record():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_attnw(p)
+        kinds = [r["kind"] for r in iter_records(p)]
+        assert kinds == ["request", "prefill", "prefill", "tokens", "decode"], kinds
+        pf = [r for r in iter_records(p) if r["kind"] == "prefill"]
+        assert "attnw" in pf[0] and "attnw" not in pf[1]
+        assert pf[0]["attnw"].shape == (2, M_WIN) and pf[0]["attnw"].dtype == np.float32
+        assert np.array_equal(pf[0]["attnw"][0], attnw_row(0)) and np.array_equal(pf[0]["attnw"][1], attnw_row(1))
+        assert "xmix" in pf[0]                                           # the MIXPART record before it is still attached
+        assert (pf[0]["x"][0] == bf16_row(10)).all() and (pf[0]["xmix"][0] == bf16_row(200)).all()
+        assert pf[0]["pos"].tolist() == [0, 1] and pf[0]["tok"].tolist() == [100, 101]
+        no_x = [r for r in iter_records(p, want_x=False) if r["kind"] == "prefill"]
+        assert all("attnw" not in r for r in no_x) and no_x[0]["n_tok"] == 2
+        r = read_trace(p, want_x=False)
+        assert r["records"] == 1 and r["tok"].tolist() == [55]          # the ATTNW records are not decode rows
+
+
+def test_attnw_truncated_is_dropped_and_old_file_has_no_attnw():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_attnw(p, cut_at_attnw=True)
+        recs = list(iter_records(p))
+        assert [r["kind"] for r in recs] == ["request", "prefill"], [r["kind"] for r in recs]   # everything from the cut on is dropped
+        assert "attnw" not in recs[1] and recs[1]["layer"] == 0          # the cut ATTNW record is not read; its prefill record is
+        q = os.path.join(d, "old.bin")
+        write_rtr2(q)
+        assert all("attnw" not in r for r in iter_records(q) if r["kind"] == "prefill")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

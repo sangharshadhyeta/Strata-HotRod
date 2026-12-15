@@ -501,6 +501,39 @@ Operational note: the +1e-2 size was first run OOM-killed (exit 137) after chunk
 
 Tests: `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed (24 checks).
 
+**12.13 attention-weights recording: layout and status** (15 Dec, branch router-attn; merged beside 12.10-12.12 on branch router-attn-rec)
+
+Switch: `STRATA_ROUTER_TRACE_ATTNW=M` (M in 1..512; unset or 0 is off), needs `STRATA_ROUTER_TRACE` with `STRATA_ROUTER_TRACE_PREFILL=1`. Off: nothing allocated, computed or written (`router_trace_attnw_window()` returns 0; `serve/engine_switches.py` row). The writer is `router_trace_attnw` (src/core/expert_source.cpp), the recomputation `attn_window_record` (src/prefill/kernels.cu), the call in src/prefill/prefill.cpp (attention half, before the attention launch). Written after the layer's PREFILL and MIXPART records, same request, layer and rows.
+
+Layout (C++ writer f0a7cbee7 and the reader trace_reader.py; `H` is not used by this record, `n` = n_tok, `M` = the window):
+
+| bytes | field | type | value |
+| --- | --- | --- | --- |
+| 0-3 | request | u32 | the request number of the prefill it follows |
+| 4-5 | marker | u16 | 0xFFF9 |
+| 6-7 | layer | u16 | the layer (attention layers only: 3, 7, ..., 39 in the 35B) |
+| 8-9 | n_tok | u16 | rows of the chunk (the prefill's n_tok) |
+| 10-11 | M | u16 | the window |
+| then, per row | pos | i32 | the token's position |
+| | tok | i32 | the token id |
+| | w | f32[M] | head-mean attention probability over positions pos-M+1 .. pos, oldest first; zero before position 0 and where not in the attended set; normalised over the attended set |
+
+Record size = 12 + n (8 + 4M). Recorded per layer-chunk, per query head mean (divided by n_head).
+
+Reader: align.py `read_rtr2` (tools/qdh) read 0xFFF9 and 0xFFFC as decode records, so the attn1 file was misread from its second layer on (commit cba2b96f1 fixes it: MIXPART and ATTNW are skipped by size; other reserved markers raise). The 12.5 row (written before this merge) says trace_reader.py does not know 0xFFF9; the merged trace_reader.py does and attaches it as `attnw` (float32 [n, M]). The text "unknown marker" is not in any code in this tree, so the source of that message is not identified here.
+
+Verified (run or read):
+- Header scan of the real file `/mnt/nvme/strata-data/qdh/router/attn1/pairs_attn.rtr2` (H = 2048, the 35B; the 2560 default does not parse it), first 57.7 MB: the ATTNW record at byte 4770032 is record 9 and the record boundaries line up for 181 consecutive records after it (kinds: prefill, mixpart, attnw, decode, tokens, request). The attn1 record environment has STRATA_ROUTER_TRACE_ATTNW=40, so M = 40 (24372 bytes for the 145-row first chunk: 12 + 145 x 168).
+- On a 50 MB head copy (not the 13.9 GB file): trace_reader.iter_records (H = 2048) attaches ATTNW to 10 of 43 prefill records, the same 10 the header scan finds; align.read_rtr2 reads 40 layers, 43 chunks, 6241 rows.
+- Tests: tools/qdh/test_align_rtr2.py 5/5 (the old reader fails all 5); tools/predictor/test_trace_reader.py 14 ok; test_aar_router.py 18/18; test_attnw_reference.py 4 ok.
+- C++ read line by line (no compile): the names, types and namespaces match the current declarations (kernels.hpp in strata::prefill; QsaAttnPools in qsa_decode_attn.hpp, QsaShapes and kStepCount in qsa.hpp, both reached through kv_stream.hpp); the page-table row formula matches qsa_prompt_attn.cu's; the score scale 1/sqrt(D) matches the prompt kernel's log2(e)/sqrt(HD); the switch off path leaves allocation (carve and bytes_needed), guards and copies unchanged; the recorder runs in prefill's direct-launch layer loop, not inside the decode per-layer graph capture (session.cpp).
+
+Not verified:
+- Nothing compiled or run on the engine (no build, no GPU, port 8095 untouched). The C++ findings are "needs the compiler": nothing was proven wrong by reading.
+- The recomputed probabilities are not compared with the engine's attention output; no test checks the kernel against a CPU reference on real data (attnw_reference.py is a CPU reference for the same definition, tested on synthetic inputs only).
+- The rest of the 13.9 GB file is not parsed end to end.
+- Minor, not fixed: the recorder does not guard `page < 0` in the page table (the prompt kernel does at qsa_prompt_attn.cu:2018); engine_switches gives no upper bound for the M row (the C++ treats M > 512 as off).
+
 ## 14. The live router adapter: plan (15 Dec 2026, evening)
 
 Updated after the jump-term result (12.10) and the decode score recording (12.11). Plain words first, then the stages.
@@ -583,3 +616,4 @@ Limits (stated, not all measured).
 - Operational: three of the first six launches (-1e-2, -3e-3, -1e-3) failed at argparse ("--tag -1e-02": a leading minus is read as an option). They were rerun with `--tag=`; the other three results are from the same code. No data was lost or edited.
 
 Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
+

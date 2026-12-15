@@ -28,6 +28,12 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// sigmoid(gated[t, c, d]) 2 sigmoid(inj[t, c] / hc) bo[t, d].  bo, inj: the mixing half's output and inject as its write read them.
 void gr_mix_part(const float* bo, const float* inj, const float* rs, const float* w_norm, const float* gated, uint16_t* mix16,
                  int64_t T, void* stream, int64_t n_e);
+/// STRATA_ROUTER_TRACE_ATTNW (measurement): w[t * M + m] = the head-mean attention probability of query row t over positions
+/// pos_t - M + 1 + m (the window includes pos_t; zero-padded before position 0; zero where not selected), normalised over the
+/// row's selected cells. Recomputed from q (T x n_head x head_dim, as the attention read it), the pools and the selection (ids T x cap,
+/// steps). False (nothing launched) for a KV format or shape it does not recompute. Debug/measurement only; see attnw_tap_notes.md.
+bool attn_window_record(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const strata::kernels::QsaShapes& s, int64_t M, float* w, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its

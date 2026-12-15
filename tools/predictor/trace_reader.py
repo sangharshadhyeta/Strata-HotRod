@@ -12,6 +12,12 @@ RTR2 (engine with STRATA_ROUTER_TRACE_PREFILL=1): u32 'RTR2', then the same reco
            i32 pos | i32 token id | u16[2560] bf16: the mixing half's part of that router input.  Written right after its prefill record;
            iter_records attaches it to that record as the key "xmix" (absent when there is none, and in every file written without the switch).
            A mixpart record that does not follow its prefill record is skipped by size.
+  attnw    (STRATA_ROUTER_TRACE_ATTNW=M, measurement) marker 0xFFF9: u32 request | u16 0xFFF9 | u16 layer | u16 n_tok | u16 M (the window),
+           then per token: i32 pos | i32 token id | f32[M]: the head-mean attention probability of that token over the positions
+           pos - M + 1 .. pos, oldest first (the window includes pos; zero before position 0 and where the position is not in the attended
+           set; the probabilities are normalised over the attended set).  Written right after its prefill record (and its mixpart record);
+           iter_records attaches it as the key "attnw" (float32 [n_tok, M]) when it follows that record with the same rows.  Otherwise it is
+           skipped by size (12 + n_tok * (8 + 4 M) bytes).  Files written without the switch have none.
   STRATA_ROUTER_TRACE_GRAD=1 (the last layer only; the GRAD records have their own sizes, read from their headers, not H):
   grad header (both kinds, 20 bytes): u32 request | u16 marker | u16 layer | u16 n_tok | u8 k | u8 0 | u16 n_expert | u16 n_embd | u16 hc | u16 0
            (gradf: n_expert 0, k 0).  Sections follow, each whole, n = n_tok, all f32 little-endian unless said:
@@ -33,6 +39,7 @@ import numpy as np
 H = 2560
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL, MARK_MIXPART = 0xFFFF, 0xFFFE, 0xFFFD, 0xFFFC
 MARK_GRADF, MARK_GRADL = 0xFFFA, 0xFFFB
+MARK_ATTNW = 0xFFF9
 GRAD_HDR = 20                                   # 12 bytes (request, marker, layer, n_tok, k, 0) + 8 bytes (n_expert, n_embd, hc, 0)
 F32, I32 = np.dtype("<f4"), np.dtype("<i4")
 
@@ -58,6 +65,22 @@ def _mixpart_at(buf, off, size, req, lay, n, hidden, want_x):
         return None
     rows = np.frombuffer(buf[off + 12:end].tobytes(), dtype=dt)
     return end, (rows["x"].copy() if want_x else None), rows["pos"].copy(), rows["tok"].copy()
+
+
+def _attnw_at(buf, off, size, req, lay, n, want_x):
+    """The ATTNW record at `off`, when it is the one of this prefill record (same request, layer and row count).  Returns
+    (end offset, attnw float32 [n, M] or None, pos, tok), or None when there is none (or it is cut off)."""
+    if off + 12 > size:
+        return None
+    mreq, mark, mlay, mn, mw = struct.unpack_from("<IHHHH", buf, off)
+    if mark != MARK_ATTNW or mreq != req or mlay != lay or mn != n or mw < 1:
+        return None
+    dt = np.dtype([("pos", "<i4"), ("tok", "<i4"), ("w", "<f4", (mw,))])
+    end = off + 12 + n * dt.itemsize
+    if end > size:
+        return None
+    rows = np.frombuffer(buf[off + 12:end].tobytes(), dtype=dt)
+    return end, (rows["w"].copy() if want_x else None), rows["pos"].copy(), rows["tok"].copy()
 
 
 def _grad_spec(mark, n, k, ne, nd, hc):
@@ -106,7 +129,8 @@ def iter_records(path, want_x=True, hidden=H):
       tokens:  tok int32 [n_tok]
       request: n_prompt
       prefill: layer, n_tok, k, pos int32 [n_tok], tok int32 [n_tok], ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
-              plus xmix uint16 [n_tok, H] when a MIXPART record follows it (with want_x; the key is absent otherwise)
+              plus xmix uint16 [n_tok, H] when a MIXPART record follows it, and attnw float32 [n_tok, M] when an ATTNW record follows
+              it (with want_x; the keys are absent otherwise)
     A record cut off by the end of a still-growing file ends the iteration."""
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     rtr2 = _is_rtr2(buf)
@@ -139,6 +163,11 @@ def iter_records(path, want_x=True, hidden=H):
                 off, xmix, mpos, mtok = mp
                 if want_x and np.array_equal(mpos, rec["pos"]) and np.array_equal(mtok, rec["tok"]):
                     rec["xmix"] = xmix
+            at = _attnw_at(buf, off, size, req, lay, n, want_x)   # an ATTNW record right after (and after its mixpart record, if any)
+            if at is not None:
+                off, attnw, apos, atok = at
+                if want_x and np.array_equal(apos, rec["pos"]) and np.array_equal(atok, rec["tok"]):
+                    rec["attnw"] = attnw
             if want_x and rtr2 and off + 12 <= size and struct.unpack_from("<H", buf, off + 4)[0] == MARK_GRADL:
                 got = _grad_at(buf, off, size, True)     # a gradl record of this layer and request, right after the prefill (and mixpart) record
                 if got is not None and got[1] == (req, lay) and _grad_rows_match(rec["pos"], rec["tok"], got[2]["pos"], got[2]["tok"]):
@@ -151,6 +180,13 @@ def iter_records(path, want_x=True, hidden=H):
             if off + 12 + n * (8 + 2 * hidden) > size:
                 return
             off += 12 + n * (8 + 2 * hidden)
+        elif layer == MARK_ATTNW and rtr2:              # not directly after its prefill record: skipped by size
+            if off + 12 > size:
+                return
+            n, mw = struct.unpack_from("<HH", buf, off + 8)
+            if off + 12 + n * (8 + 4 * mw) > size:
+                return
+            off += 12 + n * (8 + 4 * mw)
         elif layer in (MARK_GRADL, MARK_GRADF) and rtr2:   # a gradl or gradf record not attached to a prefill record: a record of its own
             got = _grad_at(buf, off, size, want_x)
             if got is None:
