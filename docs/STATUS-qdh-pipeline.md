@@ -89,7 +89,16 @@ Decisions taken by the lead (reasons):
   replies first and the repo text last, so the test set is a different kind of text.** Fix (hash split, stratified by
   kind) being written; refit on the same recording follows.
 - Return map and span did not run: the script called `/usr/bin/python3 -I`, which hides the user site-packages
-  holding numpy. Script fix in progress.
+  holding numpy. Script fixed.
+- **Refit with the prompt-group split (15 Dec 11:04-11:21, gate/record_offline/fit/report.json): host L0 <-> donor L0
+  held-out R2 0.679 fwd / 0.683 bwd, cosine 0.91, train-mean null -0.004 / -0.006**; L1<->L1 0.542 / 0.569;
+  L2<->L2 0.483 / 0.515; then 4<->5, 5<->6 about 0.44 / 0.48. Split: 30 prompt groups (both models' replies kept
+  together) and 34 repo slices, stratified by kind, cut by hash: rows train 68,751 / val 16,345 / test 28,014.
+  So the proposed M1 bar (>= 0.5 both ways, null < 0.05) is met on two layer pairs (0<->0, 1<->1); the larger
+  recording raised the best pair from 0.49/0.47 to 0.68/0.68 (the M1 note "row-limited" confirmed). The 0.384 of the
+  first refit was the split artefact. agnostic: yes.
+- Return map (on expert outputs): started, first pair's outputs computed (393 s), stopped at 11:33 on the owner's
+  order (offline work had held the 8095 lock, below); re-runs beside the server.
 - `align.py` now accumulates the fit statistics streaming (self-test: streamed = in-memory, test R2 0.978383 both,
   max |dW| 0); low-rank U/V output; train-mean null (replaces the shuffled-target null - to note against the M1 bar).
 - `expert_probe.py return-map`: host routed output (recorded picks, host gating, host GGUF experts) <- donor top-n
@@ -241,6 +250,17 @@ Decisions taken by the lead (reasons):
    (quant runs and server arms, 22:26-22:38), subfit (22:38-23:04, snapshotted and restored, "differ 0"), and the
    recording started 23:10 (left to finish: its generation arm is the plain serving config). An audit of the folder
    against every copy on disk is running (read only); the owner decides any restore.
+
+6. **Incident and rule (15 Dec 11:04-11:34):** record.sh's offline steps (fit, return map) held the 8095 lock for 30
+   minutes with the server stopped and the GPU idle, while three GPU tests (one of the lead's, two of other leads')
+   waited. Stopped by the lead at 11:33 (exact PIDs; the script's own exit trap restored serving at 11:33:56, live
+   learned state unchanged). The queued CPU-only scripts (row_check, subfit_cross) were stopped before they took the
+   lock. **Rule now:** the lock is held only around builds, engine runs and the serving restore; offline analysis runs
+   after the lock is released, beside the running server, one job at a time, 2 GB hard cap, start when >= 3500 MB is
+   available. All gate scripts are being restructured that way (`gpu_done` releases the lock).
+7. harm_gate.sh ran 09:34-10:23 and measured nothing: its request helper took `--req` as a file name, so no request
+   was sent in any arm (all 7 starts wasted). Fixed with an end-to-end test against a fake local server and a
+   preflight before the lock.
 
 ## 4. Open questions for the owner
 
