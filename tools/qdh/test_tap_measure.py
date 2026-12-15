@@ -118,7 +118,7 @@ def make_fixture(root):
     for l in range(N_LAYERS):
         np.save(os.path.join(d, "x_%02d.npy" % l), bf16_bits(X[l].reshape(-1)).reshape(n, H))
         np.save(os.path.join(d, "xmix_%02d.npy" % l), bf16_bits(XM[l].reshape(-1)).reshape(n, H))
-        np.save(os.path.join(d, "have_%02d.npy" % l), HAVE[l])
+        np.save(os.path.join(d, "have_%02d.npy" % l), HAVE[l].reshape(n, 1))   # the writer's shape: uint8 [n, 1]
         np.save(os.path.join(d, "ids_%02d.npy" % l), ids[l])
         np.save(os.path.join(d, "logits_%02d.npy" % l), (bf16_val(bf16_bits(X[l])) @ W[l].T).astype(np.float32))
         np.save(os.path.join(d, "W_%02d.npy" % l), W[l])
@@ -299,6 +299,22 @@ class TapMeasureTests(unittest.TestCase):
                     self.assertTrue(res_mtp[l][k] != res_mtp[l][k], (l, k))
                 else:
                     self.assertEqual(res_mtp[l][k], v, msg="layer %d %s" % (l, k))
+
+    def test_have_flat_vector_reads_the_same(self):
+        # have stored as [n] (the older layout) must give the same output as the writer's [n, 1]
+        d2 = os.path.join(self.root, "extract_flat")
+        shutil.copytree(self.d, d2)
+        for l in range(N_LAYERS):
+            p = os.path.join(d2, "have_%02d.npy" % l)
+            np.save(p, np.load(p).reshape(-1))
+        out = os.path.join(self.root, "out_flat.tsv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tm.main(["--dir", d2, "--gguf", self.gguf, "--cases", self.cases, "--out", out])
+        with open(out) as f:
+            flat = f.read()
+        with open(self.out) as f:
+            base = f.read()
+        self.assertEqual(flat, base)
 
     def test_layer_count_mismatch_is_refused(self):
         # a GGUF with 2 main layers for an extract of 3 layers: a clear refusal, not a silent partial run

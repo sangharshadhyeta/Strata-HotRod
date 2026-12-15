@@ -4,8 +4,8 @@
 Input: an extract directory written by tools/predictor/router_offline.py `extract` (Strata-rt-offline), and the GGUF
 whose ffn_gate_inp (router) matrices give W_l.  Layers are the GGUF's main layers: block_count minus
 nextn_predict_layers (the MTP block is not a layer and its router is never read).
-Per layer l the extract holds x_LL.npy and xmix_LL.npy (bf16 bits, [n, H]), have_LL.npy (1 where the mixing record
-existed), ids_LL.npy (the router's recorded top-K picks, [n, K]); tokens.npy [n, 7] = request, case, kind, variant,
+Per layer l the extract holds x_LL.npy and xmix_LL.npy (bf16 bits, [n, H]), have_LL.npy (uint8 [n, 1]: 1 where the mixing
+record existed; [n] is read the same), ids_LL.npy (the router's recorded top-K picks, [n, K]); tokens.npy [n, 7] = request, case, kind, variant,
 pos, token, cont; meta.json.  The labels logits_LL.npy and W_LL.npy
 are not read: W_l comes from the GGUF (as in `extract`), and every score is W_l times a row of x, xmix or rest.
 
@@ -217,8 +217,11 @@ def picks_mask(idx, NE):
 def measure_layer(d, l, W, K, tok, ids_all, prev, items, kind_of, cases_variant, meta, seed):
     X = np.load(os.path.join(d, "x_%02d.npy" % l), mmap_mode="r")
     XM = np.load(os.path.join(d, "xmix_%02d.npy" % l), mmap_mode="r")
-    HAVE = np.load(os.path.join(d, "have_%02d.npy" % l))
     n, H = X.shape
+    # the writer (router_offline.py extract) stores have as uint8 [n, 1]; accept [n] too
+    HAVE = np.load(os.path.join(d, "have_%02d.npy" % l)).reshape(-1)
+    if HAVE.shape[0] != n:
+        raise SystemExit("layer %d: have has %d rows, x has %d" % (l, HAVE.shape[0], n))
     NE = W.shape[0]
     if W.shape[1] != H:
         raise SystemExit("layer %d: router width %d, x width %d" % (l, W.shape[1], H))
