@@ -619,42 +619,52 @@ test: ranks 3-7, as asked).
 
 ### 17.1 Inventory of the host's stand-in events (16 Dec, read-only; tools/router_grad/standin_inventory.py)
 
-- **The sample files (SPEC-substitute-fit stage 1a, src/core/subfit_samples.cpp).** Each stand-in event is one tag-1 record
-  (layer, wanted e, stand-in s, rank, x, ys, ye as bf16); probes are tag-2 records (layer, e, rank, w, x, ye). Nine files
-  named `subfit-samples-5400e1aece241c0f.bin`, all 46,120,266 bytes, all the same sha1 (2bcaca14...): one file, nine copies
-  (proftest/{base,both,cost,keep,served,wanted}, proftest-backup/data, /home/Projects/hotrod/Strata/data, and a /root/.claude
-  job backup). Header: n_embd 2560, n_layers 48, version 1. **Not the 35B** (35B is H 2048, 40 layers, 256 experts).
-- **Content of that file (one copy, all records read):** 2,875 stand-in records and 189 probe records; the byte count matches
-  exactly (2,875 x 15,368 + 189 x 10,250 + 16). Stand-in layers: 0 (2,801), 1 (68), 2 (5), 3 (1). Stand-in ranks: 2 (842),
-  3 (566), 4 (382), 5 (333), 6 (316), 7 (232), 8 (137), 9 (67). Probe layers: 26 distinct layers, 0 (147) the most.
-- **No sample file exists for the 35B.** A full search of /mnt/nvme, /home and /root (`find -name 'subfit-samples*'`) finds
-  only the 2560/48 files above.
-- **The learned files (SFLN, not events; they hold the fitted pair state).** Every learned file with fingerprint e4a5b7c1fddfcbf0
-  (n 2048, 40 layers) found under /mnt/nvme (qwen4-pack, qdh/gate, qdh/router, geo/w1-w3) has a pair count of 0 in the header (read by the layout of subfit_learn.cpp:626-720). The Qwen file
-  (`proftest/both/subfit-learn-5400e1aece241c0f.bin`, n 2560, 48 layers) has 560 pairs. So no 35B stand-in pair was ever learned.
-- **Who writes the sample file.** `STRATA_SUBFIT_LOG=1` (src/program/generate.cpp:15167-15172) puts `subfit-samples-<model
-  fingerprint>.bin` in the directory of the expert profile (`--expert-profile`, else `--expert-profile-save`). A record is
-  written for each stand-in whose exact successor window ran (verify.cpp:2916-2943). The cap is 300 MB (subfit_samples.hpp:24):
-  for the 35B that is about 25,000 stand-in records (12,296 bytes each). The same switch turns the learn tap on in observe mode
-  (verify.cpp:2655-2660): no correction is applied, the answers stay the default's.
-- **Serving config of the 35B that the sampler would need** (the grad1 config, /mnt/nvme/strata-data/qdh/router/grad1/grad_cfg.json,
-  with stand-ins OFF there: `STRATA_ROUTE_RESIDENT=0`): pack /mnt/nvme/qwen4-pack/ud-q4_k_xl, native GGUF
-  Qwen4-35B-A3B-UD-Q4_K_XL, `--max-context 262144`, `STRATA_LEARN_PROFILE=0`.
+- **The Qwen sample files (not the 35B).** Nine files `subfit-samples-5400e1aece241c0f.bin`, all 46,120,266 bytes, one sha1
+  (2bcaca14...): proftest/{base,both,cost,keep,served,wanted}, proftest-backup/data, /home/Projects/hotrod/Strata/data and a
+  /root/.claude job backup. Header: n_embd 2560, n_layers 48. One copy, all records read: 2,875 stand-in records (tag 1), 189
+  probe records (tag 2); the byte count matches exactly. Stand-in layers: 0 (2,801), 1 (68), 2 (5), 3 (1). Ranks 2-9 (2: 842 ...
+  9: 67).
+- **A 35B sample file WAS written on 14 Dec and is gone.** The engine run started 14 Dec 22:38:11 (Qwen4 binary, Unsloth GGUF
+  with the e4a5b7c1fddfcbf0 fingerprint) logged `strata subfit: samples to /mnt/nvme/qwen4-pack/learned/subfit-samples-e4a5b7c1fddfcbf0.bin`
+  and `subfit log: N samples written` for six requests: 90, 427, 459, 50, 3, 508 records (1,537 in all, the file reached 13.4 MB,
+  probes included). The file is NOT on disk now: `find /mnt /root /home /tmp` on 16 Dec finds no e4a5 sample file.
+  qwen4-pack/learned was last changed 15 Dec 22:51; the cause of the removal is not in the logs (not established).
+- **Why the 16 Dec 00:54 recording wrote nothing (found in the code; the log agrees).** The sampler needs, in verify.cpp
+  (line 3944 `lrn_on`, 3952 `sp_on`), `route_resident_cfg().fragile_on` = `STRATA_FRAGILE_RECHECK=1` (verify.cpp:531), together with
+  `STRATA_SUBFIT_LOG=1`, a stand-in margin > 0 and the other conditions. Without the re-check, `sp_on` is false and nothing is
+  opened, written or printed: the 00:54 engine log has no `subfit` line at all, and no `recheck gate state loaded` line (that
+  line needs the gate, verify.cpp:537 `gate_on` = fragile and STRATA_RECHECK_GATE not 0). The 14 Dec run has that line (log
+  line 1173386), so it ran with the re-check on. The message "re-check off: fixed at the learned value" in the log is the budget
+  tuning's message, not the sampler gate. Whether STRATA_SUBFIT_LOG itself reached the engine cannot be seen in the log; the
+  extra-env route did carry STRATA_QDH_ROW (refusal lines in the log), so it probably did. The sampler code is the same in
+  /home/Projects/hotrod/Strata-q4 (784aaf602, the source of the Qwen4 binary family; the binary's own build commit is not recorded).
+- **The learned files (SFLN, pair state, not events).** Every e4a5b7c1fddfcbf0 learned file under /mnt/nvme has pair count 0 in
+  its header (subfit_learn.cpp:626-720). The Qwen learned file (5400e1..., 48 layers) has 560 pairs.
+- **Rate, from the 14 Dec run.** 1,537 records over about 20,500 generated tokens (about 0.075 records per token) at about 110
+  tok/s decode (the re-check's speed was not measured here). Long answers (5,000-6,000 tokens) gave 400-500 records each.
+- **Who writes it.** `STRATA_SUBFIT_LOG=1` (src/program/generate.cpp:15167-15172) sets the path
+  `<dir of --expert-profile>/subfit-samples-<model fp>.bin`; the file opens at the first decode window (verify.cpp:2841-2849).
+  A record per stand-in whose exact successor ran (verify.cpp:2943). Cap 300 MB (subfit_samples.hpp:24): about 25,000 35B
+  stand-in records (12,296 bytes each).
 
-**Recording needed (not run: this worktree runs no engine and the GPU and port 8095 are not used here).** For the main session
-to run on the GPU when it is free:
-1. The 35B serving config with the stand-ins ON and the sampler on: the grad1 config's args and env, plus
-   `STRATA_SUBFIT_LOG=1`, and `STRATA_ROUTE_RESIDENT` set to a positive stand-in margin (the value is not in this tree; the
-   engine default is 0 = off, serve/engine_switches.py:100; the main session picks it). Keep `STRATA_ROUTE_WMAX` unset (0.099).
-   Set `STRATA_ROUTE_RESIDENT_RANKS` to cover rank 3-7 (the default is 6-9). `--expert-profile` points into a fresh directory, so
-   the file is `subfit-samples-e4a5b7c1fddfcbf0.bin` there.
-2. The prompts: the grad1 set (20 prompts) or the 80-question set, whichever is used for the other 35B legs. The sample write is on
-   the decode stand-in path (verify.cpp:2943); whether prefill stand-ins write records was not checked, so the run must be decode.
-3. How many: at least 2,000 stand-in records with rank 3-7 at each of the five map layers (0, 1, 2, 4, 14), so the per-layer
-   medians have a usable count. The run length in minutes is NOT known (the Qwen file's run length is not recorded); measure it
-   by the record count while it runs (the file grows by 12,296 bytes per record).
-4. The output: the sampler file, plus its header check with `standin_inventory.py`. Then the step-2 comparison can run offline
-   (the donor's forward and return maps are in /mnt/nvme/strata-data/qdh/align1/maps/).
+**Corrected recording recipe (to be run by the main session on the GPU; this note runs nothing).** Put these in the extra-env
+file (`q4_extra_env.json`, merged by make_qwen4_cfg.py after the variant env) or in the grad1 config's env:
+- `STRATA_SUBFIT_LOG=1` (the sampler).
+- `STRATA_FRAGILE_RECHECK=1` (REQUIRED: the sampler's gate; the re-check's gate follows it). The switch's own description
+  (engine_switches.py) is: compute an uncertain word again exactly; slower. Whether answers change was not checked here. It is the
+  switch the 14 Dec run had.
+- `STRATA_STANDIN_LEARN=observe` (explicit: observe mode, no correction applied, the answers stay the default's).
+- `STRATA_ROUTE_RESIDENT=1e30` (margin > 0; the log shows margin 1e+30 with ranks 3-7 already).
+- `STRATA_ROUTE_RESIDENT_RANKS=3-7`, `STRATA_ROUTE_RESIDENT_EDGE=1`, `STRATA_ROUTE_WMAX` unset (0.099).
+- `STRATA_LEARN_PROFILE=0`; `STRATA_MASK` unset or 0 (mask learning is gated on the re-check too, verify.cpp:3935; keep it off for a clean recording).
+- Args: the 35B Unsloth GGUF and the qwen4-pack/ud-q4_k_xl pack as in the 00:54 run (fingerprint e4a5b7c1fddfcbf0), `--expert-profile`
+  pointing into a fresh directory (the samples land there), `--max-context 262144`.
+
+Volume and minutes: 2,000 records per layer at five layers is about 10,000 records in total, about 130,000 decode tokens at the
+14 Dec rate (about 20 minutes at 110 tok/s; longer with the re-check on, which was not timed). Layers: NOT known. The Qwen file
+had 97% of its stand-in records at layer 0, so the concentration risk is real; count with
+`standin_inventory.py` while or after the run and keep only the layers that reach 2,000 records at ranks 3-7 (the 14 Dec file
+is gone, so its layer split is unknown). The test's layer list (0, 1, 2, 4, 14) stays until that count says otherwise.
 
 ### 17.2 Results
 
@@ -668,8 +678,8 @@ from the stand-in test.
 ### 17.3 Reading in plain words
 
 Nothing about the donor's stand-in value can be said from the 35B yet. The 2560/48 file that does exist has the donor's shape (H 2560, 48 layers) and
-the fingerprint of the November Qwen serving model; the header alone does not say which, and it is not the host, so it is not used for the 35B question. The only fact that follows from 17.1 is
-that the 35B's stand-in pairs were never learned (count 0) and its sample file was never written.
+the fingerprint of the November Qwen serving model; the header alone does not say which, and it is not the host, so it is not used for the 35B question. The facts that follow from 17.1: the 35B's stand-in pairs were never
+learned (count 0), and the one 35B sample file (14 Dec) is gone, so no 35B event data is available to this test today.
 
 ### 17.4 Tests
 
