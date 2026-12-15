@@ -226,6 +226,8 @@ ROWS = [
     ("STRATA_HARM_IDLE", "Idle exact check", "toggle", False,
      "After a request, while no request is waiting, recompute its tokens exactly and count the close calls that would have flipped (opt-in; the answers are not changed).",
      env_on_off()),
+    ("STRATA_HARM_IDLE_WAIT", "Idle exact check wait", "number", 5.0,
+     "Seconds the server must be idle before the idle exact check starts (STRATA_HARM_IDLE).", num(0, False)),
     ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 128.0,
      "Every this many steps one is measured without help.", num(1, True)),
     ("STRATA_SUBFIT_APPLY", "Stand-in correction", "words", "off", "Correct a stand-in's output toward the missing expert.",

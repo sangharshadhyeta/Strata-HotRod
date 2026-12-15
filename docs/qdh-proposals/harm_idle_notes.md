@@ -405,3 +405,67 @@ mirrors `window_logprobs` line for line, not compiled); that `route_harm_idle_se
 `verify.hpp`, defined without `static`; same pattern as `route_fragile_settle`); the RAM cost of the snapshot for a long request; the
 restore's time; the prompt path re-run on a session with an existing prefix (not checked). The header compiles alone
 (`g++ -fsyntax-only` on `harm_idle.hpp`); nothing else was compiled.
+
+---
+
+## As built, round 3 (15 Dec, branch `qdh-harm-idle2`): the server half and the request line; the engine replay is not wired
+
+**Design followed.** The idle pass is an internal request through the existing machinery, not a hoisted loop. The server sends
+the conversation's tokens as a warm-style read (`Service.warm` pattern, max_new 1, nothing saved) with `harm=1` on the engine
+line. A real request cancels a running pass through the existing `_supersede` / engine STOP path, then runs as usual.
+
+**Request line.** `harm=1` (a key of the `GEN` / `GENI` line, next to `pin=`). Emitted by `StrataEngine.sampling_keys` when the
+sampling dict carries `_strata_harm: True`. Unknown keys are skipped by older engines.
+
+**Server timing rule (`serve/server.py`).**
+- `HARM_IDLE_WAIT` (`STRATA_HARM_IDLE_WAIT`, default 5 s, `serve/engine_switches.py` row added) at `serve/server.py:3827`.
+- `harm_pass_due` (`:3836`): the held conversation (`pcache.held`) is non-empty, the server has been idle (no busy, no queue) for the
+  wait, and the conversation differs from the last one passed. Pure function, tested.
+- `_harm_idle_loop` (`:4572`): a daemon thread started in `Service.__init__` when `STRATA_HARM_IDLE` is set (`:3870-3875`). It polls
+  every 0.5 s. One pass at a time (this loop is the only sender). A finished pass is not repeated for the same conversation; a
+  cancelled pass is retried after the next idle gap.
+- `harm_pass` (`:4597`): the warm-style run with `{"_strata_warm": rec, "_strata_harm": True}`.
+- Cancel rule: `_supersede` (`:4569`) cancels every harm record, whatever its prefix. A real request therefore always gives the pass
+  way. A client cannot inject the marker: the body's `_strata_harm` is popped at `:6781`.
+- The server line rule: `sampling_keys` (`:1372`) adds ` harm=1`.
+
+**Engine hooks (`src/program/generate.cpp`).**
+- `req_harm_pass` declared `:15853`; parsed in the request-line loop `:15905` (`key == "harm"`).
+- `:15937` logs `strata serve: harm pass (STRATA_HARM_IDLE): exact replay not wired yet; read as a warm read`.
+- Nothing else reads `req_harm_pass`. The exact replay is NOT built (see the list below).
+
+**Latency bound for a user request that arrives mid-pass (stated, not measured).** The engine checks `stop_req` between prompt
+windows (`read_windows`, `generate.cpp:16801`), so the new request waits for at most one window of the pass. In the designed
+version it would then wait for the restore of the snapshot (`t_restore(L)`, the K/V and GDN bytes of the conversation). The restore is
+not written, so the bound is currently one window plus whatever the warm-style read does on STOP. Count it in test (b).
+
+**Not built in round 3 (blockers, file:line for the next round):**
+1. Forced recompute: the reuse decision at `generate.cpp:16157-16180` (live, checkpoints) and the parked / slot branches
+   (`:16361`, `:16396`, `:16441`, `:16496`) must be skipped when `req_harm_pass`; the `resume == 0` path (`:16572`) then zeroes the
+   session.
+2. The window hook: `read_windows` (`generate.cpp:16787`) must take the serial loop for a harm pass (the `read_windows_pl` branch at
+   `:16790` is bypassed only when `!req_harm_pass`), call `window_exact_top1` after `ver.run` (`:16808`), and call
+   `route_harm_idle_settle` per row against the stored stand-in tops. The head sampling is off in that loop (`NoHeadSampling`,
+   `:16792`): check that `head_logits_` is still written with it off before relying on `window_exact_top1`.
+3. Snapshot and restore: `conversation_snapshot_save` before the pass (the view as at `generate.cpp:11624`, `ConversationView{live,
+   live_imgs, checks, cvec}`), `conversation_snapshot_restore` on cancel (in the request-end block, `generate.cpp:19770-19787`, where
+   `cancelled` is known). The RAM admission is the parking code's (`:11600-11615`). Not written.
+4. Decode-side recording: `dyn_top1_` is produced only when `dyn_on || fragile_on` (`verify.cpp:3905`, `:3909`, `:6653`). Under
+   `STRATA_HARM_IDLE` it must be enabled and read once per decode window into `HarmIdleStore` (`include/strata/core/harm_idle.hpp`).
+   The between-window spot is not located; `route_fragile_gaps` (`verify.cpp:9127`) is the only reader today.
+5. The request-end log line (pass start, abandon, finish, positions, flips, pass ms, snapshot bytes, K/V length before and after).
+6. The mask learner and the subfit learner are NOT fed in this round (owner's rule): budget search only, once (1)-(5) exist.
+
+**Warning for anyone who sets `STRATA_HARM_IDLE=1` now.** The server will send `harm=1` reads after idle gaps. The engine reads
+them as ordinary warm reads: no exact recompute, no flip count, no snapshot. They cost GPU time for nothing. Do not enable it on 8095
+until blockers 1-5 are in.
+
+**First-test checks (when the engine half exists).**
+(a) Same answer for a request that arrives mid-pass as for the same request without a pass (greedy, same tokens, same seed).
+(b) Added latency for that request: measured, to be compared with the bound above (one window plus the restore).
+(c) The next turn reuses the K/V: its `RESUME` equals the conversation length after the pass, and the reused tokens are not re-read.
+
+**What could not be verified (no build, no engine run, no 8095).** The server half is tested by `serve/test_server.py` (351 tests,
+OK) and by direct checks of `harm_pass_due`, the key line and the cancel rule. `generate.cpp` was not compiled; the three engine
+edits (`:15853`, `:15905`, `:15937`) are plain declarations, a key branch and a log line. The warm-style read's behaviour under
+STOP and its prompt-cache effects were read, not run.
