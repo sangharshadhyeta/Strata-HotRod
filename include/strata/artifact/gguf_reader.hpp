@@ -628,9 +628,9 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
 
 /// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
 /// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
-/// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
-/// keeps the compiled value.  The keys that describe one thing twice (the interval and `compress_ratios`, the key
-/// and value head widths, the routed and shared expert widths) must agree.
+/// keys every qwen4exp file has carried since the first guard, and the expert FFN width, are required; any other key the
+/// file does not carry keeps the compiled value.  The keys that describe one thing twice (the interval and
+/// `compress_ratios`, the key and value head widths, the routed and shared expert widths) must agree.
 inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
@@ -681,7 +681,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k, false},
         {"hyper_connection.count", &core::ModelGeometry::hc, false},
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr, false},
-        {"expert_feed_forward_length", &core::ModelGeometry::n_ff, false},
+        // required: the expert width is no longer compared with a table entry, so an absent key would keep the 640 default
+        {"expert_feed_forward_length", &core::ModelGeometry::n_ff, true},
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;

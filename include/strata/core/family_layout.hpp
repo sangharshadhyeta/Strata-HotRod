@@ -122,17 +122,10 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
                           supported_geometry_name(m.id), (long long) m.want);
         return buf;
     }
-    // the depth and expert limits (block_count, expert_count): checked values, not table entries
+    // the depth, expert-count and expert-FFN-width limits (block_count, expert_count, expert_feed_forward_length): checked
+    // values, not table entries.  The shared expert's width is checked against the routed one there too.
     char limit[384];
     if (geometry_limit_refusal(g, limit, sizeof limit)) return limit;
-    // the routed and shared expert widths are one width in both supported geometries (read_geometry checks the file)
-    const ModelGeometry& c = supported_geometry(m.id);
-    if (g.n_ff_shexp != c.n_ff_shexp) {
-        char buf[256];
-        std::snprintf(buf, sizeof buf, "expert_shared_feed_forward_length is %lld, this engine's kernels are built for "
-                      "%s (%lld)", (long long) g.n_ff_shexp, supported_geometry_name(m.id), (long long) c.n_ff_shexp);
-        return buf;
-    }
     return {};
 }
 

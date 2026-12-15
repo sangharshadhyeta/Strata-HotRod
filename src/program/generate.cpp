@@ -4801,6 +4801,16 @@ int main(int argc, char** argv) {
                         switch_off_for_shape("--loop-adapter", moe_shape.c_str());
                         o.loop_adapter.clear();
                     }
+                    // the S26 / V2K expert kernels (iq_kernels.cu) have instances for the tiled shapes only; another expert width
+                    // runs the generic kernels (the env switch is read there and stays off by itself): one note, when it was set
+                    if (!strata::kernels::native_expert_shape_pinned(g.n_embd, g.n_ff)) {
+                        const char* s26 = std::getenv("STRATA_EXPERT_V2");
+                        const char* v2k = std::getenv("STRATA_EXPERT_V2K");
+                        if ((s26 && s26[0] == '1') || (v2k && v2k[0] == '1')) {
+                            const std::string ffn_shape = std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff) + " experts";
+                            switch_off_for_shape("STRATA_EXPERT_V2 / STRATA_EXPERT_V2K (the S26 and V2K expert kernels)", ffn_shape.c_str());
+                        }
+                    }
                     // the remote expert tier's window buffers hold kRemoteMaxTopK picks a token (remote_experts.cpp CAP): not a switch, a memory
                     // tier, so the run stops here with the reason rather than failing mid-window
                     if (K > strata::core::kRemoteMaxTopK && (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0)) {

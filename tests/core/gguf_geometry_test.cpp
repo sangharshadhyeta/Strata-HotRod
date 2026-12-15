@@ -169,17 +169,18 @@ int main(int argc, char** argv) {
         check(r.unsupported.empty() && r.guard.empty(), "  which the kernels run, and the guard passes");
     }
     {
-        // the six keys tests/core/native_dense_ple_key_test.cpp writes: everything else is the compiled value
+        // the six keys tests/core/native_dense_ple_key_test.cpp writes, and the expert FFN width (required since the table
+        // stopped comparing it): everything else is the compiled value
         const std::vector<fixture::Kv> six = {
             fixture::str("general.architecture", "qwen4exp"), fixture::u32(p + "block_count", 48),
             fixture::u32(p + "embedding_length", 2560),       fixture::u32(p + "expert_count", 512),
             fixture::u32(p + "expert_used_count", 10),        fixture::u32(p + "attention.head_count", 24),
-            fixture::u32(p + "attention.head_count_kv", 2)};
+            fixture::u32(p + "attention.head_count_kv", 2),   fixture::u32(p + "expert_feed_forward_length", 640)};
         const Result r = run(d.path, six);
         check(r.read_err.empty() && same_shape(r.g, strata::core::kCompiledGeometry) && r.guard.empty(),
-              "only the six required keys: the rest keeps the compiled values");
+              "only the required keys: the rest keeps the compiled values");
         for (const char* key : {"block_count", "embedding_length", "expert_count", "expert_used_count",
-                                "attention.head_count", "attention.head_count_kv"}) {
+                                "attention.head_count", "attention.head_count_kv", "expert_feed_forward_length"}) {
             const Result m = run(d.path, with(six, p + key, nullptr));
             check(has(m.read_err, "missing") && has(m.read_err, key) && m.guard == m.read_err,
                   std::string("a file without ") + key + " is refused, naming it");
@@ -206,6 +207,18 @@ int main(int argc, char** argv) {
         const fixture::Kv sh = fixture::u32(p + "expert_shared_feed_forward_length", 1280);
         check(has(run(d.path, with(full_keys(), sh.key, &sh)).read_err, "expert_shared_feed_forward_length = 1280"),
               "a shared expert wider than the routed ones is refused");
+        // the expert FFN width is a checked limit, not a table entry: a width that is not a multiple of 32 is refused by
+        // name, and a multiple of 32 other than the compiled 640 is accepted on the compiled trunk
+        const fixture::Kv ff500 = fixture::u32(p + "expert_feed_forward_length", 500);
+        const fixture::Kv sh500 = fixture::u32(p + "expert_shared_feed_forward_length", 500);
+        const Result f500 = run(d.path, with(with(full_keys(), ff500.key, &ff500), sh500.key, &sh500));
+        check(f500.read_err.empty() && has(f500.unsupported, "expert_feed_forward_length = 500"),
+              "an expert width that is not a multiple of 32 is refused, naming the key");
+        const fixture::Kv ff512 = fixture::u32(p + "expert_feed_forward_length", 512);
+        const fixture::Kv sh512 = fixture::u32(p + "expert_shared_feed_forward_length", 512);
+        const Result f512 = run(d.path, with(with(full_keys(), ff512.key, &ff512), sh512.key, &sh512));
+        check(f512.read_err.empty() && f512.unsupported.empty(),
+              "a 512-wide expert on the compiled trunk is accepted (the width is not a table entry)");
         const fixture::Kv in = fixture::u32(p + "ssm.inner_size", 4096);
         check(has(run(d.path, with(full_keys(), in.key, &in)).read_err, "square heads"),
               "ssm.inner_size other than state_size x time_step_rank is refused");
