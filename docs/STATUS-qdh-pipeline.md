@@ -108,6 +108,31 @@ Decisions taken by the lead (reasons):
   at open. Risks: the gate/up/down and router reads are strided per thread (speed unmeasured); the prompt path prints a
   picks line per prompt chunk.
 - agnostic: no blocker found by reading; QFN-as-host run pending (spec (e) in the gate).
+- **row_gate run 2 (15 Dec 10:23-10:39, gate/row_gate/, stage binary beddda896, learned folders copied; "LIVE LEARNED
+  UNCHANGED"):**
+  - **Unset = old path and weight 0 = identical, on raw scores: shown.** Exact regime (stand-ins, mask, learners,
+    layer-live, tuner off), teacher-forced scorer over 4,995 positions of 5 texts: unset vs unset bit-identical
+    (logp(target) differs at 0 positions); fixed row at weight 0 vs unset bit-identical (0 positions, max |diff| 0).
+    (The serving regime is not repeatable run to run - run 1: 92% top-1 between two unset runs - so the proof needs the
+    exact regime.)
+  - Effect sizes, same regime: fixed donor expert at weight 0.1 on host layer 0: top-1 89.5%, KL 0.116, perplexity
+    6.27 vs 6.37; router mode (donor top-4 of 32 resident) at weight 1: top-1 12.5%, KL 2.69 - the input-fitted maps at
+    full weight wreck the model, as expected.
+  - Weight 1 on the server: both modes degenerate on layer 0 (garbage reasoning such as "zestyatyberk..."): the maps
+    are the input-fitted ones; the output-fitted return map is not built yet (stage 2).
+  - Weight 0.1 on the server, 16 mid-length panel items, answers read by the lead: **16/16 right in router mode and
+    16/16 in fixed mode**, no artefacts seen. Speed vs the same binary with the row off (102.2 tok/s mean, run 1):
+    router 0.1: 91.2 mean / 86.9 median (-11%); fixed 0.1: 96.4 / 96.2 (-6%). The naive kernel cost 14% for one fixed
+    expert; the new kernel 6%. The row at weight 0 on the server (speed within 1% of host alone) is not measured yet.
+  - Router-mode misses: with 32 resident donor experts (from the donor's profile), 78-99% of the donor router's top-4
+    picks on the MAPPED input fall outside the resident set (decode: 2,667 of 3,396 in one request) - the mapped
+    input does not look like the donor's own traffic; the resident set must come from the mapped traffic (or a larger
+    set). Device memory: fixed 30 MB, router with 32 resident 323 MB.
+  - **Roles exchanged (QFN host, 35B donor): the row opens and runs** on the decode path at weight 0 ("decode row on
+    layer 0 ... 213.4 MB", 0 of 43 rows applied) and at weight 1 (prompt and decode; output degenerated as above).
+  - Weight 1 = Python reference: dumps written on both paths and both role orders, but the check failed in row_ref
+    (metadata read from a tensor-only shard; the 35B's draft-head block counted as a layer). Being fixed; the check
+    re-runs on the same dumps.
 ### 4. Probe span - made memory-bounded (`qdh-fit`), not run
 ### 5. Learn - subfit_fit not yet built; idle exact pass blocked on a state decision
 - `subfit_fit`: the build target already exists (CMakeLists.txt ~2243, CUDA/HIP builds; lead checked) and the unit test
