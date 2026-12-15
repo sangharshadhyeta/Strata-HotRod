@@ -86,6 +86,11 @@ struct WeightRef {
 
     bool quantized() const { return code_bits != 0; }
 
+    /// A plain BF16 projection (a weight the pack stores unquantized, index kind 4): resident 16-bit `data`, no
+    /// quantized planes, no native GGUF blocks.  Served by the BF16 GEMV/GEMM kernels, as the indexer's projections
+    /// are.  False for every quantized tensor, so a quantized model's K/V take the same path as before.
+    bool bf16_projection() const { return !quantized() && native_data == nullptr && kind == WeightKind::Bf16InF32 && data != nullptr; }
+
     // Optional native GGUF projection, owned by NativeDense. All references in
     // one table share its scratch and must execute on one ordered session stream.
     const void* native_data = nullptr;

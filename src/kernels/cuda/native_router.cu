@@ -4022,7 +4022,6 @@ static std::string la_vis_name(const LaLearn& s, int v) {
     if (s.V != s.L) n += " pass " + std::to_string(s.vis_pass[(size_t) v]);
     return n;
 }
-// the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
 // the timed waits of the main stream (events before/after each wait on cs, see la_learn_pre_launch): their elapsed time into wait_ms_total
 static void la_flush_waits(LaLearn& s) {
     for (auto& p : s.wait_ev) {
@@ -4034,6 +4033,7 @@ static void la_flush_waits(LaLearn& s) {
     }
     s.wait_ev.clear();
 }
+// the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
 static std::string la_report_inst(LaLearn& s, const char* name) {
     const std::string pre = std::string("strata serve: ") + name;
     std::vector<unsigned long long> cnt;

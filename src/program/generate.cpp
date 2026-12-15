@@ -5772,8 +5772,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        // STRATA_MASK=<share> (opt-in, changes the output): per layer the least-used experts of the profile are masked at the router (the
-        // profile ranks every pair; a pair it does not rank counts as the least used).  The floor and edge are route-resident's
+        // STRATA_MASK=<share> (opt-in, changes the output): per layer the least-used experts are masked at the router.  "Least used" is
+        // measured use only, never the file's order: the usage scores beside --expert-profile-save (<save>.scores), else the learned profile
+        // (<save>), else the profile in use, each only when it carries use (a profile whose counts table is all zero carries none).  With no
+        // use anywhere the mask starts EMPTY (nothing masked) and the log says so.  The floor and edge are route-resident's
         // (STRATA_ROUTE_RESIDENT_RANKS, default 6 to the last rank k-1; STRATA_ROUTE_RESIDENT_EDGE, default off).  Unset: nothing here runs.
         // (default since 7 Nov: STRATA_MASK=learn when route-resident stand-ins are configured; =0 turns it off - strata::core::mask_env)
         if (const char* mv = strata::core::mask_env()) {
@@ -5789,15 +5791,52 @@ int main(int argc, char** argv) {
                 float medge = -1.0f;
                 if (const char* ev = std::getenv("STRATA_ROUTE_RESIDENT_EDGE")) medge = (float) std::atof(ev);
                 const int64_t nl = g.n_layers, ne = g.n_expert;
-                std::vector<int64_t> pos((size_t) (nl * ne), INT64_MAX);
-                for (size_t r = 0; r < profile.size(); ++r) {   // profile[r] = (layer, expert), hottest first
-                    const int64_t i = (int64_t) profile[r].first * ne + profile[r].second;
-                    if (i >= 0 && i < nl * ne && pos[(size_t) i] == INT64_MAX) pos[(size_t) i] = (int64_t) r;
+                const std::string& save_p = o.expert_profile_save;
+                const auto ranked_pos = [&](const std::vector<std::pair<int32_t, int32_t>>& prof) {
+                    std::vector<int64_t> p((size_t) (nl * ne), INT64_MAX);
+                    for (size_t r = 0; r < prof.size(); ++r) {   // prof[r] = (layer, expert), hottest first
+                        const int64_t i = (int64_t) prof[r].first * ne + prof[r].second;
+                        if (i >= 0 && i < nl * ne && p[(size_t) i] == INT64_MAX) p[(size_t) i] = (int64_t) r;
+                    }
+                    return p;
+                };
+                std::vector<int64_t> pos = ranked_pos(profile);
+                const char* src = nullptr;   // where the ranking came from (nullptr: none, the mask starts empty)
+                std::vector<float> use_slow, use_card;
+                if (!save_p.empty() && strata::core::read_profile_scores(save_p + ".scores", nl, ne, use_slow, use_card) &&
+                    std::any_of(use_slow.begin(), use_slow.end(), [](float x) { return x > 0.0f; })) {
+                    // the scores rank the pairs, the least used last; a tie keeps the profile's order, then the index
+                    std::vector<int64_t> order((size_t) (nl * ne));
+                    std::iota(order.begin(), order.end(), (int64_t) 0);
+                    std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+                        if (use_slow[(size_t) a] != use_slow[(size_t) b]) return use_slow[(size_t) a] > use_slow[(size_t) b];
+                        if (pos[(size_t) a] != pos[(size_t) b]) return pos[(size_t) a] < pos[(size_t) b];
+                        return a < b;
+                    });
+                    for (size_t r = 0; r < order.size(); ++r) pos[(size_t) order[r]] = (int64_t) r;
+                    src = "the learned usage scores";
+                } else {
+                    const bool in_use_learned = !save_p.empty() && save_p == o.expert_profile;
+                    bool learned_ok = false;
+                    if (!save_p.empty() && !in_use_learned && std::filesystem::exists(save_p) && !strata::core::profile_counts_all_zero(save_p, nl, ne)) {
+                        std::vector<std::pair<int32_t, int32_t>> learned;
+                        int64_t lslots = 0;
+                        std::string lerr;
+                        if (strata::core::read_expert_profile(save_p, nl, ne, learned, lslots, lerr)) {
+                            pos = ranked_pos(learned);
+                            learned_ok = true;
+                            src = "the learned profile";
+                        } else
+                            std::fprintf(stderr, "strata: STRATA_MASK: the learned profile %s is not used for the mask: %s\n", save_p.c_str(), lerr.c_str());
+                    }
+                    if (!learned_ok && !strata::core::profile_counts_all_zero(o.expert_profile, nl, ne))
+                        src = in_use_learned ? "the learned profile" : "the profile";   // (pos is the profile in use's ranking)
                 }
+                if (src == nullptr) std::fill(pos.begin(), pos.end(), INT64_MAX);   // no use anywhere: nothing ranks, so nothing is masked
                 std::vector<uint8_t> host((size_t) (nl * ne), 0);
                 const int64_t per = (int64_t) std::floor(share * (double) ne);
                 if (mlearn) host = strata::core::mask_learn_begin(nl, ne, pos);
-                if (!mlearn) for (int64_t il = 0; il < nl; ++il) {
+                if (!mlearn && src != nullptr) for (int64_t il = 0; il < nl; ++il) {
                     std::vector<int> order((size_t) ne);
                     std::iota(order.begin(), order.end(), 0);
                     std::stable_sort(order.begin(), order.end(),
@@ -5837,10 +5876,14 @@ int main(int argc, char** argv) {
                 // resets the shape to 512 x 10, and Verifier::init sets it again after that, so both calls stay.
                 strata::kernels::route_cfg_set_experts((int) g.n_expert, (int) g.n_expert_used);
                 std::string merr;
-                if (strata::kernels::route_mask_set(host.data(), nl, ne, mfloor, medge, merr, mlo))
-                    std::fprintf(stderr, "strata: STRATA_MASK=%.2f: %lld of %lld experts per layer masked (%s, edge %g; profile %s)\n",
-                                 share, (long long) per, (long long) ne, mfdesc, (double) medge, o.expert_profile.c_str());
-                else
+                if (strata::kernels::route_mask_set(host.data(), nl, ne, mfloor, medge, merr, mlo)) {
+                    if (src != nullptr)
+                        std::fprintf(stderr, "strata: STRATA_MASK=%.2f: %lld of %lld experts per layer masked, least used by %s (%s, edge %g; profile %s)\n",
+                                     share, (long long) per, (long long) ne, src, mfdesc, (double) medge, o.expert_profile.c_str());
+                    else
+                        std::fprintf(stderr, "strata: STRATA_MASK=%.2f: no usage evidence (no usage scores, and neither the learned profile nor the profile %s carries use): mask empty, 0 experts masked (%s, edge %g)\n",
+                                     share, o.expert_profile.c_str(), mfdesc, (double) medge);
+                } else
                     std::fprintf(stderr, "strata: STRATA_MASK: off (%s)\n", merr.c_str());
             }
         }

@@ -7824,6 +7824,13 @@ def split_joined_args(cfg: dict) -> None:
               'flag and its value (write them as two elements, e.g. "--ple-io", "mmap")', flush=True)
 
 
+def port_for(cli_port, cfg: dict) -> int:
+    """The port to listen on: --port on the command line, else the run config's "port", else 8095."""
+    if cli_port is not None:
+        return cli_port
+    return int(cfg["port"]) if cfg.get("port") is not None else 8095
+
+
 def read_config(path) -> dict:
     """The run config's JSON.  A mistake in it (a missing comma between two args, a trailing comma) is said with its
     place in the file instead of a traceback (#2267: editing "args" by hand is where it happens)."""
@@ -8101,7 +8108,8 @@ def main() -> int:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--port", type=int, default=None,
+                    help="the port to listen on (also \"port\" in the config; default: 8095)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -8144,6 +8152,7 @@ def main() -> int:
         cfg["replicas"] = a.replicas
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    a.port = port_for(a.port, cfg)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()

@@ -13,6 +13,9 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-13: RTX 4060 Ti 8 GB, Core i5-13600K, 64 GB RAM](../bench/results/2026-12-13-community-rtx-4060ti-qwen4-gsq-rco/README.md):
+  Strata-HotRod `qwen4-load` `8a06fc2e` (engine 0.1.45) with local CUDA changes, Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 262,144-token context, INT8 KV;
+  decode **83.5 tok/s without MTP and 114.1 tok/s with the file's own MTP head**, prefill 1,852 / 2,003 tok/s; monitor readings, draft acceptance not measured.
 - [2026-11-30: RTX 3060 12 GB, Ryzen 5 5600, 64 GB DDR4](../bench/results/2026-11-30-community-rtx-3060-5600-64gb-quality/README.md):
   Strata-HotRod `6cd16415`, Flash-Next IQ3_S, 131,072 context; decode about 45-49 tok/s short and 31-39 on 8K with stand-ins (17-23 without), and a coding/agent quality comparison (92.5 and 59.9 of 100 for two presets). Reported on issue #14 by tikhomirov; not reproduced by us.
 - [2026-11-26: RTX 3060 12 GB in a Proxmox LXC, Ryzen 9 5900X, 64 GB DDR4-3600, WD SN850X](../bench/results/2026-11-26-community-rtx-3060-qwen3-8-flash-next-abliterated-iq3-s/README.md):

@@ -104,9 +104,9 @@ ROWS = [
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
     ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", None,
-     "Replace a pick only when its router weight is below this; 0 = no weight limit (the rank rule alone). Unset: 0.099 with a "
-     "top-8 router (Qwen4: no wrong answers in 26 on a 16 GB / 8 GB PC, 5 of 26 with no limit) and no limit with top-10 "
-     "(Qwen3.8 reads clean without it and decodes about a third faster).", num()),
+     "Replace a pick only when its router weight is below this; 0 = no weight limit (the rank rule alone). Unset: 0.099 for "
+     "every model (Qwen4: no wrong answers in 26 on a 16 GB / 8 GB PC, 5 of 26 with no limit; Qwen3.8: without it a question "
+     "looped in its thinking in two runs of two, with it the answer is right; it costs Qwen3.8 some decode speed).", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
     ("STRATA_PREFILL_CHUNK_LEARN", "Learn prompt chunk", "toggle", None,
@@ -188,7 +188,7 @@ ROWS = [
      "feed the drafter before its first draft. Off: the drafter starts cold, as before the prompt context.", env_on_off()),
     ("STRATA_SPEC_PROB", "Sampled draft checking", "toggle", True, "Accept guesses the way sampling would.", env_on_off()),
     # learning
-    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little; learned from your use.",
+    ("STRATA_MASK", "Expert masking", "words", "learn", "Skip experts that add little: the least used by your use (none until use is measured).",
      words("0")),
     ("STRATA_STANDIN_LEARN", "Stand-in learning", "words", "0", "Learn which stand-ins are safe.", words("1", "observe")),
     ("STRATA_STANDIN_BALANCE", "Stand-in balancing", "toggle", False, "Balance how often each expert stands in.",
@@ -266,18 +266,43 @@ ROWS = [
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
     ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "Experimental: a confident decode window can stop after one pass instead of running every pass of the loop (on the 12 GB "
-     "test card a stop saved only 1-7 ms of a ~200 ms window). Off (the default) runs every pass; measure only records how big the later passes' change is and changes no output; "
-     "on skips passes, but only after shadow windows have validated the rule.",
+     "EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
+     "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
+     "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
+     "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
+     "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
+     "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
+     "when the re-check gate is off, moved live by the gate's rule 5 when it is on; STRATA_RECHECK_P_HI sets the start). The rule is armed from "
+     "the start by that threshold, but it stops nothing until shadow windows validate it: until then every confident window is a shadow, which runs the stop path "
+     "for real (the same window stopped after pass 1, coda and head included), keeps the tokens that window emitted, rewinds the probe's indexer state, then runs "
+     "every pass, and every other window runs every pass. A cut validates when its held-out confident shadow samples show that the stop's ROW 0 is the full "
+     "window's ROW 0 in at least 1 - the risk of the cases (the same one-sided 90% bound as the other learners); a validated cut is withdrawn (every window runs "
+     "every pass, one log line) when that stops holding, and validated again when it recovers. A window with no drafter probability (one "
+     "token, a suffix or chain draft, the first window) and the re-check's own windows (control, exact successor, audit, held rows) always run "
+     "every pass. Until every cut is validated each confident window is a shadow; afterwards one window in 1 / risk or fewer when the probes are dear, the exit "
+     "report prints the probe cost against the saving, and the best learned threshold for comparison; neither decides anything. It is "
+     "used with the single stage only (not with a layer split, a batch, LoopCD, the PCIe balance or the later-pass "
+     "device plan: one log line names the blocker and every window then runs every pass). It works with the look-ahead learner: a "
+     "window that stops early trains the learner nothing (its later visits did not run), and the learner's report counts those "
+     "windows apart. The log reports the fire rate. "
+     "token only learns and logs the same rule per row: a row cannot skip a pass inside a window because the GDN recurrence of the later "
+     "rows reads it (docs/OWN_MODE_LEARNER.md 9.13). It applies to the prompt read as well as to decode: measure prints, per prompt read, the "
+     "per-row change deciles of each pass (labelled prefill); on makes one decision per segment of a layer-major read (per chunk of a "
+     "chunk-major one) from the (1 - risk) quantile of the segment's row changes, against a threshold learned from the prompt reads' own "
+     "samples (never decode's), with the same held-out check, 16 units before it arms and shadow segments that run pass 2 anyway. A segment "
+     "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
+     "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
+     "when a loop adapter is loaded.",
      words("measure", "on", "token")),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
-     "The MORE button of the per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
+     "EXPERIMENTAL, off by default (the same findings as the skip button; with it on, some runs ended an answer early). The MORE button of the "
+     "per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
      "is still unconfident after the pass before it, up to the pass count the loop was loaded with (--loop-passes N, or the measured cap with "
      "--loop-passes auto). Confident is the re-check gate's word: every draft row's drafter probability is at or above its P_HI "
      "(0.9 at the start, static when the gate is off, live when it is on). A cut stops windows only after it is validated: until shadow windows show, on "
      "the held-out confident samples, that a confident window's real stop path after that pass (coda and head included) emits the full window's ROW 0 in at "
      "least 1 - the risk of the cases, every confident window is a shadow and runs every pass. A validated cut is withdrawn when that stops holding. A pass whose cut is not validated always runs; windows with no drafter confidence and the re-check's "
-     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto turns it on unless this is set. Same single-stage conditions as the "
+     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto does not turn it on. Same single-stage conditions as the "
      "skip. Applies only when a loop adapter of more than two passes is loaded. Decode only: the prompt read keeps its fixed pass count "
      "(one log line per read: prompt segments have no confidence signal to decide extra passes from).", env_on_off()),
     ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,

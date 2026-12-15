@@ -87,8 +87,11 @@ inline constexpr float kStandinWmaxDefault = 0.099f;
 /// the 8th-10th expert of ten) is on only at this top-k, and the stand-ins' weight limit is off from it up (the top-k measured clean and
 /// faster without the limit).  Any other top-k (Qwen4's 8) takes the measured-elsewhere defaults: no tail skip, the weight limit on.
 inline constexpr int kMeasuredTopK = 10;
-inline constexpr int kStandinWmaxOffTopK = kMeasuredTopK;   ///< the top-k measured clean and faster without the limit (Qwen3.8)
-inline float standin_wmax_default(int top_k) { return top_k >= kStandinWmaxOffTopK ? 0.0f : kStandinWmaxDefault; }
+/// 14 Dec: the limit is on for every top-k.  Qwen3.8 without it, on an 80-question panel read by hand: a loop in the thinking on the
+/// same question in both of two runs ("t=-0? t=-0? ...", 6,000 tokens, no answer; 98% of drafts accepted) and a dropped letter in a
+/// final line; with the limit the same question is answered in 748 characters of thinking.  The four-answer leg that had passed
+/// "no limit" on 13 Dec was too small to see a fault of about one in ten.  (top_k is kept: both callers pass it.)
+inline float standin_wmax_default(int /*top_k*/) { return kStandinWmaxDefault; }
 struct RouteCfg {
     int32_t lo;
     int32_t hi;
@@ -430,6 +433,12 @@ inline bool route_ram_floor_on() {
 /// (the host writes it, the router reads it at each launch).  Allocated once, outside graph capture, before the complement is ready.
 void route_cheap_alloc(size_t n);
 uint8_t* route_cheap_host();                                        ///< the host copy (nullptr when not allocated)
+/// STRATA_LA_STANDIN_READ: the landed table (one byte per (layer, expert), host-mapped; 1 = a stand-in-rank read-ahead has landed in RAM).
+/// route_landed_alloc sets the device address the router reads; route_landed_host is the host copy; route_landed_kept_take returns and zeroes
+/// the stand-in picks the marks kept exact since the last take (the request's log line).
+void route_landed_alloc(size_t n);
+uint8_t* route_landed_host();
+unsigned long long route_landed_kept_take();
 const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the layer's device slice (nullptr when not allocated)
 /// STRATA_LA_STANDIN_READ: the landed table (one byte per (layer, expert), host-mapped; 1 = a stand-in-rank read-ahead has landed in RAM).
 /// route_landed_alloc sets the device address the router reads; route_landed_host is the host copy; route_landed_kept_take returns and zeroes

@@ -582,7 +582,7 @@ With more than one model installed, it asks which one to start. `run-<model>.bat
   where experts live and when they move: docs/SCHEDULER.md.
 
 The defaults were measured on a Ryzen 5 7600 with an RTX 5070. Setup runs the engine's tuner on your PC after the install (HotRod,
-21 Nov: by default; `--no-calibrate` skips it, and the engine keeps tuning itself live either way; a PC that was tuned before is not tuned again); `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) does it any time. It measures the output
+21 Nov: by default; `--no-calibrate` skips it, and the engine keeps tuning itself live either way; a PC that was tuned before is not tuned again); `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) does it any time. `--no-mtp` (issue 21) leaves out the MTP draft layer: no ~5 GB download, no draft layer to convert, and no `--mtp` or `--spec` in the start line (no speculative decoding; for Qwen3.6 no draft count either). A setup run again without it fetches the layer. It measures the output
 speed with each setting and keeps one only when it is more than 3% faster. The result is remembered per PC and model
 (in the settings file next to the data folder's record), so updates keep it.
 

@@ -4672,9 +4672,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    // a plain BF16 K or V reads the BF16 mixer input as the indexer's projections do (bf16_proj)
+                    if (wk->bf16_projection()) { if (!bf16_proj(m.gemm, wk, m.mixed_bf, m.Kc, T, v.name("attn_k.weight"), err, 0, m.mixed_bf_lo)) return false; }
+                    else if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, KVW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (wv->bf16_projection()) { if (!bf16_proj(m.gemm, wv, m.mixed_bf, m.Vc, T, v.name("attn_v.weight"), err, 0, m.mixed_bf_lo)) return false; }
+                    else if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, KVW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
                     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, QFULL, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
