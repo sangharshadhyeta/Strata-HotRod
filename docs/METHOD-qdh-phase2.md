@@ -159,9 +159,13 @@ Rows are paired by token content (the two chat templates shift positions), per r
 
 *First real run (14 Dec, 8 prompts, 17,339 paired tokens, every token id equal on both sides):* best pair host
 layer 0 <-> donor layer 0, held-out R² 0.49 / 0.47 (cosine 0.86), null below zero; the other refined pairs 0.23-0.35.
-The 128-dimension coarse fit of the same pair scored 0.74: the full-width ridge overfits 8,300 training rows. Next on
-this step (agent, branch `qdh-probe`): a reduced-rank fit chosen on the validation rows, one refined pair for every host
-layer, and a measurement of what limits the fit (rows, rank or the pairing).
+*Second run (every host layer refined, rank and penalty chosen on validation; `/mnt/nvme/strata-data/qdh/align2/`):*
+of 40 host layers, 0 clear the bar, 27 are weak, 13 flat (host layers 19-21, 24, 27, 28, 30-36). Best rows: 0->0
+0.49/0.47, 1->1 0.35/0.37, 2->2 0.29/0.32, 5->6, 4->5, 14->22 about 0.25. **Correction of the first reading:** the
+full-width fit does not overfit. Held-out R² rises with rank (64: 0.29, 128: 0.36, 256: 0.42, 512: 0.48, full: 0.49),
+and the coarse 0.74 was scored on an easier target (the 128 strongest directions only), so it was never comparable.
+What limits the fit is the number of rows: at fixed rank it still grows from 500 rows (0.29) to 8,308 (0.36) and has
+not levelled off. So the next step for this stage is more recorded text (decode tokens too), not a different fit.
 
 *Bar:* held-out R² in both directions ≥ 0.5 on a clear best partner per host layer, null (shuffled targets) < 0.05.
 *If it fails:* fit on the 4-stream input instead of the mixed row, or pair by expert output instead of expert input

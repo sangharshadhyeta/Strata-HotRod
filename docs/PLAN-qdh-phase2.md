@@ -172,6 +172,20 @@ when does the cycle show? (ii) The same question at the serving temperature. (ii
 fires (stand-ins off and the mask lifted for the rest of the request - existing switches, no new code): does the loop
 break? (iv) Only then the donor row as response 2b.
 
+**Measured 14 Dec, after this section was written (one looping reply of QFN, route recorded at every layer;
+`/mnt/nvme/strata-data/qdh/loop/qfn_d013_try3.rtr`).** Without the weight limit the question looped in 3 runs of 6 on
+identical settings (the engine is not repeatable run to run, even at temperature 0). In the loop the tokens repeat with
+period 4 from about row 400 on (100%). The route does **not** go round as a whole: the share of rows whose pick set
+equals the one 4 rows earlier is 100% at layer 0, 70-95% at layer 12, 25-58% at layer 24, 12-42% at layer 36, and
+53-98% at the last layer (rising with time); the pick sets of all 48 layers together never repeat (0%). So the sentence
+above, "a loop is the routing going round in a circle", holds only at the two ends. In the middle of the stack the
+model's state keeps moving while the output stays the same: many different inner states are mapped to the same token.
+The route turns periodic together with the text, not before it (at 200-row resolution). Consequences: a memory of the
+route at a middle layer would not see "the same thing again"; the place where the trap closes is the last layers, where
+moving states are folded onto one output; and the cheap sign of a loop is the ends repeating while the middle does not.
+Also already in the tree (`docs/PREDICTOR-EXPERIMENTS.md`): the look-ahead learner is self-prediction across layers,
+and history inputs added 0-5 points to it - the picks are almost entirely a function of the current hidden state.
+
 ## 3d. The architectural answer to looping (owner's question, 14 Dec; design reasoning, not yet measured)
 
 A loop is not a fault in one component: it follows from four properties of the architecture, and each has an
@@ -188,6 +202,134 @@ The first row is the root: the route is a function of the current hidden state o
 the same experts back. Giving the router a memory of where it has been breaks the fixed point in the architecture
 itself, needs no donor, and holds for a host that fits in memory and uses no stand-ins. The other three rows make use of
 it. All four are learned parts in the end (§3c level 3); a hand-set version of each is how it is tested first.
+
+## 3e. What the router must know (owner, 14 Dec) and the record of what was tried
+
+**The requirement, in the owner's words.** Tokens may repeat; an idea that has already been thought should not. The router
+should know that *this direction or thought has already been taken*, and should have *a record of progress*. How is
+open. Two things are ruled out as the mechanism: a mechanical controller with thresholds and hand-set actions, and a
+reference table compared by likeness (the n-gram table of the owner's notes is a reference, not a history of the reply).
+The understanding has to come from the model's own state.
+
+**Record of what was measured, in order (every recording is under `/mnt/nvme/strata-data/qdh/loop/`).**
+
+| # | Question | Result | Kept? |
+| --- | --- | --- | --- |
+| 1 | Does the route (expert picks) repeat in a loop? | only at the first and last layers; the full route never repeats (§3c note) | as a fact; not a signal |
+| 2 | Does the route turn periodic before the text? | no, together with it (200-row resolution) | no early warning |
+| 3 | Is a loop tied to the question? | no: 3 runs of 6 on identical settings; the engine is not repeatable run to run at temperature 0 | a fact about the engine |
+| 4 | Does a learned state help the router predict its own picks? | already known (`docs/PREDICTOR-EXPERIMENTS.md`): the look-ahead learner is self-prediction; history adds 0-5 points. Re-measured on the 35B: the pick record adds about +0.01 over the hidden state | self-prediction alone gives the router no reason to act |
+| 5 | Likeness of the current state to earlier states (cosine, middle layers) | QFN loop: 0.65-0.72 before, 0.84-0.99 inside. But on the 35B's long division (honest step-by-step work, no loop) it is highest during the real work (up to 62% of tokens have a near twin) and lower in the true re-check (18-30%) | **rejected as a mechanism**: it sees the shape of a step, not whether its content was done before |
+| 6 | Direction, first tries: straightness of the state's path; movement of block averages (layer inputs only) | no clean separation in the loop | rejected in this form; the layer input changes too much token to token |
+
+**The two test cases.** (a) QFN, panel question d013 without the weight limit: a token loop (`t=-0?` repeated) - `qfn_d013_try3.rtr`.
+(b) The 35B, question d018 (the 100th decimal digit of 355/113): long division step by step, a change of approach, then a
+re-check of steps already done, cut off at 6,000 tokens with no answer and no token loop - `q4_longthink.rtr`. Case (b)
+holds real progress and a true revisit side by side, so it is the test for any candidate.
+
+**Candidates still open, in the order they are tested.**
+1. *Where attention looks.* To redo a thought the model has to look back at where it was written; advancing, it looks at
+   what it just wrote and at the prompt. Its attention layers (one in four) do that lookup into the K/V cache by
+   content. A small summary per token - how far back, how sharply - would be the model's own knowledge that a thought
+   was taken, with no table of ours. Not recorded by anything today: a measuring tap is being written (opt-in).
+2. *The recurrent layers' own update* (three layers in four carry a running state; its change per token is the model's
+   own movement). Needs a tap too.
+3. *A record of progress:* what in the state advances monotonically while real work is done (in case (b): the step
+   number and the remainder move on in the division and go back in the re-check). Whether such a quantity can be read
+   without knowing the task is not known.
+
+**The donor's place in this (owner, 14 Dec).** When the router knows the direction has been taken and a new one is
+needed, it looks first among the host's own experts; when the host cannot offer a new direction, it looks for one in
+the donor's experts. So a donor expert is not judged by how well it reproduces the host (the first probe's question)
+but by *what it adds*: the part of its mapped output that the host's own experts do not span. The expert probe now
+measures that share beside the likeness. This also gives the trigger of step 6 its real condition - "a new direction is
+needed and the host has none" - and it keeps the design working with no donor: then the search simply ends at the host.
+
+**Being tested now (the one test that is not an instrument of ours).** 240 paired cases (5 kinds of task, 16 items each):
+a first working, then a continuation that is new work, or the same thought in other words, or new work that reuses the
+same names and numbers. The 35B's state is recorded on each. Question: is there one direction in the state that
+separates "already had" from "new", holding on kinds of task it was not fitted on, and treating reused names with new
+content as new? If yes, it is the model's own knowledge and the router is already being handed it. If no, the model
+does not carry it and it has to be learned in. (`/root/.claude/jobs/743230e4/tmp/thought/`, trace under
+`/mnt/nvme/strata-data/qdh/thought/`.)
+
+**Result of the paired-case test (14 Dec, the 35B, exact weights; 80 items x 3 continuations, 240 cases, every token
+recorded; scripts and outputs in `/root/.claude/jobs/743230e4/tmp/thought/`, trace `…/qdh/thought/q4_pairs.rtr2`).**
+One direction per layer, fitted on four kinds of task and tested on the fifth (arithmetic, code trace, long division,
+ordering facts, record entries):
+
+| Layer | "already had" scores above "new" on the unseen kind | the same with labels shuffled | where "same names, new content" falls (0 = new, 1 = already had) |
+| --- | --- | --- | --- |
+| 0 | 85% | 49% | 0.81 |
+| 5 | 99% | 58% | 0.57 |
+| 10 | 100% (80 of 80) | 46% | 0.61 |
+| 20 | 100% | 53% | 0.38 |
+| 25 | 100% | 48% | 0.24 |
+| 30 | 100% | 51% | 0.36 |
+| 39 | 100% | 52% | 0.28 |
+
+So the state does carry it: from layer 5 up, a single direction separates a thought already had from new work on kinds
+of task it never saw, and from layer 20 up it treats reused names with new content mostly as new. It is the model's
+own; nothing in it was written by us. Applied unchanged to the real reply of §3e case (b): the long division scores as
+new work (-0.2 to -0.3 at layer 20, rows 1000-3500) and everything after it, the change of approach and the re-check,
+scores higher (0 to +0.14) - the reverse of the likeness measure, which had flagged the honest division.
+**Limits:** the cases are templated; "already had" shares more tokens with the first working than the control does, so
+part of the direction may still be token reuse (the next control: the same thought with no token in common, e.g.
+numbers in digits against numbers in words); one real reply; on real text the scores are small beside the +-0.5 of the
+fitted cases; only the 35B so far.
+
+**The control and what followed (14 Dec, later).**
+- *No number token in common* (80 new items: the facts with numbers in digits once and in words the other time; trace
+  `q4_pairs2.rtr2`). The earlier direction, applied with no refit: "already had" above "new" in 100% of items at layers
+  10, 20, 30; mean scores +0.28 / +0.29 / +0.32 for the redo in the other notation, -0.37 / -0.37 / -0.45 for new work,
+  +0.46 / +0.37 / +0.41 for a redo in the same notation. So it is the thought, not reused tokens. A fresh fit holds on
+  an unseen kind of task (100%); the two independently fitted directions have cosine about 0.7; the score is nearly
+  centred between the two classes (midpoint within 0.27 of a gap).
+- *The experts already split on it.* From the router's own picks in the same recording: the shares of the experts
+  separate "already had" from "new" on an unseen kind of task in 100% of items at layers 10-30 (85% at layer 5, 97% at
+  39). Examples: layer 30 expert 5, 4.6% of picks in new work against 1.1%, in every item; layer 39 expert 89, 3.0%
+  against 0.3% (98% of items); layer 20 expert 59, 4.8% against 2.2% (every item); layer 10 expert 57, 0.8% when the
+  thought was already had against 0.1%. The model has experts for new work and experts for going over old ground, and
+  its router is already choosing between them.
+- *What this makes possible - the router that knows its state, as one term.* The router's score is the state times a
+  matrix. Adding `alpha * b w^T` to that matrix per layer (w = the measured direction, b = the measured split of the
+  experts, alpha one strength) gives `score_e + alpha * b_e * (w . x)`: when the state says "already had", the experts
+  that do new work are raised. alpha = 0 is today's router bit for bit; the model's files are untouched (a side file);
+  no donor is needed, and the donor's experts are the next place to look when the host's are not enough. Being built as
+  an opt-in (`STRATA_ROUTER_DELTA`, branch `qdh-controller`); w and b are being computed for all 40 layers.
+- *Not shown yet:* that the term changes what the model does (the causal test: the re-check of case (b), then the QFN
+  loop with QFN's own direction and split); natural text instead of templated cases; what it costs on ordinary answers
+  (the panel).
+
+**The causal tests of the router term (14 Dec, night). Result: the hand-set push does not help and is disqualified.**
+- *The same direction exists in QFN* (240 cases, exact experts, `qfn_pairs2.rtr2`): chance at layers 0-1, 96-99% at 3-6,
+  100% of items on an unseen kind of task from layer 7 to 47, shuffled labels at chance. Two different models, the same
+  structure.
+- *The experts' part is already in the router matrix:* each expert's own response to the direction (its row times the
+  direction) agrees with the measured split at -0.6 to -0.8 on the experts with a clear preference (the router lowers
+  the new-work experts as the state moves to "already had"). So the term needs only the direction and one strength per
+  layer; a side file in that form was built for both models. The direction itself is not one of the matrix's main
+  directions (best match about 0.1) and has to be found from paired cases.
+- *QFN token loop* (the reproducible `t=-0?` question, weight limit off, fresh start per run, term confirmed applied):
+  no term 1 loop in 5, term 0.5 0 in 5, term 1.0 1 in 5; baseline over 21 earlier runs 7 loops. No effect. Reason,
+  measured: inside the loop the direction does not fire (scores about 0, against -0.5 for new work and +0.5 for a
+  thought already had). **A token loop is not, in the model's own state, a thought had again; it is a breakdown.** The
+  two were being treated as one thing; they are two. What prevents the loop here is the stand-in weight limit.
+- *The 35B on long thinking* (the 8 panel questions with the longest thinking, 4 runs per arm in alternating blocks,
+  term 0.5 with the measured split, 27 layers patched): thinking, summed over questions, 13,679 characters without the
+  term and 15,940 with it - not shorter. **One wrong answer with the term** (d012: 99946 for 64999, 1 run of 32; 0 of
+  32 without, and none in any earlier unpatched run): by the rule that a wrong exact answer disqualifies, this setting
+  is out. The long division with room to finish (16,000 tokens) is answered correctly in all four runs, with or
+  without the term (15,302 and 12,957 tokens without; 7,603 and 14,917 with): the earlier "runs out of tokens" was the
+  6,000-token limit, and its re-verification is by other methods, not a thought had again.
+- *Reading:* the model knows when it is on ground it has covered, in both models, and its routing follows that. Pushing
+  the routing against it by a fixed amount does not make it think less and can make it wrong - going back over work
+  is sometimes how it catches an error. So the direction is an input the router should have, and what it does with it
+  has to be learned from outcomes, as the owner said from the start (not a mechanical controller). The next question is
+  the outcome: which returns to old ground change the answer and which change nothing.
+
+**What stays open after the signal is found:** what the router does with it. That is learned, not written; the only
+outcome available today is how a reply ended (normal stop against the token limit), sparse and late.
 
 ## 4. Steps, each with a stop/go bar
 
