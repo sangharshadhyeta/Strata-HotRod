@@ -26,6 +26,12 @@ Rules, all enforced:
     sum(ple.head_vocab_sizes) (160003086) by 498. Its size is NOT reduced by this tool.
   - Metadata: every key is copied with its original GGUF type; the keys named above are changed; split.* keys are
     removed (the output is one file); geo_cut.source and geo_cut.args are added.
+  - --reuse-tail-shards: instead of one file, the output is a split model. Shard 1 (--out must end in
+    -00001-of-0000M.gguf) holds the cut tensors with split.no 0, split.count M, split.tensors.count = the cut's total;
+    shards 2..M are symlinks to the source's own shard files. Refused unless every tensor of those shards is copied
+    unchanged, nothing is dropped there, and the total equals the source's split.tensors.count (the symlinked headers
+    carry that value; the engine's split check refuses a directory total that disagrees). Chaining resolves to the
+    real file. The output is re-opened with the split checks before the call returns; on failure it is removed.
   - The output is written as one GGUF v3 file, alignment as in the source, tensor data streamed in chunks. Peak RAM
     is one chunk (about 16 MB) plus the metadata; tensor data is read with plain seek/read, not mmap, so mapped
     pages do not count toward RSS.
@@ -180,6 +186,7 @@ def cols_stream(path, base, slab, rowb, d1, kb, pb, ne) -> Stream:
 class Item:
     def __init__(self, name, shape, type_name, stream, how):
         self.name, self.shape, self.type_name, self.stream, self.how = name, list(shape), type_name, stream, how
+        self.shard = 0                      # index of the source shard the tensor is read from
 
     @property
     def nbytes(self):
@@ -295,19 +302,59 @@ def plan_tensor(path, g, t, c: Cfg):
 
 
 def plan_all(paths, files, c: Cfg):
+    """(items, dropped): dropped is a list of (source shard index, tensor name)."""
     items, dropped = [], []
-    for p, g in zip(paths, files):
+    for si, (p, g) in enumerate(zip(paths, files)):
         for t in g.tensors:
             it = plan_tensor(p, g, t, c)
             if it is None:
-                dropped.append(t.name)
+                dropped.append((si, t.name))
             else:
+                it.shard = si
                 items.append(it)
     return items, dropped
 
 
-def plan_metadata(md, types, c: Cfg, args, argv_text, sources):
-    """New metadata dict {key: (type label, value)} and the list of human-readable changes."""
+def check_reuse(paths, files, items, dropped):
+    """--reuse-tail-shards: source shards 2..M are symlinked into the output, so each must come through the plan
+    unchanged, and the tensor total must stay the source's split.tensors.count (the symlinked headers carry that
+    value and the engine refuses a split model whose shard directories do not add up to it)."""
+    M = len(paths)
+    if M < 2:
+        refuse("--reuse-tail-shards: the source is a single file; there is no shard 2 to reuse")
+    for k in range(1, M):
+        gone = [n for s, n in dropped if s == k]
+        if gone:
+            refuse(f"--reuse-tail-shards: {gone[0]} in {paths[k].name} is dropped by this cut (--layers / --drop-mtp), "
+                   "but the symlinked shard would still hold it")
+        for it in items:
+            if it.shard == k and it.how != "copy":
+                refuse(f"--reuse-tail-shards: {it.name} in {paths[k].name} is changed by the plan ({it.how}); "
+                       "that shard cannot be symlinked")
+    if not any(it.shard == 0 for it in items):
+        refuse("--reuse-tail-shards: no tensor is left for shard 1")
+    total = len(items)
+    src_total = files[0].metadata.get("split.tensors.count")
+    if src_total is not None and total != src_total:
+        refuse(f"--reuse-tail-shards: the cut holds {total} tensors but the source's split.tensors.count is {src_total}; "
+               "the symlinked shards declare the source count, which the engine checks against the directories. "
+               "Use a cut that keeps every tensor (no --drop-mtp, no --layers), or drop the option")
+    return {"M": M, "total": total, "targets": [os.path.realpath(p) for p in paths[1:]]}
+
+
+def tail_outputs(out_path: pathlib.Path, M: int):
+    """Names of output shards 2..M for --out ...-00001-of-0000M.gguf (refused otherwise, naming the expected name)."""
+    want = "-00001-of-%05d.gguf" % M
+    if not out_path.name.endswith(want):
+        refuse(f"--reuse-tail-shards: --out must end in {want} (the source has {M} shards), e.g. NAME{want}; "
+               f"got {out_path.name}")
+    stem = out_path.name[:-len(want)]
+    return [out_path.with_name(stem + "-%05d-of-%05d.gguf" % (k, M)) for k in range(2, M + 1)]
+
+
+def plan_metadata(md, types, c: Cfg, args, argv_text, sources, split=None):
+    """New metadata dict {key: (type label, value)} and the list of human-readable changes.
+    split: None for one output file; (M, total) for shard 1 of an M-shard output with `total` tensors."""
     P = c.P
     new = {}
     changes = []
@@ -325,7 +372,8 @@ def plan_metadata(md, types, c: Cfg, args, argv_text, sources):
 
     for k in md:
         if k in SPLIT_KEYS:
-            changes.append(f"{k}: removed (single output file)")
+            if split is None:
+                changes.append(f"{k}: removed (single output file)")
             continue
         v = md[k]
         if k == P + "block_count":
@@ -347,6 +395,12 @@ def plan_metadata(md, types, c: Cfg, args, argv_text, sources):
             changes.append(f"  (per-layer array cut to the kept blocks: {k})")
         else:
             new[k] = (types[k], v)
+    if split is not None:
+        M, total = split
+        new["split.no"] = ("u32", 0)
+        new["split.count"] = ("u32", M)
+        new["split.tensors.count"] = ("u32", total)
+        changes.append(f"split output: shard 1 of {M}; split.no 0, split.count {M}, split.tensors.count {total}")
     new["geo_cut.source"] = ("string", ", ".join(sources))
     new["geo_cut.args"] = ("string", argv_text)
     changes.append("geo_cut.source, geo_cut.args: added")
@@ -408,8 +462,13 @@ def build(args, argv_text):
         refuse("--ffn must be at least 1")
     align = md.get("general.alignment", 32)
     items, dropped = plan_all(paths, files, c)
-    meta, changes = plan_metadata(md, types, c, args, argv_text, [p.name for p in paths])
-    return c, items, dropped, meta, changes, align, paths, files
+    reuse = None
+    split = None
+    if args.reuse_tail_shards:
+        reuse = check_reuse(paths, files, items, dropped)
+        split = (reuse["M"], reuse["total"])
+    meta, changes = plan_metadata(md, types, c, args, argv_text, [p.name for p in paths], split)
+    return c, items, dropped, meta, changes, align, paths, files, reuse
 
 
 def print_plan(c, items, dropped, changes, total, header_len):
@@ -438,6 +497,9 @@ def main(argv=None, out_root: str = OUT_ROOT) -> int:
     ap.add_argument("--layers", type=int, help="keep trunk layers 0..L-1 (multiple of full_attention_interval)")
     ap.add_argument("--drop-mtp", action="store_true", help="drop the nextn (MTP) block")
     ap.add_argument("--dry-run", action="store_true", help="print the plan; write nothing")
+    ap.add_argument("--reuse-tail-shards", action="store_true",
+                    help="write a split model: shard 1 = the cut (--out must end in -00001-of-0000M.gguf) and shards "
+                         "2..M are symlinks to the source's shards, which must be copied unchanged by the plan")
     args = ap.parse_args(argv)
     # geo_cut.args records the recipe, not the run: --out and --dry-run do not change the content
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -459,19 +521,32 @@ def main(argv=None, out_root: str = OUT_ROOT) -> int:
             out_path = check_out(args.out, out_root)
         elif args.out:
             out_path = check_out(args.out, out_root)
-        c, items, dropped, meta, changes, align, paths, files = build(args, argv_text)
+        c, items, dropped, meta, changes, align, paths, files, reuse = build(args, argv_text)
+        tails = []
+        if reuse is not None and args.out:
+            tails = tail_outputs(out_path, reuse["M"])
+            for t in tails:
+                if os.path.lexists(t):
+                    refuse(f"{t} already exists, refusing to overwrite")
+        # with --reuse-tail-shards only shard 1's tensors are written; shards 2..M are symlinks
+        own = [it for it in items if reuse is None or it.shard == 0]
 
         # the writer's header is built from the same metadata and directory the file will have
         w = W.GGUFWriter(alignment=align)
         for k, (t, v) in meta.items():
             w.metadata[k] = (t, v)
-        for it in items:
+        for it in own:
             w.add_raw(it.name, it.shape, it.type_name, it.stream)
         header_len = len(w.header_bytes())
         total = header_len
-        for it in items:
+        for it in own:
             total += it.nbytes + (-it.nbytes) % align
         print_plan(c, items, dropped, changes, total, header_len)
+        if reuse is not None:
+            print(f"split output: shard 1 holds {len(own)} of {len(items)} tensors; shards 2..{reuse['M']} are "
+                  f"symlinks to the source (not written):")
+            for k, tgt in enumerate(reuse["targets"], start=2):
+                print(f"  {k}: {tgt} ({os.path.getsize(tgt)} bytes, reused)")
 
         if args.dry_run:
             print("dry run: nothing written")
@@ -490,11 +565,31 @@ def main(argv=None, out_root: str = OUT_ROOT) -> int:
         if size != total:
             refuse(f"wrote {size} bytes, planned {total}")
         back = G.GGUFFile(partial)
-        if len(back.tensors) != len(items) or back.metadata.get(c.P + "block_count") != c.new_block_count:
+        if len(back.tensors) != len(own) or back.metadata.get(c.P + "block_count") != c.new_block_count:
             refuse("the written file does not re-read as planned")
         os.link(partial, out_path)          # fails if the output appeared meanwhile: no silent overwrite
         partial.unlink()
-        print(f"wrote {out_path} ({size} bytes); re-read OK: {len(back.tensors)} tensors")
+        if reuse is None:
+            print(f"wrote {out_path} ({size} bytes); re-read OK: {len(back.tensors)} tensors")
+            return 0
+
+        made = [out_path]
+        try:
+            for t, tgt in zip(tails, reuse["targets"]):
+                os.symlink(tgt, t)          # the source shard itself: its own header and offsets
+                made.append(t)
+            opened_paths, opened = open_shards(out_path)   # the engine's split checks, on the output as written
+            n_all = sum(len(g.tensors) for g in opened)
+            if n_all != len(items):
+                refuse(f"the output shards hold {n_all} tensors, planned {len(items)}")
+        except BaseException as e:
+            for f in reversed(made):
+                f.unlink(missing_ok=True)
+            if isinstance(e, CutError):
+                raise
+            refuse(f"the split output does not open as a model ({e}); removed it")
+        print(f"wrote {out_path} ({size} bytes) and symlinks {', '.join(t.name for t in tails)}; "
+              f"split re-read OK: {n_all} tensors in {reuse['M']} shards")
         return 0
     except CutError as e:
         print(f"geo_cut: refused: {e}", file=sys.stderr)

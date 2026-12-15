@@ -34,8 +34,9 @@ def _meta(w, key, type_name, value):
     w.metadata[key] = (type_name, value)
 
 
-def build_sources(d: pathlib.Path, extra_blk0: bool = False):
-    """Writes the two shards into d. Returns (shard1 path, shard2 path, {name: source bytes})."""
+def build_sources(d: pathlib.Path, extra_blk0: bool = False, shard2_expert: bool = False):
+    """Writes the two shards into d. Returns (shard1 path, shard2 path, {name: source bytes}).
+    shard2_expert: blk.0.ffn_gate_exps.weight is moved into shard 2 (a tail tensor that a cut changes)."""
     rng = random.Random(7)
     src = {}
     tensors1 = []  # (name, shape, type, bytes)
@@ -66,6 +67,9 @@ def build_sources(d: pathlib.Path, extra_blk0: bool = False):
     ple = ("per_layer_token_embd.weight", [N_EMBD, 5], "Q8_0", rng2.randbytes(5 * RB_Q8))
     src[ple[0]] = ple[3]
     shard2_tensors.append(ple)
+    if shard2_expert:
+        idx = next(i for i, t in enumerate(tensors1) if t[0] == "blk.0.ffn_gate_exps.weight")
+        shard2_tensors.append(tensors1.pop(idx))
 
     total = len(tensors1) + len(shard2_tensors)
 
@@ -377,6 +381,113 @@ class GeoCutTest(unittest.TestCase):
             self.assertEqual(g.data_start % 32, 0)
             for t in g.tensors:
                 self.assertEqual(t.offset % 32, 0, t.name)
+
+
+class ReuseTailTest(unittest.TestCase):
+    """--reuse-tail-shards: shard 1 is written, shard 2 is a symlink to the source's shard 2."""
+    ALL = 9 * N_BLOCK + 2 + 1
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix="geo_cut_reuse_"))
+        cls.out_root = cls.tmp / "out"
+        cls.out_root.mkdir()
+        cls.s1, cls.s2, cls.src = build_sources(cls.tmp / "src")
+        cls.e1, cls.e2, _ = build_sources(cls.tmp / "srce", shard2_expert=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    CUT = ["--experts", "2", "--top-k", "1", "--ffn", "256", "--reuse-tail-shards"]
+
+    def test_writes_shard1_and_symlink(self):
+        out = self.out_root / "ru-00001-of-00002.gguf"
+        link = self.out_root / "ru-00002-of-00002.gguf"
+        rc, _, err = run_cli(["--gguf", str(self.s1), "--out", str(out)] + self.CUT, self.out_root)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), os.path.realpath(self.s2))
+        # the engine's rules, as geo_cut and iq_pack check them: both shards open together
+        paths, files = GC.open_shards(out)
+        self.assertEqual(sum(len(g.tensors) for g in files), self.ALL)
+        m0 = files[0].metadata
+        self.assertEqual((m0["split.no"], m0["split.count"], m0["split.tensors.count"]), (0, 2, self.ALL))
+        self.assertEqual(m0["qwen4exp.expert_count"], 2)
+        self.assertEqual(files[1].metadata["split.no"], 1)
+        self.assertEqual(files[1].metadata["split.tensors.count"], self.ALL)
+        names = {t.name for g in files for t in g.tensors}
+        self.assertEqual(names, set(self.src))
+        # shard 1 holds the cut tensors, shard 2 holds only the PLE table
+        self.assertEqual(tensor_info(files[1], "per_layer_token_embd.weight").shape, [N_EMBD, 5])
+        self.assertIsNone(tensor_info(files[0], "per_layer_token_embd.weight"))
+        self.assertEqual(tensor_info(files[0], "blk.0.ffn_gate_exps.weight").shape, [N_EMBD, 256, 2])
+        # bytes of the tail through the symlink equal the source
+        ple = "per_layer_token_embd.weight"
+        self.assertEqual(tensor_bytes(link, G.GGUFFile(link), ple), self.src[ple])
+        # iq_pack's multi-shard opening reads the same tensors through the link
+        try:
+            import iq_pack as IQ          # needs numpy: run this suite once under an interpreter that has it
+        except ImportError:
+            self.skipTest("iq_pack needs numpy")
+        m = IQ.Model(out)
+        self.assertEqual(set(m.where), set(self.src))
+        self.assertEqual(m.bytes(ple).tobytes(), self.src[ple])
+
+    def test_dry_run_writes_nothing(self):
+        out = self.out_root / "dr-00001-of-00002.gguf"
+        rc, text, err = run_cli(["--gguf", str(self.s1), "--out", str(out), "--dry-run"] + self.CUT, self.out_root)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("shard 1 holds", text)
+        self.assertFalse(os.path.lexists(out))
+        self.assertFalse(os.path.lexists(self.out_root / "dr-00002-of-00002.gguf"))
+
+    def test_refuses_changed_tail_tensor(self):
+        out = self.out_root / "tc-00001-of-00002.gguf"
+        rc, _, err = run_cli(["--gguf", str(self.e1), "--out", str(out)] + self.CUT, self.out_root)
+        self.assertEqual(rc, 2)
+        self.assertIn("blk.0.ffn_gate_exps.weight", err)
+        self.assertIn("changed", err)
+        self.assertFalse(os.path.lexists(out))
+        self.assertFalse(os.path.lexists(self.out_root / "tc-00002-of-00002.gguf"))
+
+    def test_refuses_wrong_out_name(self):
+        for bad in ("wrong.gguf", "ru-00002-of-00002.gguf"):
+            rc, _, err = run_cli(["--gguf", str(self.s1), "--out", str(self.out_root / bad)] + self.CUT, self.out_root)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("-00001-of-00002.gguf", err)
+            self.assertFalse(os.path.lexists(self.out_root / bad))
+
+    def test_refuses_total_change(self):
+        # --drop-mtp removes the MTP block's tensors from shard 1: the symlinked shard 2 would still declare 49
+        out = self.out_root / "tt-00001-of-00002.gguf"
+        rc, _, err = run_cli(["--gguf", str(self.s1), "--out", str(out), "--drop-mtp"] + self.CUT, self.out_root)
+        self.assertEqual(rc, 2)
+        self.assertIn("split.tensors.count", err)
+        self.assertFalse(os.path.lexists(out))
+
+    def test_refuses_existing_symlink_name(self):
+        out = self.out_root / "ex-00001-of-00002.gguf"
+        (self.out_root / "ex-00002-of-00002.gguf").write_bytes(b"x")
+        rc, _, err = run_cli(["--gguf", str(self.s1), "--out", str(out)] + self.CUT, self.out_root)
+        self.assertEqual(rc, 2)
+        self.assertIn("already exists", err)
+        self.assertFalse(os.path.lexists(out))
+
+    def test_chained_cut_resolves_to_real_tail(self):
+        a = self.out_root / "chA-00001-of-00002.gguf"
+        b = self.out_root / "chB-00001-of-00002.gguf"
+        rc, _, err = run_cli(["--gguf", str(self.s1), "--out", str(a)] + self.CUT, self.out_root)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cli(["--gguf", str(a), "--out", str(b), "--experts", "1", "--top-k", "1",
+                              "--reuse-tail-shards"], self.out_root)
+        self.assertEqual(rc, 0, err)
+        link = self.out_root / "chB-00002-of-00002.gguf"
+        self.assertEqual(os.readlink(link), os.path.realpath(self.s2))   # the real file, not A's link
+        paths, files = GC.open_shards(b)
+        self.assertEqual(sum(len(g.tensors) for g in files), self.ALL)
+        self.assertEqual(tensor_bytes(link, G.GGUFFile(link), "per_layer_token_embd.weight"),
+                         self.src["per_layer_token_embd.weight"])
 
 
 if __name__ == "__main__":
