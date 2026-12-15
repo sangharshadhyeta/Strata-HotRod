@@ -132,6 +132,21 @@ Decisions taken by the lead (reasons):
   to be fixed on its own branch after the crosscheck numbers).
 - agnostic: subfit_fit compiles and reads its sizes from --gguf; ran on the 35B shape; QFN shape pending the --native
   fix.
+- **Idle exact pass built** (`qdh-harm-idle2`, rounds 1-4 + fix: a2075b145, 53849c730, 3b127b3ca, e47ad24e5; lead
+  reviewed: every engine change behind the `harm=1` request flag honoured only with STRATA_HARM_IDLE; the server's idle
+  thread starts only with the switch; the one changed existing line adds a harm check that is false for normal warm
+  reads). Design as built: the server, idle for STRATA_HARM_IDLE_WAIT (5 s) after a GREEDY request, sends the
+  conversation once more as an internal warm-style request `harm=1 harm_from=<reply start>`; the engine snapshots the
+  session (K/V, running state, checkpoints; RAM admission), recomputes every token from 0 through the exact prompt
+  windows (no reuse, nothing parked), and per reply position compares the exact argmax with the token the served path
+  emitted next (lead's simplification: for a greedy request that token IS the served path's argmax, so no decode-side
+  recording is needed); each comparison feeds the budget search's per-arm counts (`route_harm_idle_settle`, arm 0);
+  a user request cancels the pass at the next window and the snapshot is restored; a finished pass keeps the exact
+  K/V. Latency bound (designed): one prompt window + the snapshot restore. Not fed yet: mask and subfit learners.
+  Lead's review notes: a failed snapshot RESTORE makes the engine exit (rare path, but it takes the engine down);
+  the server test `RetriedReplySaved` errors on the main line too (pre-existing). Bug found in review and fixed
+  (e47ad24e5): the server read the switch from its own environment, but the config's env reaches only the engine.
+  Test script `tools/qdh/gate/harm_gate.sh` (owner's checks a/b/c, 3 repeats each, noise floor first) queued.
 ### 6. Evaluate - code done on `qdh-panel` (d0e48b717, 88ba2f3d0), reviewed; no leg run yet
 - `tools/research_run.py`: JSON questions (id, answer, token_need), `--split` (held-out half by sha256 of the id, per
   category), full reasoning saved, `review` (sheet + blank verdict TSV) and `table` (per-question grid, totals per
