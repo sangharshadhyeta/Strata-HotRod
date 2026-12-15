@@ -166,5 +166,28 @@ identity test, the tap measurement and offline arms, then the backward path (not
 engine work that makes it faithful is a backward path for the router's logits through the later layers, scoped first like RoMA
 (last few layers) to measure its cost, then to AAR's layers. Not built.
 
+## Backward path for the router's logits (owner-approved 14 Dec; stage A = RoMA scope, the last layer)
+- **Notes** (rt-bwd 6fdae8112, on qdh-controller 0afadb8d4): no adjoint of any model op exists in the engine; the
+  engine's routing = softmax over all experts, top-K, renormalised over the picks (kernels.cu:2264-2300); torch here is
+  CPU-only. Lead's corrections: the host GGUF is on the box; the card is an RTX 3060 12 GB (measured), not 24 GB; a
+  faithful stage B keeps the HC write-scale and read-gate adjoints (the notes listed them as droppable).
+- **Route chosen (lead):** not new CUDA adjoints first, but the engine RECORDS its own forward (an extension of the
+  router trace, STRATA_ROUTER_TRACE_GRAD, rt-bwd f5bf5f79d, reviewed) and a torch CPU program differentiates the exact
+  chain (tools/router_grad/stage_a.py, rt-bwd 830915e49): renormalised top-K weights -> combine -> HC write -> final HC
+  read (per-stream norm, down, silu(lo/HC), up, gated mix) -> Q8_K-rounded head input -> output.weight -> CE, with the
+  engine's roundings in the forward and treated as identity in the backward. Faithful to "next-token loss through the
+  frozen model" for the last layer's router.
+- **Phase 1 run (15 Dec 10:39-10:49, `/mnt/nvme/strata-data/qdh/router/grad1/`):** build of rt-bwd; the scorer's 20
+  prompts (5 segments x 256/512/768/1000 tokens, prompt path) recorded with the gradient trace: 20 of 20 chunks recorded,
+  0 refused; live learned folder unchanged (hashes). Offline: the routing weights recomputed from the recorded logits
+  equal the engine's recorded weights to <= 1.2e-7 on every chunk. **The reconstructed head reproduces the engine:**
+  per-token perplexity of the 1000-token chunks from the recorded final residual through the torch head = 1.957 /
+  8.85 / 5.50 / 3.03 / 37.5 (code / docs / english / multilingual / agent) against the engine's own teacher-forced
+  scorer 1.957 / 8.855 / 5.540 / 2.995 / 34.67 (decode path; the agent segment differs most). Cost on this box:
+  4.8 / 7.0 / 8.8 / 10.5 s per chunk of 256 / 512 / 768 / 1000 tokens, peak RSS 4.3-5.4 GB (float32). dL/dW of layer 39's
+  router written (gradout/dW.npy); the largest per-expert gradient is expert 162 (sum |dL/dz| 359, median 10).
+- **Phase 2 running:** the real-data check in float32 (the float64 check hit the 4 GB cap) and the engine finite
+  difference through STRATA_ROUTER_DELTA (expert 162 along its gradient, alphas +-1e-2 / 3e-3 / 1e-3).
+
 ## Decisions needed from the owner
 (collected in the final report)
