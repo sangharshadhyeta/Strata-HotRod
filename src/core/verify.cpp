@@ -10,6 +10,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/core/subfit_learn.hpp"
 #include "strata/core/risk_concentration.hpp"
+#include "strata/core/harm_idle.hpp"
 #include "strata/kernels/subfit_capture.hpp"
 #include "strata/kernels/qdh_row_apply.hpp"   // QDH phase 2, M5: the donor row on the decode path
 #include "strata/qdh/row_decode.hpp"
@@ -399,6 +400,7 @@ struct RouteResidentCfg {
     bool brake_on = true;                     ///< STRATA_FRAGILE_BRAKE: the per-request brake (off: req_b is auto_b for every request)
     float req_b = 0.1f;                       ///< this request's decode budget
     long long req_rc = 0, req_fl = 0;         ///< this request's re-checks and flips since its last brake
+    long long ho_rc = 0, ho_fl = 0;           ///< STRATA_HARM_IDLE: replayed rows settled and flipped (route_harm_idle_settle; the idle log line)
     long long req_tok = 0;                    ///< this request's committed decode tokens since its last brake (route_req_commit)
     long long req_wins = 0;                   ///< this request's decode windows (the grow check every kBrakeWindows)
     long long req_brakes = 0;                 ///< this request's brakes (the stats line takes it at the end)
@@ -8426,6 +8428,49 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     }
     std::fflush(out);
     return true;
+}
+
+// STRATA_HARM_IDLE: the exact top-1 of each row of the last window, in memory (window_logprobs' head read and argmax rule, no output).
+bool Verifier::window_exact_top1(int T, int32_t* top1, std::string& err) {
+    if (next_ != nullptr) return next_->window_exact_top1(T, top1, err);
+    const OnDevice on_device(device_);
+    if (n_vocab_ <= 0 || T <= 0 || top1 == nullptr) {
+        err = "window_exact_top1: no head logits for this window";
+        return false;
+    }
+    std::vector<float> h((size_t) T * (size_t) n_vocab_);
+#if defined(STRATA_GPU_METAL)
+    for (int t = 0; t < T; ++t)
+        if (!strata::metal_engine::window_copy_logits(metal_, t, h.data() + (size_t) t * (size_t) n_vocab_)) {
+            err = "window_exact_top1: the head logits copy failed";
+            return false;
+        }
+#else
+    if (head_logits_ == nullptr) {
+        err = "window_exact_top1: no head logits for this window";
+        return false;
+    }
+    // run() synchronized cs_ before returning, so the head of this window is complete
+    if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "window_exact_top1: the head logits copy failed";
+        return false;
+    }
+#endif
+    for (int t = 0; t < T; ++t)
+        top1[t] = (int32_t) strata::core::harm_idle_argmax(h.data() + (size_t) t * (size_t) n_vocab_, n_vocab_);
+    return true;
+}
+
+// STRATA_HARM_IDLE: a replayed row's flip, counted into the budget test's running arm (the same arrays route_fragile_settle feeds).
+void Verifier::route_harm_idle_settle(int arm, bool flipped) {
+    RouteResidentCfg& c = route_resident_cfg();
+    const int a = arm == 1 ? 1 : 0;
+    ++c.ho_rc;
+    ++c.auto_rc[a];
+    if (flipped) {
+        ++c.ho_fl;
+        ++c.auto_fl[a];
+    }
 }
 
 namespace { bool g_commit_async = false; }

@@ -29,6 +29,7 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/harm_idle.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/latent_tab.hpp"
@@ -15848,6 +15849,11 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // harm=1 (STRATA_HARM_IDLE, qdh round 4): an idle exact pass over this request's tokens (serve Service.harm_pass),
+            // built in the harm setup below (docs/qdh-proposals/harm_idle_notes.md, "As built, round 4").
+            bool req_harm_pass = false;
+            // harm_from=<k> (sent only for a greedy request): the index of the first generated token in the pass's tokens
+            int64_t req_harm_from = -1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = (tuner_on && tuner_minp >= 0.0) ? tuner_minp : o.spec_min_p;
@@ -15899,6 +15905,8 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "harm") req_harm_pass = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "harm_from") req_harm_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -15930,6 +15938,7 @@ int main(int argc, char** argv) {
                 }
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+            req_harm_pass = req_harm_pass && strata::core::harm_idle_on();   // STRATA_HARM_IDLE unset: harm=1 is ignored (the old path)
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present && (o.batch > 0 ||
@@ -16250,7 +16259,74 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            // harm=1 (STRATA_HARM_IDLE, round 4): the exact replay of this request's tokens.  The session is snapshotted first (K/V,
+            // running state, checkpoints), then the tokens are read again from 0 through the windows with exact logits, nothing
+            // parked, the K/V overwritten in place; read_windows compares each row's exact top-1 with the token after it.  A request
+            // that arrives meanwhile is a stop_req: the snapshot is restored at the failed window (below).  Completion keeps the K/V.
+            std::optional<strata::core::SavedConversation> harm_image;
+            std::vector<int32_t> harm_live;
+            std::vector<ImgKey> harm_live_imgs;
+            const strata::core::QsaState* harm_draft = nullptr;   // the draft layer's K/V in the snapshot (no layer split: as draft0)
+            std::vector<ConvCheckpoint> harm_checks;
+            bool harm_live_ok = false, harm_on = false, harm_cut = false;
+            int64_t harm_before = 0, harm_checked = 0, harm_flips = 0;
+            Clock::time_point harm_t0 = Clock::now();
+            if (req_harm_pass) {
+                const char* why = nullptr;
+                if (req_harm_from <= 0 || req_harm_from > n) why = "no reply boundary (a sampled request, or harm_from out of range)";
+                else if (o.batch > 0) why = "continuous batching is on";
+                else if (!stages.empty()) why = "a layer split";
+                else if (!req_imgs.empty()) why = "the request has pictures";
+                else if (want_cvec != cvec_cached) why = "the control vector differs from the session's";
+                else if (o.prompt_cache <= 0 || !live_ok || (int64_t) live.size() < n ||
+                         !std::equal(cur.begin(), cur.begin() + n, live.begin())) why = "the session does not hold this conversation";
+                if (why != nullptr) {
+                    std::printf("ERR harm pass refused: %s\n", why);
+                    std::fflush(stdout);
+                    continue;
+                }
+                harm_draft = use_mtp ? &mtp.kv_state() : nullptr;
+                const strata::core::ConversationView harm_view{live, live_imgs, checks, cvec_cached};
+                size_t harm_est = 0;
+                if (!strata::core::conversation_snapshot_bytes(harm_view, ss, g, harm_draft, harm_est, err)) {
+                    std::printf("ERR harm pass refused: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    err.clear();
+                    continue;
+                }
+                const auto harm_mem = strata::core::sample_host_memory();
+                if (!strata::core::conversation_memory_admit(harm_mem ? std::optional<uint64_t>(harm_mem->available) : std::nullopt,
+                                                             harm_est, (uint64_t) o.conversation_cache_min_free_mib << 20)) {
+                    std::printf("ERR harm pass refused: no RAM for its %zu MiB snapshot\n", harm_est >> 20);
+                    std::fflush(stdout);
+                    continue;
+                }
+                cudaStreamSynchronize(main_stream);
+                harm_image.emplace();
+                if (!strata::core::conversation_snapshot_save(*harm_image, harm_view, ss, g, harm_draft, err)) {
+                    std::printf("ERR harm pass refused: the snapshot failed: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    harm_image.reset();
+                    continue;
+                }
+                harm_live = live;
+                harm_live_imgs = live_imgs;
+                harm_live_ok = live_ok;
+                harm_checks = std::move(checks);
+                checks.clear();
+                harm_before = (int64_t) live.size();
+                harm_on = true;
+                harm_t0 = Clock::now();
+                // the forced recompute: no live, checkpoint, slot or parked source; the read starts at 0 (the zeroed session below)
+                resume = 0;
+                from_live = false;
+                slot_source = -1;
+                slot_tokens = 0;
+                lent_slot = -1;
+                moved_in = -1;
+            }
+            auto parked = conversations.best(ids, req_imgs, want_cvec);
+            if (harm_on) parked.tokens = 0;   // the exact replay takes no parked conversation (and borrows none)
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -16314,8 +16390,8 @@ int main(int argc, char** argv) {
             const size_t park_held = o.conversation_cache_park_gain > 0
                                          ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
                                          : 0;
-            const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
-                                    (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
+            const bool park_worth = !harm_on && (o.conversation_cache_park_gain <= 0 || park_held == 0 ||
+                                    (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain);   // harm: nothing parked
             if (borrow && !pin_sibling && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
@@ -16662,7 +16738,7 @@ int main(int argc, char** argv) {
             int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
                 if (latent_serve) return true;   // the only prompt path a latent pack has
-                if (no_short || b - a > req_short_read) return false;
+                if (!req_harm_pass && (no_short || b - a > req_short_read)) return false;   // a harm pass reads every part through the windows
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
@@ -16787,7 +16863,7 @@ int main(int argc, char** argv) {
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
-                if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
+                if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr && !req_harm_pass) return read_windows_pl(a, b, e);
                 strata::core::progress_at("reading the prompt (verify windows), from token", a);   // #217: not "batched"
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
@@ -16816,6 +16892,18 @@ int main(int argc, char** argv) {
                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
                         e = "non-finite logits (#879)";
                         return false;
+                    }
+                    if (req_harm_pass) {   // STRATA_HARM_IDLE: each row's exact top-1 against the token the served path emitted after it (greedy)
+                        std::vector<int32_t> top1((size_t) T);
+                        if (!ver.window_exact_top1(T, top1.data(), e)) return false;
+                        for (int t = 0; t < T; ++t) {
+                            const int64_t next = q + t + 1;   // row q+t predicts this token
+                            if (next < req_harm_from || next >= n) continue;   // only the reply's tokens (the last one has no successor here)
+                            const bool flipped = top1[(size_t) t] != (int32_t) cur[(size_t) next];
+                            ++harm_checked;
+                            if (flipped) ++harm_flips;
+                            strata::core::Verifier::route_harm_idle_settle(0, flipped);   // arm 0: the prompt windows' static budget
+                        }
                     }
 #if defined(STRATA_HAVE_DFLASH2)
                     // --draft dflash2: this window's taps are the prompt's context (the rows in the prompt window; STRATA_DF2_PROMPT=0 skips them)
@@ -18104,6 +18192,21 @@ int main(int argc, char** argv) {
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
+                if (harm_on && !sp_ok) {   // round 4: cancelled (or failed) during the pass: the session goes back as it was
+                    harm_on = false;
+                    harm_cut = true;
+                    if (strata::core::conversation_snapshot_restore(*harm_image, ss, g, harm_draft, err) !=
+                        strata::core::ConversationRestore::restored) {
+                        std::printf("ERR harm pass: restoring the snapshot failed: %s\n", err.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    cudaStreamSynchronize(main_stream);
+                    live = harm_live;
+                    live_imgs = harm_live_imgs;
+                    live_ok = harm_live_ok;
+                    checks = std::move(harm_checks);
+                }
                 // a sample is a read that ran alone, in the chunks the learner set: no slot decoded inside it, and no layer split's pipe planned its chunks
                 if (sp_ok && !win && chunk_learn.on && !chunk_learn.settled && read_to > at && il_parts == il_parts_before &&
                     (sp.stage_count() == 1 || strata::prefill::Prefill::pipe_setting() <= 0.0)) {   // hotrod: a batched read is a sample for the chunk learner
@@ -18173,6 +18276,14 @@ int main(int argc, char** argv) {
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
+            }
+            if (harm_image.has_value()) {   // round 4: one line per pass; the snapshot is dropped (the recomputed K/V stays when complete)
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - harm_t0).count();
+                std::fprintf(stderr, "strata serve: harm pass: positions %lld, flips %lld, %.1f ms, abandoned %s, snapshot %zu bytes, K/V %lld -> %lld tokens\n",
+                             (long long) harm_checked, (long long) harm_flips, ms, harm_cut ? "yes" : "no", harm_image->bytes(),
+                             (long long) harm_before, (long long) (harm_cut ? harm_before : n));
+                harm_image.reset();
+                harm_on = false;
             }
             // STRATA_RAMP_LOG=1 (diagnostic, off by default): the first 40 windows after a read, split into GPU-reach wait, CPU experts and the adaptive tier's wait.  Measured 21 Nov (Qwen, 12 GB,
             // --batch 4): the slots' CPU experts run 160-260 ms (settled: 83) for about 8-16 windows after a read - 2-4 s per read, under 5 percent of a mixed run

@@ -1368,6 +1368,13 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # STRATA_HARM_IDLE: a harm pass (Service.harm_pass) asks the engine for an exact recompute of its tokens
+        if sampling.get("_strata_harm") is True:
+            keys += " harm=1"
+            # round 4: the index where the reply starts in the pass's tokens (only sent for a greedy request, see harm_greedy)
+            hf = sampling.get("_strata_harm_from")
+            if isinstance(hf, int) and not isinstance(hf, bool) and hf > 0:
+                keys += f" harm_from={hf}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -3820,6 +3827,39 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
+# STRATA_HARM_IDLE (qdh harm-idle, round 3): seconds a server must be idle before a harm pass; the pass itself is run by Service.
+HARM_IDLE_WAIT = float(os.environ.get("STRATA_HARM_IDLE_WAIT") or 5.0)
+
+
+def harm_idle_on() -> bool:
+    """STRATA_HARM_IDLE=1 (or any value but 0 or empty) arms the idle harm pass.  Read once per Service."""
+    v = os.environ.get("STRATA_HARM_IDLE") or ""
+    return v not in ("", "0")
+
+
+def harm_pass_due(now: float, last_active: float, wait: float, held, done) -> bool:
+    """True when a harm pass may start: `held` (the conversation tokens the engine holds) is a non-empty list, the server has
+    been idle for `wait` seconds, and this conversation has not been passed yet (`done` is the last one passed)."""
+    if not held or now - last_active < wait:
+        return False
+    return list(held) != (list(done) if done is not None else None)
+
+
+def harm_greedy(sampling: dict) -> bool:
+    """STRATA_HARM_IDLE (round 4): True when the request's served tokens are the argmax of its logits, so the harm pass may compare
+    them with the exact argmax.  Greedy = temperature absent or <= 0 (the engine's default), and no penalty or logit bias (those
+    change the pick away from the raw argmax).  `sampling` is the merged dict the request runs with (run() merges the defaults)."""
+    t = sampling.get("temperature")
+    if t is not None and not (isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0):
+        return False
+    identity = {"repetition_penalty": 1.0, "frequency_penalty": 0.0, "presence_penalty": 0.0, "logit_bias": {}}
+    for k, neutral in identity.items():
+        v = sampling.get(k)
+        if v is not None and v != neutral:
+            return False
+    return True
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -3844,6 +3884,13 @@ class Service:
         self.prefill_warm = True
         self.warms: list[dict] = []
         self.warm_lock = threading.Lock()
+        # STRATA_HARM_IDLE (qdh harm-idle, round 3): after a conversation has been idle, its tokens are sent once more as a
+        # harm pass (an internal warm-style request with harm=1).  harm_done: the conversation tokens already passed.
+        self.harm_idle = harm_idle_on()
+        self.harm_done = None
+        self.harm_last_active = time.monotonic()
+        if self.harm_idle:
+            threading.Thread(target=self._harm_idle_loop, name="strata-harm-idle", daemon=True).start()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.pcache = None                            # the prompt cache on disk (config "prompt_cache_path"; off when None)
         self.capture = None                           # the capture record (serve/capture.py; off when None - nothing is written then)
@@ -4537,8 +4584,63 @@ class Service:
         cancelled.  A cancelled engine read stops at its next chunk (generate.cpp, q36_engine.cu) and keeps what it read."""
         with self.warm_lock:
             for w in self.warms:
-                if not (w["running"] and ids[:len(w["ids"])] == w["ids"]):
+                # a harm pass (round 3) always gives way: its K/V is restored by the engine when it is cancelled
+                if w.get("harm") or not (w["running"] and ids[:len(w["ids"])] == w["ids"]):
                     w["cancel"].set()
+
+    def _harm_idle_loop(self) -> None:
+        """STRATA_HARM_IDLE: polls the engine's state.  When no request has been busy or queued for HARM_IDLE_WAIT seconds, and the
+        prompt cache holds a conversation not yet passed, sends that conversation as one harm pass.  One pass at a time (this loop
+        is the only sender); a real request cancels a running pass first (_supersede), then runs as usual."""
+        while True:
+            time.sleep(0.5)
+            try:
+                status = getattr(self, "status", None) or {}
+                busy = bool(status.get("busy")) or status.get("queued", 0) > 0
+                now = time.monotonic()
+                if busy:
+                    self.harm_last_active = now
+                    continue
+                held = getattr(self.pcache, "held", None) if self.pcache is not None else None
+                # the reply's start is known only for a greedy request that the prompt cache recorded (PromptCache.after);
+                # a sampled or unrecorded conversation gets no pass
+                hh = getattr(self.pcache, "held_harm", None) if self.pcache is not None else None
+                if not held or hh is None or hh[0] != len(held):
+                    continue
+                if not harm_pass_due(now, self.harm_last_active, HARM_IDLE_WAIT, held, self.harm_done):
+                    continue
+                ids = list(held)
+                cancel = threading.Event()
+                try:
+                    result = self.harm_pass(ids, cancel, hh[1])
+                except ValueError as e:                    # the engine refused it (ERR): not repeated for this conversation
+                    print(f"[strata] harm pass refused by the engine: {e}", flush=True)
+                    self.harm_done = ids
+                    continue
+                # a finished pass is not repeated for this conversation; a cancelled one is tried again after the next idle gap
+                if result.get("finish") not in ("cancel", "skipped"):
+                    self.harm_done = ids
+            except Exception as e:                         # a failed pass is logged and dropped; serving is not affected
+                print(f"[strata] harm pass skipped: {e}", flush=True)
+
+    def harm_pass(self, ids, cancel, harm_from=None) -> dict:
+        """STRATA_HARM_IDLE: one harm pass over `ids` (see _harm_idle_loop).  Runs like a warm read (max_new 1, nothing saved),
+        marked harm=1 on the engine line so the engine recomputes the tokens exactly.  `harm_from`: the index of the first
+        generated token in `ids` (harm_from=N on the line)."""
+        ids = list(ids)
+        rec = {"ids": ids, "cancel": cancel, "running": False, "harm": True}
+        with self.warm_lock:
+            self.warms.append(rec)
+        done = None
+        try:
+            for kind, x in self.run(ids, False, None, 1, {"_strata_warm": rec, "_strata_harm": True,
+                                                          "_strata_harm_from": harm_from}, cancel):
+                if kind == "done":
+                    done = x
+        finally:
+            with self.warm_lock:
+                self.warms = [w for w in self.warms if w is not rec]
+        return {"object": "harm_pass", "finish": (done or {}).get("finish", "cancel")}
 
     def warm_pin_into(self, req, messages, tools, kwargs, ids, force=None) -> None:
         """20 Oct (review): the warm's checkpoint goes where the draft's stable text ends.  Qwen3.8 is a hybrid: its recurrent state
@@ -5099,6 +5201,7 @@ class Service:
         warm = sampling.get("_strata_warm") if isinstance(sampling, dict) else None
         if warm is not None:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_warm"}
+            # _strata_harm (STRATA_HARM_IDLE) stays: sampling_keys turns it into harm=1 on the engine line
         else:
             self._supersede(ids)
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -5631,9 +5734,12 @@ class Service:
                             if (not emb and finish in ("stop", "length") and not cancel.is_set()
                                     and len(segments) == 1 + int(close_continued) and not recovery_count):
                                 # the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
+                                # STRATA_HARM_IDLE: the reply starts at len(ids) in the held tokens; only a greedy request is recorded for a pass
+                                harm_from = len(ids) if (not warm and harm_greedy(sampling)) else None   # a warm (a pass too) is no reply
                                 def pcache_after():
                                     try:
-                                        note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm)   # a warm saves nothing
+                                        note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm,
+                                                                 harm_from=harm_from)   # a warm saves nothing
                                         if note:
                                             print(f"[strata] {note}", flush=True)
                                     except Exception as e:
@@ -6706,6 +6812,8 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 req.pop("_strata_warm", None)                # only Service.warm sets it: a client's body cannot make a warm
+                req.pop("_strata_harm", None)                # likewise the harm pass marker (STRATA_HARM_IDLE)
+                req.pop("_strata_harm_from", None)           # and its reply boundary
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))

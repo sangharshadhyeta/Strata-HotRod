@@ -611,6 +611,16 @@ public:
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err);
 
+    /// STRATA_HARM_IDLE (harm_idle.hpp): the exact top-1 id of each of the last window's T rows, into top1[0..T), kept in
+    /// memory (no file).  The same head-logits read and argmax rule as window_logprobs.  A layer split's earlier stage
+    /// forwards to the stage that holds the head.
+    bool window_exact_top1(int T, int32_t* top1, std::string& err);
+
+    /// STRATA_HARM_IDLE: the budget test's flip verdict for one replayed row, the sibling of route_fragile_settle for the idle
+    /// pass.  It touches only the running test's per-arm counts (auto_rc, auto_fl) and its own ho_rc / ho_fl; it never touches
+    /// the pending cut state or the request's brake counts (req_rc, req_fl), which belong to a live re-check.
+    static void route_harm_idle_settle(int arm, bool flipped);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
