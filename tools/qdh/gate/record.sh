@@ -10,15 +10,24 @@
 #            q4_replay); the fit (align.py --chunk 2048 --factor-rank 256 --top 8); expert_probe.py return-map on the best
 #            2 pairs (--n 4); expert_probe.py --span on the best pair with --stride 4.
 #   Then serving is restored (finish).
+#
+# RECORD_STAGES (env): all (default) runs G, R and the offline steps, output in gate/record/.
+#   offline: G and R are skipped (their recordings exist in gate/record/); only O1-O5 run, with 8095 stopped, reading the
+#            recordings from gate/record/ (q4_gen.rtr2, q4_replay.rtr2, qfn_replay.rtr2) and writing to gate/record_offline/.
+#            Serving is still restored at the end (finish), as in every gate script.
+#
 # Roles: host = 35B (a: H 2048, 256 experts), donor = QFN (b: H 2560, 512 experts). Files: common.sh.
-# Trace/recordings are written to $OUT (gate/record/); align1/ and rec/ (older recordings) are not touched.
-# Downtime on 8095: the whole script, from the first start to the restore: five engine starts (35B gen, QFN gen,
-# QFN replay, 35B replay, plus the restore), the generations (the 35B gen is the long part: up to 60 x 3000 tokens),
-# and the offline steps (8095 stopped). Expected: hours, mostly the 35B generation.
+# LEARNED STATE (15 Dec): the test engine starts (G1, G2, R2, R3) use the copies made by learned_begin (common.sh); each
+# start's config is checked for live paths; the live folders are hashed before and after (the verdict line).
+# Downtime on 8095 (all): from the first start to the restore: five engine starts (35B gen, QFN gen, QFN replay, 35B replay,
+# plus the restore), the generations (the 35B gen is the long part: up to 60 x 3000 tokens), and the offline steps (8095
+# stopped). Expected: hours, mostly the 35B generation.
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
+MODE=${RECORD_STAGES:-all}
+case "$MODE" in all|offline) ;; *) echo "RECORD_STAGES must be all or offline (got '$MODE')"; exit 1 ;; esac
 take_lock
-setup_out record
+if [ "$MODE" = offline ]; then setup_out record_offline; else setup_out record; fi
 trap finish EXIT
 
 RP=$STAGE/tools/qdh/record_pair.py
@@ -27,24 +36,34 @@ EP=$STAGE/tools/qdh/expert_probe.py
 PROMPTS=$QDH/fit-dev/prompts.jsonl
 URL=http://127.0.0.1:8095
 TRACE_PF='"STRATA_ROUTER_TRACE_PREFILL":"1","STRATA_ROUTER_TRACE_PREFILL_EVERY":"1"'
-A_RTR=$OUT/q4_replay.rtr2          # host (35B)
-B_RTR=$OUT/qfn_replay.rtr2         # donor (QFN)
+REC=$QDH/gate/record               # the recordings (offline mode reads them here; "all" writes them to $OUT = this dir)
+if [ "$MODE" = offline ]; then
+  GEN_RTR=$REC/q4_gen.rtr2         # host (35B) gen trace
+  A_RTR=$REC/q4_replay.rtr2        # host (35B) replay trace
+  B_RTR=$REC/qfn_replay.rtr2       # donor (QFN) replay trace
+else
+  GEN_RTR=$OUT/q4_gen.rtr2
+  A_RTR=$OUT/q4_replay.rtr2
+  B_RTR=$OUT/qfn_replay.rtr2
+fi
 GA="$HOST_GGUF_DIR/*.gguf"
 GB="$DONOR_GGUF_DIR/*.gguf"
 
 cleanup_extra() { :; }
 stop_server
+learned_begin
 
+if [ "$MODE" = all ]; then
 # ---------------------------------------------------------------- Phase G
 stamp "G1: gen on the 35B (serving binary, default config, trace on)"
 envjson STRATA_LEARN_PROFILE=0 STRATA_ROUTER_TRACE_PREFILL=1 STRATA_ROUTER_TRACE_PREFILL_EVERY=1 \
-  STRATA_ROUTER_TRACE="$OUT/q4_gen.rtr2" > "$T/q4_extra_env.json"
+  STRATA_ROUTER_TRACE="$GEN_RTR" > "$T/q4_extra_env.json"
 start35 "" gen_q4
 if [ "$READY_OK" = 1 ]; then
   stamp "gen q4 start"
-  /usr/bin/python3 -I "$RP" gen --model-tag q4 --prompts "$PROMPTS" --out "$OUT/gen_q4.jsonl" --url "$URL" --key-file "$(key_file)" --max-tokens 3000 \
+  /usr/bin/python3 "$RP" gen --model-tag q4 --prompts "$PROMPTS" --out "$OUT/gen_q4.jsonl" --url "$URL" --key-file "$(key_file)" --max-tokens 3000 \
     > "$OUT/gen_q4.log" 2>&1
-  stamp "gen q4 exit $?; $(wc -l < "$OUT/gen_q4.jsonl" 2>/dev/null) replies; trace $(ls -la "$OUT/q4_gen.rtr2" 2>/dev/null | awk '{print $5}') bytes"
+  stamp "gen q4 exit $?; $(wc -l < "$OUT/gen_q4.jsonl" 2>/dev/null) replies; trace $(ls -la "$GEN_RTR" 2>/dev/null | awk '{print $5}') bytes"
 fi
 stop_server
 
@@ -52,7 +71,7 @@ stamp "G2: gen on QFN (first 30 prompts, max_tokens 1500)"
 envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
 startqfn "" gen_qfn make_qfn_full_cfg.py
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" gen --model-tag qfn --prompts "$PROMPTS" --out "$OUT/gen_qfn.jsonl" --url "$URL" --key-file "$(key_file)" \
+  /usr/bin/python3 "$RP" gen --model-tag qfn --prompts "$PROMPTS" --out "$OUT/gen_qfn.jsonl" --url "$URL" --key-file "$(key_file)" \
     --max-tokens 1500 --limit 30 > "$OUT/gen_qfn.log" 2>&1
   stamp "gen qfn exit $?; $(wc -l < "$OUT/gen_qfn.jsonl" 2>/dev/null) replies"
 fi
@@ -65,7 +84,7 @@ for f in "$STAGE"/tools/qdh/*.py "$STAGE"/tools/quant_quality.py "$STAGE"/docs/q
   [ -f "$f" ] && RF+=(--repo-file "$f")
 done
 stamp "repo files for the replay: $(( ${#RF[@]} / 2 ))"
-offline_py replay_build /usr/bin/python3 -I "$RP" replay-build --gen "$OUT/gen_q4.jsonl" --gen "$OUT/gen_qfn.jsonl" \
+offline_py replay_build /usr/bin/python3 "$RP" replay-build --gen "$OUT/gen_q4.jsonl" --gen "$OUT/gen_qfn.jsonl" \
   --prompts "$PROMPTS" "${RF[@]}" --target-tokens 100000 --tokenizer-dir "$HOST_PACK/tokenizer" \
   --out "$OUT/replay.jsonl"
 stamp "R1 done: $(wc -l < "$OUT/replay.jsonl" 2>/dev/null) conversations"
@@ -81,7 +100,7 @@ print(json.dumps(env))
 PY
 startqfn "" replay_qfn make_qfn_full_cfg.py
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_qfn.txt" > "$OUT/replay_qfn.log" 2>&1
+  /usr/bin/python3 "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_qfn.txt" > "$OUT/replay_qfn.log" 2>&1
   stamp "replay qfn exit $?"
 fi
 stop_server
@@ -96,17 +115,24 @@ print(json.dumps(env))
 PY
 start35 "" replay_q4
 if [ "$READY_OK" = 1 ]; then
-  /usr/bin/python3 -I "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_q4.txt" > "$OUT/replay_q4.log" 2>&1
+  /usr/bin/python3 "$RP" replay --replay "$OUT/replay.jsonl" --url "$URL" --key-file "$(key_file)" --out "$OUT/replay_log_q4.txt" > "$OUT/replay_q4.log" 2>&1
   stamp "replay q4 exit $?"
 fi
 stop_server
+else
+  stamp "offline: G and R skipped; recordings from $REC"
+  for f in "$GEN_RTR" "$A_RTR" "$B_RTR"; do
+    [ -s "$f" ] || { stamp "no recording at $f: nothing to fit"; exit 1; }
+  done
+  stamp "recordings: $(ls -la "$GEN_RTR" "$A_RTR" "$B_RTR" | awk '{print $5, $9}' | tr '\n' ' ')"
+fi
 
 # ---------------------------------------------------------------- offline, 8095 stopped
 stamp "O1: align pairs"
 offline_py align_pairs "$VENV_PY" "$AL" pairs --a "$A_RTR" --b "$B_RTR" --a-gguf "$GA" --b-gguf "$GB" --out "$OUT/pairs.json"
 
 stamp "O2: decode vs prompt (35B gen decode rows against its replay rows)"
-offline_py decode_vs_prompt "$VENV_PY" "$AL" decode-vs-prompt --trace "$OUT/q4_gen.rtr2" --replay "$A_RTR" \
+offline_py decode_vs_prompt "$VENV_PY" "$AL" decode-vs-prompt --trace "$GEN_RTR" --replay "$A_RTR" \
   --gguf "$GA" --out "$OUT/decode_vs_prompt.json"
 
 stamp "O3: fit (--chunk 2048 --factor-rank 256 --top 8)"
@@ -114,13 +140,13 @@ offline_py fit "$VENV_PY" "$AL" --a "$A_RTR" --b "$B_RTR" --out "$OUT/fit" --chu
 
 if [ -f "$OUT/fit/report.json" ]; then
   stamp "O4: expert_probe return-map on the best 2 pairs (--n 4)"
-  offline_py return_map /usr/bin/python3 -I "$EP" return-map --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
+  offline_py return_map /usr/bin/python3 "$EP" return-map --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
     --a-gguf "$GA" --b-rtr2 "$B_RTR" --b-gguf "$GB" --pairs 2 --n 4 --out "$OUT/return_map"
 
   stamp "O5: expert_probe --span on the best pair (--stride 4)"
-  offline_py span /usr/bin/python3 -I "$EP" --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
+  offline_py span /usr/bin/python3 "$EP" --report "$OUT/fit/report.json" --a-rtr2 "$A_RTR" \
     --a-gguf "$GA" --b-rtr2 "$B_RTR" --b-gguf "$GB" --pairs 1 --span --stride 4 --out "$OUT/span"
 else
   stamp "O4/O5 skipped: no fit report"
 fi
-stamp "record done"
+stamp "record done (mode $MODE)"

@@ -6,6 +6,8 @@
 # then checks out qdh-phase2-q4 back, and restores serving. Errors: the unique ' error' lines, as build_tree.sh logs them.
 # Downtime on 8095: from the stop at the start to the restore at the end (build time + one 35B start).
 # Locks: 8095.lock (shared with the main session), then build.lock (the build, as build_tree.sh).
+# LEARNED STATE (15 Dec): this script starts no test engine (its only start is the serving restore). learned_begin and the
+# end-of-run hash check (common.sh) are kept anyway: the live learned folders are hashed before and after the run.
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
 take_lock
@@ -23,6 +25,7 @@ cleanup_extra() {
 }
 
 stop_server
+learned_begin
 cd "$S" || exit 1
 if [ -n "$(git status --porcelain)" ]; then
   stamp "ABORT: $S has local changes; not switching"; exit 1

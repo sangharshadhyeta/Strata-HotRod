@@ -3,28 +3,21 @@
 # tools/subfit_fit (shape-agnostic) on each model's samples.  Proves the fit runs on two shapes: the 35B (n_embd 2048,
 # 256 experts) and QFN (n_embd 2560, 512 experts).
 #
-#   arm host   (35B): the default serving binary and config (start35 ""), the sample switches on, NREQ short panel prompts
-#                     (max_tokens MAXTOK, temperature 0 via research_run, the API key), then the server stopped.
-#   arm donor  (QFN): the same switches and the same prompts (startqfn "" make_qfn_full_cfg.py).
+#   arm host   (35B): the serving binary and the serving config, with the test paths (start35 "": the copy of the 35B's
+#                     learned folder, $OUT/learned_host), the sample switches on, NREQ short panel prompts (max_tokens
+#                     MAXTOK, temperature 0 via research_run, the API key), then the server stopped.
+#   arm donor  (QFN): the same switches and the same prompts (startqfn "" make_qfn_full_cfg.py, the copy of QFN's folder,
+#                     $OUT/learned_donor).
 #   offline    (8095 stopped, offline_py): subfit_fit --dump 5, then subfit_fit --samples --gguf --pack --profile
 #              --max-samples 2000, for each model (no GPU; it runs on the CPU).
-#   then serving is restored (finish).  Output: /mnt/nvme/strata-data/qdh/gate/subfit/ (log.txt, requests, samples/).
+#   then serving is restored (finish).  Output: $QDH/gate/subfit/ (log.txt, requests, samples/).
 #
-# WHERE THE SAMPLE FILE GOES (verified by reading src/program/generate.cpp, src/core/verify.cpp):
-#   The engine has no path switch of its own.  It writes subfit-samples-<model fingerprint>.bin into the folder of the
-#   expert profile it reads (--expert-profile, else --expert-profile-save; standin_tune_path / subfit_set_path).  The serving
-#   configs read their profiles from the learned folders: the 35B from /mnt/nvme/qwen4-pack/learned/ (profile-empty.bin),
-#   QFN from /mnt/nvme/strata-data/test-profile/.  So the file lands in those learned folders.  This script does not
-#   change the serving configs (a path change would also change the profile the engine reads).  Instead, learned state is
-#   protected like this:
-#     - before each arm, every file of the learned folder is copied to $OUT/snap/<arm>/ (cp -p);
-#     - after each arm (server stopped), every file the arm CREATED (the sample file, and any new learned file) is MOVED
-#       to $OUT/new/<arm>/ (moved, never deleted); every file the arm CHANGED gets its snapshot copy back (cmp-checked);
-#     - the sample file is then moved on to $OUT/samples/<arm>.bin for the fit;
-#     - cleanup_extra (the EXIT trap, before serving is restored) does the same restore again, so an aborted run also
-#       leaves the learned folders as they were.  The log prints "differ 0" when the restore checked clean.
-#   If a sample file of that name ever existed before, the engine would append to it: the snapshot put it back at the
-#   end, and the fit reads the new file only (the one moved out of the folder during the arm).
+# LEARNED STATE (15 Dec): the engine writes its sample file, subfit-samples-<model fingerprint>.bin, into the folder of the
+# expert profile it runs with (standin_tune_path, generate.cpp).  Both arms run with that folder's COPY (common.sh:
+# learned_begin), so the sample file lands in $OUT/learned_host/ or $OUT/learned_donor/, never in the live folders.  After
+# each arm the sample file is moved from the copy to $OUT/samples/<arm>.bin for the fit.  A sample file that was already in
+# the copy (from the live folder) is moved aside first (park_samples), so the engine cannot append to it.  The live folders
+# are hashed before and after the run (common.sh: live_hashes_begin.txt, live_hashes_end.txt, the verdict line).
 #
 # SWITCHES (on top of the serving config; STRATA_LEARN_PROFILE=0 always):
 #   STRATA_SUBFIT_LOG=1          the logger (tags 1 and 2).
@@ -46,8 +39,6 @@ HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/common.sh"
 
 BIN_SUBFIT=$BIN_STAGE/build-cuda/subfit_fit
-LEARN_HOST=$(dirname "$HOST_PROFILE")      # /mnt/nvme/qwen4-pack/learned (the 35B's --expert-profile folder)
-LEARN_DONOR=$(dirname "$DONOR_PROFILE")    # /mnt/nvme/strata-data/test-profile (QFN's --expert-profile folder)
 HOST_GGDIR=$HOST_GGUF_DIR
 DONOR_GGDIR=$DONOR_GGUF_DIR
 NREQ=${NREQ:-8}
@@ -70,48 +61,26 @@ print("slice:", len(pick), "items:", " ".join(r["id"] for r in pick))
 PY
 }
 
-snap_learned() {   # snap_learned ARM DIR: a copy of every file of DIR in $OUT/snap/ARM (taken before the arm starts)
-  local d=$OUT/snap/$1 f list
-  mkdir -p "$d"
-  list=$(find "$2" -mindepth 1 -maxdepth 1 -type f -printf '%f\n') || return 1
-  while IFS= read -r f; do
-    [ -n "$f" ] && { cp -p "$2/$f" "$d/$f" || return 1; }
-  done <<< "$list"
-  stamp "snapshot $1: $(find "$d" -mindepth 1 -maxdepth 1 -type f | wc -l) files of $2"
+park_samples() {   # park_samples ARM DIR: a sample file already in the arm's copy is moved aside before the arm (never deleted)
+  local f
+  for f in "$2"/subfit-samples-*.bin; do
+    [ -e "$f" ] || continue
+    mkdir -p "$OUT/pre_arm_$1"
+    mv "$f" "$OUT/pre_arm_$1/"
+    stamp "parked before arm $1: $(basename "$f") (was in the copy)"
+  done
 }
 
-restore_learned() {   # restore_learned ARM DIR: DIR as snap_learned saw it (created files moved out, changed files copied back)
-  local d=$OUT/snap/$1 f list n_new=0 n_diff=0
-  [ -d "$d" ] || return 0
-  mkdir -p "$OUT/new/$1"
-  list=$(find "$2" -mindepth 1 -maxdepth 1 -type f -printf '%f\n')
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    if [ ! -e "$d/$f" ]; then mv -n "$2/$f" "$OUT/new/$1/$f"; n_new=$((n_new + 1)); fi
-  done <<< "$list"
-  list=$(find "$d" -mindepth 1 -maxdepth 1 -type f -printf '%f\n')
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    cmp -s "$d/$f" "$2/$f" || cp -p "$d/$f" "$2/$f"
-  done <<< "$list"
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    cmp -s "$d/$f" "$2/$f" || n_diff=$((n_diff + 1))
-  done <<< "$list"
-  stamp "restored $1 ($2): $n_new created file(s) moved to $OUT/new/$1, differ $n_diff"
-}
-
-collect_samples() {   # collect_samples ARM: the arm's sample file, moved from $OUT/new/ARM to $OUT/samples/ARM.bin
+collect_samples() {   # collect_samples ARM DIR: the arm's sample file, moved from the copy DIR to $OUT/samples/ARM.bin
   local s n
   mkdir -p "$OUT/samples"
-  n=$(find "$OUT/new/$1" -maxdepth 1 -name 'subfit-samples-*.bin' 2>/dev/null | wc -l)
-  if [ -e "$OUT/samples/$1.bin" ]; then stamp "samples $1: $OUT/samples/$1.bin already there (not replaced)"; return 0; fi
+  n=$(find "$2" -maxdepth 1 -name 'subfit-samples-*.bin' 2>/dev/null | wc -l)
   if [ "$n" -ge 1 ]; then
-    s=$(find "$OUT/new/$1" -maxdepth 1 -name 'subfit-samples-*.bin' | head -1)
+    s=$(find "$2" -maxdepth 1 -name 'subfit-samples-*.bin' | head -1)
     mv "$s" "$OUT/samples/$1.bin"
     stamp "samples $1: $(basename "$s") -> $OUT/samples/$1.bin ($(stat -c %s "$OUT/samples/$1.bin") bytes; $n sample file(s) in the arm)"
   else
-    stamp "NO SAMPLE FILE for $1: nothing written to the learned folder"
+    stamp "NO SAMPLE FILE for $1: nothing written to the arm's learned folder copy"
   fi
 }
 
@@ -131,14 +100,6 @@ subfit_lines() {   # subfit_lines ARM: the engine's subfit lines since the start
   return 1
 }
 
-cleanup_extra() {   # the EXIT trap, before serving is restored: server stopped, both learned folders put back
-  stop_server
-  restore_learned host "$LEARN_HOST"
-  collect_samples host
-  restore_learned donor "$LEARN_DONOR"
-  collect_samples donor
-}
-
 # ---------------------------------------------------------------- preflight (before the lock: a failure here leaves serving alone)
 [ -x "$BIN_SUBFIT" ] || { echo "no subfit_fit binary at $BIN_SUBFIT: build it first"; exit 1; }
 [ -x "$VENV_PY" ] || { echo "no venv python at $VENV_PY"; exit 1; }
@@ -152,33 +113,32 @@ setup_out subfit
 trap finish EXIT
 
 stop_server
+learned_begin
 panel_slice
 
 # ---------------------------------------------------------------- arm host (35B)
-stamp "arm host (35B): default serving binary, sample switches on: ${SUB_ENV[*]}"
+stamp "arm host (35B): serving binary, the copy of the learned folder, sample switches on: ${SUB_ENV[*]}"
 envjson "${SUB_ENV[@]}" > "$T/q4_extra_env.json"
-snap_learned host "$LEARN_HOST"
+park_samples host "$OUT/learned_host"
 start35 "" host
 if [ "$READY_OK" = 1 ]; then
   requests host
   subfit_lines host
 fi
 stop_server
-restore_learned host "$LEARN_HOST"
-collect_samples host
+collect_samples host "$OUT/learned_host"
 
 # ---------------------------------------------------------------- arm donor (QFN)
-stamp "arm donor (QFN): default serving binary, sample switches on"
+stamp "arm donor (QFN): default serving binary, the copy of its learned folder, sample switches on"
 envjson "${SUB_ENV[@]}" > "$T/q4_extra_env.json"
-snap_learned donor "$LEARN_DONOR"
+park_samples donor "$OUT/learned_donor"
 startqfn "" donor make_qfn_full_cfg.py
 if [ "$READY_OK" = 1 ]; then
   requests donor
   subfit_lines donor
 fi
 stop_server
-restore_learned donor "$LEARN_DONOR"
-collect_samples donor
+collect_samples donor "$OUT/learned_donor"
 
 # ---------------------------------------------------------------- offline, 8095 stopped
 for arm in host donor; do
@@ -193,4 +153,4 @@ for arm in host donor; do
   offline_py fit_$arm "$BIN_SUBFIT" --samples "$S" --gguf "$GG" --pack "$PK" --profile "$PR" --max-samples 2000
 done
 stamp "subfit gate done"
-# restore: finish (trap): cleanup_extra, then serving
+# restore: finish (trap): serving is restored, then the live learned state is checked (learned_end)

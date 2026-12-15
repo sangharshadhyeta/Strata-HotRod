@@ -2,6 +2,8 @@
 # QDH gate, subfit cross-check: tools/subfit_fit on the samples that subfit.sh wrote, with --crosscheck (the record's x, y_s
 # and y_e recomputed from the native shards) and with --native (the native shard opened in place, no experts.bin needed).
 # Offline only: 8095 is stopped for the whole run and restored at the end (finish, the EXIT trap).  No GPU, no engine.
+# LEARNED STATE (15 Dec): no engine starts here; subfit_fit only reads the live profile folder.  learned_begin hashes the
+# live learned folders before the run and learned_end (the verdict line) after it.
 #
 #   step 0  run-time check: subfit_fit with no arguments; its usage text must name --crosscheck and --native, else the
 #           binary is not rebuilt and the script exits (the trap restores serving).
@@ -41,6 +43,7 @@ setup_out subfit_cross
 trap finish EXIT
 
 stop_server
+learned_begin
 
 # ---------------------------------------------------------------- step 0: the binary must be rebuilt (--crosscheck, --native)
 [ -x "$BIN_SUBFIT" ] || { stamp "binary not rebuilt: no executable $BIN_SUBFIT"; exit 1; }

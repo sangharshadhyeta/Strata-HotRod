@@ -6,6 +6,8 @@
 #            and the default binary, STRATA_LEARN_PROFILE 0.
 #   hybrid : the 35B on the STAGE binary ($BIN_STAGE), with STRATA_QDH_ROW=$SPEC (required), STRATA_LEARN_PROFILE 0.
 # Results: /mnt/nvme/strata-data/qdh/panel/results-<leg>.json (research_run --json). Output dir: gate/panel_legs/<leg>/.
+# LEARNED STATE (15 Dec): the test starts use copies of the live learned folders (learned_begin, common.sh); the live
+# folders are hashed before and after (live_hashes_*.txt, the verdict line at the end).
 # Restore serving at the end (finish). Downtime on 8095: one engine start (up to ~15 min for the 35B load) plus the
 # panel run (144 items, up to 6000 tokens each: hours on the 35B, longer on QFN at ~20 tok/s).
 HERE=$(dirname "$(readlink -f "$0")")
@@ -17,6 +19,7 @@ trap finish EXIT
 cleanup_extra() { :; }
 mkdir -p "$QDH/panel"
 stop_server
+learned_begin
 
 case "$LEG" in
   host)

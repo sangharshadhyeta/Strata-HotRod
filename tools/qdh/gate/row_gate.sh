@@ -20,6 +20,9 @@
 #         spec (e0) at weight 0, then spec (e1) at weight 1 with its dump; one prompt; row_ref check; the engine's qdh lines.
 # Donor / host files: see common.sh.  Donor profile for (c)/(d): $DONOR_PROFILE; for (e): $HOST_PROFILE (the 35B's
 # learned profile, read only, STRATA_LEARN_PROFILE=0).
+# LEARNED STATE (15 Dec): every test engine start, and the quant_quality engine, uses the copies made by learned_begin
+# (common.sh): the 35B's config is the gate's variant35.json, the QFN config goes through qfn_gate_cfg.py; each start's
+# config is checked for live paths before and after the start.  The live folders are hashed before and after (finish).
 # Env: IDS (required for (iii)), MAXTOK (research_run --max-tokens, default 2000).
 # Downtime on 8095: from the stop at the start to the restore at the end (~4 starts of the 35B, 2 of QFN, plus the
 # quant_quality engine starts; each 35B start is up to ~15 min for the load). Output: /mnt/nvme/strata-data/qdh/gate/row_gate/.
@@ -37,6 +40,7 @@ PY=$VENV_PY
 mkdir -p "$OUT/quant" "$OUT/ref" "$OUT/exch" "$OUT/small"
 
 stop_server
+learned_begin
 cat > "$OUT/prompt.txt" <<'PROMPT'
 A mixture-of-experts layer sends each token to a small number of experts chosen by a learned router. The point of
 the design is that only a few expert networks run per token, so the model can hold many more parameters than it spends
@@ -75,30 +79,32 @@ EXACT_ENV='{"STRATA_ROUTE_RESIDENT":"0","STRATA_MASK":"0","STRATA_LA_LEARN":"0",
 
 # ---------------------------------------------------------------- (i) raw scores
 stamp "(i) raw scores"
-command cp -f "$T/q4_variant_mtp.json" "$T/q4_variant.json"
 envjson STRATA_LEARN_PROFILE=0 > "$T/q4_extra_env.json"
-( cd "$T" && python3 -I make_qwen4_cfg.py )
-python3 -I - "$T/qwen4_cfg.json" "$BIN_STAGE/build-cuda" "$EXACT_ENV" > "$OUT/quant/qwen4_gate_cfg.json" <<'PY'
+# the 35B config with the copies (the gate's variant file and pack farm), then the derived quant config from it
+( cd "$T" && Q4_VARIANT="$OUT/variant35.json" Q4_PACK="$OUT/pack_host" python3 -I make_qwen4_cfg.py > "$OUT/cfg_quant_base.txt" 2>&1 )
+python3 -I - "$T/qwen4_cfg.json" "$BIN_STAGE/build-cuda" "$EXACT_ENV" "$OUT/cache_quant" > "$OUT/quant/qwen4_gate_cfg.json" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
 stage = sys.argv[2]
 c["exe"] = stage + "/strata"
 c["lib_dirs"] = [stage]
 c.setdefault("env", {}).update(json.loads(sys.argv[3]))   # the exact regime (EXACT_ENV): overrides the serving env
+c["prompt_cache_path"] = sys.argv[4]                    # the gate's own (empty) cache, not the served one
 a = c["args"]
 while "--expert-profile-save" in a:
     i = a.index("--expert-profile-save")
-    del a[i:i + 2]          # a test never writes the learned profile
+    del a[i:i + 2]          # a test never writes the learned profile (the copy's save path is dropped here too)
 c["args"] = a
 json.dump(c, sys.stdout, indent=1)
 PY
+check35_file "$OUT/quant/qwen4_gate_cfg.json" quant-derived || { stamp "REFUSED: the quant config names a live path"; exit 1; }
 stamp "derived quant config: $OUT/quant/qwen4_gate_cfg.json"
 
 run_q() {   # run_q NAME [--env K=V]: one quant_quality run (its own engine, the cache cleared first)
   local name=$1; shift
-  clear_cache "$HOST_CACHE"
+  clear_dir "$OUT/cache_quant"
   stamp "quant run $name $*"
-  /usr/bin/python3 -I "$QT" run --config "$OUT/quant/qwen4_gate_cfg.json" --out "$OUT/quant/$name.tsv" \
+  /usr/bin/python3 "$QT" run --config "$OUT/quant/qwen4_gate_cfg.json" --out "$OUT/quant/$name.tsv" \
     --ids "$STAGE/data/quant_quality/v1/set.ids.json" --min-free-gb 16 "$@" > "$OUT/quant/$name.log" 2>&1
   stamp "quant run $name exit $?"
   grep -a 'strata qdh' "$OUT/quant/$name.tsv.stderr.txt" > "$OUT/quant/$name.qdh.txt" 2>/dev/null
@@ -109,10 +115,10 @@ run_q unset2
 run_q spec_a --env "STRATA_QDH_ROW=$SP/spec_a_fixed_w0.spec"
 run_q spec_c --env "STRATA_QDH_ROW=$SP/spec_c_router_w1.spec"
 run_q spec_f --env "STRATA_QDH_ROW=$SP/spec_f_fixed_w01.spec"
-offline_py quant_compare /usr/bin/python3 -I "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
+offline_py quant_compare /usr/bin/python3 "$QT" compare "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" \
   "$OUT/quant/spec_a.tsv" "$OUT/quant/spec_c.tsv" "$OUT/quant/spec_f.tsv" --segments --json "$OUT/quant/compare.json"
 # bit identity: unset2 and spec_a against unset1 (the file's own report: $OUT/quant/bitcheck.json)
-offline_py quant_bitcheck /usr/bin/python3 -I "$STAGE/tools/qdh/gate/tsv_bitcheck.py" "$OUT/quant/bitcheck.json" \
+offline_py quant_bitcheck /usr/bin/python3 "$STAGE/tools/qdh/gate/tsv_bitcheck.py" "$OUT/quant/bitcheck.json" \
   "$OUT/quant/unset1.tsv" "$OUT/quant/unset2.tsv" "$OUT/quant/unset1.tsv" "$OUT/quant/spec_a.tsv"
 
 # ---------------------------------------------------------------- ask: one request, 32 tokens (prompt and decode paths)
