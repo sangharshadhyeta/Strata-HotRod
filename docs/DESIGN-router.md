@@ -346,3 +346,69 @@ Agent a308 (rt-bwd `d34d871ed`, tools/router_grad/flip_analysis.py, outputs `rou
 Every changed row is expert 162 entering or leaving (changed_not_E = 0). Orientation/scale (logit change at 162 vs realised dW.x: slope 0.99999-1.00001) and the write/combine path (recorded residual change vs the chain, max abs error 2e-5) are exact. **On the rows whose picks did not change, measured over predicted is 0.95-1.10 at all six nudges** (e.g. alpha -0.01: -24.3 measured vs -24.7 predicted): the smooth gradient is right.
 Why the smooth gradient misses it: a non-picked expert has zero gradient (the renormalised weights only involve the picks), so it cannot see an expert entering; it sees only a few percent of a leaving expert's effect. Each entering row is worth about 0.18 nats and each leaving row 0.23-0.53 nats at expert 162; the flip count grows about linearly with alpha (21, 83, 276). The bulk of a router change's effect on the loss is therefore the JUMP term, and the analytic chain is not the whole objective.
 **Consequences for training (decisions pending the owner):** (a) the analytic gradient is valid and validated for the smooth path: the gradient gate of 10.2.1 is met on non-flip rows (0.95-1.10) and not on the full loss; the gate must be stated per term (smooth / jump). (b) The jump term needs information the trace does not hold: the OUTPUT of the expert that would enter (a non-picked expert is never computed). Options: record the outputs of ranks 9-12 on near-boundary rows (cost: four more expert evaluations on the selected rows, offline), then the loss change of a flip is computed with the same CPU head; or a straight-through / score-function estimate; or the forward-only estimate (10.2.2), which includes flips by construction and is the honest end-to-end signal. (c) A router update should be sized by the flip count it causes (a trust region in flips per token), which is also the quantity that costs speed and quality in serving (stand-in picks are the same kind of event). (d) The random-direction result (measured about 80x the smooth prediction) is the same effect; flip_analysis.py has not been run on rand0 yet.
+
+## 12. The jump term: what is recorded today (15 Dec, branch router-jump; inventory only, no engine change)
+
+Scope: which switch writes which file, the record layouts, whether ranks 9-12 and the candidate experts' outputs exist, and which recorded files hold them. Every claim cites file:line on branch router-jump. Shapes of the existing files were read from record headers only (a seek-based scan, 2 GB cap; no bodies were loaded). Estimator: tools/router_grad/jump_term.py (section 12.6).
+
+**12.1 Which switch writes what**
+
+| artifact | written by | switch | writer (file:line) |
+| --- | --- | --- | --- |
+| router trace, decode rows (x bf16, ids) | engine | `STRATA_ROUTER_TRACE=<file>` (src/core/expert_source.cpp:7158) | `router_trace_write` (expert_source.cpp:7179), called at :7620 |
+| router trace, prompt rows (pos, tok, x, ids) | engine | also `STRATA_ROUTER_TRACE_PREFILL=1` (:7153); sampling `STRATA_ROUTER_TRACE_PREFILL_EVERY`, default 4 (:7412) | `router_trace_prefill` (:7432), called at src/prefill/prefill.cpp:5019 |
+| MIXPART (the mixing half of the MoE input) | engine | `STRATA_ROUTER_TRACE_MIXPART=1` (:7324) | `router_trace_mixpart` (:7328) |
+| GRADL (router logits, picks, weights, pick outputs, shared expert, inject) | engine | `STRATA_ROUTER_TRACE_GRAD=1` (:7349), last layer only, prompt chunks only | `router_trace_gradl` (:7374), called at prefill.cpp:6551; logits copied at prefill.cpp:4978-4990 |
+| GRADF (residual after the last layer) | engine | same | `router_trace_gradf` (:7397), called at prefill.cpp:6762 |
+| RDL1 router delta | **read** by the engine, **written by Python only** | `STRATA_ROUTER_DELTA=<file>` (src/program/generate.cpp:8567) | writer tools/qdh/router_delta.py (MAGIC :33, layout :9); engine reader `router_delta_read_file` (src/core/weights.cpp:605), applier `apply_router_delta` (weights.cpp:618-660, one bf16 rounding per entry); format in include/strata/core/router_delta.hpp:7-17 |
+
+No engine code writes RDL1. The RDL1 file is the perturbation, not a record of anything. The grad records are refused when the picks or the combine are changed (prefill.cpp:517-526, reasons: stand-ins, looped core, DBG route override, multi-GPU peer, latent experts). The switch toggles are registered in serve/engine_switches.py:393 (MIXPART) and :397 (GRAD); the router delta at :209.
+
+**12.2 Record layouts** (`H` = n_embd, `k` = picks, `NE` = n_expert, `HC` = hc; the trace stores them, no constants are assumed; the reader is tools/predictor/trace_reader.py, layout in its docstring)
+
+| record | header | body | bytes |
+| --- | --- | --- | --- |
+| decode window | u32 step, u16 layer, u8 n_tok, u8 k (expert_source.cpp:7179ff) | per token: u16[H] x (bf16), i16[k] ids (router's own top-k, rank order; comment expert_source.cpp:7121-7122) | 8 + n·(2H + 2k) |
+| prompt (prefill) | u32 request, u16 0xFFFD, u16 layer, u16 n_tok, u8 k, u8 0 | per token: i32 pos, i32 tok, u16[H] x, i16[k] ids | 12 + n·(8 + 2H + 2k) |
+| MIXPART | u32 request, u16 0xFFFC, u16 layer, u16 n_tok, u8 0, u8 0 | per token: i32 pos, i32 tok, u16[H] | 12 + n·(8 + 2H) |
+| GRADL | 20 B: u32 request, u16 0xFFFB, u16 layer, u16 n_tok, u8 k, u8 0, u16 NE, u16 H, u16 HC, u16 0 | i32 pos, i32 tok [n]; **f32 logits [n][NE]** (router GEMM output, before any change, prefill.cpp:4978-4990); i32 ids [n][k]; f32 w [n][k]; **f32 y [n][k][H]** (the Dm row each (t, j) slot reads, times its row scale; prefill.cpp:6529-6540); f32 sh [n][H]; f32 sg [n]; f32 inj [n][HC] | 20 + 8n + 4n(NE + 2k + kH + H + 1 + HC) |
+| GRADF | 20 B (as GRADL, marker 0xFFFA, NE = k = 0) | i32 pos, i32 tok [n]; f32 R [n][HC][H] | 20 + 8n + 4n·HC·H |
+| request / tokens | request: u32 req, u16 0xFFFE, u16 0, u32 n_prompt; tokens: u32 0, u16 0xFFFF, u8 n, u8 0, i32[n] | | 12 ; 8 + 4n |
+
+Layout comments: expert_source.cpp:7119-7137 and the reader's docstring (tools/predictor/trace_reader.py:1-40).
+
+**12.3 Ranks 9-12 and the boundary: what is recorded**
+- Decode rows and prompt rows store only the top-k picks (ids), not scores. Nothing in them gives rank 9 or the margin between ranks 8 and 9.
+- GRADL stores the full router logits of **all NE experts** for every row of the last layer (prefill.cpp:4978-4990, `grad_logits.resize(T * n_expert)`). The scores of ranks 9-12 and the rank-8/rank-9 gap are therefore recorded, for the last layer only, and only in GRAD runs. Softmax is monotone, so the logits give the same ranks; the post-softmax probabilities are not stored.
+- No layer other than the last has logits in any file (the GRAD switch records one layer; see 12.5).
+- The route itself: top-K by softmax probability, ties to the lower index (src/prefill/kernels.cu:2264-2300, tie rule at :2293); the weights are renormalised over the picks (:2296-2300).
+
+**12.4 Per-expert outputs of experts outside the top-8**
+- Not recorded. GRADL's `y` holds only the k picked slots (prefill.cpp:6529-6540 copies one Dm row per (t, j) slot). The dispatch works on the picks (prefill.cpp:3348 counts the distinct picked experts of a layer); no path found in the source computes a non-picked expert for the trace.
+- Offline, not recorded: tools/layer_table.py computes expert outputs from the GGUF, `silu(x Wg^T) * (x Wu^T) Wd^T` with x = the recorded router input (layer_table.py:146-148), and says so in its docstring (:4). That is a second implementation, not the engine's numbers: it dequantises the GGUF and ignores the engine's quantised GEMM and Q8 activation rounding (not checked here). It also assumes the expert input is the router input x; the code does not show that equality and it is not verified here.
+- Stale claim: layer_table.py:14 says the trace records "the model's top-10 per layer". The files of this model record k = 8 (12.5).
+
+**12.5 Existing recorded files** (header scan; bodies not read; sizes from `ls`)
+
+| file | size | contents (H = 2048, NE = 256, k = 8, HC = 4 in the GRAD files) | ranks 9-12 scores | outputs of non-picks |
+| --- | --- | --- | --- | --- |
+| /mnt/nvme/strata-data/qdh/router/grad1/grad.rtr2 | 3.45 GB | 20 requests; 800 prefill records (40 layers x 20 chunks); 20 GRADL and 20 GRADF (layer 39, the last); 800 decode windows (k = 8); 20 tokens records; no MIXPART | yes, layer 39 only | no |
+| grad2/delta_{+1e-2,-1e-2,+3e-3,-3e-3,+1e-3,-1e-3}.rtr2 | 6 x 3.45 GB | same layout as grad1 (one file scanned; the others have the same size) | yes, layer 39 only | no |
+| tap/q4_pairs2_tap_{def,unf}.rtr2 | 2 x 13.8 GB | 240 requests; 9600 prefill and 9600 MIXPART records; 480 tokens; 19200 decode windows (k = 8); **no GRADL** | no | no |
+| attn1/pairs_attn.rtr2 | 13.9 GB | 1 request, 4 prefill and 4 MIXPART records, then decode; the scan stops at an unknown marker 0xFFF9 at byte 4770032 (record 9), which trace_reader.py does not know | no | no |
+| offline_attn/, offline_def/, offline_unf/ (252 .npy) | ~170 MB each (e.g. xmix_39.npy) | derived arrays (xmix, attnw), not router scores; not inspected further | no | no |
+| grad1/gradout/chunks.npz | 117 MB | per chunk: dz [n, NE] (dL/dlogits), x, has_x, pos, tok, loss (stage_a.py docstring); no logits, no outputs | the gradient only | no |
+
+**12.6 What the estimator needs, and what the engine would additionally have to record**
+
+tools/router_grad/jump_term.py takes, per chunk: the recorded z (GRADL logits), the recorded ids and y (GRADL), the perturbation dz (from the recorded x and the delta), and two explicit inputs that are not recorded:
+1. **g_bo** (dL/dbo per row): derived from the head, not stored. stage_a.py computes it as `dbo` (line 434) and does not return it; `grad_chunk` should return it. No engine change.
+2. **y_of(row, expert)**: the output of a non-picked expert on a row, needed only for an expert that enters a flip row. Options: (a) the engine computes the candidates' outputs on the selected rows (ranks K..K+3; four more expert evaluations per selected row, offline; this is the option of section 10.4(b)); (b) the GGUF path of layer_table.py (no engine change; unverified against the engine).
+
+What the engine must additionally record for the live (non-GRAD) path: the scores of ranks 9-12 for every decode row (decode rows carry no logits today, 12.3), and the outputs of those candidate experts on the selected rows (12.4). For the last layer in GRAD runs the scores already exist (GRADL logits).
+
+**12.7 Uncertain or not checked**
+- The engine's expert input equals the recorded router input x: assumed by layer_table.py, not verified in the engine source.
+- The record bodies were not read; sizes come from the formulas in 12.2 and matched the file lengths for the GRAD files (the walk of grad1/grad.rtr2 by record size ended exactly at end of file: 1680 records).
+- attn1/pairs_attn.rtr2 contains a marker (0xFFF9) with no reader in the tree; what it is was not found.
+- The estimator was run on synthetic data only (tools/router_grad/test_jump_term.py). It has not been run on grad1/grad2 because g_bo and candidate outputs are not stored.
