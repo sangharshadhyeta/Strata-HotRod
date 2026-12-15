@@ -583,3 +583,16 @@ Limits (stated, not all measured).
 - Operational: three of the first six launches (-1e-2, -3e-3, -1e-3) failed at argparse ("--tag -1e-02": a leading minus is read as an option). They were rerun with `--tag=`; the other three results are from the same code. No data was lost or edited.
 
 Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
+
+### 14.1 The donor is also a template for the host's own cold experts (user, 15 Dec evening)
+
+The donor pool has two uses, not one:
+
+1. **Additive donor row** (what the first pool does): the donor router picks a donor expert, its output is mapped back and added at a small weight. This brings the donor's knowledge in.
+2. **Stand-in candidate for a host expert.** When the host's router asks for an expert that is not resident (not in VRAM, not in RAM), the engine today swaps in the closest *resident host* expert (stand-ins: rank rule, weight limit, learned sub-fit) instead of waiting for the SSD. A donor expert that sits in the RAM tier can be offered as one more candidate: the donor's mapped output (return map) stands in for the missing host expert when it is closer to what that expert would have produced than any resident host expert. The donor experts then work as *templates* for the 35B, some of the time.
+
+Why this matters for the design: use 2 saves SSD reads and VRAM, which is the reason for HotRod's tiers, and it does not need the donor to add knowledge: it only has to be a good enough shape for an expert the host does not hold at that moment. The registry already has the columns for it (`source_model_id`, `source_layer`, `source_expert`: an expert whose source is another model's expert).
+
+How it would be measured before any engine work (offline, on recorded data): the engine's sub-fit sampler records, for each stand-in event, the wanted expert e, the stand-in s, the rank, the input x, and the two outputs (ys for the stand-in, ye for the wanted expert) (tools: SampleReader, tests/core/subfit_samples_test.cpp). For those events compute the donor candidate's output from x through the fitted maps and compare the error `|ye - y_candidate|` with the error of the best resident host stand-in `|ye - ys|`. If the donor candidate is closer on a useful share of events (and close enough in absolute terms to be inside the stand-in error budget), use 2 is worth building: the stand-in learner then chooses among host and donor candidates by the same error measure. Nothing in this measure needs a hand-made capability table.
+
+Open: the stand-in rules were tuned for a candidate set of resident host experts (ranks 3-7 with the weight limit `STRATA_ROUTE_WMAX`); a donor candidate has a different error scale (the return map explains 0.36-0.58 of the output variance on layers 0-1), so it would enter through the same learned error budget, not a fixed rule.
