@@ -617,3 +617,177 @@ Limits (stated, not all measured).
 
 Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
 
+
+## 16. Live attention features and the live adapter update (design study, 15 Dec 2026; no engine change)
+
+*Question (owner): why can the router not get the attention values live and train live, instead of from recordings?*
+
+**Short answer.** It can, and the engine already does most of it: the look-ahead learner (LAL1) labels, trains, checks and saves
+itself in the serving process, with no offline pipeline. What is missing is one output: the head-mean attention window of a
+query over its last M positions, which is produced today only in the prefill loop as a measurement. Recordings are not needed to
+*start* a live learner (an empty adapter is exactly the model's router). They are needed to decide, before the decode kernel is
+built, whether the attention input helps at all, and to give fixed inputs for regression tests.
+
+*Tags: READ = seen in the code at the file:line given. INFERRED = reasoned from that code or from arithmetic, not measured. Nothing
+here was built or run.* Geometry used: the 35B (`kQwen4Geometry`, include/strata/core/geometry.hpp:83-108): 40 layers, 10 QSA
+(attention) layers at every 4th, 16 query heads, 2 KV heads, head_dim 256, n_embd H = 2048, 256 experts, top-8; M = 40.
+
+### 16.1 Where the window weights could come from on the decode path
+
+- READ: the only producer is `attnw_kernel` / `attn_window_record` (src/prefill/kernels.cu:2983, 3043), launched from the prefill
+  layer loop (src/prefill/prefill.cpp:4952-4960). src/core/verify.cpp has no reference to it (grep count 0), so neither the verify
+  window nor the decode step produces a window.
+- READ: decode attention enters `qsa_decode_attn_step` (src/core/layer.cpp:1392-1394) on the fast path; otherwise the gather and
+  `qsa_attend_step` path (layer.cpp:1395-1410), and `native_flash_attn_short` (layer.cpp:1400, context <= 256) is a third kernel.
+  The verify window calls `qsa_decode_attn_batch` / `_slots` / `_rows` (src/core/verify.cpp:5354, 5381, 5400, 5426); the MTP
+  drafter calls `qsa_decode_attn_batch` (src/core/mtp.cpp:1785).
+- READ: the kernel is `attn_chunk_body` (src/kernels/cuda/qsa_decode_attn.cu:155). Each block takes 64 cells of one KV head and
+  scores the G = 8 query heads of that KV head (score stores at lines 236, 263, 275), takes the chunk max and exp-sum per head
+  (280-289; `sp` is overwritten by exp at 286), then the values (292-). `attn_merge_kernel` (756-776) turns the chunk partials into
+  each head's global max M_h and sum L_h and the output. **M_h and L_h are not stored**, and probabilities exist only
+  transiently in LDS (`sp[G][64]`).
+- READ: the selection width is `min(n_kv, idx_top_k + idx_block - 1)` = min(n_kv, 2051) (include/strata/kernels/qsa.hpp:133-136).
+  Below 2051 cells every cell is selected, so all 40 window positions are present. Above it, the selection is top-k over 4-cell
+  blocks (include/strata/kernels/qsa_select.hpp header). I did not find a rule that forces the newest blocks in. INFERRED: past 2051
+  cells some window positions may be absent and get weight 0, which is the convention `window_probs` already uses
+  (tools/predictor/attnw_reference.py:40-43).
+- READ: the chunk kernel has several dispatch variants (`launch_chunks_batch`, qsa_decode_attn.cu:995-1088): lane-cell scoring
+  (1029), gfx906 query swizzle, `attn_chunk_q8_v3_kernel` (376, used when `attn_v3_on()`), the pre-75 build variant (602), and the
+  tensor-core split path (src/kernels/cuda/qsa_prompt_attn.cu:2240, opt-in via STRATA_QSA_SPLIT_ATTN). Each has its own score store
+  (263/275 default, 236 lane-cell, 441 q8 v3, 680/702 pre-75). Which one serves the 35B depends on env and KV format: not determined.
+
+**Cost per token per QSA layer (INFERRED from the geometry; Q4 KV at 0.5625 B per element; W = 2051 selected cells).**
+
+| Way to get the window | extra MAC | extra K bytes read | extra output |
+| --- | --- | --- | --- |
+| Current decode attention (reference) | 16.8 M (scores + PV) | KV 1.18 MB | none |
+| `attnw_kernel` as written: full softmax over the selection, per query head | 8.4 M (50% of the attention) | 4.7 MB (K re-read per query head: 8x the K-only traffic of the current kernel, 0.59 MB) | 40 floats (head-mean) |
+| Window scores only, given M_h and L_h per head | 0.16 M (0.29% of the layer's ~55 M weight MAC) | 11.5 KB standalone | none |
+| **Fused into `attn_chunk_body`**: window cells' raw scores stored while the chunk holds them | 0 beyond the scores already computed | 0 | 16 x 40 floats = 2.56 KB per token per layer, then a finalize pass (16 x 40 exps) |
+
+Layer weight work for scale (INFERRED): attention projections 27.3 M MAC, MoE 28.3 M MAC (top-8 plus shared, n_ff 512) per token.
+
+**Graph capture.** INFERRED: yes. The fused store is predicated on `steps[kStepPos]`, which is device memory (include/strata/kernels/qsa.hpp:157);
+the grid and M are fixed; the buffer is fixed-size and cleared with a fixed-size memset. The QSA layer is already captured with
+capacity-sized grids and device-side counts (src/core/layer.cpp:1376-1384, qsa.hpp:138-150). The standalone `attn_window_record`
+launches without a host sync, but its `check()` (kernels.cu:3056) is not verified for capture.
+
+**Buffers.** Raw window scores `[n_q][n_head][M]` fp32, 2.56 KB per token per QSA layer, written by the chunk blocks (each window
+position belongs to exactly one chunk, so the writes do not race). Initialise to -FLT_MAX so an absent position gives exp = 0.
+The finalize pass reads the chunks' `part_m` / `part_l` (layout at qsa_decode_attn.cu:995-1010) exactly as the merge does, so the
+merge kernels (v1 and v2) need no change. Output: w[m] = (1/n_head) sum_h exp(raw[h][m] - M_h) / L_h. This is the same arithmetic
+as `attnw_kernel`'s (kernels.cu:2983-3037), with the normalisers taken from the merge instead of recomputed.
+
+Recommendation: fused store plus a separate finalize kernel, first for one variant (the default `attn_chunk_kernel` path); the other
+variants fall back to `attn_window_record` or are refused while the switch is on.
+
+### 16.2 The live label and the ring buffer
+
+- READ: the learner's per-visit state is `LaLearn` (src/kernels/cuda/native_router.cu:3365-3450): `x [V][8][H]` (each visit's
+  input), `lab [V][8][NE]` (each visit's label), `pred`, `u`, the rank and score counters. Allocation: native_router.cu:3501-3560.
+- READ: the input is the layer's post-mix state, `mixed_ + tb*N` (src/core/verify.cpp:5612), saved to `s.x` at
+  native_router.cu:3722-3741. The label is this layer's router logits, `logits_ + tb*NE`, copied at verify.cpp:5793-5797
+  (`la_learn_label`, native_router.cu:3818-3834).
+- READ: targets are the visits 1, 2 and 4 layers ahead (native_router.cu:2886), inside the same window (`la_learn_set_pairs`,
+  verify.cpp:4291). **So the layer-ahead label is produced in the same window** (the window runs all layers); no ring is needed for it.
+- READ: the batch runs after the window on a side stream (`la_learn_post_launch`, native_router.cu:3986-4012); the next window waits
+  on its done event (`la_learn_pre_launch`, 3847-3877). The pipelined variant (`STRATA_LA_LEARN_NEXT=2`) keeps `kLaCopies = kLaIn + 1 = 4`
+  input copies (native_router.cu:2900-2901) and a 4-word host ring (2903). That is a ring of 3 windows, already built.
+- **For a label one window later** (the owner's "next window's experts"): the pipelined copies provide the delay. The buffer
+  holds the window's x, label and attention window until the next window's picks arrive.
+
+**Size.** INFERRED from the shapes:
+- per token per layer, learner: x 8,192 B + label 1,024 B = 9,216 B (fp32);
+- per token per QSA layer, attention window: 2,560 B raw (or 160 B head-mean);
+- one 8-token window, 40 visits: x + label 2.95 MB; four copies (pipelined) 11.8 MB; the attention windows add 205 KB per window
+  (10 QSA layers x 8 tokens x 2,560 B), 0.8 MB with four copies.
+
+**Reuse.** One more buffer `[V][8][n_head*M]` beside `x` in `LaLearn`, written next to `xsave` in `la_learn_forward_at`, copied with
+`la_learn_label`, and indexed by the same visit as `lab`. Nothing new in the scheduling: the existing copies, words and events carry it.
+
+### 16.3 The live update step
+
+- READ: the learner already holds a low-rank correction per (layer, dist) over the router input: slots 1-3 are ranks 4, 8, 16,
+  `B(Ax)`, with slot 0 the plain router (native_router.cu:2862-2868, `la_rank` at 2910). Per set: A (r x H), B (NE x r), AdamW moments
+  (LaLearn, 3371-3380).
+- READ: one batch per window runs the kernels in this order: rank, score, prep, grad, upd_b, upd_a, decide, reinit
+  (native_router.cu:2866-2869).
+- READ: training runs only when a set is due (`la_cadence::launch_needed`, native_router.cu:3944 and 4004); a frozen leader trains
+  every 4 windows, rising to 16 (include/strata/kernels/la_cadence.hpp:29-30 and `frozen_period`).
+- READ: the online tuner's rule is "a candidate must be faster by 3% (`min_gain` 0.03, include/strata/core/online_tuner.hpp:62) and pass a
+  one-sided 1% paired test"; it is applied to knob settings timed on decode windows (src/program/generate.cpp:12320-12323), not to
+  learner quality. The learner's own wait counters (`win_pending`, `win_waited`, `wait_ms_total`; native_router.cu:3423-3424, 3857)
+  are the speed guard on the serving path.
+
+**Costs (INFERRED from the shapes, Nsd = 3 x 40 = 120 sets).**
+- The AAR form (tools/predictor/aar_router.py, `count_params` at 44-55): M' = 61 with the DFT bins; dense G = E x (d + M') gives 555,776 new
+  parameters per attention layer (A 15,616, G 539,904, bias 256), plus a 524,288 router copy; ten layers 5.56 M. Section 15 in the
+  working tree (another agent's, uncommitted) describes a factored G of rank 32 with 91,808 trainable parameters per layer.
+- Rank-r slot over [x]: r(H + NE) params: 9,216 (r=4), 18,432 (r=8), 36,864 (r=16). All three slots: 64,512 per set; with AdamW m and v:
+  774 KB per set, 93 MB for 120 sets.
+- Attention slot over [w] only: r(M' + NE), 1.3 to 5 K params.
+- FLOP: a rank-r slot forward is 2r(H + NE) = 18.4 K (r=4) per token; forward plus backward about 3x. One training window of all
+  sets: about 372 MFLOP, 46 MFLOP per token, 0.8% of about 6 GFLOP per token of a 3B-active model. The batch runs on the side
+  stream, so it adds GPU work only in trained windows (the cadence above).
+- Where: the side stream, after the window's end event, never the stream the host waits on (native_router.cu:3371, 3986-4012).
+
+**Guard.** INFERRED: the existing wait counters and the cadence bound the cost. A slot whose cost exceeds its gain should park, as
+the design's section 11 rule says, and the on/off setting of any new slot is a single knob for the online tuner's 3% test.
+
+### 16.4 The held-out check without a separate pass
+
+- READ: the score is prequential. `la_b_score_k` is "the prequential score" (native_router.cu:3097-3099), and it runs in the batch before
+  the training kernels of the same window (order at 2866-2869). Each window's picks are scored by the weights trained on earlier windows.
+- READ: the decision (`la_decide_one`, native_router.cu:3218-3221): a candidate replaces the leader when it beats it by a Newcombe 90%
+  interval on at least 200 picks (`kLaMinPicks`, 2893); a (layer, dist) freezes after 2000 picks without a change (`kLaFreezePicks`,
+  2893); a reset happens when the plain router (slot 0) beats the leader over the recent 500 picks (`kLaRecPicks`, 2893; counters at 3305-3309).
+- READ: the rollback target is the empty adapter. `la_b_reinit_k` (native_router.cu:3337-3346) zeroes B and the moments and draws A
+  afresh. The correction is added to the router GEMV, so B = 0 gives the plain router (src/core/verify.cpp:4410-4411, "p0 (the router GEMV's
+  logits) + correction"). INFERRED: this is the rollback, and it is exact.
+- READ: the file. `la_save_inst` writes header `LAL1`, version, L, H, NE, K and the model fingerprint lo/hi (native_router.cu:4276-4300),
+  in a temporary file then a rename. It is written at request end (`la_learn_request_end`, verify.cpp:4371-4378; generate.cpp:20563,
+  20702) and loaded at start, from `predictor-<fingerprint hex>.bin` beside the profile directory (generate.cpp:15218-15220). A file
+  of another model is refused (native_router.cu:4350). The online tuner's file, `online-tune.txt`, is keyed the same way
+  (generate.cpp:12358-12375; include/strata/core/learned_identity.hpp:43-48).
+- Proposed: an attention slot in the same LAL1 structure (a new version), with the same score, decide and reinit kernels, saved
+  beside the same predictor file. No second check pass.
+- Limit: today the learner only drives loading (design section 3). Its score measures prefetch accuracy, not output quality. Quality
+  risk starts when committed picks use the adapter (design section 14, gate 4).
+
+### 16.5 Why recordings still help
+
+- **Warm start is not needed for safety.** An empty adapter is the plain router, so a live start cannot lose quality; it only delays
+  the gain (INFERRED from 16.4). The LAL1 file already gives a warm start across restarts.
+- **Measure before building.** The recordings give a fixed set on which the same rows are scored with and without the attention input
+  (the RTR2 ATTNW records and `read_attnw_records`, tools/predictor/aar_router.py:107-117). A live run has no counterfactual, and
+  sampled runs differ, so a with/without comparison needs replay (INFERRED).
+- **Regression tests.** Fixed inputs give bit-exact checks (the existing parity harnesses use synthetic data, for example
+  src/kernels/qsa_prompt_attn_parity.cpp).
+- **What would make them unnecessary:** (1) the decode window kernel agrees with the prefill recording on the same tokens (stage 1
+  gate); (2) live prequential recall with the attention slot beats the no-attention slot beyond the Wilson noise; (3) a replay
+  harness that reproduces a live window bit for bit, so regressions do not need the file.
+
+### 16.6 Staged plan
+
+Decision first: the offline with/without-attention recall (the run described as tonight's) decides whether stages 1 to 4 start.
+If the attention input does not raise recall on the recordings, none of them is built.
+
+| Stage | What | Exit gate | Existing mechanism repurposed |
+| --- | --- | --- | --- |
+| 1. Decode window, record only | store window raw scores in `attn_chunk_body` (default variant) behind `STRATA_ATTNW_DECODE=M`; finalize kernel after the merge; other variants fall back to `attn_window_record` or are refused | (a) decode w equals `attnw_reference.py` within 1e-4 on synthetic inputs; (b) decode w equals the prefill recording on the same prompt rows; (c) switch off: output bytes identical; (d) window overhead below 1% of window time, measured, else park | `attn_chunk_body` (qsa_decode_attn.cu:155), `attn_merge_kernel` (756), `launch_merge_batch` (1090); trace writer `router_trace_attnw` (src/core/expert_source.cpp:7432); `window_probs` (attnw_reference.py:40); `read_attnw_records` (aar_router.py:107) |
+| 2. Ring and join | add the `[V][8][n_head*M]` buffer to `LaLearn`, written with `xsave` and `lab`, copied with the pipelined copies for a next-window label | the buffer's rows equal the trace records bit for bit over the 20 prompts; with the switch off the LAL1 file is byte-identical | `LaLearn` (native_router.cu:3365), allocation (3501), `la_learn_forward_at` (3722), `la_learn_label` (3818), copies (2900) |
+| 3. Live update | an attention slot (rank r over [x, w]) in LAL1, trained by the existing batch; saved in the same predictor file; rollback to B = 0 | (a) on the recordings the held-out recall with attention beats the no-attention slot beyond the Newcombe noise; (b) live: the wait counters stay near zero and tok/s is unchanged on the discovery panel; (c) an empty adapter is bit-identical to the plain router | `la_b_score_k` (3099), `la_decide_one` (3218), `la_b_reinit_k` (3337), `la_save_inst` (4276), `la_learn_request_end` (verify.cpp:4371) |
+| 4. Donor columns | donor rows in the same adapter (the donor's mapped router rows, as in the chooser's donor design) | the donor value test of design section 14, gate 1, passes first | the donor row (`STRATA_QDH_ROW`) and section 14 gates |
+
+**Smallest first step:** stage 1, default variant only, recording only, no learner change. Its gates (a) to (c) need one GPU session and
+no model change.
+
+### 16.7 What could not be determined
+
+- Which kernel variant and KV format the 35B serving config uses (the dispatch depends on env and pools).
+- Whether the cell ids stay equal to logical positions under KV streaming (the window code assumes this; attnw_kernel's comment says
+  "ascending logical cells (= positions)", src/prefill/kernels.cu:2996). Not checked in the streaming path.
+- Whether the newest blocks are always selected past 2051 cells (I did not read `qsa_block_topk` in full).
+- Any timing: nothing was built or run.
+- The result of the offline run described as tonight's (with and without attention): not in the repository.
+- The AAR paper beyond the report summary in section 4a.
