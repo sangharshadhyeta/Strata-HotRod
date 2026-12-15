@@ -15,7 +15,7 @@ Chain (one chunk of n rows; every row is independent because only the last layer
   2. combine  (src/prefill/kernels.cu:2463-2478 moe_combine_kernel): bo[t,d] = sum_k w[t,k] y[t,k,d] + sh[t,d] * sigmoid(sg[t]).
               y, sh, sg are the recorded values (y already includes the row scale).
   3. HC write (src/prefill/kernels.cu:467-473 gr_write_kernel): R_out[t,c,d] = R_before[t,c,d] + bo[t,d] * 2 sigmoid(inj[t,c] / HC).
-              R_out is the recorded GRADF residual; R_before = R_out - bo_rec * scale is computed as a diagnostic.  The adjoint of
+              R_out is the recorded GRADF residual (the gradient needs only the scale, not R_before).  The adjoint of
               the write is dbo = sum_c dR_out[c] * scale_c (inj does not depend on this layer's router, so no term through inj).
   4. final read + head (src/core/layer.cpp:1499-1523 lm_head_mix and lm_head; src/prefill/kernels.cu:141-180 gr_norm_rs /
               gr_mix_r; src/prefill/kernels.cu:436-443 gr_silu_kernel; include/strata/kernels/gr.hpp:83-95 gr_read contract):
@@ -54,10 +54,16 @@ the reasons of src/prefill/prefill.cpp:521-526: stand-ins, the looped core, STRA
 
 Commands (run with /usr/bin/python3 under systemd-run -p MemoryMax=2G; the module imports torch)
   stage_a.py grad  --trace T --gguf G --out DIR [--rounding engine|none] [--hc-bf16 1] [--dtype f32|f64] [--allow-missing-x]
+                   [--chunks i,j] [--max-chunks N] [--threads 3]
   stage_a.py check --trace T --gguf G [--chunk 0] [--dump FILE] [--row -1] [--fd-rows 2] [--dtype f64]
-  stage_a.py cost  --trace T --gguf G [--dtype f32]
+  stage_a.py cost  --trace T --gguf G [--dtype f32] [--chunks i,j]
+  stage_a.py loss  --trace T --gguf G --out FILE [--chunks i,j] [--rounding engine|none]   (CE per chunk from GRADF, no gradient)
   stage_a.py plan  --chunks DIR/chunks.npz --gguf G --layer L --identity 0x... --n-layers NL --expert E [--dir FILE.npy | --seed S]
                    [--alphas ...] --out DIR
+
+Memory (the 2 GB cap): one chunk in memory at a time.  The head is never held whole: output.weight (Q6_K) is dequantised per row
+block of 8192 vocabulary rows, twice per chunk (logsumexp pass, gradient pass).  Only the check rows run in float64.  chunks.npz is
+written one array at a time, losses.json after every chunk.  Chunk indices (--chunks) count the chunks of the trace in file order.
 """
 from __future__ import annotations
 
@@ -69,6 +75,7 @@ import os
 import resource
 import sys
 import time
+import zipfile
 
 import numpy as np
 import torch
@@ -172,7 +179,9 @@ class GgufHead:
         return (torch.as_tensor(self.wn_np, dtype=dtype), torch.as_tensor(self.wd_np, dtype=dtype),
                 torch.as_tensor(self.wu_np, dtype=dtype))
 
-    def vocab_blocks(self, dtype, vb: int = 4096):
+    def vocab_blocks(self, dtype, vb: int = 8192):
+        """output.weight dequantised one block of vb rows at a time (Q6_K: about 4.4 s for the whole vocabulary on this CPU, so it is
+        not cached; the block is the only dequantised copy alive)."""
         import gguf
         raw = self._out.data
         qt = self._out.tensor_type
@@ -334,8 +343,8 @@ def head_logits_rows(mq: torch.Tensor, head, dtype) -> torch.Tensor:
     return torch.cat([mq @ Wb.T for _, Wb in head.vocab_blocks(dtype)], dim=1)
 
 
-def ce_blocks(mq: torch.Tensor, tgt: torch.Tensor, mask: torch.Tensor, head, dtype):
-    """loss = sum_t mask_t (lse_t - logit_t[tgt_t]) and dL/dmq, the vocabulary in blocks (two passes; no [n, V] matrix)."""
+def lse_target(mq: torch.Tensor, tgt: torch.Tensor, head, dtype):
+    """logsumexp over the vocabulary and the target logit of each row, one pass over the head's row blocks (no [n, V] matrix)."""
     n = mq.shape[0]
     lse = torch.full((n,), -math.inf, dtype=dtype)
     tl = torch.zeros(n, dtype=dtype)
@@ -346,6 +355,20 @@ def ce_blocks(mq: torch.Tensor, tgt: torch.Tensor, mask: torch.Tensor, head, dty
         inb = (tgt >= v0) & (tgt < v0 + vb)
         idx = (tgt - v0).clamp(0, vb - 1)
         tl = torch.where(inb, lb.gather(1, idx[:, None]).squeeze(1), tl)
+        del lb
+    return lse, tl
+
+
+def ce_loss(mq: torch.Tensor, tgt: torch.Tensor, mask: torch.Tensor, head, dtype) -> float:
+    """loss = sum_t mask_t (lse_t - logit_t[tgt_t]); forward only (the `loss` subcommand)."""
+    lse, tl = lse_target(mq, tgt, head, dtype)
+    return float((mask * (lse - tl)).sum())
+
+
+def ce_blocks(mq: torch.Tensor, tgt: torch.Tensor, mask: torch.Tensor, head, dtype):
+    """loss = sum_t mask_t (lse_t - logit_t[tgt_t]) and dL/dmq, the vocabulary in blocks (two passes; no [n, V] matrix)."""
+    n = mq.shape[0]
+    lse, tl = lse_target(mq, tgt, head, dtype)
     loss = (mask * (lse - tl)).sum()
     dmq = torch.zeros_like(mq)
     for v0, Wb in head.vocab_blocks(dtype):
@@ -370,40 +393,53 @@ def targets(ch: Chunk):
     return tgt, mask
 
 
-def grad_chunk(ch: Chunk, head, wts, dtype, rounding: bool = True) -> dict:
-    """dL/dlogits [n, NE] (the last layer's router logits), the CE loss of the chunk, and the routing check (a)."""
-    n = ch.n
-    z = torch.as_tensor(ch.logits, dtype=dtype)
-    ids = torch.as_tensor(ch.ids, dtype=torch.long)
-    w_rec = torch.as_tensor(ch.w, dtype=dtype)
-    y = torch.as_tensor(ch.y, dtype=dtype)
-    sh = torch.as_tensor(ch.sh, dtype=dtype)
-    sg = torch.as_tensor(ch.sg, dtype=dtype)
-    inj = torch.as_tensor(ch.inj, dtype=dtype)
-    R_out = torch.as_tensor(ch.R, dtype=dtype)
+def select_rows(ch: Chunk, rows) -> Chunk:
+    """the chunk restricted to `rows` (the fields the chain reads; the rest stay shared with ch)"""
+    rows = np.asarray(rows)
+    return dataclasses.replace(ch, pos=ch.pos[rows], tok=ch.tok[rows], logits=ch.logits[rows], ids=ch.ids[rows], w=ch.w[rows],
+                               y=ch.y[rows], sh=ch.sh[rows], sg=ch.sg[rows], inj=ch.inj[rows], R=ch.R[rows])
+
+
+def grad_chunk(ch: Chunk, head, wts, dtype, rounding: bool = True, rows=None) -> dict:
+    """dL/dlogits [n_sel, NE] (the last layer's router logits) and the CE loss over the selected rows (default: all rows of the chunk),
+    and the routing check (a).  Targets always come from the whole chunk (row t's target is row t+1's token), so a row subset gives
+    the same per-row values as the whole chunk."""
+    tgt_all, mask_all = targets(ch)
+    if rows is None:
+        sub, tgt_np, mask_np = ch, tgt_all, mask_all
+    else:
+        sub, tgt_np, mask_np = select_rows(ch, rows), tgt_all[rows], mask_all[rows]
+    n = sub.n
+    z = torch.as_tensor(sub.logits, dtype=dtype)
+    ids = torch.as_tensor(sub.ids, dtype=torch.long)
+    w_rec = torch.as_tensor(sub.w, dtype=dtype)
+    y = torch.as_tensor(sub.y, dtype=dtype)
+    sh = torch.as_tensor(sub.sh, dtype=dtype)
+    inj = torch.as_tensor(sub.inj, dtype=dtype)
+    R_out = torch.as_tensor(sub.R, dtype=dtype)
     # (a) the routing weights from the logits
     p, pk, S, Sc, w = route(z, ids)
     w_diff = float((w - w_rec).abs().max()) if n else 0.0
-    # (3) the write: R_before = R_out - bo_rec * scale (diagnostic: the gradient does not need it)
+    # (3) the write: R_out = R_before + bo * scale; the gradient needs only the scale (R_before is not formed)
     scale = 2 * torch.sigmoid(inj / R_out.shape[1])
-    bo_rec = combine(w_rec, y, sh, sg)
-    R_before = R_out - bo_rec[:, None, :] * scale[:, :, None]
     # (4) head, (5) CE
-    tgt_np, mask_np = targets(ch)
     tgt = torch.as_tensor(tgt_np, dtype=torch.long)
     mask = torch.as_tensor(mask_np, dtype=dtype)
     cache = head_forward(R_out, head, rounding, wts)
+    del R_out
     loss, dmq = ce_blocks(cache["mq"], tgt, mask, head, dtype)
     dR = head_backward(cache, dmq, wts, head.hc)
+    del cache, dmq
     # (3) adjoint of the write, (2) the combine, (1) the routing Jacobian
     dbo = (dR * scale[:, :, None]).sum(1)
+    del dR
     dw = (y * dbo[:, None, :]).sum(-1)
     a = (dw * pk).sum(1)
     ind = (S > ROUTE_CLAMP).to(dtype)
     dpk = dw / Sc[:, None] - ind[:, None] * a[:, None] / (Sc ** 2)[:, None]
     dp = torch.zeros_like(p).scatter(1, ids, dpk)
     dz = p * (dp - (p * dp).sum(1, keepdim=True))
-    return dict(loss=float(loss), dz=dz, w_max_abs_diff=w_diff, R_before=R_before, dR=dR, n_targets=int(mask_np.sum()))
+    return dict(loss=float(loss), dz=dz, w_max_abs_diff=w_diff, n_targets=int(mask_np.sum()))
 
 
 def ref_loss_rows(z_rows: torch.Tensor, ch: Chunk, rows: np.ndarray, head, wts, dtype) -> torch.Tensor:
@@ -446,8 +482,9 @@ def _pick_entries(ch: Chunk, row: int, k_extra: int, rng) -> list:
 
 
 def check_chunk(ch: Chunk, head, wts, dtype, dump: str | None, row: int, fd_rows: int, rounding_for_c: bool = True) -> dict:
+    """(a) on the whole chunk in float32 (the production dtype); (b) and (c) in `dtype` (float64 in production) on the check rows only."""
     rep = {}
-    res = grad_chunk(ch, head, wts, dtype, rounding=False)
+    res = grad_chunk(ch, head, head.tensors(torch.float32), torch.float32, rounding=False)
     rep["a_max_abs_w_diff"] = res["w_max_abs_diff"]
     # (b) autograd of the reference, and central finite differences, on a few rows
     rng = np.random.default_rng(1)
@@ -457,7 +494,7 @@ def check_chunk(ch: Chunk, head, wts, dtype, dump: str | None, row: int, fd_rows
     z = torch.as_tensor(ch.logits[rows], dtype=dtype).clone().requires_grad_(True)
     loss = ref_loss_rows(z, ch, rows, head, wts, dtype)
     (g_auto,) = torch.autograd.grad(loss, z)
-    g_an = res["dz"][torch.as_tensor(rows)]
+    g_an = grad_chunk(ch, head, wts, dtype, rounding=False, rows=rows)["dz"]
     scale_ref = float(g_auto.abs().max()) + 1e-300
     rep["b_analytic_vs_autograd_rel"] = float((g_an - g_auto).abs().max() / scale_ref)
     fd_errs = []
@@ -522,50 +559,99 @@ def _head(args):
     return head
 
 
+def _proc_mem_mb() -> dict:
+    """current RssAnon (heap and stacks: what the cgroup cannot reclaim) and RssFile (mapped file pages: the trace and output.weight
+    read through memory maps, clean and reclaimable), from /proc/self/status, in MB"""
+    out = {}
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith(("RssAnon:", "RssFile:")):
+                k, v = line.split(":", 1)
+                out[k.lower()] = int(v.split()[0]) / 1024.0
+    return out
+
+
+def _chunk_filter(spec):
+    """--chunks i,j,... as a set of stream indices, or None for every chunk"""
+    if not spec:
+        return None
+    return set(int(s) for s in spec.split(",") if s.strip() != "")
+
+
+def _check_selected(want, seen):
+    if seen is None:                         # stopped by --max-chunks
+        return
+    if want is not None and not want <= seen:
+        raise SystemExit("chunks %s were not found in the trace (it has %d chunks with GRADL and GRADF)"
+                         % (sorted(want - seen), len(seen)))
+
+
 def run_grad(args, progress=None):
     head = _head(args)
     dtype = _dtype(args.dtype)
     wts = head.tensors(dtype)
-    n_chunks = 0
+    want = _chunk_filter(args.chunks)
+    os.makedirs(args.out, exist_ok=True)
+    zf = zipfile.ZipFile(os.path.join(args.out, "chunks.npz"), "w", compression=zipfile.ZIP_STORED, allowZip64=True)
+
+    def put(name, arr):                      # the npz layout of np.savez, one array at a time
+        with zf.open(name + ".npy", "w", force_zip64=True) as f:
+            np.lib.format.write_array(f, np.asarray(arr), allow_pickle=False)
+
+    n_done, seen = 0, set()
     rows_out = []
-    zs = {}
     dW_sum = None
     total = 0.0
-    for ch in iter_chunks(args.trace, head.n_embd, head.hc):
-        if args.max_chunks and n_chunks >= args.max_chunks:
-            break
-        if dW_sum is None:
-            dW_sum = np.zeros((ch.logits.shape[1], head.n_embd), np.float64)
-        t0 = time.perf_counter()
-        res = grad_chunk(ch, head, wts, dtype, rounding=(args.rounding == "engine"))
-        dz = res["dz"].cpu().numpy()
-        dt = time.perf_counter() - t0
-        miss = int((~ch.has_x).sum())
-        if miss and not args.allow_missing_x:
-            raise SystemExit("chunk %d: %d of %d rows have no router input x in the trace (the prefill record samples positions; "
-                             "record with STRATA_ROUTER_TRACE_PREFILL_EVERY=1, or pass --allow-missing-x to drop them from dW)"
-                             % (n_chunks, miss, ch.n))
-        if ch.has_x.any():
-            dW_sum += dz[ch.has_x].astype(np.float64).T @ ch.X[ch.has_x].astype(np.float64)
-        total += res["loss"]
-        rows_out.append(dict(index=n_chunks, request=ch.request, rows=ch.n, targets=res["n_targets"], loss=res["loss"],
-                             w_max_abs_diff=res["w_max_abs_diff"], rows_missing_x=miss, seconds=round(dt, 3)))
-        zs["%d_dz" % n_chunks] = dz
-        zs["%d_x" % n_chunks] = ch.X
-        zs["%d_hasx" % n_chunks] = ch.has_x
-        zs["%d_pos" % n_chunks] = ch.pos
-        zs["%d_tok" % n_chunks] = ch.tok
-        zs["%d_loss" % n_chunks] = np.float64(res["loss"])
-        n_chunks += 1
-        if progress:
-            progress(rows_out[-1])
-    if n_chunks == 0:
+    peak_anon = 0.0
+    try:
+        for i, ch in enumerate(iter_chunks(args.trace, head.n_embd, head.hc)):
+            seen.add(i)
+            if want is not None and i not in want:
+                continue
+            if args.max_chunks and n_done >= args.max_chunks:
+                seen = None                      # stopped early: the requested chunks are not all seen
+                break
+            miss = int((~ch.has_x).sum())
+            if miss and not args.allow_missing_x:
+                raise SystemExit("chunk %d: %d of %d rows have no router input x in the trace (the prefill record samples positions; "
+                                 "record with STRATA_ROUTER_TRACE_PREFILL_EVERY=1, or pass --allow-missing-x to drop them from dW)"
+                                 % (i, miss, ch.n))
+            if dW_sum is None:
+                dW_sum = np.zeros((ch.logits.shape[1], head.n_embd), np.float64)
+            t0 = time.perf_counter()
+            res = grad_chunk(ch, head, wts, dtype, rounding=(args.rounding == "engine"))
+            dz = res["dz"].cpu().numpy()
+            dt = time.perf_counter() - t0
+            if ch.has_x.any():
+                dW_sum += dz[ch.has_x].astype(np.float64).T @ ch.X[ch.has_x].astype(np.float64)
+            total += res["loss"]
+            put("%d_dz" % i, dz)
+            put("%d_x" % i, ch.X)
+            put("%d_hasx" % i, ch.has_x)
+            put("%d_pos" % i, ch.pos)
+            put("%d_tok" % i, ch.tok)
+            put("%d_loss" % i, np.float64(res["loss"]))
+            mem = _proc_mem_mb()
+            peak_anon = max(peak_anon, mem.get("rssanon", 0.0))
+            rows_out.append(dict(index=i, request=ch.request, rows=ch.n, targets=res["n_targets"], loss=res["loss"],
+                                 w_max_abs_diff=res["w_max_abs_diff"], rows_missing_x=miss, seconds=round(dt, 3),
+                                 rss_anon_mb=round(mem.get("rssanon", 0.0), 1), peak_rss_mb=round(_rss_mb(), 1)))
+            n_done += 1
+            with open(os.path.join(args.out, "losses.json"), "w") as f:          # rewritten after every chunk
+                json.dump(dict(chunks=rows_out, total_loss=total, n_embd=head.n_embd, n_vocab=head.n_vocab, hc=head.hc,
+                               rounding=args.rounding, dtype=args.dtype, hc_bf16=bool(args.hc_bf16), trace=args.trace,
+                               gguf=args.gguf, complete=False), f, indent=1)
+            if progress:
+                progress(rows_out[-1])
+    finally:
+        zf.close()
+    _check_selected(want, seen)
+    if n_done == 0:
         raise SystemExit("no chunk with GRADL and GRADF records in %s" % args.trace)
-    os.makedirs(args.out, exist_ok=True)
     np.save(os.path.join(args.out, "dW.npy"), dW_sum.astype(np.float32))
-    np.savez(os.path.join(args.out, "chunks.npz"), **zs)
     summary = dict(chunks=rows_out, total_loss=total, n_embd=head.n_embd, n_vocab=head.n_vocab, hc=head.hc,
-                   rounding=args.rounding, dtype=args.dtype, hc_bf16=bool(args.hc_bf16), trace=args.trace, gguf=args.gguf)
+                   rounding=args.rounding, dtype=args.dtype, hc_bf16=bool(args.hc_bf16), trace=args.trace, gguf=args.gguf,
+                   complete=True, peak_rss_mb=round(_rss_mb(), 1), peak_rss_anon_mb=round(peak_anon, 1))
     with open(os.path.join(args.out, "losses.json"), "w") as f:
         json.dump(summary, f, indent=1)
     return summary
@@ -575,8 +661,7 @@ def run_check(args):
     head = _head(args)
     dtype = _dtype(args.dtype)
     wts = head.tensors(dtype)
-    chunks = iter_chunks(args.trace, head.n_embd, head.hc)
-    for i, ch in enumerate(chunks):
+    for i, ch in enumerate(iter_chunks(args.trace, head.n_embd, head.hc)):
         if i != args.chunk:
             continue
         rep = check_chunk(ch, head, wts, dtype, args.dump, args.row, args.fd_rows)
@@ -589,16 +674,53 @@ def run_cost(args):
     head = _head(args)
     dtype = _dtype(args.dtype)
     wts = head.tensors(dtype)
-    out = []
+    want = _chunk_filter(args.chunks)
+    out, seen = [], set()
     for i, ch in enumerate(iter_chunks(args.trace, head.n_embd, head.hc)):
-        if args.max_chunks and i >= args.max_chunks:
+        seen.add(i)
+        if want is not None and i not in want:
+            continue
+        if args.max_chunks and len(out) >= args.max_chunks:
             break
         t0 = time.perf_counter()
         res = grad_chunk(ch, head, wts, dtype, rounding=(args.rounding == "engine"))
         dt = time.perf_counter() - t0
-        out.append(dict(chunk=i, rows=ch.n, seconds=round(dt, 3), peak_rss_mb=round(_rss_mb(), 1), loss=res["loss"]))
+        mem = _proc_mem_mb()
+        out.append(dict(chunk=i, rows=ch.n, seconds=round(dt, 3), peak_rss_mb=round(_rss_mb(), 1),
+                        rss_anon_mb=round(mem.get("rssanon", 0.0), 1), rss_file_mb=round(mem.get("rssfile", 0.0), 1),
+                        loss=res["loss"]))
         print(json.dumps(out[-1]), flush=True)
+    _check_selected(want, seen)
     return out
+
+
+def run_loss(args):
+    """CE loss per chunk from the GRADF residual: final read, head, CE.  No gradient, no router logits."""
+    head = _head(args)
+    dtype = _dtype(args.dtype)
+    wts = head.tensors(dtype)
+    want = _chunk_filter(args.chunks)
+    rounding = args.rounding == "engine"
+    out, seen, total = [], set(), 0.0
+    for i, ch in enumerate(iter_chunks(args.trace, head.n_embd, head.hc)):
+        seen.add(i)
+        if want is not None and i not in want:
+            continue
+        t0 = time.perf_counter()
+        tgt_np, mask_np = targets(ch)
+        with torch.no_grad():
+            cache = head_forward(torch.as_tensor(ch.R, dtype=dtype), head, rounding, wts)
+            loss = ce_loss(cache["mq"], torch.as_tensor(tgt_np, dtype=torch.long), torch.as_tensor(mask_np, dtype=dtype), head, dtype)
+        dt = time.perf_counter() - t0
+        total += loss
+        out.append(dict(index=i, request=ch.request, rows=ch.n, targets=int(mask_np.sum()), loss=loss, seconds=round(dt, 3)))
+        print(json.dumps(out[-1]), flush=True)
+    _check_selected(want, seen)
+    summary = dict(chunks=out, total_loss=total, rounding=args.rounding, dtype=args.dtype, hc_bf16=bool(args.hc_bf16),
+                   trace=args.trace, gguf=args.gguf, peak_rss_mb=round(_rss_mb(), 1))
+    with open(args.out, "w") as f:
+        json.dump(summary, f, indent=1)
+    return summary
 
 
 def run_plan(args):
@@ -650,6 +772,8 @@ def main(argv=None):
         p.add_argument("--hc-bf16", type=int, default=1)
         p.add_argument("--dtype", choices=["f32", "f64"], default="f32")
         p.add_argument("--max-chunks", type=int, default=0)
+        p.add_argument("--chunks", default=None, help="comma-separated chunk indices (file order); default all")
+        p.add_argument("--threads", type=int, default=3)
         if need_out:
             p.add_argument("--out", required=True)
 
@@ -664,6 +788,8 @@ def main(argv=None):
     c.add_argument("--fd-rows", type=int, default=2)
     k = sub.add_parser("cost")
     common(k)
+    lo = sub.add_parser("loss")
+    common(lo, True)
     pl = sub.add_parser("plan")
     pl.add_argument("--chunks", required=True)
     pl.add_argument("--gguf", required=True)
@@ -677,6 +803,8 @@ def main(argv=None):
     pl.add_argument("--bf16-router", type=int, default=1)
     pl.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+    if getattr(args, "threads", None):
+        torch.set_num_threads(int(args.threads))
     if args.cmd == "grad":
         s = run_grad(args, progress=lambda r: print(json.dumps(r), flush=True))
         print("total loss %.6f over %d chunks; wrote %s" % (s["total_loss"], len(s["chunks"]), args.out))
@@ -684,6 +812,9 @@ def main(argv=None):
         run_check(args)
     elif args.cmd == "cost":
         run_cost(args)
+    elif args.cmd == "loss":
+        s = run_loss(args)
+        print("total loss %.6f over %d chunks; wrote %s" % (s["total_loss"], len(s["chunks"]), args.out))
     elif args.cmd == "plan":
         run_plan(args)
     return 0

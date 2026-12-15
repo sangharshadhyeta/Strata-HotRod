@@ -318,15 +318,20 @@ class RandomBlockHead:
     def tensors(self, dtype):
         return self.wn.to(dtype), self.wd.to(dtype), self.wu.to(dtype)
 
-    def vocab_blocks(self, dtype, vb=4096):
+    def vocab_blocks(self, dtype, vb=8192):
         for v0 in range(0, self.n_vocab, vb):
             g = torch.Generator().manual_seed(self.seed * 1000003 + v0)
             yield v0, (0.05 * torch.randn(min(vb, self.n_vocab - v0), self.n_embd, generator=g)).to(dtype)
 
 
-def probe_scale(n=512, ne=256, k=8, n_embd=2048, hc=4, lr=256, n_vocab=248320):
-    """one chunk at production shape (T 512, 256 experts, top 8, n_embd 2048, HC 4, vocab 248320): time and peak RSS of the chain."""
+PROBE_PEAK_LIMIT_MB = 1800      # the whole process (torch included) must stay under the 2 GB cap with room for the reader
+
+
+def probe_scale(n=1000, ne=256, k=8, n_embd=2048, hc=4, lr=256, n_vocab=248320):
+    """one chunk at production shape (T 1000, 256 experts, top 8, n_embd 2048, HC 4, vocab 248320): time and peak RSS of the chain.
+    Asserts the peak is under PROBE_PEAK_LIMIT_MB (run it under the 2 GB cap)."""
     import resource
+    torch.set_num_threads(3)
     rng = np.random.default_rng(0)
     logits = rng.standard_normal((n, ne)).astype(np.float32)
     ids = np.argsort(-logits, 1)[:, :k].astype(np.int32)
@@ -349,16 +354,46 @@ def probe_scale(n=512, ne=256, k=8, n_embd=2048, hc=4, lr=256, n_vocab=248320):
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     print("  probe T=%d NE=%d K=%d N=%d HC=%d V=%d: %.1f s, loss %.3f, peak RSS %.0f MB (before the chain %.0f MB)"
           % (n, ne, k, n_embd, hc, n_vocab, dt, res["loss"], peak, base))
+    assert peak < PROBE_PEAK_LIMIT_MB, "peak RSS %.0f MB is over the %d MB probe limit" % (peak, PROBE_PEAK_LIMIT_MB)
     return peak
+
+
+def test_loss_subcommand_matches_grad():
+    """`loss` (forward only, from the GRADF residual) reproduces the per-chunk losses that `grad` wrote, and --chunks selects."""
+    with tempfile.TemporaryDirectory() as d:
+        rng, gpath, m, ch, tok = _setup(d)
+        ch2 = synth_chunk(rng, 5, m)
+        tok2 = rng.integers(0, V, 5)
+        tr = os.path.join(d, "t.bin")
+        write_trace(tr, [(1, None, ch, tok, True), (2, None, ch2, tok2, True)])
+        out = os.path.join(d, "out")
+        sa.main(["grad", "--trace", tr, "--gguf", gpath, "--out", out, "--dtype", "f64", "--rounding", "none"])
+        losses = json.load(open(os.path.join(out, "losses.json")))
+        lf = os.path.join(d, "loss.json")
+        sa.main(["loss", "--trace", tr, "--gguf", gpath, "--out", lf, "--dtype", "f64", "--rounding", "none"])
+        got = json.load(open(lf))
+        for a, b in zip(losses["chunks"], got["chunks"]):
+            assert abs(a["loss"] - b["loss"]) < 1e-9 * abs(a["loss"]), (a["loss"], b["loss"])
+        assert len(got["chunks"]) == 2
+        sel = os.path.join(d, "sel.json")
+        sa.main(["loss", "--trace", tr, "--gguf", gpath, "--out", sel, "--chunks", "1"])
+        only = json.load(open(sel))
+        assert [c["index"] for c in only["chunks"]] == [1]
+        # the npz written one array at a time reads back with np.load
+        z = np.load(os.path.join(out, "chunks.npz"))
+        assert z["1_dz"].shape == (5, NE) and z["0_hasx"].all()
+        print("  ok loss subcommand: per-chunk losses equal grad's; --chunks selects; chunks.npz reads back")
 
 
 if __name__ == "__main__":
     import time  # noqa: F401  (used by probe_scale)
     if "--scale" in sys.argv:
         probe_scale()
+        print("  PASS")
         sys.exit(0)
     tests = [test_primitives, test_iter_chunks_roundtrip, test_a_routing_and_b_gradient_and_c_head,
-             test_grad_matches_autograd_dW_and_cli, test_strict_missing_x_and_standalone_gradl, test_d_plan_predicts_realised_change]
+             test_grad_matches_autograd_dW_and_cli, test_strict_missing_x_and_standalone_gradl, test_d_plan_predicts_realised_change,
+             test_loss_subcommand_matches_grad]
     failed = 0
     for t in tests:
         print(t.__name__)
