@@ -29,5 +29,14 @@ Without --compat-bf16 the packer refuses blk.1.ple_conv1d.weight ("engine reads 
 Cause by reading: llama's loader opens every split file named by file 1, even for a vocab-only load, and the helper silences llama's log. With our real shard 2 (proper keys) the helper may open it unchanged.
 Kept: `vocab-only.gguf` (10,948,200 bytes, 65 KV pairs identical to file 1 minus the split keys, 0 tensors; verified with gguf-py) and the clearer error line; the helper needs a rebuild to use either.
 
+## Scores in the exact regime (quant_quality run, 4,995 positions of 5 texts, learners/stand-ins off, expert-cache 1; reference = the Unsloth 35B's run of the same texts, PPL 6.372)
+| pack | top-1 agreement | KL | KL p99 | PPL |
+| --- | --- | --- | --- | --- |
+| `pack` (--hc-q8 --compat-bf16: native Q8_0 hyper-connection) | 1.54% | 3.52 | 8.51 | 416,348 (garbage) |
+| `pack_hcbf16` (--compat-bf16 only: hyper-connection tensors converted to BF16, 241 tensors rounded, max |err| 0.0156) | **86.67%** | 0.164 | 2.27 | **6.224** |
+Both RCO runs of the first pack were bit-identical (a deterministic fault, not noise).
+**Finding:** the RCO file runs correctly in our engine on the BF16-converted hyper-connection path: PPL 6.224 against 6.372 for the Unsloth Q4_K_XL (the GSQ-RCO build is slightly better, as the model card says), 86.7% top-1 agreement. The NATIVE Q8_0 hyper-connection path (F3, `--hc-q8`) produces garbage: F3 is broken and is NOT to be merged as it stands (the draft-block correction `d1e65593e` fixed a start-up refusal only). Cause not yet found; candidates: the engine's Q8 read for the fused down/inject halves (hc_q8_env / hc_bf16_view path), the row split of hc_*_down_inject, or layer ordering. The reporter's workaround (conversion) is exactly the working path; the max error 0.0156 is a relative 2^-8 rounding of BF16, and the measured PPL shows it costs nothing visible.
+NOTE: with --expert-cache 1 the experts of this run are computed on the CPU (decode expert cache hit rate 0.0%), so the GPU expert kernels of F1 were NOT exercised by these scores; and the attention K/V BF16 path (F2) was (the pack stores K/V as the file has them).
+
 ## Not yet done on this file
 Build of geo-rco (running), exact-regime scores, the 80 questions, speed, embedded-MTP drafter, setup-menu entry, `--spec >= 2` reference mode.
