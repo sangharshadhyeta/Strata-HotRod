@@ -44,12 +44,15 @@ def bf16_val(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-def write_gguf(path, W):
+def write_gguf(path, W, nextn=0):
+    """A GGUF with len(W) blocks (block_count = len(W)); the last `nextn` blocks are the MTP (nextn) blocks."""
     import gguf
     w = gguf.GGUFWriter(path, "llama")
-    w.add_block_count(N_LAYERS)
+    w.add_block_count(len(W))
+    if nextn:
+        w.add_nextn_predict_layers(nextn)
     w.add_expert_used_count(K)
-    for l in range(N_LAYERS):
+    for l in range(len(W)):
         w.add_tensor("blk.%d.ffn_gate_inp.weight" % l, W[l].astype(np.float32))
         if l in ATTN:
             w.add_tensor("blk.%d.attn_q.weight" % l, np.zeros((4, 4), np.float32))
@@ -273,6 +276,40 @@ class TapMeasureTests(unittest.TestCase):
                 q = prev[r]
                 self.assertEqual(int(tok[q, 0]), int(tok[r, 0]))
                 self.assertEqual(int(tok[q, 4]), p - 4)
+
+    def test_nextn_block_is_not_a_layer(self):
+        # the GGUF has one extra (MTP) block: block_count = n_layers + 1, nextn_predict_layers = 1.  Its router is
+        # set to a huge value, so any read of it would change the numbers; the output must equal the plain GGUF's.
+        W_mtp = list(self.fx["W"]) + [np.full((NE, H), 1e6, np.float32)]
+        gguf_mtp = os.path.join(self.root, "router_mtp.gguf")
+        write_gguf(gguf_mtp, W_mtp, nextn=1)
+        Wl, Hl, NEl, Kl, attn, desc = tm.load_gguf_routers(gguf_mtp)
+        self.assertEqual(len(Wl), N_LAYERS)
+        self.assertEqual(attn, [False, True, False])
+        self.assertIn("nextn 1", desc)
+        for l in range(N_LAYERS):
+            np.testing.assert_array_equal(Wl[l], self.fx["W"][l])
+        out = os.path.join(self.root, "out_mtp.tsv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tm.main(["--dir", self.d, "--gguf", gguf_mtp, "--cases", self.cases, "--out", out])
+        res_mtp = read_cols(out)
+        for l in range(N_LAYERS):
+            for k, v in self.res[l].items():
+                if isinstance(v, float) and v != v:
+                    self.assertTrue(res_mtp[l][k] != res_mtp[l][k], (l, k))
+                else:
+                    self.assertEqual(res_mtp[l][k], v, msg="layer %d %s" % (l, k))
+
+    def test_layer_count_mismatch_is_refused(self):
+        # a GGUF with 2 main layers for an extract of 3 layers: a clear refusal, not a silent partial run
+        gguf_short = os.path.join(self.root, "router_short.gguf")
+        write_gguf(gguf_short, list(self.fx["W"][:2]))
+        with self.assertRaises(SystemExit) as cm:
+            with contextlib.redirect_stdout(io.StringIO()):
+                tm.main(["--dir", self.d, "--gguf", gguf_short, "--cases", self.cases,
+                         "--out", os.path.join(self.root, "never.tsv")])
+        self.assertIn("2 main layers", str(cm.exception))
+        self.assertIn("the extract 3 layers", str(cm.exception))
 
     def test_compare_flags_the_changes_it_should(self):
         with open(self.out) as f:

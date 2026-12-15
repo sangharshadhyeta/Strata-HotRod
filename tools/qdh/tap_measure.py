@@ -2,9 +2,11 @@
 """Size, separation and overlap of the mixing-step part of the router input, per layer.
 
 Input: an extract directory written by tools/predictor/router_offline.py `extract` (Strata-rt-offline), and the GGUF
-whose ffn_gate_inp (router) matrices give W_l.  Per layer l the extract holds x_LL.npy and xmix_LL.npy (bf16 bits,
-[n, H]), have_LL.npy (1 where the mixing record existed), ids_LL.npy (the router's recorded top-K picks, [n, K]);
-tokens.npy [n, 7] = request, case, kind, variant, pos, token, cont; meta.json.  The labels logits_LL.npy and W_LL.npy
+whose ffn_gate_inp (router) matrices give W_l.  Layers are the GGUF's main layers: block_count minus
+nextn_predict_layers (the MTP block is not a layer and its router is never read).
+Per layer l the extract holds x_LL.npy and xmix_LL.npy (bf16 bits, [n, H]), have_LL.npy (1 where the mixing record
+existed), ids_LL.npy (the router's recorded top-K picks, [n, K]); tokens.npy [n, 7] = request, case, kind, variant,
+pos, token, cont; meta.json.  The labels logits_LL.npy and W_LL.npy
 are not read: W_l comes from the GGUF (as in `extract`), and every score is W_l times a row of x, xmix or rest.
 
 Split: rest = x - xmix (exact, float32).  Score vectors s = W v are centred over the experts before any norm.
@@ -54,20 +56,28 @@ VARIANTS_NAMED = ["NEW", "REDO", "SAMETOK"]
 
 # ---------------------------------------------------------------- GGUF: router matrices and layer kinds (copied from router_offline.py)
 def load_gguf_routers(path):
-    """Returns (W list of float32 [NE, H] per layer, H, NE, K, is_attention list, description).  Same reading as
-    Strata-rt-offline tools/predictor/router_offline.py load_gguf_routers; the attention test is the tensor names."""
+    """Returns (W list of float32 [NE, H] per main layer, H, NE, K, is_attention list per main layer, description).
+    Main layers = block_count minus <arch>.nextn_predict_layers (absent = 0): the trailing next-token-prediction (MTP)
+    blocks are not layers, and their routers are never read.  Same reading as Strata-rt-offline
+    tools/predictor/router_offline.py gguf_router_source; the attention test is the tensor names."""
     import gguf
     r = gguf.GGUFReader(path)
     fields = r.fields
 
-    def field_int(suffix):
+    def field_int(suffix, required=True):
         keys = [k for k in fields if k.endswith(suffix)]
         if not keys:
-            raise SystemExit("GGUF metadata has no key ending %r" % suffix)
+            if required:
+                raise SystemExit("GGUF metadata has no key ending %r" % suffix)
+            return None
         f = fields[keys[0]]
         return int(f.parts[f.data[0]][0])
 
-    n_layers = field_int(".block_count")
+    block_count = field_int(".block_count")
+    nextn = field_int(".nextn_predict_layers", required=False) or 0
+    n_layers = block_count - nextn
+    if n_layers <= 0:
+        raise SystemExit("GGUF: block_count %d minus nextn_predict_layers %d leaves no main layer" % (block_count, nextn))
     K = field_int(".expert_used_count")
     by_name = {t.name: t for t in r.tensors}
     names = set(by_name)
@@ -88,7 +98,8 @@ def load_gguf_routers(path):
         W.append(arr.reshape(ne1, ne0))
         H, NE = ne0, ne1
         attn.append(("blk.%d.attn_q.weight" % l) in names or ("blk.%d.attn_qkv.weight" % l) in names)
-    desc = "gguf %s (router %s, %d layers)" % (os.path.basename(path), by_name["blk.0.ffn_gate_inp.weight"].tensor_type.name, n_layers)
+    desc = "gguf %s (block_count %d, nextn %d, main layers %d, router %s)" % (
+        os.path.basename(path), block_count, nextn, n_layers, by_name["blk.0.ffn_gate_inp.weight"].tensor_type.name)
     return W, H, NE, K, attn, desc
 
 
@@ -384,7 +395,8 @@ def run(a):
         raise SystemExit("the GGUF (H %d, NE %d, K %d) does not match the extract (H %d, NE %d, K %d)"
                          % (H, NE, K, meta["H"], meta["NE"], meta["K"]))
     if len(W) != meta["n_layers"]:
-        raise SystemExit("the GGUF has %d routers, the extract %d layers" % (len(W), meta["n_layers"]))
+        raise SystemExit("the GGUF has %d main layers (block_count minus nextn_predict_layers), the extract %d layers; "
+                         "the GGUF is not the one the extract was recorded from" % (len(W), meta["n_layers"]))
     cases = load_cases(a.cases)
     tok = np.load(os.path.join(d, "tokens.npy"))
     if tok.shape[0] != meta["rows"]:
