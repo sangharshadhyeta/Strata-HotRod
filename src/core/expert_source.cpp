@@ -7346,6 +7346,41 @@ void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok,
     }
 }
 
+// STRATA_ROUTER_TRACE_ATTNW=M (measurement, with the prompt trace): the window M of the attention probabilities. Unset, 0, out of range
+// (not 1..512) or without the prompt trace: 0, and nothing is allocated, computed or written.
+int64_t router_trace_attnw_window() {
+    static const int64_t m = [] {
+        const char* e = std::getenv("STRATA_ROUTER_TRACE_ATTNW");
+        if (e == nullptr || e[0] == '\0') return (int64_t) 0;
+        const long v = std::strtol(e, nullptr, 10);
+        return v >= 1 && v <= 512 ? (int64_t) v : (int64_t) 0;
+    }();
+    return router_trace_prefill_on() ? m : 0;
+}
+
+// ATTNW (marker 0xFFF9), written after the layer's prefill record and its MIXPART record, same request and rows: u32 request | u16 0xFFF9 |
+// u16 layer | u16 n_tok | u16 M, then per token i32 pos | i32 tok | f32[M] (the head-mean probabilities over pos - M + 1 .. pos, oldest first).
+void router_trace_attnw(int64_t layer, const int32_t* pos, const int32_t* tok, const float* w, int64_t n_tok, int64_t window) {
+    if (window < 1 || window != router_trace_attnw_window() || pos == nullptr || tok == nullptr || w == nullptr || n_tok < 1 ||
+        n_tok > 65535)
+        return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    const uint32_t req = t.request;
+    const uint16_t marker = 0xFFF9u, l16 = (uint16_t) layer, nt = (uint16_t) n_tok, mw = (uint16_t) window;
+    std::fwrite(&req, 4, 1, t.f);
+    std::fwrite(&marker, 2, 1, t.f);
+    std::fwrite(&l16, 2, 1, t.f);
+    std::fwrite(&nt, 2, 1, t.f);
+    std::fwrite(&mw, 2, 1, t.f);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+        std::fwrite(w + j * window, 4, (size_t) window, t.f);
+    }
+}
+
 bool router_trace_grad_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_ROUTER_TRACE_GRAD"); return e != nullptr && e[0] == '1'; }();
     return on && router_trace_prefill_on();

@@ -369,6 +369,11 @@ ROWS = [
      "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: each prompt "
      "layer's record also holds the part of the MoE input that came from the attention or recurrent half's own write (a MIXPART "
      "record; tools/predictor/trace_reader.py gives it as xmix). Off (default): nothing allocated, saved or launched.", env_on_off()),
+    ("STRATA_ROUTER_TRACE_ATTNW", "Trace: attention window of the prompt's layers", "number", 0,
+     "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). M in 1..512: each prompt "
+     "attention layer's record also holds the head-mean attention probability of each sampled token over its last M positions (the token "
+     "itself included), recomputed from the layer's own Q and KV cache (an ATTNW record, marker 0xFFF9; tools/predictor/trace_reader.py gives "
+     "it as attnw). Unset or 0 (default): nothing allocated, computed or written.", num(0, True)),
     ("STRATA_ROUTER_TRACE_GRAD", "Trace: the last layer's router gradient inputs", "toggle", False,
      "Measurement and training data only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: for "
      "the last layer of each prompt chunk the trace also holds the router logits, the picks and weights, each picked expert's output, the "

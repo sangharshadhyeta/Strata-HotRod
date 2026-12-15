@@ -845,6 +845,11 @@ void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok,
 bool router_trace_mixpart_on();
 void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok,
                           int64_t n_embd = strata::kernels::cpu::H);
+/// STRATA_ROUTER_TRACE_ATTNW=M (with the prompt trace; measurement): M in 1..512 is the window of the attention probabilities. 0 when unset,
+/// 0, out of range, or the prompt trace is off. router_trace_attnw writes one ATTNW record (marker 0xFFF9) after the layer's prefill (and
+/// MIXPART) record: u32 request | u16 0xFFF9 | u16 layer | u16 n_tok | u16 M, then per token: i32 pos | i32 tok | f32[M] (see trace_reader.py).
+int64_t router_trace_attnw_window();
+void router_trace_attnw(int64_t layer, const int32_t* pos, const int32_t* tok, const float* w, int64_t n_tok, int64_t window);
 /// STRATA_ROUTER_TRACE_GRAD=1 (with the prompt trace; measurement; the last layer only): the recordings of the offline router gradient.
 /// router_trace_grad_on() is false otherwise and both writers are no-ops.  gradl (marker 0xFFFB) is written once per prefill chunk for
 /// the last layer, after its MoE combine inputs are final, with all n_tok rows; gradf (marker 0xFFFA) once per chunk after the last
