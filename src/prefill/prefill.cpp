@@ -4963,14 +4963,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }();
                             static int64_t posl[64] = {};
                             struct Ovr { std::vector<int32_t> ids; std::vector<float> w; };
-                            static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [] {
+                            static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [K] {   // (the file's records carry the model's K picks a token)
                                 std::map<std::pair<int32_t, int32_t>, Ovr> mp;
                                 const char* p = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
                                 std::FILE* f = p ? std::fopen(p, "rb") : nullptr;
                                 if (f == nullptr) return mp;
                                 int32_t h[3];
                                 while (std::fread(h, 4, 3, f) == 3) {
-                                    Ovr o; o.ids.resize((size_t) h[2] * 10); o.w.resize((size_t) h[2] * 10);
+                                    Ovr o; o.ids.resize((size_t) h[2] * (size_t) K); o.w.resize((size_t) h[2] * (size_t) K);
                                     if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
                                     if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
                                     mp[{h[0], h[1]}] = std::move(o);

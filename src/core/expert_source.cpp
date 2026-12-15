@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/kernels/route_shapes.hpp"
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -6093,10 +6094,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
-// are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
-// refused at run time rather than written past them.
-constexpr int64_t kMaxWindowEntries = 128;
-static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+// are fixed arrays of this many entries: MAXT tokens of up to kRouteMaxK routed experts must fit, and a window that routes more
+// entries than that is refused at run time rather than written past them (k = 10 gives 80 of the 128).
+constexpr int64_t kMaxWindowEntries = strata::kernels::cpu::MAXT * strata::kernels::kRouteMaxK;   // 8 x 16 = 128: the same size as before
+static_assert(strata::kernels::cpu::MAXT * strata::kernels::kRouteMaxK == 128, "the window tables are 128 entries (MAXT tokens x kRouteMaxK)");
 }  // namespace
 
 namespace {

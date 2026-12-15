@@ -8,6 +8,7 @@
 
 #include "strata/kernels/subfit_apply.hpp"
 #include "strata/kernels/loop_adapter.hpp"   // LoopPick (--loop-adapter loop types)
+#include "strata/kernels/route_shapes.hpp"   // the compiled (experts, k) pairs and kRouteMaxK
 
 namespace strata::kernels {
 /// STRATA_MASK=learn: the replaced picks of each decode row (a move of the mask, a stand-in swap): layer, the replaced expert, and its risk
@@ -111,14 +112,18 @@ struct RouteCfg {
 void route_cfg_init(int lo, int hi, float margin, float edge, float bias = 0.f, int maxrank = 0, float want_lo = 1.f, float repl_gap = 0.f, float wmax = 0.f, float budget = 0.f, float budget_tail = 0.f);   ///< before graph capture
 void route_cfg_set_floor(int lo);                                ///< between windows
 int route_cfg_floor();                                           ///< the stand-in floor (the first rank a stand-in may replace) set by route_cfg_init; -1 when the stand-ins are off
-/// The model's routed experts per layer (1..512) and its top-k (10 or 8); once after route_cfg_init and before any route launch (the
+/// The model's routed experts per layer (1..512) and its top-k (1..kRouteMaxK); once after route_cfg_init and before any route launch (the
 /// launchers throw until it is called, and route_mask_set with another count is refused). Throws for any other value.
 void route_cfg_set_experts(int n_expert, int top_k);
 /// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
 /// Throws until route_cfg_set_experts has been called. The look-ahead accepts only its compiled (experts, k) pairs (512 x 10, 256 x 8) and throws for others.
 int route_cfg_k();
-/// True when the route kernels have a compiled instance for top-k routing (with_route_k refuses any other k).
+/// True when the route-resident, mask, post and loop kernels have a compiled instance for this top-k (10 or 8; with_route_k refuses any other k).
+/// A model with another k runs those features switched off (route_shape_off_note), not refused.
 bool route_k_supported(int k);
+/// A feature that runs only on the compiled shapes (route_shapes.hpp) is off for (n_expert, k): prints one stderr note per feature, the first
+/// time it is asked for. The plain routing of such a model takes the generic path.
+void route_shape_off_note(const char* feature, int n_expert, int k);
 /// latent-experts branch (latent packs): the device table of group labels [n_layers][512] and the stand-in rule (mode 0: counted only, 1: a stand-in
 /// must be of the missing expert's group).  Before graph capture.  route_group_stats: [0] stand-ins taken, [1] in another group (labels set).
 void route_group_set(const int32_t* labels_dev, int mode, float bonus = 0.0f);   ///< mode 2: a same-group resident candidate gets `bonus` logits (soft preference)

@@ -5752,6 +5752,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool own_mask_on = !lp_exact && native_router_topk_supported((int) NE, (int) K) && !route_resident_cfg().win_exact && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr;
         const bool own_res_on = !lp_exact && route_resident_cfg().margin > 0.0f && native_router_topk_supported((int) NE, (int) K) && hits_.d_res != nullptr;
         const bool post_own = router_post_on() && native_router_topk_supported((int) NE, (int) K) && (own_mask_on || own_res_on);   // (an unsupported shape: the separate calls below)
+        // The mask and the stand-ins have kernels for the pinned shapes (512 x 10, 256 x 8) and for k 10 and 8 (route_k_supported): for another
+        // shape they are off, with one note each (route_shape_off_note). The plain routing above and below takes the generic path.
+        if (!lp_exact && !native_router_topk_supported((int) NE, (int) K) && strata::kernels::route_mask_layer(l, g.n_expert) != nullptr)
+            strata::kernels::route_shape_off_note("STRATA_MASK", (int) NE, (int) K);
+        if (!lp_exact && NE <= 512 && !strata::kernels::route_k_supported((int) K) && route_resident_cfg().margin > 0.0f && hits_.d_res != nullptr)
+            strata::kernels::route_shape_off_note("STRATA_ROUTE_RESIDENT (the stand-ins)", (int) NE, (int) K);
         const bool label_pass = la_learn_win;   // every visit labels its own rows (la_visit): a later pass no longer overwrites pass 0
         float* const lab_dev = post_own && label_pass ? strata::kernels::la_learn_label_dev(la_visit(l, pass), n) : nullptr;
         // STRATA_LA_LEARN: this layer's router logits are the label of this window's batch (copied here; the batch runs after the window)
@@ -5766,7 +5772,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (sp_on_ && lrn_gate_ != nullptr && tb == 0)
             strata::kernels::subfit_probe_pre(ids_, lrn_rec_, lrn_gate_, (int) l, K, sp_.pre, sp_.clean, sp_.flag, cs);
         static const float route_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();
-        if (route_prior > 0.0f && native_router_topk_supported((int) NE, (int) K) && hits_.d_res != nullptr && !lp_exact)
+        if (route_prior > 0.0f && strata::kernels::route_shape_generic((int) NE, (int) K) && hits_.d_res != nullptr && !lp_exact)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, (int) NE,
                               (int) K, cs);
         if (post_own) {

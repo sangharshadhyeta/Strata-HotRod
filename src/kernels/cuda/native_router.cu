@@ -28,6 +28,8 @@
 #include "strata/core/subfit_rule.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mutex>
+#include <set>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -432,7 +434,7 @@ void native_router_gemv_top10_fused(const float* x, int64_t ldx, const uint16_t*
     if (n_out != 512) throw std::invalid_argument("native router (fused): needs 512 outputs (the 512 x 10 router)");
     native_router_gemv_topk_fused(x, ldx, w, logits, ids, weights, n_in, n_out, 10, n_tok, stream);
 }
-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+bool native_router_topk_supported(int n_expert, int k) { return route_shape_pinned(n_expert, k); }   // the pinned pairs of route_shapes.hpp
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
@@ -917,16 +919,17 @@ void route_group_stats(unsigned long long out[2]) {
 }
 // The model's routed experts per layer (1..512): the stand-in stage then reads the logits rows at this stride and scans this many experts.
 // Once, after route_cfg_init and before graph capture (the value is read at every launch from host-mapped memory, like the floor).
-// top_k: the experts each token uses, 10 (the Flash-Next 512 x 10 router) or 8 (Qwen3.6-35B-A3B's 256 x 8). The stand-in, mask and post
-// kernels take any expert count up to 512 at either k (the count is a stride and a bound); anything else throws here, not at a launch.
+// top_k: the experts each token uses, 1..kRouteMaxK. The plain routing takes any of them (router_top10 / the runtime-K kernels); the
+// stand-in, mask, post and loop kernels have instances for k 10 and 8 only (route_k_supported), and their features are switched off for
+// another k (route_shape_off_note). The count is a stride and a bound in those kernels. Anything else throws here, not at a launch.
 void route_cfg_set_experts(int n_expert, int top_k) {
     // The shape is needed by every route launch (the mask too), not only the stand-ins: with stand-ins off (STRATA_ROUTE_RESIDENT=0)
     // route_cfg_init never ran, so this returned early and the mask's launch refused ("route_cfg_set_experts was not called").  The
     // config is created here then, with the stand-ins off (margin 0: no replacement), and the stand-ins' own init fills it as before.
     if (g_cfg_host == nullptr) route_cfg_init(0, 0, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
     if (g_cfg_host == nullptr) return;
-    if (n_expert < 1 || n_expert > 512 || (top_k != 10 && top_k != 8))
-        throw std::invalid_argument("route_cfg_set_experts: the experts must be 1..512 and k 10 or 8");
+    if (n_expert < 1 || n_expert > kRouteMaxExperts || top_k < 1 || top_k > kRouteMaxK)
+        throw std::invalid_argument("route_cfg_set_experts: the experts must be 1..512 and k 1..16");
     g_cfg_host->ne = n_expert;
     g_cfg_host->k = top_k;
     g_cfg_shape_set = true;
@@ -948,6 +951,15 @@ static void with_route_k(F&& f) {
     else throw std::invalid_argument("the route kernels have no instance for top-" + std::to_string(k) + " routing (compiled: 8, 10)");
 }
 bool route_k_supported(int k) { return k == 10 || k == 8; }   // the instances with_route_k runs
+// One note per feature, the first time it is asked for under a shape it has no instance for (the feature stays off; routing itself is unchanged).
+void route_shape_off_note(const char* feature, int n_expert, int k) {
+    static std::mutex m;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex> lock(m);
+    if (!said.insert(feature).second) return;
+    std::fprintf(stderr, "strata: %s is off for %d experts, top-%d: its kernels have no instance for that shape (compiled: 512 x 10, 256 x 8 for the mask, post and look-ahead; top-8 and top-10 for the stand-ins); the routing itself runs the generic path\n",
+                 feature, n_expert, k);
+}
 int route_cfg_k() { return route_k_checked(); }
 int route_cfg_floor() { return g_cfg_host == nullptr ? -1 : g_cfg_host->lo; }
 void route_cfg_set_floor(int lo) {
