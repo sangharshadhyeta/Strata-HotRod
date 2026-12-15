@@ -530,3 +530,56 @@ Updated after the jump-term result (12.10) and the decode score recording (12.11
 4. Live: no slowdown on the discovery panel, no wrong answer on the 80 questions.
 
 **Not decided here:** the layer set (last layer only first), the rank, the step size and the update interval (these come from the ledger of measured values, section 11, not from constants chosen by hand).
+
+**12.12 Second-order and fitted corrections to the flip-row jump, checked on held-out data (15 Dec, branch router-jump2)**
+
+Question: does a second-order correction remove the 7-27% per-flip-row error of 12.10 (exact/estimate 0.73-0.93 on entering rows, 1.12-1.19 on leaving rows)? Measured on held-out data, not fitted on the evaluation rows.
+
+What was run (commits on router-jump2; tests counted below):
+- `tools/router_grad/jump_rows.py --tag=<size>`: one run per size, the same chain as jump_real.py (cached base gradient, offline expert path, 128-row blocks, CPU, float32 head for the exact loss, as flip_analysis.py). It keeps every flip row: the first-order estimate `est1 = g.d`, the smooth term, the exact head change (base and perturbed recorded residuals), the second-order term `c2 = 0.5 d^T H d` (H d = (g(bo+hd) - g(bo-hd))/2h, analytic gradient in float64, h = 1e-2 and 1e-3), the entering and leaving experts with their routing weights, margin, |d| and d. Output: `router/jump/rows_<tag>.npz` (276 + 209 + 83 + 67 + 21 + 12 flip rows). Check: the per-row sums reproduce jump_real.py's `flip_exact_measured`, `flip_smooth` and `flip_smooth_plus_jump` for all six sizes exactly.
+- `tools/router_grad/jump_term2.py`: the candidate corrections. (a) second order, `est1 + c2`; (b) fitted per class (entering / leaving), either a factor `exact ~ f est` or a linear map `exact ~ b0 est + b1 margin + b2 |d| + b3`, both least squares; (c) (a) then (b). Evaluation (`evaluate`): fit on one set of rows, apply to rows the fit never saw. Two splits: by CHUNK (fit chunks 0-9, all six sizes; evaluate 10-19) and by SIZE (fit +-3e-3 and +-1e-3, all chunks; evaluate +-1e-2).
+
+Flip-row relative error |exact - est| / |exact| (median / 90th percentile), held-out rows only. Entering = 162 enters the top-8 (positive sizes); leaving = 162 leaves (negative sizes).
+
+| split | correction | all rows | entering | leaving |
+| --- | --- | --- | --- | --- |
+| chunk: fit 0-9, eval 10-19 (631 rows) | none (12.10 estimate) | 0.240 / 1.654 | 0.261 / 1.808 | 0.225 / 1.276 |
+| | (a) second order | **0.105 / 1.089** | **0.131 / 1.259** | **0.072 / 0.604** |
+| | (b) factor (fitted: entering 1.32, leaving 1.69) | 0.542 / 2.374 | 0.506 / 2.424 | 0.566 / 2.017 |
+| | (b) linear | 0.728 / 44.0 | 0.539 / 224 | 0.855 / 6.88 |
+| | (c) (a) then factor | 0.629 / 1.727 | 0.425 / 1.695 | 0.880 / 1.732 |
+| size: fit +-3e-3, +-1e-3; eval +-1e-2 (485 rows) | none | 0.248 / 1.523 | 0.266 / 1.625 | 0.231 / 1.154 |
+| | (a) second order | **0.115 / 0.956** | **0.147 / 1.082** | **0.077 / 0.563** |
+| | (b) factor (fitted: entering 0.92, leaving 1.10) | 0.247 / 1.417 | 0.250 / 1.503 | 0.232 / 1.178 |
+| | (b) linear | 0.337 / 1275 | 0.471 / 811 | 0.226 / 3912 |
+| | (c) (a) then factor | 0.108 / 0.949 | 0.135 / 1.069 | 0.072 / 0.564 |
+
+Median of exact/estimate (the 12.10 quantity, held-out rows): chunk split, none 0.99 (entering 0.89, leaving 1.09) -> (a) 0.97 (entering 0.96, leaving 0.98). Size split, none 1.01 (0.90 / 1.11) -> (a) 0.97 (0.97 / 0.98).
+
+Totals, measured / (smooth + jump), evaluated sizes, before -> after (a):
+| size | chunk split 10-19 (before -> after (a)) | size split (+-1e-2, all chunks) |
+| --- | --- | --- |
+| +1e-2 | 0.979 -> 0.962 | 0.978 -> 0.961 |
+| -1e-2 | 1.146 -> 0.981 | 1.146 -> 0.981 |
+| +3e-3 | 0.973 -> 1.001 | - |
+| -3e-3 | 1.055 -> 0.970 | - |
+| +1e-3 | 0.947 -> 0.994 | - |
+| -1e-3 | 1.080 -> 1.026 | - |
+
+Offsetting. Before (a), the held-out flip rows (chunk split, 631 rows) have sum |exact - est| = 53.6 and net sum (est - exact) = 27.0: the signed errors partly cancel in the total. After (a): sum |error| 19.2 (entering 22.6 -> 11.6, leaving 30.9 -> 7.6), net 4.6. Size split: sum |error| 42.6 -> 14.8. So the total ratios of 12.10 were hiding about 64% of the per-row error, and (a) removes most of it, though not all (about 36% of the summed absolute error remains).
+
+Reading.
+- (a) generalises, and it does so by construction: it has no fitted parameter, so the held-out tables are a direct test of the term. It removes most of the per-row error in both splits, on both classes, and it brings the sizes' totals from 1.15 / 0.95-1.08 to 0.96-1.03.
+- The step size does not matter: max |c2(h=1e-3) - c2(h=1e-2)| = 5.6e-5 against max |c2| = 1.09. The tables use h = 1e-3 (the 1e-2 run gives identical numbers to the printed precision).
+- The fitted corrections do not generalise. The factor fitted on chunks 0-9 (1.32 / 1.69) is wrong on 10-19 and makes the error worse (0.26 -> 0.51 entering). The size-split factor is about 1 (0.92 / 1.10) and changes nothing (0.248 -> 0.247). The linear map is unstable (90th percentile up to 3900). Both are rejected. Adding a fitted factor on top of (a) (c) gives 0.108 vs 0.115 on the size split, and worsens the chunk split (0.105 -> 0.629); no gain, so (c) is not recommended.
+- Recommended: (a) only. It is a derived term from the head's second derivative, which costs two extra gradient evaluations per flip row (float64; the whole jump_rows run took 2-8 min per size on this CPU, and the HVP share of that time was not timed separately).
+
+Limits (stated, not all measured).
+- One layer (39), one expert (162), one dataset of 20 chunks, six sizes. The six sizes are not independent (the same rows, different perturbation size).
+- The exact per-row change comes from the float32 head with engine-style rounding, as in 12.10. The noise floor of that per-row value was NOT measured. Flip rows with |exact| of order 1e-4 (the +-1e-3 sizes) have large relative errors for any estimator, so the medians are dominated by small rows; the 90th percentiles are shown for that reason. 3.4% of flip rows have exact = 0 exactly.
+- H is taken with the roundings off (they are not differentiable at small h); the first-order estimate keeps the rounded base gradient. The engine's Q8/bf16 roundings are not in the second-order term.
+- The offline expert path (1.84% per expert, 12.8) is still the source of the entering rows' y; 12.10's sensitivity band applies unchanged.
+- Memory: each run's logged peak RSS (ru_maxrss) was 2.4-2.8 GB, above the 2 GB systemd scope cap, and the process was not killed. I did not verify that the cap is enforced for this process; the number is reported as observed.
+- Operational: three of the first six launches (-1e-2, -3e-3, -1e-3) failed at argparse ("--tag -1e-02": a leading minus is read as an option). They were rerun with `--tag=`; the other three results are from the same code. No data was lost or edited.
+
+Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
