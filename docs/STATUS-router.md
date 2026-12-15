@@ -35,8 +35,21 @@ state between). Nothing restored.
   `rt-tapm` 60400c788 tools/qdh/tap_measure.py (size, separation via the probe.py logic on W xmix / W rest / W x,
   overlap of top-K(W xmix) with the picks now and 1/4/16 tokens earlier, with the route's own persistence and the rest
   part as baselines; `compare` flags differences that change a conclusion).
-- **Open:** the measurement (share of the router input per layer; separation of "already had" vs "new" from the router
-  on the mixing part alone; overlap of the past part's experts with the picks), both arms compared.
+- **Measured 15 Dec 09:19-09:23** (`/mnt/nvme/strata-data/qdh/router/analyze3/tap_{def,unf}.tsv`, tap_compare.txt; extract
+  `/mnt/nvme/strata-data/qdh/router/offline_{def,unf}/`: 41,438 rows, top-8 of W x equals the recorded picks on 1.0000 of
+  rows, the mixing part present on every row of all 40 layers). **def vs unf: 0 numbers flagged** (no difference that
+  changes a conclusion) -> later recordings may use the served path.
+  | mean by layer kind (unf) | attention (10) | recurrent (30) |
+  | mixing part / router input (norm) | 0.37 | 0.35 |
+  | same in router-score space (centred) | 0.24 | 0.27 |
+  | "already had" > "new" on an unseen kind, from W xmix alone | 97% | 94% |
+  | the same from W x / W rest | 96% / 96% | 94% / 93% |
+  | shuffled-label null | 0.53 | 0.50 |
+  | top-8 of W xmix in the picks now (chance 3%) / of W rest | 26% / 77% | 32% / 76% |
+  | top-8 of W xmix in the picks 1 token earlier / route's own persistence / W rest | 19% / 37% / 34% | 22% / 36% / 31% |
+  Reading: the mixing part carries the "already had" distinction about as well as the rest of the state, not better; its
+  own router scores point at the earlier token's experts LESS often than the route repeats itself. So "the router applied
+  to what attention retrieved = its own past scores" does not hold in this model (consistent with the wiring, b).
 
 ### b. The wiring from the weights (main-session agent's measurement)
 - **35B (wiring_A.txt, `/root/.claude/jobs/743230e4/tmp/wiring/`):** how strongly each router reads what its layer's
@@ -59,9 +72,19 @@ state between). Nothing restored.
   held-out split. Earlier experiments answered: online learning gains 8-10 points at distance 2, ~0 at 1; rank 8 is
   enough; a nonlinear head no gain (cited); history of PICKS across tokens 0-5 points (cited, not in-tree). Not
   answered in-tree: the same token's earlier-layer route as input; the mixing part as input.
-- **State:** agent writing `tools/predictor/router_offline.py` (branch `rt-offline`): extract per-layer arrays from the
-  tap recording, labels = W_t x_t from the GGUF, arms R0 / L8 / L16 / M8 (mixing part) / S8_k (route so far, k=1,2,4)
-  and shuffled controls, leave-one-kind-out folds, recall of the true top-K, bootstrap intervals by case.
+- **Run 15 Dec 09:23-09:32** (`/mnt/nvme/strata-data/qdh/router/analyze3/fit.*`; rt-offline 3c3f37022; exact-split extract;
+  source layers 3, 10, 19, 26, 35; leave-one-kind-out (4 kinds); 15,000 training rows per fold; 16 epochs (from a sweep:
+  4 / 16 / 64 epochs gave d=2 r@K 0.559 / 0.564 / 0.537); loss w=1; every trained arm with a bias). Recall of the true
+  top-8 of layer l+d, mean over layers, held-out kinds:
+  | d | R0 reuse | L8 | M8 - L8 (mixing part) | S8_1 / S8_4 - L8 (route so far) | S8 - its shuffled control | L16 - L8 |
+  | 1 | 0.576 | 0.648 | +0.06 pt | +0.66 / +0.51 pt | +0.57 / +0.41 pt | +1.07 pt |
+  | 2 | 0.482 | 0.583 | +0.04 pt | +0.41 / +0.71 pt | +0.43 / +0.65 pt | +1.02 pt |
+  | 4 | 0.331 | 0.438 | +0.30 pt | +0.26 / +0.39 pt | +0.19 / +0.18 pt | +1.72 pt |
+  (bootstrap 95% intervals over cases are about +-0.05 pt; per-layer rows in fit.pooled.tsv.) **Answers 8.3: the mixing
+  part adds nothing measurable to predicting the model's own routing; the route so far adds a real but small amount
+  (under 1 point, above its control); 8 more ranks add more than either.** Prompt rows only (teacher-forced).
+- **AAR-form arm: not run** - the attention-weight window is not recorded by any trace (RTR2 holds x, ids, xmix). It needs
+  a recording change in the attention kernel (the weights are not materialised in the fused attention) - owner to decide.
 
 ### d. Engine: the learned module commits, starting as a copy
 - **Notes** (`rt-commit` 117fb28f8, docs/qdh-proposals/router_commit_notes.md): commit points D1-D6 (decode window,
