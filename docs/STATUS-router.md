@@ -224,3 +224,5 @@ Step 1: `grad_chunk` returns g_bo (test_stage_a 7/7). Step 2: the offline expert
 15 Dec (follow-up): Q8 activation rounding does not reduce the offline error (1.84% -> 1.79-1.96%); the engine's layer-39 expert bytes equal the GGUF's Q5_K/Q6_K (native_experts.txt), so the weight-format reading is refuted. The 1.8-2% per-expert error is still unexplained; step 3 not run. See DESIGN-router.md 12.9.
 
 15 Dec (branch router-rec, engine 4bd0c4289, not built): `STRATA_ROUTER_TRACE_SCORES=N` writes the router's top-N ids and logits of each decode row to `<trace>.scores` (RSC1); reader tools/router_grad/rtr2_scores.py (22/22 synthetic checks); DESIGN-router.md 12.11.
+
+15 Dec (later): first real-data jump-term result (DESIGN-router.md 12.10). All six recorded perturbations, 20 chunks, 12,660 rows: flip counts reproduce 15 Dec (276/209/83/67/21/12); smooth-only measured/predicted 1.57-2.52; smooth+jump measured/(smooth+jump) 0.94-1.15. The candidate-output sensitivity (+-2%, 5 seeds; +-5%) moves the entering sizes by about 1%. The jump is off by 7-27% on the flip rows, so the agreement is partly offset error. Test_jump_term: 24/24.

@@ -476,3 +476,27 @@ Purpose: the jump term (12.6) needs the scores of ranks 9-12 on decode rows, whi
 - **Kernels.** One new kernel (`route_topn_record_k<NE, N>`, instances for 512 and 256 experts, N = 9..16) and one launch per decode group, only when on. No existing kernel's signature or launch parameters changed; the router chain is untouched.
 - **Limits.** Only 512 and 256 experts (the compiled router shapes); other shapes are off with a note. Scores are written for decode windows only, not prompt rows (12.2's prefill record already holds the prompt's picks, not scores).
 - **Not done.** Not built or run (no compile, no GPU, no engine run in this change). The top-K prefix equal to the engine's picks, and the byte identity of the trace with the switch off, are the checks for the user's build. The 12.5 file list does not hold score files yet.
+
+**12.10 The jump term on the real 15 Dec recordings (first real-data result; 15 Dec, branch router-jump)**
+
+Run: `tools/router_grad/jump_real.py run`, all 20 chunks (12,660 rows) of grad1/grad.rtr2 as the base, each grad2/delta_<tag>.rtr2 as the perturbation (one process per size, 2 GB cap, CPU only). The smooth term is jump_term.py's fixed-pick prediction with g_bo from grad_chunk; the picks' outputs are the recorded y; the entering expert's output (expert 162 only, the single perturbed row) is the offline path of 12.8, which has a per-expert error of median 1.84%, max 4.94% against the recorded y (caption for every number below). Measured = the loss json total minus the base total (sum of the per-chunk base losses, 24401.285, against 24401.267 in the json). Flip counts: the same definition as flip_analysis.py (top-8 set changed), compared with 15 Dec.
+
+| size | flips now / 15 Dec | measured | smooth (plan) | smooth+jump | meas/smooth | meas/(smooth+jump) | non-flip meas/smooth | flip rows: exact / (smooth+jump) | sensitivity, candidate outputs x (1 +- 2%, 5 seeds) | x (1 +- 5%) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| +1e-2 | 276 / 276 | +104.69 | +53.65 (+53.65) | +107.04 | 1.95 | **0.978** | 1.027 | 0.93 | 0.976-0.979 | 0.979 |
+| -1e-2 | 209 / 209 | -135.77 | -53.82 (-53.82) | -118.44 | 2.52 | **1.146** | 0.986 | 1.19 | 1.146 (no entering row: no candidate output used) | 1.146 |
+| +3e-3 | 83 / 83 | +24.74 | +15.75 (+15.75) | +25.46 | 1.57 | **0.972** | 1.078 | 0.80 | 0.970-0.973 | 0.970 |
+| -3e-3 | 67 / 67 | -34.88 | -15.69 (-15.69) | -33.06 | 2.22 | **1.055** | 0.945 | 1.13 | 1.055 (no entering row) | 1.054 |
+| +1e-3 | 21 / 21 | +7.18 | +4.33 (+4.33) | +7.66 | 1.66 | **0.937** | 1.094 | 0.73 | 0.932-0.941 | 0.936 |
+| -1e-3 | 12 / 12 | -7.30 | -4.33 (-4.33) | -6.74 | 1.68 | **1.082** | 1.059 | 1.12 | 1.081-1.083 (no entering row) | 1.081 |
+
+Reading:
+- The flip counts reproduce 15 Dec exactly (276, 209, 83, 67, 21, 12), and the smooth predictions reproduce plan.json (checks g_bo and the chain). The smooth-only ratio is 1.57-2.52, as measured on 15 Dec.
+- Smooth + jump brings every size to 0.94-1.15 (the ratio with the jump added). The non-flip rows alone are 0.95-1.09 of smooth, so the remaining gap is on the flip rows, as on 15 Dec.
+- The candidate-output sensitivity is small: +-2% (5 seeds) and +-5% move the ratio by at most about 1% for the entering sizes (+1e-2, +3e-3, +1e-3). The leaving sizes do not use candidate outputs at all and are unchanged.
+- The jump term itself is only roughly right on the flip rows: against the exact per-row loss change (head, engine rounding) the smooth + jump estimate is high by 7-27% on entering rows (exact/estimate 0.73-0.93) and low by 12-19% on leaving rows (1.12-1.19). The total ratios sit near 1 partly because these errors have opposite signs and the row mix happens to offset them. Six sizes are not a validation of the full law; the first-order-in-bo linearisation (second-order terms of the head are not modelled) is a plausible reason for the flip-row error.
+- Not verified: the candidate outputs are the offline path (1.84% per expert, its source not found; see 12.8/12.9), not the engine's; a systematic error of that size on the entering expert's output is inside the sensitivity band above, but the band is ±5% only.
+
+Operational note: the +1e-2 size was first run OOM-killed (exit 137) after chunk 18 with 256-row blocks (RSS about 3.4 GB); it was rerun alone with 128-row blocks, which is the only difference in the run (row-additive sums, so the result does not depend on the block size). The per-chunk base gradient and loss are cached under /mnt/nvme/strata-data/qdh/router/jump/gbo; results in /mnt/nvme/strata-data/qdh/router/jump/jump_<tag>.json.
+
+Tests: `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed (24 checks).

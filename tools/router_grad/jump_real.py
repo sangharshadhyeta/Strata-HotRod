@@ -40,6 +40,9 @@ BASE_TOTAL = 24401.267                     # the base run's total loss (15 Dec, 
 DELTA_ROOT = "/mnt/nvme/strata-data/qdh/router"
 TAGS = ["+1e-02", "-1e-02", "+3e-03", "-3e-03", "+1e-03", "-1e-03"]
 EXPERT_TENSORS = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
+# sensitivity variants: name -> (seed, relative scale of the candidate outputs)
+VARIANTS = {"pm2_s%d" % s_: (s_, 0.02) for s_ in range(5)}
+VARIANTS["pm5_s0"] = (0, 0.05)
 
 
 def silu(z):
@@ -62,11 +65,15 @@ class Experts:
         if len(self.t) != 3:
             raise SystemExit("layer %d: expert tensors not found in %s" % (layer, gguf_path))
         self.cache_max = cache
+        self._fd = os.open(gguf_path, os.O_RDONLY)
         self._cache = {}
         self.calls = 0
 
     def _slice(self, t, e):
-        d = np.asarray(t.data[e])
+        # read the expert's bytes with pread at the tensor's absolute offset (no mmap: mapped pages were counted against the 2 GB cap)
+        nb = int(t.n_bytes) // int(t.shape[-1])
+        raw = os.pread(self._fd, nb, int(t.data_offset) + e * nb)
+        d = np.frombuffer(raw, np.uint8).reshape(tuple(t.data.shape[1:]))
         if t.tensor_type.name == "F32":
             return np.asarray(d, np.float32)
         if t.tensor_type.name == "F16":
@@ -152,6 +159,10 @@ class FlipAcc:
         self.entered_total = 0
         self.dl_rec, self.pl_rec = [], []
         self.chunks = []
+        self.var_total = {}      # sensitivity: smooth+jump total over all rows, candidate outputs scaled (name -> sum)
+
+
+BLOCK_ROWS = 128   # rows per jump_term call: bounds the float64 temporaries under the 2 GB cap (the sums are additive over rows)
 
 
 def cmd_run(args):
@@ -176,78 +187,108 @@ def cmd_run(args):
         loss = json.load(open(os.path.join(args.grad_dir, "loss_delta_%s.json" % tag)))
         pred = [r for r in plan["rows"] if abs(r["alpha"] - alpha) < 1e-12][0]["predicted_loss_change"]
         paths[tag] = dict(alpha=alpha, trace=os.path.join(args.grad_dir, "delta_%s.rtr2" % tag), measured_total=loss["total_loss"],
+                          loss_chunks=loss["chunks"],
                           plan_pred=pred, dW=sa.realised_router(W, alpha, b, w).astype(np.float64) - W.astype(np.float64), acc=FlipAcc())
-    base_gen = sa.iter_chunks(args.trace, N, HC, NE)
-    pert_gens = {tag: sa.iter_chunks(p["trace"], N, HC, NE) for tag, p in paths.items()}
+    import itertools
+    lim = args.max_chunks or None
+    base_gen = itertools.islice(sa.iter_chunks(args.trace, N, HC, NE), lim)
+    pert_gens = {tag: itertools.islice(sa.iter_chunks(p["trace"], N, HC, NE), lim) for tag, p in paths.items()}
     t_start = time.perf_counter()
+    base_loss = {}                                            # per-chunk base loss (grad_chunk's CE), cached with the gradient
+    losscache = os.path.join(args.cache_dir, "base_loss.json") if args.cache_dir else None
+    if losscache and os.path.exists(losscache):
+        base_loss = {int(k): v for k, v in json.load(open(losscache)).items()}
     for i, cb in enumerate(base_gen):
-        if args.max_chunks and i >= args.max_chunks:
-            break
         cps = {tag: next(g) for tag, g in pert_gens.items()}
         if not cb.has_x.all():
             raise SystemExit("chunk %d: rows without router input x" % i)
         n = cb.n
-        x = cb.X.astype(np.float64)
+        x_all = cb.X.astype(np.float64)
+        gcache = os.path.join(args.cache_dir, "gbo_%03d.npy" % i) if args.cache_dir else None
         t0 = time.perf_counter()
-        res = sa.grad_chunk(cb, head, wts, torch.float32, rounding=True)
-        g_bo = res["g_bo"].cpu().numpy().astype(np.float64)
+        if gcache and os.path.exists(gcache) and i in base_loss:   # the base gradient does not depend on the perturbation: computed once
+            g_all = np.load(gcache).astype(np.float64)
+        else:
+            res = sa.grad_chunk(cb, head, wts, torch.float32, rounding=True)
+            g_all = res["g_bo"].cpu().numpy().astype(np.float64)
+            base_loss[i] = float(res["loss"])
+            if gcache:
+                np.save(gcache, g_all.astype(np.float32))
+                json.dump({str(k): v for k, v in base_loss.items()}, open(losscache, "w"))
+            del res
         t_grad = time.perf_counter() - t0
-        zb = cb.logits.astype(np.float64)
-        # the rank of each expert on each row (1 = largest logit), for the candidate-window check
-        sb = np.sort(cb.ids, 1)
+        zall = cb.logits.astype(np.float64)
+        tgt_np, mask_np = sa.targets(cb)
         for tag, p in paths.items():
             cp = cps[tag]
             if not (np.array_equal(cb.pos, cp.pos) and np.array_equal(cb.tok, cp.tok)):
                 raise SystemExit("chunk %d (%s): base and perturbed rows differ" % (i, tag))
             acc = p["acc"]
             dw = p["dW"][E]
-            pl = x @ dw
-            dz = np.zeros((n, NE), np.float64)
-            dz[:, E] = pl
+            pl_all = x_all @ dw
             dl = cp.logits[:, E].astype(np.float64) - cb.logits[:, E].astype(np.float64)
             acc.dl_rec.append(dl)
-            acc.pl_rec.append(pl)
+            acc.pl_rec.append(pl_all)
+            sum_rows = 0
+            for r0 in range(0, n, BLOCK_ROWS):
+                r1 = min(n, r0 + BLOCK_ROWS)
+                zb = zall[r0:r1]
+                ids_b = cb.ids[r0:r1]
+                yb = cb.y[r0:r1].astype(np.float64)
+                g_b = g_all[r0:r1]
+                X_b = cb.X[r0:r1]
+                dz = np.zeros((r1 - r0, NE), np.float64)
+                dz[:, E] = pl_all[r0:r1]
+                calls = {"outside": 0}
 
-            calls = {"outside": 0, "total": 0}
+                def y_of(row, e, _x=X_b, _z=zb, _calls=calls):
+                    rank = int((_z[row] > _z[row, e]).sum()) + 1
+                    if rank > 12:
+                        _calls["outside"] += 1
+                    return ex.out(int(e), _x[row:row + 1])[0]
 
-            def y_of(row, e, _x=cb.X, _z=zb):
-                calls["total"] += 1
-                rank = int((_z[row] > _z[row, e]).sum()) + 1
-                if rank > 12:
-                    calls["outside"] += 1
-                return ex.out(int(e), _x[row:row + 1])[0]
-
-            jr = jt.jump_term(zb, cb.ids, cb.y, dz, g_bo, K_PICK, y_of=y_of)
-            acc.n_rows += n
-            acc.smooth_all += jr.smooth_total
-            acc.total_all += jr.total
-            fl = jr.flip_rows
-            acc.n_changed += fl.size
-            acc.entered_total += len(jr.entered)
-            acc.entered_outside_window += calls["outside"]
-            acc.n_enter += len(jr.entered)
-            acc.n_left += len(jr.left)
-            smooth_flip = float(jr.smooth_row[fl].sum()) if fl.size else 0.0
-            total_flip = float(jr.total_row[fl].sum()) if fl.size else 0.0
-            exact_flip = 0.0
-            if fl.size:
-                tgt_np, mask_np = sa.targets(cb)
-                Rcat = torch.as_tensor(np.concatenate([cb.R[fl], cp.R[fl]]), dtype=torch.float32)
-                tcat = torch.as_tensor(np.concatenate([tgt_np[fl], tgt_np[fl]]), dtype=torch.long)
-                mcat = torch.as_tensor(np.concatenate([mask_np[fl], mask_np[fl]]), dtype=torch.float32)
-                with torch.no_grad():
-                    cache = sa.head_forward(Rcat, head, True, wts)
-                    lse, tl = sa.lse_target(cache["mq"], tcat, head, torch.float32)
-                    lrow = (mcat * (lse - tl)).numpy().astype(np.float64)
-                exact_flip = float((lrow[fl.size:] - lrow[:fl.size]).sum())
-            acc.smooth_flip += smooth_flip
-            acc.total_flip += total_flip
-            acc.exact_flip += exact_flip
-            acc.chunks.append(dict(index=i, rows=n, flips=int(fl.size), entered=len(jr.entered), left=len(jr.left),
-                                   smooth=jr.smooth_total, total=jr.total, smooth_flip=smooth_flip, total_flip=total_flip,
-                                   exact_flip=exact_flip, entered_outside_window=calls["outside"]))
+                jr = jt.jump_term(zb, ids_b, yb, dz, g_b, K_PICK, y_of=y_of)
+                acc.n_rows += r1 - r0
+                acc.smooth_all += jr.smooth_total
+                acc.total_all += jr.total
+                fl = jr.flip_rows
+                acc.n_changed += fl.size
+                acc.entered_total += len(jr.entered)
+                acc.n_enter += len(jr.entered)
+                acc.n_left += len(jr.left)
+                acc.entered_outside_window += calls["outside"]
+                if fl.size:
+                    for vname, (vseed, vpct) in VARIANTS.items():
+                        def y_of_v(row, e, _x=X_b, _seed=vseed, _pct=vpct, _i=i, _off=r0):
+                            u = np.random.default_rng([_seed, _i, int(row) + _off, int(e)]).uniform(-1, 1)
+                            return (1.0 + _pct * u) * ex.out(int(e), _x[row:row + 1])[0]
+                        jv = jt.jump_term(zb, ids_b, yb, dz, g_b, K_PICK, y_of=y_of_v)
+                        acc.var_total[vname] = acc.var_total.get(vname, 0.0) + jv.total
+                else:
+                    for vname in VARIANTS:
+                        acc.var_total[vname] = acc.var_total.get(vname, 0.0) + jr.total
+                smooth_flip = float(jr.smooth_row[fl].sum()) if fl.size else 0.0
+                total_flip = float(jr.total_row[fl].sum()) if fl.size else 0.0
+                exact_flip = 0.0
+                if fl.size:
+                    fi = fl + r0
+                    Rcat = torch.as_tensor(np.concatenate([cb.R[fi], cp.R[fi]]), dtype=torch.float32)
+                    tcat = torch.as_tensor(np.concatenate([tgt_np[fi], tgt_np[fi]]), dtype=torch.long)
+                    mcat = torch.as_tensor(np.concatenate([mask_np[fi], mask_np[fi]]), dtype=torch.float32)
+                    with torch.no_grad():
+                        cache = sa.head_forward(Rcat, head, True, wts)
+                        lse, tl = sa.lse_target(cache["mq"], tcat, head, torch.float32)
+                        lrow = (mcat * (lse - tl)).numpy().astype(np.float64)
+                    exact_flip = float((lrow[fl.size:] - lrow[:fl.size]).sum())
+                acc.smooth_flip += smooth_flip
+                acc.total_flip += total_flip
+                acc.exact_flip += exact_flip
+                acc.chunks.append(dict(index=i, rows=r1 - r0, block_start=r0, flips=int(fl.size), entered=len(jr.entered),
+                                       left=len(jr.left), smooth=jr.smooth_total, total=jr.total, smooth_flip=smooth_flip,
+                                       total_flip=total_flip, exact_flip=exact_flip, entered_outside_window=calls["outside"]))
         print(json.dumps(dict(chunk=i, rows=n, grad_s=round(t_grad, 1), elapsed_s=round(time.perf_counter() - t_start, 1),
-                              flips={tag: int(paths[tag]["acc"].chunks[-1]["flips"]) for tag in paths}, rss_mb=sa._rss_mb())), flush=True)
+                              flips={tag: int(sum(c["flips"] for c in paths[tag]["acc"].chunks if c["index"] == i)) for tag in paths},
+                              rss_mb=round(sa._rss_mb(), 1))), flush=True)
     out = {}
     for tag, p in paths.items():
         acc = p["acc"]
@@ -255,13 +296,17 @@ def cmd_run(args):
             continue
         dl = np.concatenate(acc.dl_rec)
         pl = np.concatenate(acc.pl_rec)
-        measured = p["measured_total"] - BASE_TOTAL
+        done = sorted({c["index"] for c in acc.chunks})
+        pert_loss = {c["index"]: c["loss"] for c in p["loss_chunks"]}
+        measured = sum(pert_loss[k] - base_loss[k] for k in done)     # the same chunks on both sides
+        measured_full = p["measured_total"] - BASE_TOTAL
         nonflip_meas = measured - acc.exact_flip
         nonflip_smooth = acc.smooth_all - acc.smooth_flip
         nonflip_total = acc.total_all - acc.total_flip
         out[tag] = dict(
-            alpha=p["alpha"], rows=acc.n_rows, chunks=len(acc.chunks), flip_rows=acc.n_changed, entered=acc.n_enter, left=acc.n_left,
-            entered_outside_rank_window=acc.entered_outside_window,
+            alpha=p["alpha"], rows=acc.n_rows, chunks=len(done), chunk_indices=done, measured_full_run_20chunks=measured_full,
+            base_loss_sum_processed=sum(base_loss[k] for k in done), flip_rows=acc.n_changed,
+            entered=acc.n_enter, left=acc.n_left, entered_outside_rank_window=acc.entered_outside_window,
             measured=measured, plan_smooth=p["plan_pred"], smooth_all=acc.smooth_all, smooth_plus_jump=acc.total_all,
             jump=acc.total_all - acc.smooth_all, ratio_measured_over_smooth=measured / acc.smooth_all,
             ratio_measured_over_smooth_plus_jump=measured / acc.total_all,
@@ -270,8 +315,9 @@ def cmd_run(args):
             nonflip_measured=nonflip_meas, nonflip_smooth=nonflip_smooth, nonflip_total=nonflip_total,
             ratio_nonflip_measured_over_smooth=nonflip_meas / nonflip_smooth if nonflip_smooth else None,
             logit_slope_recorded_over_realised=float((dl * pl).sum() / max((pl ** 2).sum(), 1e-300)),
+            sensitivity={k: dict(smooth_plus_jump=v, ratio_measured_over_smooth_plus_jump=measured / v) for k, v in acc.var_total.items()},
             per_chunk=acc.chunks)
-        print(tag, json.dumps({k: v for k, v in out[tag].items() if k != "per_chunk"}), flush=True)
+        print(tag, json.dumps({k: v for k, v in out[tag].items() if k not in ("per_chunk", "sensitivity")}), flush=True)
     with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
     return out
@@ -295,6 +341,7 @@ def main(argv=None):
     r.add_argument("--max-chunks", type=int, default=0)
     r.add_argument("--threads", type=int, default=2)
     r.add_argument("--out", required=True)
+    r.add_argument("--cache-dir", default="")
     args = ap.parse_args(argv)
     if args.cmd == "offline":
         return cmd_offline(args)
