@@ -680,7 +680,7 @@ _loss_curve). Adam, lr 3e-3. Evaluation every 500 steps on all validation rows: 
 alpha. Early stop: the score (mean recall over the four N) must rise by more than 1e-3 within 12 evaluations; the adapter of the
 best score is written at every new best. Measured speed on this CPU: about 3.3 ms per step (batch 256, 4 threads).
 
-**Baselines before training (validation requests 3, 14, 17; the same rows; recall@N, and the placement miss rate miss@N).** Full tables are written by eval.py to /mnt/nvme/strata-data/qdh/router/train/ (eval_W<w>_<split>.txt) after the runs.
+**LEAKY, request-level split (superseded, see the corrected section below): baselines before training (validation requests 3, 14, 17; recall@N, and the placement miss rate miss@N).** Full tables are written by eval.py to /mnt/nvme/strata-data/qdh/router/train/ (eval_W<w>_<split>.txt) after the runs.
 
 | W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -873,7 +873,7 @@ no model change.
 - The result of the offline run described as tonight's (with and without attention): not in the repository.
 - The AAR paper beyond the report summary in section 4a.
 
-**Trained results (15 Dec, test requests 5, 7, 20; recall@N, and miss@N the placement miss rate; from eval_W<w>_test.txt).**
+**LEAKY, request-level split (superseded): trained results (15 Dec, test requests 5, 7, 20; recall@N, and miss@N the placement miss rate; from eval_W<w>_test.txt).**
 Single seed, 3 test requests: no confidence intervals were computed, so differences under about 0.02 are not established.
 
 | W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
@@ -901,3 +901,70 @@ decode-time attention recording or the x-only form. The planted-rule test (synth
 does use the window when the target needs it (R@16 0.21 vs 0.06 for x-only).
 (3) Early stop under the min-delta rule (1e-3) came at steps 13,000-19,000 (about 1 minute of CPU each).
 Adapters: /mnt/nvme/strata-data/qdh/router/train/ckpt/W<w>[_noattn]/adapter_W<w>[_noattn].{npz,json}.
+
+### 15.1 Leakage found and removed (16 Dec 2026): corrected results, leak-free split
+
+**Leakage found and removed.** The 20 requests of attnw_test are 5 TEXTS at 4 prefix lengths each (255/511/767/999 tokens): texts
+{1,2,3,4}, {5,6,7,8}, {9,10,11,12}, {13,14,15,16}, {17,18,19,20}. Verified from the token ids (prefix pairs listed by
+/tmp/prefix_check.py): every request is a prefix of the longest one of its text. The request-level split of §15 (train 14, val
+3, test 3) therefore had the SAME text on both sides: val 3 and test 5, 7, 20 share their text with train requests. The
+learned gate and bias, the frequency baseline and the recall of the tables above were measured on texts the model had seen.
+Those tables are kept, labelled "LEAKY, request-level split (superseded)". Prefixes of one text are NOT exact copies: their rows
+differ by numerical noise (the same tokens, a different prefill chunking: 78% of rows have identical top-8, 99% set overlap),
+so they are near-duplicates. They are now kept on one side of every split.
+
+**Corrected protocol.**
+- d5 (attnw_test): 5 texts = the 5 folds (leave-one-text-out). Setting cv5: fold k tests on text k, validates on text k+1,
+  trains on the other 3 texts. Setting mix adds attn1 (below).
+- attn1 (pairs_attn.rtr2, 35B, H 2048, M 40): 240 requests, and every request is a DIFFERENT text (union-find over the prefix
+  relation: no two prefix-related; unrelated requests share only a 17-token template, median). 130 texts were kept (seeded):
+  100 for training, 30 for test; a1 texts are never in training. Shards 950 MB (budget 1 GB), in the same folder, manifest2.json.
+- Setting mix, fold k: test = text k of d5 AND the 30 a1 test texts; validation = text k+1 of d5; train = the 3 other d5 texts
+  and the 100 a1 train texts.
+- 5 folds x 3 seeds (0, 1, 2: init and batch order) x windows 1, 4, 8 x two settings = 90 configurations; each trains the attention
+  model and the x-only model on the same data and seed (sweep.py, run_sweep.sh). Early stop on the validation text (min delta
+  1e-3, patience 12 evaluations; at most 20,000 steps). Aggregation: aggregate.py (mean +- sample std over the 15 fold-seed pairs;
+  paired attention minus x-only on the same pairs). Results: results.jsonl and table.txt in /mnt/nvme/strata-data/qdh/router/train/sweep/.
+
+**Corrected recall@N on UNSEEN texts (mean +- std over 15 pairs; R@16 unless said).**
+
+| setting, test part | W | attn | x-only | own router (b) | freq (a) | LRU miss@16 vs attn miss@16 |
+|---|---|---|---|---|---|---|
+| cv5, d5 held-out text | 1 | 0.358+-0.113 | 0.360+-0.120 | 0.550+-0.068 | 0.157+-0.107 | LRU 0.465 / attn 0.642 / own 0.450 |
+| cv5, d5 held-out text | 4 | 0.242+-0.101 | 0.237+-0.098 | 0.388+-0.053 | 0.132+-0.085 | LRU 0.465 / attn 0.724 / own 0.535 |
+| cv5, d5 held-out text | 8 | 0.198+-0.077 | 0.196+-0.077 | 0.312+-0.044 | 0.118+-0.072 | LRU 0.465 / attn 0.756 / own 0.571 |
+| mix, d5 held-out text | 1 | 0.392+-0.079 | 0.388+-0.082 | 0.550+-0.068 | 0.120+-0.052 | LRU 0.465 / attn 0.608 / own 0.450 |
+| mix, d5 held-out text | 4 | 0.284+-0.058 | 0.281+-0.059 | 0.388+-0.053 | 0.104+-0.040 | LRU 0.465 / attn 0.668 / own 0.535 |
+| mix, d5 held-out text | 8 | 0.228+-0.051 | 0.227+-0.052 | 0.312+-0.044 | 0.096+-0.033 | LRU 0.465 / attn 0.705 / own 0.571 |
+| mix, a1 unseen texts (30) | 1 | 0.762+-0.086 | 0.760+-0.086 | 0.507 | 0.451 | LRU 0.503 / attn 0.238 / own 0.493 |
+| mix, a1 unseen texts (30) | 4 | 0.507+-0.067 | 0.500+-0.065 | 0.360 | 0.358 | LRU 0.503 / attn 0.404 / own 0.561 |
+| mix, a1 unseen texts (30) | 8 | 0.395+-0.044 | 0.387+-0.040 | 0.290 | 0.301 | LRU 0.504 / attn 0.450 / own 0.598 |
+
+(The LRU and placement columns are the miss rates at N = 16; the a1 own and freq values have no spread across pairs, since their
+scores do not depend on the fold.) Full tables for every N and every method: table.txt.
+
+**Paired attention minus x-only (same folds and seeds), R@16:**
+- cv5 d5: W=1 -0.002+-0.009 (7/15 positive), W=4 +0.005+-0.011 (14/15), W=8 +0.002+-0.001 (15/15).
+- mix d5: W=1 +0.004+-0.004 (14/15), W=4 +0.003+-0.002 (15/15), W=8 +0.001+-0.002 (12/15).
+- mix a1 unseen texts: W=1 +0.002+-0.002 (14/15), W=4 +0.008+-0.003 (15/15), W=8 +0.008+-0.005 (15/15).
+So the attention window adds a SMALL but consistent gain of about +0.001 to +0.008 at R@16 (larger at R@8 on a1: +0.011 at W=1). The earlier
+"+0.01 to +0.02" was one seed on the leaky split; with the spread across folds it is at the level of a few thousandths.
+
+**Does the learned chooser beat the model's own router and the frequency baseline on unseen texts?**
+- Frequency: yes, everywhere (all windows, all N, both parts).
+- The model's own router (its scores on token t): NOT on held-out d5 texts (cv5 and mix: at W=1 R@16 0.36-0.39 vs 0.55, at N=64 about equal;
+  the gap is about -0.15 to -0.19 at R@16). It beats the own router ONLY on the 30 unseen attn1 texts, when 100 attn1 texts are in training
+  (+0.26 at W=1, +0.15 at W=4, +0.11 at W=8). So the learned chooser generalises across texts with a broad training set and does not
+  generalise from 3 texts (d5). The own-router comparison is therefore decided by the number of training texts, not by the method alone.
+- Placement: on the a1 unseen texts the learned chooser's miss rate at N=16 (W=4: 0.404) is lower than the own router's (0.561) and the
+  LRU's (0.503, which is reactive); on the d5 held-out text it is higher than LRU at every W (LRU 0.465 at N=16).
+
+**Reading.** The gain over the frequency baseline is real and holds on unseen texts. The gain over the model's own router on unseen texts
+exists only with more training texts (a1 mix), and it is not there with the 3 d5 texts. The attention window adds a small consistent
+amount (about 0.001-0.008 R@16). The answer to "does the training need the attention recordings": no, not for most of the gain; with a
+broad set of training texts the attention input adds a small measurable margin, and with 3 texts it adds nothing measurable. The recorder
+writes attention at prefill only, so a live decode-time learner would need the x-only form or a decode-time attention recording.
+
+**Limits.** 5 d5 texts and 240 a1 texts, one model, rows from prompts of 121-218 (a1) and 255-999 (d5) tokens; the d5 texts are long and
+similar, the a1 texts short. The a1 test texts are 30; the paired spreads are over 15 fold-seed pairs (the 5 folds of the d5 texts are not
+independent of the a1 split, which is fixed). The old tables (leaky) are kept above for the record only.
