@@ -164,5 +164,82 @@ class TestErrors(unittest.TestCase):
         self.assertRefused(self.base_pool_block() + "row\n", "host_layer")
 
 
+
+class TestGateValue(unittest.TestCase):
+    """The `gate` key: the writer (gate_value) and the reader (parse_gate_value, the rules of row.cpp parse_gate)."""
+
+    def test_defaults_are_written_in_full(self):
+        self.assertEqual(rs.gate_value(), "entropy on 2.5 off 1.5 ema 0.5 dwell 4 warm 8")
+
+    def test_options_override_defaults_and_none_keeps_them(self):
+        self.assertEqual(rs.gate_value("entropy", on=3.0, off=None, warm=0),
+                         "entropy on 3.0 off 1.5 ema 0.5 dwell 4 warm 0")
+
+    def test_writer_refusals(self):
+        for kw in ({"on": 1.0}, {"ema": 0.0}, {"ema": 1.5}, {"dwell": -1}, {"warm": -2}, {"bogus": 1}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                rs.gate_value("entropy", **kw)
+        with self.assertRaises(ValueError):
+            rs.gate_value("margin")
+
+    def test_reader_round_trip_of_the_writer(self):
+        v = rs.gate_value("entropy", on=2.0, off=0.75, ema=0.2, dwell=6, warm=3)
+        g = rs.parse_gate_value(v)
+        self.assertEqual(g, {"on": 2.0, "off": 0.75, "ema": 0.2, "dwell": 6, "warm": 3})
+
+    def test_reader_defaults_when_only_the_signal(self):
+        self.assertEqual(rs.parse_gate_value("entropy"), dict(rs.GATE_DEFAULTS))
+
+    def test_reader_refusals(self):
+        bad = ["margin", "", "entropy on", "entropy on 2.5 on 3", "entropy foo 1", "entropy on abc", "entropy on nan",
+               "entropy on inf", "entropy on 1_0", "entropy ema 0", "entropy ema 1.5", "entropy dwell -1", "entropy dwell 2.0",
+               "entropy warm -3", "entropy on 1.0", "entropy on 2.0 off 2.0"]
+        for v in bad:
+            with self.assertRaises(ValueError, msg=v):
+                rs.parse_gate_value(v)
+
+    def test_reader_refuses_a_missing_or_bad_gate_in_a_spec(self):
+        base = "\n".join(["host_layer 0", "donor_layer 0", "pick router", "weight 0.1", "donor_pack /p", "fwd_W a",
+                          "fwd_in_mean b", "fwd_out_mean c", "bwd_W d", "bwd_in_mean e", "bwd_out_mean f"]) + "\n"
+        rs.parse_spec_v3(base + "gate entropy on 2.5 off 1.5\n")          # ok
+        with self.assertRaises(ValueError):
+            rs.parse_spec_v3(base + "gate entropy on 1.0\n")              # off not below on, given as one value
+        with self.assertRaises(ValueError):
+            rs.parse_spec_v3(base + "gate margin on 2\n")
+
+
+class TestGateSpecs(unittest.TestCase):
+    def test_ungated_pool_spec_is_identical_to_no_gate_argument(self):
+        # defaults identical to the ungated path: no gate argument (or None) writes the same text, and no row carries a gate key
+        plain = rs.pool_spec_v3("donor pool test")
+        self.assertEqual(plain, rs.pool_spec_v3("donor pool test", gate=None))
+        self.assertFalse(any(x.startswith("gate ") for x in content_lines(plain)))   # (a key line; the header names the gate/ directory)
+        for r in rs.parse_spec_v3(plain):
+            self.assertNotIn("gate", r)
+
+    def test_gated_pool_spec_puts_the_gate_in_every_row(self):
+        text = rs.pool_spec_v3("gated", gate=rs.gate_value("entropy", on=2.2))
+        rows = rs.parse_spec_v3(text)
+        self.assertEqual(len(rows), 5)
+        for r in rows:
+            self.assertEqual(r["gate"], "entropy on 2.2 off 1.5 ema 0.5 dwell 4 warm 8")
+            self.assertEqual(rs.parse_gate_value(r["gate"])["on"], 2.2)
+
+    def test_gated_text_differs_from_ungated_only_by_the_gate_lines(self):
+        plain = content_lines(rs.pool_spec_v3("t"))
+        gated = content_lines(rs.pool_spec_v3("t", gate=rs.gate_value()))
+        self.assertEqual([x for x in gated if not x.startswith("gate ")], plain)
+        self.assertEqual(sum(1 for x in gated if x.startswith("gate ")), 5)
+
+    def test_gated_round_trip(self):
+        rows = rs.parse_spec_v3(rs.pool_spec_v3("t", gate=rs.gate_value("entropy", ema=0.3)))
+        self.assertEqual(rs.parse_spec_v3(rs.dump_rows_v3(rows)), rows)
+
+    def test_the_v2_texts_have_no_gate(self):
+        for text in (V2_ROUTER, V2_FIXED):
+            self.assertFalse(any(x.startswith("gate ") for x in content_lines(text)))
+            self.assertNotIn("gate", rs.parse_spec_v3(text)[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
