@@ -1,6 +1,6 @@
 # QFN donor experts inside the Qwen4-35B engine: execution design
 
-Scope: how the engine executes a 35B MoE step that also serves some picks from QFN experts read from QFN's pack. Read-only design. Source of the proposal: Strata-living/README.md Part VI (sections 16-20). Engine code read in /home/Projects/Strata-q4 (branch qwen4-load); the coordinator says this matches the living-model engine code. Nothing modified, nothing built or run.
+Scope: how the engine executes a 35B MoE step that also serves some picks from QFN experts read from QFN's pack. Read-only design. Source of the proposal: Strata-living/README.md Part VI (sections 16-20). Engine code read in /home/Projects/hotrod/Strata-q4 (branch qwen4-load); the coordinator says this matches the living-model engine code. Nothing modified, nothing built or run.
 
 ## Facts the design rests on
 

@@ -2,7 +2,7 @@
 
 Status: design proposal, read-only. No code, builds, runs or GPU use. Numbers marked (unmeasured) need a logged run before anyone relies on them.
 
-Sources: the QDH text at `/home/Projects/Strata-living/README.md` (branch `living-model`, commit 6d09e2be9; Parts I, IV, V, VI §17-18, VIII; §6 adaptive compute); `docs/DESIGN-living-model.md` §2.1 on branch `living-model`. Engine line numbers are from `/home/Projects/Strata-q4` (checked out on `qwen4-load`, which lacks the README text; the engine code is the same).
+Sources: the QDH text at `/home/Projects/hotrod/Strata-living/README.md` (branch `living-model`, commit 6d09e2be9; Parts I, IV, V, VI §17-18, VIII; §6 adaptive compute); `docs/DESIGN-living-model.md` §2.1 on branch `living-model`. Engine line numbers are from `/home/Projects/hotrod/Strata-q4` (checked out on `qwen4-load`, which lacks the README text; the engine code is the same).
 
 ## 1. What the engine already has
 

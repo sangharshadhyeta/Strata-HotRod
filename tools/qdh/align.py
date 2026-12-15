@@ -33,7 +33,7 @@ Usage
   align.py decode-vs-prompt --trace DECODE_TRACE --replay PROMPT_REC [--h W | --gguf GLOB] [--max-windows 64] [--out FILE.json]
   align.py --selftest [--out DIR]          synthetic recordings with a planted layer correspondence and linear maps
 
-numpy only, CPU.  Run with:  /home/Projects/Strata/.venv/bin/python tools/qdh/align.py ...
+numpy only, CPU.  Run with:  /home/Projects/hotrod/Strata/.venv/bin/python tools/qdh/align.py ...
 """
 from __future__ import annotations
 

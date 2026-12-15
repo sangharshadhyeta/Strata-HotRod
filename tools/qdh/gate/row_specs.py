@@ -25,7 +25,7 @@ exchanged specs (e0, e1) need it.  The QFN pack (v4, 9 columns, every line named
 specs too, where it is inert (checked by row_specs.py --dry-run: every QFN line has a non-empty shard column).
 
 Usage:  row_specs.py [--dry-run]     --dry-run prints the specs and the shape checks, writes nothing.
-Needs numpy (the venv): /home/Projects/Strata/.venv/bin/python tools/qdh/gate/row_specs.py
+Needs numpy (the venv): /home/Projects/hotrod/Strata/.venv/bin/python tools/qdh/gate/row_specs.py
 """
 import argparse
 import os

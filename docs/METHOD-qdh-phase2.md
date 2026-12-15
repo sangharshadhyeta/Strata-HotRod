@@ -110,7 +110,7 @@ A weakness found while working on any step is added here first, then fixed.
    worktree and report what they ran and what they could not verify. The owner's session reviews, builds, tests one
    leg (answers read by hand, any wrong exact answer disqualifies) and merges.
 8. Heavy CPU work: `systemd-run --scope -q -p MemoryMax=6G -p MemorySwapMax=0 nice -n 15 <cmd>`; Python is
-   `/home/Projects/Strata/.venv/bin/python`. Outputs go under `/mnt/nvme/strata-data/qdh/`, never into a pack or a
+   `/home/Projects/hotrod/Strata/.venv/bin/python`. Outputs go under `/mnt/nvme/strata-data/qdh/`, never into a pack or a
    `learned/` folder.
 
 ---

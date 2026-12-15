@@ -1,6 +1,6 @@
 # SPEC: later-pass steps of the looped Qwen must not wait for the host when they need nothing from it
 
-Branch `qwen-loop`, worktree `/home/Projects/Strata-loop`. Build with `bash /root/.claude/jobs/743230e4/tmp/build_loop.sh` (must print
+Branch `qwen-loop`, worktree `/home/Projects/hotrod/Strata-loop`. Build with `bash /root/.claude/jobs/743230e4/tmp/build_loop.sh` (must print
 `build exit 0`). Do NOT run the engine on the GPU (8095 is the user's server; the owner runs every test). Do NOT commit. Do NOT touch
 `include/strata/core/loop_learn.hpp` or the learner section of `verify.cpp` (lines ~1237-1514) - another change lives there.
 

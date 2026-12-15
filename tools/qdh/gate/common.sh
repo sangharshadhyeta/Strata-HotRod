@@ -57,8 +57,8 @@ HOST_CACHE=/mnt/nvme/qwen4-pack/prompt-cache     # the 35B's served prompt cache
 MAPS=$QDH/align1/maps
 ROW2=$QDH/row2
 SERVER_LOG=$T/lan_server.log
-VENV_PY=/home/Projects/Strata/.venv/bin/python     # numpy (align.py, row_ref.py)
-GGUF_PY_DIR=/home/Projects/Strata/third_party/llama.cpp/gguf-py
+VENV_PY=/home/Projects/hotrod/Strata/.venv/bin/python     # numpy (align.py, row_ref.py)
+GGUF_PY_DIR=/home/Projects/hotrod/Strata/third_party/llama.cpp/gguf-py
 
 # the live roots (the served folders): learned folders, pack folders, prompt caches
 LIVE_35=/mnt/nvme/qwen4-pack/learned

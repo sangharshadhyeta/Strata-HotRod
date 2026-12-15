@@ -52,7 +52,7 @@ import tempfile
 
 import numpy as np
 
-GGUF_PY = os.environ.get("STRATA_GGUF_PY", "/home/Projects/Strata/third_party/llama.cpp/gguf-py")
+GGUF_PY = os.environ.get("STRATA_GGUF_PY", "/home/Projects/hotrod/Strata/third_party/llama.cpp/gguf-py")
 GGML_F32, GGML_F16, GGML_BF16 = 0, 1, 30
 PLAIN = {GGML_F32: (1, 4, "<f4"), GGML_F16: (1, 2, "<f2")}   # ggml type -> (block elems, bytes per block, numpy dtype)
 

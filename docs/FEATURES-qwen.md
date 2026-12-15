@@ -55,7 +55,7 @@ Arguments (`args`):
  "--ple-gguf",
  "/home/models/qwen38-flash-next/GSQ-RCO-IQ3_S/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
  "--expert-profile",
- "/home/Projects/Strata/data/expert-profile.bin",
+ "/home/Projects/hotrod/Strata/data/expert-profile.bin",
  "--expert-cache",
  "auto",
  "--prefill",

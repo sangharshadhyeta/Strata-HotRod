@@ -1,6 +1,6 @@
 import sys, os, json, time, urllib.request
-os.environ.setdefault("TRACE_ROOT", "/home/Projects/Strata-edge0")
-sys.path.insert(0, "/home/Projects/Strata-edge0/tools/predictor")
+os.environ.setdefault("TRACE_ROOT", "/home/Projects/hotrod/Strata-edge0")
+sys.path.insert(0, "/home/Projects/hotrod/Strata-edge0/tools/predictor")
 import trace_prompts as TP
 T = "/root/.claude/jobs/743230e4/tmp"; TR = "/mnt/nvme/strata-data/traces/edge0-trace.bin"
 key = json.load(open(f"{T}/lan_server.info"))["api_key"]

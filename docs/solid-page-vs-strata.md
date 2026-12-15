@@ -2,7 +2,7 @@
 
 Method: the live page https://sangharshadhyeta.github.io/solid.cpp/ (byte-identical to `docs/index.html` in the solid.cpp worktree) was rendered
 in headless Chromium, 1,200 px wide, and scrolled in 1,300 px steps: 39 snapshots (`s00` to `s38`). Each snapshot was looked at, and each point on it
-was checked in the code of BOTH projects (solid.cpp: `/home/Projects/llama.cpp/.claude/worktrees/moe-cache-io-pool`; Strata: `/home/Projects/Strata`)
+was checked in the code of BOTH projects (solid.cpp: `/home/Projects/llama.cpp/.claude/worktrees/moe-cache-io-pool`; Strata: `/home/Projects/hotrod/Strata`)
 or against a measurement named in `SPEC.md` section 20. "Not checked" means exactly that.
 
 ## s00 - the top: hero card, plain-launch cards, method note
