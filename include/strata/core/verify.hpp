@@ -1099,6 +1099,9 @@ private:
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
+    uint16_t* h_rs_ids_ = nullptr; uint16_t* m_rs_ids_ = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the router's top-N ids per row (T * rs_n_), host-mapped
+    float* h_rs_lg_ = nullptr;     float* m_rs_lg_ = nullptr;        // the same picks' raw logits (T * rs_n_); both null unless rs_n_ > 0
+    int rs_n_ = 0;                 // STRATA_ROUTER_TRACE_SCORES = N; 0: off (no buffers, no kernel launch, no pool hand-off)
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place

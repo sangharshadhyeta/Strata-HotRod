@@ -131,6 +131,9 @@ const RouteCfg* route_cfg_device();
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+/// STRATA_ROUTER_TRACE_SCORES (opt-in, measurement): the router's top-N (9..16) of each row from its logits [n_tok, n_expert]: ids uint16
+/// [n_tok, top_n] and the raw logits of those picks (rank order, the same selection as native_router_topk).  256 and 512 experts.  CUDA.
+void native_router_topn_record(const float* logits, uint16_t* ids, float* lg, int n_expert, int top_n, int n_tok, void* stream);
 /// STRATA_ROUTE_RESIDENT: swap non-resident picks of the segment's floor ranks for resident ones within the margin (see the .cu).
 /// `stats` is nullptr or device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after; with `cheap` set, [4] the
 /// rank 0-1 stand-ins made for an expert outside the RAM tier (STRATA_ROUTE_RAM_FLOOR), so a block of 5 or more.

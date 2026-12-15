@@ -2537,7 +2537,8 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_, h_stopid_, h_stopp_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_latxl_, h_xlseq_, h_stopid_, h_stopp_,
+                     h_rs_ids_, h_rs_lg_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
     h_stopid_ = nullptr;
@@ -3802,6 +3803,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    // STRATA_ROUTER_TRACE_SCORES (opt-in): the router's top-N per row, host-mapped like the picks; nothing is allocated when it is off
+    rs_n_ = strata::core::router_trace_scores_n();
+    if (rs_n_ > 0 && g.n_expert != 256 && g.n_expert != 512) {
+        std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES: no kernel for %lld experts (256 and 512 only): off\n", (long long) g.n_expert);
+        rs_n_ = 0;
+    }
+    if (rs_n_ > 0 && !(mapped((size_t) T * (size_t) rs_n_ * 2, (void**) &h_rs_ids_, (void**) &m_rs_ids_) &&
+                       mapped((size_t) T * (size_t) rs_n_ * 4, (void**) &h_rs_lg_, (void**) &m_rs_lg_))) {
+        err = "verify: router scores allocation failed";
+        return false;
+    }
     if (g_dbg_sums && !mapped((size_t) g.n_layers * 2 * max_t_ * 8, (void**) &h_dbg_, (void**) &m_dbg_)) {
         err = "verify: mapped debug sums allocation failed";
         return false;
@@ -5744,6 +5756,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             MoEBuffers mb = ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        }
+        // STRATA_ROUTER_TRACE_SCORES (opt-in; off: nothing here): the router's top-N of this group's rows, read from the logits the router just wrote
+        // (no second evaluation of the router); its ids and logits go to the host-mapped buffers before the doorbell publishes the picks
+        if (rs_n_ > 0) {
+            try {
+                native_router_topn_record(logits_ + tb * NE, m_rs_ids_ + (size_t) tb * rs_n_, m_rs_lg_ + (size_t) tb * rs_n_, (int) NE, rs_n_, n, cs);
+            } catch (const std::exception& e) { err = "verify router scores: " + std::string(e.what()); return false; }
         }
         // STRATA_LOOP_SKIP=measure: the router's top-1 minus top-2 weight of each row of this group, at the core's last layer on pass 1 (the
         // router's own output, before any mask or stand-in).  Kind 3 of the per-row buffer, q 0; one row per token.
@@ -7955,6 +7974,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_ + (size_t) tb * rs_n_, h_rs_lg_ + (size_t) tb * rs_n_);   // STRATA_ROUTER_TRACE_SCORES
         strata::core::expert_dispatch_set_counting(loop_counts_step(run_plan[(size_t) (k / G)].pass));
         // --loop-adapter later passes: whether this step's pool made a CPU job (STRATA_DECODE_STAGE_TIMERS; host counter, no device sync)
         const bool lp_host_k = run_plan[(size_t) (k / G)].pass > 0;   // (a later pass exists only with the loop adapter)
@@ -7964,6 +7984,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
         if (lp_host_k && sink_.cpu_jobs > 0) ++lp_host_jobs_;
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
@@ -10433,9 +10454,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         strata::core::expert_dispatch_set_weights(h_w_);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_, h_rs_lg_);   // STRATA_ROUTER_TRACE_SCORES
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) k].pass));   // E11: as the solo walk's steps
         strata::core::latent_visit_current() = (int64_t) k;   // E14: the step is the visit (the same index the D stage's doorbell counts)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
@@ -10622,8 +10645,10 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         strata::core::expert_dispatch_set_weights(h_w_);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_, h_rs_lg_);   // STRATA_ROUTER_TRACE_SCORES
         strata::core::latent_visit_current() = (int64_t) (lb_ + k);   // E14: the layer walk's visit (lb_ == 0 with a latent share)
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (remote_opt_) remote_opt_->end();
@@ -10975,11 +11000,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
         strata::core::expert_dispatch_set_weights(h_w_ + (size_t) tb * ss.k);   // STRATA_TAIL_WEIGHT reads the slice's router weights
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(h_rs_ids_ + (size_t) tb * rs_n_, h_rs_lg_ + (size_t) tb * rs_n_);   // STRATA_ROUTER_TRACE_SCORES
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) (fl_k_ / G)].pass));
         strata::core::latent_visit_current() = (int64_t) (fl_k_ / G);   // E14: the plan step whose D rows the latent share waits for
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        if (rs_n_ > 0) strata::core::expert_dispatch_set_scores(nullptr, nullptr);   // STRATA_ROUTER_TRACE_SCORES: cleared after the call
         strata::core::expert_dispatch_set_weights(nullptr);
         strata::core::expert_dispatch_set_counting(true);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,

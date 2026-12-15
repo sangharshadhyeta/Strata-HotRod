@@ -815,6 +815,12 @@ void expert_dispatch_set_weights(const float* w);
 /// --loop-adapter: does the next callback's step count toward the per-layer slot layout (verify sets it beside the weights)?
 /// True unless set otherwise, so without the loop every call counts.
 void expert_dispatch_set_counting(bool counts);
+/// STRATA_ROUTER_TRACE_SCORES (measurement): the host-mapped top-N ids (uint16, N per row) and their raw logits (f32) of the window slice the
+/// next pool call serves; the call writes them to the score side file beside its decode record.  Thread-local like the weights.  Verify sets
+/// them only when the switch is on and clears them after the call (both null: nothing written).
+void expert_dispatch_set_scores(const uint16_t* ids, const float* lg);
+/// STRATA_ROUTER_TRACE_SCORES=N (9..16) with STRATA_ROUTER_TRACE on: N when the side file <trace>.scores is open, else 0 (off, or ignored with a note).
+int router_trace_scores_n();
 /// E14 (latent experts with a loop): the visit (the step's index in the window's plan; the layer without a loop) whose D rows the next
 /// pool call's latent CPU share waits for.  Verify sets it on its thread before each pool call, as the weights above.  The D stage's
 /// doorbell counts visits too, so the wait is "doorbell >= visit + 1".

@@ -449,6 +449,89 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+// STRATA_ROUTER_TRACE_SCORES (opt-in, measurement only; launched only when the switch is on): the router's own top-N of each row, for the
+// trace's score records.  The selection is route_warp_topk's (the same softmax of the same logits, the same rank loop and tie rule: the
+// higher value, then the lower index), run to N picks instead of K, so its first K entries are the engine's picks when no stand-in or mask
+// moved one.  The raw logit of each pick is written beside its id, rank 1 first.  logits is only read.  512 and 256 experts, N = 9..16.
+template <int NE, int N>
+__device__ __forceinline__ void route_topn_record_warp(const float* __restrict__ logits, uint16_t* __restrict__ ids,
+                                                       float* __restrict__ lg, const int lane) {
+    static_assert(NE % 32 == 0 && N <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = ld_l2(logits + lane + i * 32);
+    __syncwarp();
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    for (int rank = 0; rank < N; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            ids[rank] = (uint16_t) expert;
+            lg[rank] = ld_l2(logits + expert);
+        }
+    }
+}
+template <int NE, int N>
+__launch_bounds__(256, 1)
+__global__ void route_topn_record_k(const float* __restrict__ logits, uint16_t* __restrict__ ids, float* __restrict__ lg, int n_tok) {
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    route_topn_record_warp<NE, N>(logits + (size_t) tk * NE, ids + (size_t) tk * N, lg + (size_t) tk * N, (int) threadIdx.x);
+}
+template <int NE>
+static void launch_topn_record(const float* logits, uint16_t* ids, float* lg, int top_n, int n_tok, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n_tok + 7) / 8);
+    const dim3 threads(32, 8);
+    switch (top_n) {
+        case 9: route_topn_record_k<NE, 9><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 10: route_topn_record_k<NE, 10><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 11: route_topn_record_k<NE, 11><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 12: route_topn_record_k<NE, 12><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 13: route_topn_record_k<NE, 13><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 14: route_topn_record_k<NE, 14><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 15: route_topn_record_k<NE, 15><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 16: route_topn_record_k<NE, 16><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        default: break;
+    }
+}
+void native_router_topn_record(const float* logits, uint16_t* ids, float* lg, int n_expert, int top_n, int n_tok, void* stream) {
+    if (!stream || n_tok < 1 || top_n < 9 || top_n > 16 || !(n_expert == 512 || n_expert == 256) ||
+        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * top_n * 2) ||
+        !valid(lg, (size_t) n_tok * top_n * 4))
+        throw std::invalid_argument("native_router_topn_record: a stream, 256 or 512 experts, top-N 9..16 and aligned buffers");
+    if (n_expert == 512) launch_topn_record<512>(logits, ids, lg, top_n, n_tok, static_cast<cudaStream_t>(stream));
+    else launch_topn_record<256>(logits, ids, lg, top_n, n_tok, static_cast<cudaStream_t>(stream));
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
 // After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already
 // picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected

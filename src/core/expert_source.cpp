@@ -7114,6 +7114,12 @@ float tail_weight_layer_mult(int64_t layer) {
 void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank_threshold(rank) > 0 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
 void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
+thread_local const uint16_t* t_scores_ids = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the window slice's top-N ids (set by verify, null when off)
+thread_local const float* t_scores_lg = nullptr;       // the same picks' raw logits
+void expert_dispatch_set_scores(const uint16_t* ids, const float* lg) {
+    t_scores_ids = ids;
+    t_scores_lg = lg;
+}
 
 namespace {
 // STRATA_ROUTER_TRACE=<file> (measurement only, off by default): one record per call of expert_pool_dispatch_multi, i.e. for every MoE layer of every
@@ -7140,13 +7146,27 @@ namespace {
 // after the last layer, the final read's input).
 // Decode records keep their layout; tools/predictor/trace_reader.py reads both files.  A reader that predates MIXPART records does not skip
 // them (they are not in files written without the switch).
+// STRATA_ROUTER_TRACE_SCORES=N (9..16; measurement, opt-in, with the trace): the router's top-N of every decode row, in a side file <trace>.scores
+// (magic "RSC1", u32 N, then one record per decode record of the trace, written right after it: u32 step | u16 layer | u8 n_tok | u8 N, then per
+// token u16[N] ids (rank order) and f32[N] raw logits).  The j-th record of the side file is the j-th decode record of the trace; the trace
+// itself is unchanged.  Not in the trace file, so no reader of RTR1/RTR2 sees a new record.  Off (and nothing opened) when unset.
+int router_scores_env_n() {
+    const char* e = std::getenv("STRATA_ROUTER_TRACE_SCORES");
+    if (e == nullptr || *e == 0) return 0;
+    const int v = std::atoi(e);
+    return v >= 9 && v <= 16 ? v : 0;
+}
 struct RouterTrace {
     std::mutex mu;
     FILE* f = nullptr;
+    FILE* fs = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the side file (null: off)
     uint32_t step = 0;
     uint32_t request = 0;
     uint64_t calls = 0;
-    ~RouterTrace() { if (f != nullptr) std::fclose(f); }
+    ~RouterTrace() {
+        if (f != nullptr) std::fclose(f);
+        if (fs != nullptr) std::fclose(fs);
+    }
 };
 RouterTrace& router_trace() { static RouterTrace t; return t; }
 bool router_trace_prefill_env() {
@@ -7165,6 +7185,20 @@ bool router_trace_on() {
         std::fwrite(&magic, 4, 1, t.f);
         std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE=%s (measurement: every MoE layer's router input and routed experts of every decode window%s)\n",
                      p, router_trace_prefill_env() ? " and of the sampled prompt tokens" : "");
+        const int sn = router_scores_env_n();
+        if (sn > 0) {
+            const std::string sp = std::string(p) + ".scores";
+            t.fs = std::fopen(sp.c_str(), "wb");
+            if (t.fs == nullptr) {
+                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES: cannot open %s, off\n", sp.c_str());
+            } else {
+                const uint32_t sm = 0x31435352u;   // "RSC1"
+                const uint32_t sv = (uint32_t) sn;
+                std::fwrite(&sm, 4, 1, t.fs);
+                std::fwrite(&sv, 4, 1, t.fs);
+                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES=%d: the router's top-%d of every decode row in %s\n", sn, sn, sp.c_str());
+            }
+        }
         return true;
     }();
     return on;
@@ -7197,6 +7231,24 @@ void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int
         std::fwrite(tid.data(), 2, (size_t) k, t.f);
     }
     if ((++t.calls & 0x3ffu) == 0) std::fflush(t.f);
+}
+// STRATA_ROUTER_TRACE_SCORES: one side-file record for the decode record just written (the same call, so the same step): u32 step | u16 layer |
+// u8 n_tok | u8 N, then per token u16[N] ids and f32[N] logits (rank order).  ids and lg are host-mapped (verify wrote them on the device).
+void router_scores_write(int64_t layer, const uint16_t* ids, const float* lg, int64_t n_tok, int64_t N) {
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.fs == nullptr) return;
+    const uint32_t step = t.step;
+    const uint16_t l16 = (uint16_t) layer;
+    const uint8_t nt = (uint8_t) n_tok, nn = (uint8_t) N;
+    std::fwrite(&step, 4, 1, t.fs);
+    std::fwrite(&l16, 2, 1, t.fs);
+    std::fwrite(&nt, 1, 1, t.fs);
+    std::fwrite(&nn, 1, 1, t.fs);
+    for (int64_t tk = 0; tk < n_tok; ++tk) {
+        std::fwrite(ids + (size_t) (tk * N), 2, (size_t) N, t.fs);
+        std::fwrite(lg + (size_t) (tk * N), 4, (size_t) N, t.fs);
+    }
 }
 }  // namespace
 
@@ -7316,6 +7368,23 @@ void router_trace_tokens(const int32_t* tokens, int64_t n_tok) {
     std::fwrite(&nt, 1, 1, t.f);
     std::fwrite(&kk, 1, 1, t.f);
     std::fwrite(tokens, 4, (size_t) n_tok, t.f);
+}
+
+int router_trace_scores_n() {
+    static const int n = [] {
+        const int sn = router_scores_env_n();
+        if (sn == 0) {
+            const char* e = std::getenv("STRATA_ROUTER_TRACE_SCORES");
+            if (e != nullptr && *e != 0) std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES=%s: not a number in 9..16, off\n", e);
+            return 0;
+        }
+        if (!router_trace_on()) {
+            std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES needs STRATA_ROUTER_TRACE (set it too): ignored\n");
+            return 0;
+        }
+        return router_trace().fs != nullptr ? sn : 0;
+    }();
+    return n;
 }
 
 bool router_trace_prefill_on() { return router_trace_on() && router_trace_prefill_env(); }
@@ -7618,6 +7687,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         reuse = reuse_dec.data();
     }
     if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k, d.n_embd);
+    // STRATA_ROUTER_TRACE_SCORES: verify sets the slice's top-N only when the switch is on; the side record follows its decode record
+    if (t_scores_ids != nullptr && t_scores_lg != nullptr && router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16 &&
+        router_trace_scores_n() > 0)
+        router_scores_write(d.layers, t_scores_ids, t_scores_lg, n_tok, router_trace_scores_n());
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
