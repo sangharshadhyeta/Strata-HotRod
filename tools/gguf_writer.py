@@ -25,13 +25,18 @@ import pathlib
 import struct
 import sys
 
-import numpy as np
+try:                                  # numpy is only needed by the quantizers and add_f32; geo_cut runs under -I
+    import numpy as np
+except ImportError:                    # pragma: no cover
+    np = None
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 
-# ggml_type ids we can write. Values match GGML_TYPES in gguf_reader.py.
-TYPE_IDS = {"F32": 0, "F16": 1, "Q2_0": 42}
+# ggml_type ids we can write. Values match GGML_TYPES in gguf_reader.py. The k-quants, Q8_0, IQ4_NL and BF16 are
+# written only as raw bytes (add_raw): their blocks are copied, never requantized.
+TYPE_IDS = {"F32": 0, "F16": 1, "Q8_0": 8, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "IQ4_NL": 20, "BF16": 30,
+            "Q2_0": 42}
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
@@ -80,7 +85,17 @@ class _Tensor:
     name: str
     shape: list[int]          # GGUF order: dim 0 varies fastest
     type_name: str
-    data: bytes
+    data: object              # bytes, or a stream source (.nbytes, .chunks() -> iterator of bytes)
+
+    @property
+    def nbytes(self) -> int:
+        return len(self.data) if isinstance(self.data, (bytes, bytearray, memoryview)) else self.data.nbytes
+
+    def iter_chunks(self):
+        if isinstance(self.data, (bytes, bytearray, memoryview)):
+            yield bytes(self.data)
+        else:
+            yield from self.data.chunks()
 
 
 class GGUFWriter:
@@ -107,6 +122,14 @@ class GGUFWriter:
     def add_f32(self, name: str, arr: np.ndarray) -> None:
         a = np.ascontiguousarray(arr, dtype="<f4")
         self.tensors.append(_Tensor(name, list(a.shape), "F32", a.tobytes()))
+
+    def add_raw(self, name: str, shape: list[int], type_name: str, data) -> None:
+        """A tensor of any TYPE_IDS type from its encoded bytes, which are copied as they are. `data` is bytes, or a
+        stream source with .nbytes and .chunks() (write() then never holds the whole tensor in memory). Shape is
+        the full GGUF shape; the caller guarantees the bytes are whole blocks of `type_name` for that shape."""
+        if type_name not in TYPE_IDS:
+            raise ValueError(f"{name}: no writer for type {type_name}")
+        self.tensors.append(_Tensor(name, list(shape), type_name, data))
 
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major with every row `shape[0]` long; `shape` is the FULL
@@ -148,15 +171,15 @@ class GGUFWriter:
                "f32": "<f", "bool": "<?", "u64": "<Q", "i64": "<q", "f64": "<d"}[type_name]
         return struct.pack(fmt, v)
 
-    def write(self, path) -> pathlib.Path:
-        path = pathlib.Path(path)
-        body = bytearray()
-        body += struct.pack("<I", GGUF_MAGIC)
-        body += struct.pack("<I", 3)                       # GGUF v3
-        body += struct.pack("<Q", len(self.tensors))
-        body += struct.pack("<Q", len(self.metadata))
+    def header_bytes(self) -> bytes:
+        """Magic, metadata, tensor directory and the pad up to the data section (no tensor data)."""
+        head = bytearray()
+        head += struct.pack("<I", GGUF_MAGIC)
+        head += struct.pack("<I", 3)                       # GGUF v3
+        head += struct.pack("<Q", len(self.tensors))
+        head += struct.pack("<Q", len(self.metadata))
         for k, (t, v) in self.metadata.items():
-            body += self._kv_bytes(k, t, v)
+            head += self._kv_bytes(k, t, v)
 
         # Tensor directory: offsets are relative to the start of the data section.
         offset = 0
@@ -167,18 +190,27 @@ class GGUFWriter:
             infos += struct.pack(f"<{len(t.shape)}Q", *t.shape)
             infos += struct.pack("<I", TYPE_IDS[t.type_name])
             infos += struct.pack("<Q", offset)
-            offset += len(t.data)
+            offset += t.nbytes
             offset = (offset + self.alignment - 1) // self.alignment * self.alignment
-        body += infos
+        head += infos
 
-        pad = (-len(body)) % self.alignment
-        body += b"\0" * pad
-        for t in self.tensors:
-            body += t.data
-            pad = (-len(t.data)) % self.alignment
-            body += b"\0" * pad
+        head += b"\0" * ((-len(head)) % self.alignment)
+        return bytes(head)
 
-        path.write_bytes(bytes(body))
+    def write(self, path) -> pathlib.Path:
+        """Header first, then each tensor's chunks as they are produced, so peak memory is one chunk."""
+        path = pathlib.Path(path)
+        head = self.header_bytes()
+        with path.open("wb") as fh:
+            fh.write(head)
+            for t in self.tensors:
+                n = 0
+                for chunk in t.iter_chunks():
+                    fh.write(chunk)
+                    n += len(chunk)
+                if n != t.nbytes:
+                    raise ValueError(f"{t.name}: wrote {n} bytes, declared {t.nbytes}")
+                fh.write(b"\0" * ((-n) % self.alignment))
         return path
 
 
