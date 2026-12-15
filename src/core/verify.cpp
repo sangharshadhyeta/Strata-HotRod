@@ -4270,7 +4270,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             // QDH pool rows (v3): the host computes the donor picks in every window, so the doorbell must ring: no zero-doorbell graph
-            qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
+            qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || strata::kernels::loop_adapter().loaded());
             all_ok = all_ok && !qdh_pool_rows_open();
             all_resident_ = all_ok;
         }
