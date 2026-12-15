@@ -38,5 +38,15 @@ Both RCO runs of the first pack were bit-identical (a deterministic fault, not n
 **Finding:** the RCO file runs correctly in our engine on the BF16-converted hyper-connection path: PPL 6.224 against 6.372 for the Unsloth Q4_K_XL (the GSQ-RCO build is slightly better, as the model card says), 86.7% top-1 agreement. The NATIVE Q8_0 hyper-connection path (F3, `--hc-q8`) produces garbage: F3 is broken and is NOT to be merged as it stands (the draft-block correction `d1e65593e` fixed a start-up refusal only). Cause not yet found; candidates: the engine's Q8 read for the fused down/inject halves (hc_q8_env / hc_bf16_view path), the row split of hc_*_down_inject, or layer ordering. The reporter's workaround (conversion) is exactly the working path; the max error 0.0156 is a relative 2^-8 rounding of BF16, and the measured PPL shows it costs nothing visible.
 NOTE: with --expert-cache 1 the experts of this run are computed on the CPU (decode expert cache hit rate 0.0%), so the GPU expert kernels of F1 were NOT exercised by these scores; and the attention K/V BF16 path (F2) was (the pack stores K/V as the file has them).
 
+## The 80 discovery questions (serving regime: stand-ins etc. as the Unsloth baseline; `pack_hcbf16`; no draft head; 17:00, `qdh_panel/results-rco_35b.jsonl`)
+**78 of 80 right, the same two as the Unsloth baseline (b58): d001 (34 in both: the known ambiguity) and d018 (cut at 6,000 tokens in both).** The RCO prints the answer as `**ANSWER: x**` (bold) in six cases (d012, d044, d047, d053, d057, d066): an exact-string check missed them; read by hand all six are right. Total completion tokens 30,352 (median 202) against 27,205 (median 186) for the Unsloth: about 12% more, within run-to-run spread of this regime. Speed without a draft head: 65-70 tok/s (lookup drafts accepted 45-55%); decode expert cache hit rate 99.3-99.8% (the 11.3 GB of experts nearly all sit in VRAM: the GPU expert kernels, F1 included, did the decode).
+
+## Draft head on the RCO file (10 discovery questions per arm, serving regime, 17:07-17:09)
+| arm | head | tok/s | drafts accepted | per position (first three) |
+| --- | --- | --- | --- | --- |
+| A | the head we have for the Unsloth model (mtp-rt, Q8_0 experts, no indexer) | 117.0 | 2004 of 2329 (86%) | 79-96% |
+| B | the file's own head converted by tools/mtp_rt_any.py (`mtp-rt-own`: Q4_K experts, indexer, conversions max rel err about 0.3%) | 111.9 | 2055 of 2302 (89%) | 82-100% |
+Both work on the RCO model and are in the Unsloth's range (89-97% per position, 100-139 tok/s); B accepts slightly more and runs slightly slower (Q4_K experts + indexer); 10 questions per arm: the difference is inside noise. Wrong drafts cannot change answers (verified by the full model).
+
 ## Not yet done on this file
-Build of geo-rco (running), exact-regime scores, the 80 questions, speed, embedded-MTP drafter, setup-menu entry, `--spec >= 2` reference mode.
+F3 (native Q8_0 hyper-connection) debugging; F1 parity on this file against the CPU experts (same texts, GPU vs CPU: the exact-regime scores used CPU experts); setup-menu entry; `--spec >= 2` reference mode; vision (helper rebuild + test); a longer draft-head comparison; re-validation of everything fitted on the Unsloth file.
