@@ -136,7 +136,16 @@ offline_py decode_vs_prompt "$VENV_PY" "$AL" decode-vs-prompt --trace "$GEN_RTR"
   --gguf "$GA" --out "$OUT/decode_vs_prompt.json"
 
 stamp "O3: fit (--chunk 2048 --factor-rank 256 --top 8)"
-offline_py fit "$VENV_PY" "$AL" --a "$A_RTR" --b "$B_RTR" --out "$OUT/fit" --chunk 2048 --factor-rank 256 --top 8
+# the prompt-group split sidecar: replay-build writes replay.kinds.jsonl beside replay.jsonl (in "all" mode that is
+# $OUT = $REC; in offline mode it is the recording dir $REC, the same file)
+KINDS_ARG=()
+if [ -s "$REC/replay.kinds.jsonl" ]; then
+  KINDS_ARG=(--kinds "$REC/replay.kinds.jsonl")
+  stamp "O3: kinds sidecar $REC/replay.kinds.jsonl"
+else
+  stamp "O3: no kinds sidecar at $REC/replay.kinds.jsonl: fit runs without the prompt-group split (align.py warns)"
+fi
+offline_py fit "$VENV_PY" "$AL" --a "$A_RTR" --b "$B_RTR" --out "$OUT/fit" --chunk 2048 --factor-rank 256 --top 8 "${KINDS_ARG[@]}"
 
 if [ -f "$OUT/fit/report.json" ]; then
   stamp "O4: expert_probe return-map on the best 2 pairs (--n 4)"

@@ -88,7 +88,8 @@ def spec(title, host_layer, donor_layer, weight, maps, donor_pack, donor_gguf, r
 
 
 def build():
-    H_host_35b, Q_qfn = 2048, 2560
+    # the widths come from the forward map's header: fwd_W is [H_host, Q_donor]; check_maps then asserts every other map
+    H_host_35b, Q_qfn = np.load(AB["fwd_W"], mmap_mode="r").shape
     out = []
     out.append(("spec_a_fixed_w0.spec", spec("(a) fixed, QFN donor expert 37, weight 0", 0, 0, 0, AB, DONOR_PACK,
                                              DONOR_GGUF, router=False, native=DONOR_NATIVE)))
