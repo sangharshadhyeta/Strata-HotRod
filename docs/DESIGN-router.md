@@ -530,3 +530,26 @@ Updated after the jump-term result (12.10) and the decode score recording (12.11
 4. Live: no slowdown on the discovery panel, no wrong answer on the 80 questions.
 
 **Not decided here:** the layer set (last layer only first), the rank, the step size and the update interval (these come from the ledger of measured values, section 11, not from constants chosen by hand).
+
+## 13. The donor value test (gate 1 of section 14): inventory, then the test
+
+### 13.1 Inventory (16 Dec 2026, offline; stopped at the data gate, nothing run on GPU or engine)
+
+**(a) Donor layer pair for host layer 39.** The align report (`gate/record/fit/report.json`, coarse matrix 40 x 48) gives the best coarse partner of host L39 as donor L47 (coarse R2 0.295), second L46 (0.261). Relative depth agrees: 39/40 = 0.975, 47/48 = 0.979, 46/48 = 0.958. **Pair chosen: host L39 <- donor L47** (best coarse R2 and the nearest relative depth). Caveat: the coarse R2 is a PCA-coarse score, not the output fit; L46 is the fallback.
+
+**(b) Return map for that pair.** Does not exist. The 15 Dec `return_map.json` has only L0<-L0 (test R2 0.699 fwd / 0.683 bwd, end-to-end R2 0.580) and L1<-L1 (0.415 / 0.569, end-to-end R2 0.362). The align report has 8 pairs, none with host 39 (`(0,0) (1,1) (2,2) (3,2) (5,6) (4,6) (6,6) (7,9)`), so there is no forward input map for L39 either. Building it needs an align fit for (39, 47) and then `expert_probe.py return-map --a-layer 39 --b-layer 47` (about 40-80 min, 2 threads, 2 GB).
+
+**(c) QFN input for the grad1 tokens.** Does NOT exist. Header-only scan (seek-based, 2 GB cap, no bodies read) of the token ids in the prefill records:
+- grad1 (`router/grad1/grad.rtr2`, 20 requests): 5 distinct token sequences, each recorded at 255/511/767/999 tokens (sha1 prefixes e8724299, d4eec415, 07d0046c, 38a76b61, 9f1e2074 for the 255-token prefixes).
+- `gate/record/qfn_replay.rtr2` (94 requests, 896 to 2414 tokens, different prompts; scan in `/tmp/donor_scratch/scan_headers.py`).
+- `gate/record/q4_replay.rtr2` (94 requests, same replay set as the QFN one).
+- Check: no grad1 sequence occurs in any QFN or Qwen4 replay request (substring search of the full 255/511/767/999-token sequences: 0 hits in both, 20 of 20 grad1 requests).
+So `qfn_replay.rtr2` is not a recording of grad1's tokens, and the QFN side of grad1 has never been recorded.
+
+**Recording needed (for the user to run on the GPU; not run here).** The grad1 prompts come from the scorer's prompt set via `tools/quant_quality.py prompt` (the job script `rt_grad1.sh` shows the call; the QFN config must use the QFN pack/GGUF, its ident config, and the same switches as the Qwen4 grad run):
+- env: `STRATA_ROUTER_TRACE=<out>/qfn_grad1.rtr2`, `STRATA_ROUTER_TRACE_PREFILL=1`, `STRATA_ROUTER_TRACE_PREFILL_EVERY=1`, `STRATA_ROUTER_TRACE_MIXPART=0` (not needed); the GRAD switch is not needed on the donor side. The engine's other switches as in `grad1/grad_cfg.json` with the QFN model in place of Qwen4 (stand-ins off, learners off, `STRATA_LEARN_PROFILE=0`, `--max-context 262144`).
+- prompts: the 20 grad1 prompts (`router/grad1/prompt/`, index.json) with the QFN tokenizer; check first that its token ids equal grad1's token ids (the tokens are in `grad.rtr2`; tokenizer parity is NOT verified here).
+- output: `/mnt/nvme/strata-data/qdh/router/grad1/qfn_grad1.rtr2`, then the header scan above must show the same 5 token sequences.
+Until that file exists, the value test on grad1 rows cannot run with the QFN side. (A fit on the replay pairs with the grad1 prompts held out would be an alternative; it was not run, and it would not use the grad1 QFN input.)
+
+**Decision.** Per the stop rule, steps 2-5 (map fit, value test, exact check, tests) were not run. No code was written; the scan script stays in /tmp.

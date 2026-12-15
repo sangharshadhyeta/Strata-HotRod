@@ -226,3 +226,5 @@ Step 1: `grad_chunk` returns g_bo (test_stage_a 7/7). Step 2: the offline expert
 15 Dec (branch router-rec, engine 4bd0c4289, not built): `STRATA_ROUTER_TRACE_SCORES=N` writes the router's top-N ids and logits of each decode row to `<trace>.scores` (RSC1); reader tools/router_grad/rtr2_scores.py (22/22 synthetic checks); DESIGN-router.md 12.11.
 
 15 Dec (later): first real-data jump-term result (DESIGN-router.md 12.10). All six recorded perturbations, 20 chunks, 12,660 rows: flip counts reproduce 15 Dec (276/209/83/67/21/12); smooth-only measured/predicted 1.57-2.52; smooth+jump measured/(smooth+jump) 0.94-1.15. The candidate-output sensitivity (+-2%, 5 seeds; +-5%) moves the entering sizes by about 1%. The jump is off by 7-27% on the flip rows, so the agreement is partly offset error. Test_jump_term: 24/24.
+
+16 Dec (donor value test, branch donor-value, inventory only): DESIGN-router.md 13.1. Pair chosen host L39 <- donor L47 (no return map or input map for it yet). The QFN recording does not cover grad1's tokens (0 of 20 grad1 sequences in the QFN or Qwen4 replay), so the value test stopped; recording command in 13.1.
