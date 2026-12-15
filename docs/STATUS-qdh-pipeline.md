@@ -69,7 +69,10 @@ Decisions taken by the lead (reasons):
 - `align.py pairs`: 113,110 paired rows (host share 0.999, donor 0.974 - the donor's extra rows are its template
   tokens), token-id mismatches 0 - PASS. 6.5x the old recording.
 - `decode-vs-prompt`: 64 decode windows of the 35B, 232 valid (accepted) rows paired with the replay rows of the same
-  tokens, mismatches 0 - PASS (per-layer cosines in gate/record/decode_vs_prompt.json).
+  tokens, mismatches 0 - PASS on pairing. Per-layer cosine of decode row vs prompt row: mean 0.93-0.99, but the
+  10th percentile is 0.64-0.69 at layers 3 and 6 and the minimum at layer 0 is -0.05: most decode states are
+  reproduced by the prompt path, a tail is not. Known differences to test: the decode run had stand-ins on (serving
+  config), the replay had them off; the history template may render the earlier context slightly differently.
 - These runs used the live learned folder (before the copy rule).
 - agnostic: yes - widths and layers from the GGUFs (host 2048 / 40, donor 2560 / 48 printed by the tool).
 ### 1 (old heading) - tool written (`qdh-fit`, `tools/qdh/record_pair.py`)
