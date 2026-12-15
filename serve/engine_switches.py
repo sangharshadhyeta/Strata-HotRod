@@ -369,6 +369,11 @@ ROWS = [
      "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: each prompt "
      "layer's record also holds the part of the MoE input that came from the attention or recurrent half's own write (a MIXPART "
      "record; tools/predictor/trace_reader.py gives it as xmix). Off (default): nothing allocated, saved or launched.", env_on_off()),
+    ("STRATA_ROUTER_TRACE_GRAD", "Trace: the last layer's router gradient inputs", "toggle", False,
+     "Measurement and training data only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: for "
+     "the last layer of each prompt chunk the trace also holds the router logits, the picks and weights, each picked expert's output, the "
+     "shared expert's output and gate, and the write's inject (a GRADL record), then the residual after the last layer (a GRADF record); "
+     "tools/predictor/trace_reader.py reads both. Off (default): nothing allocated, saved, launched or written.", env_on_off()),
     ("STRATA_VEC4_K8", "Debug: K=8 generic combine", "toggle", False,
      "Debug only. On: the K=8 expert combine uses the generic kernel again instead of the vec4 one (STRATA_VEC4_K8=0). "
      "Off (default): the vec4 combine for K=8.", env_on_off(on="0", off="1")),

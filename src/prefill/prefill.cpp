@@ -514,6 +514,16 @@ inline MixPartCount& mix_part_count() { static MixPartCount c; return c; }
 static const char* const kMixPartReason[2] = {
     "the looped checkpoint alias keeps R_mprev in the gate buffer, and the fused up projection leaves that buffer unwritten",
     "STRATA_GR_UNFUSED keeps no row scales for the MoE read"};
+// STRATA_ROUTER_TRACE_GRAD (measurement, the last layer): chunks recorded (gradl and gradf written) and refused, by reason (kGradReason)
+struct GradCount { int recorded = 0, refused = 0; int refused_by[5] = {0, 0, 0, 0, 0}; };
+inline GradCount& grad_count() { static GradCount c; return c; }
+inline bool grad_on() { return strata::core::router_trace_grad_on(); }
+static const char* const kGradReason[5] = {
+    "STRATA_PREFILL_STANDIN or decode's stand-ins change the picks",
+    "the looped core changes the router logits and the picks",
+    "STRATA_DBG_ROUTE_OVERRIDE replaces the picks",
+    "a multi-GPU expert peer leaves some expert rows on another device",
+    "latent experts combine from their latent rows, not from Dm"};
 inline bool pf_hc_fold() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HC_FOLD"); return e && e[0] == '1'; }();
     return v;
@@ -3480,6 +3490,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    if (grad_on() && !(LB <= g.n_layers - 1 && g.n_layers - 1 < LE)) {   // STRATA_ROUTER_TRACE_GRAD: the last layer belongs to another stage, which records it
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_GRAD: the last layer is not on layers %lld..%lld: nothing recorded here\n",
+                                (long long) LB, (long long) LE);
+        said = true;
+    }
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
@@ -3889,6 +3905,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
         bool inj_ready = false;   // HC_FOLD: m.inj already holds this half's inject projection (set with normed, reset with it)
         bool combine_pend = false;   // FUSED_COMBINE: the half-1 MoE combine is deferred to this half's write (m.bo not yet formed)
+        bool grad_rec = false;       // STRATA_ROUTER_TRACE_GRAD: this chunk's last-layer gradl record was written (its gradf follows the write)
         bool ple_pending = ple_on && (phase == PH_FULL || (phase == PH_LAYER && lay == std::max<int64_t>(LB, 1)));
         int64_t kv_pending = -1;
         if (phase == PH_LAYER) lm_mark(true);
@@ -4955,6 +4972,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     ph(PT_ROUTER);
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    // STRATA_ROUTER_TRACE_GRAD (measurement, the last layer): the router GEMM's logits, copied before the loop adapter or a stand-in
+                    // changes them.  The combine's own refusals (peer, latent) are checked where the combine inputs are final, below.
+                    std::vector<float> grad_logits;
+                    int grad_why = -1;
+                    const bool grad_last = grad_on() && l == g.n_layers - 1;
+                    if (grad_last) {
+                        if (sa.on) grad_why = 0;
+                        else if (loop_on) grad_why = 1;
+                        else if (std::getenv("STRATA_DBG_ROUTE_OVERRIDE") != nullptr) grad_why = 2;
+                        if (grad_why < 0) {
+                            grad_logits.resize((size_t) (T * m.g->n_expert));
+                            cudaStreamSynchronize((cudaStream_t) m.cs);
+                            cudaMemcpy(grad_logits.data(), m.logits, grad_logits.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                        }
+                    }
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs, K);
                     // STRATA_ROUTER_TRACE_PREFILL=1 (measurement, off by default): the chunk's sampled prompt tokens (absolute position divisible
@@ -6476,6 +6508,48 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                     }
+                    // STRATA_ROUTER_TRACE_GRAD (measurement, the last layer): the combine's inputs as the combine reads them, copied once the experts and
+                    // the shared expert have written them (the picks and weights are the route's: grad_why refuses the paths that change them)
+                    if (grad_last) {
+                        int why = grad_why;
+                        if (why < 0 && peer_now) why = 3;
+                        if (why < 0 && latent) why = 4;
+                        GradCount& gc = grad_count();
+                        if (why >= 0) {
+                            ++gc.refused;
+                            if (++gc.refused_by[why] == 1)
+                                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_GRAD: layer %lld not recorded (%s); the request summary counts the rest\n",
+                                             (long long) l, kGradReason[why]);
+                        } else {
+                            cudaStreamSynchronize((cudaStream_t) m.cs);
+                            const size_t TK = (size_t) T * (size_t) K;
+                            std::vector<int32_t> ids_h(TK), slot_h(TK), pos_h((size_t) T), tok_h((size_t) T);
+                            std::vector<float> w_h(TK), rsd_h(TK), y_h(TK * (size_t) N), sh_h((size_t) T * N), sg_h((size_t) T), inj_h((size_t) T * HC);
+                            // the row scale the combine applies to each Dm row (the same condition as the combine below)
+                            const float* rsd = use_mmq && !fused_l && !latent && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr;
+                            cudaMemcpy(ids_h.data(), m.ids, TK * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(slot_h.data(), m.slot_dev, TK * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(w_h.data(), m.w, TK * sizeof(float), cudaMemcpyDeviceToHost);
+                            if (rsd) cudaMemcpy(rsd_h.data(), rsd, TK * sizeof(float), cudaMemcpyDeviceToHost);
+                            for (size_t i = 0; i < TK; ++i) {   // y[t][j] = Dm row slot(t, j) (times its scale): one row per copy, in (t, j) order
+                                const size_t r = (size_t) slot_h[i];
+                                float* yi = y_h.data() + i * (size_t) N;
+                                cudaMemcpy(yi, m.Dm + r * (size_t) N, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost);
+                                if (rsd)
+                                    for (int64_t d = 0; d < N; ++d) yi[d] *= rsd_h[r];
+                            }
+                            cudaMemcpy(sh_h.data(), m.shared, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(sg_h.data(), m.sg, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaMemcpy(inj_h.data(), m.inj, (size_t) T * HC * sizeof(float), cudaMemcpyDeviceToHost);   // the inject this half's write reads
+                            for (int64_t j = 0; j < T; ++j) {
+                                pos_h[(size_t) j] = (int32_t) (p0 + j);
+                                tok_h[(size_t) j] = (int32_t) tokens[c0 + j];
+                            }
+                            strata::core::router_trace_gradl(l, pos_h.data(), tok_h.data(), T, m.g->n_expert, K, N, HC, grad_logits.data(), ids_h.data(),
+                                                             w_h.data(), y_h.data(), sh_h.data(), sg_h.data(), inj_h.data());
+                            grad_rec = true;
+                        }
+                    }
                     if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
                         cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
                         if (!m.pp->p2p && !m.pp->sums)
@@ -6671,6 +6745,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+                if (grad_rec && half == 1 && l == g.n_layers - 1) {   // STRATA_ROUTER_TRACE_GRAD: the residual after the last layer (control vector
+                    // included), the input of the final read; the chunk's gradl was written by this layer's combine
+                    grad_rec = false;
+                    cudaStreamSynchronize((cudaStream_t) m.cs);
+                    std::vector<float> R_h((size_t) T * (size_t) D);
+                    cudaMemcpy(R_h.data(), m.R, R_h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    std::vector<int32_t> pos_h((size_t) T), tok_h((size_t) T);
+                    for (int64_t j = 0; j < T; ++j) {
+                        pos_h[(size_t) j] = (int32_t) (p0 + j);
+                        tok_h[(size_t) j] = (int32_t) tokens[c0 + j];
+                    }
+                    strata::core::router_trace_gradf(l, pos_h.data(), tok_h.data(), T, N, HC, R_h.data());
+                    ++grad_count().recorded;
+                }
                 if (loop_mat) {   // the looped core: the residual checkpoints the next visit reads (R_anchor, R_mprev, R_m0)
                     if (stp.save_anchor_after) {
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
@@ -7806,6 +7894,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     t_lm_choice = {};
     strata::core::router_trace_request(n);   // STRATA_ROUTER_TRACE_PREFILL: a request record, so its prefill records and decode windows can be grouped
     mix_part_count() = MixPartCount{};
+    grad_count() = GradCount{};
     const auto t_run0 = std::chrono::steady_clock::now();
     // a cyclic split's first stage runs the whole prompt's visits (run_cyclic), then the same drain as a stock run
     bool body_ok = false;
@@ -7882,6 +7971,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         const MixPartCount& mc = mix_part_count();
         std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_MIXPART request summary: layers recorded %d, layers refused %d (gr_unfused %d, looped alias %d)\n",
                      mc.recorded, mc.refused, mc.refused_by[1], mc.refused_by[0]);
+    }
+    if (grad_on()) {   // STRATA_ROUTER_TRACE_GRAD: this request's count (chunks of the last layer)
+        const GradCount& gc = grad_count();
+        std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_GRAD request summary: chunks recorded %d, refused %d (stand-ins %d, looped core %d, "
+                             "route override %d, multi-GPU peer %d, latent %d)\n",
+                     gc.recorded, gc.refused, gc.refused_by[0], gc.refused_by[1], gc.refused_by[2], gc.refused_by[3], gc.refused_by[4]);
     }
     // STRATA_MMQ_DIRECT=1 with STRATA_MMQ_DIRECT_LOG=1 (a check, not a default): each stage's totals so far - how many
     // resident experts its prompt MMQ read in their slots, of all its resident and streamed ones
