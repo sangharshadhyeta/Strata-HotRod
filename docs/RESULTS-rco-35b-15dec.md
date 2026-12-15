@@ -48,5 +48,8 @@ NOTE: with --expert-cache 1 the experts of this run are computed on the CPU (dec
 | B | the file's own head converted by tools/mtp_rt_any.py (`mtp-rt-own`: Q4_K experts, indexer, conversions max rel err about 0.3%) | 111.9 | 2055 of 2302 (89%) | 82-100% |
 Both work on the RCO model and are in the Unsloth's range (89-97% per position, 100-139 tok/s); B accepts slightly more and runs slightly slower (Q4_K experts + indexer); 10 questions per arm: the difference is inside noise. Wrong drafts cannot change answers (verified by the full model).
 
+## Merge into qwen4-load (17:25, F3 excluded)
+qwen4-load = e7de63f2f + geo-rco-dfmt (F1) + geo-rco-kvbf16 (F2) + geo-rco-mtp (F4 converter) + geo-rco-misc (error text, port) + these results + the setup-menu entry (not installable yet). F3 (native Q8_0 hyper-connection, `--hc-q8`) is NOT in it: with STRATA_HC_Q8=1 set the scores are bit-for-bit the same garbage (PPL 416,348.851), so the engine decides by the pack and the native read is at fault. Build of the merged tree: 0 errors. Exact-regime scorer with the merged binary: the RCO pack (pack_hcbf16) reproduces the geo-rco build's run byte for byte, and the Unsloth 35B reproduces its earlier exact run (router/fd1/run_base.tsv) byte for byte: the merge changes nothing that already worked.
+
 ## Not yet done on this file
 F3 (native Q8_0 hyper-connection) debugging; F1 parity on this file against the CPU experts (same texts, GPU vs CPU: the exact-regime scores used CPU experts); setup-menu entry; `--spec >= 2` reference mode; vision (helper rebuild + test); a longer draft-head comparison; re-validation of everything fitted on the Unsloth file.
