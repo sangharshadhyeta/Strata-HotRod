@@ -1,0 +1,33 @@
+# Qwen4-35B-A3B GSQ-RCO IQ3_XXS on this engine - results of 15 Dec 2026
+
+Model folder: `/mnt/nvme/models/qwen4-35b-a3b-gsq-rco/` (ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF). Raw outputs: `step0.txt` (same folder), job tmp `rco_pack.log`,
+`rco_pack_dry.txt`, `rco_qkv_check.txt`. Plain-mode download (`HF_HUB_DISABLE_XET=1`) after the xet mode lost its partials on a full disk.
+
+## Files and checksums (all match the published sha256)
+| file | bytes | sha256 |
+| --- | --- | --- |
+| Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf | 15,537,914,144 | 6c9edd5e...a0b033 |
+| ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf (shard 2) | 21,760,487,616 | 537fac73...67ba0e |
+| mmproj-Qwen4-35B-A3B-BF16.gguf | 902,822,048 | 93d26db1...3d69a |
+Shard 2 is linked as `...-00002-of-00002.gguf`.
+
+## Headers (gguf-py, header only)
+- File 1: architecture qwen4exp, split.no 0, split.count 2, split.tensors.count 912, 911 tensors, block_count 41 (blk.40 = nextn block, 30 tensors), no per_layer_token_embd.
+- Shard 2: split.no 1, split.count 2, split.tensors.count 912, ONE tensor `per_layer_token_embd.weight` [128, 160003584] Q8_0.
+=> the n-gram file carries its own split keys; 911 + 1 = 912. The "bare table shard" tolerance (branch geo-rco-ple `84081be15`) is NOT needed for this file; not merged.
+
+## Row order of the fused tensors (qkv_order_check.py --fused-vs-fused, RCO vs the served Unsloth file, layers 0,1,4,9,19,29,38, 512 rows)
+Every tensor: SAME ORDER. attn_qkv_gate: identity cosine 0.9945-0.9959, shuffled control 0.0019-0.0068; ssm_beta_alpha: 0.9680 (layer 0), 0.9843 (layer 1), 1.0000 (others), control 0.057-0.164;
+hc_attn_down_inject and hc_ffn_down_inject: 0.9999-1.0000, control 0.010-0.042. The packer's contiguous split is the order the file uses (relative to the Unsloth file, which serves correctly).
+
+## Pack (tools/iq_pack.py --hc-q8 --compat-bf16, branch geo-rco; /mnt/nvme/qwen4-rco-pack/pack)
+4 s, 1.6 GB: 901 tensors, 411 served natively (the Q8_0 hyper-connection tensors included), experts 11.28 GiB read from the GGUF through native_experts.txt, nextn block skipped (30 tensors, 464 MiB);
+conversions.json: 81 tensors converted (80 exact, 1 rounded, max |err| 2.98e-08): the one rounded tensor is blk.1.ple_conv1d.weight (BF16 -> F16). The reporter's workaround needed 241 rounded conversions (max 0.0156).
+Without --compat-bf16 the packer refuses blk.1.ple_conv1d.weight ("engine reads F16").
+
+## Vision (agent a94b, branch geo-rco-vision `f9fc4d4b6`; nothing compiled or run)
+Cause by reading: llama's loader opens every split file named by file 1, even for a vocab-only load, and the helper silences llama's log. With our real shard 2 (proper keys) the helper may open it unchanged.
+Kept: `vocab-only.gguf` (10,948,200 bytes, 65 KV pairs identical to file 1 minus the split keys, 0 tensors; verified with gguf-py) and the clearer error line; the helper needs a rebuild to use either.
+
+## Not yet done on this file
+Build of geo-rco (running), exact-regime scores, the 80 questions, speed, embedded-MTP drafter, setup-menu entry, `--spec >= 2` reference mode.
