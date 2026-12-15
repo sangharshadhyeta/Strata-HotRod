@@ -295,6 +295,11 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         (Path(self.tmp.name) / "engine").mkdir(parents=True, exist_ok=True)
+        # get_prebuilt first HEADs the release asset on GitHub; these tests are about the digest check, so that
+        # probe is answered here (a real one depends on whether GitHub publishes the release this checkout names)
+        head = mock.patch.object(setup.urllib.request, "urlopen", return_value=mock.MagicMock())
+        head.start()
+        self.addCleanup(head.stop)
 
     def fake_download(self, url, dst, what=None):
         with zipfile.ZipFile(dst, "w") as z:
