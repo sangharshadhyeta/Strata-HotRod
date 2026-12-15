@@ -72,6 +72,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/qdh/row_decode.hpp"   // QDH donor pool: the host expert pool
 #include "strata/core/subfit_samples.hpp"
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
@@ -7552,6 +7553,11 @@ int main(int argc, char** argv) {
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
+    // QDH donor pool rows (STRATA_QDH_ROW pick router) compute their picked donor experts on this pool; cleared when this scope ends
+    strata::qdh::qdh_set_host_pool(&pool);
+    struct QdhHostPoolGuard {
+        ~QdhHostPoolGuard() { strata::qdh::qdh_set_host_pool(nullptr); }
+    } qdh_host_pool_guard;
     std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
                  o.pool_tasks ? " (capped by rows)" : " (automatic)",

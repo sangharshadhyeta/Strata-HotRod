@@ -49,7 +49,7 @@ struct QdhRowArgs {
     int renorm = 0;                  ///< 0: softmax weights p; 1: renormalised (donor_renorm 1); 2: unit weights w = 1 per pick (pool mode, no scale)
     float min_prob = 0.0f;           ///< router mode: a row whose top pick has p < min_prob is skipped (no weights, no add; counter 4); 0: never
     int32_t* skip = nullptr;         ///< [n] (router mode, pool): 1 when the row was skipped by min_prob; null: no skip flag
-    uint32_t* hist = nullptr;        ///< [NE] (router mode, pool): the picks of each donor expert, accumulated (null: none)
+    uint32_t* hist = nullptr;        ///< [NE] (router mode): the picks of each donor expert, accumulated (null: none; unused by the pool)
     int H = 0, Q = 0, F = 0, NE = 0, K = 0;   ///< host width, donor residual and FFN widths, donor experts, picks per token (1 in fixed mode)
     // per-window scratch (pointers offset by the window's first row)
     float* q = nullptr;              ///< [n][Q]
@@ -74,5 +74,13 @@ struct QdhRowArgs {
 
 /// Launches the row on `stream` (no host sync).  Null members that the mode needs, n <= 0 or a width <= 0: nothing is launched.
 void qdh_row_apply(const QdhRowArgs& a, void* stream);
+
+/// Pool rows (v3, `pick router`, the donor experts computed on the host): the device part BEFORE the host's expert compute.  row_begin,
+/// the fwd map (q into a.q), the donor router and the picks (a.pick, a.wpick, a.skip, the counters; a.slot_of is null: no device miss).
+/// The caller then copies q, the picks, the weights and the skip flags to the host and runs the host compute.
+void qdh_row_pre(const QdhRowArgs& a, void* stream);
+/// Pool rows: the device part AFTER the host's expert outputs are in a.ye ([n][Q], on the device): the bwd map and the add (skip flags
+/// honoured).  Pool rows use qdh_row_post in place of qdh_row_apply.
+void qdh_row_post(const QdhRowArgs& a, void* stream);
 
 }  // namespace strata::kernels

@@ -111,7 +111,7 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
             for (int k = 0; k < K; ++k) wp[k] = 1.0f;
         }
         for (int k = 0; k < K; ++k) {
-            if (slot_of[pk[k]] < 0) {   // a miss: weight 0, counted
+            if (slot_of != nullptr && slot_of[pk[k]] < 0) {   // a miss: weight 0, counted (pool rows: the host decides misses, slot_of is null)
                 wp[k] = 0.0f;
                 atomicAdd(counters + 3, 1u);
             }
@@ -235,6 +235,61 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     k_down<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.h, a.Q, a.F, a.K, a.down, a.slot_of, a.pick,
                                                                                                  a.wpick, a.ye, a.g);
     // map bwd: y = (ye - bwd_in) @ bwd_W + bwd_out (low rank: U then V)
+    if (a.bwd.rank == 0) {
+        launch_map(a.bwd, a.ye, a.yb, a.g, n, stream);
+    } else {
+        QdhMapDev u = a.bwd;
+        u.W = a.bwd.U;
+        u.dout = a.bwd.rank;
+        u.out_mean = nullptr;
+        launch_map(u, a.ye, a.lr, a.g, n, stream);
+        QdhMapDev v = a.bwd;
+        v.W = a.bwd.V;
+        v.din = a.bwd.rank;
+        v.in_mean = nullptr;
+        launch_map(v, a.lr, a.yb, a.g, n, stream);
+    }
+    k_add<<<dim3((unsigned) ((a.H + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.routed, a.yb, a.H, a.K, a.bo, a.g,
+                                                                                               a.slot, a.pick, a.wpick, a.dump_x, a.dump_r,
+                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip);
+}
+
+// ---- pool rows (v3): the device part before and after the host's expert compute (see the header) ----------------------------------
+
+void qdh_row_pre(const QdhRowArgs& a, void* stream) {
+    if (a.x == nullptr || a.g == nullptr || a.counters == nullptr || a.q == nullptr || a.router == nullptr || a.logits == nullptr ||
+        a.pick == nullptr || a.wpick == nullptr || a.slot == nullptr)
+        return;
+    if (a.n <= 0 || a.H <= 0 || a.Q <= 0 || a.K <= 0 || a.NE <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int n = a.n;
+    k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
+    if (a.fwd.rank == 0) {
+        launch_map(a.fwd, a.x, a.q, a.g, n, stream);
+    } else {
+        QdhMapDev u = a.fwd;
+        u.W = a.fwd.U;
+        u.dout = a.fwd.rank;
+        u.out_mean = nullptr;
+        launch_map(u, a.x, a.lr, a.g, n, stream);
+        QdhMapDev v = a.fwd;
+        v.W = a.fwd.V;
+        v.din = a.fwd.rank;
+        v.in_mean = nullptr;
+        launch_map(v, a.lr, a.q, a.g, n, stream);
+    }
+    k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
+    k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick, a.counters,
+                                                                    a.g, a.min_prob, a.skip, a.hist);
+}
+
+void qdh_row_post(const QdhRowArgs& a, void* stream) {
+    if (a.x == nullptr || a.bo == nullptr || a.routed == nullptr || a.g == nullptr || a.ye == nullptr || a.yb == nullptr || a.slot == nullptr ||
+        a.pick == nullptr || a.wpick == nullptr)
+        return;
+    if (a.n <= 0 || a.H <= 0 || a.Q <= 0 || a.K <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int n = a.n;
     if (a.bwd.rank == 0) {
         launch_map(a.bwd, a.ye, a.yb, a.g, n, stream);
     } else {

@@ -1,9 +1,9 @@
-// src/qdh/row_decode.cpp - QDH phase 2, step M5 (v2) and its v3 pool: the donor row's device state (see include/strata/qdh/row_decode.hpp).
-// Built into strata_engine (verify.cpp calls it).  The experts, router and maps are read and dequantised by QdhRow (row.cpp) on the host,
-// converted to fp16 (f16_bits.hpp) and copied to the device.  In pool mode the experts are also read between windows (pool_update).
-// No host work happens inside a window.
+// src/qdh/row_decode.cpp - QDH phase 2: the donor row's device state and, for pool rows (v3), the host compute.
+// See include/strata/qdh/row_decode.hpp for the sequence of one window.
 #include "strata/qdh/row_decode.hpp"
 
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -11,11 +11,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <utility>
 #include <vector>
 
 namespace strata::qdh {
 namespace {
+
+strata::kernels::cpu::ExpertPool* g_host_pool = nullptr;   // qdh_set_host_pool
 
 // Allocates bytes on the device and clears them.  Synchronous: this runs before a window.
 bool alloc_zero(void** dev, size_t bytes, const char* what, std::string& err) {
@@ -29,6 +33,17 @@ bool alloc_zero(void** dev, size_t bytes, const char* what, std::string& err) {
         err = std::string("qdh row: clearing ") + what + " failed";
         return false;
     }
+    return true;
+}
+
+// Pinned host memory (page-locked, so the captured copies to and from it run at the copy engine's rate), cleared.
+bool alloc_pinned(void** host, size_t bytes, const char* what, std::string& err) {
+    if (cudaHostAlloc(host, bytes > 0 ? bytes : 4, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: no pinned host memory for ") + what;
+        return false;
+    }
+    std::memset(*host, 0, bytes > 0 ? bytes : 4);
     return true;
 }
 
@@ -51,13 +66,9 @@ bool upload_half(uint16_t** dev, const std::vector<float>& v, const char* what, 
     return upload<uint16_t>(dev, h.data(), h.size(), what, err);
 }
 
-// A float vector as fp16 (host), for a copy into a slot of the device pool.
-void to_half(const std::vector<float>& v, std::vector<uint16_t>& h) {
-    h.resize(v.size());
-    for (size_t i = 0; i < v.size(); ++i) h[i] = strata::kernels::f16_from_f32(v[i]);
-}
-
 }  // namespace
+
+void qdh_set_host_pool(strata::kernels::cpu::ExpertPool* pool) { g_host_pool = pool; }
 
 DecodeRow::~DecodeRow() { release(); }
 
@@ -66,55 +77,42 @@ void DecodeRow::release() {
                     (void**) &fwd_V_, (void**) &bwd_W_, (void**) &bwd_U_, (void**) &bwd_V_, (void**) &gate_, (void**) &up_, (void**) &down_,
                     (void**) &router_w_, (void**) &slot_of_, (void**) &routed_, (void**) &zero_, (void**) &g_, (void**) &q_, (void**) &lr_,
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
-                    (void**) &counters_, (void**) &hist_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_,
-                    (void**) &dump_w_, (void**) &dump_pick_, (void**) &dump_n_};
+                    (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
+                    (void**) &dump_pick_, (void**) &dump_n_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
+        *p = nullptr;
+    }
+    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hskip_};
+    for (void** p : pinned) {
+        if (*p != nullptr) (void) cudaFreeHost(*p);
         *p = nullptr;
     }
     fwd_dev_ = kernels::QdhMapDev{};
     bwd_dev_ = kernels::QdhMapDev{};
     src_.reset();
-    slot_expert_.clear();
-    slot_of_host_.clear();
-    slot_used_.clear();
-    hist_seen_.clear();
-    hist_now_.clear();
+    tier_.reset();
+    nact_.clear();
+    tmp_.clear();
+    picks_host_ = hits_ = misses_ = skipped_host_ = 0;
     pool_ = false;
     pool_off_ = false;
-    device_bytes_ = 0;
+    device_bytes_ = host_bytes_ = 0;
     open_ = false;
 }
 
-bool DecodeRow::load_slot(int64_t slot, int64_t e, std::string& err) {
-    if (!src_ || slot < 0 || slot >= (int64_t) slot_expert_.size()) {
-        err = "qdh row: no pool slot " + std::to_string(slot);
-        return false;
-    }
-    std::vector<float> gf, uf, df;
-    if (!src_->read_expert(e, gf, uf, df, err)) return false;
-    std::vector<uint16_t> gh, uh, dh;
-    to_half(gf, gh);
-    to_half(uf, uh);
-    to_half(df, dh);
-    const size_t gsz = (size_t) (F_ * Q_), dsz = (size_t) (Q_ * F_), s = (size_t) slot;
-    if (cudaMemcpy(gate_ + s * gsz, gh.data(), gsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(up_ + s * gsz, uh.data(), gsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(down_ + s * dsz, dh.data(), dsz * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "qdh row: copying an expert into its pool slot failed";
-        return false;
-    }
-    return true;
-}
-
-bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layers, int64_t max_t, std::string& err) {
+bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layers, int64_t max_t, std::shared_ptr<DonorTier> tier, int tier_row,
+                     std::string& err) {
     release();
     if (s.host_layer >= host_n_layers) {
         err = "qdh row: host layer " + std::to_string(s.host_layer) + " is past the model's " + std::to_string(host_n_layers) + " layers";
         return false;
     }
-    auto rowp = std::make_unique<QdhRow>();   // host copies: converted and uploaded below; kept in pool mode (src_)
+    if (s.pool && (!tier || tier_row < 0)) {
+        err = "qdh row: a pool row needs the donor RAM tier";
+        return false;
+    }
+    auto rowp = std::make_shared<QdhRow>();
     if (!rowp->open(s, host_n_embd, err)) return false;
     QdhRow& row = *rowp;
     const bool pool = s.pool;
@@ -124,8 +122,7 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     const Map& fm = row.fwd();
     const Map& bm = row.bwd();
     const int64_t K = router_ ? s.donor_top_n : 1;
-    const int64_t S = pool ? std::min<int64_t>(s.pool_cache, NE) : 0;   // pool mode: the device slots
-    const int64_t C = pool ? S : (int64_t) row.candidates().size();
+    const int64_t C = pool ? 0 : (int64_t) row.candidates().size();   // v2 candidates on the device; a pool keeps none
     rmax_ = std::max<int64_t>(1, std::max(fm.rank, bm.rank));
     host_layer_ = s.host_layer;
     donor_layer_ = s.donor_layer;
@@ -139,12 +136,16 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     weight_ = s.weight;
     renorm_ = s.donor_renorm;
     min_prob_ = s.min_prob;
-    size_t bytes = 0;
+    size_t bytes = 0, pinned = 0;
     auto count = [&](size_t n, size_t elt) { bytes += n * elt; };
-    if (pool) src_ = std::move(rowp);   // the pack reader of the pool's loads (the row object is the same; `row` still refers to it)
+    if (pool) {
+        src_ = rowp;
+        tier_ = tier;
+        tier_row_ = tier_row;
+    }
+    const size_t T = (size_t) max_t;
 
-    // 1. the experts, fp16: gate and up [C][F][Q], down [C][Q][F].  Router pool: S slots, filled with experts 0..S-1 here (the first
-    //    window's picks load the rest); the slot table below maps them.
+    // 1. v2: the candidate experts, fp16 (gate and up [C][F][Q], down [C][Q][F]).  A pool has none on the device.
     if (!pool) {
         std::vector<float> gate, up, down;
         std::vector<float> gh, uh, dh;
@@ -163,34 +164,16 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
         if (!upload_half(&gate_, gh, "the donor experts (gate)", err) || !upload_half(&up_, uh, "the donor experts (up)", err) ||
             !upload_half(&down_, dh, "the donor experts (down)", err))
             return false;
+        count((size_t) (2 * C * F * Q + C * Q * F), 2);
         std::vector<float>().swap(gh);
         std::vector<float>().swap(uh);
         std::vector<float>().swap(dh);
-    } else {
-        if (!alloc_zero((void**) &gate_, (size_t) (S * F * Q) * 2, "the pool experts (gate)", err) ||
-            !alloc_zero((void**) &up_, (size_t) (S * F * Q) * 2, "the pool experts (up)", err) ||
-            !alloc_zero((void**) &down_, (size_t) (S * Q * F) * 2, "the pool experts (down)", err))
-            return false;
-        slot_expert_.assign((size_t) S, -1);
-        slot_of_host_.assign((size_t) NE, -1);
-        slot_used_.assign((size_t) S, 0);
-        for (int64_t c = 0; c < S; ++c) {
-            if (!load_slot(c, c, err)) return false;
-            slot_expert_[(size_t) c] = c;
-            slot_of_host_[(size_t) c] = (int32_t) c;
-        }
-    }
-    count((size_t) (2 * C * F * Q + C * Q * F), 2);
-
-    // 2. the slot of each donor expert (the candidate's index, or the pool's slot; -1 when not resident)
-    std::vector<int32_t> slot((size_t) NE, -1);
-    if (pool) {
-        slot = slot_of_host_;
-    } else {
+        // 2. v2: the candidate slot of each donor expert (-1 when not a candidate)
+        std::vector<int32_t> slot((size_t) NE, -1);
         for (size_t c = 0; c < row.candidates().size(); ++c) slot[(size_t) row.candidates()[c]] = (int32_t) c;
+        if (!upload<int32_t>(&slot_of_, slot.data(), slot.size(), "the candidate slots", err)) return false;
+        count((size_t) NE, 4);
     }
-    if (!upload<int32_t>(&slot_of_, slot.data(), slot.size(), "the candidate slots", err)) return false;
-    count((size_t) NE, 4);
 
     // 3. the router (router mode), fp16 [NE][Q]
     if (router_ && !upload_half(&router_w_, row.router_dense(), "the donor router", err)) return false;
@@ -224,8 +207,7 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
         !map_up(bm, &bwd_W_, &bwd_U_, &bwd_V_, &bwd_in_, &bwd_out_, bwd_dev_, "the donor -> host map"))
         return false;
 
-    // 5. the per-window scratch and the row buffers (max_t rows), the picks (fixed mode: the expert with weight 1, written once)
-    const size_t T = (size_t) max_t;
+    // 5. the per-window scratch and the row buffers (max_t rows)
     if (!alloc_zero((void**) &routed_, T * (size_t) H * 4, "the routed rows", err) ||
         !alloc_zero((void**) &zero_, T * (size_t) H * 4, "the zero shared rows", err) ||
         !alloc_zero((void**) &g_, T * 4, "the row weights", err) ||
@@ -245,14 +227,20 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     count(T * (size_t) K, 8);
     count(T + 4, 4);
     count(8, 4);
-    if (pool) {   // the pick histogram (device), the skip flags (device), the host's histograms
-        if (!alloc_zero((void**) &hist_, (size_t) NE * 4, "the pick histogram", err) || !alloc_zero((void**) &skip_, T * 4, "the skip flags", err))
-            return false;
-        count((size_t) NE, 4);
+    if (pool) {   // the skip flags (device); the pinned host buffers (not VRAM) below
+        if (!alloc_zero((void**) &skip_, T * 4, "the skip flags", err)) return false;
         count(T, 4);
-        hist_seen_.assign((size_t) NE, 0);
-        hist_now_.assign((size_t) NE, 0);
-        }
+        const size_t Ks = (size_t) K, Qs = (size_t) Q;
+        if (!alloc_pinned(reinterpret_cast<void**>(&hq_), T * Qs * 4, "the donor input q", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hye_), T * Qs * 4, "the donor expert outputs", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hpick_), T * Ks * 4, "the picks", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hw_), T * Ks * 4, "the pick weights", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hskip_), T * 4, "the skip flags (host)", err))
+            return false;
+        pinned = T * Qs * 4 * 2 + T * Ks * 4 * 2 + T * 4;
+        nact_.assign(T * strata::kernels::cpu::kNativeActBytes, 0);
+        tmp_.assign(T * Ks * Qs, 0.0f);
+    }
     if (!router_) {   // fixed mode: every row's pick is the one expert, weight 1
         std::vector<int32_t> pk(T * (size_t) K, (int32_t) s.donor_expert);
         std::vector<float> wp(T * (size_t) K, 1.0f);
@@ -280,21 +268,23 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
     dump_written_ = 0;
     if (!dump_path_.empty()) {
-        const size_t S_d = (size_t) dump_slots_;
-        if (!alloc_zero((void**) &dump_x_, S_d * (size_t) H * 4, "the dump (x)", err) ||
-            !alloc_zero((void**) &dump_r_, S_d * (size_t) H * 4, "the dump (routed)", err) ||
-            !alloc_zero((void**) &dump_y_, S_d * (size_t) H * 4, "the dump (y)", err) ||
-            !alloc_zero((void**) &dump_w_, S_d * (size_t) K * 4, "the dump (weights)", err) ||
-            !alloc_zero((void**) &dump_pick_, S_d * (size_t) K * 4, "the dump (picks)", err) ||
+        const size_t S = (size_t) dump_slots_;
+        if (!alloc_zero((void**) &dump_x_, S * (size_t) H * 4, "the dump (x)", err) ||
+            !alloc_zero((void**) &dump_r_, S * (size_t) H * 4, "the dump (routed)", err) ||
+            !alloc_zero((void**) &dump_y_, S * (size_t) H * 4, "the dump (y)", err) ||
+            !alloc_zero((void**) &dump_w_, S * (size_t) K * 4, "the dump (weights)", err) ||
+            !alloc_zero((void**) &dump_pick_, S * (size_t) K * 4, "the dump (picks)", err) ||
             !alloc_zero((void**) &dump_n_, sizeof(uint32_t), "the dump counter", err)) {
             release();
             return false;
         }
-        count(S_d * (size_t) (3 * H), 4);
-        count(S_d * (size_t) (2 * K), 4);
+        count(S * (size_t) (3 * H), 4);
+        count(S * (size_t) (2 * K), 4);
         count(1, 4);
     }
     device_bytes_ = bytes;
+    host_bytes_ = pinned;
+    picks_host_ = hits_ = misses_ = skipped_host_ = 0;
     open_ = true;
     return true;
 }
@@ -311,12 +301,12 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.gate = gate_;
     a.up = up_;
     a.down = down_;
-    a.slot_of = slot_of_;
+    a.slot_of = pool_ ? nullptr : slot_of_;   // a pool row's misses are decided on the host
     a.router = router_ ? router_w_ : nullptr;
     a.renorm = renorm_;
     a.min_prob = min_prob_;
     a.skip = skip_ != nullptr ? skip_ + tb : nullptr;
-    a.hist = hist_;
+    a.hist = nullptr;
     a.H = (int) H_;
     a.Q = (int) Q_;
     a.F = (int) F_;
@@ -356,6 +346,26 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
     return true;
 }
 
+void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, void* stream) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const size_t Q = (size_t) Q_, K = (size_t) K_, N = (size_t) n, t0 = (size_t) tb;
+    kernels::qdh_row_pre(args(x_tb, nullptr, nullptr, tb, n), stream);
+    // the device part's results to the host, in stream order (the host reads them after the doorbell wait)
+    (void) cudaMemcpyAsync(hq_ + t0 * Q, q_ + t0 * Q, N * Q * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hpick_ + t0 * K, pick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hw_ + t0 * K, wpick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hskip_ + t0, skip_ + t0, N * 4, cudaMemcpyDeviceToHost, st);
+}
+
+void DecodeRow::post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const size_t Q = (size_t) Q_, N = (size_t) n, t0 = (size_t) tb;
+    (void) cudaMemcpyAsync(ye_ + t0 * Q, hye_ + t0 * Q, N * Q * 4, cudaMemcpyHostToDevice, st);
+    kernels::qdh_row_post(args(x_tb, bo_tb, routed_tb, tb, n), stream);
+}
+
 void DecodeRow::pool_fail(const char* why) {
     std::fprintf(stderr, "strata qdh: the donor pool on layer %lld is off (%s); the decode row is off\n", (long long) host_layer_, why);
     pool_off_ = true;
@@ -363,61 +373,88 @@ void DecodeRow::pool_fail(const char* why) {
     set_weights(std::vector<float>((size_t) max_t_, 0.0f), err);   // g = 0: the row adds nothing from now on
 }
 
-void DecodeRow::pool_update(void* stream) {
-    if (!open_ || !pool_ || pool_off_) return;
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    if (cudaStreamSynchronize(cs) != cudaSuccess) {   // the last window must have ended: its picks and the slots are read and written here
-        (void) cudaGetLastError();
-        pool_fail("the stream did not finish the window");
+void DecodeRow::host_hop(int64_t tb, int n) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    strata::kernels::cpu::ExpertPool* pool = g_host_pool;
+    if (pool == nullptr) {
+        pool_fail("no host expert pool");
         return;
     }
-    if (cudaMemcpy(hist_now_.data(), hist_, hist_now_.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
-        pool_fail("reading the pick histogram failed");
-        return;
-    }
-    ++win_;
-    // the experts picked since the last update, most picks first (ties: the lower index)
-    std::vector<std::pair<uint32_t, int64_t>> picked;
-    for (int64_t e = 0; e < NE_; ++e) {
-        const uint32_t d = hist_now_[(size_t) e] - hist_seen_[(size_t) e];
-        if (d > 0) picked.push_back({d, e});
-    }
-    hist_seen_ = hist_now_;
-    std::sort(picked.begin(), picked.end(), [](const std::pair<uint32_t, int64_t>& a, const std::pair<uint32_t, int64_t>& b) {
-        if (a.first != b.first) return a.first > b.first;
-        return a.second < b.second;
-    });
-    const int64_t S = (int64_t) slot_expert_.size();
-    for (const auto& pe : picked) {   // a resident expert picked in this window keeps its slot
-        const int32_t s = slot_of_host_[(size_t) pe.second];
-        if (s >= 0) slot_used_[(size_t) s] = win_;
-    }
-    bool changed = false;
-    for (const auto& pe : picked) {
-        const int64_t e = pe.second;
-        if (slot_of_host_[(size_t) e] >= 0) continue;   // resident
-        int64_t victim = -1;   // an empty slot, else the least recently used slot that this update did not touch
-        for (int64_t s = 0; s < S && victim < 0; ++s)
-            if (slot_expert_[(size_t) s] < 0) victim = s;
-        for (int64_t s = 0; victim < 0 && s < S; ++s)
-            if (slot_used_[(size_t) s] < win_ && (victim < 0 || slot_used_[(size_t) s] < slot_used_[(size_t) victim])) victim = s;
-        if (victim < 0) break;   // every slot was picked in this window: the rest wait for a later window
-        std::string err;
-        if (!load_slot(victim, e, err)) {
-            pool_fail(err.c_str());
-            return;
+    using strata::kernels::cpu::ExpertJobMulti;
+    const size_t Q = (size_t) Q_, K = (size_t) K_, t0 = (size_t) tb;
+    const strata::kernels::cpu::NativeFmt& fmt = src_->native_format();
+    // the outputs of these rows start at zero: a skipped row or a row with no computed pick stays zero
+    std::fill(hye_ + t0 * Q, hye_ + (t0 + (size_t) n) * Q, 0.0f);
+    struct PickRef {
+        int r;
+        int k;
+        float w;
+    };
+    std::map<int64_t, std::vector<PickRef>> by_e;   // the picks of the window, by donor expert
+    for (int r = 0; r < n; ++r) {
+        const size_t t = t0 + (size_t) r;
+        if (hskip_[t] != 0) {
+            ++skipped_host_;
+            continue;
         }
-        if (slot_expert_[(size_t) victim] >= 0) slot_of_host_[(size_t) slot_expert_[(size_t) victim]] = -1;
-        slot_expert_[(size_t) victim] = e;
-        slot_of_host_[(size_t) e] = (int32_t) victim;
-        slot_used_[(size_t) victim] = win_;
-        ++loads_;
-        changed = true;
+        strata::kernels::cpu::native_quant_act(fmt, hq_ + t * Q, nact_.data() + (size_t) r * strata::kernels::cpu::kNativeActBytes);
+        for (size_t k = 0; k < K; ++k) {
+            const float w = hw_[t * K + k];
+            const int64_t e = hpick_[t * K + k];
+            if (w == 0.0f || e < 0 || e >= NE_) continue;
+            ++picks_host_;
+            by_e[e].push_back(PickRef{r, (int) k, w});
+        }
     }
-    if (changed && cudaMemcpy(slot_of_, slot_of_host_.data(), slot_of_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void) cudaGetLastError();
-        pool_fail("uploading the slot table failed");
+    // hits are computed now; a miss is not computed in this window: it is queued for the background read and its pick contributes nothing
+    struct Job {
+        std::shared_ptr<const DonorBlob> blob;
+        std::vector<PickRef> picks;
+    };
+    std::vector<Job> jobs;
+    for (auto& kv : by_e) {
+        auto blob = tier_->get(tier_row_, kv.first);
+        if (!blob) {
+            misses_ += kv.second.size();
+            tier_->request(tier_row_, kv.first, src_);
+            continue;
+        }
+        hits_ += kv.second.size();
+        jobs.push_back(Job{blob, kv.second});
+    }
+    // the CPU compute: each job's picks in chunks of at most MAXT tokens (one read of the blob per chunk), run in batches of the pool's cap
+    std::vector<ExpertJobMulti> ej;
+    std::vector<std::pair<size_t, size_t>> chunk_range;   // (job, first pick) per ej
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        const auto& pk = jobs[ji].picks;
+        for (size_t from = 0; from < pk.size(); from += strata::kernels::cpu::MAXT) {
+            const size_t cnt = std::min<size_t>(strata::kernels::cpu::MAXT, pk.size() - from);
+            ExpertJobMulti j;
+            j.blob = jobs[ji].blob->data;
+            j.nt = (int) cnt;
+            for (size_t i = 0; i < cnt; ++i) {
+                const PickRef& p = pk[from + i];
+                j.nact[i] = nact_.data() + (size_t) p.r * strata::kernels::cpu::kNativeActBytes;
+                j.out[i] = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+            }
+            ej.push_back(j);
+            chunk_range.push_back({ji, from});
+        }
+    }
+    const size_t cap = (size_t) strata::kernels::cpu::ExpertPool::kMaxSplitMulti;   // a copy: the class constant is not defined out of line
+    for (size_t i0 = 0; i0 < ej.size(); i0 += cap) {
+        const int cnt = (int) std::min<size_t>(cap, ej.size() - i0);
+        pool->run_split_multi_native(fmt, ej.data() + i0, cnt);
+    }
+    // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
+    for (size_t c = 0; c < ej.size(); ++c) {
+        const auto& pk = jobs[chunk_range[c].first].picks;
+        for (size_t i = 0; i < (size_t) ej[c].nt; ++i) {
+            const PickRef& p = pk[chunk_range[c].second + i];
+            const float* o = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+            float* y = hye_ + (t0 + (size_t) p.r) * Q;
+            for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
+        }
     }
 }
 
@@ -473,15 +510,16 @@ std::string DecodeRow::report() {
                       (long long) host_layer_, (double) weight_, applied, seen);
     std::string out = buf;
     if (!pool_) return out;
-    // pool: the cumulative counters since open(): picks, hits (picks that were resident), misses (weight 0), rows skipped by min_prob
-    const uint32_t cum_picks = c[2], cum_missed = c[3], cum_skipped = c[4];
-    const uint32_t cum_hits = cum_picks >= cum_missed ? cum_picks - cum_missed : 0;
-    char pb[256];
+    // pool: the cumulative host counters and the tier's (since open)
+    const DonorTier::RowStats ts = tier_->stats(tier_row_);
+    char pb[400];
     std::snprintf(pb, sizeof pb,
-                  "strata qdh pool: layer %lld (donor %lld) since open: picks %u, hits %u, misses %u, rows skipped %u (min_prob %.3f); "
-                  "loads %llu, slots %zu\n",
-                  (long long) host_layer_, (long long) donor_layer_, cum_picks, cum_hits, cum_missed, cum_skipped, (double) min_prob_,
-                  (unsigned long long) loads_, slot_expert_.size());
+                  "strata qdh pool: layer %lld (donor %lld) since open: picks %llu, RAM hits %llu, misses %llu, rows skipped %llu (min_prob %.3f); "
+                  "SSD reads %llu, bytes read %.1f MiB, read failures %llu, dropped %llu; RAM tier %.1f of %.1f MiB\n",
+                  (long long) host_layer_, (long long) donor_layer_, (unsigned long long) picks_host_, (unsigned long long) hits_,
+                  (unsigned long long) misses_, (unsigned long long) skipped_host_, (double) min_prob_, (unsigned long long) ts.ssd_reads,
+                  (double) ts.bytes_read / 1048576.0, (unsigned long long) ts.read_fails, (unsigned long long) ts.dropped,
+                  (double) tier_->resident_bytes() / 1048576.0, (double) tier_->budget_bytes() / 1048576.0);
     out += pb;
     return out;
 }

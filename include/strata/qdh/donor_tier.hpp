@@ -1,0 +1,89 @@
+// include/strata/qdh/donor_tier.hpp - QDH phase 2, donor pool (v3): the host RAM tier of the donor experts.
+//
+// The tier holds RAW NATIVE BLOBS of donor experts as the donor pack stores them (gate | up | down, quantised, the layout
+// native_expert_forward reads), keyed by (pool row, expert), under one byte budget (pool_ram_mib), least recently used out
+// first.  A pool row's pick is computed on the CPU only when its blob is here (get); a miss is queued for a read from the pack
+// (request), which one reader thread does in the background and inserts when it has the bytes.  Blobs are shared pointers, so an
+// eviction never frees a blob that a compute still reads.
+//
+// Thread safety: get / request / stats may be called from the host thread while the reader thread runs; all shared state is
+// under one mutex.  The reader calls QdhRow::read_blob, which only reads files (QdhRow is read-only after open).
+#pragma once
+
+#include <cstdint>
+#include <condition_variable>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <deque>
+#include <vector>
+
+namespace strata::qdh {
+
+class QdhRow;
+
+/// One expert's raw blob: `data` points 64-byte aligned into `raw`; `bytes` long.
+struct DonorBlob {
+    std::vector<uint8_t> raw;
+    uint8_t* data = nullptr;
+    size_t bytes = 0;
+};
+
+class DonorTier {
+public:
+    /// The budget in bytes (0: nothing is kept; every get misses).  Starts the reader thread.
+    DonorTier(uint64_t budget_bytes, int n_rows);
+    /// Stops the reader thread (pending reads are dropped) and joins it.
+    ~DonorTier();
+    DonorTier(const DonorTier&) = delete;
+    DonorTier& operator=(const DonorTier&) = delete;
+
+    /// The blob of (row, expert) when resident (and marks it most recently used), else null.  Counts a hit or a miss for the row.
+    std::shared_ptr<const DonorBlob> get(int row, int64_t expert);
+    /// Queues a read of (row, expert) from `src` unless it is resident or already queued.  Never blocks on the disk.
+    void request(int row, int64_t expert, std::shared_ptr<const QdhRow> src);
+
+    struct RowStats {
+        uint64_t hits = 0, misses = 0;     ///< get() calls of this row
+        uint64_t ssd_reads = 0;            ///< blobs read from the pack by the reader for this row
+        uint64_t bytes_read = 0;           ///< bytes read for this row
+        uint64_t read_fails = 0;           ///< reads that failed (the pick stays a miss)
+        uint64_t dropped = 0;              ///< blobs read but not kept (larger than the budget)
+    };
+    RowStats stats(int row) const;
+    uint64_t resident_bytes() const;
+    uint64_t budget_bytes() const { return budget_; }
+    /// The number of blobs resident now.
+    size_t resident_count() const;
+
+private:
+    struct Task {
+        uint64_t key;
+        int row;
+        int64_t expert;
+        std::shared_ptr<const QdhRow> src;
+    };
+    struct Entry {
+        uint64_t key;
+        std::shared_ptr<const DonorBlob> blob;
+    };
+    static uint64_t key_of(int row, int64_t expert) { return ((uint64_t) (uint32_t) row << 32) | (uint64_t) (uint32_t) expert; }
+    void reader();
+    void insert_locked(uint64_t key, std::shared_ptr<const DonorBlob> blob);
+
+    const uint64_t budget_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::list<Entry> lru_;                                              // front: most recently used
+    std::map<uint64_t, std::list<Entry>::iterator> index_;
+    std::map<uint64_t, bool> inflight_;                                 // queued or being read
+    std::deque<Task> queue_;
+    std::vector<RowStats> stats_;
+    uint64_t used_ = 0;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+}  // namespace strata::qdh

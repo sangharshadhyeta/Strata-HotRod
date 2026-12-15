@@ -42,9 +42,10 @@ struct RowSpec {
     int donor_renorm = 0;           ///< router mode: 1 = the picks' weights are renormalised (the engine's router rule); 0 = softmax weights.
                                     ///< pool mode: 0 = softmax weights (`scale router`), 2 = unit weights (no scale)
     /// pool mode (spec v3 `pick router`): the donor layer's WHOLE expert pool, picked per token by the donor router (donor_top_n = topk
-    /// picks, the candidate set is every expert, held on the device in pool_cache slots and refreshed between windows, see DecodeRow).
+    /// picks, the candidate set is every expert).  The picked experts are computed on the HOST from a RAM tier of their raw native blobs
+    /// (DonorTier, budget pool_ram_mib); a pick not in the tier is a miss (weight 0) and is read from the pack in the background.
     bool pool = false;
-    int64_t pool_cache = 64;        ///< pool mode: device slots (experts of the layer resident at once), 1..donor experts
+    int64_t pool_ram_mib = 512;     ///< pool mode: the RAM tier's budget in MiB (shared by the pool rows of the spec; the largest value)
     float min_prob = 0.0f;          ///< pool mode: a token whose top pick has p < min_prob is skipped (0: never)
     std::vector<int64_t> donor_experts;   ///< router mode: the candidate set of the donor layer (explicit list), or
     int64_t donor_resident = 0;     ///< router mode: the first M experts of this layer in donor_profile (STRP rank order), instead
@@ -138,9 +139,11 @@ public:
     bool dense_expert(size_t c, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down) const;
     /// Router mode: the donor router [NE][Q] (fp32, from ggml's to_float).
     const std::vector<float>& router_dense() const { return router_f_; }
-    /// Pool mode: reads expert e of the donor layer from the pack (its three slices, on demand) and dequantises it: gate and up [F][Q],
-    /// down [Q][F] (fp32).  Reads nothing else.  False with err on a read or a dequantiser failure.
-    bool read_expert(int64_t e, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down, std::string& err) const;
+    /// Pool mode: reads expert e's RAW native blob (its gate, up and down slices, as the pack stores them; native_format().bytes bytes)
+    /// into dst.  Reads only those three slices.  Thread-safe (reads files only).  False with err on a read failure.
+    bool read_blob(int64_t e, uint8_t* dst, std::string& err) const;
+    /// The native expert format of the donor layer (blob size, the per-role offsets; the CPU kernels take it).
+    const strata::kernels::cpu::NativeFmt& native_format() const { return fmt_; }
 
     /// After compute() / apply_corrected(): the unweighted y of the last call (host_n_embd floats), the picks it used and their weights
     /// (fixed mode: the one expert with weight 1; router mode: the top-n picks, weight 0 for a miss).
@@ -166,7 +169,7 @@ private:
     std::vector<int64_t> cand_;    ///< the candidate experts; blob c (c-th candidate) is at blob_ + c * fmt_.bytes
     std::vector<uint8_t> raw_;     ///< the candidate blobs, with slack for the 64-byte alignment below
     uint8_t* blob_ = nullptr;      ///< raw_ aligned to 64 bytes: each blob [gate | up | down] contiguous, fmt_.bytes long
-    // pool mode (read_expert): the shard file, the GGUF offset of expert 0, the bytes per expert and the blob position of each role
+    // pool mode (read_blob): the shard file, the GGUF offset of expert 0, the bytes per expert and the blob position of each role
     std::string pack_shard_[3];
     uint64_t pack_off_[3] = {0, 0, 0};
     uint64_t role_bytes_[3] = {0, 0, 0};

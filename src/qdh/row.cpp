@@ -224,20 +224,20 @@ bool read_at(const std::string& path, uint64_t at, uint8_t* dst, size_t n, std::
 
 namespace {
 
-// The keys a spec may hold: the v2 keys, and the v3 pool keys (pick, topk, scale, min_prob, pool_cache).
+// The keys a spec may hold: the v2 keys, and the v3 pool keys (pick, topk, scale, min_prob, pool_ram_mib).
 bool known_key(const std::string& key) {
     static const char* const kKeys[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean",
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_cache"};
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib"};
     for (const char* k : kKeys)
         if (key == k) return true;
     return false;
 }
 
 // One row's keys (kv, read and checked for unknown and repeated keys) into s.  The v2 rules and messages are unchanged; `pick router`
-// (pool mode) takes topk / scale / min_prob / pool_cache instead of the v2 router keys.
+// (pool mode) takes topk / scale / min_prob / pool_ram_mib instead of the v2 router keys.
 bool parse_row(const std::map<std::string, std::string>& kv, const std::string& dir, RowSpec& s, std::string& err) {
     static const char* const kRequired[] = {"host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean",
                                             "bwd_in_mean", "bwd_out_mean"};
@@ -252,7 +252,7 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
         return false;
     }
     const bool pool = kv.count("pick") != 0 && kv.at("pick") == "router";
-    static const char* const kPoolKeys[] = {"topk", "scale", "min_prob", "pool_cache"};
+    static const char* const kPoolKeys[] = {"topk", "scale", "min_prob", "pool_ram_mib"};
     static const char* const kV2RouterKeys[] = {"donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                                 "donor_profile"};
     if (pool) {
@@ -310,7 +310,7 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
         err = "qdh row: dump_rows must be at least 1";
         return false;
     }
-    if (pool) {   // v3 pool keys: topk is the picks (donor_top_n in the engine), pool_cache the device slots, scale the weights
+    if (pool) {   // v3 pool keys: topk is the picks (donor_top_n in the engine), pool_ram_mib the RAM tier, scale the weights
         r.pool = true;
         r.donor_top_n = 1;
         if (!as_int("topk", r.donor_top_n)) return false;
@@ -318,9 +318,9 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
             err = "qdh row: topk must be at least 1";
             return false;
         }
-        if (!as_int("pool_cache", r.pool_cache)) return false;
-        if (r.pool_cache < 1) {
-            err = "qdh row: pool_cache must be at least 1";
+        if (!as_int("pool_ram_mib", r.pool_ram_mib)) return false;
+        if (r.pool_ram_mib < 1) {
+            err = "qdh row: pool_ram_mib must be at least 1";
             return false;
         }
         if (kv.count("min_prob") != 0 && (!parse_float(kv.at("min_prob"), r.min_prob) || r.min_prob < 0.0f || r.min_prob > 1.0f)) {
@@ -612,7 +612,7 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         return false;
     }
 
-    // the pack's slices of this layer, kept for read_expert() (pool mode reads its experts on demand): the shard, the offset of expert 0,
+    // the pack's slices of this layer, kept for read_blob() (pool mode reads its experts on demand): the shard, the offset of expert 0,
     // the bytes per expert of each role and the role's place in the blob [gate | up | down]
     for (int r = 0; r < 3; ++r) {
         pack_shard_[r] = resolve(dir, L.shard[r]);
@@ -626,7 +626,7 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
 
     // 4. the candidate experts: fixed mode: donor_expert; router mode: donor_experts, or the first donor_resident of the profile for this
     //    layer (STRP rank order).  Each blob [gate | up | down] is read from the pack's three slices; nothing else is read.  Pool mode
-    //    reads no candidate here: read_expert() reads the experts the router picks, on demand.
+    //    reads no candidate here: read_blob() reads the experts the router picks, on demand.
     router_ = s.donor_top_n > 0;
     cand_.clear();
     if (!router_) {
@@ -788,21 +788,14 @@ bool QdhRow::dense_expert(size_t c, std::vector<float>& gate, std::vector<float>
     return dequant_blob(fmt_, blob_ + c * fmt_.bytes, Q_, F_, gate, up, down);
 }
 
-bool QdhRow::read_expert(int64_t e, std::vector<float>& gate, std::vector<float>& up, std::vector<float>& down, std::string& err) const {
-    if (!spec_.pool || e < 0 || e >= NE_) {
-        err = "qdh row: read_expert needs a pool row and an expert of the donor layer";
+bool QdhRow::read_blob(int64_t e, uint8_t* dst, std::string& err) const {
+    if (!spec_.pool || e < 0 || e >= NE_ || dst == nullptr) {
+        err = "qdh row: read_blob needs a pool row, an expert of the donor layer and a buffer";
         return false;
     }
-    std::vector<uint8_t> raw((size_t) fmt_.bytes + 64, 0);   // 64-byte aligned like blob_
-    const uintptr_t p = reinterpret_cast<uintptr_t>(raw.data());
-    uint8_t* b = raw.data() + ((64 - (p & 63)) & 63);
     for (int r = 0; r < 3; ++r) {
         const uint64_t at = pack_off_[r] + (uint64_t) e * role_bytes_[r];
-        if (!read_at(pack_shard_[r], at, b + role_dst_[r], (size_t) role_bytes_[r], err)) return false;
-    }
-    if (!dequant_blob(fmt_, b, Q_, F_, gate, up, down)) {
-        err = "qdh row: an expert has no ggml dequantiser";
-        return false;
+        if (!read_at(pack_shard_[r], at, dst + role_dst_[r], (size_t) role_bytes_[r], err)) return false;
     }
     return true;
 }
