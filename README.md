@@ -62,8 +62,8 @@ Nothing leaves your PC.</p>
 <table width="100%">
 <tr>
 <td align="center" width="33%"><h2>🚀 140+</h2>tokens/s for <a href="#qwen4-35b-a3b"><b>Qwen4-35B-A3B</b></a> with MTP drafts (13 Dec, 262K context; 110-138 over whole answers)</td>
-<td align="center" width="33%"><h2>⚡ 1.5-1.9x</h2>the upstream Strata Qwen4 path on the same PC (104-131 tokens/s per request against about 68-70)</td>
-<td align="center" width="33%"><h2>🧩 50-95</h2>tokens/s on a simulated 16 GB RAM / 8 GB VRAM PC, tiered, with stand-ins</td>
+<td align="center" width="33%"><h2>⚡ 1.5-1.9x</h2>the upstream Strata Qwen4-35B-A3B path on the same PC (104-131 tokens/s per request against about 68-70)</td>
+<td align="center" width="33%"><h2>🧩 50-95</h2>tokens/s for <b>Qwen4-35B-A3B</b> on a simulated 16 GB RAM / 8 GB VRAM PC, tiered, with stand-ins</td>
 </tr>
 </table>
 
@@ -71,7 +71,7 @@ Nothing leaves your PC.</p>
 <tr>
 <td align="center" width="33%"><h2>🧊 78 - 111 GB</h2>of model on a <b>30 GB</b> PC (IQ3_S and UD-Q4_K_XL), Qwen3.8-Flash-Next</td>
 <td align="center" width="33%"><h2>🔥 50-70 / 15-25</h2>tokens/s on one RTX 3060, Qwen3.8-Flash-Next: IQ3_S (131K context, short answers) / UD-Q4_K_XL</td>
-<td align="center" width="33%"><h2>⚡ 0.4 s</h2>to pick up a 45K-token conversation (next turn, from the saved state)</td>
+<td align="center" width="33%"><h2>⚡ 0.4 s</h2>to pick up a 45K-token conversation, Qwen3.8-Flash-Next (next turn, from the saved state)</td>
 </tr>
 </table>
 
