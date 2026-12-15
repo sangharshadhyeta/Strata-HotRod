@@ -2,7 +2,10 @@
 # Helper for tools/qdh/gate/harm_gate.sh (new file, 15 Dec).  Run as `python3 -I harm_req.py <subcommand> ...`.
 #   build-c OUT --sources FILE... --chars N      the fixed greedy conversation C (a chat request JSON, streamed)
 #   next C_OUT QUESTION_FILE OUT                  the follow-up F: C's messages + C's reply + the question (greedy)
-#   send --key-file K REQ OUT [--not-before E]    one streamed chat request on localhost:8095; OUT gets the timings and text
+#   send --key-file K --req REQ --out OUT [--not-before E]
+#                                                 one streamed chat request to $HARM_URL (default http://127.0.0.1:8095);
+#                                                 OUT gets the timings and text; exit 1 when the request failed
+#                                                 (the record is still written)
 #   field FILE KEY                                one field of a JSON file (printed)
 #   sleep-until BASE SECONDS                      sleeps until BASE + SECONDS (epoch)
 #   wait-pass LOG FROM TIMEOUT WANT               polls the engine log for a "harm pass:" line after line FROM
@@ -20,10 +23,21 @@ import urllib.request
 PASS_RE = re.compile(r"strata serve: harm pass: positions (\d+), flips (\d+), ([\d.]+) ms, abandoned (yes|no), "
                      r"snapshot (\d+) bytes, K/V (\d+) -> (\d+) tokens")
 PROMPT_RE = re.compile(r"strata serve: prompt (\d+) tokens = (\d+) reused \+")
-URL = "http://localhost:8095/v1/chat/completions"
+DEFAULT_BASE = "http://127.0.0.1:8095"
 C_PROMPT_HEAD = ("Below are design notes from a project. Read them, then answer the question at the end.\n\n<notes>\n")
 C_PROMPT_TAIL = ("\n</notes>\n\nIn about 200 words, summarise the main argument of the notes, then name the three riskiest "
                  "assumptions in it.")
+
+
+def need(args, n, usage):
+    """Exits with the usage line unless exactly n positional arguments were given (flags are parsed by the caller)."""
+    if len(args) != n:
+        raise SystemExit("usage: harm_req.py %s  (got %d arguments: %r)" % (usage, len(args), args))
+
+
+def server_url():
+    base = os.environ.get("HARM_URL") or DEFAULT_BASE
+    return base.rstrip("/") + "/v1/chat/completions"
 
 
 def write_json(path, obj):
@@ -65,6 +79,7 @@ def cmd_build_c(args):
 
 
 def cmd_next(args):
+    need(args, 3, "next C_OUT QUESTION_FILE OUT")
     c_out, q_file, out = args
     c = read_json(c_out)
     reply = c.get("text") or ""
@@ -118,22 +133,41 @@ def parse_sse(lines, rec, clock=time.time):
     return rec
 
 
+SEND_USAGE = "send --key-file K --req REQ --out OUT [--not-before E]"
+
+
+def parse_send_args(args):
+    """The flags harm_gate.sh passes to send: --key-file, --req, --out (required), --not-before (optional)."""
+    opts = {}
+    i = 0
+    while i < len(args):
+        if args[i] in ("--key-file", "--req", "--out", "--not-before") and i + 1 < len(args):
+            if args[i] in opts:
+                raise SystemExit("send: %s given twice" % args[i])
+            opts[args[i]] = args[i + 1]
+            i += 2
+        else:
+            raise SystemExit("usage: harm_req.py %s  (unexpected argument %r)" % (SEND_USAGE, args[i]))
+    missing = [k for k in ("--key-file", "--req", "--out") if k not in opts]
+    if missing:
+        raise SystemExit("usage: harm_req.py %s  (missing %s)" % (SEND_USAGE, ", ".join(missing)))
+    return opts
+
+
 def cmd_send(args):
-    key_file = args[args.index("--key-file") + 1]
-    req_path, out = args[args.index("--key-file") + 2], args[args.index("--key-file") + 3]
-    not_before = None
-    if "--not-before" in args:
-        not_before = float(args[args.index("--not-before") + 1])
+    opts = parse_send_args(args)
+    key_file, req_path, out = opts["--key-file"], opts["--req"], opts["--out"]
+    not_before = float(opts["--not-before"]) if "--not-before" in opts else None
     with open(key_file, encoding="utf-8") as f:
         key = json.load(f)["api_key"]
     with open(req_path, "rb") as f:
         body = f.read()
-    rec = {"req_path": req_path}
+    rec = {"req_path": req_path, "url": server_url()}
     if not_before is not None and time.time() < not_before:
         time.sleep(not_before - time.time())
     rec["t_send"] = time.time()
-    req = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json",
-                                                          "Authorization": "Bearer " + key})
+    req = urllib.request.Request(server_url(), data=body, headers={"Content-Type": "application/json",
+                                                                   "Authorization": "Bearer " + key})
     try:
         with urllib.request.urlopen(req, timeout=1800) as resp:
             rec["http_status"] = resp.status
@@ -148,20 +182,24 @@ def cmd_send(args):
     print("sent %s: ttft %s s, %d chars, error %s" % (
         req_path, "%.3f" % rec["ttft_content_s"] if "ttft_content_s" in rec else "-",
         len(rec.get("text", "")), rec.get("error", "no")))
+    return 1 if "error" in rec else 0
 
 
 def cmd_field(args):
+    need(args, 2, "field FILE KEY")
     v = read_json(args[0]).get(args[1])
     print("" if v is None else v)
 
 
 def cmd_sleep_until(args):
+    need(args, 2, "sleep-until BASE SECONDS")
     target = float(args[0]) + float(args[1])
     if time.time() < target:
         time.sleep(target - time.time())
 
 
 def cmd_wait_pass(args):
+    need(args, 4, "wait-pass LOG FROM TIMEOUT WANT")
     log, frm, timeout, want = args[0], int(args[1]), float(args[2]), args[3]
     end = time.time() + timeout
     while True:
@@ -218,6 +256,7 @@ def arm_record(d):
 
 
 def cmd_summary(args):
+    need(args, 1, "summary OUTDIR")
     out = args[0]
     ans = os.path.join(out, "answers")
     os.makedirs(ans, exist_ok=True)
