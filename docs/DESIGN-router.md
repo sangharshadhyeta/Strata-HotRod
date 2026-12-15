@@ -604,3 +604,10 @@ Open: the stand-in rules were tuned for a candidate set of resident host experts
 - **Same budget.** The donor candidate competes under the same learned stand-in error budget (the sub-fit rule), so a donor expert wins a slot only when its error is lower than the host candidates' and inside the budget.
 - **Measure.** The offline test of 14.1 uses only the events the stand-in rule allows (ranks 3-7, weight below the limit), because those are the only places a donor stand-in could act. Rows outside that domain are not part of the comparison.
 - **Note:** the additive donor row uses weight 0.1 at a fixed layer; it is a different mechanism (it adds to an exact result) and is not under this rule.
+
+### 14.2 The goal in one line, and the gate that follows from it (user, 15 Dec)
+
+**Retain the speed while bringing in the donor's intelligence.** Both halves are measured, and a setting that wins one half by losing the other does not pass:
+- **Speed retained:** decode speed of the host with the donor pool on, against the host alone on the same prompts and the same build: the 10-question discovery panel (host alone 112-119 tok/s) and the prose test (about 75 tok/s). Reference point today: the fixed layer-0 row costs about 8% (114 against 124 tok/s on the hard questions). Proposed bar for the pool: no more than 5% below the host alone on both, counted with the donor's CPU work and SSD reads included; the bar is the user's to set.
+- **Intelligence gained:** more right answers than the host alone on the questions the host misses (d089, and the five hard ones d081, d082, d083, d091, d133 that do not finish within 12,000 tokens in any arm today), with no new wrong answer on the 80 discovery questions (a wrong exact answer disqualifies a setting whatever its speed). And, offline, a lower loss on held-out text (the donor value test, 13).
+- **Both are reported side by side** for each arm: off, fixed row, pool, so a trade-off is visible and not hidden in a mean.
