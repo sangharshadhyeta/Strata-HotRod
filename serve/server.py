@@ -3827,14 +3827,24 @@ def slot_save_dir(value, base: str | None = None) -> str:
         raise ValueError(f"slot_save_path {path} is not a directory")
     return path
 
-# STRATA_HARM_IDLE (qdh harm-idle, round 3): seconds a server must be idle before a harm pass; the pass itself is run by Service.
-HARM_IDLE_WAIT = float(os.environ.get("STRATA_HARM_IDLE_WAIT") or 5.0)
+def harm_idle_on(value: str | None) -> bool:
+    """STRATA_HARM_IDLE=1 (or any value but 0 or empty) arms the idle harm pass.  `value` is the variable's value as the engine
+    sees it (None or "" = unset).  Read once per Service."""
+    return (value or "") not in ("", "0")
 
 
-def harm_idle_on() -> bool:
-    """STRATA_HARM_IDLE=1 (or any value but 0 or empty) arms the idle harm pass.  Read once per Service."""
-    v = os.environ.get("STRATA_HARM_IDLE") or ""
-    return v not in ("", "0")
+def harm_idle_wait(value: str | None) -> float:
+    """STRATA_HARM_IDLE_WAIT: seconds a server must be idle before a harm pass (default 5); `value` as in harm_idle_on."""
+    return float(value or 5.0)
+
+
+def service_env_value(cfg_env: dict | None, name: str) -> str | None:
+    """The value of `name` the engine will see: the config's "env" block first (child_env applies it to the engine child; a blank
+    or null value there unsets the variable, even when the server's own environment has it), else the server's os.environ."""
+    if cfg_env and name in cfg_env:
+        v = cfg_env[name]
+        return None if v is None or str(v) == "" else str(v)
+    return os.environ.get(name)
 
 
 def harm_pass_due(now: float, last_active: float, wait: float, held, done) -> bool:
@@ -3863,7 +3873,7 @@ def harm_greedy(sampling: dict) -> bool:
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False):
+                 fit_max_tokens: bool = False, cfg_env: dict | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
@@ -3886,7 +3896,9 @@ class Service:
         self.warm_lock = threading.Lock()
         # STRATA_HARM_IDLE (qdh harm-idle, round 3): after a conversation has been idle, its tokens are sent once more as a
         # harm pass (an internal warm-style request with harm=1).  harm_done: the conversation tokens already passed.
-        self.harm_idle = harm_idle_on()
+        # The switches come from the config's "env" block first (the engine child gets it, not this process), then os.environ.
+        self.harm_idle = harm_idle_on(service_env_value(cfg_env, "STRATA_HARM_IDLE"))
+        self.harm_idle_wait = harm_idle_wait(service_env_value(cfg_env, "STRATA_HARM_IDLE_WAIT"))
         self.harm_done = None
         self.harm_last_active = time.monotonic()
         if self.harm_idle:
@@ -4607,7 +4619,7 @@ class Service:
                 hh = getattr(self.pcache, "held_harm", None) if self.pcache is not None else None
                 if not held or hh is None or hh[0] != len(held):
                     continue
-                if not harm_pass_due(now, self.harm_last_active, HARM_IDLE_WAIT, held, self.harm_done):
+                if not harm_pass_due(now, self.harm_last_active, self.harm_idle_wait, held, self.harm_done):
                     continue
                 ids = list(held)
                 cancel = threading.Event()
@@ -8344,7 +8356,8 @@ def main() -> int:
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
+                  cfg_env=cfg.get("env") or {})
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
     svc.answer_room = cfg.get("answer_room") is not False

@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.prompt_cache import PromptCache  # noqa: E402
 from serve.server import (CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service,
+                          PP_DONE_TAIL, Service, harm_idle_on, harm_idle_wait, service_env_value,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_cache_fingerprint,
                           prompt_progress,
                           prompt_tokens_seen,
@@ -6373,3 +6373,50 @@ class PromptCacheSwitch(unittest.TestCase):
             self.assertIn("fresh", pc.entries)
             self.assertEqual(len(pc.entries), 2)
             self.assertIn("prompt cache: dropped 1 entries unused for over 1 h", buf.getvalue())
+
+
+class HarmIdleSwitch(unittest.TestCase):
+    """STRATA_HARM_IDLE / STRATA_HARM_IDLE_WAIT: the Service decides from the config's "env" block (what the engine child sees),
+    then from the server's own os.environ."""
+
+    def make(self, cfg_env, environ):
+        tok = ByteTokenizer()
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch("serve.server.threading.Thread"):
+            return Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                           cfg_env=cfg_env)
+
+    def test_config_env_arms_with_empty_environ(self):
+        self.assertTrue(self.make({"STRATA_HARM_IDLE": "1"}, {}).harm_idle)
+
+    def test_blank_or_zero_config_env_does_not_arm(self):
+        self.assertFalse(self.make({"STRATA_HARM_IDLE": ""}, {}).harm_idle)
+        self.assertFalse(self.make({"STRATA_HARM_IDLE": "0"}, {}).harm_idle)
+        self.assertFalse(self.make({"STRATA_HARM_IDLE": None}, {}).harm_idle)
+
+    def test_blank_config_env_unsets_an_inherited_value(self):
+        # child_env pops a blank key from the engine's environment, so the server's value must not arm it either
+        self.assertFalse(self.make({"STRATA_HARM_IDLE": ""}, {"STRATA_HARM_IDLE": "1"}).harm_idle)
+
+    def test_falls_back_to_environ_when_config_is_silent(self):
+        self.assertTrue(self.make({}, {"STRATA_HARM_IDLE": "1"}).harm_idle)
+        self.assertTrue(self.make(None, {"STRATA_HARM_IDLE": "1"}).harm_idle)
+        self.assertFalse(self.make(None, {}).harm_idle)
+
+    def test_wait_from_config_then_default(self):
+        self.assertEqual(self.make({"STRATA_HARM_IDLE_WAIT": "2.5"}, {}).harm_idle_wait, 2.5)
+        self.assertEqual(self.make({}, {"STRATA_HARM_IDLE_WAIT": "7"}).harm_idle_wait, 7.0)
+        self.assertEqual(self.make({"STRATA_HARM_IDLE_WAIT": ""}, {}).harm_idle_wait, 5.0)
+
+    def test_pure_helpers(self):
+        self.assertFalse(harm_idle_on(None))
+        self.assertFalse(harm_idle_on(""))
+        self.assertFalse(harm_idle_on("0"))
+        self.assertTrue(harm_idle_on("1"))
+        self.assertEqual(harm_idle_wait(None), 5.0)
+        self.assertEqual(harm_idle_wait("3"), 3.0)
+        self.assertIsNone(service_env_value({"X": ""}, "X"))
+        self.assertEqual(service_env_value({"X": 1}, "X"), "1")
+        with mock.patch.dict(os.environ, {"X": "from-env"}, clear=True):
+            self.assertEqual(service_env_value({}, "X"), "from-env")
+            self.assertEqual(service_env_value({"X": "cfg"}, "X"), "cfg")
+
