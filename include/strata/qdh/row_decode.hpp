@@ -98,7 +98,7 @@ public:
     /// Demand gate: whether this row has one (a `gate` key), and its state.  gate_window: one window has ended with signal sig (NaN: not
     /// observed) and `rows` rows; a changed state rewrites g (between windows only).  Nothing happens to an ungated or a failed row.
     bool gated() const { return gated_; }
-    bool gate_on() const { return !gated_ || gate_.on(); }
+    bool gate_on() const { return !gated_ || demand_gate_.on(); }
     void gate_window(double sig, int64_t rows);
 
     /// With the dump on: writes the dump slots taken so far to <path>.decode when there are new ones.  Called between windows.
@@ -113,7 +113,7 @@ private:
     bool pool_ = false;
     bool pool_off_ = false;               ///< the pool failed at a window: the row is off
     bool gated_ = false;                  ///< the row has a demand gate (spec key `gate`)
-    DemandGate gate_;                     ///< its state machine (demand_gate.hpp); the state is mirrored in g
+    DemandGate demand_gate_;                     ///< its state machine (demand_gate.hpp); the state is mirrored in g
     int64_t host_layer_ = -1, donor_layer_ = -1, H_ = 0, Q_ = 0, F_ = 0, NE_ = 0, K_ = 0, C_ = 0, max_t_ = 0, rmax_ = 0;
     float weight_ = 0.0f;
     size_t device_bytes_ = 0, host_bytes_ = 0;
