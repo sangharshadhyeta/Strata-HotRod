@@ -82,7 +82,11 @@ state between). Nothing restored.
   layers committed from the module's copy (40.0 MiB on 1 devices; bytes identical to the model's)". Not merged (it is the
   scaffold for the trained router; merge with the first trained module or when the owner says).
 
-## Look-ahead learner loss fix (owner, 14 Dec: "fix the learner's loss in other branches too")
+## Look-ahead learner loss fix - CLOSED 15 Dec: held by the owner ("nothing"), code unchanged in every branch
+(branches rt-lafix-q4, rt-lafix-ctl, la-loss-fix-living, rt-lafix-main, rt-lafix-ds kept as they are: not merged, not
+pushed, not deleted, ports not tested). Record below.
+
+(original item: owner, 14 Dec: "fix the learner's loss in other branches too")
 - **Defect** (native_router.cu la_b_grad_k): with STRATA_LA_EXACT_W = w != 1 the rank weight multiplied each top-32
   element's centred residual while the centring means stayed unweighted. The stated loss L = (1/32) sum_top w_e (d_e -
   dbar_w)^2 + hinge (d = p - label, dbar_w = sum w d / sum w) has gradient (2/32) w_e (d_e - dbar_w); the kernel used the
