@@ -306,6 +306,24 @@ MODELS = {
                      "license": "NVIDIA Open Model License (Licensed by NVIDIA Corporation under the NVIDIA Open Model "
                                 "License) with Qwen3.8-Flash-Next's Qwen Community License 1.0: "
                                 "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4"},
+    # Qwen4-35B-A3B's GSQ-RCO builds (family "qwen4"): 40 layers, 256 experts, top-8.  Each size is shard 1 (the layers)
+    # and the n-gram table as shard 2 (its Q8_0 table, 21.76 GB; the BF16 table is 40.96 GB), saved under the shard's
+    # name.  "download_gb" is both files together; "ram_gb" and "arena_gb" are that same download as a floor: nothing
+    # is measured for these builds yet.  RCO-IQ3_XXS is the build the project verified (78 of 80
+    # questions; exact-regime perplexity 6.224 against 6.372 for Unsloth's UD-Q4_K_XL).  Packed with --compat-bf16.
+    "RCO-IQ2_S": {"about": "2.75 bits per weight, the smallest (13.4 GB of layers)", "bpw": 2.75,
+                  "download_gb": 35.2, "ram_gb": 36, "arena_gb": 35.2, "families": ("qwen4",), "shards": 2,
+                  "file": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-0000{i}-of-00002.gguf"},
+    "RCO-Q2_K_XL": {"about": "3.00 bits per weight (14.5 GB of layers)", "bpw": 3.00,
+                    "download_gb": 36.2, "ram_gb": 37, "arena_gb": 36.2, "families": ("qwen4",), "shards": 2,
+                    "file": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-0000{i}-of-00002.gguf"},
+    "RCO-IQ3_XXS": {"about": "3.25 bits per weight, the build verified on this project (78 of 80 questions, as "
+                             "Unsloth's 4-bit): 15.5 GB of layers", "bpw": 3.25, "verified": True,
+                    "download_gb": 37.3, "ram_gb": 38, "arena_gb": 37.3, "families": ("qwen4",), "shards": 2,
+                    "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000{i}-of-00002.gguf"},
+    "RCO-IQ3_S": {"about": "3.50 bits per weight, the largest (16.6 GB of layers)", "bpw": 3.50,
+                  "download_gb": 38.4, "ram_gb": 39, "arena_gb": 38.4, "families": ("qwen4",), "shards": 2,
+                  "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-0000{i}-of-00002.gguf"},
 }
 # The experimental Unsloth file's four shards at the pinned revision: name -> (bytes, sha256), checked after the
 # download (setup trusts no other model file by name and size alone either: check_shards reads their directories).
@@ -421,6 +439,21 @@ FAMILIES = {
               "tag": "nvfp4-", "name": "qwen3.8-flash-next-nvfp4", "ready": True,
               "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
               "mmproj_sha256": (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")},
+    # Qwen4-35B-A3B (ISTA-DASLab's GSQ-RCO builds, MODELS "RCO-*"): the layers in shard 1, the n-gram table in shard 2
+    # (saved under the shard's name), the vision encoder beside them.  Packed with --compat-bf16 (the one tensor that
+    # narrows BF16 -> F16 otherwise); the expert profile is the identity order (a shape-only file); the draft head is
+    # the file's own block 40, converted by tools/mtp_rt_any.py --layout qwen4 (mtp_layout) instead of the checkpoint's.
+    # "unavailable" refuses the install until both hold: the Hugging Face revision is pinned here (hf() needs a commit,
+    # and no commit is recorded yet) and an engine that runs Qwen4 is released.  docs/RCO-setup.md has the steps.
+    "qwen4": {"title": "Qwen4-35B-A3B", "by": "ISTA-DASLab's GSQ-RCO builds (the 40-layer model)",
+              "about": "35B mixture of experts, 3B active; 2.75 to 3.5 bits per weight",
+              "experimental": True,
+              "unavailable": "its Hugging Face revision is not pinned yet and no released engine runs Qwen4",
+              "hf": None, "mmproj_hf": None, "shards": 2,
+              "ngram": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+              "file": "Qwen4-35B-A3B-GSQ-RCO-{q}-0000{i}-of-00002.gguf", "tag": "qwen4-",
+              "mmproj": "mmproj-Qwen4-35B-A3B-BF16.gguf", "name": "qwen4-35b-a3b", "vision": True,
+              "pack_args": ["--compat-bf16"], "profile": "profile-empty.bin", "mtp_layout": "qwen4"},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -6233,7 +6266,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
-                         "several requests at once with --parallel; docs/QWEN36.md)")
+                         "several requests at once with --parallel; docs/QWEN36.md), qwen4 = Qwen4-35B-A3B GSQ-RCO "
+                         "(listed; not installable yet: docs/RCO-setup.md)")
     ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"])])))
     ap.add_argument("--context", type=int)
@@ -6660,6 +6694,7 @@ def main() -> int:
         for i, f in enumerate(fams, 1):
             d = FAMILIES[f]
             say(f"  {i}) {d['title']:20s} {d['by']} - {d['about']}" + ("   [experimental]" if d.get("experimental") else "")
+                + ("   [not installable yet]" if d.get("unavailable") else "")
                 + family_menu_note(f, hip, gpu, avx2, avx512)
                 + (f"   (recommended for Strix Halo: {STRIX_HALO_MODEL})" if f == rec_fam and rec_fam != fams[0] else ""))
         for j, f in enumerate(OWN_PATH_FAMILIES, len(fams) + 1):   # families with an engine path of their own
@@ -6709,6 +6744,10 @@ def main() -> int:
         say(f"  {i}) {m:8s}{size_tag(family, m, installed)} {d['about']}; download {d['download_gb']:.0f} GB, uses ~{d['arena_gb']:.0f} GB of RAM{fit}")
     rec = str(names.index(installed or recommended_size(family, names, ram)) + 1)
     model = a.model or names[int(ask("Which size?", [str(i) for i in range(1, len(names) + 1)], rec, a.yes)) - 1]
+    if fam.get("unavailable"):
+        # the sizes are listed (so the builds are visible); nothing is downloaded for a family this setup cannot fetch
+        fail(f"{fam['title']} {model} cannot be installed yet: {fam['unavailable']}",
+             "the other families install as before; the steps for this one are in docs/RCO-setup.md")
     budget, q4_split = None, False
     in_budget = bool(MODELS[model].get("budget")) and unsloth_budget(model, ram, gpu, a.resident_budget_gib)
     if MODELS[model].get("budget"):
@@ -7021,7 +7060,9 @@ def main() -> int:
                     continue
                 except OSError:
                     pass
-            download(fam["hf"].format(q=model) + s.name, s)
+            # Qwen4's shard 2 is the n-gram table, a file of its own in the repository (saved under the shard's name)
+            src = fam["ngram"] if fam.get("ngram") and s.name.endswith("00002-of-00002.gguf") else s.name
+            download(fam["hf"].format(q=model) + src, s)
     if not ready:
         check_shards(shards)
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256
@@ -7079,20 +7120,29 @@ def main() -> int:
              "--experts-bin"], env=env)
     ok(f"model prepared: {pack}")
     mtp = (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
+    if fam.get("mtp_layout"):
+        # the file's own draft block (blk.40), in a folder of its own: the checkpoint's MTP tensors are Qwen3.8's
+        mtp = data / f"mtp-{tag.lower()}"
     rt = mtp / "rt"
-    corrupt = (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
+    corrupt = not fam.get("mtp_layout") and (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
     if corrupt:
         warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
              "fetching them again and rebuilding the draft layer")
     if corrupt or not (rt / "experts.bin").exists():
-        say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:")
-        say("  only its ~5 GB of MTP tensors are downloaded.")
-        run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)],
-            env={**env, "STRATA_SOURCE": model_source()})
-        run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
-             "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
-        run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"), "--out", str(rt)],
-            env=env)
+        if fam.get("mtp_layout"):
+            say("  The MTP draft layer (speculative decoding) is this file's own block 40, converted:")
+            run([sys.executable, str(ROOT / "tools" / "mtp_rt_any.py"), "--layout", fam["mtp_layout"],
+                 "--gguf", str(shards[0]), "--out", str(rt)], env=env)
+        else:
+            say("  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen "
+                "checkpoint:")
+            say("  only its ~5 GB of MTP tensors are downloaded.")
+            run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)],
+                env={**env, "STRATA_SOURCE": model_source()})
+            run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
+                 "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
+            run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
+                 "--out", str(rt)], env=env)
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
     draft_vocab = a.draft_vocab or saved_draft_vocab(ROOT / f"strata-{tag.lower()}.json")
     refresh_draft_vocab(rt, draft_vocab or "cjk")

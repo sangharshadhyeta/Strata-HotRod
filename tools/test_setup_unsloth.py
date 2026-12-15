@@ -513,7 +513,7 @@ class IQ4XS(Base):
         fam_line = next(ln for ln in out.splitlines() if ln.startswith("  4) "))
         self.assertIn("Qwen3.8-Flash-Next (Unsloth)", fam_line)
         self.assertIn("UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL or Q8_0 (94 to 188 GB downloads)", fam_line)
-        self.assertNotIn("[experimental]", out)
+        self.assertNotIn("[experimental]", fam_line)           # the Qwen4 line is experimental; this one is not
         size_lines = [ln for ln in out.splitlines()
                       if any(ln.startswith(f"  {i}) {m} ") for i in range(1, 6) for m in setup.MODELS)]
         self.assertEqual(len(size_lines), 5, out)
