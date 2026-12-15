@@ -226,7 +226,14 @@ Decisions taken by the lead (reasons):
   only taken with fragile_on) - METHOD W8's "probes need no re-check" is wrong; learned folders snapshotted and
   restored by the script.
 
-**GPU queue (15 Dec 11:45):** donor panel leg (QFN, served config, 144 items) then hybrid leg (35B stage binary,
+**GPU queue (15 Dec 12:25):** donor leg RUNNING since 11:44; the harm gate (fixed helper, preflight passed against a
+fake local server; frozen tree `Strata-qdh-run3` at 35b2a656f) and the hybrid leg wait on the lock. Gate scripts
+restructured (ed59f2a36): the lock is held only around builds, engine runs and the serving restore (`gpu_done`
+releases it); offline steps run beside the server (2 GB cap, >= 3500 MB available, one at a time via an offline
+lock). Offline now: return map + span re-running beside the server (first try failed: the fit report stores
+absolute map paths and the lead had moved its folder - a symlink restores the path; tool to take paths relative to
+the report).
+**Earlier queue note (11:45):** donor panel leg (QFN, served config, 144 items) then hybrid leg (35B stage binary,
 fixed donor expert at weight 0.1 on layer 0, spec_f), both from the frozen run tree `/home/Projects/Strata-qdh-run`
 (stage commit c22efe64e) so script edits cannot reach a running script; waiting on the lock behind another lead's
 build. Next GPU item: the idle-pass gate once its request helper is fixed.
