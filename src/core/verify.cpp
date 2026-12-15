@@ -4532,10 +4532,10 @@ void attnw_dump_row(AttnwDump& d, const float* q_dev, const int32_t* sel_dev, co
                     const strata::kernels::QsaShapes& s, const strata::kernels::QsaAttnPools& p, const float* w_host, int64_t M,
                     int64_t layer, cudaStream_t cs) {
     const size_t NH = (size_t) s.n_head, HDn = (size_t) s.head_dim, NKV = (size_t) s.n_head_kv;
-    std::vector<int32_t> stp((size_t) kStepCount, 0);
+    std::vector<int32_t> stp((size_t) strata::kernels::kStepCount, 0);
     cudaMemcpy(stp.data(), step_dev, stp.size() * 4, cudaMemcpyDeviceToHost);
-    const int32_t pos = stp[(size_t) kStepPos];
-    int64_t width = stp[(size_t) kStepWidth];
+    const int32_t pos = stp[(size_t) strata::kernels::kStepPos];
+    int64_t width = stp[(size_t) strata::kernels::kStepWidth];
     if (width > cap) width = cap;
     if (width < 0) width = 0;
     std::vector<int32_t> ids((size_t) width, 0);
@@ -4579,7 +4579,7 @@ void Verifier::attnw_decode_record(int64_t l, int t0, int n, const strata::kerne
     const size_t NH = (size_t) aw_shapes_.n_head, HDn = (size_t) aw_shapes_.head_dim, M = (size_t) aw_M_;
     const size_t slot = (size_t) l * (size_t) max_t_ + (size_t) t0;
     strata::kernels::qsa_decode_attn_window(qcur_ + (size_t) t0 * NH * HDn, p, sel_ + (size_t) t0 * (size_t) cap_,
-                                            step_ + (size_t) t0 * kStepCount, cap_, aw_shapes_,
+                                            step_ + (size_t) t0 * strata::kernels::kStepCount, cap_, aw_shapes_,
                                             attn_scratch_ + (size_t) t0 * (size_t) attn_scratch_floats_, aw_M_, m_aw_ + slot * M,
                                             m_aw_pos_ + slot, n, cs);
     aw_have_[(size_t) l] = 1;
