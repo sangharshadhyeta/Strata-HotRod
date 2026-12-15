@@ -12,8 +12,10 @@ RTR2 (engine with STRATA_ROUTER_TRACE_PREFILL=1): u32 'RTR2', then the same reco
 import struct, sys
 import numpy as np
 
-H = 2560
+H = 2560     # Qwen3.8's width: the fixture width of this module's tests; the readers take the width from the model or the trace
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL = 0xFFFF, 0xFFFE, 0xFFFD
+MAX_WIDTH = 32768
+MAX_LAYERS = 1024      # a router layer index below this (no model has more layers)
 
 
 def _is_rtr2(buf):
@@ -23,15 +25,59 @@ def _is_rtr2(buf):
     return magic == b"RTR2"
 
 
-def iter_records(path, want_x=True, hidden=H):
+def _chain(buf, rtr2, hidden):
+    """'exact' when every record of buf is well formed at this width and the records end exactly at the file's end, 'cut'
+    otherwise (the last record cut off by the end of the file, or a width that does not fit)."""
+    size, off, k0 = len(buf), 4, None
+    while off + 8 <= size:
+        step, layer, nt, k = struct.unpack_from("<IHBB", buf, off)
+        if layer == MARK_TOKENS:
+            if nt < 1:
+                return "bad"
+            n = 8 + nt * 4
+        elif rtr2 and layer == MARK_REQUEST:
+            n = 12
+        elif rtr2 and layer == MARK_PREFILL:
+            _, _, _, nt, k, _ = struct.unpack_from("<IHHHBB", buf, off)
+            if nt < 1 or not 1 <= k <= 64 or (k0 is not None and k != k0):
+                return "bad"
+            k0 = k
+            n = 12 + nt * (8 + 2 * hidden + 2 * k)
+        else:
+            # a router layer is below MAX_LAYERS, and the router's top-k is the same in every record of a trace
+            if nt < 1 or not 1 <= k <= 64 or layer >= MAX_LAYERS or (k0 is not None and k != k0):
+                return "bad"
+            k0 = k
+            n = 8 + nt * (2 * hidden + 2 * k)
+        off += n
+    return "exact" if off == size else "cut"
+
+
+def infer_hidden(path):
+    """The model's hidden width (n_embd) read from the trace itself.  The trace records no width, so the file is walked at each
+    width: the smallest width at which its records chain exactly to the file's end (a width that is a multiple of the true one
+    also chains, since two records of the true width make one of twice it; a smaller one cannot).  A file with no such width
+    (a cut or still-growing file, or one too small to tell) is refused: pass hidden= (the model's <arch>.embedding_length,
+    from its GGUF header)."""
+    buf = np.memmap(path, dtype=np.uint8, mode="r")
+    rtr2 = _is_rtr2(buf)
+    for h in range(1, MAX_WIDTH + 1):
+        if _chain(buf, rtr2, h) == "exact":
+            return h
+    raise ValueError("%s: the trace does not record the model's width and no width chains to its end; pass hidden= (n_embd from the model's GGUF)" % path)
+
+
+def iter_records(path, want_x=True, hidden=None):
     """Yields one dict per record, in file order.  kind is 'decode', 'tokens', 'request' or 'prefill'; `request` is the number of the request the
     record belongs to (0 before the first request record, and always 0 in an RTR1 file).  `hidden` is the model's hidden size (n_embd): the
-    trace does not record it, so the caller gives it (H = 2560, Qwen3.8's, is the default for the older callers).
+    trace does not record it: None reads it from the records (infer_hidden), and a width that cannot be told is refused.
       decode:  step, layer, n_tok, k, ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
       tokens:  tok int32 [n_tok]
       request: n_prompt
       prefill: layer, n_tok, k, pos int32 [n_tok], tok int32 [n_tok], ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
     A record cut off by the end of a still-growing file ends the iteration."""
+    if hidden is None:
+        hidden = infer_hidden(path)
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     rtr2 = _is_rtr2(buf)
     size, off, request = len(buf), 4, 0
@@ -68,16 +114,18 @@ def iter_records(path, want_x=True, hidden=H):
             off += 8 + nt * dt.itemsize
 
 
-def read_trace(path, max_records=None, step_mod=1, want_x=True):
+def read_trace(path, max_records=None, step_mod=1, want_x=True, hidden=None):
     """Returns dict of arrays over TOKEN ROWS of the decode records: step, layer, pos (token index in its window), nt (window size), x (bf16 as uint16
     [n, H]), ids int16 [n, k], tok int32 (the row's token id, -1 when the trace has no token records or the pairing failed); also tok_paired /
     tok_mismatch (windows).  Prefill and request records are skipped (see iter_records).
     want_x=False leaves x empty (the inputs are most of the file; tools that need only the routing skip them)."""
+    if hidden is None:
+        hidden = infer_hidden(path)
     steps, layers, pos, nts, xs, ids = [], [], [], [], [], []
     pending, step_tok = [], {}                      # token records not yet paired; step -> that window's token ids
     paired = mismatch = 0
     n_rec = 0
-    for r in iter_records(path, want_x=want_x):
+    for r in iter_records(path, want_x=want_x, hidden=hidden):
         if r["kind"] == "tokens":
             pending.append(r["tok"])
             continue
@@ -102,7 +150,7 @@ def read_trace(path, max_records=None, step_mod=1, want_x=True):
             break
     tok = np.array([int(step_tok[s][p]) if s in step_tok else -1 for s, p in zip(steps, pos)], np.int32)
     return dict(step=np.array(steps, np.uint32), layer=np.array(layers, np.uint16), pos=np.array(pos, np.uint8), nt=np.array(nts, np.uint8),
-                x=np.concatenate(xs) if xs else np.zeros((0, H), np.uint16), ids=np.concatenate(ids) if ids else np.zeros((0, 10), np.int16),
+                x=np.concatenate(xs) if xs else np.zeros((0, hidden), np.uint16), ids=np.concatenate(ids) if ids else np.zeros((0, 10), np.int16),
                 records=n_rec, tok=tok, tok_paired=paired, tok_mismatch=mismatch)
 
 
@@ -113,8 +161,8 @@ def bf16_to_f32(u):
 if __name__ == "__main__":
     d = read_trace(sys.argv[1])
     print("records", d["records"], "token rows", len(d["layer"]), "| steps", len(set(d["step"].tolist())))
-    ls = np.bincount(d["layer"], minlength=48)
-    print("layers seen:", int((ls > 0).sum()), "of 48; rows per layer min/max", int(ls.min()), int(ls.max()))
+    ls = np.bincount(d["layer"].astype(np.int64))
+    print("layers seen:", int((ls > 0).sum()), "up to layer", len(ls) - 1, "; rows per layer min/max", int(ls[ls > 0].min()), int(ls.max()))
     print("token records: %d windows paired, %d with a different row count" % (d["tok_paired"], d["tok_mismatch"]))
     print("window sizes:", {int(k): int(v) for k, v in zip(*np.unique(d["nt"], return_counts=True))})
     ids = d["ids"]

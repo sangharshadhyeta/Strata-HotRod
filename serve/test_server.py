@@ -2238,12 +2238,7 @@ class LearnedProfile(unittest.TestCase):
     def write(self, path, nl=48, ne=512, n=4):
         sys.path.insert(0, str(ROOT / "tools"))
         import make_profile
-        old = make_profile.N_LAYER
-        make_profile.N_LAYER = nl
-        try:
-            make_profile.write_profile(path, [(i % nl, i // nl) for i in range(n)], n_expert=ne)
-        finally:
-            make_profile.N_LAYER = old
+        make_profile.write_profile(path, [(i % nl, i // nl) for i in range(n)], ne, nl)
 
     def test_without_the_key_nothing_changes(self):
         args = ["--native", "x", "--expert-profile", "data/expert-profile.bin", "--adapt-every", "4"]

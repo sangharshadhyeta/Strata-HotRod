@@ -138,7 +138,7 @@ def test_truncated_prefill_record_is_dropped():
         size = os.path.getsize(p)
         with open(p, "r+b") as f:
             f.truncate(size - 100)                  # cut the last decode record: it is dropped, the records before it are read
-        kinds = [r["kind"] for r in iter_records(p)]
+        kinds = [r["kind"] for r in iter_records(p, hidden=H)]     # a cut file has no width that chains: the width is given
         assert kinds == ["request", "prefill", "prefill", "tokens", "decode", "decode",
                          "request", "prefill", "tokens"], kinds
 
@@ -153,6 +153,33 @@ def test_bad_magic_is_refused():
         except ValueError:
             return
         raise AssertionError("bad magic was accepted")
+
+
+def write_rtr1_many(path, width, records=200):
+    rng = np.random.default_rng(1)
+    with open(path, "wb") as f:
+        f.write(b"RTR1")
+        for s in range(records):
+            f.write(struct.pack("<IHBB", 1 + s // 48, s % 48, 2, K))
+            f.write(rng.integers(0, 65535, size=(2, width), dtype=np.uint16).tobytes())
+            f.write(rng.integers(0, 512, size=(2, K)).astype(np.int16).tobytes())
+
+
+def test_width_is_read_from_the_records_and_a_cut_file_is_refused():
+    from trace_reader import infer_hidden
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr1_many(p, 2048)
+        assert infer_hidden(p) == 2048
+        assert len(list(iter_records(p))) == 200                 # no width given: read from the file
+        with open(p, "r+b") as f:
+            f.truncate(os.path.getsize(p) - 100)
+        try:
+            infer_hidden(p)
+        except ValueError as e:
+            assert "pass hidden=" in str(e)
+            return
+        raise AssertionError("a cut trace gave a width")
 
 
 if __name__ == "__main__":

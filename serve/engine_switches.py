@@ -12,7 +12,7 @@ Where the engine reads each one: docs/FEATURES-qwen.md.
 from __future__ import annotations
 
 
-ROUTER_PICKS = 10     # experts the Qwen router picks per layer: their ranks are 0 .. ROUTER_PICKS - 1
+ROUTER_PICKS = 10     # the fallback when the loaded model's top-k is not read (runconfig.model_top_k): the ranks are 0 .. top-k - 1
 
 
 def env_on_off(on="1", off="0"):
@@ -100,7 +100,7 @@ ROWS = [
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
-     "Which of the router's ranks may be stood in for, as low-high.", {"ranks": True}),
+     "Which of the router's ranks may be stood in for, as low-high. A value read from the environment is clamped to the model's last rank (top-k - 1).", {"ranks": True}),
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
     ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", None,

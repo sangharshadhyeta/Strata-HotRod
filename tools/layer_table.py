@@ -91,6 +91,12 @@ def measure(args, layers):
     files = sorted(glob.glob(args.gguf))
     if not files:
         sys.exit("no GGUF files match " + args.gguf)
+    from gguf_reader import GGUFFile     # the repo's header reader: the model's width (<arch>.embedding_length) from the first shard
+    md = GGUFFile(files[0]).metadata
+    arch = md.get("general.architecture")
+    hidden = md.get(f"{arch}.embedding_length")
+    if not (isinstance(hidden, int) and hidden > 0):
+        sys.exit(f"{files[0]}: no {arch}.embedding_length in the header; the router's width is needed")
     tens = {}
     for p in files:
         for t in GGUFReader(p, "r").tensors:
@@ -106,7 +112,7 @@ def measure(args, layers):
     X = {l: [] for l in layers}
     IDS = {l: [] for l in layers}
     for tp in args.trace:
-        for rec in trace_reader.iter_records(tp, want_x=True):
+        for rec in trace_reader.iter_records(tp, want_x=True, hidden=hidden):
             if rec["kind"] != "decode" or rec["layer"] not in X:
                 continue
             l = rec["layer"]
@@ -123,7 +129,7 @@ def measure(args, layers):
         if len(X[l]) < args.min_rows:
             print("layer %d: only %d rows in the trace, skipped" % (l, len(X[l])), flush=True)
             continue
-        W = deq("blk.%d.ffn_gate_inp.weight" % l).reshape(-1, 2560)
+        W = deq("blk.%d.ffn_gate_inp.weight" % l).reshape(-1, hidden)
         x = (np.stack(X[l]).astype(np.uint32) << 16).view(np.float32)
         ids = np.stack(IDS[l])
         N = len(x)

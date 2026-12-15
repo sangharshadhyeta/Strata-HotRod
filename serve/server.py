@@ -8035,8 +8035,15 @@ def model_card_sampling(arch, thinking) -> dict:
 
 
 def default_model_name(cfg: dict) -> str:
-    """The config's "model_name", else its family's name ("arch": qwen4exp, qwen35moe), else Flash-Next's."""
-    return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
+    """The config's "model_name"; else the model file's own general.name (its GGUF header); else its family's name ("arch":
+    qwen4exp, qwen35moe), else Flash-Next's."""
+    if cfg.get("model_name"):
+        return cfg["model_name"]
+    gg = runconfig.model_header(cfg)
+    name = gg.metadata.get("general.name") if gg is not None else None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
 def prompt_cache_fingerprint(cfg: dict) -> str:

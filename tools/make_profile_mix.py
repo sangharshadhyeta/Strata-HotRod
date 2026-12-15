@@ -53,7 +53,7 @@ def main():
         for layer in range(mp.N_LAYER):
             if (layer, e) not in seen:
                 ranked.append((layer, e))
-    mp.write_profile(a.out, ranked, ne)
+    mp.write_profile(a.out, ranked, ne, mp.N_LAYER)
     assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
 

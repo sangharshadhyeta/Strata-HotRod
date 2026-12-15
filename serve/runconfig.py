@@ -12,9 +12,52 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from serve import engine_switches
+
+ROOT = Path(__file__).resolve().parents[1]
+_headers: dict = {}          # path -> (size, mtime_ns, GGUFFile): one header read per model file, re-read when it changes
+
+
+def model_header(cfg: dict | None):
+    """The GGUF header (metadata only, tools/gguf_reader.py) of the config's model: its "--native" file, relative to the
+    config's "cwd" as the engine is started.  None when the config names no such file or it does not read.  The engine
+    prints no geometry and /props carries no top-k, so the file is the only place a loaded model's facts can be read."""
+    args = (cfg or {}).get("args") or []
+    if "--native" not in args or args.index("--native") + 1 >= len(args):
+        return None
+    path = os.path.join((cfg or {}).get("cwd") or ".", args[args.index("--native") + 1])
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = os.path.abspath(path)
+    hit = _headers.get(key)
+    if hit is not None and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+        return hit[2]
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import gguf_reader
+    try:
+        gg = gguf_reader.GGUFFile(Path(key))
+    except (OSError, ValueError, KeyError):
+        return None
+    _headers[key] = (st.st_size, st.st_mtime_ns, gg)
+    return gg
+
+
+def model_top_k(cfg: dict | None):
+    """The loaded model's experts per token (<arch>.expert_used_count, arch from general.architecture), or None when the
+    file does not give it."""
+    gg = model_header(cfg)
+    if gg is None:
+        return None
+    arch = gg.metadata.get("general.architecture")
+    k = gg.metadata.get(f"{arch}.expert_used_count") if isinstance(arch, str) else None
+    return k if isinstance(k, int) and not isinstance(k, bool) and k > 0 else None
 
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
@@ -268,8 +311,8 @@ def view(cfg: dict, path: str | Path) -> dict:
                 "default_text": default_text(k), "default_label": default_label(k), "help": f"{s['help']} Default: {default_text(k)}.",
                 "options": [[o, label] for o, label in opts]}
         item["group"] = s.get("group", "")
-        if s.get("ranks"):
-            item["rank_max"] = engine_switches.ROUTER_PICKS - 1
+        if s.get("ranks"):                             # the loaded model's last rank (top-k - 1); the fallback when its file is not read
+            item["rank_max"] = (model_top_k(cfg) or engine_switches.ROUTER_PICKS) - 1
         if "title" in s:
             item["title"] = s["title"]
             item["default_value"] = s["default"]
