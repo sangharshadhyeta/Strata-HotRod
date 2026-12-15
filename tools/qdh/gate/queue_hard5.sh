@@ -2,9 +2,11 @@
 # Hybrid (35B host + donor) on the five hard questions that were unfinished in EVERY arm of the 12-question test
 # (small/hard12, 15 Dec): d081 d082 d083 d091 d133 (big-integer, modular, counting). QUEUED, written 15 Dec, NOT started by its author.
 #
-# Arms, one server start each, in this order:
+# Arms, one server start each, in this order: off1, f, pert, pool, off2
 #   off1 : donor row off
 #   f    : spec f  (fixed donor expert 37 into host layer 0, weight 0.1; the same spec as hard12's "on" arm)
+#   pert : spec g  (PERTURBATION ONLY: spec f with bwd_W row-permuted, row2/perturb/a00_b00_bwd_W_rowperm.npy; the same size
+#          and spectrum, no donor information; the same switch check as f: the row line must appear)
 #   pool : spec v3 (row2/spec_pool5_w01.spec: donor POOL, pick router, five fitted pairs, pool_ram_mib 512, weight 0.1),
 #          run by the donor-pool build BIN_POOL (default /home/Projects/hotrod/Strata-donor-pool/build-cuda/strata)
 #   off2 : donor row off again (noise floor, as in hard12)
@@ -13,7 +15,8 @@
 # POOL CHECK (before the pool arm's full run): the pool row opens at the first request, so a one-token PROBE request
 #   (a fixed short question, --max-tokens 1, written to $OUT/probe_q.txt) runs first; then the engine log since the start
 #   is read: "strata qdh: donor pool on layer" = opened; "STRATA_QDH_ROW refused" or "donor pool on layer N is off" = POOL REFUSED.
-#   POOL REFUSED (or no pool line) skips the pool arm: it is NOT run as an off arm. The status is in $OUT/POOL_STATUS.txt.
+#   POOL REFUSED (or no pool line), or a missing BIN_POOL / spec / libstrata_kq.so, records POOL SKIPPED in
+#   $OUT/POOL_STATUS.txt and skips the pool arm (it is NOT run as an off arm); the queue continues with off2.
 #
 # Usage:  bash /root/.claude/jobs/743230e4/tmp/queue_hard5.sh
 #         env (optional): BIN_POOL=<path to the pool build's strata binary>  MAXTOK=12000
@@ -26,13 +29,16 @@
 #   EXIT trap before the serving restore, as in queue_d089_more.sh.
 #
 # Expected GPU time (from the hard12 timings: each unfinished question runs the full 12,000 tokens):
-#   off1 ~8.1 min (5 x ~100 s at 105-131 tok/s), f ~8.8 min (the on arm ran 99-120 tok/s), pool ~8.5-9 min (same rate class),
-#   off2 ~8.1 min, plus 4 starts of ~20 s and the probe: about 35-40 min in all.
+#   5 arms (off1, f, pert, pool, off2) x 5 questions at up to 12,000 tokens: about 110 s per unfinished question at ~110 tok/s,
+#   so about 9 min per arm, plus a server start (~20 s) per arm and the pool probe: about 50 min in all with all five arms.
+#   (hard12 timings: off1 105-131 tok/s, on 99-120 tok/s.)
 
 HERE=/home/Projects/hotrod/Strata-donor-pool/tools/qdh/gate
 QDH=/mnt/nvme/strata-data/qdh
 SPEC_F=$QDH/row2/spec_f_fixed_w01.spec
 SPEC_POOL=$QDH/row2/spec_pool5_w01.spec
+SPEC_PERT=$QDH/row2/spec_g_perturb_w01.spec
+PERT_NPY=$QDH/row2/perturb/a00_b00_bwd_W_rowperm.npy
 BIN_POOL=${BIN_POOL:-/home/Projects/hotrod/Strata-donor-pool/build-cuda/strata}
 POOL_TREE=$(dirname "$(dirname "$BIN_POOL")")      # start35 copies $Q4TREE/build-cuda/{strata,libstrata_kq.so}
 IDS="d081 d082 d083 d091 d133"
@@ -45,9 +51,12 @@ if [ -e "$QDH/gate/$OUTNAME" ]; then
 fi
 [ -f "$HERE/common.sh" ] || { echo "refused: no common.sh at $HERE"; exit 1; }
 [ -f "$SPEC_F" ] || { echo "refused: no row spec at $SPEC_F"; exit 1; }
-[ -f "$SPEC_POOL" ] || { echo "refused: no pool spec at $SPEC_POOL"; exit 1; }
-[ -x "$BIN_POOL" ] || { echo "refused: no pool binary at $BIN_POOL (the pool build has not finished)"; exit 1; }
-[ -f "$POOL_TREE/build-cuda/libstrata_kq.so" ] || { echo "refused: no libstrata_kq.so in $POOL_TREE/build-cuda"; exit 1; }
+[ -f "$SPEC_PERT" ] || { echo "refused: no perturbation spec at $SPEC_PERT"; exit 1; }
+[ -f "$PERT_NPY" ] || { echo "refused: no permuted bwd_W at $PERT_NPY"; exit 1; }
+POOL_READY=1
+[ -f "$SPEC_POOL" ] || POOL_READY=0
+[ -x "$BIN_POOL" ] || POOL_READY=0
+[ -f "$POOL_TREE/build-cuda/libstrata_kq.so" ] || POOL_READY=0
 
 . "$HERE/common.sh"
 take_lock                     # exec 9> "$T/8095.lock"; flock 9   (the 8095 lock, held until gpu_done)
@@ -58,7 +67,7 @@ export Q4_NAME=qwen4-35b-a3b-ud-q4_k_xl RT_PROFILE_DIR=/mnt/nvme/qwen4-pack/lear
 trap 'unset Q4_GGUF Q4_NAME RT_PROFILE_DIR; finish' EXIT
 cleanup_extra() { :; }
 
-stamp "pool binary: $BIN_POOL ($(sha256sum "$BIN_POOL" | cut -c1-16)...) ; tree $POOL_TREE ; spec f: $SPEC_F ; pool spec: $SPEC_POOL ; max tokens $MAXTOK"
+stamp "pool binary: $BIN_POOL (ready: $POOL_READY) ; tree $POOL_TREE ; spec f: $SPEC_F ; pert spec: $SPEC_PERT ; pool spec: $SPEC_POOL ; max tokens $MAXTOK"
 stop_server
 learned_begin
 
@@ -97,9 +106,15 @@ pool_capture() {   # the engine's pool counters (cumulative since open) into the
   stamp "pool counters: $OUT/pool_counters.txt ($(wc -l < "$OUT/pool_counters.txt") lines)"
 }
 
-for A in off1 f pool off2; do
+for A in off1 f pert pool off2; do
+  if [ "$A" = pool ] && [ "$POOL_READY" != 1 ]; then
+    echo "POOL SKIPPED (no pool binary, spec or libstrata_kq.so: BIN_POOL=$BIN_POOL)" > "$OUT/POOL_STATUS.txt"
+    stamp "POOL SKIPPED: $BIN_POOL is not ready; arm pool is not run; continuing"
+    continue
+  fi
   case $A in
     f)    envjson STRATA_LEARN_PROFILE=0 STRATA_LA_LEARN=0 STRATA_QDH_ROW="$SPEC_F" > "$T/q4_extra_env.json" ;;
+    pert) envjson STRATA_LEARN_PROFILE=0 STRATA_LA_LEARN=0 STRATA_QDH_ROW="$SPEC_PERT" > "$T/q4_extra_env.json" ;;
     pool) envjson STRATA_LEARN_PROFILE=0 STRATA_LA_LEARN=0 STRATA_QDH_ROW="$SPEC_POOL" > "$T/q4_extra_env.json" ;;
     *)    envjson STRATA_LEARN_PROFILE=0 STRATA_LA_LEARN=0 > "$T/q4_extra_env.json" ;;
   esac
@@ -118,8 +133,8 @@ for A in off1 f pool off2; do
     stamp "probe request (pool arm) exit $?"
     pool_check pool_probe
     if [ "$POOL_OK" != 1 ]; then
-      echo "POOL REFUSED" > "$OUT/POOL_STATUS.txt"
-      stamp "POOL REFUSED: arm pool is skipped (not run as an off arm)"
+      echo "POOL SKIPPED (refused: see qdh_pool_probe.txt)" > "$OUT/POOL_STATUS.txt"
+      stamp "POOL SKIPPED: the pool row was refused; arm pool is not run as an off arm; continuing with off2"
       stop_server
       continue
     fi
@@ -133,7 +148,7 @@ for A in off1 f pool off2; do
   # switch check AFTER the request: the row line is written at the first request (a check before it reports a false NOT APPLIED)
   if [ "$A" = off1 ] || [ "$A" = off2 ]; then
     stamp "off arm ($A): qdh lines in the engine log: $(grep -a -c 'strata qdh' "$OUT/engine_$A.txt")"
-  elif [ "$A" = f ]; then
+  elif [ "$A" = f ] || [ "$A" = pert ]; then
     switch_check "$A" || true
   else
     pool_check "$A" || true

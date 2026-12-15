@@ -143,7 +143,8 @@ def main():
             x["src"][-22:], x["arm"], x["id"], x["finish"], fmt(x["compl"]),
             fmt(x["think"], 0), fmt(x["ans"], 0), fmt(x["tps"], 1)))
 
-    arms = sorted({x["arm"] for x in runs})
+    ORDER = ["off1", "f", "pert", "pool", "off2", "on", "off"]   # hybrid arms in the order they are compared
+    arms = sorted({x["arm"] for x in runs}, key=lambda a: (ORDER.index(a) if a in ORDER else len(ORDER), a))
     # questions finished (stop) in every run of every arm
     fin = {}
     for x in runs:
