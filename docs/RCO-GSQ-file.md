@@ -1,5 +1,50 @@
 # Qwen4-35B-A3B GSQ-RCO files: what the engine can serve (read-only)
 
+## Compared with the earlier GSQ-RCO file (48-layer model)
+
+The earlier file is Qwen3.8-Flash-Next GSQ-RCO IQ3_S (48 layers, FF 640). It was served by the main Strata line
+(/home/Projects/Strata, branch main; docs/QUANTS.md:79, docs/MULTI_GPU.md:439, docs/INTEL_ARC.md:24), not by this tree.
+Its file is gone: /mnt/nvme/models/qwen38-flash-next and /mnt/nvme/strata-data/packs/iq3_s do not exist. Everything below
+about its bytes is from docs, code and commit messages. Not measured here. The only artifact left is its drafter report,
+/mnt/nvme/strata-data/mtp/mtp-q2_0.gguf.report.json. The name "GSQ-RCO-IQ3_S" also names the 40-layer Qwen4-35B file
+(main commit 6470d0103, docs/QWEN4_35B.md section 14); do not mix the two.
+
+What the earlier case had, with evidence:
+- Packer options: no packer command is recorded for it. The comment above FORM in main tools/iq_pack.py:64 says GSQ-RCO
+  files already store the small projections (HC, indexer, ssm, PLE key/value) as BF16, so no conversion was needed.
+  Main commit 6f3eb2dc4 says the same ("the GSQ-RCO IQ3_S pack keeps them BF16"). Serve args: docs/FEATURES-qwen.md:50-70.
+- Expert formats: gate/up IQ3_S. The down types are not written in any doc. Inferred: the file was served on the GPU
+  grouped down, which takes only the main STRATA_D_FMTS list (iq_kernels.cu:651/653: 20 23 42 7 6 2 3 8 13 40).
+  An IQ3_S down would have been refused (native_expert_supported, iq_kernels.cu:3579-3583, needs d_qk > 0). Docs point to
+  IQ4_NL downs (docs/INTEL.md:469, "IQ4_NL expert dots (the down projection in 39 of 48 layers)"; the Coder's downs are
+  IQ4_NL/Q2_0, docs/DETAILS.md:445). Also: 640 % 256 != 0, so a 256-block down cannot exist at FF 640
+  (native_expert_supported checks n_ff % qd). The down path was native_down_multi_kernel via row_dot<TD>,
+  with Split<20> (iq_kernels.cu:965) and Split<42> (1026).
+- K/V: not recorded. Inferred quantized: main iq_pack.py FORM has no attn_k/attn_v entry, and verify refuses non-native
+  projections (main src/core/verify.cpp:901), so K/V must have been quantized to serve. Unsloth's attention is Q8_0
+  (docs/QUANTS.md:31-33).
+- HC: BF16 (main iq_pack.py:64; main commit 6f3eb2dc4). Read as BF16; the Q8_0 HC read is a switch that is off on CUDA
+  (native_dense.cpp:46-63 in main, the same in geo-map 46-76).
+- MTP: not from the GGUF. Built from the BF16 checkpoint: tools/mtp_fetch.py, mtp_pack.py --experts q2_0, mtp_rt.py
+  (docs/ORCA.md:37-39, docs/INTEL.md:224-226). Report: experts q2_0 at relative RMS 0.42 (down 0.424, gate_up 0.429) on the
+  first experts; dense tensors BF16. Drafts are verified by the target, so answers do not depend on the drafter's error.
+- Verification: quality against Q8_0 on 4,995 positions, AMD R9700: 87.69% same top token, mean KL 0.144 (docs/QUANTS.md:79).
+  Served on R9700, RTX 3060 (memory project_strata_trial) and B70 (docs/INTEL_ARC.md:24, 10-prompt gate).
+  Parity: iq_parity.cpp with tools/iq_fixture.py (host dequant vs gguf-py, six formats); native_grouped_parity.cpp:356-361
+  (gate/up 16 17 18 21 22 23 29 42 12 13 8 against down 20 23 42 7 8); iq_multi_parity.cpp (bitwise new vs old, header
+  lines 1-12). No parity test in main has an IQ3_S (21) or any IQ2/IQ3 down.
+
+| fix | what the earlier case already had | what is different in the 35B file | reuse | the only real work |
+| --- | --- | --- | --- | --- |
+| F1 GPU grouped DOWN for IQ types and Q4_K (geo-rco-dfmt 1138cdffb) | downs IQ4_NL (20) / Q2_0 (42) on the GPU grouped down (iq_kernels.cu:651/653; Split<20> 965, Split<42> 1026). IQ downs never on GPU in main. The FF 640 file could not hold 256-block downs | down types IQ3_S (21) in 30 layers, IQ2_S (22) 4, IQ3_XXS (18) 4, IQ2_XS (17) 1, IQ2_XXS (16) 1, Q4_K (12) on blk.40 (RCO-GSQ-file.md section 3). All IQ downs have qk 256 (Fmt<16..22>, iq_kernels.cu:607-623). FF 512 = 2 blocks per row, so they fit | yes. down uses the same row_dot<TD> (iq_kernels.cu:667-676; native_down_kernel 1533-1555, native_down_multi_kernel 1567-1600, Fmt<TD>::qk) as gate/up's row_dot<TG>. Split<TD> exists for 16 17 18 21 22 29 (707-918); 12 takes the per-entry path, as gate/up does | 1138cdffb appends 16 17 18 21 22 29 12 to both STRATA_D_FMTS definitions (lines 651/653) and adds a down loop to native_grouped_parity.cpp:364 (FF 512, n_embd 2048). Not built, not run | build and run native_grouped_parity and iq_multi_parity on a GPU (neither has run with the new downs). The parity loop is the test; the code is shared |
+| F2 BF16 attn K/V on decode, verify, prefill (geo-rco-kvbf16 0f0ffb6ad) | K/V quantized (inferred, see above); the quantized mm() paths only | attn_k / attn_v BF16 (index kind 4, no native blocks) on layers 3,7,...,39 (10 each); Q4_K at 40 (section 3). Refused at verify.cpp:932-937 and in the decode and prefill paths (section 1, point 4) | yes. BF16 projection already used for the indexer: project_bf16 (layer.cpp), bf16_gemv_fp32_mmvf_multi on the window (verify.cpp:5083, 5102-5104); bf16_gemv_parity.cpp covers the kernel | 4 files, +24/-9 (weights.hpp, layer.cpp, verify.cpp, prefill.cpp). Not built, not run. Call sites were never listed (section 1, point 4); the commit says "every projecting path" |
+| F3 Q8_0 hyper-connection native (geo-rco-hcq8 8846112a0) | HC BF16 (iq_pack.py:64; 6f3eb2dc4). No Q8 HC needed in the packer | hc_attn_down_inject, hc_attn_up, hc_ffn_down_inject, hc_ffn_up are Q8_0 in layers 0-39, Q4_K at 40 (section 3). The packer refuses Q8 HC (iq_pack.py:89-90 FORM says BF16; refusal at 567-572, part file) | yes. The Q8_0 HC read exists (native_dense.cpp:46-76, STRATA_HC_Q8, S23). 8846112a0 adds the packer split and per-piece attach; a native Q8 pack needs no switch | 7 files, +352/-30 (incl. tools/test_iq_pack.py +136). New: pieces_of split (hc_*_down_inject), per-piece GGUF byte attach, inject dequantized to a third scratch slot. Not run. The Q8 read changes answers slightly (comment at native_dense.cpp:46-76), so it needs a quality check, not only a parity check |
+| F4 drafter from the embedded MTP block (geo-rco-mtp e83714cef) | drafter from the BF16 checkpoint through mtp_rt.py, experts Q2_0 (42) on the GPU down (Split<42>, qk 64); drafter verified against the target | blk.40 is inside the GGUF: experts Q4_K (12) for gate, up and down, dense nextn Q4_K (section 3). Old mtp_rt_any.py refused non-Q8 experts (259-262) | yes. Drafter predicate is the same native_expert_supported (mtp.cpp:888-890); Q4_K gate/up already in STRATA_GU_FMTS (iq_kernels.cu:645/647) | e83714cef: 2 files, +328/-35 (incl. test_mtp_rt_any.py +216). Experts kept in file type, dense converted with conversions.json. Only check run: Q8_0 input byte-identical to the old tool (commit message). Q4_K down needs F1 first; no Q4_K down is tested as a down anywhere; a Q4_K drafter run is not done |
+
+Gate/up needs no fix: every 35B gate/up type (16 17 18 21 22 29 12) is already in STRATA_GU_FMTS (iq_kernels.cu:645/647).
+The difference is in the downs (qk-256 IQ types, where the earlier case had qk 32/64 types), the K/V and HC types, and where
+the drafter comes from. Nothing above has been built or run on the GPU; no 8095 use.
+
 Status: read-only consolidation. Nothing built, run, downloaded, pushed or changed in src/, include/ or tools/.
 Tree: /home/Projects/Strata-geo-map, branch geo-map. Served code is byte-identical to e7de63f2f for src/ include/ tools/
 (checked in rco-point-3-formats.md, section "Served-tree check").
