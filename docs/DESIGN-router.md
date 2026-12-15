@@ -953,7 +953,7 @@ So the attention window adds a SMALL but consistent gain of about +0.001 to +0.0
 **Does the learned chooser beat the model's own router and the frequency baseline on unseen texts?**
 - Frequency: yes, everywhere (all windows, all N, both parts).
 - The model's own router (its scores on token t): NOT on held-out d5 texts (cv5 and mix: at W=1 R@16 0.36-0.39 vs 0.55, at N=64 about equal;
-  the gap is about -0.15 to -0.19 at R@16). It beats the own router ONLY on the 30 unseen attn1 texts, when 100 attn1 texts are in training
+  the gap is -0.08 to -0.19 at R@16 across settings and windows). It beats the own router ONLY on the 30 unseen attn1 texts, when 100 attn1 texts are in training
   (+0.26 at W=1, +0.15 at W=4, +0.11 at W=8). So the learned chooser generalises across texts with a broad training set and does not
   generalise from 3 texts (d5). The own-router comparison is therefore decided by the number of training texts, not by the method alone.
 - Placement: on the a1 unseen texts the learned chooser's miss rate at N=16 (W=4: 0.404) is lower than the own router's (0.561) and the
