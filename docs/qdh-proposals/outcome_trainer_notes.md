@@ -1,9 +1,11 @@
 # Outcome trainer for the donor demand gate and pool
 
-Status (16 Dec): WRITTEN AND UNIT-TESTED, NOT RUN ON THE ENGINE. No server was started and 8095 and the GPU were not
-touched. The dry run used a stub engine. The real run waits for the gate (the keys the notes list, see "Spec keys").
+Status (16 Dec, updated): WRITTEN AND UNIT-TESTED, NOT RUN ON THE ENGINE. No server was started and 8095 and the GPU were
+not touched. The dry run used a stub engine. The demand gate keys are live in the spec writer (committed on this branch in
+row_specs.py, section "Demand gate" of donor_pool_notes.md), and the trainer trains them. The cheap curriculum and the
+question cap are in (see "Question cap and the cheap curriculum"). 66 unit tests.
 
-Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (47 tests).
+Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (66 tests).
 
 ## What it trains, and how a trial is scored
 
@@ -108,29 +110,83 @@ there by hand; the trainer writes the ledger and does not edit those documents.
 
 ## Budget (what a night buys)
 
-- Trial of K = 8: at most 8 x 600 s = 80 min of questions, plus about 15 min of server starts (the hard cap is K x 10
-  min + 15 min, enforced by killing the group after a clean 8095 stop).
-- Measured per-question wall of the host alone on the five hard items (10-minute arms): 104, 389, 317, 178, 271 s,
-  mean 252 s. So a K = 8 trial is about 8 x 252 s = 34 min of questions plus starts: about 40 min, not the 15-30 min
-  of the brief. It is 15-30 min only if the generated questions are much easier than the panel's hard five.
-- Baseline on TRAIN plus block 0: about 70 min (once per run).
-- A check: 2K runs for the first (host alone + candidate), 3K later (host alone, elite, candidate): about 70-100 min.
-- An 8-hour night: 70 min baseline, a check (70-100 min), and about 4-5 h of trials = 6-7 trials of 40 min.
-  With lam_pairs = 3 (6 trials per generation) that is ONE generation per night. With lam_pairs = 2 (4 trials) it is
-  one or two generations. Population size and the number of generations are therefore small: judge after two nights,
-  not one.
-- TEST: 2 x 13 questions, about 1.8 h at the measured mean when the elite exists. Run once per run directory.
+The arithmetic is `tools/qdh/train/budget.py`; the command is `trainer.py estimate` (no engine).
+
+    trainer.py estimate --question-cap-s 180 --train-k 6 --tokens 5000     (K=6, 180 s cap, median 5,000 tokens)
+
+gives (8 hours, lam_pairs 2, tok/s 110, server start 180 s = PLACEHOLDER, not measured):
+
+| options | question s | session s | trials per 8 h | generations |
+|---|---|---|---|---|
+| K=6, cap 180, median 5,000 tokens (cheap) | 45.5 | 453 | 37 | 9 |
+| K=6, cap 180, median 7,000 tokens | 63.6 | 562 | 30 | 7 |
+| K=6, cap 180, median 8,000 tokens | 72.7 | 616 | 27 | 6 |
+| K=6, cap 180, median 20,000 tokens (over the cap) | 180 | 1,260 | 12 | 3 |
+| K=8, cap 600, median 27,000 tokens (hard, the old plan) | 245.5 | 2,144 | 7 | 1 |
+
+Rules in the arithmetic: a session = start + K questions, each min(cap, tokens / 110 tok/s). A night starts with two
+host-alone sessions (TRAIN and validation block 0). Every trial is one session (the spec is read at the start, see
+below). One check per generation costs 2.5 sessions on average (2 for the first, 3 later).
+
+TARGET 30 TRIALS PER NIGHT: met when the median host-alone thinking per training question is at or below about 7,100
+tokens (K=6, cap 180 s, start 180 s). The cheap band (3K-10K tokens) sits on both sides of that line, so the probe
+(below) decides it. Without the cheap sizes (the hard panel-size questions) a night buys 7-9 trials at most.
+
+THE START TIME IS NOT MEASURED. Each session pays one server start; the 180 s is a placeholder. At a start of 360 s the
+30-trial threshold drops to about 3,800 tokens; at 90 s it rises to about 8,750. Measure the start before the run
+(`trial_arm.sh` writes start_<tag>.txt per session).
+
+Reuse of one server start across trials: NOT possible. `src/core/verify.cpp` reads `STRATA_QDH_ROW` once, in
+`Verifier::run` (`std::getenv` at the window path's first use). A changed gate or pool spec needs a new start. So every
+trial keeps its own start. The baseline is shared by every trial (one TRAIN host-alone run and one removal reference per
+run), which is the sharing the engine allows.
+
+## Question cap and the cheap curriculum
+
+`--question-cap-s` (default 600, allowed 120-600). The cap is the per-question limit of TRAIN and VALIDATION; TEST always
+runs at 600 s (the panel's protocol). The REWARD FORMULA does not change with the cap. What changes is which questions
+are unfinished: with a cap of 180 s a question the host needs more than 180 s for is -0.5 (unfinished). The cap is
+therefore only usable when the host alone finishes the training questions well inside it: the training questions must be
+the cheap level, and the trainer's calibration check (solve rate in [0.25, 0.75] under THAT cap) must pass.
+
+`--level cheap|hard` (default: cheap when the cap is 180 s or less, else hard). The cheap sizes (problems.py, `make_item`
+level=cheap): bigint_mul_add operands 10^5-10^7 and 10^2-10^4, base 3, exponent 6-10; digit_sum_pow and bit_count_pow
+exponents 20-60 and 15-45; modpow exponent 10^3-10^6 with a prime modulus 1000-9999; lcg_parity N 40-200; divisor_product
+n 100-2000 with at least 12 divisors (TEST only uses the hard level). They are aimed at 3K-10K tokens. THEY ARE NOT
+MEASURED. The measured lengths are for the hard panel sizes only (13K-48K tokens). The sizes are chosen by a probe:
+
+    calibrate.py --probe-out DIR/probe.jsonl          (2 cheap items per family, written)
+    ... run the probe through the host alone (one session, the 600 s cap) into DIR/probe_results/ ...
+    calibrate.py --probe-results DIR/probe_results --probe-file DIR/probe.jsonl
+
+It prints, per family, the median tokens of the finished right answers and "in band" / "too big: halve" / "too small:
+double". Adjust the generator sizes by that advice and re-make the sets. The probe itself has NOT been run.
+
+## Demand gate keys (now trained)
+
+The gate is the spec's `gate entropy on T off T2 ema A dwell W warm N` on every pool row (row_specs.gate_value, the
+defaults on 2.5, off 1.5, ema 0.5, dwell 4, warm 8). The trainer's parameters (params.py):
+
+| parameter | range | scale | note |
+|---|---|---|---|
+| gate_enabled | bool | - | off: no gate key (the rows are always on); default on |
+| gate_on (T_on) | 0.5-6.0 nats | log | the entropy threshold to enter ON |
+| gate_gap_frac f | 0.1-0.9 | linear | T_off = T_on - gap with gap = f * T_on, so 0 < T_off < T_on always (the notes' order) |
+| gate_ema A | 0.05-1.0 | linear | EMA weight of the newest sample; the engine needs (0, 1] |
+| gate_dwell W | 0-16 | integer | windows a state holds |
+| gate_warm N | 0-32 | integer | windows OFF at the start |
+
+The defaults reproduce the notes' values (T_off = 2.5 * (1 - 0.4) = 1.5). A spec that the engine would refuse (ema 0,
+dwell below 0) is refused by the writer as InvalidSpec; a test checks it. The ES moves these like the others.
 
 ## What is NOT trained yet
 
-1. The gate signal keys (T_on, T_off, ema A, dwell W, warm N). They are NOT in `donor_pool_notes.md` yet. `params.py`
-   lists them as PENDING_KEYS and `SpecWriter` refuses any spec with them (`PendingKey`). When the notes list them and
-   `spec_text` writes them, move them into `live_params()` and add their range.
-2. The router adapter's own weights. The interface: a further block of `Param`s appended to `live_params()` (the unit
+1. The router adapter's own weights. The interface: a further block of `Param`s appended to `live_params()` (the unit
    vector grows, the ES does not change), and a writer `adapter_for(params) -> path` beside `spec_for`. `params.ROUTER_BLOCK`
    marks the place. Nothing is built.
-3. Per-token weights, the host layer set beyond the five fitted pairs, and the stand-in rule (the donor-pool notes list
+2. Per-token weights, the host layer set beyond the five fitted pairs, and the stand-in rule (the donor-pool notes list
    them as not applied).
+3. The gate's `margin` signal (not built in this tree: the parser refuses it).
 
 ## Risks
 
@@ -165,34 +221,41 @@ there by hand; the trainer writes the ledger and does not edit those documents.
 
 ## Start command for a real run (after the gate is built and the user says 8095 is free)
 
+Cheap options (the cheap sizes must be probed first; see "Question cap and the cheap curriculum"):
+
 ```
 RUN=/mnt/nvme/strata-data/qdh/train/run_$(date +%F)
 LEDGER=/mnt/nvme/strata-data/qdh/train/ledger.jsonl
 cd /home/Projects/hotrod/Strata-donor-gate
 nohup /home/Projects/hotrod/Strata/.venv/bin/python -I tools/qdh/train/trainer.py run --runner gate --confirm-8095 \
   --tree /home/Projects/hotrod/Strata-donor-pool --run-dir $RUN --ledger $LEDGER \
-  --train-k 8 --val-k 8 --lam-pairs 2 --max-trials 12 --time-budget-hours 8 --per-q-s 600 --max-tokens 200000 \
+  --question-cap-s 180 --level cheap --train-k 6 --val-k 6 --lam-pairs 2 --max-trials 40 --time-budget-hours 8 \
   --baseline-repeats 1 --accept-z 1.0 > $RUN.out 2>&1 &
 ```
 
 It is not wrapped in `systemd-run --scope -p MemoryMax=2G`: the server runs under the trainer's process tree and must not
-be capped. The trainer itself is small. Do not start it without the user's go: it takes the 8095 GPU for hours.
+be capped. Do not start it without the user's go: it takes the 8095 GPU for hours. The `--tree` build is the one
+`queue_hard5_unbounded.sh` uses (not built in this worktree). The estimate for these options is 37 trials per night at a
+5,000-token median, with the placeholder start time; the 30-trial target holds only if the probed median is at or below
+the threshold `trainer.py estimate` prints.
+
+Hard-size options (no probe, the cap of 600 s): `--question-cap-s 600 --train-k 6`: about 9 trials per night. Not the plan.
 
 ## Tests and dry run
 
-- Unit tests (47): reward cases (right, shorter, longer, clipped, wrong, short wrong, unfinished, timeout, void, no
-  reference, answer rule), removal (below, equal, above, void, invalid), parents (top quarter, elite always, no duplicates),
-  ES (paired proposals, sigma floor, recombination), the toy optimum (noise-free: max error 0.013 in 60 generations;
-  with noise 0.01: max error 0.015), the question generators (answers recomputed independently), the splits (overlap
-  refused, panel items), calibration on the existing files, the spec writer (round trip through the reference reader,
-  pending and unknown keys refused, no active pair refused), the ledger (torn line), the whole loop on a toy runner
-  (record kinds, fresh block indices, resume without repeats, stop file, budget, calibration refusal, void retry
-  with one re-run), the fake streaming engine end to end with the real client, and the two CLI refusals.
-- Dry run (stub engine, scratch ledger, `/root/.claude/jobs/743230e4/tmp/outcome_dryrun/`, last run): 4 generations of
-  6 trials each (24 trials: 20 kept, 4 removed below the host-alone reference), 4 baseline records (TRAIN, validation
-  block 0, the one check's block, TEST), 1 check (block 1, accepted, paired difference 0.80 with standard error 0.35),
-  TEST once: host alone 0.231 mean reward / 0.615 solve, elite 0.632 / 0.769 (13 questions; a stub, not the engine). Resume: a run
-  stopped at 7 trials continued from generation 1 without repeating a trial. The stub's quality curve is invented
-  (weight near 0.3 is best): these numbers test the plumbing, not the engine.
+- Unit tests (66, `test_trainer.py`, run under the scope with the venv): reward cases (right, shorter, longer, clipped,
+  wrong, short wrong, unfinished, timeout, void, no reference, the answer rule), removal, parents, the ES, the toy optimum
+  (noise-free max error 0.013 after 60 generations; with noise 0.01, 0.015), the generators (hard and cheap; answers
+  recomputed independently), the splits, calibration on the existing files, the probe advice and reader, the spec writer
+  (round trip through the reference reader, the gate in every row with the notes' defaults, gate off, T_off below T_on
+  for gaps 0.1-0.9, refused ema and dwell, logfloat mapping, pending names refused as unknown), the budget arithmetic
+  (37 trials at 5,000 tokens; the 30-trial threshold; a hard night of few trials), the question caps (120-600 accepted,
+  100 refused; TEST at 600 s, TRAIN at the cap), the gate session's command line (questions at the cap, arm total),
+  the ledger, the whole loop on a toy runner (records, fresh blocks, resume, stop file, budget, calibration refusal, void
+  retry), the fake streaming engine end to end, the CLI refusals.
+- Dry run 2 (stub engine, scratch ledger `/root/.claude/jobs/743230e4/tmp/outcome_dryrun2/`, `--question-cap-s 180
+  --train-k 6 --val-k 6 --lam-pairs 2`): 4 generations of 4 trials (16 trials: 11 kept, 5 removed), one check (accepted),
+  TEST once. Every spec carries the gate line (checked in `run/specs/`). The stub's quality curve is invented: plumbing only.
 - Run the tests under the scope, with the venv (numpy is needed by `row_specs.py`):
   `systemd-run --scope -q -p MemoryMax=2G -p MemorySwapMax=0 nice -n 15 env CUDA_VISIBLE_DEVICES="" /home/Projects/hotrod/Strata/.venv/bin/python -I tools/qdh/train/test_trainer.py`
+

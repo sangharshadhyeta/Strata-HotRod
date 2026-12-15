@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import budget as BG        # noqa: E402
 import es as ESM            # noqa: E402
 import ledger as LG        # noqa: E402
 import params as PR        # noqa: E402
@@ -47,6 +48,8 @@ FAKE_SERVER = os.path.join(HERE, "fake_server.py")
 UNBOUNDED = os.path.normpath(os.path.join(HERE, "..", "gate", "unbounded_ask.py"))
 OVERHEAD_S = 900           # per trial beyond the questions: two server starts and the checks (the hard cap adds it)
 SPENT_KINDS = ("baseline", "trial", "check", "test")
+TEST_CAP_S = 600.0         # TEST is the panel's protocol: the 10-minute limit, always
+CAP_MIN_S, CAP_MAX_S = 120.0, 600.0   # the question cap range (the reward does not change with it: see the notes)
 
 
 def log(msg):
@@ -59,8 +62,8 @@ class GateRunner:
     release; trial_arm.sh does not take it."""
     kind = "gate"
 
-    def __init__(self, run_dir, tree, max_tokens, per_q_s):
-        self.run_dir, self.tree, self.max_tokens, self.per_q_s = run_dir, tree, max_tokens, per_q_s
+    def __init__(self, run_dir, tree, max_tokens):
+        self.run_dir, self.tree, self.max_tokens = run_dir, tree, max_tokens
         self.fd = None
 
     def acquire(self, wait):
@@ -80,12 +83,16 @@ class GateRunner:
             self.fd = None
             log("8095 lock released")
 
-    def run(self, tag, spec, qfile, n, out_dir):
-        arm_s = n * self.per_q_s
-        cap = arm_s + OVERHEAD_S
-        os.makedirs(out_dir, exist_ok=True)
+    def command(self, tag, spec, qfile, n, cap_s):
+        """(argv, hard cap in s) of one session: the questions at cap_s each, the arm total n * cap_s."""
+        arm_s = n * cap_s
         cmd = ["bash", TRIAL_ARM, "trial", tag, spec or "none", qfile, self.run_dir, self.tree,
-               str(self.max_tokens), str(self.per_q_s), str(arm_s)]
+               str(self.max_tokens), str(cap_s), str(arm_s)]
+        return cmd, arm_s + OVERHEAD_S
+
+    def run(self, tag, spec, qfile, n, out_dir, cap_s):
+        cmd, cap = self.command(tag, spec, qfile, n, cap_s)
+        os.makedirs(out_dir, exist_ok=True)
         t0 = time.time()
         with open(os.path.join(out_dir, "runner.log"), "a") as lf:
             p = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
@@ -114,8 +121,8 @@ class FakeRunner:
     """The stub engine (fake_server.py) with the same client (unbounded_ask.py).  No GPU, no lock, no 8095."""
     kind = "fake"
 
-    def __init__(self, run_dir, max_tokens, per_q_s, seed, time_scale):
-        self.run_dir, self.max_tokens, self.per_q_s = run_dir, max_tokens, per_q_s
+    def __init__(self, run_dir, max_tokens, seed, time_scale):
+        self.run_dir, self.max_tokens = run_dir, max_tokens
         self.seed, self.time_scale = seed, time_scale
 
     def acquire(self, wait):
@@ -127,7 +134,7 @@ class FakeRunner:
     def end(self):
         pass
 
-    def run(self, tag, spec, qfile, n, out_dir):
+    def run(self, tag, spec, qfile, n, out_dir, cap_s):
         os.makedirs(out_dir, exist_ok=True)
         port = _free_port()
         log_path = os.path.join(out_dir, "fake_log.txt")
@@ -142,10 +149,10 @@ class FakeRunner:
             _wait_port(port, 30.0)
             cmd = [sys.executable, "-I", UNBOUNDED, "--url", "http://127.0.0.1:%d" % port, "--questions", qfile,
                    "--arm", tag, "--out", os.path.join(out_dir, "res.json"), "--max-tokens", str(self.max_tokens),
-                   "--per-question-s", str(self.per_q_s), "--arm-s", str(n * self.per_q_s), "--timeout", "60",
+                   "--per-question-s", str(cap_s), "--arm-s", str(n * cap_s), "--timeout", "60",
                    "--progress-s", "60", "--end-wait-s", "5", "--engine-out", eng_out, "--engine-log", log_path]
             subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=open(os.path.join(out_dir, "client.log"), "w"),
-                           stderr=subprocess.STDOUT, timeout=n * self.per_q_s + OVERHEAD_S)
+                           stderr=subprocess.STDOUT, timeout=n * cap_s + OVERHEAD_S)
         finally:
             srv.terminate()
             try:
@@ -268,11 +275,14 @@ class Trainer:
         self.writer = writer
         self.run_dir = args.run_dir
         self.qdir = os.path.join(self.run_dir, "questions")
-        self.train = PB.make_train(args.train_k)
-        self.test = PB.make_test(args.test_gen_k)
-        PB.check_disjoint(self.train, [PB.make_val_block(0, args.val_k)], self.test)
+        if not CAP_MIN_S <= args.question_cap_s <= CAP_MAX_S:
+            raise SystemExit("question cap %s s is outside [%d, %d]" % (args.question_cap_s, CAP_MIN_S, CAP_MAX_S))
+        self.level = args.level or ("cheap" if args.question_cap_s <= 180 else "hard")
+        self.train = PB.make_train(args.train_k, self.level)
+        self.test = PB.make_test(args.test_gen_k)          # TEST: hard level, 600 s cap, always
+        PB.check_disjoint(self.train, [PB.make_val_block(0, args.val_k, self.level)], self.test)
         os.makedirs(self.qdir, exist_ok=True)
-        self.val0 = PB.make_val_block(0, args.val_k)
+        self.val0 = PB.make_val_block(0, args.val_k, self.level)
         self.qfile = {"train": PB.write_jsonl(self.train, os.path.join(self.qdir, "train.jsonl")),
                       "test": PB.write_jsonl(self.test, os.path.join(self.qdir, "test.jsonl")),
                       "val0": PB.write_jsonl(self.val0, os.path.join(self.qdir, "val00.jsonl"))}
@@ -288,16 +298,19 @@ class Trainer:
 
     def expected_trial_s(self, state):
         walls = state.trial_walls()
-        return statistics.median(walls) if walls else self.a.train_k * self.a.per_q_s
+        return statistics.median(walls) if walls else self.a.train_k * self.a.question_cap_s
 
-    def run_questions(self, tag, spec, items, qfile):
+    def cap_for(self, set_name):
+        return TEST_CAP_S if set_name == "test" else float(self.a.question_cap_s)
+
+    def run_questions(self, tag, spec, items, qfile, cap_s):
         out = os.path.join(self.run_dir, "trials", tag)
-        wall = self.runner.run(tag, spec, qfile, len(items), out)     # the runner's own wall time (server start included)
+        wall = self.runner.run(tag, spec, qfile, len(items), out, cap_s)   # the runner's own wall time (server start included)
         return RS.load_rows(os.path.join(out, "res.json")), float(wall), out
 
     def run_baseline(self, state, set_name, items, qfile, repeat):
         tag = "base_%s_r%d" % (set_name.replace(":", "_"), repeat)
-        rows, wall, out = self.run_questions(tag, None, items, qfile)
+        rows, wall, out = self.run_questions(tag, None, items, qfile, self.cap_for(set_name))
         per_q = []
         for q in items:
             r = rows.get(q["id"]) or {}
@@ -310,14 +323,14 @@ class Trainer:
         state.baselines.setdefault(set_name, []).append(rec)
         return rec
 
-    def run_spec_on(self, tag, spec, items, qfile, refs):
+    def run_spec_on(self, tag, spec, items, qfile, refs, set_name):
         """One set of questions under one spec; a void result is re-run once.  Returns (per_q, wall, retried)."""
-        rows, wall, _out = self.run_questions(tag, spec, items, qfile)
+        rows, wall, _out = self.run_questions(tag, spec, items, qfile, self.cap_for(set_name))
         per_q = RS.score(items, rows, refs)
         retried = False
         if RS.has_void(per_q):
             retried = True
-            rows2, wall2, _o = self.run_questions(tag + "_retry", spec, items, qfile)
+            rows2, wall2, _o = self.run_questions(tag + "_retry", spec, items, qfile, self.cap_for(set_name))
             wall += wall2
             per_q2 = RS.score(items, rows2, refs)
             if not RS.has_void(per_q2):
@@ -335,7 +348,7 @@ class Trainer:
             base.update({"spec": None, "per_q": [], "reward": None, "base_mean": base_mean,
                          "verdict": "invalid:%s" % e, "wall_s": 0.0, "retried": False})
             return state.emit(base)
-        per_q, wall, retried = self.run_spec_on(tag, spec, self.train, self.qfile["train"], base_refs(state, "train"))
+        per_q, wall, retried = self.run_spec_on(tag, spec, self.train, self.qfile["train"], base_refs(state, "train"), "train")
         verdict, reward = RU.verdict(per_q, base_mean)
         base.update({"spec": spec, "out": os.path.join(self.run_dir, "trials", tag), "per_q": per_q, "reward": reward,
                      "base_mean": base_mean, "verdict": verdict, "wall_s": round(wall, 1), "retried": retried})
@@ -346,19 +359,20 @@ class Trainer:
         again) and the candidate, all on the same questions.  Accept when the mean paired difference of the candidate to
         the incumbent is above accept_z times its standard error (and above zero)."""
         b = len(state.checks) + 1              # the next FRESH validation block; block 0 is the start baseline only
-        items = PB.make_val_block(b, self.a.val_k)
+        items = PB.make_val_block(b, self.a.val_k, self.level)
         qfile = PB.write_jsonl(items, os.path.join(self.qdir, "val%02d.jsonl" % b))
         set_name = "val:%d" % b
         if not state.baselines.get(set_name):
             self.run_baseline(state, set_name, items, qfile, 0)
         refs = base_refs(state, set_name)
         host_per_q = RS.score(items, rows_from_record(state.baselines[set_name][0]), refs)
-        cand_per_q, wall_c, _r = self.run_spec_on("chk_b%02d_cand_%s" % (b, cand["trial"]), cand["spec"], items, qfile, refs)
+        cand_per_q, wall_c, _r = self.run_spec_on("chk_b%02d_cand_%s" % (b, cand["trial"]), cand["spec"], items, qfile, refs,
+                                                  set_name)
         if state.elite is None:
             inc_name, inc_per_q, wall_i = "host_alone", host_per_q, 0.0
         else:
             inc_name = state.elite["trial"]
-            inc_per_q, wall_i, _r = self.run_spec_on("chk_b%02d_inc" % b, state.elite["spec"], items, qfile, refs)
+            inc_per_q, wall_i, _r = self.run_spec_on("chk_b%02d_inc" % b, state.elite["spec"], items, qfile, refs, set_name)
         bad = RS.has_void(cand_per_q) or RS.has_void(inc_per_q)
         m, se = (None, None) if bad else RU.paired_se([c["reward"] - i["reward"] for c, i in zip(cand_per_q, inc_per_q)])
         accepted = (not bad) and m is not None and m > max(0.0, self.a.accept_z * (se or 0.0))
@@ -384,7 +398,7 @@ class Trainer:
                "host_alone_solve": RS.solve_rate(host_pq), "elite": None, "elite_mean": None, "elite_solve": None,
                "wall_s": 0.0}
         if state.elite is not None:
-            pq, wall, _r = self.run_spec_on("test_elite", state.elite["spec"], self.test, self.qfile["test"], refs)
+            pq, wall, _r = self.run_spec_on("test_elite", state.elite["spec"], self.test, self.qfile["test"], refs, "test")
             out.update({"elite": state.elite["trial"], "elite_u": state.elite["u"], "elite_per_q": pq,
                         "elite_mean": RU.mean_reward(pq), "elite_solve": RS.solve_rate(pq), "wall_s": round(wall, 1)})
         state.test = state.emit(out)
@@ -518,8 +532,9 @@ def build_args(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("make-sets")
     s.add_argument("--out", required=True)
-    s.add_argument("--train-k", type=int, default=8)
-    s.add_argument("--val-k", type=int, default=8)
+    s.add_argument("--train-k", type=int, default=6)
+    s.add_argument("--val-k", type=int, default=6)
+    s.add_argument("--level", choices=["hard", "cheap"], default="cheap")
     s.add_argument("--test-gen-k", type=int, default=8)
     s.add_argument("--val-blocks", type=int, default=3)
     r = sub.add_parser("run")
@@ -529,10 +544,13 @@ def build_args(argv):
     r.add_argument("--tree", default="", help="the binary tree of the trial server (gate runner): the build with the pool")
     r.add_argument("--confirm-8095", action="store_true", help="required for --runner gate: the run uses the 8095 GPU")
     r.add_argument("--wait-lock", action="store_true")
-    r.add_argument("--train-k", type=int, default=8)
-    r.add_argument("--val-k", type=int, default=8)
+    r.add_argument("--train-k", type=int, default=6)
+    r.add_argument("--val-k", type=int, default=6)
     r.add_argument("--test-gen-k", type=int, default=8)
-    r.add_argument("--per-q-s", type=float, default=600.0)
+    r.add_argument("--question-cap-s", type=float, default=600.0,
+                   help="the per-question limit of TRAIN and VALIDATION (120-600 s); TEST is always 600 s")
+    r.add_argument("--level", choices=["hard", "cheap"], default=None,
+                   help="question sizes of TRAIN and VALIDATION (default: cheap when the cap is 180 s or less, else hard)")
     r.add_argument("--max-tokens", type=int, default=200000)
     r.add_argument("--max-trials", type=int, default=20)
     r.add_argument("--max-gens", type=int, default=100)
@@ -551,6 +569,14 @@ def build_args(argv):
     r.add_argument("--no-test", action="store_true")
     r.add_argument("--fake-time-scale", type=float, default=0.0001)
     r.add_argument("--fake-seed", default="0")
+    e = sub.add_parser("estimate", help="trials per night for the options (no engine)")
+    e.add_argument("--hours", type=float, default=8.0)
+    e.add_argument("--train-k", type=int, default=6)
+    e.add_argument("--question-cap-s", type=float, default=180.0)
+    e.add_argument("--tokens", type=float, default=5000.0, help="median completion tokens per question (a probe measures it)")
+    e.add_argument("--tok-s", type=float, default=BG.TOK_S)
+    e.add_argument("--start-s", type=float, default=BG.START_S, help="server start (NOT measured: a placeholder)")
+    e.add_argument("--lam-pairs", type=int, default=2)
     st = sub.add_parser("status")
     st.add_argument("--ledger", default=DEFAULT_LEDGER)
     return ap.parse_args(argv)
@@ -559,9 +585,9 @@ def build_args(argv):
 def main(argv):
     a = build_args(argv)
     if a.cmd == "make-sets":
-        train = PB.make_train(a.train_k)
+        train = PB.make_train(a.train_k, a.level)
         test = PB.make_test(a.test_gen_k)
-        vals = [PB.make_val_block(b, a.val_k) for b in range(a.val_blocks)]
+        vals = [PB.make_val_block(b, a.val_k, a.level) for b in range(a.val_blocks)]
         PB.check_disjoint(train, vals, test)
         PB.write_jsonl(train, os.path.join(a.out, "train.jsonl"))
         PB.write_jsonl(test, os.path.join(a.out, "test.jsonl"))
@@ -569,6 +595,14 @@ def main(argv):
             PB.write_jsonl(v, os.path.join(a.out, "val%02d.jsonl" % b))
         log("sets written to %s: train %d, test %d, validation blocks %d x %d; splits disjoint"
             % (a.out, len(train), len(test), len(vals), a.val_k))
+        return 0
+    if a.cmd == "estimate":
+        est = BG.estimate(a.hours, a.train_k, min(a.question_cap_s, CAP_MAX_S), a.tokens, a.tok_s, a.start_s, a.lam_pairs)
+        est["tokens_for_30_trials"] = round(BG.max_tokens_for(30, a.hours, a.train_k, min(a.question_cap_s, CAP_MAX_S),
+                                                             a.tok_s, a.start_s, a.lam_pairs), 0)
+        est["assumptions"] = ("one start per session; one check per generation (2.5 sessions); TRAIN and block 0 host-alone "
+                              "sessions; median tokens as given; the start time is a placeholder until measured")
+        print(json.dumps(est, indent=1))
         return 0
     if a.cmd == "status":
         recs = LG.Ledger(a.ledger).read()
@@ -578,13 +612,13 @@ def main(argv):
     if a.runner == "fake":
         if os.path.abspath(a.ledger) == os.path.abspath(DEFAULT_LEDGER):
             raise SystemExit("refused: the fake runner must not write the real ledger; pass --ledger in a scratch dir")
-        runner = FakeRunner(a.run_dir, a.max_tokens, a.per_q_s, a.fake_seed, a.fake_time_scale)
+        runner = FakeRunner(a.run_dir, a.max_tokens, a.fake_seed, a.fake_time_scale)
     else:
         if not a.confirm_8095:
             raise SystemExit("refused: the gate runner uses the 8095 GPU; pass --confirm-8095 when the user says it is free")
         if not a.tree:
             raise SystemExit("refused: --tree (the build with the donor pool) is required")
-        runner = GateRunner(a.run_dir, a.tree, a.max_tokens, a.per_q_s)
+        runner = GateRunner(a.run_dir, a.tree, a.max_tokens)
     os.makedirs(a.run_dir, exist_ok=True)
     writer = PR.SpecWriter(os.path.join(a.run_dir, "specs"))
     trainer = Trainer(a, runner, LG.Ledger(a.ledger), writer)

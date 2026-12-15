@@ -8,6 +8,15 @@ least 600 s are used for the rate (the unbounded arms: per_question_s in the fil
 
 Usage: python3 -I calibrate.py DIR [DIR ...] [--panel PANEL] [--out OUT.json]
    DIR: a gate result directory (res_<arm>.json files are read; .json files of other names are ignored).
+
+CHOOSING THE CHEAP SIZES (the curriculum for a 120-180 s cap).  At TOK_S = 110 tok/s the cap of 180 s is about 20K
+tokens; the brief's target is 3K-10K tokens of host-alone thinking per training question (27-91 s).  The five hard
+panel items need 13K-48K tokens (the measured lengths, 2-7 min each): too long for a 180 s cap.  The cheap sizes are
+not measured yet, so:
+  1. `calibrate.py --probe-out DIR/probe.jsonl`  writes 2 cheap items per family (the host alone, one run).
+  2. run them through the gate's unbounded arm (or a trial) with the 600 s cap; put the result dir here:
+  3. `calibrate.py --probe-results DIR --probe-file DIR/probe.jsonl`  prints, per family, the median tokens of the
+     finished right answers and the advice: "in band" (3K-10K), "too big: halve the size" or "too small: double it".
 """
 import argparse
 import glob
@@ -24,6 +33,7 @@ import rules as RU      # noqa: E402
 FAMILY_OF_PANEL_ID = {"d081": "bigint_mul_add", "d082": "digit_sum_pow", "d083": "bit_count_pow",
                       "d089": "divisor_product", "d091": "modpow", "d133": "lcg_parity"}
 LIMIT_S = 600.0
+TARGET_TOKENS = (3000.0, 10000.0)     # the cheap band (brief): 3K-10K tokens per training question
 
 
 def family_of(qid, panel):
@@ -90,12 +100,67 @@ def table(rows):
     return res
 
 
+def advice(median_tokens):
+    if median_tokens is None:
+        return "no finished right answer: the size is too big or the answer is unreachable"
+    lo, hi = TARGET_TOKENS
+    if median_tokens > hi:
+        return "too big: halve the size (the cap is ~%d tokens at 110 tok/s)" % (180 * 110)
+    if median_tokens < lo:
+        return "too small: double the size"
+    return "in band"
+
+
+def probe_scan(dirs, probe_file):
+    """Per family at the cheap level: the finished right answers' tokens and the advice (the probe items' answers are
+    in the probe file, not the panel)."""
+    items = {q["id"]: q for q in PB.read_jsonl(probe_file)}
+    by_fam = {}
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "res_*.json"))):
+            try:
+                doc = json.load(open(path, encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            for q in doc.get("questions", []):
+                it = items.get(q.get("id"))
+                if it is None:
+                    continue
+                right = q.get("status") == "DONE" and q.get("finish_reason") == "stop" and \
+                    RU.is_correct(q.get("content") or "", it["answer"])
+                g = by_fam.setdefault(it["family"], {"tokens": [], "n": 0})
+                g["n"] += 1
+                if right and q.get("completion_tokens"):
+                    g["tokens"].append(float(q["completion_tokens"]))
+    out = {}
+    for fam, g in sorted(by_fam.items()):
+        med = statistics.median(g["tokens"]) if g["tokens"] else None
+        out[fam] = {"n": g["n"], "right": len(g["tokens"]), "median_tokens": med, "advice": advice(med)}
+    return out
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
-    ap.add_argument("dirs", nargs="+")
+    ap.add_argument("dirs", nargs="*")
     ap.add_argument("--panel", default=PB.PANEL)
     ap.add_argument("--out", default="")
+    ap.add_argument("--probe-out", default="", help="write the cheap probe set (JSONL) to this path and exit")
+    ap.add_argument("--probe-results", default="", help="a result dir of the probe set (with --probe-file)")
+    ap.add_argument("--probe-file", default="")
     a = ap.parse_args(argv)
+    if a.probe_out:
+        PB.write_jsonl(PB.make_probe(2, "cheap"), a.probe_out)
+        print("wrote the cheap probe set to", a.probe_out)
+        return 0
+    if a.probe_results:
+        if not a.probe_file:
+            ap.error("--probe-results needs --probe-file")
+        tab = probe_scan([a.probe_results], a.probe_file)
+        for fam, g in tab.items():
+            print("%-18s right %d of %d, median tokens %s: %s" % (fam, g["right"], g["n"], g["median_tokens"], g["advice"]))
+        return 0
+    if not a.dirs:
+        ap.error("give result dirs, or --probe-out / --probe-results")
     panel = PB.load_panel(a.panel)
     rows, skipped = scan(a.dirs, panel)
     tab = table(rows)

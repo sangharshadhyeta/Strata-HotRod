@@ -17,6 +17,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import budget as BG              # noqa: E402
 import calibrate as CAL          # noqa: E402
 import es as ESM                 # noqa: E402
 import ledger as LG              # noqa: E402
@@ -334,8 +335,8 @@ class SpecTests(unittest.TestCase):
 
     def test_pending_and_unknown_keys_are_refused(self):
         phys = self.w.phys_from_unit(self.w.defaults_unit())
-        phys["gate_t_on"] = 0.5
-        with self.assertRaises(PR.PendingKey):
+        phys["gate_t_on"] = 0.5          # the old pending name: no such key now, so it is refused
+        with self.assertRaises(PR.UnknownKey):
             self.w.spec_for(phys, "t3")
         phys = self.w.phys_from_unit(self.w.defaults_unit())
         phys["made_up"] = 1
@@ -343,12 +344,192 @@ class SpecTests(unittest.TestCase):
             self.w.spec_for(phys, "t4")
 
     def test_unit_mapping_round_trips(self):
-        u = [0.3, 0.5, 0.9, 0.2, 0.8] + [0.9, 0.1, 0.6, 0.4, 0.7]
+        u = [0.3, 0.5, 0.9, 0.2, 0.8] + [0.9, 0.1, 0.6, 0.4, 0.7] + [0.5, 0.3, 0.4, 0.6, 0.9, 0.7]
         phys = self.w.phys_from_unit(u)
         self.assertEqual(phys["topk"], int(round(1 + 0.5 * 7)))
         self.assertTrue(64 <= phys["pool_ram_mib"] <= 4096)
         back = self.w.unit_from_phys(phys)
         self.assertEqual(self.w.phys_from_unit(back), phys)
+
+    def test_gate_is_in_every_pool_row_with_the_notes_defaults(self):
+        phys = self.w.phys_from_unit(self.w.defaults_unit())
+        self.assertTrue(phys["gate_enabled"])
+        path = self.w.spec_for(phys, "gate0")
+        text = open(path).read()
+        self.assertEqual(text.count("gate entropy on 2.5 off 1.5 ema 0.5 dwell 4 warm 8"), 5)
+        import row_specs
+        for row in row_specs.parse_spec_v3(text):
+            self.assertIn("gate", row)
+            self.assertEqual(row_specs.parse_gate_value(row["gate"])["off"], 1.5)
+
+    def test_gate_off_has_no_gate_line(self):
+        phys = self.w.phys_from_unit(self.w.defaults_unit())
+        phys["gate_enabled"] = False
+        self.assertNotIn("gate ", self.w.spec_text(phys))
+
+    def test_off_threshold_is_below_on_for_every_gap(self):
+        for f in (0.1, 0.5, 0.9):
+            phys = self.w.phys_from_unit(self.w.defaults_unit())
+            phys["gate_on"], phys["gate_gap_frac"] = 4.0, f
+            on, off, _a, _d, _w = PR.gate_thresholds(phys)
+            self.assertTrue(0.0 < off < on)
+            self.assertAlmostEqual(on - off, f * on)
+            self.assertIn("off %s" % repr(round(off, 4)), self.w.spec_text(phys))
+
+    def test_gate_ranges_are_refused_when_the_engine_refuses(self):
+        phys = self.w.phys_from_unit(self.w.defaults_unit())
+        phys["gate_ema"] = 0.0
+        with self.assertRaises(PR.InvalidSpec):
+            self.w.spec_for(phys, "bad_ema")
+        phys = self.w.phys_from_unit(self.w.defaults_unit())
+        phys["gate_dwell"] = -1
+        with self.assertRaises(PR.InvalidSpec):
+            self.w.spec_for(phys, "bad_dwell")
+
+    def test_logfloat_mapping_round_trips(self):
+        g = [p for p in self.w.params if p.name == "gate_on"][0]
+        self.assertAlmostEqual(g.from_unit(g.to_unit(2.5)), 2.5, places=3)
+        self.assertAlmostEqual(g.from_unit(0.0), 0.5, places=3)
+        self.assertAlmostEqual(g.from_unit(1.0), 6.0, places=3)
+
+    def test_gate_keys_are_live_not_pending(self):
+        self.assertEqual(PR.PENDING_KEYS, [])
+        phys = self.w.phys_from_unit(self.w.defaults_unit())
+        self.assertIn("gate_on", phys)
+
+
+class SizeAdviceTests(unittest.TestCase):
+    def test_advice_bands(self):
+        self.assertEqual(CAL.advice(5000), "in band")
+        self.assertTrue(CAL.advice(20000).startswith("too big"))
+        self.assertTrue(CAL.advice(1000).startswith("too small"))
+        self.assertTrue(CAL.advice(None).startswith("no finished"))
+
+    def test_probe_reader_uses_the_probe_answers(self):
+        d = tempfile.mkdtemp()
+        try:
+            pf = PB.write_jsonl(PB.make_probe(1, "cheap"), os.path.join(d, "probe.jsonl"))
+            items = PB.read_jsonl(pf)
+            qs = []
+            for it in items:
+                right = it["family"] != "lcg_parity"
+                qs.append({"id": it["id"], "status": "DONE", "finish_reason": "stop", "completion_tokens": 4000,
+                           "content": ans(it["answer"] if right else "0")})
+            with open(os.path.join(d, "res_p.json"), "w") as fo:
+                json.dump({"questions": qs}, fo)
+            tab = CAL.probe_scan([d], pf)
+            self.assertEqual(tab["lcg_parity"]["right"], 0)
+            self.assertEqual(tab["modpow"]["right"], 1)
+            self.assertEqual(tab["modpow"]["advice"], "in band")   # 4000 tokens is inside the 3K-10K band
+        finally:
+            shutil.rmtree(d)
+
+
+class CheapLevelTests(unittest.TestCase):
+    def test_cheap_answers_are_exact(self):
+        it = PB.make_item("divisor_product", 4001, "x", "train", "cheap")
+        n = int(it["prompt"].split("divisors of ")[1].split("?")[0])
+        self.assertLessEqual(n, 2000)
+        self.assertEqual(int(it["answer"]), math.prod(d for d in range(1, n + 1) if n % d == 0))
+        it = PB.make_item("lcg_parity", 4002, "x", "train", "cheap")
+        x0 = int(it["prompt"].split("x0 = ")[1].split(" ")[0])
+        a = int(it["prompt"].split("= (")[1].split(" ")[0])
+        m = int(it["prompt"].split("mod ")[1].split(" ")[0])
+        n = int(it["prompt"].split("x1, x2, ..., x")[1].split(" ")[0])
+        self.assertLessEqual(n, 200)
+        x, even = x0, 0
+        for _ in range(n):
+            x = (a * x) % m
+            even += 1 if x % 2 == 0 else 0
+        self.assertEqual(int(it["answer"]), even)
+        it = PB.make_item("modpow", 4003, "x", "train", "cheap")
+        k = int(it["prompt"].split("10^")[1].split(" modulo")[0])
+        self.assertLessEqual(k, 6)
+
+    def test_cheap_items_are_smaller_than_hard_and_labelled(self):
+        for fam in PB.TRAIN_FAMILIES:
+            c = PB.make_item(fam, 4010, "c", "train", "cheap")
+            h = PB.make_item(fam, 4010, "h", "train", "hard")
+            self.assertEqual(c["level"], "cheap")
+            self.assertEqual(h["level"], "hard")
+            self.assertLessEqual(len(c["answer"]), len(h["answer"]) + 2)
+
+    def test_default_level_is_hard_and_probe_has_all_families(self):
+        self.assertEqual(PB.make_item("modpow", 1003, "x", "train")["level"], "hard")
+        probe = PB.make_probe(2)
+        self.assertEqual(len(probe), 2 * len(PB.TRAIN_FAMILIES))
+        self.assertTrue(all(q["level"] == "cheap" for q in probe))
+
+    def test_question_cap_range_and_level_choice(self):
+        d = tempfile.mkdtemp()
+        try:
+            args = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl"),
+                                  "--question-cap-s", "180"])
+            tr = TR.Trainer(args, TrainerTests.ToyRunner(), LG.Ledger(args.ledger), PR.SpecWriter(os.path.join(d, "s")))
+            self.assertEqual(tr.level, "cheap")
+            self.assertEqual(len(tr.train), 6)
+            args2 = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl")])
+            tr2 = TR.Trainer(args2, TrainerTests.ToyRunner(), LG.Ledger(args2.ledger), PR.SpecWriter(os.path.join(d, "s")))
+            self.assertEqual(tr2.level, "hard")
+            self.assertEqual(args2.question_cap_s, 600.0)
+            args3 = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl"),
+                                   "--question-cap-s", "100"])
+            with self.assertRaises(SystemExit):
+                TR.Trainer(args3, TrainerTests.ToyRunner(), LG.Ledger(args3.ledger), PR.SpecWriter(os.path.join(d, "s")))
+        finally:
+            shutil.rmtree(d)
+
+
+class BudgetTests(unittest.TestCase):
+    def test_cheap_options_buy_at_least_30_trials_at_the_assumed_tokens(self):
+        est = BG.estimate(8, 6, 180, 5000)
+        self.assertEqual(est["question_s"], 45.5)
+        self.assertGreaterEqual(est["trials"], 30)
+        self.assertEqual(est["generations"], est["trials"] // 4)
+
+    def test_hard_questions_at_the_full_cap_buy_few_trials(self):
+        est = BG.estimate(8, 6, 600, 27000)
+        self.assertLess(est["trials"], 12)
+
+    def test_token_threshold_for_30_trials(self):
+        t = BG.max_tokens_for(30, 8, 6, 180)
+        self.assertTrue(6500 < t < 7700, t)
+        self.assertGreaterEqual(BG.estimate(8, 6, 180, t * 0.99)["trials"], 30)
+        self.assertLess(BG.estimate(8, 6, 180, t * 1.01)["trials"], 30)
+
+    def test_question_seconds_are_capped(self):
+        self.assertEqual(BG.question_seconds(1000000, 180), 180.0)
+        self.assertAlmostEqual(BG.question_seconds(1100, 600), 10.0)
+
+
+class CommandTests(unittest.TestCase):
+    def test_gate_session_runs_questions_at_the_cap_and_the_arm_total(self):
+        g = TR.GateRunner("/tmp/run", "/tmp/tree", 200000)
+        cmd, cap = g.command("t1", "/tmp/x.spec", "/tmp/q.jsonl", 6, 180.0)
+        self.assertEqual(cmd[-1], "1080.0")          # the arm: 6 x 180 s
+        self.assertEqual(cmd[-2], "180.0")           # the per-question cap
+        self.assertEqual(cmd[-3], "200000")
+        self.assertEqual(cap, 1080.0 + TR.OVERHEAD_S)
+
+    def test_test_split_runs_at_600_seconds(self):
+        d = tempfile.mkdtemp()
+        try:
+            args = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl"),
+                                  "--question-cap-s", "180", "--lam-pairs", "2", "--max-gens", "1", "--max-trials", "4",
+                                  "--allow-off-calibration", "--calib-lo", "0", "--calib-hi", "1"])
+            runner = TrainerTests.ToyRunner()
+            tr = TR.Trainer(args, runner, LG.Ledger(args.ledger), PR.SpecWriter(os.path.join(d, "specs")))
+            tr.run()
+            self.assertEqual(runner.caps["base_train_r0"], 180.0)
+            self.assertEqual(runner.caps["base_test_r0"], 600.0)
+            test_caps = [v for k, v in runner.caps.items() if "test" in k]
+            self.assertTrue(test_caps and all(v == 600.0 for v in test_caps), runner.caps)
+        finally:
+            shutil.rmtree(d)
+
+    def test_estimate_command_prints_json(self):
+        self.assertEqual(TR.main(["estimate", "--hours", "8", "--train-k", "6", "--question-cap-s", "180",
+                                  "--tokens", "5000"]), 0)
 
 
 class LedgerTests(unittest.TestCase):
@@ -379,6 +560,7 @@ class TrainerTests(unittest.TestCase):
 
         def __init__(self, target_w=0.3):
             self.calls = []
+            self.caps = {}
             self.target_w = target_w
 
         def acquire(self, wait):
@@ -390,8 +572,9 @@ class TrainerTests(unittest.TestCase):
         def end(self):
             pass
 
-        def run(self, tag, spec, qfile, n, out):
+        def run(self, tag, spec, qfile, n, out, cap_s=600.0):
             self.calls.append(tag)
+            self.caps[tag] = cap_s
             os.makedirs(out, exist_ok=True)
             w = None
             if spec:
@@ -456,8 +639,8 @@ class TrainerTests(unittest.TestCase):
                 super().__init__()
                 self.seen = {}
 
-            def run(self, tag, spec, qfile, n, out):
-                wall = super().run(tag, spec, qfile, n, out)
+            def run(self, tag, spec, qfile, n, out, cap_s=600.0):
+                wall = super().run(tag, spec, qfile, n, out, cap_s)
                 self.seen[tag] = self.seen.get(tag, 0) + 1
                 if self.seen[tag] == 1 and tag == "g000_p00_plus":     # the first attempt of ONE trial loses one question
                     p = os.path.join(out, "res.json")
@@ -515,9 +698,9 @@ class TrainerTests(unittest.TestCase):
         """The stub engine and the real streaming client (unbounded_ask.py), one trial of two questions."""
         qdir = os.path.join(self.d, "q")
         qfile = PB.write_jsonl(PB.make_train(2), os.path.join(qdir, "q.jsonl"))
-        runner = TR.FakeRunner(self.run_dir, 200000, 60.0, "7", 0.00001)
+        runner = TR.FakeRunner(self.run_dir, 200000, "7", 0.00001)
         out = os.path.join(self.d, "out")
-        runner.run("fake_probe", "none", qfile, 2, out)
+        runner.run("fake_probe", "none", qfile, 2, out, 60.0)
         rows = RS.load_rows(os.path.join(out, "res.json"))
         self.assertEqual(sorted(rows), ["tr00", "tr01"])
         self.assertTrue(all(r["status"] == "DONE" and r["finish_reason"] == "stop" for r in rows.values()))

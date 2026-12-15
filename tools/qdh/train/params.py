@@ -3,13 +3,17 @@
 The policy trained first is the donor DEMAND GATE and POOL: the keys the notes list (docs/qdh-proposals/donor_pool_notes.md,
 spec format v3, `pick router` rows): weight, topk, pool_ram_mib, min_prob, scale, and which of the five fitted pairs
 (row_specs.POOL_PAIRS) are active.  The gate signal keys (T_on, T_off, ema A, dwell W, warm N) are NOT in the notes yet:
-they are listed in PENDING_KEYS and REFUSED by SpecWriter until the notes list them and spec_text writes them.
+and the demand gate (spec key `gate entropy on T off T2 ema A dwell W warm N`, committed in row_specs.py and
+donor_pool_notes.md section "Demand gate").  The gate keys are trained as: gate_enabled (bool), gate_on (log-scale
+threshold T_on), gate_gap_frac f (T_off = T_on - gap with gap = f * T_on, f in [0.1, 0.9], so 0 < T_off < T_on always),
+gate_ema A in [0.05, 1], gate_dwell W and gate_warm N (small integers).
 
 Parameters live in a unit box u in [0, 1]^d (the ES works there):
   float    lo + u (hi - lo)
-  int      round(lo + u (hi - lo))
+  logfloat exp(log lo + u (log hi - log lo))                  (gate_on)
+  int      round(lo + u (hi - lo))                            (dwell, warm)
   logint   round(exp(log lo + u (log hi - log lo)))          (pool_ram_mib)
-  bool     u >= 0.5                                          (scale, and each pair's on/off mask)
+  bool     u >= 0.5                                          (scale, the gate switch, each pair's on/off mask)
 Defaults are the values the spec writer uses today (weight 0.1, topk 1, pool_ram_mib 512, min_prob 0, scale off, all
 five pairs on).  The router adapter's own weights will be a further block of the same ES (ROUTER_BLOCK, not built).
 """
@@ -18,7 +22,7 @@ import os
 import sys
 
 GATE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gate"))
-PENDING_KEYS = ["gate_t_on", "gate_t_off", "gate_ema", "gate_dwell", "gate_warm"]
+PENDING_KEYS = []   # the gate keys are live now (row_specs.gate_value); a key listed here is refused by SpecWriter
 ROUTER_BLOCK = "router adapter weights: not implemented (a further parameter block of the same ES; see the notes)"
 
 
@@ -41,9 +45,9 @@ class Param:
     def to_unit(self, value):
         if self.kind == "bool":
             return 0.75 if value else 0.25
-        if self.kind == "logint":
+        if self.kind in ("logint", "logfloat"):
             a, b = math.log(self.lo), math.log(self.hi)
-            return (math.log(value) - a) / (b - a)
+            return (math.log(float(value)) - a) / (b - a)
         return (float(value) - self.lo) / (self.hi - self.lo)
 
     def from_unit(self, u):
@@ -55,6 +59,9 @@ class Param:
         if self.kind == "logint":
             a, b = math.log(self.lo), math.log(self.hi)
             return int(round(math.exp(a + u * (b - a))))
+        if self.kind == "logfloat":
+            a, b = math.log(self.lo), math.log(self.hi)
+            return round(math.exp(a + u * (b - a)), 4)
         return round(self.lo + u * (self.hi - self.lo), 4)
 
 
@@ -81,7 +88,23 @@ def live_params():
     ]
     for _h, _d, tag in pool_pairs():
         ps.append(Param(pair_key(tag), "bool", 0, 1, True, group="pairs"))
+    # the demand gate (defaults of row_specs.GATE_DEFAULTS: on 2.5, off 1.5 -> gap fraction 0.4, ema 0.5, dwell 4, warm 8)
+    ps += [
+        Param("gate_enabled", "bool", 0, 1, True, group="gate"),
+        Param("gate_on", "logfloat", 0.5, 6.0, 2.5, group="gate"),
+        Param("gate_gap_frac", "float", 0.1, 0.9, 0.4, group="gate"),
+        Param("gate_ema", "float", 0.05, 1.0, 0.5, group="gate"),
+        Param("gate_dwell", "int", 0, 16, 4, group="gate"),
+        Param("gate_warm", "int", 0, 32, 8, group="gate"),
+    ]
     return ps
+
+
+def gate_thresholds(phys):
+    """(on, off, ema, dwell, warm) of the gate in the phys dict: off = on - gap, gap = gap_frac * on (so 0 < off < on)."""
+    on = float(phys["gate_on"])
+    off = on * (1.0 - float(phys["gate_gap_frac"]))
+    return on, off, float(phys["gate_ema"]), int(phys["gate_dwell"]), int(phys["gate_warm"])
 
 
 class SpecWriter:
@@ -121,6 +144,16 @@ class SpecWriter:
     def active_pairs(self, phys):
         return [pr for pr in pool_pairs() if phys[pair_key(pr[2])]]
 
+    def gate_value(self, phys):
+        """The `gate` value of every pool row, or None when the gate is off (the row is always on)."""
+        if not phys["gate_enabled"]:
+            return None
+        on, off, ema, dwell, warm = gate_thresholds(phys)
+        try:
+            return self.rs.gate_value("entropy", on=round(on, 4), off=round(off, 4), ema=ema, dwell=dwell, warm=warm)
+        except ValueError as e:
+            raise InvalidSpec("gate: %s" % e)
+
     def spec_text(self, phys):
         self.check_keys(phys)
         pairs = self.active_pairs(phys)
@@ -128,7 +161,8 @@ class SpecWriter:
             raise InvalidSpec("no pair is active (a pool row needs a donor)")
         return self.rs.pool_spec_v3("outcome trainer trial", weight=round(float(phys["weight"]), 4),
                                     topk=int(phys["topk"]), pool_ram_mib=int(phys["pool_ram_mib"]),
-                                    min_prob=round(float(phys["min_prob"]), 4), scale=bool(phys["scale"]), pairs=pairs)
+                                    min_prob=round(float(phys["min_prob"]), 4), scale=bool(phys["scale"]), pairs=pairs,
+                                    gate=self.gate_value(phys))
 
     def spec_for(self, phys, name):
         """Writes <out_dir>/<name>.spec and returns its path.  Raises PendingKey / UnknownKey / InvalidSpec."""
