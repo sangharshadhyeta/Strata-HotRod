@@ -7129,6 +7129,15 @@ namespace {
 // STRATA_ROUTER_TRACE_MIXPART=1 (measurement, with the prompt trace): after a layer's prefill record, one MIXPART record of the same request,
 // layer and tokens: u32 request | u16 0xFFFC | u16 layer | u16 n_tok | u8 0 | u8 0, then per token: i32 pos | i32 token id | u16[H] bf16, the mixing
 // half's part of that router input (the share of the MoE sum that came from the mixing half's own write, see gr_mix_part).
+// STRATA_ROUTER_TRACE_GRAD=1 (measurement, with the prompt trace; the last layer only).  Both records share a 20-byte header: u32 request |
+// u16 marker | u16 layer | u16 n_tok | u8 k | u8 0, then u16 n_expert | u16 n_embd | u16 hc | u16 0 (gradf: n_expert 0, k 0).
+// GRADL (marker 0xFFFB, after the layer's prefill and MIXPART records, all n_tok rows of the chunk): then i32 pos | i32 tok per row, and the
+// sections in this order, each whole: f32 logits[n_tok][n_expert] (the router GEMM's output before any change) | i32 ids[n_tok][k] | f32 w[n_tok][k]
+// (the route's weights, as the combine reads them) | f32 y[n_tok][k][n_embd] (the slot row the combine reads, times its row scale when the
+// path has one; slot order is t * k + j) | f32 sh[n_tok][n_embd] (the shared expert, before its gate) | f32 sg[n_tok] (the shared gate's
+// pre-sigmoid scalar) | f32 inj[n_tok][hc] (the inject this half's write used).
+// GRADF (marker 0xFFFA, after the last layer's write of the chunk): then i32 pos | i32 tok per row, then f32 R[n_tok][hc][n_embd] (the residual
+// after the last layer, the final read's input).
 // Decode records keep their layout; tools/predictor/trace_reader.py reads both files.  A reader that predates MIXPART records does not skip
 // them (they are not in files written without the switch).
 struct RouterTrace {
@@ -7335,6 +7344,67 @@ void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok,
         std::fwrite(&tok[j], 4, 1, t.f);
         std::fwrite(x_bf16 + j * n_embd, 2, (size_t) n_embd, t.f);
     }
+}
+
+bool router_trace_grad_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROUTER_TRACE_GRAD"); return e != nullptr && e[0] == '1'; }();
+    return on && router_trace_prefill_on();
+}
+
+namespace {
+// the 20-byte header of the GRAD records (see the layout comment above the router trace)
+void router_trace_grad_header(FILE* f, uint32_t req, uint16_t marker, int64_t layer, int64_t n_tok, int64_t k, int64_t n_expert, int64_t n_embd,
+                              int64_t hc) {
+    const uint16_t l16 = (uint16_t) layer, nt = (uint16_t) n_tok, ne = (uint16_t) n_expert, nd = (uint16_t) n_embd, h16 = (uint16_t) hc;
+    const uint8_t kk = (uint8_t) k, zero = 0;
+    const uint16_t pad = 0;
+    std::fwrite(&req, 4, 1, f);
+    std::fwrite(&marker, 2, 1, f);
+    std::fwrite(&l16, 2, 1, f);
+    std::fwrite(&nt, 2, 1, f);
+    std::fwrite(&kk, 1, 1, f);
+    std::fwrite(&zero, 1, 1, f);
+    std::fwrite(&ne, 2, 1, f);
+    std::fwrite(&nd, 2, 1, f);
+    std::fwrite(&h16, 2, 1, f);
+    std::fwrite(&pad, 2, 1, f);
+}
+}  // namespace
+
+void router_trace_gradl(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_expert, int64_t k, int64_t n_embd,
+                        int64_t hc, const float* logits, const int32_t* ids, const float* w, const float* y, const float* sh, const float* sg,
+                        const float* inj) {
+    if (!router_trace_grad_on() || pos == nullptr || tok == nullptr || logits == nullptr || ids == nullptr || w == nullptr || y == nullptr ||
+        sh == nullptr || sg == nullptr || inj == nullptr || n_tok < 1 || n_tok > 65535)
+        return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    router_trace_grad_header(t.f, t.request, 0xFFFBu, layer, n_tok, k, n_expert, n_embd, hc);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+    }
+    std::fwrite(logits, 4, (size_t) (n_tok * n_expert), t.f);
+    std::fwrite(ids, 4, (size_t) (n_tok * k), t.f);
+    std::fwrite(w, 4, (size_t) (n_tok * k), t.f);
+    std::fwrite(y, 4, (size_t) (n_tok * k * n_embd), t.f);
+    std::fwrite(sh, 4, (size_t) (n_tok * n_embd), t.f);
+    std::fwrite(sg, 4, (size_t) n_tok, t.f);
+    std::fwrite(inj, 4, (size_t) (n_tok * hc), t.f);
+}
+
+void router_trace_gradf(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_embd, int64_t hc, const float* R) {
+    if (!router_trace_grad_on() || pos == nullptr || tok == nullptr || R == nullptr || n_tok < 1 || n_tok > 65535) return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    router_trace_grad_header(t.f, t.request, 0xFFFAu, layer, n_tok, 0, 0, n_embd, hc);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+    }
+    std::fwrite(R, 4, (size_t) (n_tok * hc * n_embd), t.f);
 }
 
 int64_t router_trace_prefill_every() {

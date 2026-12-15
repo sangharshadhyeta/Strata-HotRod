@@ -845,6 +845,15 @@ void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok,
 bool router_trace_mixpart_on();
 void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok,
                           int64_t n_embd = strata::kernels::cpu::H);
+/// STRATA_ROUTER_TRACE_GRAD=1 (with the prompt trace; measurement; the last layer only): the recordings of the offline router gradient.
+/// router_trace_grad_on() is false otherwise and both writers are no-ops.  gradl (marker 0xFFFB) is written once per prefill chunk for
+/// the last layer, after its MoE combine inputs are final, with all n_tok rows; gradf (marker 0xFFFA) once per chunk after the last
+/// layer's write, with the residual.  Layouts: tools/predictor/trace_reader.py.
+bool router_trace_grad_on();
+void router_trace_gradl(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_expert, int64_t k, int64_t n_embd,
+                        int64_t hc, const float* logits, const int32_t* ids, const float* w, const float* y, const float* sh, const float* sg,
+                        const float* inj);
+void router_trace_gradf(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_embd, int64_t hc, const float* R);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);

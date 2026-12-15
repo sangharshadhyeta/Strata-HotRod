@@ -12,12 +12,29 @@ RTR2 (engine with STRATA_ROUTER_TRACE_PREFILL=1): u32 'RTR2', then the same reco
            i32 pos | i32 token id | u16[2560] bf16: the mixing half's part of that router input.  Written right after its prefill record;
            iter_records attaches it to that record as the key "xmix" (absent when there is none, and in every file written without the switch).
            A mixpart record that does not follow its prefill record is skipped by size.
+  STRATA_ROUTER_TRACE_GRAD=1 (the last layer only; the GRAD records have their own sizes, read from their headers, not H):
+  grad header (both kinds, 20 bytes): u32 request | u16 marker | u16 layer | u16 n_tok | u8 k | u8 0 | u16 n_expert | u16 n_embd | u16 hc | u16 0
+           (gradf: n_expert 0, k 0).  Sections follow, each whole, n = n_tok, all f32 little-endian unless said:
+  gradl    marker 0xFFFB, all n rows of the chunk: i32 pos | i32 tok per row, then logits[n][n_expert] (the router GEMM's output, before any
+           loop or stand-in change) | ids i32[n][k] (the route's picks) | w[n][k] (the route's weights, as the combine reads them) |
+           y[n][k][n_embd] (the Dm row each (t, j) slot reads, times its row scale when the path has one) | sh[n][n_embd] (the shared
+           expert's output, before its gate) | sg[n] (the shared gate's pre-sigmoid scalar) | inj[n][hc] (the inject the write read).
+           Written after the layer's prefill record (and its mixpart record).  When the record directly follows a prefill record of the same
+           request and layer, and that record's rows are among its rows, it is attached as the key "grad" (a dict: n_tok, k, n_expert, n_embd,
+           hc, pos, tok, logits, ids, w, y, sh, sg, inj); otherwise it is yielded as kind "gradl".
+  gradf    marker 0xFFFA, after the last layer's write of the chunk: i32 pos | i32 tok per row, then R[n][hc][n_embd]: the residual after the
+           last layer (the input of the final read; a control vector is included).  Yielded as kind "gradf".
+           The target of row t is the token of row t + 1; the last row's target is the first token of the next chunk (the next gradf).
+           With want_x False the GRAD records are skipped by size, as the mixpart ones are not.
 """
 import struct, sys
 import numpy as np
 
 H = 2560
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL, MARK_MIXPART = 0xFFFF, 0xFFFE, 0xFFFD, 0xFFFC
+MARK_GRADF, MARK_GRADL = 0xFFFA, 0xFFFB
+GRAD_HDR = 20                                   # 12 bytes (request, marker, layer, n_tok, k, 0) + 8 bytes (n_expert, n_embd, hc, 0)
+F32, I32 = np.dtype("<f4"), np.dtype("<i4")
 
 
 def _is_rtr2(buf):
@@ -41,6 +58,44 @@ def _mixpart_at(buf, off, size, req, lay, n, hidden, want_x):
         return None
     rows = np.frombuffer(buf[off + 12:end].tobytes(), dtype=dt)
     return end, (rows["x"].copy() if want_x else None), rows["pos"].copy(), rows["tok"].copy()
+
+
+def _grad_spec(mark, n, k, ne, nd, hc):
+    """The sections of a GRAD record after its header, as (name, dtype, shape)."""
+    pt = np.dtype([("pos", I32), ("tok", I32)])
+    if mark == MARK_GRADL:
+        return [("pt", pt, (n,)), ("logits", F32, (n, ne)), ("ids", I32, (n, k)), ("w", F32, (n, k)),
+                ("y", F32, (n, k, nd)), ("sh", F32, (n, nd)), ("sg", F32, (n,)), ("inj", F32, (n, hc))]
+    return [("pt", pt, (n,)), ("R", F32, (n, hc, nd))]
+
+
+def _grad_at(buf, off, size, want):
+    """The GRAD record (gradl or gradf, by its marker) at `off`: (end offset, (request, layer), body) where body is a dict of its sections
+    (None when not wanted), or None when the record is cut off by the end of the file."""
+    if off + GRAD_HDR > size:
+        return None
+    req, mark, lay, n, k, _ = struct.unpack_from("<IHHHBB", buf, off)
+    ne, nd, hc, _ = struct.unpack_from("<HHHH", buf, off + 12)
+    spec = _grad_spec(mark, n, k, ne, nd, hc)
+    total = GRAD_HDR + sum(dt.itemsize * int(np.prod(shape)) for _, dt, shape in spec)
+    if off + total > size:
+        return None
+    if not want:
+        return off + total, (req, lay), None
+    p, body = off + GRAD_HDR, {}
+    for name, dt, shape in spec:
+        cnt = dt.itemsize * int(np.prod(shape))
+        body[name] = np.frombuffer(buf[p:p + cnt].tobytes(), dtype=dt).reshape(shape).copy()
+        p += cnt
+    pt = body.pop("pt")
+    body.update(n_tok=n, k=k, n_expert=ne, n_embd=nd, hc=hc, pos=pt["pos"].copy(), tok=pt["tok"].copy())
+    return off + total, (req, lay), body
+
+
+def _grad_rows_match(pos, tok, gpos, gtok):
+    """True when every row of a prefill record (pos, tok) is a row of the gradl record (gpos, gtok) with the same token."""
+    where = {int(p): i for i, p in enumerate(gpos.tolist())}
+    return all(int(p) in where and int(gtok[where[int(p)]]) == int(t) for p, t in zip(pos.tolist(), tok.tolist()))
 
 
 def iter_records(path, want_x=True, hidden=H):
@@ -84,6 +139,10 @@ def iter_records(path, want_x=True, hidden=H):
                 off, xmix, mpos, mtok = mp
                 if want_x and np.array_equal(mpos, rec["pos"]) and np.array_equal(mtok, rec["tok"]):
                     rec["xmix"] = xmix
+            if want_x and rtr2 and off + 12 <= size and struct.unpack_from("<H", buf, off + 4)[0] == MARK_GRADL:
+                got = _grad_at(buf, off, size, True)     # a gradl record of this layer and request, right after the prefill (and mixpart) record
+                if got is not None and got[1] == (req, lay) and _grad_rows_match(rec["pos"], rec["tok"], got[2]["pos"], got[2]["tok"]):
+                    off, _, rec["grad"] = got
             yield rec
         elif layer == MARK_MIXPART and rtr2:            # not directly after its prefill record: skipped by size
             if off + 12 > size:
@@ -92,6 +151,13 @@ def iter_records(path, want_x=True, hidden=H):
             if off + 12 + n * (8 + 2 * hidden) > size:
                 return
             off += 12 + n * (8 + 2 * hidden)
+        elif layer in (MARK_GRADL, MARK_GRADF) and rtr2:   # a gradl or gradf record not attached to a prefill record: a record of its own
+            got = _grad_at(buf, off, size, want_x)
+            if got is None:
+                return                                   # cut by the end of a still-growing file
+            off, (req, lay), body = got
+            if body is not None:
+                yield dict(kind="gradl" if layer == MARK_GRADL else "gradf", request=req, layer=lay, **body)
         else:
             dt = np.dtype([("x", "<u2", (hidden,)), ("ids", "<i2", (k,))])
             if off + 8 + nt * dt.itemsize > size:

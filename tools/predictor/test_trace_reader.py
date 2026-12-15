@@ -220,6 +220,116 @@ def test_mixpart_truncated_is_dropped_and_old_file_has_no_xmix():
         assert all("xmix" not in r for r in iter_records(q) if r["kind"] == "prefill")
 
 
+NE, GK, GN, GHC = 4, 2, 3, 2          # the GRAD records' own sizes in this test (n_expert, k, n_embd, hc): read from their headers
+
+
+def grad_header(f, req, marker, layer, n, k, ne, nd, hc):
+    f.write(struct.pack("<IHHHBB", req, marker, layer, n, k, 0))
+    f.write(struct.pack("<HHHH", ne, nd, hc, 0))
+
+
+def write_gradl(f, req, layer, pos, tok, base):
+    n = len(pos)
+    grad_header(f, req, 0xFFFB, layer, n, GK, NE, GN, GHC)
+    for p, t in zip(pos, tok):
+        f.write(struct.pack("<ii", p, t))
+    f.write((np.arange(n * NE, dtype=np.float32) * 0.5 + base).astype("<f4").tobytes())        # logits
+    f.write((np.arange(n * GK, dtype=np.int32) + base).astype("<i4").tobytes())                 # ids
+    f.write((np.arange(n * GK, dtype=np.float32) * 0.25 + base).astype("<f4").tobytes())        # w
+    f.write((np.arange(n * GK * GN, dtype=np.float32) + base).astype("<f4").tobytes())          # y
+    f.write((np.arange(n * GN, dtype=np.float32) * 2.0 + base).astype("<f4").tobytes())         # sh
+    f.write((np.arange(n, dtype=np.float32) - 1.5 + base).astype("<f4").tobytes())              # sg
+    f.write((np.arange(n * GHC, dtype=np.float32) + 0.125 + base).astype("<f4").tobytes())      # inj
+
+
+def write_gradf(f, req, layer, pos, tok, base):
+    n = len(pos)
+    grad_header(f, req, 0xFFFA, layer, n, 0, 0, GN, GHC)
+    for p, t in zip(pos, tok):
+        f.write(struct.pack("<ii", p, t))
+    f.write((np.arange(n * GHC * GN, dtype=np.float32) + base).astype("<f4").tobytes())         # R
+
+
+def write_rtr2_grad(path):
+    """Request 1: a 2-token prompt, prefill of layer 0 and of layer 1 (the last layer), then layer 1's MIXPART, GRADL and GRADF records.
+    Request 2: a 1-token prompt whose GRADL and GRADF records follow no prefill record (they stand alone)."""
+    with open(path, "wb") as f:
+        f.write(b"RTR2")
+        f.write(struct.pack("<IHHI", 1, 0xFFFE, 0, 2))
+        for layer in (0, 1):
+            f.write(struct.pack("<IHHHBB", 1, 0xFFFD, layer, 2, K, 0))
+            for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+                f.write(struct.pack("<ii", pos, tok))
+                f.write(bf16_row(10 * layer + j).tobytes())
+                f.write(np.arange(K, dtype=np.int16).tobytes())
+            if layer == 1:
+                f.write(struct.pack("<IHHHBB", 1, 0xFFFC, 1, 2, 0, 0))
+                for j, (pos, tok) in enumerate(((0, 100), (1, 101))):
+                    f.write(struct.pack("<ii", pos, tok))
+                    f.write(bf16_row(300 + j).tobytes())
+                write_gradl(f, 1, 1, [0, 1], [100, 101], 1000.0)
+                write_gradf(f, 1, 1, [0, 1], [100, 101], 5000.0)
+        f.write(struct.pack("<IHHI", 2, 0xFFFE, 0, 1))
+        write_gradl(f, 2, 1, [6], [777], 2000.0)
+        write_gradf(f, 2, 1, [6], [777], 7000.0)
+
+
+def test_grad_kinds_and_attach():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_grad(p)
+        kinds = [r["kind"] for r in iter_records(p)]
+        assert kinds == ["request", "prefill", "prefill", "gradf", "request", "gradl", "gradf"], kinds
+        pf = [r for r in iter_records(p) if r["kind"] == "prefill"]
+        assert "grad" not in pf[0] and "grad" in pf[1] and "xmix" in pf[1]      # gradl attached after the mixpart record
+        g = pf[1]["grad"]
+        assert g["n_tok"] == 2 and g["k"] == GK and g["n_expert"] == NE and g["n_embd"] == GN and g["hc"] == GHC
+        assert g["pos"].tolist() == [0, 1] and g["tok"].tolist() == [100, 101]
+        assert g["logits"].shape == (2, NE) and g["logits"].dtype == np.float32
+        assert np.array_equal(g["logits"], (np.arange(2 * NE, dtype=np.float32) * 0.5 + 1000.0).reshape(2, NE))
+        assert g["ids"].dtype == np.int32 and np.array_equal(g["ids"], (np.arange(2 * GK) + 1000.0).astype(np.int32).reshape(2, GK))
+        assert np.array_equal(g["w"], (np.arange(2 * GK, dtype=np.float32) * 0.25 + 1000.0).reshape(2, GK))
+        assert g["y"].shape == (2, GK, GN) and np.array_equal(g["y"].reshape(-1), np.arange(2 * GK * GN, dtype=np.float32) + 1000.0)
+        assert np.array_equal(g["sh"], (np.arange(2 * GN, dtype=np.float32) * 2.0 + 1000.0).reshape(2, GN))
+        assert np.array_equal(g["sg"], np.array([-1.5, -0.5], np.float32) + 1000.0)
+        assert g["inj"].shape == (2, GHC) and np.array_equal(g["inj"].reshape(-1), np.arange(2 * GHC, dtype=np.float32) + 1000.125)
+        gf = [r for r in iter_records(p) if r["kind"] == "gradf"]
+        assert [r["request"] for r in gf] == [1, 2] and gf[0]["layer"] == 1 and gf[0]["n_tok"] == 2
+        assert gf[0]["pos"].tolist() == [0, 1] and gf[0]["tok"].tolist() == [100, 101]
+        assert gf[0]["R"].shape == (2, GHC, GN) and np.array_equal(gf[0]["R"].reshape(-1), np.arange(2 * GHC * GN, dtype=np.float32) + 5000.0)
+
+
+def test_grad_standalone_records():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_grad(p)
+        gl = [r for r in iter_records(p) if r["kind"] == "gradl"]
+        assert len(gl) == 1 and gl[0]["request"] == 2 and gl[0]["layer"] == 1 and gl[0]["n_tok"] == 1
+        assert gl[0]["pos"].tolist() == [6] and gl[0]["tok"].tolist() == [777]
+        assert np.array_equal(gl[0]["ids"], (np.arange(GK) + 2000).astype(np.int32).reshape(1, GK))
+        assert np.array_equal(gl[0]["sg"], np.array([2000 - 1.5], np.float32))
+        gf = [r for r in iter_records(p) if r["kind"] == "gradf" and r["request"] == 2][0]
+        assert gf["R"].shape == (1, GHC, GN) and np.array_equal(gf["R"].reshape(-1), np.arange(GHC * GN, dtype=np.float32) + 7000.0)
+        r = read_trace(p, want_x=False)
+        assert r["records"] == 0                        # the GRAD records are not decode rows
+
+
+def test_grad_want_x_false_skips_and_cut_is_dropped():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t.bin")
+        write_rtr2_grad(p)
+        kinds = [r["kind"] for r in iter_records(p, want_x=False)]
+        assert kinds == ["request", "prefill", "prefill", "request"], kinds
+        size = os.path.getsize(p)
+        with open(p, "r+b") as f:
+            f.truncate(size - 4)                          # cut inside the last gradf
+        kinds = [r["kind"] for r in iter_records(p)]
+        assert kinds == ["request", "prefill", "prefill", "gradf", "request", "gradl"], kinds
+        q = os.path.join(d, "old.bin")
+        write_rtr2(q)
+        assert all("grad" not in r for r in iter_records(q))
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
