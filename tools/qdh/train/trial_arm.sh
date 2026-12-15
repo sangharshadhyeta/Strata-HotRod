@@ -67,7 +67,14 @@ else
   envjson STRATA_LEARN_PROFILE=0 STRATA_LA_LEARN=0 STRATA_QDH_ROW="$SPEC" > "$T/q4_extra_env.json"
 fi
 
+T_START0=$(date +%s.%N)
 start35 "$TREE" "$TAG"
+T_START1=$(date +%s.%N)
+# the server start: seconds from the start call to READY (includes the config generation and the checks of start35,
+# a few seconds more than the bare launch); written for the budget (calibrate.py --probe-results --start-s)
+awk -v a="$T_START0" -v b="$T_START1" -v r="$READY_OK" 'BEGIN{printf "%.1f\n", b-a}' > "$D/start_s.txt"
+echo "ready $READY_OK" >> "$D/start_s.txt"
+stamp "trial $TAG: server start $(head -1 "$D/start_s.txt") s, ready $READY_OK"
 RC=3
 if [ "$READY_OK" = 1 ] && "$VENV_PY" -I "$HERE/cfg_check.py" "$T/lan_cfg.json" "$MAXTOK" > "$D/cfg_unbounded.txt" 2>&1; then
   "$VENV_PY" -I "$GATE/unbounded_ask.py" --url http://127.0.0.1:8095 --api-key "$KEY" \

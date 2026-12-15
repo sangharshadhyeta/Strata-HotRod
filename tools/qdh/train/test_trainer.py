@@ -408,21 +408,44 @@ class SizeAdviceTests(unittest.TestCase):
     def test_probe_reader_uses_the_probe_answers(self):
         d = tempfile.mkdtemp()
         try:
-            pf = PB.write_jsonl(PB.make_probe(1, "cheap"), os.path.join(d, "probe.jsonl"))
+            pf = PB.write_jsonl(PB.make_probe_all(1), os.path.join(d, "probe.jsonl"))
             items = PB.read_jsonl(pf)
             qs = []
             for it in items:
                 right = it["family"] != "lcg_parity"
-                qs.append({"id": it["id"], "status": "DONE", "finish_reason": "stop", "completion_tokens": 4000,
+                tok = {"tiny": 1500, "cheap": 5000, "big": 9000}[it["level"]]
+                qs.append({"id": it["id"], "status": "DONE", "finish_reason": "stop", "completion_tokens": tok,
                            "content": ans(it["answer"] if right else "0")})
             with open(os.path.join(d, "res_p.json"), "w") as fo:
                 json.dump({"questions": qs}, fo)
             tab = CAL.probe_scan([d], pf)
-            self.assertEqual(tab["lcg_parity"]["right"], 0)
-            self.assertEqual(tab["modpow"]["right"], 1)
-            self.assertEqual(tab["modpow"]["advice"], "in band")   # 4000 tokens is inside the 3K-10K band
+            self.assertEqual(tab["cheap/lcg_parity"]["right"], 0)
+            self.assertEqual(tab["tiny/modpow"]["right"], 1)
+            self.assertEqual(tab["cheap/modpow"]["advice"], "in band")   # 5000 tokens is inside the 3K-10K band
+            self.assertTrue(tab["tiny/modpow"]["advice"].startswith("too small"))
+            rep = CAL.probe_report([d], pf, 180.0, 8.0, 6, 180.0)
+            self.assertEqual(rep["recommended"], "cheap")
+            self.assertIn("cheap", rep["estimates"])
+            self.assertGreater(rep["estimates"]["cheap"]["trials"], 0)
         finally:
             shutil.rmtree(d)
+
+    def test_probe_sets_have_three_sizes_and_distinct_ids(self):
+        items = PB.make_probe_all(2)
+        self.assertEqual(len(items), 30)
+        self.assertEqual(len({q["id"] for q in items}), 30)
+        self.assertEqual({q["level"] for q in items}, {"tiny", "cheap", "big"})
+
+    def test_sizes_are_ordered(self):
+        for fam in PB.TRAIN_FAMILIES:
+            lens = [len(PB.make_item(fam, 4100, "x", "train", lev)["answer"]) for lev in ("tiny", "cheap", "big", "hard")]
+            self.assertLessEqual(lens[0], lens[1] + 2)
+            self.assertLessEqual(lens[1], lens[3])
+
+    def test_recommend_prefers_the_in_band_level(self):
+        self.assertEqual(CAL.recommend({"tiny": 1500.0, "cheap": 5000.0, "big": 12000.0}), ("cheap", 5000.0))
+        self.assertEqual(CAL.recommend({"tiny": 1500.0, "cheap": 2000.0, "big": 12000.0})[0], "cheap")  # none in band: nearest the middle
+        self.assertEqual(CAL.recommend({"tiny": None, "cheap": None}), (None, None))
 
 
 class CheapLevelTests(unittest.TestCase):

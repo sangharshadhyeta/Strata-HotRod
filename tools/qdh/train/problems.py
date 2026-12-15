@@ -57,52 +57,69 @@ def _divisors(n):
     return sorted(out)
 
 
-def gen_bigint_mul_add(seed, cheap=False):
+def _sizes(level):
+    """The size knob of every family: tiny < cheap < big < hard (hard = the panel's sizes).  Measured: hard only (13K-48K
+    tokens).  tiny and big are picked by scaling cheap (exponents and operands about /3 and x2) and are MEASURED by the
+    probe (run_probe.sh); their token counts are not known until then."""
+    return {
+        "tiny":  dict(a=(10 ** 3, 10 ** 4), b=(10, 100), c=(10 ** 2, 10 ** 2 + 1), base=2, k=(3, 5),
+                      ds_n=(8, 25), bc_n=(8, 20), mp_k=(1, 3), mp_m=(100, 999), n_lcg=(10, 50), dp=(30, 300, 8)),
+        "cheap": dict(a=(10 ** 5, 10 ** 7), b=(10 ** 2, 10 ** 4), c=(10 ** 3, 10 ** 5), base=3, k=(6, 10),
+                      ds_n=(20, 60), bc_n=(15, 45), mp_k=(3, 6), mp_m=(1000, 9999), n_lcg=(40, 200), dp=(100, 2000, 12)),
+        "big":   dict(a=(10 ** 7, 10 ** 9), b=(10 ** 4, 10 ** 5), c=(10 ** 5, 10 ** 6), base=3, k=(10, 14),
+                      ds_n=(60, 120), bc_n=(45, 90), mp_k=(6, 9), mp_m=(10000, 99999), n_lcg=(200, 600), dp=(2000, 6000, 18)),
+        "hard":  dict(a=(10 ** 15, 10 ** 18), b=(10 ** 7, 10 ** 9), c=(10 ** 10, 10 ** 13), base=7, k=(20, 30),
+                      ds_n=(150, 400), bc_n=(60, 200), mp_k=(12, 18), mp_m=(100000, 1000000), n_lcg=(1000, 5000),
+                      dp=(2000, 20000, 24)),
+    }[level]
+
+
+def gen_bigint_mul_add(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
-    if cheap:
-        a, b = r.randrange(10 ** 5, 10 ** 7), r.randrange(10 ** 2, 10 ** 4)
-        c = 10 ** r.randint(3, 5)
-        base, k = 3, r.randint(6, 10)
-    else:
-        a = r.randrange(10 ** 15, 10 ** 18)
-        b = r.randrange(10 ** 7, 10 ** 9)
-        c = 10 ** r.randint(10, 13)
-        base, k = 7, r.randint(20, 30)
+    a = r.randrange(*z["a"])
+    b = r.randrange(*z["b"])
+    c = 10 ** r.randint(len(str(z["c"][0])) - 1, len(str(z["c"][1])) - 1)
+    base, k = z["base"], r.randint(*z["k"])
     ans = a * b + c - base ** k
     return "Compute exactly: %d * %d + %d - %d to the power %d. Give the integer." % (a, b, c, base, k), str(ans)
 
 
-def gen_digit_sum_pow(seed, cheap=False):
+def gen_digit_sum_pow(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
-    base, n = r.choice([2, 3, 5, 7]), (r.randint(20, 60) if cheap else r.randint(150, 400))
+    base, n = r.choice([2, 3, 5, 7]), r.randint(*z["ds_n"])
     ans = sum(int(ch) for ch in str(base ** n))
     return "What is the sum of the decimal digits of %d to the power %d?" % (base, n), str(ans)
 
 
-def gen_bit_count_pow(seed, cheap=False):
+def gen_bit_count_pow(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
-    base, n = r.choice([3, 5, 6, 7]), (r.randint(15, 45) if cheap else r.randint(60, 200))
+    base, n = r.choice([3, 5, 6, 7]), r.randint(*z["bc_n"])
     ans = bin(base ** n).count("1")
     return "How many 1 bits are there in the binary representation of %d to the power %d?" % (base, n), str(ans)
 
 
-def gen_modpow(seed, cheap=False):
+def gen_modpow(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
     a = r.randint(2, 30)
-    k = r.randint(3, 6) if cheap else r.randint(12, 18)
-    m = r.randrange(1000, 10000) if cheap else r.randrange(100000, 1000000)
+    k = r.randint(*z["mp_k"])
+    m = r.randrange(*z["mp_m"])
     while not _is_prime(m):
         m += 1
     ans = pow(a, 10 ** k, m)
     return ("What is %d to the power 10^%d modulo %d? Give the remainder, from 0 to %d." % (a, k, m, m - 1)), str(ans)
 
 
-def gen_lcg_parity(seed, cheap=False):
+def gen_lcg_parity(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
     a = r.choice([48271, 16807, 69621, 40692])
     m = 2147483647
     x0 = r.randint(1, 1000)
-    n = r.randint(40, 200) if cheap else r.randint(1000, 5000)
+    n = r.randint(*z["n_lcg"])
     x, even = x0, 0
     for _ in range(n):
         x = (a * x) % m
@@ -113,9 +130,10 @@ def gen_lcg_parity(seed, cheap=False):
     return prompt, str(even)
 
 
-def gen_divisor_product(seed, cheap=False):
+def gen_divisor_product(seed, level="hard"):
+    z = _sizes(level)
     r = random.Random(seed)
-    lo, hi, need = (100, 2000, 12) if cheap else (2000, 20000, 24)
+    lo, hi, need = z["dp"]
     while True:
         n = r.randint(lo, hi)
         if len(_divisors(n)) >= need:
@@ -134,13 +152,13 @@ GENERATORS = {
     "lcg_parity": gen_lcg_parity,
     "divisor_product": gen_divisor_product,
 }
-LEVEL_CHOICES = ("hard", "cheap")
+LEVEL_CHOICES = ("tiny", "cheap", "big", "hard")
 
 
 def make_item(family, seed, qid, split, level="hard"):
     if level not in LEVEL_CHOICES:
-        raise ValueError("level is hard or cheap: %r" % (level,))
-    prompt, answer = GENERATORS[family](seed, cheap=(level == "cheap"))
+        raise ValueError("level is one of %s: %r" % (", ".join(LEVEL_CHOICES), level))
+    prompt, answer = GENERATORS[family](seed, level)
     return {"id": qid, "q": family, "family": family, "split": split, "seed": seed, "level": level,
             "prompt": prompt + SUFFIX, "answer": answer}
 
@@ -155,11 +173,24 @@ def make_val_block(block, k=6, level="hard"):
 
 
 def make_probe(per_family=2, level="cheap", seed0=5000):
-    """A probe set for the host alone (calibrate.py): per_family items of each TRAIN family at a level."""
+    """A probe set for the host alone (calibrate.py): per_family items of each TRAIN family at one level.  Ids carry the
+    level: pr_<level>_<family>_<i>."""
     out = []
     for f_i, fam in enumerate(TRAIN_FAMILIES):
         for i in range(per_family):
-            out.append(make_item(fam, seed0 + 10 * f_i + i, "pr_%s_%02d" % (fam, i), "probe", level))
+            out.append(make_item(fam, seed0 + 10 * f_i + i, "pr_%s_%s_%02d" % (level, fam, i), "probe", level))
+    return out
+
+
+PROBE_LEVELS = ("tiny", "cheap", "big")
+
+
+def make_probe_all(per_family=2):
+    """The three size sets, one file: tiny, cheap and big, per_family items of each TRAIN family per level.  The seeds
+    differ by level so no item repeats across sets."""
+    out = []
+    for j, lev in enumerate(PROBE_LEVELS):
+        out += make_probe(per_family, lev, seed0=5000 + 1000 * j)
     return out
 
 

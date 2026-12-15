@@ -112,8 +112,8 @@ def advice(median_tokens):
 
 
 def probe_scan(dirs, probe_file):
-    """Per family at the cheap level: the finished right answers' tokens and the advice (the probe items' answers are
-    in the probe file, not the panel)."""
+    """Per (level, family): the finished right answers' tokens and the advice (the probe items' answers are in the probe
+    file, not the panel).  Keys are 'level/family'."""
     items = {q["id"]: q for q in PB.read_jsonl(probe_file)}
     by_fam = {}
     for d in dirs:
@@ -128,15 +128,57 @@ def probe_scan(dirs, probe_file):
                     continue
                 right = q.get("status") == "DONE" and q.get("finish_reason") == "stop" and \
                     RU.is_correct(q.get("content") or "", it["answer"])
-                g = by_fam.setdefault(it["family"], {"tokens": [], "n": 0})
+                key = "%s/%s" % (it.get("level", "?"), it["family"])
+                g = by_fam.setdefault(key, {"tokens": [], "n": 0, "tokens_all": []})
                 g["n"] += 1
+                if q.get("completion_tokens") and q.get("status") == "DONE":
+                    g["tokens_all"].append(float(q["completion_tokens"]))
                 if right and q.get("completion_tokens"):
                     g["tokens"].append(float(q["completion_tokens"]))
     out = {}
-    for fam, g in sorted(by_fam.items()):
+    for key, g in sorted(by_fam.items()):
         med = statistics.median(g["tokens"]) if g["tokens"] else None
-        out[fam] = {"n": g["n"], "right": len(g["tokens"]), "median_tokens": med, "advice": advice(med)}
+        out[key] = {"n": g["n"], "right": len(g["tokens"]), "median_tokens": med, "advice": advice(med),
+                    "tokens": g["tokens"], "tokens_finished": g["tokens_all"]}
     return out
+
+
+def recommend(levels):
+    """levels: {level: median tokens or None}.  Returns (level, median) of the in-band level nearest the band's middle,
+    or the level nearest the band when none is in band, or (None, None)."""
+    lo, hi = TARGET_TOKENS
+    mid = (lo + hi) / 2.0
+    cands = [(lev, m) for lev, m in levels.items() if m is not None]
+    if not cands:
+        return None, None
+    inband = [c for c in cands if lo <= c[1] <= hi]
+    pool = inband or cands
+    return min(pool, key=lambda c: abs(c[1] - mid))
+
+
+def probe_report(dirs, probe_file, start_s, hours, k, cap_s):
+    """The table per level/family, the recommended level, and the trials-per-night estimate with the measured start and
+    the recommended level's median tokens (budget.estimate)."""
+    import budget as BG
+    tab = probe_scan(dirs, probe_file)
+    levels = {}
+    for key, g in tab.items():
+        lev = key.split("/")[0]
+        levels.setdefault(lev, []).extend(g["tokens"])
+    med = {lev: (statistics.median(v) if v else None) for lev, v in levels.items()}
+    rec_lev, rec_med = recommend(med)
+    lines = []
+    for key, g in tab.items():
+        lines.append("%-26s right %d of %d, median tokens %s: %s" % (key, g["right"], g["n"], g["median_tokens"], g["advice"]))
+    for lev in ("tiny", "cheap", "big"):
+        if lev in med:
+            lines.append("level %-6s median tokens of the right answers %s -> %s" % (lev, med[lev], advice(med[lev])))
+    est = {}
+    for lev in sorted(med):
+        if med[lev] is not None:
+            est[lev] = BG.estimate(hours, k, min(cap_s, 600.0), med[lev], BG.TOK_S, start_s, 2)
+    return {"table": tab, "levels": med, "recommended": rec_lev, "recommended_median": rec_med,
+            "estimates": est, "lines": lines}
 
 
 def main(argv):
@@ -147,17 +189,30 @@ def main(argv):
     ap.add_argument("--probe-out", default="", help="write the cheap probe set (JSONL) to this path and exit")
     ap.add_argument("--probe-results", default="", help="a result dir of the probe set (with --probe-file)")
     ap.add_argument("--probe-file", default="")
+    ap.add_argument("--start-s", type=float, default=None, help="the measured server start (s); with --probe-results")
+    ap.add_argument("--hours", type=float, default=8.0)
+    ap.add_argument("--train-k", type=int, default=6)
+    ap.add_argument("--cap-s", type=float, default=180.0)
     a = ap.parse_args(argv)
     if a.probe_out:
-        PB.write_jsonl(PB.make_probe(2, "cheap"), a.probe_out)
-        print("wrote the cheap probe set to", a.probe_out)
+        PB.write_jsonl(PB.make_probe_all(2), a.probe_out)
+        print("wrote the probe set (tiny, cheap, big: 2 items per family each, 30 items) to", a.probe_out)
         return 0
     if a.probe_results:
         if not a.probe_file:
             ap.error("--probe-results needs --probe-file")
-        tab = probe_scan([a.probe_results], a.probe_file)
-        for fam, g in tab.items():
-            print("%-18s right %d of %d, median tokens %s: %s" % (fam, g["right"], g["n"], g["median_tokens"], g["advice"]))
+        if a.start_s is None:
+            ap.error("--probe-results needs --start-s (the measured server start)")
+        rep = probe_report([a.probe_results], a.probe_file, a.start_s, a.hours, a.train_k, a.cap_s)
+        for line in rep["lines"]:
+            print(line)
+        print("recommended level: %s (median %s tokens)" % (rep["recommended"], rep["recommended_median"]))
+        for lev, est in rep["estimates"].items():
+            print("estimate at level %-6s: %d trials, %d generations per %g h (question %.1f s, session %.0f s, start %.0f s)"
+                  % (lev, est["trials"], est["generations"], a.hours, est["question_s"], est["session_s"], a.start_s))
+        if a.out:
+            with open(a.out, "w") as f:
+                json.dump({k: v for k, v in rep.items() if k != "lines"}, f, indent=1, default=str)
         return 0
     if not a.dirs:
         ap.error("give result dirs, or --probe-out / --probe-results")

@@ -3,9 +3,9 @@
 Status (16 Dec, updated): WRITTEN AND UNIT-TESTED, NOT RUN ON THE ENGINE. No server was started and 8095 and the GPU were
 not touched. The dry run used a stub engine. The demand gate keys are live in the spec writer (committed on this branch in
 row_specs.py, section "Demand gate" of donor_pool_notes.md), and the trainer trains them. The cheap curriculum and the
-question cap are in (see "Question cap and the cheap curriculum"). 66 unit tests.
+question cap are in (see "Question cap and the cheap curriculum"). A probe run is written, not run (see "Probe run").
 
-Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (66 tests).
+Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (69 tests).
 
 ## What it trains, and how a trial is scored
 
@@ -160,7 +160,34 @@ MEASURED. The measured lengths are for the hard panel sizes only (13K-48K tokens
     calibrate.py --probe-results DIR/probe_results --probe-file DIR/probe.jsonl
 
 It prints, per family, the median tokens of the finished right answers and "in band" / "too big: halve" / "too small:
-double". Adjust the generator sizes by that advice and re-make the sets. The probe itself has NOT been run.
+double". The probe run is described in "Probe run (written, not run)". The probe itself has NOT been run.
+
+## Probe run (written, not run)
+
+`/root/.claude/jobs/743230e4/tmp/run_probe.sh RUN_DIR [LEVELS]` (outside the repo: it is the job's script). It takes the
+8095 lock, stops 8095, runs the 35B host ALONE on the probe items (no STRATA_QDH_ROW: the same `trial_arm.sh` machinery,
+learned-folder copies and hashes, Unsloth exports unset in the EXIT trap), with the 180 s cap per question and the
+thinking recorded, in ONE server start. It measures the start (`trials/probe_host/start_s.txt`, launch to READY, including
+the config generation of start35: a few seconds more than the bare launch). Then it restores normal serving through
+`trial_arm.sh end`, writes `probe_results/res_probe.json`, and prints `calibrate.py --probe-results` (advice per level
+and family) and `trainer.py estimate` with the MEASURED start and the recommended level's median tokens.
+
+Probe sets: `calibrate.py --probe-out` writes `outcome_sets/probe_all.jsonl`: tiny, cheap and big, 2 items per family
+each (30 items; ids pr_<level>_<family>_<i>). LEVELS = `cheap` alone runs 10 items.
+
+How the three sizes were picked (guesses, MEASURED by the probe, not known yet):
+- tiny: exponents and operands about a third of cheap (e.g. 2^n for n in 8-25; 10^3-10^4 operands). Expected 1-3K tokens.
+- cheap: the brief's band (3K-10K tokens; the sizes described above).
+- big: exponents about twice cheap (e.g. 3^10-3^14, 10^4-10^5 operands, 10^6-10^9 modulus, N 200-600). Expected 8-15K
+  tokens; within the 180 s cap (about 20K tokens) only if the estimate holds.
+- hard: the panel's sizes (13K-48K tokens), not probed: too long for the 180 s cap.
+The probe's advice picks the level in band (nearest the middle, 6,500); if none is in band it picks the nearest, and the
+advice says "too big: halve" or "too small: double". The same night can therefore switch the level with `--level` without
+another probe.
+
+GPU time: each item runs to its end or the 180 s cap. Arm total = N x 180 s: 30 items at most 90 min, 10 items at most
+30 min, plus one measured start and the restore. The expected time is well under the cap total for cheap sizes
+(3K-10K tokens = 27-91 s at 110 tok/s).
 
 ## Demand gate keys (now trained)
 
