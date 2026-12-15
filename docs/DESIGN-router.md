@@ -269,3 +269,52 @@ measure (flags honest step-by-step work); route periodicity as a signal; self-pr
    scores before anything else is tried.
 4. The history input live.
 5. Donor experts as outputs, once the pipeline stages make a donor expert usable and a target is decided.
+
+## 10. 15 Dec 2026: what the day's tests changed
+
+Records: `Strata-qdh-stage/docs/RESULTS-hybrid-small-tests-15dec.md` (hybrid tests), `docs/STATUS-router.md` (backward path), raw data under
+`/mnt/nvme/strata-data/qdh/gate/small/` and `/mnt/nvme/strata-data/qdh/router/{grad1,grad2}/`.
+
+### 10.1 Measured today
+- **Imitation cannot teach a router to read the past** (offline, held-out kinds): the mixing-step part as an extra input adds +0.0 to +0.3 points to predicting
+  the model's own routing, the route so far under 1 point, 8 more ranks about +1; "already had" vs "new" is carried as well by the mixing part as by the rest of
+  the state (97% / 96% in attention layers), not better. The model's routing was trained blind to the past, so imitating it cannot reward reading it. The target must
+  be next-token loss (the matched paper's, arXiv 2609.20974) and therefore needs a gradient.
+- **Backward path, stage A (last layer, layer 39, expert 162), engine finite difference through STRATA_ROUTER_DELTA, 20 prompts:** at alpha +-0.01 the measured loss
+  change is +104.7 / -135.7 against the gradient's predicted +53.7 / -53.8 (sign right, size 2.0-2.5x). Smaller alphas (+-0.003, +-0.001) pending; the f32 check of the
+  reconstructed head was killed at its 2 GB cap (exit 137) and has to be re-run with more memory. The torch head differs from the engine's own score by up to 8% on one
+  text type (perplexity 37.5 vs 34.7), so the "measured" side must also be taken from the engine's own scorer, not only from the torch head.
+- **Hybrid (35B host, QFN donor expert 37 mixed into layer 0 at weight 0.1, input-fitted maps):** the row applies (engine lines), costs about 8% speed (114 vs 124 tok/s),
+  does no harm; d089 6/6 right with the row vs 4/7 without (not significant, p about 0.12); 12 hard questions: row on 7 right / 0 wrong, off 6 right (twice), a
+  perturbation-only control (donor map row-permuted: same size, no alignment) 6 right; differences are inside the run-to-run spread. Five questions (d081-83, d091,
+  d133: big-integer, modular, counting) are unfinished at 12,000 tokens in every arm. NOT shown: that the donor adds knowledge.
+- **Engine repeatability:** in the serving regime the engine is not repeatable run to run; in the exact regime (stand-ins, mask, learners, layer-live, tuner off) it
+  is bit-repeatable (pipeline lead, 15 Dec). Per-token comparisons must use the exact regime.
+
+### 10.2 What it changes
+1. **A gradient gate before any training.** No router is trained on the analytic gradient until it matches an independent forward-only measurement within a bar set
+   in advance (proposed: ratio 0.9-1.1 at alphas where the curve is linear, both signs, on at least two layers). A router trained with a wrong gradient is a wrong router.
+2. **The forward-only backstop is the independent check and the fallback.** Loss = the engine's own teacher-forced negative log-likelihood (quant_quality scorer),
+   not the torch head. Directions: the existing rank-1 side files (RDL1, W' = W + alpha b v^T). Tests: (a) finite difference along the analytic direction vs the
+   analytic prediction; (b) finite difference along random rank-1 directions vs the analytic directional derivative; (c) a few SPSA steps on a low-rank correction
+   of one layer, held-out NLL going down. If the analytic path stays off, SPSA-style forward-only training of a low-rank correction is the route; it costs one
+   engine evaluation (about 45 s per 20 prompts) per probe.
+3. **Attention as a router input (the matched paper's form)** is tested offline first: STRATA_ROUTER_TRACE_ATTNW (rt-attn f0a7cbee7) records each attention layer's
+   probabilities over the last M positions; the AAR form (g_attn = A^T [w || log(1+|DFT w|)], gate alpha = sigmoid(G [h || w]), original router kept, standard routing
+   recovered at alpha = 0) is fitted on recordings against next-token loss once the gradient gate passes, and compared with our mixing-part input.
+4. **The donor changes from "which expert, always" to "when, and how well mapped" (10.3).**
+
+### 10.3 Teaching the system when to use the donor and how well it is mapped (forward-only, weights frozen)
+- **Label, per token, from the scorer in the exact regime:** b_t = NLL_off(t) - NLL_on(t): positive where mixing the donor in made the model's own next token more
+  likely. It needs only two teacher-forced passes of the same text (row off, row on) and is bit-reproducible in the exact regime. The perturbation-only control gives
+  the distribution of b_t for a nudge with no donor information: the gate threshold must sit above that noise, per layer.
+- **Gate:** a small head g(x_t, m_t) on the host state at the layer (recorded states exist: rtr2 recordings), trained to predict b_t (regression, then thresholded), output
+  a weight in [0, w_max]; applies the donor row only where predicted gain exceeds cost (the row costs about 8% when always on, so the saving is the tokens it skips).
+- **"How well it is mapped" is a measurable input m_t:** the round-trip error of the input map on this token (map host state to donor space and back, relative error),
+  the donor expert's own router score for the mapped input, and whether the donor expert is resident. Where the map is poor the gain label is noise or negative, so the gate
+  learns to stay off; where it is good and the donor expert is relevant, the label is positive.
+- **Which donor expert:** the same label per candidate expert (NLL gain when that expert alone is mixed in) gives the targets for choosing among donor experts, i.e. the
+  donor-router mode; the output-fitted return map (expert_probe return-map, running 15 Dec) decides how good the maps are before any of this is worth training.
+- **Held-out evaluation:** text kinds not used for training; report gain on the tokens the gate selects against a random selection of the same size and against the
+  always-on row; any exact-answer question that turns wrong disqualifies the setting (panel rule).
+- **Later, end to end:** once the gradient gate (10.2.1) passes, the same gate can be trained on the next-token loss through the frozen model instead of the label.
