@@ -3652,11 +3652,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
-    if (hits.d_res == nullptr || hits.cache_base == nullptr || hits.blob <= 0) {
-        err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with "
-              "--expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above "
-              "says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, "
-              "images on the CPU)";
+    // d_res is set only when a profile is loaded (graph_hits: no profile, or no_pool, leaves it null); checked first, so a
+    // run without a profile is told about the profile even when its cache is off too
+    if (hits.d_res == nullptr) {
+        err = "verify: needs a profile-filled VRAM expert tier, and this run has no --expert-profile - start it with "
+              "--expert-profile (a profile.bin) and --expert-cache; the verify windows need that tier";
+        return false;
+    }
+    // cache_base is null when the expert cache is off (--expert-cache 0, or --expert-cache auto found no VRAM for it)
+    if (hits.cache_base == nullptr) {
+        err = "verify: no VRAM was left for the profile-filled expert tier (--expert-cache auto) - the 'no VRAM is left "
+              "for the expert cache' line above says how much is short and what makes room (a smaller --max-context, "
+              "--kv q4_0, setup --draft-vocab en, images on the CPU)";
+        return false;
+    }
+    if (hits.blob <= 0) {
+        err = "verify: no VRAM was left for the profile-filled expert tier (--expert-cache auto) - the 'no VRAM is left "
+              "for the expert cache' line above says how much is short and what makes room (a smaller --max-context, "
+              "--kv q4_0, setup --draft-vocab en, images on the CPU)";
         return false;
     }
     std::string why;
