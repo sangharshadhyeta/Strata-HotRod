@@ -1,5 +1,10 @@
 # Router work - status (lead: Opus; hands-on: Haiku agents). Companion to DESIGN-router.md.
 
+**GPU queue (15 Dec 11:40):** running - rt_attn1.sh (build rt-attn, record the paired cases with the attention window;
+lock released after restore, analysis outside). Next ready: rt_grad2.sh part B (engine finite difference) as soon as the
+stage-A 2 GB fix lands (its plan step imports stage_a.py). After that the GPU queue is EMPTY unless stated here.
+**Rule (15 Dec):** the 8095 lock is held only around build, engine runs and restore; all analysis runs outside it, beside the
+server, one job at a time under a 2 GB cap (start when >= 3500 MB available).
 **Rule (14 Dec):** STRATA_LEARN_PROFILE=0 does NOT cover the look-ahead learner: its file predictor-<id>.bin is loaded and
 saved beside --expert-profile (the 35B: /mnt/nvme/qwen4-pack/learned/). Every test runs from a copied learned folder
 (lafix_ab.sh / RT_PROFILE_DIR) or with STRATA_LA_LEARN=0.
