@@ -1371,6 +1371,10 @@ class StrataEngine:
         # STRATA_HARM_IDLE: a harm pass (Service.harm_pass) asks the engine for an exact recompute of its tokens
         if sampling.get("_strata_harm") is True:
             keys += " harm=1"
+            # round 4: the index where the reply starts in the pass's tokens (only sent for a greedy request, see harm_greedy)
+            hf = sampling.get("_strata_harm_from")
+            if isinstance(hf, int) and not isinstance(hf, bool) and hf > 0:
+                keys += f" harm_from={hf}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -3841,6 +3845,21 @@ def harm_pass_due(now: float, last_active: float, wait: float, held, done) -> bo
     return list(held) != (list(done) if done is not None else None)
 
 
+def harm_greedy(sampling: dict) -> bool:
+    """STRATA_HARM_IDLE (round 4): True when the request's served tokens are the argmax of its logits, so the harm pass may compare
+    them with the exact argmax.  Greedy = temperature absent or <= 0 (the engine's default), and no penalty or logit bias (those
+    change the pick away from the raw argmax).  `sampling` is the merged dict the request runs with (run() merges the defaults)."""
+    t = sampling.get("temperature")
+    if t is not None and not (isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0):
+        return False
+    identity = {"repetition_penalty": 1.0, "frequency_penalty": 0.0, "presence_penalty": 0.0, "logit_bias": {}}
+    for k, neutral in identity.items():
+        v = sampling.get(k)
+        if v is not None and v != neutral:
+            return False
+    return True
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4583,27 +4602,39 @@ class Service:
                     self.harm_last_active = now
                     continue
                 held = getattr(self.pcache, "held", None) if self.pcache is not None else None
+                # the reply's start is known only for a greedy request that the prompt cache recorded (PromptCache.after);
+                # a sampled or unrecorded conversation gets no pass
+                hh = getattr(self.pcache, "held_harm", None) if self.pcache is not None else None
+                if not held or hh is None or hh[0] != len(held):
+                    continue
                 if not harm_pass_due(now, self.harm_last_active, HARM_IDLE_WAIT, held, self.harm_done):
                     continue
                 ids = list(held)
                 cancel = threading.Event()
-                result = self.harm_pass(ids, cancel)
+                try:
+                    result = self.harm_pass(ids, cancel, hh[1])
+                except ValueError as e:                    # the engine refused it (ERR): not repeated for this conversation
+                    print(f"[strata] harm pass refused by the engine: {e}", flush=True)
+                    self.harm_done = ids
+                    continue
                 # a finished pass is not repeated for this conversation; a cancelled one is tried again after the next idle gap
                 if result.get("finish") not in ("cancel", "skipped"):
                     self.harm_done = ids
             except Exception as e:                         # a failed pass is logged and dropped; serving is not affected
                 print(f"[strata] harm pass skipped: {e}", flush=True)
 
-    def harm_pass(self, ids, cancel) -> dict:
+    def harm_pass(self, ids, cancel, harm_from=None) -> dict:
         """STRATA_HARM_IDLE: one harm pass over `ids` (see _harm_idle_loop).  Runs like a warm read (max_new 1, nothing saved),
-        marked harm=1 on the engine line so the engine recomputes the tokens exactly."""
+        marked harm=1 on the engine line so the engine recomputes the tokens exactly.  `harm_from`: the index of the first
+        generated token in `ids` (harm_from=N on the line)."""
         ids = list(ids)
         rec = {"ids": ids, "cancel": cancel, "running": False, "harm": True}
         with self.warm_lock:
             self.warms.append(rec)
         done = None
         try:
-            for kind, x in self.run(ids, False, None, 1, {"_strata_warm": rec, "_strata_harm": True}, cancel):
+            for kind, x in self.run(ids, False, None, 1, {"_strata_warm": rec, "_strata_harm": True,
+                                                          "_strata_harm_from": harm_from}, cancel):
                 if kind == "done":
                     done = x
         finally:
@@ -5703,9 +5734,12 @@ class Service:
                             if (not emb and finish in ("stop", "length") and not cancel.is_set()
                                     and len(segments) == 1 + int(close_continued) and not recovery_count):
                                 # the engine holds the prompt and what it wrote; a long read is saved while the fifo is held
+                                # STRATA_HARM_IDLE: the reply starts at len(ids) in the held tokens; only a greedy request is recorded for a pass
+                                harm_from = len(ids) if (not warm and harm_greedy(sampling)) else None   # a warm (a pass too) is no reply
                                 def pcache_after():
                                     try:
-                                        note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm)   # a warm saves nothing
+                                        note = self.pcache.after(self.engine, ids, raw_ids, pc_read, save=not warm,
+                                                                 harm_from=harm_from)   # a warm saves nothing
                                         if note:
                                             print(f"[strata] {note}", flush=True)
                                     except Exception as e:
@@ -6779,6 +6813,7 @@ def make_handler(svc: Service):
                     raise ValueError("send a JSON object")
                 req.pop("_strata_warm", None)                # only Service.warm sets it: a client's body cannot make a warm
                 req.pop("_strata_harm", None)                # likewise the harm pass marker (STRATA_HARM_IDLE)
+                req.pop("_strata_harm_from", None)           # and its reply boundary
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))

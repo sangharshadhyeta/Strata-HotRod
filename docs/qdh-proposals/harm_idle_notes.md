@@ -469,3 +469,72 @@ until blockers 1-5 are in.
 OK) and by direct checks of `harm_pass_due`, the key line and the cancel rule. `generate.cpp` was not compiled; the three engine
 edits (`:15853`, `:15905`, `:15937`) are plain declarations, a key branch and a log line. The warm-style read's behaviour under
 STOP and its prompt-cache effects were read, not run.
+
+---
+
+## As built, round 4 (15 Dec, branch `qdh-harm-idle2`): the engine replay; not built, not run
+
+**Rule of this round:** no build, no engine or server run, no 8095, no GPU. `generate.cpp` and `verify.cpp` are edited by reading
+only. The Python side is `py_compile`d. Everything is behind `harm=1` on the engine line, which the engine honours only when
+`STRATA_HARM_IDLE` is set (`generate.cpp` ~15941). Without the flag nothing changes.
+
+**Greedy detection (the lead's simplification).** The engine cannot tell from the harm request what the original request sampled: the
+pass carries no temperature. So the server decides and says so:
+- `serve/server.py` `harm_greedy` (~3848): the merged sampling dict has temperature absent or <= 0, and repetition, frequency and
+  presence penalties and logit bias all at their identity values.
+- `PromptCache.after` records `held_harm = (len(held), harm_from)` only for such a request, with `harm_from = len(ids)`, the index
+  where the reply starts (`serve/server.py` ~5737, `serve/prompt_cache.py` `after`). A warm read (a pass too) records none.
+- The engine trusts `harm_from`: without it (or out of range) it refuses with `ERR harm pass refused` and does nothing.
+- The server skips a conversation that has no `held_harm` record, so a sampled request gets no pass.
+
+**Row rule.** Row `p` of a window is the distribution that predicts token `p+1`. For each `p` with `harm_from <= p+1 < n`
+(`p+1` is a reply token), flip = `(exact top-1 of row p) != cur[p+1]`. The last reply token has no successor in the pass, so it is not
+checked.
+
+**Hook table (file:line, this tree).**
+
+| Step | File:line | What it does |
+| --- | --- | --- |
+| Request line | `serve/server.py` ~1372-1377 (`sampling_keys`) | `harm=1`, then `harm_from=N` when the pass has a boundary |
+| Greedy rule | `serve/server.py` ~3848 (`harm_greedy`) | temperature <= 0 or absent, penalties and bias at identity |
+| Record | `serve/prompt_cache.py` `after` (`held_harm`), `serve/server.py` ~5737 | the reply start, greedy requests only |
+| Idle loop | `serve/server.py` `_harm_idle_loop` (~4590-4620) | needs `held_harm` matching `len(held)`; an engine refusal (ERR) is not retried |
+| Pass request | `serve/server.py` `harm_pass(ids, cancel, harm_from)` | passes `_strata_harm_from`; the client body cannot set it (pop next to `_strata_harm`) |
+| Parse | `src/program/generate.cpp:15909` (`harm_from`), `:15941` (gate on `harm_idle_on()`) | `req_harm_from`, `req_harm_pass` |
+| Snapshot and refusals | `generate.cpp:16274-16320` | the refusals (batch, layer split, pictures, cvec differs, session not holding this conversation, RAM admission, snapshot failure) all come before any state change; the snapshot is taken with `conversation_snapshot_save` (session K/V, running state, checkpoints); the checkpoints move aside (`harm_checks`) |
+| Forced no-reuse | `generate.cpp:16313-16326` | `resume = 0`, no live, slot or parked source; the read starts at 0 and `session_zero` rewrites the K/V in place |
+| No parking | `generate.cpp:16329` (`parked.tokens = 0`), `:16393` (`park_worth` false while `harm_on`) | nothing parked, nothing borrowed |
+| Windows | `generate.cpp:16741` (`windows_ok`), `:16866` (no pipelined read for a harm pass) | every part through `read_windows`' serial loop |
+| Exact top-1 and settle | `generate.cpp:16896-16907` (after `nonfinite_hit`, before the commit) | `window_exact_top1`, then `route_harm_idle_settle(0, flipped)` per reply row; arm 0 |
+| Abandon | `generate.cpp:18195-18210` (after `sp_ok`) | `conversation_snapshot_restore`, then `live`, `live_imgs`, `live_ok`, `checks` back |
+| Log line | `generate.cpp:18282-18287` | positions, flips, ms, abandoned, snapshot bytes, K/V before and after |
+| Verifier | `src/core/verify.cpp:8362` (`window_exact_top1`), `:8397` (`route_harm_idle_settle`) | unchanged this round |
+
+**Arm (the choice).** `route_fragile_settle` takes its arm from `auto_cut_arm`, the arm of a live cut. A replay row has no cut, and its
+decode-time arm is not recorded (the lead's rule: no decode-side recording). The replay runs prompt windows, which take the static
+budget (`route_budget_window(false)`, `verify.cpp` ~8983), so arm 0 is the arm those rows were read with. This is a choice, not a
+measurement.
+
+**Latency bound for a real request that arrives mid-pass (designed, not measured).** The server cancels the pass at once (`_supersede`
+sets the cancel of every harm record). The engine polls `stop_req` at the start of each window (`generate.cpp` ~16880), so the new
+request waits for at most one window of exact prefill (`S` tokens), then for the snapshot restore: a host-to-device copy of the K/V for
+the conversation's `n` tokens plus the GDN state (the image's `bytes()` is logged as snapshot bytes). The bound is
+`t_window(S) + t_restore(n)`. The restore has not been timed. Its cost is real and sits on the new request's path.
+
+**Known gaps and choices, to verify on the first test.**
+1. **Nothing here is compiled.** `generate.cpp` (about 130 changed lines) and `verify.cpp` are unbuilt. `harm_idle.hpp` alone compiles
+   under `g++ -fsyntax-only`.
+2. **The exact-argmax tie rule** is the first maximal id (`harm_idle_argmax`). The served greedy path's tie rule (`argmax_rows`,
+   `sample_tokens` with greedy) may differ on exact ties, which would count as a flip. Not checked.
+3. **Head logits with head sampling off.** `NoHeadSampling` is on in the serial loop. Read: `head_logits_` is written by the head GEMM
+   regardless of `head_sampling_` (`verify.cpp` ~6618-6646); only the sampling is gated (`:8120`, `:11067`). Not run.
+4. **`live` may hold one token more** than the conversation (the engine's own extra token, `prompt_cache.py` `after`). The check is
+   therefore a prefix check (`live.size() >= n` and the first `n` equal), and the snapshot restores the whole `live`. Not run.
+5. **Embedding rows.** If `sp.embd_rows` is set, `windows_ok` still returns false and the part is read batched: no comparisons. The
+   log line then shows `positions 0`. Pictures are refused earlier, so this should not occur.
+6. **Snapshot round trip with the drafter (`use_mtp`) and the GDN state** on the GPU is unverified; the restore uses the same draft
+   pointer as the save.
+7. **Refusals** come back as `ERR harm pass refused: ...`; the server raises ValueError, logs it, and does not retry that conversation.
+8. **Not done:** the mask and subfit learners are not fed (round 3 rule). Decode-side recording is not added (the lead's rule).
+   STRATA_HARM_IDLE stays off on 8095 until a build and the three first-test checks above (same answer, measured added latency, next
+   turn's `RESUME` equal to the conversation length) pass.

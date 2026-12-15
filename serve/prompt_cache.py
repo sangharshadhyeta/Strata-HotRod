@@ -34,6 +34,7 @@ class PromptCache:
         self.max_age_s = max_age_s        # an entry unused (its "used" time) for longer goes, the last own one too (0: no age limit)
         self.held: list[int] | None = None   # what the engine holds now, as far as this server knows (a hint: the engine checks)
         self.held_gen = None                 # ... and the engine process it was true of
+        self.held_harm = None                # STRATA_HARM_IDLE: (len(held), harm_from) for a greedy request, else None
         self.entries: dict[str, dict] = {}
         self.foreign: dict[str, dict] = {}   # entries another engine build or setting wrote: counted against the limit, dropped first
         self.stats = {"saves": 0, "restores": 0, "restore_refused": 0, "dropped": 0}
@@ -216,6 +217,7 @@ class PromptCache:
             self.held = None
             return f"prompt cache: restore of {best_len} tokens refused ({str(e)[:120]}); entry {'dropped' if bad else 'kept'}"
         self.held, self.held_gen = list(self.entries[best_key]["tokens"]), gen
+        self.held_harm = None                 # a restored conversation has no recorded reply start
         self.entries[best_key]["used"] = time.time()
         self._touch(best_key)
         self.stats["restores"] += 1
@@ -241,7 +243,8 @@ class PromptCache:
                 pass
 
     # ---- after a request: remember what the engine holds, and save it when the read was long
-    def after(self, engine, ids: list[int], generated: list[int], prompt_read: int | None, save: bool = True) -> str | None:
+    def after(self, engine, ids: list[int], generated: list[int], prompt_read: int | None, save: bool = True,
+              harm_from: int | None = None) -> str | None:
         """`generated`: every token the engine produced, the stop token included.  MEASURED (10 Oct 2026, 3 saves): the engine holds the
         prompt, all of those, and ONE more (the token after the stop token, which this server is not told: the template's newline
         in the cases seen).  The entry records the tokens this server knows; the extra one is the engine's own and is checked by the
@@ -250,6 +253,8 @@ class PromptCache:
         gen = getattr(engine, "gen", None)
         tokens = list(ids) + list(generated)
         self.held, self.held_gen = tokens, gen
+        # STRATA_HARM_IDLE: the reply starts at harm_from (len(ids)); recorded only for a greedy request (server.harm_greedy)
+        self.held_harm = (len(tokens), int(harm_from)) if harm_from is not None and harm_from > 0 else None
         if not save or not prompt_read or prompt_read < self.min_read or any(self._prefix_len(e["tokens"], tokens) == len(tokens) for e in self.entries.values()):
             return None                   # a short read, or an entry already holds all of it
         return self._save(engine, tokens, ids=ids)
