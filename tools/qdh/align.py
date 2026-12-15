@@ -765,6 +765,21 @@ def split_summary(reqs: list, keyA: np.ndarray, train: set, val: set, test: set,
             "per_kind": {k: per[k] for k in sorted(per)}}
 
 
+def resolve_map(report_dir: str, p: str) -> str:
+    """A map path of report.json, as a real path.  Relative paths (the current format, 'maps/<file>') resolve against the report's
+    folder.  An absolute path (reports written before the paths were relative) is used as it is when it exists; when it does not,
+    the same tail under 'maps/' beside the report is used (the fit folder was moved), with a note."""
+    if not os.path.isabs(p):
+        return os.path.normpath(os.path.join(report_dir, p))
+    if os.path.exists(p):
+        return p
+    beside = os.path.join(report_dir, "maps", os.path.basename(p))
+    if os.path.exists(beside):
+        print("NOTE: %s is not there (the fit folder was moved); using %s beside the report" % (p, beside), flush=True)
+        return beside
+    return p
+
+
 def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse_pca: int, test_frac: float,
         val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK,
         split: str = "hash", kinds: dict = None, groups: dict = None) -> dict:
@@ -856,7 +871,7 @@ def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse
         for nm, arr in arrays.items():
             fn = os.path.join(out, "maps", "%s_%s.npy" % (tag, nm))
             np.save(fn, np.asarray(arr, np.float32))
-            names[nm] = fn
+            names[nm] = "maps/" + os.path.basename(fn)     # relative to the report's folder: the folder can be moved
         fwd, bwd = f["fwd"], f["bwd"]
         pairs.append({"a_layer": a, "b_layer": b, "coarse_r2": float(S[i, j]), "row_spread": float(S[i, j] - np.median(S[i])),
                       "fwd": fwd, "bwd": bwd, "files": names})

@@ -243,6 +243,13 @@ def probe_pair(pair: dict, recA: dict, recB: dict, idxA: dict, idxB: dict, codes
     return res
 
 
+def resolved_pairs(report_path: str, pairs: list) -> list:
+    """The report's pair records with their map paths as real paths: relative paths resolve against the report's folder (so the fit
+    folder can be moved), absolute paths of old reports resolve as align.resolve_map does (with a note when the folder moved)."""
+    base = os.path.dirname(os.path.abspath(report_path))
+    return [dict(p, files={k: align.resolve_map(base, v) for k, v in p["files"].items()}) for p in pairs]
+
+
 def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_pairs: int, ntop: list, out: str,
         stride: int = 1, span: bool = False, chunk: int = align.CHUNK) -> dict:
     """The M2 probe over the report's best pairs, streamed.  Widths, gating, the selection bias and the routers come from the files."""
@@ -284,7 +291,7 @@ def run(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: str, n_
             WB[l] = router_of(deqB, l, hb)
         return WB[l]
     results = []
-    for pair in rep["pairs"][:n_pairs]:
+    for pair in resolved_pairs(report_path, rep["pairs"][:n_pairs]):
         print("pair host L%d <-> donor L%d (fwd test R2 %.3f, bwd %.3f)" % (pair["a_layer"], pair["b_layer"],
               pair["fwd"]["test_r2"], pair["bwd"]["test_r2"]), flush=True)
         results.append(probe_pair(pair, recA, recB, idxA, idxB, codes, deqA, deqB, WrA, WrB, ntop, ha, hb, span, gA, gB,
@@ -459,7 +466,7 @@ def return_map(report_path: str, a_rtr2: str, a_gguf: str, b_rtr2: str, b_gguf: 
             names = [k for k in tens if k.startswith("blk.%d.exp_probs_b" % l)]
             return np.asarray(deq(names[0]), np.float32).reshape(-1) if names else None
         return f
-    out_json = fit_return_maps(rep, recA, recB, idxA, idxB, codes, pairs, n, rank, out, chunk, deqA, deqB,
+    out_json = fit_return_maps(rep, recA, recB, idxA, idxB, codes, resolved_pairs(report_path, pairs), n, rank, out, chunk, deqA, deqB,
                                lambda l: router_of(deqA, l, ha), lambda l: router_of(deqB, l, hb),
                                bias_fn(tensA, deqA), bias_fn(tensB, deqB), gA, gB)
     out_json.update({"report": report_path, "stride": stride})
@@ -655,6 +662,80 @@ def selftest_probe(out: str) -> bool:
 
 
 
+def selftest_moved_report(out: str) -> bool:
+    """The report written by align.run into folder A, then A moved to B: the map paths of B's report are relative, they resolve beside
+    B, an old-style report with absolute paths into A resolves beside B (with the note), and the return map fitted from B's report
+    reads the moved maps (its end-to-end metrics equal an in-memory computation on the same files)."""
+    import shutil
+    os.makedirs(out, exist_ok=True)
+    rng = np.random.default_rng(31)
+    Ha, Hb, ka, kb = 12, 16, 2, 3
+    n_seq, T, E2, F2 = 10, 30, 6, 5
+    seqs = [rng.integers(0, 248320, size=T).tolist() for _ in range(n_seq)]
+    pa, pb = os.path.join(out, "mv_host.rtr2"), os.path.join(out, "mv_donor.rtr2")
+    align.write_rtr2(pa, seqs, {0: rng.standard_normal((n_seq, T, Ha)).astype(np.float32)}, Ha, ka, list(range(1, n_seq + 1)), rng,
+                     experts=E2)
+    align.write_rtr2(pb, seqs, {0: rng.standard_normal((n_seq, T, Hb)).astype(np.float32)}, Hb, kb, [100 + i for i in range(n_seq)], rng,
+                     experts=E2)
+    dir_a, dir_b = os.path.join(out, "fit_A"), os.path.join(out, "fit_B")
+    align.run(pa, Ha, pb, Hb, dir_a, top=0, coarse_pca=6, test_frac=0.25, val_frac=0.2, min_requests=4)
+    os.rename(dir_a, dir_b)
+    rep_path = os.path.join(dir_b, "report.json")
+    with open(rep_path) as f:
+        rep = json.load(f)
+    rel_ok = all(not os.path.isabs(v) for v in rep["pairs"][0]["files"].values())
+    pairs = resolved_pairs(rep_path, rep["pairs"][:1])
+    beside_ok = all(os.path.dirname(v) == os.path.join(dir_b, "maps") and os.path.exists(v) for v in pairs[0]["files"].values())
+    # an old-style report: absolute paths into A (gone now), resolved beside B
+    old = dict(rep, pairs=[dict(rep["pairs"][0], files={k: os.path.join(dir_a, "maps", os.path.basename(v))
+                                                        for k, v in rep["pairs"][0]["files"].items()})])
+    old_path = os.path.join(dir_b, "report_old_abs.json")
+    with open(old_path, "w") as f:
+        json.dump(old, f)
+    old_pairs = resolved_pairs(old_path, old["pairs"][:1])
+    old_ok = all(a == b for a, b in zip(old_pairs[0]["files"].values(), pairs[0]["files"].values()))
+    print("MOVED-REPORT relative map paths: %s; resolved beside the moved folder: %s; old absolute paths resolved beside it: %s"
+          % (rel_ok, beside_ok, old_ok), flush=True)
+    # the return map from B's report: the same fit as selftest_return_map, pairs read from the report
+    recA, recB = align.read_rtr2(pa, Ha), align.read_rtr2(pb, Hb)
+    m, idxA, idxB, common = align.pair_recordings(recA, recB)
+    keyA = common // align.KEY
+    codes = codes_from_report(rep, keyA)
+
+    def closure(hh):
+        t = ({e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+             {e: rng.standard_normal((F2, hh)).astype(np.float32) * 0.3 for e in range(E2)},
+             {e: rng.standard_normal((hh, F2)).astype(np.float32) * 0.3 for e in range(E2)})
+        return lambda name, e=None: {"ffn_gate_exps": t[0], "ffn_up_exps": t[1], "ffn_down_exps": t[2]}[name.split(".")[-2]][e]
+    deqA, deqB = closure(Ha), closure(Hb)
+    WrA = rng.standard_normal((E2, Ha)).astype(np.float32)
+    WrB = rng.standard_normal((E2, Hb)).astype(np.float32)
+    gate = {"func": "softmax", "norm": True, "scale": 1.0}
+    res = fit_return_maps(rep, recA, recB, idxA, idxB, codes, pairs, n=2, rank=3, out=os.path.join(out, "rm_from_B"), chunk=7,
+                          deqA=deqA, deqB=deqB, routerA=lambda l: WrA, routerB=lambda l: WrB, biasA=lambda l: None,
+                          biasB=lambda l: None, gA=gate, gB=gate)
+    pr = res["pairs"][0]
+    fwd_W = np.load(pairs[0]["files"]["fwd_W"]).astype(np.float64)
+    fwd_in = np.load(pairs[0]["files"]["fwd_in_mean"]).astype(np.float64)
+    fwd_out = np.load(pairs[0]["files"]["fwd_out_mean"]).astype(np.float64)
+    XA_all = align.bf16_to_f32(align.gather(recA, 0, idxA[0], "x"))
+    XB_all = align.bf16_to_f32(align.gather(recB, 0, idxB[0], "x"))
+    H_all = routed_out(deqA, 0, XA_all, align.gather(recA, 0, idxA[0], "ids").astype(np.int64), WrA, gate)
+    Wb = np.load(os.path.join(pr["files"], "bwd_W.npy"))
+    bin_ = np.load(os.path.join(pr["files"], "bwd_in_mean.npy")).astype(np.float64)
+    bout = np.load(os.path.join(pr["files"], "bwd_out_mean.npy")).astype(np.float64)
+    q = ((XA_all.astype(np.float64) - fwd_in) @ fwd_W + fwd_out).astype(np.float32)
+    Bq = (routed_out(deqB, 0, q, None, WrB, gate, n=2).astype(np.float64) - bin_) @ Wb.astype(np.float64) + bout
+    tem = codes == align.TE
+    e2e_mem = metrics_rows(H_all[tem].astype(np.float64), Bq[tem])
+    e2e_ok = abs(e2e_mem["r2"] - pr["end_to_end"]["r2"]) < 1e-5 and abs(e2e_mem["cos"] - pr["end_to_end"]["cos"]) < 1e-5
+    print("MOVED-REPORT return map from B's report: end to end R2 streamed %.6f, in memory %.6f" % (
+        pr["end_to_end"]["r2"], e2e_mem["r2"]), flush=True)
+    ok = rel_ok and beside_ok and old_ok and e2e_ok and bool(tem.any())
+    print("MOVED-REPORT SELFTEST", "PASS" if ok else "FAIL")
+    return ok
+
+
 def selftest(out: str) -> int:
     """Synthetic experts (no GGUF): checks the routed arithmetic against a per-token loop, the drop rule, the top-n picks and a
     planted map fit through align.fit_rr."""
@@ -702,7 +783,8 @@ def selftest(out: str) -> int:
     print("SELFTEST planted map refit: test R2 %.4f (rank %d)" % (fit["test_r2"], fit["rank"]))
     ok5 = selftest_return_map(os.path.join(out, "return_map"))
     ok6 = selftest_probe(os.path.join(out, "probe"))
-    good = ok1 and ok2 and ok3 and ok4 and ok5 and ok6
+    ok7 = selftest_moved_report(os.path.join(out, "moved_report"))
+    good = ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7
     print("SELFTEST", "PASS" if good else "FAIL")
     return 0 if good else 1
 
