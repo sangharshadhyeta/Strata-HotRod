@@ -73,6 +73,20 @@ def engine_generated_since(path, offset):
     return out
 
 
+def engine_lines_since(path, offset, needle):
+    """Lines of the server log written after byte OFFSET that contain NEEDLE (the engine's counter lines)."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                if needle in line:
+                    out.append(line.strip())
+    except OSError:
+        pass
+    return out
+
+
 def size_of(path):
     try:
         return os.path.getsize(path)
@@ -229,6 +243,13 @@ def ask_one(args, q, arm, arm_left, limit_reason, res_dir, logn_gen, body_extra)
     })
     if status == "ERROR" and not row["error"]:
         row["error"] = "stream ended without a finish_reason"
+    # the engine's pool counters (cumulative since the pool opened) as they stand after this question: the hit rates
+    # per question are the difference between two lines
+    pool_lines = engine_lines_since(args.engine_log, logn_gen, "strata qdh pool")
+    row["pool_counters_last"] = pool_lines[-1] if pool_lines else None
+    if args.counters_out and pool_lines:
+        with open(args.counters_out, "a", encoding="utf-8") as cf:
+            cf.write("%s\t%s\t%s\n" % (rid, arm, pool_lines[-1]))
     return row
 
 
@@ -248,6 +269,7 @@ def main(argv=None):
     ap.add_argument("--engine-out", required=True, help="the server's stdout (lan_server.out): 'thinking: N of max M'")
     ap.add_argument("--engine-log", required=True, help="the server's log (lan_server.log): 'N generated in'")
     ap.add_argument("--not-run-reason", default="")
+    ap.add_argument("--counters-out", default="", help="append 'id arm <last strata qdh pool line>' after each question")
     args = ap.parse_args(argv)
 
     qs = []
