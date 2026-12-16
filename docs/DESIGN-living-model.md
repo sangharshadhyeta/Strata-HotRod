@@ -93,6 +93,16 @@ take no new expert and no extra pass.
 - **Test (CPU, being built):** plain student and teacher, the direction applied directly (upper bound), the written memory, controls,
   ridge regression as a reference only; held out by text.
 
+**Result (17 Dec; 5 texts, 998 rows each, leave-one-text-out; branch expert-train, `match.py`, result in
+`/mnt/nvme/strata-data/qdh/expert-train/qfn_lastlayer/match/`):**
+- The direction itself works: applied token by token with the teacher present, KL to the teacher falls 20-40% on all five texts and
+  next-token loss falls on all five (agent 3.63 -> 3.07, english 1.71 -> 1.53).
+- Written memory across texts: no change (about 0.001), the same as shuffled, mean-direction and ridge controls.
+- Not a fault in the read: a stored state returns its own direction exactly. A similar state's direction is nearly unrelated
+  (cosine 0.09), so nothing recurs to be remembered.
+- Within one text (first 700 rows stored, rest read; setting picked on the read rows): only the agent text gained (KL 3.71 -> 3.39),
+  english and code did not.
+
 The DistillKit-style capture (branch expert-train) is prepared, not run, and held.
 
 Related router detail: `DESIGN-router.md` sections 14-16 (branch router-train); 14.1-14.3 (branch router-rec).
