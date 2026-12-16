@@ -6,8 +6,13 @@ Subcommands (run with CUDA_VISIBLE_DEVICES= ; the engine is started only by capt
   answers   --config TEACHER_CFG --prompts P --out DIR     teacher engine, stdin `GEN <max_new> <ids>`; collects `T <id>` lines
   dump      --config TEACHER_CFG --answers DIR --out DIR   teacher engine with STRATA_LOGPOS=RUN.tsv, STRATA_LOGPOS_TOPK=64,
                                                            teacher-forced GEN 1 over prompt+answer (no sampling)
-  plan      --answers DIR --budget-rows N --out FILE       picks the prompts the student records (row budget; split kept)
-  record    --config STUDENT_CFG --answers DIR --plan FILE --out DIR   student engine, prompt path, router trace on (GRAD)
+  plan      --answers DIR --batch-size N --out FILE       all prompts, in batches (the raw trace is per batch, see below)
+  record    --config STUDENT_CFG --answers DIR --plan FILE --batch B --trace RAW.rtr2
+                                                           student engine on batch B, prompt path, router trace on (GRAD)
+  extract   --answers DIR --plan FILE --batch B --trace RAW.rtr2 --out DIR [--delete-trace]
+                                                           keeps layer 39 only (X, R, inj, tok, ids, pos) per prompt as
+                                                           student_<id>.npz; deletes the raw batch trace only after every
+                                                           prompt of the batch is extracted and checked
   convert   --answers DIR --dump DIR --out DIR             RUN.tsv -> kdtrain-v1 npz per prompt (+ manifest.json)
 
 Formats
@@ -30,10 +35,13 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, os.path.join(TOOLS, "tools"))
+sys.path.insert(0, os.path.join(TOOLS, "tools", "router_grad"))   # stage_a: the recording reader (iter_chunks)
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 IM_END_ID = 248046
 TOPK = 64
-ROW_BYTES = 254_000      # measured: grad1 recording 3,452,144,084 bytes / 13,560 prompt rows (router trace, layer 39 GRAD records)
+ROW_BYTES = 254_000      # measured: grad1 recording 3,452,144,084 bytes / 13,560 prompt rows (all layers' prefill x + GRAD records)
+KEPT_ROW_BYTES = 40_100  # kept per row after extract: X f32 [2048] + R f32 [4, 2048] + small arrays
+N_EXPERT, N_EMBD, HC = 256, 2048, 4
 
 
 def chat_text(prompt_content: str) -> str:
@@ -162,44 +170,64 @@ def cmd_dump(a):
 
 def cmd_plan(a):
     rows = read_answers(os.path.join(a.answers, "answers.jsonl"))
-    budget = a.budget_rows
-    chosen, used = [], 0
-    held_budget = int(budget * a.heldout_share)
-    for split, cap in (("heldout", held_budget), ("train", budget - held_budget)):
-        tot = 0
-        for r in rows:
-            if r["split"] != split:
-                continue
-            n = len(r["full_ids"]) - 1
-            if tot + n > cap:
-                continue
-            chosen.append(r["id"])
-            tot += n
-        used += tot
+    ids = [r["id"] for r in rows]
+    batches = [ids[i:i + a.batch_size] for i in range(0, len(ids), a.batch_size)]
+    rows_by = {r["id"]: len(r["full_ids"]) - 1 for r in rows}
+    per = [sum(rows_by[i] for i in b) for b in batches]
     with open(a.out, "w") as f:
-        json.dump(dict(budget_rows=budget, rows=used, est_bytes=used * ROW_BYTES, ids=chosen), f, indent=1)
-    print("plan: %d prompts, %d rows, about %.2f GB of router trace" % (len(chosen), used, used * ROW_BYTES / 1e9))
+        json.dump(dict(batch_size=a.batch_size, batches=batches, rows_per_batch=per,
+                       raw_bytes_per_batch_max=max(per) * ROW_BYTES, kept_bytes_total=sum(per) * KEPT_ROW_BYTES,
+                       kept_row_bytes=KEPT_ROW_BYTES, raw_row_bytes=ROW_BYTES), f, indent=1)
+    print("plan: %d prompts in %d batches; %d rows; kept about %.2f GB; largest raw batch about %.2f GB" % (
+        len(ids), len(batches), sum(per), sum(per) * KEPT_ROW_BYTES / 1e9, max(per) * ROW_BYTES / 1e9))
     return 0
 
 
 def cmd_record(a):
     rows = {r["id"]: r for r in read_answers(os.path.join(a.answers, "answers.jsonl"))}
     plan = json.load(open(a.plan))
-    os.makedirs(a.out, exist_ok=True)
-    trace = os.path.abspath(os.path.join(a.out, "student.rtr2"))
+    ids = plan["batches"][a.batch]
+    os.makedirs(os.path.dirname(os.path.abspath(a.trace)), exist_ok=True)
+    trace = os.path.abspath(a.trace)
     if os.path.exists(trace):
         raise SystemExit("%s exists: move it aside first" % trace)
     env_extra = {"STRATA_ROUTER_TRACE": trace, "STRATA_ROUTER_TRACE_PREFILL": "1", "STRATA_ROUTER_TRACE_PREFILL_EVERY": "1",
-                 "STRATA_ROUTER_TRACE_GRAD": "1", "KD_LOG_DIR": a.out}
+                 "STRATA_ROUTER_TRACE_GRAD": "1", "KD_LOG_DIR": os.path.dirname(trace)}
     p, _ = engine_for(a.config, env_extra)
-    for pid in plan["ids"]:
+    for pid in ids:
         gen(p, 1, rows[pid]["full_ids"])
     p.stdin.write("QUIT\n")
     p.stdin.flush()
     p.wait(timeout=600)
-    with open(os.path.join(a.out, "record.json"), "w") as f:
-        json.dump(dict(trace=trace, ids=plan["ids"], trace_bytes=os.path.getsize(trace)), f, indent=1)
-    print("record: %d prompts, trace %d bytes" % (len(plan["ids"]), os.path.getsize(trace)))
+    print("record: batch %d, %d prompts, trace %d bytes" % (a.batch, len(ids), os.path.getsize(trace)))
+    return 0
+
+
+def cmd_extract(a):
+    import stage_a as sa
+    rows = {r["id"]: r for r in read_answers(os.path.join(a.answers, "answers.jsonl"))}
+    ids = json.load(open(a.plan))["batches"][a.batch]
+    os.makedirs(a.out, exist_ok=True)
+    order = []              # the requests of the trace in file order (the k-th distinct request is the k-th prompt of the batch)
+    got = {}
+    for ch in sa.iter_chunks(a.trace, N_EMBD, HC, N_EXPERT):
+        if ch.request not in got:
+            order.append(ch.request)
+            got[ch.request] = ch
+    if len(order) != len(ids):
+        raise SystemExit("batch %d: %d requests in the trace for %d prompts; trace kept" % (a.batch, len(order), len(ids)))
+    for k, pid in enumerate(ids):
+        ch = got[order[k]]
+        want = len(rows[pid]["full_ids"]) - 1
+        if ch.n != want or not bool(ch.has_x.all()):
+            raise SystemExit("%s: %d rows (want %d) or rows without x; trace kept" % (pid, ch.n, want))
+        np.savez(os.path.join(a.out, "student_%s.npz" % pid), X=ch.X.astype(np.float32), R=ch.R.astype(np.float32),
+                 inj=ch.inj.astype(np.float32), tok=ch.tok.astype(np.int32), ids=ch.ids.astype(np.int32),
+                 pos=ch.pos.astype(np.int32), request=np.int64(order[k]))
+    print("extract: batch %d, %d prompts kept (layer %d only)" % (a.batch, len(ids), 39))
+    if a.delete_trace:
+        os.remove(a.trace)
+        print("raw batch trace deleted: %s" % a.trace)
     return 0
 
 
@@ -253,28 +281,35 @@ def main(argv=None):
     c.add_argument("--tokenizer", required=True, help="the teacher GGUF (its tokenizer builds the prompt ids)")
     c.add_argument("--prompts", required=True)
     c.add_argument("--out", required=True)
-    c.add_argument("--max-new", type=int, default=160)
+    c.add_argument("--max-new", type=int, default=64)
     c = sub.add_parser("dump")
     c.add_argument("--config", required=True)
     c.add_argument("--answers", required=True)
     c.add_argument("--out", required=True)
     c = sub.add_parser("plan")
     c.add_argument("--answers", required=True)
-    c.add_argument("--budget-rows", type=int, default=10000)
-    c.add_argument("--heldout-share", type=float, default=0.2)
+    c.add_argument("--batch-size", type=int, default=12)
     c.add_argument("--out", required=True)
     c = sub.add_parser("record")
     c.add_argument("--config", required=True)
     c.add_argument("--answers", required=True)
     c.add_argument("--plan", required=True)
+    c.add_argument("--batch", type=int, required=True)
+    c.add_argument("--trace", required=True)
+    c = sub.add_parser("extract")
+    c.add_argument("--answers", required=True)
+    c.add_argument("--plan", required=True)
+    c.add_argument("--batch", type=int, required=True)
+    c.add_argument("--trace", required=True)
     c.add_argument("--out", required=True)
+    c.add_argument("--delete-trace", action="store_true")
     c = sub.add_parser("convert")
     c.add_argument("--answers", required=True)
     c.add_argument("--dump", required=True)
     c.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     fn = {"tokcheck": cmd_tokcheck, "answers": cmd_answers, "dump": cmd_dump, "plan": cmd_plan, "record": cmd_record,
-          "convert": cmd_convert}[a.cmd]
+          "extract": cmd_extract, "convert": cmd_convert}[a.cmd]
     return fn(a)
 
 

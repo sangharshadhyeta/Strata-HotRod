@@ -24,7 +24,7 @@ CUDA_VISIBLE_DEVICES= /usr/bin/python3 kd_data.py tokcheck --teacher $TEACHER_GG
    --prompts prompts_v1.jsonl >> "$P" 2>&1 || { echo "TOKENIZER MISMATCH: stop" >> "$P"; bash $T/start_8095_q4model.sh > $O/restore.txt 2>&1; flock -u 9; exit 1; }
 # the answers and the dump run one engine each; kd_data starts the engine itself (through the wrap below)
 $WRAP env CUDA_VISIBLE_DEVICES= /usr/bin/python3 kd_data.py answers --config $CFG --tokenizer $TEACHER_GGUF \
-   --prompts prompts_v1.jsonl --out $O/answers --max-new 160 > $O/answers.log 2>&1; echo "answers exit $?" >> "$P"
+   --prompts prompts_v1.jsonl --out $O/answers --max-new 64 > $O/answers.log 2>&1; echo "answers exit $?" >> "$P"
 $WRAP env CUDA_VISIBLE_DEVICES= /usr/bin/python3 kd_data.py dump --config $CFG --answers $O/answers --out $O/dump > $O/dump.log 2>&1; echo "dump exit $?" >> "$P"
 CUDA_VISIBLE_DEVICES= /usr/bin/python3 kd_data.py convert --answers $O/answers --dump $O/dump --out $O/kdtrain > $O/convert.log 2>&1; echo "convert exit $?" >> "$P"
 # restore the serving engine (same as gate_check2.sh)
