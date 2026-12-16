@@ -210,3 +210,66 @@ about 1.5-2.5 h, dominated by the engine starts.
 - The teacher binary (`/home/Projects/hotrod/Strata-edge0/build-cuda/strata`, from the teacher config) was not checked.
 - Not written yet: the KD term in the trainer and the held-out evaluation with teacher targets.
 - Pydoc sources are written to /tmp during the prompt build (the package text only); the builder recreates them.
+
+## 4. Matching the 35B student to the QFN teacher (direct-write memory; script written, NOT run)
+
+Status: `tools/expert_train/match.py` (selftest only). The experiment has no numbers yet: there are no paired last-layer teacher states.
+
+### 4.1 What the recordings hold (checked by reading the code and the files)
+
+- Student (35B, n_embd 2048, 40 layers): `router/grad1/grad.rtr2` (GRADL/GRADF records, marker 0xFFFB/0xFFFA). The GRADF record is the
+  residual R after the last layer (src/core/expert_source.cpp:7145-7146), before the engine's final HC read. The texts npz
+  (`expert-train/texts/text_*.npz`, key `R` [999, 4, 2048]) are that residual. Head input = `stage_a.head_forward` (the HC read with
+  output_hc_norm, output_hc_down/up, then output.weight).
+- Teacher (QFN, n_embd 2560, 48 layers): `router/grad1/qfn_grad1.rtr2` was recorded with PREFILL and MIXPART only, not GRAD
+  (`qfn_grad1_cfg.json`, env: no STRATA_ROUTER_TRACE_GRAD). The RTR2 reader (`tools/qdh/align.py read_rtr2`) reads it with 48 layers and
+  no GRADL/GRADF records; the 35B file raises on marker 0xFFFB. The QFN prefill layer records are the MoE INPUT of each layer, not
+  the state after the last layer.
+- `tools/qdh/align.py` fitted maps from MoE inputs (prefill records) of 40 x 48 layer pairs. Those are not last-layer states.
+- Result: no paired last-layer states exist. The teacher side needs a recording (below).
+
+### 4.2 What the teacher recording needs (estimate, not run)
+
+- QFN engine with STRATA_ROUTER_TRACE, STRATA_ROUTER_TRACE_PREFILL=1, STRATA_ROUTER_TRACE_PREFILL_EVERY=1 and STRATA_ROUTER_TRACE_GRAD=1
+  on the same five token sequences as the student texts (the two tokenizers have identical ids, section 3.3).
+- Raw size: about 254 KB per row (measured on the 35B, section 3.6), so about 1.3 GB for 5 x 999 rows. Keep one text at a time and
+  delete the raw trace after extraction (the section-3.6 pattern). The kept QFN R rows are about 41 KB per row (4 x 2560 x f32), about 200 MB.
+- Time: model load plus five 1000-token teacher-forced prefills; estimate 15-30 min on the 12 GB card (not measured).
+- The GPU is needed. The engine test currently holds it.
+
+### 4.3 Running match.py on the GPU (command; needs CUDA torch plus `gguf`)
+
+    /home/Projects/hotrod/torch-cuda-venv/bin/python tools/expert_train/match.py run \
+      --student-texts /mnt/nvme/strata-data/qdh/expert-train/texts \
+      --teacher-texts <DIR of QFN text_<seg>.npz: R [n,HC,2560], tok> \
+      --student-head /mnt/nvme/strata-data/qdh/expert-train/head_f16.bin \
+      --teacher-head <QFN output.weight f16 cache, newexp.py cachehead on the QFN GGUF> \
+      --student-gguf /home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+      --teacher-gguf /mnt/nvme/models/qwen38-flash-next-unsloth-v31/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+      --device cuda --chunk 1024 --out <DIR>
+
+- The torch-cuda-venv has CUDA torch (2.8.0+cu128) and numpy, but NOT `gguf`; the system python3 has `gguf` with CPU-only torch.
+  The GPU run needs `gguf` installed in that venv (one pure-python package; not installed here, no installs were allowed).
+- VRAM (arithmetic): both f16 vocabularies resident, 1.02 GB (student) + 1.27 GB (teacher), plus about 0.1 GB of blocks and
+  logits (8192-token blocks, 1024 rows) and the CUDA context. Peak about 3 GB on a 12 GB card.
+- Time (arithmetic, not measured): one metrics pass costs about 4.6 TFLOP (2 vocabulary passes x 999 rows x 248,320 x 4,608 x 2).
+  About 160 such evaluations per fold, 5 folds: roughly 10-20 min on a 12 GB card at 8-12 TFLOPS f32. On this CPU (about 0.05-0.1 TFLOPS)
+  the same run is 10+ hours, which is why the run is GPU-only.
+
+### 4.4 Arms and controls (as written in match.py)
+
+- Leave-one-text-out over the 5 texts; the validation text is the next text; the write set is the other 3 (about 3000 rows).
+- Oracle: R + eta * d_R per token; eta on the write set.
+- Direct-write memory: keys = unit(mq) of the write rows, values = d_R (flattened HC x N). Read: cosine top-k over the keys,
+  softmax(sim / tau) over the top-k, weighted sum of values; R' = R + eta * value. (k, tau, eta) on the validation text by KL to the teacher.
+- Fractions of the write rows: 1/4, 1/2, all (random, seeded).
+- Controls: shuffled values (permuted over the write rows), constant mean value; both with their own eta on the validation text.
+- Reference only: ridge from mq to d_R (lambda and eta on validation).
+- New-expert form of the memory: not built. Writing gate, up and down directly needs a definition of the expert shape and gate that
+  this memory does not have; it is not a claim of anything.
+- Plain student and plain teacher (CE on the true next token; KL to the teacher) are reported first.
+
+### 4.5 Checks run
+
+- `python tools/expert_train/match.py --selftest` (CPU, 2 threads): the pulled-back gradient against central finite differences in
+  float64 on 5 coordinates, max relative error 8.9e-7 (passes at 1e-5); the memory read and ridge reference run with correct shapes.
