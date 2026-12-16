@@ -30,7 +30,7 @@ Usage
                [--device cuda] [--chunk 256] --out DIR
     student-texts DIR: text_<seg>.npz with R, tok (the student's own rows, from the GRADF recording)
     teacher-texts DIR: text_<seg>.npz with R [n, HC_T, N_T] (QFN's GRADF residual) and tok: paired, the same rows and tokens
-    teacher-gguf: the QFN GGUF (its output_hc_* tensors give the teacher's head input)
+    teacher-gguf: QFN's shard 2 of 4 (output.weight and output_hc_* are there; shard 1 has no tensors)
     student-head / teacher-head: float16 [V, N] output.weight caches (newexp.py cachehead writes the student's)
 """
 from __future__ import annotations

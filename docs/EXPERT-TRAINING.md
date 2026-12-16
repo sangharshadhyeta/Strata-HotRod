@@ -245,7 +245,7 @@ Status: `tools/expert_train/match.py` (selftest only). The experiment has no num
       --student-head /mnt/nvme/strata-data/qdh/expert-train/head_f16.bin \
       --teacher-head <QFN output.weight f16 cache, newexp.py cachehead on the QFN GGUF> \
       --student-gguf /home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-      --teacher-gguf /mnt/nvme/models/qwen38-flash-next-unsloth-v31/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+      --teacher-gguf /mnt/nvme/models/qwen38-flash-next-unsloth-v31/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf \
       --device cuda --chunk 1024 --out <DIR>
 
 - The torch-cuda-venv has CUDA torch (2.8.0+cu128) and numpy, but NOT `gguf`; the system python3 has `gguf` with CPU-only torch.
@@ -273,3 +273,21 @@ Status: `tools/expert_train/match.py` (selftest only). The experiment has no num
 
 - `python tools/expert_train/match.py --selftest` (CPU, 2 threads): the pulled-back gradient against central finite differences in
   float64 on 5 coordinates, max relative error 8.9e-7 (passes at 1e-5); the memory read and ridge reference run with correct shapes.
+
+### 4.6 QFN's readout (checked 17 Dec)
+
+- QFN's GGUF is four shards. Shard 1 holds no tensors. output.weight [2560, 248320] Q8_0, output_hc_norm [10240] F32,
+  output_hc_down [10240, 320] Q8_0, output_hc_up [320, 10240] Q8_0 are in shard 2 (with blk.0). The teacher GGUF argument is shard 2.
+  The first extract failed only because GgufHead was given shard 1 ("tensor output_hc_norm.weight is missing").
+- The engine's readout after the last layer is the same code for both models: lm_head_mix (src/core/layer.cpp:1505-1523, the HC
+  read gr_read over output_hc_norm / output_hc_down / output_hc_up with n_embd and hc from the model), then output.weight through
+  quantize_q8_K and gemv (layer.cpp:1530-1541). No output norm and no per-layer embedding step sits in that path for QFN.
+  The verify path reads the same tensors (src/core/verify.cpp:6587-6652).
+- The recorded GRADF residual is taken after the last layer's write and before the read (src/prefill/prefill.cpp:6755-6762),
+  so it is the read's input for QFN as for the 35B.
+- Sanity check (CPU, qfn_lastlayer.py check, text code, 998 rows, the engine's HC read as in stage_a.head_forward):
+  CE 0.707 nats per token and top-1 0.836 on the true next tokens. Simpler readouts are far worse: stream 0 only CE 8.70,
+  mean of streams CE 8.33 (uniform is ln 248320 = 12.42). The 35B's engine loss on the same text is 0.671 nats per token
+  (texts npz rec_loss / 998). Result json: qfn_lastlayer/raw/head_check_code.json.
+- Not an engine-exact check: the GEN 1 pick of the recording is not saved (record step discards it), and no vocabulary-level
+  engine output for these rows exists on disk. An exact agreement number needs one engine run with STRATA_LOGPOS (not done).
