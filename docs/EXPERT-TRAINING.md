@@ -109,3 +109,93 @@ needed for step 1 and is not built.
 
 See section 1.1 (kdtrain-v1). The teacher (Qwen3.8 on HotRod) cannot provide top-k logprobs through the API today
 (section 1.2); the step-1 texts have no teacher signal, and step 1 uses the verified targets only.
+
+## 3. Teacher-signal data for the expert trainer (DistillKit style; written, NOT run)
+
+Direction (owner): follow DistillKit. No maths or verified-answer requirement. Data: a broad general prompt mix from
+material on this machine. Teacher: Qwen3.8 on HotRod, top-64 probabilities at each token of the teacher's own answers.
+Student: the 35B reads the same prompt+answer tokens and records layer 39 (router trace, GRAD records).
+
+### 3.1 What is in tools/expert_train/kd/
+
+| file | what it is |
+| --- | --- |
+| `build_prompts.py`, `prompts_v1.jsonl` | the prompt set: 300 prompts from this repo only (docs/*.md paragraphs and headings, tools/*.py functions). Five categories of 60: document, writing, code, reasoning, chat. Split by prompt: 60 held out (`split` = heldout, index % 5 == 0), 240 train. No downloads, no user or ThinkVest files. |
+| `kd_data.py` | the driver and the converter: `tokcheck`, `answers`, `dump`, `plan`, `record`, `convert` (usage in its docstring). Engine start and stdin protocol reuse `tools/quant_quality.py` (`engine_args`, `FIXED_ENV`). |
+| `capture_teacher.sh` | teacher capture: lock 8095.lock, stop 8095, tokenizer check, teacher answers, teacher-forced dump, convert to kdtrain-v1, restart 8095 (the gate_check2.sh pattern). |
+| `record_student.sh` | student recording: same lock and restore; the student config is a copy of the 15 Dec grad1 config with the learned-profile save removed, so nothing is written to the live learned folder; checks the planned bytes before it starts. |
+
+### 3.2 Tokenizers (checked)
+
+- Metadata of the teacher's GGUF (Qwen3.8 UD-Q4_K_XL shard 1) and the student's (Qwen4 UD-Q4_K_XL shard 1): the 248,320
+  token strings are identical (same hash), merges identical (247,587), eos 248046 in both, pad identical. The
+  pre-tokenizer name differs (`qwen35` vs `qwen4`), but `tools/strata_tokenizer.py` treats both as the `qwen35`
+  pattern (its default), and `tools/test_setup_visionhash.py` maps `qwen4` to `qwen35`. Six control tags differ only
+  in token_type (ids 248058, 248059, 248066-248069: `<tool_call>`, `</tool_call>`, `<tool_response>`,
+  `</tool_response>`, `<think>`, `</think>`: type 3 in the teacher, 4 in the student).
+- Ids on the real prompts (the converter's `tokcheck`, run with the repo's own tokenizer module): 300 prompts with the
+  chat wrapper, 0 with different ids.
+
+### 3.3 The teacher dump: where it is written (read, not run)
+
+- `STRATA_LOGPOS` / `STRATA_LOGPOS_TOPK` are written in the prompt-read loop, `src/program/generate.cpp:16904-16916`,
+  one row per read position through `Verifier::window_logprobs` (`src/core/verify.cpp:8332`, top-K at 8382-8390).
+  Row t gives the log-probability of token t+1 and the top-K at position t.
+- It is written when the engine reads given tokens (`GEN 1 <ids>`), not when it samples. So the teacher's answers
+  are generated first (`answers`, which writes no dump), then the prompt+answer ids are read once more with the dump on.
+- `tools/quant_quality.py` uses the same switches (with `--short-read` so its short segments take the windows).
+  Our dump uses the prompt path (no `--short-read`). Whether that loop runs for every prompt length is not shown by
+  reading alone: `kd_data.py dump` checks the row count per prompt and stops if a prompt wrote fewer rows.
+- The engine's stdin protocol: `GEN <max_new> <ids>` streams `T <id>` lines then `DONE <generated> <prompt_tokens>
+  <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> ...` (`src/program/generate.cpp:9405-9425`).
+
+### 3.4 The converter: RUN.tsv -> kdtrain-v1
+
+`kd_data.py convert` reads RUN.tsv with its `.seg.json` (per prompt: line range, prompt length, full length), and writes
+one npz per prompt: `tokens` (the verified next token of each position), `loss_mask` (1 on answer positions only),
+`teacher_ids` and `teacher_logprobs` [n, 64] (natural log, temperature 1; padding id -1). It checks that the first and
+last targets equal the answer ids and that positions are consecutive. Format details: section 1.1 and the docstring.
+
+### 3.5 The student side: what is recorded, and the disk limit
+
+- The student reads the same `full_ids` with `GEN 1` through the prompt path with the 15 Dec router-trace switches
+  (`STRATA_ROUTER_TRACE`, `_PREFILL`, `_PREFILL_EVERY=1`, `_GRAD`): the same recorder that `tools/router_grad/stage_a.py`
+  reads, so `extract.py` can take its rows (GRADL inj, GRADF R, the prefill x), with the segment mapping from
+  request order to prompt id. That mapping step is not written yet (it is a small change to extract.py).
+- Measured trace size: grad1 `grad.rtr2` is 3,452,144,084 bytes for 13,560 prompt rows, about **254 KB per row**. So the
+  2.8 GB cap allows about **11,000 rows** in total. `kd_data.py plan --budget-rows 10000` gives about 2.5 GB.
+- Rows per prompt are the prompt plus answer tokens minus one (answers capped at 160 new tokens), about 150 to 250 in
+  practice. So the student side covers roughly 50 prompts, of which about 10 are held out. This is the limit of the
+  disk cap, not of the method: the teacher side covers all 300 prompts, and training uses the prompts that have both.
+  The honest consequence: the held-out estimate rests on about 10 prompts.
+
+### 3.6 Disk and time (estimates, with their basis; nothing measured yet)
+
+| item | size | basis |
+| --- | --- | --- |
+| prompt set | 153 KB | measured (prompts_v1.jsonl) |
+| teacher answers | < 1 MB | 300 x <= 160 tokens of text |
+| teacher dump RUN.tsv | about 80 MB | 64 `id:logp` fields, about 1.1 KB per row, about 75k rows (300 x about 250 tokens) |
+| student trace (plan 10,000 rows) | about 2.5 GB | 254 KB per row, measured on grad1 |
+| kdtrain-v1 npz | about 40 MB | 64 x (int32 + float32) per row plus small arrays |
+| total new files | about 2.6 GB | under the 3 GB cap; the existing head_f16.bin (1.0 GB) and texts (196 MB) are not counted |
+
+Time (estimates): teacher engine start: the teacher config records `engine_ready_s: 3600`, which may be a wait limit
+rather than a measured start (unknown). Teacher answers: up to 48,000 generated tokens at 10 to 25 tok/s (the decode
+speed of Qwen3.8 with speculative drafts is not measured here) = about 35 to 80 minutes. Teacher dump: about 75,000
+positions on the prompt path, a few minutes plus one engine start. Student recording: the grad1 recording took about one
+minute of engine time for 13,560 rows, so about 2 to 5 minutes for 10,000 rows plus the engine start (about 1 to 3 min).
+Convert: seconds. Whole capture: about 1.5 to 2 hours, dominated by teacher answers and the teacher's engine start.
+
+### 3.7 Not verified and not run (stated)
+
+- Nothing in this section was run: no engine, no 8095 stop, no record. The scripts need the owner's go-ahead (8095 is
+  the user's serving engine: it is stopped and restarted, as gate_check2.sh does).
+- Teacher answers' stop handling: the answer ends at `<|im_end|>` when the engine reports `stop`; the stop token itself
+  is appended by the driver because the engine does not emit it (assumed from the DONE reason; check in a smoke run).
+- The teacher binary `/home/Projects/hotrod/Strata-edge0/build-cuda/strata` (from the teacher config) was not checked for
+  existence or build state.
+- The student extract for kd rows (request -> prompt id), the KD term in the trainer, and the held-out evaluation with
+  teacher targets are not written yet.
+- Resource rule: nothing here may run while the engine test is running (800 MB and 2 cores), and the scripts use
+  `MemoryMax=29G` for the engines, as the existing 8095 jobs do; that needs the owner's go-ahead too.
