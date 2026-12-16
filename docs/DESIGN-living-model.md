@@ -40,7 +40,7 @@ State: **as is** = used unchanged; **extend** = small addition; **port** = exist
 | Attention-window recorder, decode-attention kernel | the attention input, recorded for training and then live | recorder as is; decode kernel written, not built |
 | Router trace and score recording | training data from real traffic, switch off costs nothing | as is |
 | Router jump term | correct training signal when a small change flips a pick | as is (offline) |
-| Loop pass choice (`STRATA_LOOP_SKIP` / `STRATA_LOOP_MORE`: per-window confidence from the drafter, learned thresholds, shadow windows as the check) and `--loop-auto` | the router's ready-made decision for whether a window takes the second pass, stops after one, or takes more; also on the prompt read | extend (written for own mode; never built or run by its own note in `OWN_MODE_LEARNER.md` 9.12) |
+| Loop pass choice (`STRATA_LOOP_SKIP` / `STRATA_LOOP_MORE`: per-window confidence from the drafter, learned thresholds, shadow windows as the check) and `--loop-auto` | the router's ready-made decision for whether a window takes the second pass, stops after one, or takes more; also on the prompt read | extend (written for own mode; `OWN_MODE_LEARNER.md` 9.12 says unbuilt but later text mentions fixes on 12 Dec: its real state is to be checked) |
 | Demand gate (entropy) | first "needs more" signal; replaced if the trained one is better | as is (built; speed and usefulness not measured) |
 | Outcome-reward trainer | tunes thresholds and costs from right/wrong answers and length | extend (not yet run) |
 | QDH row hook (additive expert beside top-8) | the attach point of the new experts, without maps | extend |
