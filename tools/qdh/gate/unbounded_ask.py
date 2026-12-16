@@ -130,12 +130,13 @@ def ask_one(args, q, arm, arm_left, limit_reason, res_dir, logn_gen, body_extra)
     limit_label = "per-question limit" if args.per_question_s <= arm_left else "arm cap"
     conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=args.timeout)
     timer = None
+    held = {"sock": None}
     stop_prog = threading.Event()
 
     def on_timeout():
         if not st["done"]:
             st["timed_out"] = True
-            s = conn.sock
+            s = held.get("sock")          # not conn.sock: http.client drops it once a streamed response takes the socket
             if s is not None:
                 try:
                     s.shutdown(socket.SHUT_RDWR)
@@ -160,6 +161,7 @@ def ask_one(args, q, arm, arm_left, limit_reason, res_dir, logn_gen, body_extra)
         conn.request("POST", (url.path or "") + "/v1/chat/completions", body=json.dumps(body).encode(), headers=headers)
         timer = threading.Timer(max(1.0, deadline_s - (time.monotonic() - t0)), on_timeout)
         timer.daemon = True
+        held["sock"] = conn.sock
         timer.start()
         resp = conn.getresponse()
         if resp.status != 200:
@@ -167,6 +169,9 @@ def ask_one(args, q, arm, arm_left, limit_reason, res_dir, logn_gen, body_extra)
         else:
             last_flush = time.monotonic()
             for raw in resp:
+                if time.monotonic() - t0 >= deadline_s:      # second guard, in the reading thread itself
+                    st["timed_out"] = True
+                    break
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:") or line.endswith("[DONE]"):
                     continue
