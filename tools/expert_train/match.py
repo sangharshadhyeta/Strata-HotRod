@@ -116,7 +116,7 @@ def kl_ce(mq: torch.Tensor, z: torch.Tensor, tgt: torch.Tensor, head_s, head_t, 
 
 
 def student_state(R: torch.Tensor, head_s, dtype):
-    wts = head_s.tensors(dtype)
+    wts = tuple(w.to(R.device) for w in head_s.tensors(dtype))   # the HC tensors beside the rows (cuda runs)
     cache = sa.head_forward(R, None, False, wts)
     return cache, cache["mq"], wts
 
