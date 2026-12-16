@@ -263,6 +263,8 @@ def run_fold(texts: dict, test: str, val: str, write: list, head_s, head_t, dtyp
 
 
 def load_texts(student_dir: str, teacher_dir: str, tg) -> dict:
+    """Scored rows only: row i has the next token tok[i+1], so the last recorded row (no next token) is dropped on both sides.
+    The teacher file must carry the same tokens at the same positions (its first n_s - 1 rows are used)."""
     out = {}
     for p in sorted(glob.glob(os.path.join(student_dir, "text_*.npz"))):
         seg = os.path.basename(p)[len("text_"):-len(".npz")]
@@ -271,14 +273,13 @@ def load_texts(student_dir: str, teacher_dir: str, tg) -> dict:
             raise SystemExit("no paired teacher file %s: the teacher's last-layer states are not recorded (see docs)" % q)
         s, t = np.load(p), np.load(q)
         tok_s = s["tok"].astype(np.int64)
-        if not np.array_equal(tok_s, t["tok"].astype(np.int64)):
-            raise SystemExit("%s: student and teacher rows do not carry the same tokens" % seg)
-        tgt = np.zeros(len(tok_s), np.int64)
-        tgt[:-1] = tok_s[1:]
-        Rt = torch.as_tensor(t["R"].astype(np.float32))
-        wts_t = tg.tensors(torch.float32)
-        z = sa.head_forward(Rt, None, False, wts_t)["mq"]          # the QFN head input (HC read), [n, N_T]
-        out[seg] = dict(R=torch.as_tensor(s["R"].astype(np.float32)), z=z, tgt=torch.as_tensor(tgt), scored=len(tok_s) - 1)
+        m = len(tok_s) - 1                                   # scored rows
+        if t["tok"].shape[0] < m or not np.array_equal(tok_s[:m], t["tok"][:m].astype(np.int64)):
+            raise SystemExit("%s: teacher rows do not carry the student's tokens at the same positions" % seg)
+        R_s = torch.as_tensor(s["R"][:m].astype(np.float32))
+        R_t = torch.as_tensor(t["R"][:m].astype(np.float32))
+        z = sa.head_forward(R_t, None, False, tg.tensors(torch.float32))["mq"]   # the QFN head input (HC read), [m, N_T]
+        out[seg] = dict(R=R_s, z=z, tgt=torch.as_tensor(tok_s[1:m + 1]), scored=m)
     if not out:
         raise SystemExit("no text_*.npz in %s" % student_dir)
     return out
