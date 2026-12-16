@@ -82,6 +82,21 @@ take no new expert and no extra pass.
 
 - Nothing on the data: general prompts, distilled from the teacher.
 
+### 0.6 Own distillation: no stored answers, from the weights and live use (owner, 16 Dec; proposal, nothing built)
+
+- **The expert:** gate and up copied from a host expert and kept; only **down** is solved, in closed form (ridge regression). No training
+  loop, no stored text: the engine keeps two running sums per new expert (inputs against inputs, inputs against wanted corrections) and
+  solves them in idle time. Constant memory, same kind of learner as `LaLearn`.
+- **The wanted correction:** at layer 39, a small step against the loss gradient through the model's own output head (that backward
+  exists, `stage_a`), for tokens of answers that were judged good. Computed while the window is live.
+- **What judges an answer good (the part that needs a source):** the user keeping it over a regenerated one; a check that can be run
+  (tests, arithmetic); two loop passes or an exact re-run disagreeing with one pass. The model's own unjudged output adds nothing.
+- **Gate:** held-out later traffic, as every learner; otherwise rolled back.
+- **Risks:** solving only down is weaker than training the whole expert; signals from one user are few; deeper layers have no backward yet.
+- **Weights alone:** pushing donor weights through the maps gives the same function as the donor row, so it carries the maps' loss.
+
+The DistillKit-style capture (branch expert-train) is prepared, not run, and held.
+
 Related router detail: `DESIGN-router.md` sections 14-16 (branch router-train); 14.1-14.3 (branch router-rec).
 
 ---
