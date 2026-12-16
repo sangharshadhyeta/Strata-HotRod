@@ -14,8 +14,8 @@ plan (Qwen3.8 experts mapped into Qwen4) as the next work. Where sections 1-8 di
 - **Extra layers:** extra loop passes over a layer range with a trained adapter, taken only on demand.
 - **Router:** the model's own router unchanged, plus a small trained part that decides (a) whether this window needs more, (b) which new
   experts, (c) whether to take an extra pass. Inputs: the hidden state and the attention-mixed state. Each use carries a cost.
-- **Teacher:** verifiable answers first (arithmetic, code tests); a stronger model (Qwen3.8) as a second source, offline only
-  (that the two tokenizers match is to be checked).
+- **Teacher (16 Dec, owner: the DistillKit way):** Qwen3.8 on HotRod, offline. It answers a broad general prompt mix (no verified-answer
+  requirement); the new experts learn its top-k probabilities (that the two tokenizers match is to be checked).
 - **Tiers:** common base experts on the card, the rest in RAM/SSD as today; new experts live in RAM or on the SSD.
 
 ### 0.2 Why the donor plan stopped
@@ -66,7 +66,7 @@ backward pass through the model's layers, which does not exist here, and may not
 
 | Step | Work | Passes if | Engine change | GPU/8095 |
 | --- | --- | --- | --- | --- |
-| 1 | Train a few new experts at layer 39 offline, from recordings plus target tokens | loss on text never trained on beats the plain 35B and a same-size adapter control | none | recording only |
+| 1 | Train a few new experts at layer 39 offline, from recordings plus the teacher's top-k probabilities | loss on text never trained on beats the plain 35B and a same-size adapter control | none | recording only |
 | 2 | Train the router to call them sparingly (cost per use; with and without attention input) | same gain with few calls | none | none |
 | 3 | Load them through the row hook and the real tiers | switch off byte-identical; right answers rise on a panel, read by hand | yes | yes |
 | 4 | Deeper layers: build the backward pass, train at several depths | gain over step 3 | training side | yes |
@@ -80,7 +80,7 @@ take no new expert and no extra pass.
 
 ### 0.5 Open, for the owner
 
-- What the new experts should be good at first: math, code, or general hard reasoning. It decides the training data for step 1.
+- Nothing on the data: general prompts, distilled from the teacher.
 
 Related router detail: `DESIGN-router.md` sections 14-16 (branch router-train); 14.1-14.3 (branch router-rec).
 
