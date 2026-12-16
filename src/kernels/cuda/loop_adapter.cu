@@ -1162,9 +1162,6 @@ bool own_chunk_env(int sized_chunk, int& chunk, bool& env_set, std::string& err)
     return true;
 }
 
-// The model's core range default: the middle third of the layers (n_layers / kCoreThirds from each end).  Qwen3.8's 48 layers give 16 and 32.
-constexpr int64_t kCoreThirds = 3;
-
 // The own core range: the adapter's own fields (LoopAdapter's core_start / core_end, as a sidecar would set them), or STRATA_LOOP_OWN_CORE="lo-hi"
 // (checked against n_layers).  The engine holds no other loop geometry for a model without a file.
 bool own_core_env(LoopAdapter& cfg, std::string& err) {
@@ -1349,10 +1346,9 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         err = "loop_adapter: the loop has no record layout for top-" + std::to_string(k) + " routing (the route kernels: 8 and 10)";
         return false;
     }
-    // The default core range: the middle third of this model's layers (kCoreThirds), from n_layers alone.  Qwen3.8's 48 layers give [16, 32),
-    // the range this code always had; a sidecar (.json) or STRATA_LOOP_OWN_CORE still overrides it.
-    cfg.core_start = (int) (n_layers / kCoreThirds);
-    cfg.core_end = (int) (n_layers - n_layers / kCoreThirds);
+    // The default core range: the middle third of this model's layers, from n_layers alone (loop_default_core_range: Qwen3.8's 48 layers give
+    // [16, 32), Qwen4's 40 give [13, 27)).  A sidecar (.json) or STRATA_LOOP_OWN_CORE still overrides it.
+    loop_default_core_range(n_layers, cfg.core_start, cfg.core_end);
     bool per_pass_cond = true;
     const bool own = safetensors_path == "own";
     int64_t own_free_bytes = 0;     // own mode: the free VRAM of the loading device at load (0 = not measured)
