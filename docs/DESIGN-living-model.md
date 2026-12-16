@@ -43,7 +43,7 @@ State: **as is** = used unchanged; **extend** = small addition; **port** = exist
 | Demand gate (entropy) | first "needs more" signal; replaced if the trained one is better | as is (built; speed and usefulness not measured) |
 | Outcome-reward trainer | tunes thresholds and costs from right/wrong answers and length | extend (not yet run) |
 | QDH row hook (additive expert beside top-8) | the attach point of the new experts, without maps | extend |
-| Loop passes, loop adapter, pass-2 planner | the "extra layers", on demand | port (README: Qwen3.8 only; a Qwen4 port is merged but untested) |
+| Loop passes, loop adapter, pass-2 planner | the "extra layers", on demand; new experts live in pass 2 | by code, runs on Qwen4 only in own mode (no trained file; branch q4-loop); not yet run on a GPU |
 | Stand-ins and their learners | unchanged for base experts (ranks 3-7, weight under 0.099). New experts are never stood in for | as is |
 | Mask | applies to base experts only; new experts are excluded, or their rare use would mask them | extend |
 | Re-check (fragile, stop) | offline: marks tokens and answers where the model was unsure, as training samples; stays off in serving | as is |
@@ -69,7 +69,7 @@ backward pass through the model's layers, which does not exist here, and may not
 | 2 | Train the router to call them sparingly (cost per use; with and without attention input) | same gain with few calls | none | none |
 | 3 | Load them through the row hook and the real tiers | switch off byte-identical; right answers rise on a panel, read by hand | yes | yes |
 | 4 | Deeper layers: build the backward pass, train at several depths | gain over step 3 | training side | yes |
-| 5 | Extra loop passes on demand (port loop passes to Qwen4 first) | gain on hard questions; easy ones keep their speed | yes | yes |
+| 5 | Extra loop passes on demand (run own mode on Qwen4 first) | gain on hard questions; easy ones keep their speed | yes | yes |
 | 6 | Live learning of the router's part, with held-out check and rollback | better than the frozen step-3 router on later traffic | yes | yes |
 
 **Pass condition throughout:** right answers, read by hand. Speed is reported as a distribution, not capped; an easy question should
