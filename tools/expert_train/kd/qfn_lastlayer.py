@@ -95,6 +95,7 @@ def cmd_extract(a):
 
 
 def cmd_head(a):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # newexp.py is one folder up
     import newexp
     newexp.cache_head(a.gguf, a.out)
     return 0
