@@ -82,18 +82,16 @@ take no new expert and no extra pass.
 
 - Nothing on the data: general prompts, distilled from the teacher.
 
-### 0.6 Own distillation: no stored answers, from the weights and live use (owner, 16 Dec; proposal, nothing built)
+### 0.6 Own distillation: match the larger model's hidden state, no regression (owner, 16 Dec; under test)
 
-- **The expert:** gate and up copied from a host expert and kept; only **down** is solved, in closed form (ridge regression). No training
-  loop, no stored text: the engine keeps two running sums per new expert (inputs against inputs, inputs against wanted corrections) and
-  solves them in idle time. Constant memory, same kind of learner as `LaLearn`.
-- **The wanted correction:** at layer 39, a small step against the loss gradient through the model's own output head (that backward
-  exists, `stage_a`), for tokens of answers that were judged good. Computed while the window is live.
-- **What judges an answer good (the part that needs a source):** the user keeping it over a regenerated one; a check that can be run
-  (tests, arithmetic); two loop passes or an exact re-run disagreeing with one pass. The model's own unjudged output adds nothing.
-- **Gate:** held-out later traffic, as every learner; otherwise rolled back.
-- **Risks:** solving only down is weaker than training the whole expert; signals from one user are few; deeper layers have no backward yet.
-- **Weights alone:** pushing donor weights through the maps gives the same function as the donor row, so it carries the maps' loss.
+- **Target:** the teacher's (Qwen3.8) hidden state, not judged answers. **Coordinate:** the 35B's own state space; the 35B is unchanged.
+- **Bridge, from weights and states only:** the two models share the vocabulary. Read each state through its own output head; the
+  difference of the two token distributions, pulled back through the 35B's head and final norm, is the direction in the 35B's space.
+- **Write, not fit:** a new expert stores (35B state -> direction) entries directly; no solve, no gradient steps, no stored answers.
+- **Limits:** only what shows as a token preference crosses over (most at the last layer, less earlier); the teacher must read the same
+  text (idle time); direct writing may memorise and not generalise.
+- **Test (CPU, being built):** plain student and teacher, the direction applied directly (upper bound), the written memory, controls,
+  ridge regression as a reference only; held out by text.
 
 The DistillKit-style capture (branch expert-train) is prepared, not run, and held.
 
