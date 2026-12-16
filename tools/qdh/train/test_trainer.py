@@ -489,8 +489,9 @@ class CheapLevelTests(unittest.TestCase):
             args = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl"),
                                   "--question-cap-s", "180"])
             tr = TR.Trainer(args, TrainerTests.ToyRunner(), LG.Ledger(args.ledger), PR.SpecWriter(os.path.join(d, "s")))
-            self.assertEqual(tr.level, "cheap")
-            self.assertEqual(len(tr.train), 6)
+            self.assertEqual(tr.level, "mix")                       # the default K=6 mix at cap 180
+            self.assertEqual([q["level"] for q in tr.train], [lev for _f, lev in PB.DEFAULT_MIX_K6])
+            self.assertEqual([q["family"] for q in tr.train], [f for f, _l in PB.DEFAULT_MIX_K6])
             args2 = TR.build_args(["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl")])
             tr2 = TR.Trainer(args2, TrainerTests.ToyRunner(), LG.Ledger(args2.ledger), PR.SpecWriter(os.path.join(d, "s")))
             self.assertEqual(tr2.level, "hard")
@@ -499,6 +500,43 @@ class CheapLevelTests(unittest.TestCase):
                                    "--question-cap-s", "100"])
             with self.assertRaises(SystemExit):
                 TR.Trainer(args3, TrainerTests.ToyRunner(), LG.Ledger(args3.ledger), PR.SpecWriter(os.path.join(d, "s")))
+        finally:
+            shutil.rmtree(d)
+
+
+class MixTests(unittest.TestCase):
+    def test_default_mix_is_the_probe_choice(self):
+        self.assertEqual(len(PB.DEFAULT_MIX_K6), 6)
+        self.assertEqual(PB.DEFAULT_MIX_K6[0], ("lcg_parity", "tiny"))
+        self.assertEqual(PB.DEFAULT_MIX_K6[3], ("bit_count_pow", "big"))
+
+    def test_parse_mix_and_refusals(self):
+        self.assertEqual(PB.parse_mix("lcg_parity:tiny, modpow:cheap"), (("lcg_parity", "tiny"), ("modpow", "cheap")))
+        for bad in ("lcg_parity", "divisor_product:cheap", "modpow:huge", ""):
+            with self.assertRaises(ValueError):
+                PB.parse_mix(bad)
+
+    def test_mix_sets_each_question_family_and_level(self):
+        train = PB.make_train(6, "hard", PB.DEFAULT_MIX_K6)
+        self.assertEqual([(q["family"], q["level"]) for q in train], list(PB.DEFAULT_MIX_K6))
+        self.assertEqual(len({q["id"] for q in train}), 6)
+        val = PB.make_val_block(1, 6, "hard", PB.DEFAULT_MIX_K6)
+        self.assertEqual([(q["family"], q["level"]) for q in val], list(PB.DEFAULT_MIX_K6))
+        self.assertTrue(all(a["prompt"] != b["prompt"] for a in train for b in val))
+        with self.assertRaises(ValueError):
+            PB.make_train(5, "hard", PB.DEFAULT_MIX_K6)
+
+    def test_trainer_mix_resolution(self):
+        d = tempfile.mkdtemp()
+        try:
+            base = ["run", "--runner", "fake", "--run-dir", d, "--ledger", os.path.join(d, "l.jsonl")]
+            self.assertEqual(TR.resolve_mix(TR.build_args(base + ["--question-cap-s", "180"])), PB.DEFAULT_MIX_K6)
+            self.assertIsNone(TR.resolve_mix(TR.build_args(base)))                       # cap 600: no default mix
+            self.assertIsNone(TR.resolve_mix(TR.build_args(base + ["--question-cap-s", "180", "--level", "cheap"])))
+            m = TR.resolve_mix(TR.build_args(base + ["--train-mix", "modpow:cheap,modpow:cheap", "--train-k", "2"]))
+            self.assertEqual(m, (("modpow", "cheap"), ("modpow", "cheap")))
+            with self.assertRaises(SystemExit):
+                TR.resolve_mix(TR.build_args(base + ["--train-mix", "modpow:cheap", "--train-k", "6"]))
         finally:
             shutil.rmtree(d)
 

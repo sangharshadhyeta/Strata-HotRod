@@ -267,6 +267,19 @@ def base_mean_and_per_q(state, set_name, questions):
 
 
 # ---------------------------------------------------------------------------------------------------- trainer
+def resolve_mix(args):
+    """The per-question (family, level) list of TRAIN and VALIDATION: --train-mix when given; otherwise the default K=6 mix
+    when the cap is 180 s or less, K is 6 and no --level is given; otherwise None (one level for all)."""
+    if args.train_mix:
+        mix = PB.parse_mix(args.train_mix)
+        if len(mix) != args.train_k:
+            raise SystemExit("--train-mix has %d entries but --train-k is %d" % (len(mix), args.train_k))
+        return mix
+    if args.level is None and args.train_k == len(PB.DEFAULT_MIX_K6) and args.question_cap_s <= 180:
+        return PB.DEFAULT_MIX_K6
+    return None
+
+
 class Trainer:
     def __init__(self, args, runner, ledger, writer):
         self.a = args
@@ -277,12 +290,13 @@ class Trainer:
         self.qdir = os.path.join(self.run_dir, "questions")
         if not CAP_MIN_S <= args.question_cap_s <= CAP_MAX_S:
             raise SystemExit("question cap %s s is outside [%d, %d]" % (args.question_cap_s, CAP_MIN_S, CAP_MAX_S))
-        self.level = args.level or ("cheap" if args.question_cap_s <= 180 else "hard")
-        self.train = PB.make_train(args.train_k, self.level)
+        self.mix = resolve_mix(args)
+        self.level = "mix" if self.mix else (args.level or ("cheap" if args.question_cap_s <= 180 else "hard"))
+        self.train = PB.make_train(args.train_k, self.level if not self.mix else "hard", self.mix)
         self.test = PB.make_test(args.test_gen_k)          # TEST: hard level, 600 s cap, always
-        PB.check_disjoint(self.train, [PB.make_val_block(0, args.val_k, self.level)], self.test)
+        PB.check_disjoint(self.train, [PB.make_val_block(0, args.val_k, "hard", self.mix)], self.test)
         os.makedirs(self.qdir, exist_ok=True)
-        self.val0 = PB.make_val_block(0, args.val_k, self.level)
+        self.val0 = PB.make_val_block(0, args.val_k, "hard" if self.mix else self.level, self.mix)
         self.qfile = {"train": PB.write_jsonl(self.train, os.path.join(self.qdir, "train.jsonl")),
                       "test": PB.write_jsonl(self.test, os.path.join(self.qdir, "test.jsonl")),
                       "val0": PB.write_jsonl(self.val0, os.path.join(self.qdir, "val00.jsonl"))}
@@ -359,7 +373,7 @@ class Trainer:
         again) and the candidate, all on the same questions.  Accept when the mean paired difference of the candidate to
         the incumbent is above accept_z times its standard error (and above zero)."""
         b = len(state.checks) + 1              # the next FRESH validation block; block 0 is the start baseline only
-        items = PB.make_val_block(b, self.a.val_k, self.level)
+        items = PB.make_val_block(b, self.a.val_k, "hard" if self.mix else self.level, self.mix)
         qfile = PB.write_jsonl(items, os.path.join(self.qdir, "val%02d.jsonl" % b))
         set_name = "val:%d" % b
         if not state.baselines.get(set_name):
@@ -534,7 +548,8 @@ def build_args(argv):
     s.add_argument("--out", required=True)
     s.add_argument("--train-k", type=int, default=6)
     s.add_argument("--val-k", type=int, default=6)
-    s.add_argument("--level", choices=["hard", "cheap"], default="cheap")
+    s.add_argument("--level", choices=PB.LEVEL_CHOICES, default="cheap")
+    s.add_argument("--train-mix", default=None, help="family:level,... one per question (default: the K=6 mix at cap <= 180)")
     s.add_argument("--test-gen-k", type=int, default=8)
     s.add_argument("--val-blocks", type=int, default=3)
     r = sub.add_parser("run")
@@ -549,8 +564,10 @@ def build_args(argv):
     r.add_argument("--test-gen-k", type=int, default=8)
     r.add_argument("--question-cap-s", type=float, default=600.0,
                    help="the per-question limit of TRAIN and VALIDATION (120-600 s); TEST is always 600 s")
-    r.add_argument("--level", choices=["hard", "cheap"], default=None,
-                   help="question sizes of TRAIN and VALIDATION (default: cheap when the cap is 180 s or less, else hard)")
+    r.add_argument("--level", choices=PB.LEVEL_CHOICES, default=None,
+                   help="one size level for all TRAIN and VALIDATION questions (default: the K=6 mix at cap 180 s, else hard)")
+    r.add_argument("--train-mix", default=None,
+                   help="per-question family:level list, one entry per training question (overrides --level)")
     r.add_argument("--max-tokens", type=int, default=200000)
     r.add_argument("--max-trials", type=int, default=20)
     r.add_argument("--max-gens", type=int, default=100)
@@ -585,9 +602,10 @@ def build_args(argv):
 def main(argv):
     a = build_args(argv)
     if a.cmd == "make-sets":
-        train = PB.make_train(a.train_k, a.level)
+        mix = PB.parse_mix(a.train_mix) if a.train_mix else None
+        train = PB.make_train(a.train_k, a.level, mix)
         test = PB.make_test(a.test_gen_k)
-        vals = [PB.make_val_block(b, a.val_k, a.level) for b in range(a.val_blocks)]
+        vals = [PB.make_val_block(b, a.val_k, a.level, mix) for b in range(a.val_blocks)]
         PB.check_disjoint(train, vals, test)
         PB.write_jsonl(train, os.path.join(a.out, "train.jsonl"))
         PB.write_jsonl(test, os.path.join(a.out, "test.jsonl"))

@@ -5,7 +5,7 @@ not touched. The dry run used a stub engine. The demand gate keys are live in th
 row_specs.py, section "Demand gate" of donor_pool_notes.md), and the trainer trains them. The cheap curriculum and the
 question cap are in (see "Question cap and the cheap curriculum"). A probe run is written, not run (see "Probe run").
 
-Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (69 tests).
+Code: `tools/qdh/train/` (new files only). Tests: `tools/qdh/train/test_trainer.py` (73 tests).
 
 ## What it trains, and how a trial is scored
 
@@ -162,7 +162,55 @@ MEASURED. The measured lengths are for the hard panel sizes only (13K-48K tokens
 It prints, per family, the median tokens of the finished right answers and "in band" / "too big: halve" / "too small:
 double". The probe run is described in "Probe run (written, not run)". The probe itself has NOT been run.
 
-## Probe run (written, not run)
+## Per-question mix (family and size per question, 16 Dec)
+
+A single size level cannot put all families in the 25-75% solve band at cap 180 s: the probe (probe_2026-12-16_0416,
+read as capped at 180 s, see the caveat) solved bigint at every level, digit_sum at tiny and cheap, bit_count at tiny and
+one cheap item, modpow at tiny and cheap, and lcg only at tiny and one cheap item. So TRAIN and VALIDATION take an
+explicit mix: one (family, level) per training question, default for K = 6 (problems.DEFAULT_MIX_K6):
+
+| # | family | level | probe solve rate within 180 s (2 items) |
+|---|---|---|---|
+| 1 | lcg_parity | tiny | 1.0 |
+| 2 | bit_count_pow | cheap | 0.5 |
+| 3 | digit_sum_pow | big | 0.5 |
+| 4 | bit_count_pow | big | 0.0 |
+| 5 | modpow | cheap | 1.0 |
+| 6 | lcg_parity | cheap | 0.5 |
+
+Expected host-alone solve rate at cap 180 s: about 0.58 (mean of the six rates). Two items per cell: very noisy. The
+trainer's calibration check (band 0.25-0.75 on TRAIN) is the real gate.
+
+`--train-mix "family:level,..."` overrides it (one entry per question; the length must equal --train-k). `--level X` gives
+one level for all questions (the old behaviour). With neither, the default mix applies at K = 6 and cap <= 180 s; at cap
+600 s there is no mix (hard level). TEST is unchanged: the panel's five hard items plus eight divisor items, 600 s cap.
+VALIDATION blocks use the same mix with their own seeds.
+
+Caveat on the probe: the streamed responses dropped the per-question socket, so walls reached 1,664 s under a 180 s cap;
+the coordinator fixed unbounded_ask.py (donor-gate 11c2a7cc9, not touched here). The probe's token medians count answers
+that ran past 180 s, so the "recommended level" printed by calibrate.py (cheap, median 2,548) overstates what fits in the
+cap. Use the per-cell solve rates above, not that median.
+
+## Start command for tonight (16 Dec)
+
+The tree: /home/Projects/hotrod/Strata-donor-gate (build-cuda/strata and libstrata_kq.so exist there; the trial wrapper
+passes the tree to start35 as Q4TREE, so the baseline and the pool arms both use this binary). Pool support in that build
+was not verified here beyond its presence.
+
+```
+RUN=/mnt/nvme/strata-data/qdh/train/run_$(date +%F_%H%M)
+LEDGER=/mnt/nvme/strata-data/qdh/train/ledger.jsonl
+cd /home/Projects/hotrod/Strata-donor-gate
+nohup /home/Projects/hotrod/Strata/.venv/bin/python -I tools/qdh/train/trainer.py run --runner gate --confirm-8095 \
+  --tree /home/Projects/hotrod/Strata-donor-gate --run-dir $RUN --ledger $LEDGER \
+  --question-cap-s 180 --train-k 6 --val-k 6 --lam-pairs 2 --time-budget-hours 8 --max-trials 40 \
+  --baseline-repeats 1 --accept-z 1.0 > $RUN.out 2>&1 &
+```
+
+The default mix applies (K = 6, cap 180). It takes the 8095 lock for the whole run; start it only when the user says the GPU
+is free. Do not wrap it in MemoryMax.
+
+## Probe run (run 16 Dec: see the caveat in the mix section)
 
 `/root/.claude/jobs/743230e4/tmp/run_probe.sh RUN_DIR [LEVELS]` (outside the repo: it is the job's script). It takes the
 8095 lock, stops 8095, runs the 35B host ALONE on the probe items (no STRATA_QDH_ROW: the same `trial_arm.sh` machinery,
@@ -246,7 +294,7 @@ dwell below 0) is refused by the writer as InvalidSpec; a test checks it. The ES
 - Resume: run the same command again on the same run directory and ledger. Recorded trials are not repeated.
 - A run directory with a TEST record accepts no more training (test is used once).
 
-## Start command for a real run (after the gate is built and the user says 8095 is free)
+## Start command for a real run (older; the tonight command is in the mix section)
 
 Cheap options (the cheap sizes must be probed first; see "Question cap and the cheap curriculum"):
 

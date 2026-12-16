@@ -163,13 +163,52 @@ def make_item(family, seed, qid, split, level="hard"):
             "prompt": prompt + SUFFIX, "answer": answer}
 
 
-def make_train(k=6, level="hard"):
-    return [make_item(TRAIN_FAMILIES[i % len(TRAIN_FAMILIES)], 1000 + i, "tr%02d" % i, "train", level) for i in range(k)]
+# A MIX is an explicit list of (family, level) pairs, one per training question.  The default mix (K = 6) was chosen from
+# the probe (16 Dec, probe_2026-12-16_0416; read as capped at 180 s, the probe's walls were broken): the expected host-alone
+# solve rate within 180 s is about 0.58 (lcg tiny 1.0, bit_count cheap 0.5, digit_sum big 0.5, bit_count big 0.0,
+# modpow cheap 1.0, lcg cheap 0.5).  Two probe items per cell: the rates are very noisy; the calibration band
+# [0.25, 0.75] of the trainer is the check.
+DEFAULT_MIX_K6 = (("lcg_parity", "tiny"), ("bit_count_pow", "cheap"), ("digit_sum_pow", "big"),
+                  ("bit_count_pow", "big"), ("modpow", "cheap"), ("lcg_parity", "cheap"))
 
 
-def make_val_block(block, k=6, level="hard"):
-    return [make_item(TRAIN_FAMILIES[i % len(TRAIN_FAMILIES)], 2000 + 100 * block + i,
-                      "va%02d_%02d" % (block, i), "validation", level) for i in range(k)]
+def parse_mix(text):
+    """'family:level,family:level,...' -> tuple of (family, level).  Refuses unknown families and levels."""
+    out = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError("mix entries are family:level, got %r" % part)
+        fam, lev = [x.strip() for x in part.split(":", 1)]
+        if fam not in TRAIN_FAMILIES:
+            raise ValueError("mix family %r: TRAIN and VALIDATION use %s" % (fam, ", ".join(TRAIN_FAMILIES)))
+        if lev not in LEVEL_CHOICES:
+            raise ValueError("mix level %r: one of %s" % (lev, ", ".join(LEVEL_CHOICES)))
+        out.append((fam, lev))
+    if not out:
+        raise ValueError("the mix is empty")
+    return tuple(out)
+
+
+def _mix_or_levels(k, level, mix):
+    if mix is None:
+        return [(TRAIN_FAMILIES[i % len(TRAIN_FAMILIES)], level) for i in range(k)]
+    if len(mix) != k:
+        raise ValueError("the mix has %d entries for %d questions" % (len(mix), k))
+    return list(mix)
+
+
+def make_train(k=6, level="hard", mix=None):
+    pairs = _mix_or_levels(k, level, mix)
+    return [make_item(fam, 1000 + i, "tr%02d" % i, "train", lev) for i, (fam, lev) in enumerate(pairs)]
+
+
+def make_val_block(block, k=6, level="hard", mix=None):
+    pairs = _mix_or_levels(k, level, mix)
+    return [make_item(fam, 2000 + 100 * block + i, "va%02d_%02d" % (block, i), "validation", lev)
+            for i, (fam, lev) in enumerate(pairs)]
 
 
 def make_probe(per_family=2, level="cheap", seed0=5000):
