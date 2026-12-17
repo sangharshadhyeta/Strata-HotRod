@@ -11,6 +11,7 @@
   "bm.noConnected": "Aucun serveur connecté. Ouvrez MCP dans la discussion.",
   "bm.note": "Les outils se connectent directement depuis le navigateur. Les serveurs externes doivent autoriser CORS.",
   "bm.remove": "Supprimer",
+  "bm.skipped": "{n} outils écartés : leur schéma dépasse 8 Ko",
   "bm.title": "Serveurs MCP du navigateur",
   "bm.url": "URL Streamable HTTP",
   "branch.back": "Y retourner",

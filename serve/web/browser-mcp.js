@@ -4,6 +4,10 @@
   const EXA = "https://mcp.exa.ai/mcp?tools=web_search_exa";
   const STORE = "strata.browser-mcp.servers.v1";
   const LIMIT = 6000, MAX_RESPONSE = 1024 * 1024, MAX_TOOLS = 16;
+  // a remote tool's inputSchema is sent with every chat request, so one oversized schema would grow every prompt.
+  // Tools over this size (as JSON) are left out and counted in server.skipped.
+  const MAX_SCHEMA = 8 * 1024;
+  const schemaSize = (schema) => { try { return JSON.stringify(schema).length; } catch (_) { return Infinity; } };
   const abortError = () => new DOMException("Aborted", "AbortError");
   // https only, because a tool call carries the conversation: plain http would send it in clear text on the network.
   // http is kept for a server on this PC (localhost, 127.0.0.1, [::1]), which never leaves the machine.
@@ -116,12 +120,15 @@
   function alias(s, name, index) { return `bm_${s.id}_${index}_${name.replace(/[^a-zA-Z0-9_-]/g,"_")}`.slice(0,64); }
   async function connect(s, extra = {}) {
     if (s.status === "starting" || s.status === "ready") return;
-    const t = new Transport(s.url, extra); s.transport = t; s.status = "starting"; s.error = ""; s.tools = [];
+    const t = new Transport(s.url, extra); s.transport = t; s.status = "starting"; s.error = ""; s.tools = []; s.skipped = 0;
     try {
       const raw = await t.connect();
       if (s.transport !== t) { await t.close(); return; }
-      s.tools = raw.filter(x=>x && typeof x.name === "string" && x.name && x.inputSchema && x.inputSchema.type === "object" && (!s.builtin || x.name === "web_search_exa")).slice(0,MAX_TOOLS).map((x,i)=>({name:alias(s,x.name,i), remote:x.name, description:String(x.description || x.name).slice(0,2000), schema:x.inputSchema}));
-      if (!s.tools.length) throw new Error("No supported tools found");
+      const usable = raw.filter(x=>x && typeof x.name === "string" && x.name && x.inputSchema && x.inputSchema.type === "object" && (!s.builtin || x.name === "web_search_exa"));
+      const fit = usable.filter(x=>schemaSize(x.inputSchema) <= MAX_SCHEMA);
+      s.skipped = usable.length - fit.length;
+      s.tools = fit.slice(0,MAX_TOOLS).map((x,i)=>({name:alias(s,x.name,i), remote:x.name, description:String(x.description || x.name).slice(0,2000), schema:x.inputSchema}));
+      if (!s.tools.length) throw new Error(s.skipped ? `No supported tools found (${s.skipped} left out: schema over 8 KB)` : "No supported tools found");
       s.status = "ready";
     } catch (e) { if (s.transport === t) { s.status = "failed"; s.error = e.message; s.tools = []; s.transport = null; } await t.close(); }
   }

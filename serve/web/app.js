@@ -1016,7 +1016,8 @@ function renderBrowserMcp() {
     const status = document.createElement("span"); status.className = "muted small"; status.textContent = ` · ${mcpStateLabel((MCP_STATE[s.status] || ["",s.status])[1])} · ${s.tools.length}`;
     title.dir = "auto";
     const url = document.createElement("div"); url.className = "muted small"; url.dir = "ltr"; url.style.overflowWrap = "anywhere"; url.textContent = s.url;
-    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small"; error.textContent = s.error || "";
+    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small";
+    error.textContent = s.error || (s.skipped ? tr("bm.skipped", "{n} tools left out: their schema is over 8 KB", {n: s.skipped}) : "");
     const controls = document.createElement("div"); controls.className = "browser-mcp-actions";
     const button = document.createElement("button"); button.type="button"; button.className="st-btn st-btn--secondary";
     button.textContent = s.status === "ready" ? tr("bm.disconnect", "Disconnect") : tr("bm.connect", "Connect");

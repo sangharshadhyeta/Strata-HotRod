@@ -11,6 +11,7 @@
   "bm.noConnected": "연결된 서버가 없습니다. 채팅에서 MCP를 여세요.",
   "bm.note": "도구는 브라우저에서 직접 연결합니다. 외부 서버는 CORS를 허용해야 합니다.",
   "bm.remove": "삭제",
+  "bm.skipped": "{n}개 도구를 제외했습니다: 스키마가 8 KB를 넘습니다",
   "bm.title": "브라우저 MCP 서버",
   "bm.url": "Streamable HTTP URL",
   "branch.back": "원래 채팅으로",

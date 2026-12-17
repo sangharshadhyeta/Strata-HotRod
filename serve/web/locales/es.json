@@ -11,6 +11,7 @@
   "bm.noConnected": "No hay servidores conectados. Abre MCP en el chat.",
   "bm.note": "Las herramientas se conectan directamente desde el navegador. Los servidores externos deben permitir CORS.",
   "bm.remove": "Eliminar",
+  "bm.skipped": "{n} herramientas omitidas: su esquema supera los 8 KB",
   "bm.title": "Servidores MCP del navegador",
   "bm.url": "URL de Streamable HTTP",
   "branch.back": "Volver a ella",

@@ -11,6 +11,7 @@
   "bm.noConnected": "接続済みのサーバーはありません。チャットの MCP を開いてください。",
   "bm.note": "ツールはブラウザーから直接接続します。外部サーバーはCORSを許可する必要があります。",
   "bm.remove": "削除",
+  "bm.skipped": "{n} 個のツールを除外しました: スキーマが 8 KB を超えています",
   "bm.title": "ブラウザーのMCPサーバー",
   "bm.url": "Streamable HTTP URL",
   "branch.back": "元に戻る",

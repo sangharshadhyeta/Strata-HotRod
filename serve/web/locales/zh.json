@@ -11,6 +11,7 @@
   "bm.noConnected": "尚未连接服务器。请在聊天中打开 MCP。",
   "bm.note": "工具直接从浏览器连接。外部服务器必须允许 CORS。",
   "bm.remove": "移除",
+  "bm.skipped": "已略过 {n} 个工具：其架构超过 8 KB",
   "bm.title": "浏览器 MCP 服务器",
   "bm.url": "Streamable HTTP URL",
   "branch.back": "回到原聊天",

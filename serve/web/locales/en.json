@@ -11,6 +11,7 @@
   "bm.noConnected": "No server connected yet. Open MCP in the chat.",
   "bm.note": "Tools connect directly from your browser. External servers must allow CORS.",
   "bm.remove": "Remove",
+  "bm.skipped": "{n} tools left out: their schema is over 8 KB",
   "bm.title": "Browser MCP servers",
   "bm.url": "Streamable HTTP URL",
   "branch.back": "Back to it",
