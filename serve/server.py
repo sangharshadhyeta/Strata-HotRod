@@ -6495,11 +6495,17 @@ def make_handler(svc: Service):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
-                f = ROOT / "serve" / "web" / name
+                directory = ROOT / "serve" / "web"
+                if name.startswith("locales/"):
+                    # Translation catalogs are public web assets, like the scripts that load them.
+                    name = name[len("locales/"):]
+                    directory = directory / "locales"
+                    types = {".json": "application/json; charset=utf-8"}
+                f = directory / name
                 ext = os.path.splitext(name)[1]
                 # (":" - "D:secret.js" is a drive-relative path on Windows: a file outside this folder, served without the key)
                 if "/" in name or "\\" in name or ":" in name or ext not in types or not f.is_file() \
-                        or f.resolve().parent != (ROOT / "serve" / "web").resolve():
+                        or f.resolve().parent != directory.resolve():
                     self._json(404, {"error": {"message": "not found"}})
                     return
                 body = f.read_bytes()
