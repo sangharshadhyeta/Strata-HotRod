@@ -2,6 +2,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace strata::spec {
 
@@ -16,7 +17,7 @@ uint64_t mix(uint64_t x) {
 }  // namespace
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
@@ -61,27 +62,55 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
+const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(uint64_t key) const {
+    for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+        const Slot& s = table_[i];
+        if (s.key == key) return &s;
+        if (s.key == 0) return nullptr;
+    }
+    return nullptr;
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
-    if (s == nullptr) return 0;
+    const uint64_t key = key_at(cur);
     size_t best_end = 0;
     int best_len = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+    if (const Slot* s = find_slot(key, false)) {
+        for (int w = 0; w < s->n; ++w) {
+            const size_t p = s->pos[w];
+            if (p >= cur) continue;                             // the current suffix itself
+            int len = 0;
+            while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        }
     }
-    if (best_len < min_match_) return 0;
+    if (best_len < min_match_) return base_ != nullptr ? propose_from_base(key, cur, max_k, out) : 0;
     last_match_ = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    return k;
+}
+
+int SuffixDrafter::propose_from_base(uint64_t key, size_t cur, int max_k, int32_t* out) {
+    const Slot* s = base_->find_slot_ro(key);
+    if (s == nullptr) return 0;
+    size_t best_end = 0;
+    int best_len = 0;
+    for (int w = 0; w < s->n; ++w) {
+        const size_t p = s->pos[w];                             // an end position in the base's history
+        int len = 0;
+        while (len < max_match_ && len <= (int) p && (size_t) len <= cur && base_->hist_[p - len] == hist_[cur - len]) ++len;
+        if (len > best_len) { best_len = len; best_end = p; }
+    }
+    if (best_len < min_match_) return 0;
+    last_match_ = best_len;
+    int k = 0;
+    for (size_t q = best_end + 1; q < base_->hist_.size() && k < max_k; ++q) out[k++] = base_->hist_[q];   // the base's own text only
     return k;
 }
 
@@ -93,6 +122,83 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     const int k = propose(max_k, out);
     hist_.resize(n0);
     return k;
+}
+
+void SuffixDrafter::compact(size_t keep) {
+    if (keep >= hist_.size()) return;
+    std::vector<int32_t> tail(hist_.end() - (ptrdiff_t) keep, hist_.end());
+    std::fill(table_.begin(), table_.end(), Slot{});
+    hist_.clear();
+    last_match_ = 0;
+    append(tail.data(), tail.size());
+}
+
+size_t SuffixDrafter::absorb(const std::vector<int32_t>& seq, const std::vector<int32_t>& previous) {
+    size_t common = 0;
+    const size_t m = std::min(seq.size(), previous.size());
+    while (common < m && seq[common] == previous[common]) ++common;
+    if (common < 32) common = 0;
+    if (seq.size() <= common) return 0;
+    size_t from = common;
+    size_t add = seq.size() - from;
+    if (add > capacity_tokens_ / 2) { from = seq.size() - capacity_tokens_ / 2; add = capacity_tokens_ / 2; }   // more than half the capacity: its tail only
+    if (hist_.size() + add > capacity_tokens_) compact(capacity_tokens_ / 2 > add ? capacity_tokens_ / 2 - add : 0);
+    append(seq.data() + from, add);
+    return add;
+}
+
+namespace {
+constexpr char kHistMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+}  // namespace
+
+bool SuffixDrafter::save_history(const std::string& path, uint32_t vocab_tag, std::string& err) const {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { err = "suffix history: cannot write " + tmp; return false; }
+    const uint32_t ver = 1;
+    const uint64_t n = hist_.size();
+    uint64_t h = fnv(kHistMagic, 8);
+    h = fnv(&ver, 4, h); h = fnv(&vocab_tag, 4, h); h = fnv(&n, 8, h);
+    h = fnv(hist_.data(), hist_.size() * sizeof(int32_t), h);
+    bool ok = std::fwrite(kHistMagic, 1, 8, f) == 8 && std::fwrite(&ver, 4, 1, f) == 1 && std::fwrite(&vocab_tag, 4, 1, f) == 1 &&
+              std::fwrite(&n, 8, 1, f) == 1 && (hist_.empty() || std::fwrite(hist_.data(), sizeof(int32_t), hist_.size(), f) == hist_.size()) &&
+              std::fwrite(&h, 8, 1, f) == 1;
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) { std::remove(tmp.c_str()); err = "suffix history: write to " + tmp + " failed"; return false; }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); err = "suffix history: cannot move " + tmp + " to " + path; return false; }
+    return true;
+}
+
+bool SuffixDrafter::load_history(const std::string& path, uint32_t vocab_tag, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "suffix history: cannot open " + path; return false; }
+    char magic[8]; uint32_t ver = 0, tag = 0; uint64_t n = 0;
+    bool ok = std::fread(magic, 1, 8, f) == 8 && std::fread(&ver, 4, 1, f) == 1 && std::fread(&tag, 4, 1, f) == 1 && std::fread(&n, 8, 1, f) == 1;
+    if (!ok || std::string(magic, 8) != std::string(kHistMagic, 8)) { std::fclose(f); err = "suffix history: " + path + " is not a history file"; return false; }
+    if (ver != 1) { std::fclose(f); err = "suffix history: " + path + " has format version " + std::to_string(ver); return false; }
+    if (tag != vocab_tag) { std::fclose(f); err = "suffix history: " + path + " is for another vocabulary (" + std::to_string(tag) + ", this model has " + std::to_string(vocab_tag) + ")"; return false; }
+    if (n > (1ull << 33)) { std::fclose(f); err = "suffix history: " + path + " has an impossible length"; return false; }
+    std::vector<int32_t> toks((size_t) n);
+    ok = n == 0 || std::fread(toks.data(), sizeof(int32_t), toks.size(), f) == toks.size();
+    uint64_t sum = 0;
+    ok = ok && std::fread(&sum, 8, 1, f) == 1;
+    std::fclose(f);
+    if (!ok) { err = "suffix history: " + path + " is truncated"; return false; }
+    uint64_t h = fnv(kHistMagic, 8);
+    h = fnv(&ver, 4, h); h = fnv(&tag, 4, h); h = fnv(&n, 8, h); h = fnv(toks.data(), toks.size() * sizeof(int32_t), h);
+    if (h != sum) { err = "suffix history: " + path + " fails its checksum (damaged)"; return false; }
+    for (int32_t t : toks) if (t < 0 || (uint32_t) t >= vocab_tag) { err = "suffix history: " + path + " holds a token id outside the vocabulary"; return false; }
+    std::fill(table_.begin(), table_.end(), Slot{});
+    hist_.clear();
+    last_match_ = 0;
+    const size_t keep = std::min(toks.size(), capacity_tokens_ * 3 / 4);
+    append(toks.data() + (toks.size() - keep), keep);
+    return true;
 }
 
 }  // namespace strata::spec

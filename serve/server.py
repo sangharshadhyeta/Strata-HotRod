@@ -3045,6 +3045,7 @@ def engine_args(cfg: dict) -> list[str]:
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
               "--vision to write them)", flush=True)
+    args += runconfig.suffix_history_args(cfg)   # "suffix_history": "PATH" -> --suffix-history PATH (repeat drafting from earlier conversations)
     args += runconfig.ple_patch_args(cfg)   # "ple_patch": "PATH" -> --ple-patch PATH (a patch over the n-gram table)
     args += runconfig.lora_args(cfg)   # "lora": [{"path", "scale"}] -> --lora PATH:SCALE, one per adapter (refused by the engine for now)
     if layer_split_of(cfg) and "--layer-split" not in args:

@@ -439,6 +439,24 @@ def load(path: str | Path) -> dict:
 LORA_KEYS = ("path", "scale")
 
 
+def suffix_history_args(cfg: dict) -> list[str]:
+    """The run config's "suffix_history" key: the path of the file the engine keeps the text of earlier requests in, so its
+    repeat drafting can use what was said in earlier conversations (engine "--suffix-history PATH"); "suffix_history_tokens" is how
+    many tokens it keeps (default 2,000,000, about 64 bytes of RAM each)."""
+    p = cfg.get("suffix_history")
+    if p is None or p == "":
+        return []
+    if not isinstance(p, str) or not p.strip():
+        raise ValueError('"suffix_history" must be the path of a history file (a string)')
+    out = ["--suffix-history", p]
+    n = cfg.get("suffix_history_tokens")
+    if n is not None:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 4096:
+            raise ValueError('"suffix_history_tokens" must be a whole number, 4096 or more')
+        out += ["--suffix-history-tokens", str(n)]
+    return out
+
+
 def ple_patch_args(cfg: dict) -> list[str]:
     """The run config's "ple_patch" key: the path of a patch over the n-gram (PLE) table, one engine "--ple-patch PATH".  The
     engine checks it against the table when it starts (row width, row count, checksum); this only checks the shape of the key."""

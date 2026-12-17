@@ -693,6 +693,7 @@ struct Options {
     // --ple-patch PATH: a patch over the n-gram (PLE) table, "STRPLEP1" file (ngram/ple_patch.hpp): the model reads T = T0 + patch.
     // Written by a writer that is not part of this engine; this only reads and applies it. Needs the PLE table (--ple-gguf).
     std::string ple_patch;
+    bool ple_patch_watch = false;      // --ple-patch-watch: reload the patch file before a request whenever its modification time changed
     float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
@@ -1048,6 +1049,10 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    // --suffix-history PATH: the text of earlier requests, kept on disk between runs, as a second place the suffix drafter looks when the
+    // current request has no match (spec/suffix_drafter.hpp). --suffix-history-tokens N: how many tokens it keeps (about 64 bytes of RAM each).
+    std::string suffix_history;
+    long long suffix_history_tokens = 2000000;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -3418,6 +3423,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--lora") o.loras.push_back(next("--lora"));
         else if (a == "--ple-patch") o.ple_patch = next("--ple-patch");
+        else if (a == "--ple-patch-watch") o.ple_patch_watch = true;
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3625,6 +3631,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+        else if (a == "--suffix-history") o.suffix_history = next("--suffix-history");
+        else if (a == "--suffix-history-tokens") o.suffix_history_tokens = std::max<long long>(4096, std::atoll(next("--suffix-history-tokens")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
@@ -5405,6 +5413,7 @@ int main(int argc, char** argv) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     std::unique_ptr<strata::ngram::PlePatch> ple_patch;   // declared before the table: the table is destroyed first
+    std::filesystem::file_time_type ple_patch_mtime{};     // --ple-patch-watch: the patch file's modification time when it was last loaded
     strata::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host;   // sized after open: 16 * table width floats (the gather's output)
     float* ple_emb_dev = nullptr;
@@ -5451,6 +5460,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: --ple-patch %s refused: %s\n", o.ple_patch.c_str(), perr.c_str());
                 return 1;
             }
+            if (o.ple_patch_watch) { std::error_code mec; ple_patch_mtime = std::filesystem::last_write_time(o.ple_patch, mec); }
             // the patch changes what every cached state means: its digest joins the adapters' in the session fingerprint and the
             // learned identity (and only when a patch is loaded, so a run without one has the keys it always had)
             const std::string pd = ple_patch->digest();
@@ -14270,6 +14280,39 @@ int main(int argc, char** argv) {
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        // --suffix-history: the text of earlier requests as a second place `sfx` looks (only when its own history has no match, so what a
+        // request drafts from itself is unchanged). A request is absorbed when the next one starts and at QUIT; saved every 2 minutes it changed.
+        std::unique_ptr<strata::spec::SuffixDrafter> sfx_base;
+        std::vector<int32_t> sfx_last_seq;
+        bool sfx_base_dirty = false;
+        Clock::time_point sfx_base_saved = Clock::now();
+        if (!o.suffix_history.empty() && o.suffix_draft > 0) {
+            sfx_base = std::make_unique<strata::spec::SuffixDrafter>(std::max(1, o.suffix_draft), 64, (size_t) o.suffix_history_tokens);
+            std::string herr;
+            std::error_code hec;
+            if (std::filesystem::exists(o.suffix_history, hec)) {
+                if (sfx_base->load_history(o.suffix_history, (uint32_t) g.n_vocab, herr))
+                    std::fprintf(stderr, "strata serve: suffix history: %zu tokens read from %s\n", sfx_base->size(), o.suffix_history.c_str());
+                else
+                    std::fprintf(stderr, "strata serve: suffix history ignored: %s (a new file is written at the next save)\n", herr.c_str());
+            } else {
+                std::fprintf(stderr, "strata serve: suffix history: %s does not exist yet (written as requests finish)\n", o.suffix_history.c_str());
+            }
+            sfx.set_base(sfx_base.get());
+        }
+        auto sfx_absorb_last = [&]() {   // the request that just ended (its prompt and what it produced) joins the persistent history
+            if (!sfx_base) return;
+            const std::vector<int32_t>& h = sfx.history();
+            if (h.empty()) return;
+            if (sfx_base->absorb(h, sfx_last_seq) > 0) sfx_base_dirty = true;
+            sfx_last_seq = h;
+        };
+        auto sfx_save = [&](const char* why) {
+            if (!sfx_base) return;
+            std::string herr;
+            if (sfx_base->save_history(o.suffix_history, (uint32_t) g.n_vocab, herr)) { sfx_base_dirty = false; sfx_base_saved = Clock::now(); }
+            else std::fprintf(stderr, "strata serve: suffix history not saved (%s): %s\n", why, herr.c_str());
+        };
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
@@ -15427,6 +15470,32 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
+            if (o.ple_patch_watch && ple_patch) {   // a patch file written while serving takes effect at the next request
+                std::error_code mec;
+                const auto mt = std::filesystem::last_write_time(o.ple_patch, mec);
+                if (!mec && mt != ple_patch_mtime) {
+                    std::string perr;
+                    if (ple_patch->load(o.ple_patch, perr)) {
+                        ple_patch_mtime = mt;
+                        std::fprintf(stderr, "strata generate: --ple-patch %s reloaded: %zu rows, digest %s (saved prompt states made before this still carry the old patch)\n",
+                                     o.ple_patch.c_str(), ple_patch->size(), ple_patch->digest().empty() ? "(empty)" : ple_patch->digest().c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --ple-patch %s reload refused: %s (the patch stays as it was; retried at the next request)\n", o.ple_patch.c_str(), perr.c_str());
+                    }
+                }
+            }
+            if (line.rfind("PLEPATCH ", 0) == 0) {   // a measurement driver: the patch's content replaced from a file, between requests
+                std::string perr;
+                if (!ple_patch) std::printf("ERR PLEPATCH needs the engine to be started with --ple-patch\n");
+                else if (ple_patch->load(line.substr(9), perr)) std::printf("OK %s\n", ple_patch->digest().c_str());
+                else std::printf("ERR %s\n", perr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (sfx_base) {
+                if (line == "QUIT") { sfx_absorb_last(); sfx_save("exit"); }
+                else if (sfx_base_dirty && Clock::now() - sfx_base_saved >= std::chrono::seconds(120)) sfx_save("periodic");
+            }
             if (line == "QUIT") break;
             // the RAM tier's restore (started after the last request, below) runs while the server waits for a line: it is
             // stopped and joined here, before this request reads the tier, the guard below or the drive
@@ -18478,6 +18547,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
+                sfx_absorb_last();   // --suffix-history: the request before this one joins the persistent history first
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
             }

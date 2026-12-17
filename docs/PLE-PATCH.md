@@ -16,6 +16,8 @@ into a Language Model's Native N-gram Memory*, arXiv 2610.31125 (the operator be
   - Thread-safe: reads share a lock and return at once while the patch is empty.
 - `PleTable::set_patch`: every row any read returns (decode, prompt batches, `read_row`, the prefetched fast lane, both I/O modes)
   gets the patch row added after the base row is decoded. The reader's row cache holds base rows only.
+- `--ple-patch PATH` (engine), `--ple-patch-watch` (reload the file when its modification time changes, before the next request; a saved
+  prompt state made under the old patch keeps carrying it), the `PLEPATCH <file>` command on the engine's stdin (for measurement drivers)
 - `--ple-patch PATH` (engine) / `"ple_patch": "PATH"` (server config): load a patch and apply it. Refused if the file is for another
   row width or row count (Qwen4-35B-A3B: 128-value Q8_0 rows, 160,003,584 of them; Qwen3.8: 160 values, 320,001,536 rows) or fails
   its checksum. The patch digest joins the session fingerprint and the learned identity, only when a patch is loaded, so a run
@@ -30,6 +32,20 @@ The **writer**: the network that turns the model's hidden states into the target
 paper it is a trained 4.1M-parameter network tied to one host model (Qwen3.8-Flash-Next, 160-value rows); its checkpoints do not fit
 Qwen4's 128-value rows. Until a writer exists, a patch can only be made by hand or by a tool that calls `write_block`. Nothing in the
 engine writes to the patch while serving.
+
+## Measured on the real Qwen4-35B-A3B RCO (17-18 Dec 2026, RTX 3060; scripts in tools/ple_patch/, they use the author's job folder paths)
+
+- `--ple-patch` with an empty patch: all 4,995 result lines of the exact scorer are byte-identical to no flag. A patch of all zeros: identical too.
+- A patch at 0.0001 of the row size already changes the next-word log-probabilities by about 0.15-0.2 nats on average at every later position
+  (about 5% argmax flips), the same as 0.03 or 0.3 of the row size and the same with only 5 patched positions: the model has a noise floor,
+  so small effects cannot be read from single positions. Before the first position that reads a patched row nothing changes (exact).
+- The oracle (tools/ple_patch/oracle_driver.py, forward-only, an engine kept running, the patch swapped with the PLEPATCH command): after the
+  cue " The secret keyword is" the invented answer " pineapple" went from -13.33 to -9.16 nats on the 6 contexts the search used and from
+  -13.31 to -8.42 on 6 contexts it never saw (same three-token cue, other text before it); 24 unrelated positions did not change at all
+  (exactly 0). Random directions alone reached +0.16. One fact, one seed, 25 minutes. The answer is still improbable (e^-8.4): it is not
+  the model's choice yet, and the patch is about 2.7 times the size of the rows it changes.
+- Not measured: whether a patch can be written for many facts, what it does to the model's quality over time, how it fares on a writer
+  that has to find the rows itself (the oracle searched with the answer known).
 
 ## Open points
 
