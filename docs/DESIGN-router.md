@@ -534,36 +534,6 @@ Not verified:
 - The rest of the 13.9 GB file is not parsed end to end.
 - Minor, not fixed: the recorder does not guard `page < 0` in the page table (the prompt kernel does at qsa_prompt_attn.cu:2018); engine_switches gives no upper bound for the M row (the C++ treats M > 512 as off).
 
-## 14. The live router adapter: plan (15 Dec 2026, evening)
-
-Updated after the jump-term result (12.10) and the decode score recording (12.11). Plain words first, then the stages.
-
-**What the live learner is.** A small low-rank correction added to each layer's router weights, learned while the model is used: `W' = W + B A` (rank 1 today in the RDL1 file, `W + alpha b v^T`; rank 4-8 is the target, as in Millie 2's destination-router correction and SpecPrefetch's adapter). The model's own weights stay frozen. With no correction learned, the router is exactly today's router. The correction is kept in memory, saved to a side file next to the other learned files, and can be dropped at any time.
-
-**What it learns from.** The jump-term signal (12.10): the loss change when the top-8 set changes, which the smooth router gradient cannot see. For a candidate expert near the boundary the estimate needs three things per row: the router's scores for ranks 9-12 (recorded now, 12.11), the candidate's output, and g_bo (how much the loss cares about the routed output). No label run and no extra check pass is allowed in the serving path: the estimate must come from numbers the engine already holds, and the update must cost less than it gains.
-
-**Where the donor fits.** A donor expert is an extra row of the router: its score comes from the same adapter, from the same token state. When that row ranks into the top 8 the engine runs the donor expert through the return map. The same jump estimate prices the swap.
-
-**Where we are (measured, 15 Dec):**
-
-| Stage | State |
-|---|---|
-| 1. Right signal on recorded data | smooth+jump: measured/estimate 0.94-1.15 on six sizes (was 1.57-2.52). Per-row error 7-27%, entering rows overestimated, leaving rows underestimated; second-order correction under test (12.12) |
-| 2. The engine records what the estimate needs | decode scores for ranks up to N<=16: done and verified (exact test: 3,920 of 3,920 tokens equal the served picks with stand-ins off; switch off is byte-identical on both 35B files). Not recorded: candidate outputs, g_bo |
-| 3. Donor signal | return map: held-out R2 0.58 (layer 0) and 0.36 (layer 1) end to end, far above the nulls. A partial stand-in only |
-| 4. Does a donor ever lower the host's loss? | NOT shown. The donor value test (section 13) is the next experiment, offline, before any engine work |
-| 5. Learner step in the engine | not started. Needs: a cheap candidate-output estimate, g_bo from the live loss or a proxy, an in-memory low-rank update, a side file |
-| 6. Router chooses donors per token | not started (only the fixed row of weight 0.1) |
-| 7. Capability chooser and ledger of measured constants | not started (sections 10-11) |
-
-**Gates (a stage does not start before the previous gate is passed):**
-1. Donor value test: the donor's mapped output lowers the host's loss by more than the shuffled and mean nulls on held-out rows, at some weight, for a gate that costs nothing. If it does not, the adapter is trained on the host's own experts first and the donor row waits.
-2. Candidate-output cost: the flip estimate must work with outputs that are cheap (a proxy, last layer first); measure the error against the exact outputs before building the learner.
-3. Learner step: on the 20-prompt recording, a few steps must lower the loss on held-out prompts, with the exact-regime scorer unchanged when the adapter is empty.
-4. Live: no slowdown on the discovery panel, no wrong answer on the 80 questions.
-
-**Not decided here:** the layer set (last layer only first), the rank, the step size and the update interval (these come from the ledger of measured values, section 11, not from constants chosen by hand).
-
 ## 13. The donor value test (gate 1 of section 14): inventory, then the test
 
 ### 13.1 Inventory (15-16 Dec 2026, offline)
@@ -693,6 +663,36 @@ Limits (stated, not all measured).
 - Operational: three of the first six launches (-1e-2, -3e-3, -1e-3) failed at argparse ("--tag -1e-02": a leading minus is read as an option). They were rerun with `--tag=`; the other three results are from the same code. No data was lost or edited.
 
 Tests: `tools/router_grad/test_jump_term2.py`: 14 passed, 0 failed (14 checks: HVP exact on a quadratic, flip rows exact on the quadratic loss for single and dense perturbations, linear loss unchanged, fit recovers the relation and uses only fit rows, flip_stats on a hand case). `tools/router_grad/test_jump_term.py`: 24 passed, 0 failed.
+
+## 14. The live router adapter: plan (15 Dec 2026, evening)
+
+Updated after the jump-term result (12.10) and the decode score recording (12.11). Plain words first, then the stages.
+
+**What the live learner is.** A small low-rank correction added to each layer's router weights, learned while the model is used: `W' = W + B A` (rank 1 today in the RDL1 file, `W + alpha b v^T`; rank 4-8 is the target, as in Millie 2's destination-router correction and SpecPrefetch's adapter). The model's own weights stay frozen. With no correction learned, the router is exactly today's router. The correction is kept in memory, saved to a side file next to the other learned files, and can be dropped at any time.
+
+**What it learns from.** The jump-term signal (12.10): the loss change when the top-8 set changes, which the smooth router gradient cannot see. For a candidate expert near the boundary the estimate needs three things per row: the router's scores for ranks 9-12 (recorded now, 12.11), the candidate's output, and g_bo (how much the loss cares about the routed output). No label run and no extra check pass is allowed in the serving path: the estimate must come from numbers the engine already holds, and the update must cost less than it gains.
+
+**Where the donor fits.** A donor expert is an extra row of the router: its score comes from the same adapter, from the same token state. When that row ranks into the top 8 the engine runs the donor expert through the return map. The same jump estimate prices the swap.
+
+**Where we are (measured, 15 Dec):**
+
+| Stage | State |
+|---|---|
+| 1. Right signal on recorded data | smooth+jump: measured/estimate 0.94-1.15 on six sizes (was 1.57-2.52). Per-row error 7-27%, entering rows overestimated, leaving rows underestimated; second-order correction under test (12.12) |
+| 2. The engine records what the estimate needs | decode scores for ranks up to N<=16: done and verified (exact test: 3,920 of 3,920 tokens equal the served picks with stand-ins off; switch off is byte-identical on both 35B files). Not recorded: candidate outputs, g_bo |
+| 3. Donor signal | return map: held-out R2 0.58 (layer 0) and 0.36 (layer 1) end to end, far above the nulls. A partial stand-in only |
+| 4. Does a donor ever lower the host's loss? | NOT shown. The donor value test (section 13) is the next experiment, offline, before any engine work |
+| 5. Learner step in the engine | not started. Needs: a cheap candidate-output estimate, g_bo from the live loss or a proxy, an in-memory low-rank update, a side file |
+| 6. Router chooses donors per token | not started (only the fixed row of weight 0.1) |
+| 7. Capability chooser and ledger of measured constants | not started (sections 10-11) |
+
+**Gates (a stage does not start before the previous gate is passed):**
+1. Donor value test: the donor's mapped output lowers the host's loss by more than the shuffled and mean nulls on held-out rows, at some weight, for a gate that costs nothing. If it does not, the adapter is trained on the host's own experts first and the donor row waits.
+2. Candidate-output cost: the flip estimate must work with outputs that are cheap (a proxy, last layer first); measure the error against the exact outputs before building the learner.
+3. Learner step: on the 20-prompt recording, a few steps must lower the loss on held-out prompts, with the exact-regime scorer unchanged when the adapter is empty.
+4. Live: no slowdown on the discovery panel, no wrong answer on the 80 questions.
+
+**Not decided here:** the layer set (last layer only first), the rank, the step size and the update interval (these come from the ledger of measured values, section 11, not from constants chosen by hand).
 
 ### 14.1 The donor is also a template for the host's own cold experts (user, 15 Dec evening)
 
