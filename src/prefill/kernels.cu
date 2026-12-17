@@ -3389,8 +3389,12 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
     if (k < 1 || k > kStandinKMax) refuse_shape("standin_route (experts a token: 1..32)", k, kStandinKMax);
     // the loop tables (LoopPick::orig, sub) are laid out K a token: a loop on a K it does not support is refused.  A call without a
     // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
-    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k))
-        refuse_shape("standin_route with a loop table", k, 10);
+    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k)) {
+        // the record instances are the route's: top-8 (Qwen4) and top-10 (Qwen3.8); any other k is refused here
+        std::fprintf(stderr, "prefill standin_route with a loop table: refused (got top-%lld; the loop records are built for top-8 and top-10)\n",
+                     (long long) k);
+        std::exit(1);
+    }
     const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
     // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read
     const strata::kernels::LoopPick twin = lp_norec != nullptr ? *lp_norec : strata::kernels::LoopPick{};

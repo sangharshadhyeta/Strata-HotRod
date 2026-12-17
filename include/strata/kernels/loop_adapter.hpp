@@ -111,9 +111,18 @@ struct LoopAdapter {
 /// Global loaded loop adapter (unloaded by default).
 const LoopAdapter& loop_adapter();
 
+/// The default core range of a model with `n_layers` layers: the middle third, from n_layers / 3 up to n_layers - n_layers / 3.
+/// Qwen3.8-Flash-Next (48 layers) gives [16, 32); Qwen4-35B-A3B (40 layers) gives [13, 27).  A sidecar (.json) or STRATA_LOOP_OWN_CORE
+/// overrides it.  Host-only (no device), so the CPU test covers it.
+inline void loop_default_core_range(int64_t n_layers, int& core_start, int& core_end) {
+    constexpr int64_t kCoreThirds = 3;
+    core_start = (int) (n_layers / kCoreThirds);
+    core_end = (int) (n_layers - n_layers / kCoreThirds);
+}
+
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-/// `safetensors_path == "own"` loads no file: the core [16, 32) runs with no LoRAs; each extra pass has scalars and a low-rank entry
+/// `safetensors_path == "own"` loads no file: the core range (loop_default_core_range) runs with no LoRAs; each extra pass has scalars and a low-rank entry
 /// and mixer that start at identity (up-projections and scalars zero; see loop_own_set).  The own rank and scratch chunk are sized from
 /// the free VRAM of the current device, measured here (1% of it; see loop_adapter.cu), with STRATA_LOOP_OWN_RANK and
 /// STRATA_LOOP_OWN_CHUNK as overrides.  Own mode is CUDA-only and needs a 32-thread warp device; otherwise it is refused with `err`.

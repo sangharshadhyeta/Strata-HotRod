@@ -298,6 +298,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(la_cadence_test tests/core/la_cadence_test.cpp)
   target_include_directories(la_cadence_test PRIVATE include)
   add_test(NAME la_cadence_test COMMAND la_cadence_test)
+  # the loop's host-side shape rules (default core range per model, record bytes, pick status and pinned picks at k 8 and 10), CPU only
+  add_executable(loop_shape_cpu_test tests/core/loop_shape_cpu_test.cpp)
+  target_include_directories(loop_shape_cpu_test PRIVATE include)
+  add_test(NAME loop_shape_cpu_test COMMAND loop_shape_cpu_test)
   # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
@@ -1382,14 +1386,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # KV streaming (docs/kv-streaming-design.md): streamed vs resident attention, bitwise (GPU, synthetic, no model).
   add_executable(kv_stream_parity src/kernels/kv_stream_parity.cpp)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  # strata_engine after strata_kernels: kv_stream.cu's copies go through core::qsa_memcpy_async (layer.cpp)
+  target_link_libraries(kv_stream_parity PRIVATE strata_kernels strata_engine ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
   add_executable(kv_window_parity src/kernels/kv_window_parity.cpp)
   target_include_directories(kv_window_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(kv_window_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  # strata_engine after strata_kernels: kv_stream.cu's copies go through core::qsa_memcpy_async (layer.cpp)
+  target_link_libraries(kv_window_parity PRIVATE strata_kernels strata_engine ${_strata_gpu_runtime_target})
   add_test(NAME kv_window_parity COMMAND kv_window_parity)
 
   # PR #120: the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
