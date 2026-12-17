@@ -101,8 +101,8 @@ function saveApiKey(notify = false) {
   apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
   const saved = store.set("apikey", apiKey);
   if (notify) {
-    if (saved) toast("success", "API key saved", "Kept in this browser only.");
-    else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (saved) toast("success", tr("apikey.saved", "API key saved"), tr("apikey.savedNote", "Kept in this browser only."));
+    else toast("warn", tr("apikey.pageOnly", "API key used for this page only"), tr("apikey.pageOnlyNote", "Browser storage is unavailable. Enter it again after reloading."));
   }
 }
 $("api-key").oninput = () => saveApiKey();
@@ -1487,7 +1487,7 @@ function pick(si, pos) {
 async function chooseSwitch(si, value, label) {
   const s = engSwitches[si];
   if (!s) return;
-  if (sameValue(value, s.value)) { engMsg("Nothing changed."); return; }
+  if (sameValue(value, s.value)) { engMsg(tr("ui.nothing_changed", "Nothing changed.")); return; }
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
     const b = await r.json();
@@ -1569,9 +1569,9 @@ function syncReloadKey(live) {
   const state = reloading ? "working" : reloadNeeded ? "needed" : reloadDone ? "done" : "idle";
   btn.dataset.state = state;
   btn.setAttribute("aria-disabled", state === "idle" || state === "done" || (state === "needed" && blocked) ? "true" : "false");
-  btn.title = state === "working" ? "Restarting the engine" : state === "done" ? "The engine runs with the saved settings"
-    : state === "idle" ? "Nothing to reload"
-    : blocked ? "A request is running or waiting: reload when it is done" : "Restart the engine with the saved settings";
+  btn.title = state === "working" ? tr("eng.reloadWorking", "Restarting the engine") : state === "done" ? tr("eng.reloadDone", "The engine runs with the saved settings")
+    : state === "idle" ? tr("eng.reloadIdle", "Nothing to reload")
+    : blocked ? tr("eng.reloadBlocked", "A request is running or waiting: reload when it is done") : tr("eng.reloadNow", "Restart the engine with the saved settings");
 }
 document.addEventListener("strata:metrics", (e) => syncReloadKey(e.detail && e.detail.live));
 $("eng-reload").addEventListener("click", async () => {
@@ -1586,7 +1586,7 @@ $("eng-reload").addEventListener("click", async () => {
     const r = await fetch("reload", {method: "POST", headers: headers(true), body: "{}"});
     const b = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    engMsg("The engine restarted with the saved settings.");
+    engMsg(tr("eng.restarted", "The engine restarted with the saved settings."));
     reloadNeeded = false;
     reloadDone = true;
     loadConfig();
@@ -1620,7 +1620,7 @@ $("cfg-save").addEventListener("click", async () => {
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Press Reload to use it (a row marked needs a full restart: when Strata starts again).` : "Nothing changed.";
+      ? tr("cfg.saved", "Saved ({list}); the earlier file is {file}.bak. Press Reload to use it (a row marked needs a full restart: when Strata starts again).", {list: b.changed.join(", "), file: b.file}) : tr("ui.nothing_changed", "Nothing changed.");
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";
@@ -1836,7 +1836,7 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) hydrateToo
 function safeToolMedia(url) { return typeof url === "string" && /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/.test(url); }
 function toolImages(t) {
   return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
-    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="Tool image" loading="lazy">` +
+    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="${esc(tr("tool.imageAlt", "Tool image"))}" loading="lazy">` +
     `<figcaption><a class="st-btn" data-tool-download="${esc(im.url)}" download="${esc(im.name || "generated-image.png")}">Download image</a></figcaption></figure>`).join("");
 }
 function hydrateToolImages(root) {
@@ -1852,7 +1852,7 @@ function hydrateToolImages(root) {
       img.src = blob;
       const a = img.closest("figure").querySelector("[data-tool-download]");
       a.href = blob;
-    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
+    }).catch(() => { img.alt = tr("tool.imageUnavailable", "Image unavailable; try refreshing"); });
   });
 }
 // the answer's text with the tool blocks where the model called them
