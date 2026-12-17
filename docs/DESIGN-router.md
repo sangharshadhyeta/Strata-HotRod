@@ -564,6 +564,83 @@ Updated after the jump-term result (12.10) and the decode score recording (12.11
 
 **Not decided here:** the layer set (last layer only first), the rank, the step size and the update interval (these come from the ledger of measured values, section 11, not from constants chosen by hand).
 
+## 13. The donor value test (gate 1 of section 14): inventory, then the test
+
+### 13.1 Inventory (15-16 Dec 2026, offline)
+
+**(a) Donor layer pair for host layer 39.** The align report (`gate/record/fit/report.json`, coarse matrix 40 x 48) gives the best coarse partner of host L39 as donor L47 (coarse R2 0.295), second L46 (0.261). Relative depth agrees: 39/40 = 0.975, 47/48 = 0.979, 46/48 = 0.958. **Pair chosen: host L39 <- donor L47** (best coarse R2 and the nearest relative depth). Caveat: the coarse R2 is a PCA-coarse score, not the output fit; L46 is the fallback.
+
+**(b) Return map for that pair.** Does not exist. The 15 Dec `return_map.json` has only L0<-L0 (test R2 0.699 fwd / 0.683 bwd, end-to-end R2 0.580) and L1<-L1 (0.415 / 0.569, end-to-end R2 0.362). The align report has 8 pairs, none with host 39 (`(0,0) (1,1) (2,2) (3,2) (5,6) (4,6) (6,6) (7,9)`), so there is no forward input map for L39 either. Building it needs an align fit for (39, 47) and then `expert_probe.py return-map --a-layer 39 --b-layer 47` (about 40-80 min, 2 threads, 2 GB).
+
+**(c) QFN input for the grad1 tokens.** Does NOT exist. Header-only scan (seek-based, 2 GB cap, no bodies read) of the token ids in the prefill records:
+- grad1 (`router/grad1/grad.rtr2`, 20 requests): 5 distinct token sequences, each recorded at 255/511/767/999 tokens (sha1 prefixes e8724299, d4eec415, 07d0046c, 38a76b61, 9f1e2074 for the 255-token prefixes).
+- `gate/record/qfn_replay.rtr2` (94 requests, 896 to 2414 tokens, different prompts; scan in `/tmp/donor_scratch/scan_headers.py`).
+- `gate/record/q4_replay.rtr2` (94 requests, same replay set as the QFN one).
+- Check: no grad1 sequence occurs in any QFN or Qwen4 replay request (substring search of the full 255/511/767/999-token sequences: 0 hits in both, 20 of 20 grad1 requests).
+So `qfn_replay.rtr2` is not a recording of grad1's tokens, and the QFN side of grad1 has never been recorded.
+
+**Recording needed (for the user to run on the GPU; not run here).** The grad1 prompts come from the scorer's prompt set via `tools/quant_quality.py prompt` (the job script `rt_grad1.sh` shows the call; the QFN config must use the QFN pack/GGUF, its ident config, and the same switches as the Qwen4 grad run):
+- env: `STRATA_ROUTER_TRACE=<out>/qfn_grad1.rtr2`, `STRATA_ROUTER_TRACE_PREFILL=1`, `STRATA_ROUTER_TRACE_PREFILL_EVERY=1`, `STRATA_ROUTER_TRACE_MIXPART=0` (not needed); the GRAD switch is not needed on the donor side. The engine's other switches as in `grad1/grad_cfg.json` with the QFN model in place of Qwen4 (stand-ins off, learners off, `STRATA_LEARN_PROFILE=0`, `--max-context 262144`).
+- prompts: the 20 grad1 prompts (`router/grad1/prompt/`, index.json) with the QFN tokenizer; check first that its token ids equal grad1's token ids (the tokens are in `grad.rtr2`; tokenizer parity is NOT verified here).
+- output: `/mnt/nvme/strata-data/qdh/router/grad1/qfn_grad1.rtr2`, then the header scan above must show the same 5 token sequences.
+Until that file exists, the value test on grad1 rows cannot run with the QFN side. (A fit on the replay pairs with the grad1 prompts held out would be an alternative; it was not run, and it would not use the grad1 QFN input.)
+
+**Update (coordinator, same day): the QFN recording of the grad1 prompts now exists** (`router/grad1/qfn_grad1.rtr2`, 6.2 GB, recorded 21:13-21:16 with the router-rec binary, stand-ins and learners off, PREFILL=1, PREFILL_EVERY=1, MIXPART=1). Checked by the same header scan: 20 requests, the same five token sequences as `grad1/grad.rtr2` (identical ids per request); layer 47 has 12,660 prefill rows (the same 20 requests and row counts as the host's layer 39); MIXPART records exist at layer 47 (12,660 rows) but are the mixing half only. **Expert input (decided here):** the prefill record's `x` (the engine's `m.mixed_bf`, prefill.cpp:5015, see 12.8), the same definition the 15 Dec return map used; MIXPART is not used.
+
+
+### 13.2 Results (grad1 rows, 12,660 host rows, 5 prompt groups; run 15-16 Dec 2026)
+
+Setup actually run (all under 2 GB, CPU, one process at a time; code tools/router_grad/donor_value.py):
+- **Forward input map** host L39 (2048) -> donor L47 (2560): ridge fitted on the replay pairs (q4_replay / qfn_replay, the report's request split: 49,792 train, 20,982 val, 42,336 test rows; the 94 replay requests do not contain any grad1 sequence, 13.1). Rank 2048, lambda 1.0 by validation. **Test R2 0.085** (cos 0.716, rel err 0.698; null R2 -0.155). The map is weak.
+- **Return map** (expert_probe.return_map from the 15 Dec code, donor top-4 on the donor's own input, stride 4 of the replay pairs for scratch memory: 12,448 train / 5,246 val / 10,584 test rows). y -> h fit on held-out requests: R2 -0.170 (cos 0.240); end to end (fwd -> donor top-4 -> bwd, vs host routed output): **R2 0.101, cos 0.277**; nulls: zero -0.043, mean -0.285, shuffled -0.107. Compare the 15 Dec L0 <- L0 map: end-to-end R2 0.580. (Donor experts: 4 per token, the same n as the 15 Dec return map; the donor's own k is 10.)
+- Host quantities from grad1.rtr2 (layer 39): bo = sum_k w_k y_k + sh sigmoid(sg) (the recorded routed-plus-shared output), g_bo from the cache jump/gbo. Donor side: y_hat = bwd(donor top-4 output at fwd(x_host)).
+
+Value test, predicted change of the host loss, summed over all 12,660 rows (nats; negative = lower loss). 95% interval = bootstrap over the five prompt groups (2,000 resamples; only five groups, so the interval is coarse). The per-group sums are in value.json.
+
+| variant | w = 0.05 | w = 0.1 | w = 0.2 |
+| --- | --- | --- | --- |
+| donor (mapped y_hat) | +24.0 [+5.3, +43.7] | +48.0 [+10.6, +87.3] | +96.0 [+21.2, +174.6] |
+| null: shuffled donor | +15.7 [+0.1, +31.2] | +31.3 [+0.1, +62.5] | +62.6 [+0.2, +124.9] |
+| null: mean of the map's training output | +7.9 [-6.5, +26.8] | +15.9 [-13.1, +53.6] | +31.8 [-26.2, +107.2] |
+| null: zero donor (bo shrunk to (1-w) bo) | +23.1 [+2.5, +48.8] | +46.2 [+5.1, +97.6] | +92.4 [+10.2, +195.3] |
+| oracle gate (use donor only where its row delta < 0; not usable) | -102.8 [-122.0, -78.0] | -205.6 [-244.0, -156.1] | -411.1 [-488.0, -312.1] |
+| cheap gate, margin rank8-rank9 (threshold fitted leave-one-prompt-out) | +1.3 [-0.4, +3.6] | +2.7 [-0.7, +7.2] | +5.3 [-1.5, +14.3] |
+| cheap gate, router entropy (leave-one-prompt-out) | +2.5 [-0.7, +8.2] | +5.1 [-1.4, +16.3] | +10.2 [-2.9, +32.6] |
+
+Replacement variant (the rank-8 output y_8 with weight w_8 replaced by y_hat; no w sweep):
+
+| variant | total [95% interval] |
+| --- | --- |
+| donor | -9.5 [-45.5, +13.4] |
+| null: shuffled donor | -24.7 [-73.6, +6.9] |
+| null: mean output | -37.3 [-109.1, +8.4] |
+| null: zero | -11.7 [-36.0, +4.9] |
+| oracle gate | -131.9 [-202.9, -79.0] |
+
+Per prompt group, the donor mixing at w = 0.1 adds loss in four of five groups (+18.3, +22.1 and smaller in the others; the group sums are in value.json).
+
+Exact check (200 rows, 40 per prompt group, the true loss through the torch head with rounding, bo replaced by the mixed value; exact change against the first-order prediction w a):
+
+| w | sum exact | sum predicted | ratio of sums | median row ratio | row correlation |
+| --- | --- | --- | --- | --- | --- |
+| 0.05 | -0.47 | +0.06 | -7.4 (sums too small to read) | 1.13 | 0.72 |
+| 0.1 | +0.16 | +0.13 | 1.26 | 1.01 | 0.85 |
+| 0.2 | +0.81 | +0.25 | 3.19 | 1.11 | 0.96 |
+| replacement | -0.31 | -0.60 | 0.53 | 0.77 | 0.69 |
+
+Gate thresholds (leave-one-prompt-out): the margin gate chose the smallest threshold (0.00075: it opens almost no rows) and the entropy gate the highest (about 5.41 nats: almost no rows). The gates therefore switch the donor off nearly everywhere; they are validated only in that sense (fitted on four prompts, scored on the fifth), and they show no gain.
+
+### 13.3 Reading, in plain words
+
+- **Does the donor help at all? No, not with this map.** Mixing the mapped donor output into the host's routed output raises the host's loss (+24 nats at w = 0.05, +48 at w = 0.1 over 12,660 rows, interval above zero). Zero, shuffled and mean donors all lower it less, so the donor's content is not better than the nulls; the donor is worse than the shuffled and mean nulls by 17 and 32 nats at w = 0.1. In the replacement variant the donor is at the same level as the nulls, and the mean null is the lowest. The donor does not show a value at the weights tested (0.05, 0.1, 0.2) or as a replacement.
+- **A gate would need to find the rows where the donor helps; the cheap gates do not.** The oracle (which only exists with the true row-wise sign) would save 206 nats at w = 0.1, so some rows do benefit. Neither the margin nor the entropy gate recovers any of it: both choose thresholds that switch the donor off almost everywhere, and they change the total by +2 to +10 nats (intervals across zero). The oracle is an upper bound, not a result.
+- **Is the first-order estimate trustworthy at w = 0.1?** For the typical row, yes: the median exact/predicted ratio is 1.01 (1.13 at w = 0.05, 1.11 at w = 0.2), and the row correlation is 0.85. The sums are less reliable (ratio 1.26 on 200 rows, and it is 3.2 at w = 0.2 because the sampled sums are small). Its sign is right on most rows. So the estimate is usable for ranking rows, but the aggregate value it gives is not the donor's real effect, because the donor map is weak.
+- **The bottleneck is the map.** Forward input map test R2 0.085, return map end-to-end R2 0.10 (nulls -0.04 to -0.29). The 15 Dec layer-0 map was at 0.58. A donor expert output with R2 about 0.1 in host space carries little of the host's own routed output, so a weight of 0.1 mostly adds the map's error. A better map (more rows, rank choice, or a different donor layer: L46 was the second coarse partner) is the first thing to try; it was not run here.
+- **Gate 1 (section 14) is not passed.** The donor's mapped output does not lower the host's loss on held-out prompts more than the shuffled and mean nulls, at any tested weight, and no free gate recovers any gain. Per section 14, the adapter is trained on the host's own experts first and the donor row waits.
+
+Caveats: the grad1 set is five distinct prompts (four lengths each), so the group bootstrap is coarse and the cheap-gate intervals are wide; the forward map was fitted on all replay rows, the return map on a stride-4 subsample (disk limit: nothing large written); the donor uses 4 experts per token; the value numbers are first-order (the exact check covers 200 rows only).
+
+Tests: tools/router_grad/test_donor_value.py: 9 passed, 0 failed (synthetic: first-order change equals brute force to 1e-12 for a linear loss, the replacement variant likewise, bo formula, R identity, leave-one-prompt-out gate).
 **12.12 Second-order and fitted corrections to the flip-row jump, checked on held-out data (15 Dec, branch router-jump2)**
 
 Question: does a second-order correction remove the 7-27% per-flip-row error of 12.10 (exact/estimate 0.73-0.93 on entering rows, 1.12-1.19 on leaving rows)? Measured on held-out data, not fitted on the evaluation rows.
