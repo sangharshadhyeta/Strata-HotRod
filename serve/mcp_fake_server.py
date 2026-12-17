@@ -54,7 +54,8 @@ def handle(msg: dict):
         return None
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
+            "protocolVersion": os.environ.get("FAKE_MCP_PROTOCOL") or params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}},
             "serverInfo": {"name": "fake", "version": "0.1"}}}
     if method == "tools/list":
         start = int(params.get("cursor") or 0)

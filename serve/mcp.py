@@ -33,7 +33,10 @@ import urllib.request
 
 from serve.winjob import contain
 
-PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
+PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for
+# the revisions this client speaks, the same list as the browser's client (serve/web/browser-mcp.js): an answer
+# naming another revision is refused, not used
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2025-06-18", "2025-11-25")
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
 
 
@@ -407,7 +410,10 @@ class McpServer:
             res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                                            "clientInfo": {"name": "strata", "title": "Strata", "version": "1"}},
                             timeout)
-            t.protocol = str(res.get("protocolVersion") or PROTOCOL)
+            version = PROTOCOL if res.get("protocolVersion") is None else str(res.get("protocolVersion"))
+            if version not in SUPPORTED_PROTOCOLS:
+                raise McpError(f"unsupported MCP protocol version {version!r}")
+            t.protocol = version
             self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")

@@ -168,6 +168,23 @@ class Client(unittest.TestCase):
         self.assertTrue(any("cancelled" in e for e in seen), seen)   # notifications/cancelled reached the server
 
 
+class Versions(unittest.TestCase):
+    """An answer naming a protocol revision this client does not speak is refused (as the browser's client does)."""
+
+    def test_an_unknown_revision_is_refused_and_a_known_one_is_kept(self):
+        hub = McpHub({"future": stdio(env={"FAKE_MCP_PROTOCOL": "2099-01-01"}), "known": stdio(env={"FAKE_MCP_PROTOCOL": "2025-03-26"})},
+                     {"timeout_s": 5})
+        try:
+            hub.start(wait=True)
+            status = {s["name"]: s for s in hub.status()["servers"]}
+            self.assertEqual(status["future"]["status"], "failed")
+            self.assertIn("unsupported MCP protocol version '2099-01-01'", status["future"]["error"])
+            self.assertEqual(status["known"]["status"], "ready")
+            self.assertEqual(status["known"]["info"]["protocol"], "2025-03-26")
+        finally:
+            hub.close()
+
+
 class HttpClient(unittest.TestCase):
     """Streamable HTTP: JSON answers, an event-stream answer, the session id."""
 
