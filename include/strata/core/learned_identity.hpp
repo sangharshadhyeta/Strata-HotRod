@@ -14,6 +14,7 @@ struct LearnedIdentity {
     uint64_t fp = 0;          ///< the model fingerprint (session_model_fingerprint)
     int64_t n_layers = 0;     ///< the model's layers (geometry)
     int64_t n_expert = 0;     ///< the model's routed experts per layer (geometry)
+    std::string adapter;      ///< the LoRA adapters' digest (lora::adapter_digest); empty when no adapter is loaded
 };
 
 /// The process's learned-state identity (one model per process).
@@ -22,12 +23,13 @@ inline LearnedIdentity& learned_identity() {
     return id;
 }
 
-inline void learned_identity_set(uint64_t fp, int64_t n_layers, int64_t n_expert) {
+inline void learned_identity_set(uint64_t fp, int64_t n_layers, int64_t n_expert, const std::string& adapter = {}) {
     LearnedIdentity& id = learned_identity();
     id.known = true;
     id.fp = fp;
     id.n_layers = n_layers;
     id.n_expert = n_expert;
+    id.adapter = adapter;
 }
 
 // The shape of the one engine that wrote the files from before the identity was recorded (layer-shadow SLH3, slot-share SSH1, layer-live
@@ -40,13 +42,16 @@ inline bool learned_legacy_shape(const LearnedIdentity& id) {
     return id.known && id.n_layers == kLegacyLayers && id.n_expert == kLegacyExperts;
 }
 
-// The first line of a keyed text file: "<kind> fingerprint <hex> layers <n> experts <m>" with the identity in force.
+// The first line of a keyed text file: "<kind> fingerprint <hex> layers <n> experts <m>" with the identity in force.  With a
+// LoRA adapter loaded, " adapter <digest>" follows, so learned state trained with one adapter is not used without it.
 inline std::string learned_key_line(const char* kind) {
     const LearnedIdentity& id = learned_identity();
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) id.fp);
-    return std::string(kind) + " fingerprint " + hex + " layers " + std::to_string((long long) id.n_layers) + " experts " +
-           std::to_string((long long) id.n_expert) + "\n";
+    std::string line = std::string(kind) + " fingerprint " + hex + " layers " + std::to_string((long long) id.n_layers) + " experts " +
+                       std::to_string((long long) id.n_expert);
+    if (!id.adapter.empty()) line += " adapter " + id.adapter;
+    return line + "\n";
 }
 
 }  // namespace strata::core

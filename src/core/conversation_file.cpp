@@ -941,7 +941,7 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
 }
 
 bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint64_t& fingerprint, std::string& error,
-                               const std::function<void()>& beat) {
+                               const std::function<void()>& beat, const std::string& adapter_digest) {
     SessionIdentityBuilder h(0x5354524154414d44ull);
     std::vector<uint8_t> buf(1u << 20);
     // a file in several roles is read once; its sample enters the fingerprint under every role
@@ -988,6 +988,7 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
         h.str("role", file.role);
         h.u64("sample", it->second.second);
     }
+    if (!adapter_digest.empty()) h.str("lora", adapter_digest);   // only with adapters: no adapter, no change to the key
     fingerprint = h.digest();
     return true;
 }

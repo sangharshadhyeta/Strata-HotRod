@@ -684,10 +684,11 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
-    // --lora FILE: a LoRA adapter (GGUF, llama.cpp format), validated at startup; the run-time apply is not built,
-    // so the option refuses after validation (docs/LORA-design.md).  Unset: nothing changes.
-    std::string lora;
-    float lora_scale = 1.0f;           // --lora-scale F: multiplies the adapter's own alpha / rank
+    // --lora PATH[:SCALE] (repeatable): a LoRA adapter (a GGUF file, or a PEFT folder / adapter_model.safetensors), validated
+    // against the base model's geometry at startup; the run-time apply is not built, so the option refuses after validation
+    // (docs/LORA-design.md).  Empty: nothing changes.
+    std::vector<std::string> loras;
+    float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -3410,7 +3411,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
-        else if (a == "--lora") o.lora = next("--lora");
+        else if (a == "--lora") o.loras.push_back(next("--lora"));
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3768,20 +3769,44 @@ int main(int argc, char** argv) {
         if (!ok) std::fprintf(stderr, "lora selftest: %s\n", why.c_str());
         return ok ? 0 : 1;
     }
-    if (!o.lora.empty()) {   // --lora: validate the whole file against the compiled geometry, then refuse (no apply yet)
+    if (!o.loras.empty()) {   // --lora: validate every adapter against the BASE MODEL's geometry, then refuse (no apply yet)
         if (!std::isfinite(o.lora_scale)) {
             std::fprintf(stderr, "strata generate: --lora-scale must be a finite number\n");
             return 2;
         }
-        strata::lora::Adapter adapter;
-        std::string lerr;
-        if (!strata::lora::load_adapter(o.lora, strata::core::kCompiledGeometry, adapter, lerr)) {
-            std::fprintf(stderr, "strata generate: --lora %s refused: %s\n", o.lora.c_str(), lerr.c_str());
+        auto refuse = [](const std::string& file, const std::string& why) {
+            std::fprintf(stderr, "strata generate: --lora %s refused: %s\n", file.c_str(), why.c_str());
             return 2;
+        };
+        if (o.native_preset.empty())
+            return refuse("(no base model)", "the base model's geometry is needed to check an adapter: give --native or --model");
+        // The loaded model's geometry: read from the model file's own metadata (the reader the load uses), then matched to
+        // the shapes this build runs (kCompiledGeometry for Qwen3.8-Flash-Next, kQwen4Geometry for Qwen4-35B-A3B).
+        strata::core::ModelGeometry base_geo;
+        try {
+            const strata::GgufFile meta(strata::gguf_split_paths(o.native_preset).front());
+            int64_t base_top_k = 0;
+            std::string gerr;
+            if (!strata::core::geometry_from_gguf(meta, base_geo, base_top_k, gerr))
+                return refuse(o.native_preset, "the base model: " + gerr);
+        } catch (const std::exception& e) {
+            return refuse(o.native_preset, std::string("the base model cannot be read: ") + e.what());
         }
-        std::fprintf(stderr, "strata generate: --lora %s refused: the run-time apply is not built yet (the adapter "
-                             "passed validation: %zu dense projections); see docs/LORA-design.md\n",
-                     o.lora.c_str(), adapter.pairs.size());
+        const strata::core::GeometryMatch gm = strata::core::match_supported_geometry(base_geo);
+        if (!gm.ok) return refuse(o.native_preset, "the base model's shape is not one this build runs");
+        const strata::core::ModelGeometry& geo = strata::core::supported_geometry(gm.id);
+        size_t projections = 0;
+        for (const std::string& spec : o.loras) {
+            strata::lora::AdapterSpec as;
+            if (!strata::lora::parse_lora_spec(spec, as)) return refuse(spec, "the path is empty");
+            strata::lora::Adapter adapter;
+            std::string lerr;
+            if (!strata::lora::load_adapter_any(as.path, geo, adapter, lerr)) return refuse(as.path, lerr);
+            projections += adapter.pairs.size();
+        }
+        std::fprintf(stderr, "strata generate: --lora refused: the run-time apply is not wired yet (%zu adapter(s) passed "
+                             "validation against %s: %zu dense projections); see docs/LORA-design.md\n",
+                     o.loras.size(), strata::core::supported_geometry_name(gm.id), projections);
         return 2;
     }
     if (o.conversation_cache_min_free_mib < 0) {   // auto (--conversation-cache-min-free-mib -1 or the default): 8% of MemTotal in 256 MiB steps

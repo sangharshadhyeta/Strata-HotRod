@@ -316,6 +316,14 @@ int main() {
               f7 != f8 && f7 != f1, "optional input presence enters the fingerprint");
         auto d = slurp(m1); d[10] = 'z'; spit(m1, d);
         check(session_model_fingerprint(both, f3, error), "fingerprint after edit ok");
+        {   // the LoRA adapter digest: none (empty) keeps the key; an adapter changes it, and another adapter another key
+            uint64_t fa = 0, fb = 0, fc = 0;
+            check(session_model_fingerprint(both, fa, error, {}, "") && fa == f3, "fingerprint: no adapter digest = the same key");
+            check(session_model_fingerprint(both, fb, error, {}, "00000000000000aa") && fb != f3,
+                  "fingerprint: an adapter digest changes the key");
+            check(session_model_fingerprint(both, fc, error, {}, "00000000000000bb") && fc != fb,
+                  "fingerprint: another adapter digest, another key");
+        }
         check(f1 != f2 && f1 != f3, "fingerprint follows files and content");
         check(!session_model_fingerprint({{"x", (dir / "absent").string()}}, f4, error), "fingerprint of a missing file fails");
     }

@@ -1,186 +1,169 @@
-# LoRA adapters on the Qwen engine: design and status
+# LoRA adapters on the Qwen engine: state and design
 
-Issue: sangharshadhyeta/Strata-HotRod #12, "Lora support ?". Status: the loader and the validation are built and
-self-tested; the run-time apply is not built, so `--lora` refuses after validation. Nothing here was compiled or
-run on a GPU yet. Numbers below are either computed from the model's tensor shapes (marked *computed*) or were
-measured by someone else (marked with the source).
+Issue: sangharshadhyeta/Strata-HotRod #12, "Lora support ?". Status: the loaders and the validation are built and
+tested on the CPU; the run-time apply for a user adapter is not built, so `--lora` refuses after validation. Nothing
+here was run on a GPU. Numbers are either *computed* from the model's tensor shapes (the sum is shown) or *measured*
+(none yet for user adapters).
 
-## What the issue says, and what it does not
+## 1. What is in the tree
 
-- The issue body asks whether HotRod can use LoRA on the model. The maintainer's reply (the first comment) says
-  HotRod cannot load LoRA adapters yet and that it is on the list.
-- The issue names no adapter, no file format, no rank and no scale. The later comments are about a config and a
-  stop-token problem in a different harness.
-- The repository holds no LoRA file and no adapter description (a search of `docs/`, `src/`, `include/`, `serve/`,
-  `tools/` finds only unrelated uses of the words). The REAP25 notes in `src/core/verify.cpp` and
-  `src/kernels/route_resident_parity.cu` say REAP25 keeps 130 experts per layer. Nothing in the tree says what
-  its recovery adapter contains.
-- So the adapter format is taken from llama.cpp's LoRA GGUF convention, which is the only LoRA format
-  documented in the local reference tree (`/home/Projects/llama.cpp`, read only).
+| part | where | state |
+|---|---|---|
+| Looped-adapter LoRA (run-time apply) | `src/kernels/cuda/loop_adapter.cu`, hooks in `src/core/verify.cpp`, `src/prefill/prefill.cpp`, `src/kernels/cuda/shared_expert.cu` | built; used by `--loop-adapter` |
+| Safetensors reader (host, no CUDA) | `include/strata/artifact/safetensors.hpp` | moved out of `loop_adapter.cu`; the code is unchanged apart from the error prefix and the fp16 wrapper |
+| User-adapter loader: GGUF LoRA and PEFT folder | `include/strata/artifact/lora_adapter.hpp` | built, CPU-tested, not applied |
+| Float reference of the low-rank apply | `add_lora_reference` in `lora_adapter.hpp` | the reference the engine's kernels must match |
+| `--lora PATH[:SCALE]`, `--lora-scale F` | `src/program/generate.cpp` | validate, then refuse |
+| Server config key `"lora"` | `serve/runconfig.py` (`lora_args`), `serve/server.py` (`engine_args`) | mirrored to repeated `--lora` flags |
+| Adapter digest | `adapter_digest` in `lora_adapter.hpp`; `session_model_fingerprint(..., adapter_digest)` in `src/core/conversation_file.cpp`; `learned_identity_set` and `learned_key_line` in `include/strata/core/learned_identity.hpp` | built; the engine does not pass it yet |
+| Synthetic fixtures | `tools/make_lora_fixture.py`, `tools/test_make_lora_fixture.py` | stdlib Python |
 
-## Format
+The loop adapter is the trained loop checkpoint of the looped model (its own `.safetensors` file with a sidecar
+`.json`). It is not a general adapter, and this work does not change it.
 
-llama.cpp's GGUF LoRA (written by its `convert_lora_to_gguf.py` from a PEFT folder):
+## 2. Formats
 
-| key or tensor | value |
-|---|---|
-| `general.type` | `"adapter"` |
-| `adapter.type` | `"lora"` |
-| `adapter.lora.alpha` | f32 |
-| `general.architecture` | the base model's, here `"qwen4exp"` |
-| `blk.<L>.<proj>.weight.lora_a` | GGUF shape `[in, r]` |
-| `blk.<L>.<proj>.weight.lora_b` | GGUF shape `[r, out]` |
+### 2.1 PEFT folder
 
-The base weight has GGUF shape `[in, out]` (dim 0 is the input width). The adapted projection is
+`adapter_config.json` and `adapter_model.safetensors`. The loader takes the folder, or the `.safetensors` file (its
+config is read from the same folder).
 
-    y = W x + scale * B (A x),     scale = adapter_scale * alpha / r
+- Keys: `base_model.model.model.layers.<L>.<module>.lora_A.weight` with torch shape `[r, in]`, and `...lora_B.weight`
+  with `[out, r]`. The `model.language_model.` form is read too.
+- Config fields read: `r` (1 to 64), `lora_alpha` (finite, above 0), `use_rslora` (default false), `use_dora`,
+  `modules_to_save`, `rank_pattern`, `alpha_pattern`, `target_modules` (an array of module names).
+- Scale: `lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, times the user's scale.
 
-llama.cpp computes the same thing (`llama_adapter_lora_weight::get_scale`, `adapter_scale * alpha / rank`, rank
-= lora_b's dim 0). `--lora-scale` is the `adapter_scale` here; it defaults to 1.
+### 2.2 llama.cpp GGUF LoRA
 
-A PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) is not read by the engine. Convert it with
-the reference tool first:
+Written from a PEFT folder by llama.cpp's `convert_lora_to_gguf.py`. `general.type = "adapter"`,
+`adapter.type = "lora"`, `general.architecture = "qwen4exp"`, `adapter.lora.alpha` (f32). Per projection
+`blk.<L>.<ggml>.weight.lora_a` (GGUF shape `[in, r]`) and `.lora_b` (`[r, out]`). Types F32, F16 or BF16. The file is
+at most 512 MiB. The scale is `alpha / r` (llama.cpp's `get_scale`), times the user's scale.
 
-    python convert_lora_to_gguf.py <peft_dir> --base <base_config_dir> --outtype f16 --outfile adapter.gguf
+### 2.3 Name map (PEFT module to GGUF projection)
 
-`--outtype` accepts f32, f16 or bf16 (the loader reads all three). q8_0 and any other type are refused.
+| PEFT module (under `layers.<L>.`) | GGUF base | layers |
+|---|---|---|
+| `self_attn.q_proj` / `k_proj` / `v_proj` | `attn_q` / `attn_k` / `attn_v` | full attention |
+| `self_attn.o_proj` | `attn_output` | full attention |
+| `linear_attn.in_proj_qkv` | `attn_qkv` | linear attention (GDN) |
+| `linear_attn.in_proj_z` | `attn_gate` | GDN |
+| `linear_attn.in_proj_a` / `in_proj_b` | `ssm_alpha` / `ssm_beta` | GDN |
+| `linear_attn.out_proj` | `ssm_out` | GDN |
+| `mlp.shared_expert.gate_proj` / `up_proj` / `down_proj` | `ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp` | all |
 
-## Which tensors
+The `ssm_alpha` and `ssm_beta` names are our guess at llama.cpp's names for the GDN gate and beta projections. No real
+file has confirmed them. A file with other names is refused by name, never skipped.
 
-Dense projections, all on the trunk (`n_layers` = 48, every 4th layer is full attention):
+### 2.4 Shapes and the architecture check
 
-| projection | layers | in (ne0) | out (ne1) | per layer |
-|---|---|---|---|---|
-| `attn_q` | full attention (12) | 2560 | 12288 (query + gate) | |
-| `attn_k`, `attn_v` | full attention (12) | 2560 | 512 | |
-| `attn_output` | full attention (12) | 6144 | 2560 | |
-| `attn_qkv` | GDN (36) | 2560 | 10240 | |
-| `attn_gate` | GDN (36) | 2560 | 6144 | |
-| `ssm_out` | GDN (36) | 6144 | 2560 | |
-| `ffn_gate_shexp`, `ffn_up_shexp` | all 48 | 2560 | 640 | |
-| `ffn_down_shexp` | all 48 | 640 | 2560 | |
+Shapes are checked against the loaded model's geometry. The base model is read from `--native` or `--model` with
+`core::geometry_from_gguf`, then matched by `core::match_supported_geometry` to one of the two shapes this build runs:
+`kCompiledGeometry` (Qwen3.8-Flash-Next) or `kQwen4Geometry` (40 layers, 16 query heads). Without a base model,
+`--lora` is refused, because the geometry is needed.
 
-Refused, with the reason printed:
+A PEFT key that names the other layer kind (`self_attn` on a GDN layer, `linear_attn` on a full-attention layer), or a
+layer past the model's last layer, is refused as an architecture mismatch. A GGUF with another
+`general.architecture` is refused by name.
 
-- `ffn_gate_inp` (the router): it picks the experts, so an adapter on it changes the routing.
-- `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps` (routed experts): see below.
-- `token_embd`, `output` (embedding and head).
-- Anything else, including the MTP block and the `blk.N` names beyond the trunk.
+## 3. Refusals
 
-Ranks and scales of the real adapters are unknown (no file in the tree). The loader accepts r from 1 to 64.
+Each is one line, printed with the prefix `strata generate: --lora <file> refused:`.
 
-## Design choice: run-time apply for dense projections, not a merge
+- DoRA (`use_dora: true`); `modules_to_save` set; `rank_pattern` or `alpha_pattern` set; a `target_modules` string
+  (a pattern) rather than an array.
+- The router `mlp.gate` (GGUF `ffn_gate_inp`): it picks the experts, so an adapter on it changes the routing.
+- Routed experts `mlp.experts.*` (GGUF `ffn_*_exps`): an adapter per expert multiplies the expert reads, and each
+  expert streams from disk.
+- `embed_tokens`, `lm_head` (GGUF `token_embd`, `output`).
+- The MTP block (`mtp.*`; GGUF `blk.<past the trunk>`).
+- Any key or module the map does not hold, and any key that is not a `lora_A.weight` or `lora_B.weight`.
+- A rank of 0, or above 64; a PEFT tensor rank that differs from `r`.
+- A shape that does not fit the model (the message gives the base weight and the tensor shapes).
+- A `lora_A` without its `lora_B` or the reverse; a NaN or an infinity in any value.
+- An architecture mismatch (section 2.4), or a base model that is not given.
 
-**(a) Merge at load, W' = quant(dequant(W) + scale * B A).** The merged weight has to be stored in the same
-quantized type. Every weight in the matrix is then re-rounded to that type's grid, including the ~all weights the
-adapter barely touches. A delta smaller than half a quantization step is lost or lands on a neighbouring grid
-point, so the adapter is only partly kept, and the rest of the matrix gets a new rounding error. The cost in
-quality is not measured here. A search of `src/` and `include/` found no encoder for the engine's weight types (IQ3_S, IQ4_XS, Q2_0,
-Q3_K, ...): the quantize-named hits are dequantizers and activation quantizers. A merge would need one encoder
-per type, and the merge would have to be redone for every base checkpoint.
+## 4. Flags
 
-**(b) Run-time low-rank apply, y += scale * B (A x).** Exact in float for the adapter's own arithmetic. Costs:
+- `--lora PATH[:SCALE]`, repeatable. The engine splits on the last `:` only when the text after it is a finite
+  number: `C:\adapters\x.gguf` stays whole, and `C:\adapters\x.gguf:2.5` is that path with scale 2.5. Scale defaults
+  to 1.
+- `--lora-scale F`: a global multiplier on every adapter's scale (default 1).
+- Server config: `"lora": [{"path": "...", "scale": 1.0}, ...]`. Each entry becomes `--lora PATH:SCALE`. A malformed
+  entry (not an object, no path, a bad scale, an unknown key) is refused by name when the arguments are built. The key
+  is not on the Settings page; it is edited in the run config file.
+- Today, any `--lora` validates each adapter and then refuses with `the run-time apply is not wired yet`, exiting with
+  status 2 before any model is loaded.
 
-- Extra bytes resident: (in + out) * r floats per projection. Over all dense projections above, the sum of
-  (in + out) is 1,904,640 (*computed*). That is 7.6 MB per unit of rank in f32, 3.8 MB in f16. Rank 16: about
-  122 MB in f32, 61 MB in f16 (*computed*).
-- Extra multiply-adds per token: r * 1,904,640. Rank 16 is about 30 million (*computed*). Read from memory
-  every token: the f16 rank-16 set is about 61 MB per token (*computed*); whether that matters depends on where
-  the adapter sits (VRAM or RAM), which nothing here has measured.
-- Extra launches: two gemvs per adapted projection (A x, then B t added into y). All dense projections above are
-  300 per token (6 per GDN layer x 36, 7 per full-attention layer x 12), so 600 extra launches per token before any
-  fusion (*computed*). They must sit on the same stream so the CUDA graphs capture them.
-- Input: the apply reads x as float before the activation quantization the base gemv uses (Q8_K or Q8_0). The
-  adapter's result is exact for that x, but it is not bit-identical to what the quantized base sees. Say so in
-  the apply's own test.
+## 5. The digest
 
-**Routed experts: refused.** Each expert is streamed from disk when routed (`docs/INTEL.md` gives 1.97 MB per
-expert). A per-expert adapter at rank 16 in f16 is 9600 * 16 * 2 = 307 KB per expert, about 16% more bytes per
-expert read (*computed*). Across all 512 experts of 48 layers, that is 24,576 adapters, about 7.5 GB at rank 16
-(*computed*). The adapter would have to be streamed with each expert, and that multiplies the read volume on the
-path that is already the bottleneck. So routed-expert adapters are
-refused, and the refusal line says so.
+`adapter_digest(specs)` hashes, for each adapter, its file bytes (for a PEFT folder: `adapter_config.json` and
+`adapter_model.safetensors`) and its scale, with FNV-1a 64, and returns 16 hex digits. It is empty when there is no
+adapter.
 
-**The router: refused.** A router adapter changes which experts run, not just their output.
+- `session_model_fingerprint(..., adapter_digest)` adds the digest only when it is not empty, so a run without
+  adapters keeps every existing fingerprint.
+- `learned_key_line` appends ` adapter <digest>` only when an adapter is set, so learned state trained with an adapter
+  is not loaded without it. Without an adapter the line is unchanged.
+- The engine does not pass the digest yet; that wiring belongs to the step that applies the adapter.
 
-**REAP25 is a separate blocker.** The engine's 512-expert count is compiled in: `include/strata/kernels/cpu/expert.hpp`
-(`NE = 512`), `include/strata/core/standin_pool.hpp` (`kExperts = 512`), `include/strata/core/subfit_learn.hpp`
-(`kExperts = 512`), `src/prefill/prefill.cpp` (`NE = 512`). `geometry.hpp` reads `expert_count` from the file and
-does not pin it, so the 130-expert file is not refused by the geometry check itself. A REAP25 recovery adapter
-that touches only dense projections could be applied once the apply exists and the 130-expert counts are
-generalised. If it touches experts, it is refused by design.
+## 6. Where the run-time apply goes (not built)
 
-## What is built
+Each adapted projection needs `y += scale * B (A x)` on the same stream as its base product, with the adapter's
+buffers fixed when the CUDA graph is captured. The loop adapter already does this for its own targets
+(`loop_lora_add`, keyed by pass, layer and target). A user adapter needs a `(layer, target)` table beside it, and the
+loop lookup stays as it is. The hook sites are the ones the loop adapter uses:
 
-| file | what |
-|---|---|
-| `include/strata/artifact/lora_adapter.hpp` | the loader `load_adapter` (whole-file validation with one refusal line), `expected_tensors` (exact name table for the geometry, the refusals with reasons), `read_floats` (f32/f16/bf16 decode, finite check, bounds check), `add_lora_reference` (the float reference of the apply), `lora_scale`, `selftest_reference` (GPU-free) |
-| `src/artifact/lora_adapter_test.cpp` | synthetic GGUF adapters: one valid (four checks), 14 refusals, and the reference self-test; prints `lora_adapter_test: PASS` or `FAIL` |
-| `CMakeLists.txt` | `lora_adapter_test` target and test, in the same block as the other synthetic tests; links `strata_artifact` (header-only) |
-| `src/program/generate.cpp` | `--lora FILE` and `--lora-scale F` (options parsed; unset means no change); `STRATA_LORA_SELFTEST=1` runs the self-test and exits; `--lora` validates the file against `kCompiledGeometry` and then refuses |
+- `src/core/verify.cpp`: the decode and speculative-window projections (GDN qkv, z, out; QSA q, k, v, o; the shared
+  expert).
+- `src/prefill/prefill.cpp`: the same projections for prompts.
+- `src/kernels/cuda/shared_expert.cu`: the shared expert's three projections.
+- Not hooked: the MTP drafter (`src/core/mtp.cpp`). The verifier applies the adapter, so emitted tokens come from the
+  adapted model; the drafter's acceptance with an adapter is unmeasured.
 
-The loader reads the file with the existing `strata::GgufFile` (no new parser). It checks, in this order: file
-size (512 MiB), `general.type`, `adapter.type`, `general.architecture`, `adapter.lora.alpha` (f32, finite, above
-0), every tensor name (exact lookup), the lora_a/lora_b pairing, shapes against the base weight, rank (1 to 64),
-type and bounds, and finiteness of every value. Any failure returns one line in `err`.
+The learned tables (stand-ins, look-ahead, profiles) were trained on base activations. With an adapter they should be
+keyed by the digest (section 5) or not trained. That choice belongs to the apply step.
 
-Refusal lines the lead should expect (the prefix `strata generate: --lora <file> refused:` is added):
+## 7. Costs
 
-- `general.architecture is 'qwen35moe', expected 'qwen4exp' (an adapter for another base model)`
-- `tensor 'blk.0.ffn_gate_inp.weight.lora_a': the router (ffn_gate_inp) picks the experts, ...`
-- `tensor 'blk.0.ffn_down_exps.weight.lora_a': a routed expert: an adapter per expert ...`
-- `'blk.3.attn_q.weight' does not fit this model: ...`
-- `rank 65 of 'blk.3.attn_q.weight' is outside 1..64`
+Qwen4 (`kQwen4Geometry`: 40 layers, 10 full attention and 30 GDN). Each figure is the sum of `in + out` over the
+adapted projections (computed):
 
-On success with `--lora`, the engine prints
-`strata generate: --lora <file> refused: the run-time apply is not built yet (the adapter passed validation: N dense projections); see docs/LORA-design.md`
-and exits with status 2 before loading any model.
+- Full-attention layer: q 10,240 + k 2,560 + v 2,560 + o 6,144 = 21,504.
+- GDN layer: qkv 10,240 + z 6,144 + out 6,144 + a 2,080 + b 2,080 = 26,688.
+- Shared expert, every layer: 7,680.
+- Total: 10 x 21,504 + 30 x 26,688 + 40 x 7,680 = **1,322,880** (computed).
 
-## Where the apply goes (not built)
+Device memory for the apply in f32 (the loop adapter stores f32): 1,322,880 x 4 = 5.29 MB per unit of rank. Rank 16:
+84.7 MB. Rank 64: 338.7 MB. In f16, half of these (all computed; nothing is uploaded yet, so nothing is measured).
 
-The apply needs: a device buffer per adapted projection (A, B, rank, scale), a table from projection name to
-buffer, the adapter loaded after the weights, and one add per projection on the same stream. Insertion points:
+Launches: each adapted projection is two small products. Qwen4 has 250 adapted projections per token (GDN 5 x 30,
+QSA 4 x 10, shared 3 x 40), so 500 extra launches before fusion (computed). Projections that read the same input
+(GDN qkv, z, a, b; QSA q, k, v) could share the A product. Not measured.
 
-- `src/core/layer.cpp`, `gdn_layer` (starts near line 230): after the `attn_qkv` gemv (near line 248), after the
-  `attn_gate` gemv, and after the `ssm_out` gemv (near line 340). Each adapter reads the same input vector its
-  base gemv reads.
-- `src/core/layer.cpp`, `qsa_layer` (starts near line 1076): after the `attn_k`, `attn_v`, `attn_q` gemvs (near
-  lines 1120 to 1164) and after the `attn_output` gemv (near line 1226).
-- `src/core/layer.cpp`, `moe_shared` (near line 425): after the `ffn_gate_shexp`, `ffn_up_shexp` and
-  `ffn_down_shexp` gemvs. The down projection's input is the activated gate*up product.
-- `src/core/verify.cpp`, `Verifier::record_window` (the T > 1 window recorder, spans roughly lines 2631 to 4321):
-  the same projections are launched again at lines near 2961 (GDN), 3100 (QSA) and 3831 (shared expert). These
-  must get the same adds, or speculative windows will disagree with decode.
-- `src/prefill/prefill.cpp` calls the same layer entry points (four matches for `gemv_quantized`, `moe_shared`,
-  `gdn_layer`, `qsa_layer`, `block_layer`), so it is covered if the adds sit inside those functions. Not checked
-  line by line.
-- The MTP drafter (`src/core/mtp.cpp`) was not traced.
-- The SYCL port (`sycl/src/core/verify.cpp` and its layer code) needs the same change.
-- `src/program/generate.cpp`: replace the refusal block with the apply, and pass the model's own geometry
-  (read from the GGUF) to `load_adapter` instead of `kCompiledGeometry`. Pruned models share the dense shapes,
-  but the check should use the model's own numbers.
+Host memory: a PEFT adapter is read whole and converted to float, so a 512 MiB file becomes about 1 GiB of floats
+(estimate, not measured).
 
-## How to test (lead)
+## 8. Tests
 
-1. Build the test target and run it: the file `lora_adapter_test` should print `lora_adapter_test: PASS`, with
-   one `ok` line per check (19 checks: the self-test, four for the valid adapter, 14 refusals).
-2. Self-test in the engine, without a model: `STRATA_LORA_SELFTEST=1 <strata generate ...>` prints
-   `lora selftest: PASS` and exits 0.
-3. A real adapter: convert the PEFT folder with the command above, then
-   `strata generate --lora adapter.gguf ...`. Expect either a refusal line that names the tensor or the reason, or
-   the "run-time apply is not built yet (... N dense projections)" line. With the option unset, the log has no
-   LoRA line at all.
+- `lora_adapter_test` (CPU; `g++ -std=c++17 -Iinclude src/artifact/lora_adapter_test.cpp`): the reference apply against
+  a dense `(W + scale B A) x` for ranks 1, 8, 16, 64 and sizes 37 x 45 and 70 x 33; the scale rule (alpha / r, and
+  rslora); PEFT folders for both geometries; each refusal in section 3; the spec parser; the digest.
+- `serve/test_lora_config.py`: the `"lora"` key, its refusals and the `--lora` arguments it makes.
+- `tools/test_make_lora_fixture.py`: the synthetic PEFT folders and GGUF files have the expected key names, shapes,
+  alpha and refusal cases, and the same seed gives the same bytes.
 
-## Risks
+Not yet: a GPU parity test of the apply against the reference, an end-to-end run with an adapter, the MTP acceptance
+measurement, and any quality check.
 
-- Nothing here is compiled yet. The header and the test use only the includes they name; the first build is the
-  real check.
-- The real adapter format and content are unknown. A PEFT adapter that names a module the engine does not map
-  (for example an expert module) will be refused, which is the intended behaviour, but the REAP25 recovery adapter
-  may need the expert path that is refused by design.
-- Validation uses `kCompiledGeometry`. A different base model is caught by `general.architecture`. Another
-  Flash-Next variant with the same dense shapes passes the dense checks; the apply must check the loaded model's
-  own geometry.
-- Host memory: a 512 MiB f16 file becomes about 1 GiB of float copies during validation (not measured).
-- The apply's exactness is relative to the float input, not to the quantized activation the base gemv uses
-  (see above).
+## 9. Open questions
+
+- The reporter's adapter is unknown. Ask for its `adapter_config.json` (`r`, `lora_alpha`, `use_rslora`, `use_dora`,
+  `target_modules`) before building the apply for real.
+- The `ssm_alpha` and `ssm_beta` names (section 2.3) need a real GGUF to confirm.
+- Router and expert adapters are refused (section 3). Allowing router adapters would be an opt-in, with the stand-in
+  and look-ahead caveats.
+- Naming: `model_family.hpp` calls the `qwen4exp` family Qwen3.8-Flash-Next, while `geometry.hpp` calls
+  `kQwen4Geometry` the Qwen4-35B-A3B shape. The validation matches the shape, so it does not depend on the name, but
+  the two should be reconciled.
