@@ -291,3 +291,10 @@ Status: `tools/expert_train/match.py` (selftest only). The experiment has no num
   (texts npz rec_loss / 998). Result json: qfn_lastlayer/raw/head_check_code.json.
 - Not an engine-exact check: the GEN 1 pick of the recording is not saved (record step discards it), and no vocabulary-level
   engine output for these rows exists on disk. An exact agreement number needs one engine run with STRATA_LOGPOS (not done).
+
+## 5. Known failure (17 Dec 2026, found when merging into living-model)
+
+`tools/expert_train/test_newexp.py::test_finite_difference_gradients` FAILS: worst relative error between the analytic and the finite-difference
+gradient is 1.2e-3 (the test requires 1e-4). The same failure occurs on branch expert-train alone, so it is not a merge effect. The test had
+been written but never run before this. Until it is understood (a real gradient fault, or finite-difference noise on a few small
+coordinates), `newexp.py` training results are not to be trusted. The matching test (`match.py`, section 4) does not use `newexp.py`'s trainer.
