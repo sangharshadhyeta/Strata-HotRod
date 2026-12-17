@@ -505,10 +505,9 @@ inline bool load_peft(const std::string& arg, const core::ModelGeometry& g, Adap
             }
         }
         const auto tm = obj.find("target_modules");
-        if (tm != obj.end() && tm->second.type == st::JsonVal::kStr) {
-            err = "target_modules is a pattern string: list the module names as an array: refused";
-            return false;
-        }
+        // target_modules as a pattern string (PEFT allows a regex, e.g. ".*layers\.39\.self_attn\.(q_proj|v_proj)$"): the string is not
+        // interpreted. What an adapter changes is decided by the tensor keys in adapter_model.safetensors, each of which must name a module
+        // this engine maps (a key that does not is refused by name_map_peft), so the pattern cannot widen or narrow anything.
         if (tm != obj.end() && tm->second.type == st::JsonVal::kArr) {
             for (const st::JsonVal& t : tm->second.arr) {
                 if (t.type != st::JsonVal::kStr) {
@@ -702,9 +701,20 @@ inline bool load_peft(const std::string& arg, const core::ModelGeometry& g, Adap
 // Loads either format: a PEFT folder or adapter_model.safetensors goes to load_peft, anything else is a GGUF file.
 inline bool load_adapter_any(const std::string& path, const core::ModelGeometry& g, Adapter& adapter, std::string& err) {
     std::error_code ec;
-    if (std::filesystem::is_directory(std::filesystem::path(path), ec) || peft_ends_with(path, ".safetensors"))
-        return load_peft(path, g, adapter, err);
-    return load_adapter(path, g, adapter, err);
+    const bool ok = (std::filesystem::is_directory(std::filesystem::path(path), ec) || peft_ends_with(path, ".safetensors"))
+                        ? load_peft(path, g, adapter, err)
+                        : load_adapter(path, g, adapter, err);
+    if (!ok) return false;
+    // The GDN gate/beta projections (in_proj_a / in_proj_b = ssm_alpha / ssm_beta): an adapter on them is refused in this version.  The apply
+    // path for them (the unfused a/b gate scratch) changed the base result even at scale 0 on the 17 Dec 2026 bisection (mean |dlogp| 0.156
+    // over 4995 positions), unlike the QSA, shared-expert and in_proj_qkv/z/out hooks, which were byte-identical at scale 0.
+    for (const Pair& p : adapter.pairs) {
+        if (p.base.find("ssm_alpha") != std::string::npos || p.base.find("ssm_beta") != std::string::npos) {
+            err = "the GDN gate/beta projections (in_proj_a / in_proj_b) are not supported in this version: refused";
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---- the command line: --lora PATH[:SCALE] ----

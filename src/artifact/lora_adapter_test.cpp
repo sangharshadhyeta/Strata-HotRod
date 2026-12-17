@@ -201,7 +201,7 @@ std::vector<PTensor> qwen4_set(int64_t r, const std::string& base = "base_model.
     add(peft_pair(base + "layers.3.self_attn.q_proj", 2048, 8192, r, 0.25f));
     add(peft_pair(base + "layers.0.linear_attn.in_proj_qkv", 2048, 8192, r, 0.25f));
     add(peft_pair(base + "layers.0.linear_attn.in_proj_z", 2048, 4096, r, 0.25f));
-    add(peft_pair(base + "layers.0.linear_attn.in_proj_a", 2048, 32, r, 0.25f));
+    add(peft_pair(base + "layers.1.mlp.shared_expert.up_proj", 2048, 512, r, 0.25f));
     add(peft_pair(base + "layers.0.linear_attn.out_proj", 4096, 2048, r, 0.25f));
     add(peft_pair(base + "layers.0.mlp.shared_expert.gate_proj", 2048, 512, r, 0.25f));
     return ts;
@@ -363,7 +363,7 @@ int main() {
         std::string err;
         const bool ok = lora::load_adapter_any(dir.string(), core::kQwen4Geometry, ad, err);
         if (!ok) std::printf("    %s\n", err.c_str());
-        check(ok && ad.pairs.size() == 6, "PEFT folder (Qwen4): six projections load (GDN qkv, z, a, out and the shared expert, QSA q)");
+        check(ok && ad.pairs.size() == 6, "PEFT folder (Qwen4): six projections load (GDN qkv, z, out, the shared expert gate and up, QSA q)");
         bool dims_ok = false, scale_ok = false, bases_ok = false;
         if (ok) {
             for (const lora::Pair& p : ad.pairs) {
@@ -373,13 +373,13 @@ int main() {
             }
             int found = 0;
             for (const char* want : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
-                                     "blk.0.ssm_alpha.weight", "blk.0.ffn_gate_shexp.weight"})
+                                     "blk.1.ffn_up_shexp.weight", "blk.0.ffn_gate_shexp.weight"})
                 for (const lora::Pair& p : ad.pairs) found += p.base == want;
             bases_ok = found == 5;
         }
         check(dims_ok, "PEFT (Qwen4): attn_q pair holds [8, 2048] and [8192, 8] (torch order, as read)");
         check(scale_ok, "PEFT: scale = lora_alpha / r (16 / 8 = 2), times the user scale");
-        check(bases_ok, "PEFT: GDN, shared-expert and ssm_alpha names map to the GGUF base names");
+        check(bases_ok, "PEFT: GDN and shared-expert names map to the GGUF base names");
         lora::Adapter one;
         check(lora::load_adapter_any((dir / "adapter_model.safetensors").string(), core::kQwen4Geometry, one, err) &&
                   one.pairs.size() == 6,
@@ -477,6 +477,23 @@ int main() {
         ts.push_back(pt("base_model.model.model.layers.0.input_layernorm.weight", 1, 2048, 1.0f));
         expect_peft_refused("PEFT refused: a key that is not a LoRA matrix", write_peft("nonlora", peft_config(8, 16.0), ts),
                             "not a LoRA matrix");
+    }
+    {
+        auto ts = qwen4_set(8);
+        for (auto& t : peft_pair("base_model.model.model.layers.0.linear_attn.in_proj_a", 2048, 32, 8, 0.1f)) ts.push_back(t);
+        expect_peft_refused("PEFT refused: GDN in_proj_a (gate projection, not supported in this version)",
+                            write_peft("gdna", peft_config(8, 16.0), ts), "in_proj_a / in_proj_b");
+    }
+    {   // a real adapter (AtomicChat/Qwen4-35B-A3B-Pi-LoRA) gives target_modules as a regex string: it is not interpreted, the tensor keys decide
+        const auto dir = write_peft("tstr",
+                                    "{\"r\": 8, \"lora_alpha\": 16, \"target_modules\": \".*layers\\\\.3\\\\.self_attn\\\\.(q_proj|v_proj)$\"}",
+                                    qwen4_set(8));
+        lora::Adapter ad;
+        std::string err;
+        const bool ok = lora::load_adapter_any(dir.string(), core::kQwen4Geometry, ad, err);
+        if (!ok) std::printf("    got: %s\n", err.c_str());
+        check(ok && ad.pairs.size() == 6, "PEFT: target_modules as a pattern string loads (the tensor keys decide)");
+        std::filesystem::remove_all(dir);
     }
     expect_peft_refused("PEFT refused: target_modules names the router (gate)",
                         write_peft("tgate", "{\"r\": 8, \"lora_alpha\": 16, \"target_modules\": [\"gate\"]}", qwen4_set(8)),
