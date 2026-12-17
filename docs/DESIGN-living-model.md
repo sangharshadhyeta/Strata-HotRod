@@ -48,12 +48,16 @@ plan (Qwen3.8 experts mapped into Qwen4) as the next work. Where sections 1-8 di
 - `test_newexp.py` finite-difference test fails (above). - The scorer (tools/quant_quality.py) crashes with `--loop-adapter own` on every build tried ("route_cfg_set_experts ... was not called"),
   so the loop path's byte identity is not tested there; loop-on was only smoke-tested through the server. - LoRA: not tested with long prompts, nor on a GPU with Qwen3.8 shapes; the GDN
   in_proj_a / in_proj_b hook changes the base result even at scale 0 (found by bisection, 17 Dec) and is refused until fixed. - DFlash2: the debug line compares different tokens, cold-start beyond round 4 not logged.
-- Disk: the NVMe (500 GB) is full. Plan not done: move the 35B off, free the old recordings (about 184 GB under /mnt/nvme/strata-data/qdh, ask before deleting), and decide the DeepSeek V4.1 Flash 1214 download
-  (smallest GSQ-RCO build 223 GB from AtomicChat, a third-party publisher: unverified; ISTA-DASLab has no 1214 build). The only other disk is a 500 GB hard drive with Windows partitions (unknown content, unmounted).
+- Disk (17 Dec 2026, done): the NVMe was cleared. The raw recordings of the donor experiments (gate, router, thought; about 240 GB), Qwen3.8 (111 GB, re-downloadable), the old packs
+  and build scratch are DELETED, so the offline jump-term, attention-window and donor-gate analyses need re-recording to run again. The RCO 35B, the server's own files and the small results
+  moved to the SATA SSD (below). The NVMe now holds only the DeepSeek V4.1 Flash 1214 download (AtomicChat GSQ-RCO IQ2_XXS + Engram Q3_K, 222.9 GB, 7 files, in
+  /mnt/nvme/models/deepseek41-flash-1214; expected sha256 in EXPECTED.sha256 there; `hf download` is resumable) and three small helper model folders. AtomicChat is a third-party publisher: unverified on our engine.
 
 ### Where things are
-- Scripts of every run in this note: `tools/qdh/runs-2026-12/` (copies; they use the job temp folder and the 8095 lock procedure of the session). Results and raw data (not in git):
-  /mnt/nvme/strata-data/qdh/{l0_select, lora_test*, df2_measure, df2gap_measure, qfn_misses, expert-train/qfn_lastlayer, train}. The Pi adapter: /mnt/nvme/lora-real/pi.
+- Scripts of every run in this note: `tools/qdh/runs-2026-12/` (copies; they use the session's job temp folder and the 8095 lock procedure). Small result files that were kept (not in git):
+  /home/Projects/serving/keep/qdh and /home/Projects/serving/keep/ds-packs (the DeepSeek 1017 learned packs). The raw data they came from is gone (see Disk above).
+- The server (8095) runs entirely from the SATA SSD: model /home/Projects/models/qwen4-35b-a3b-gsq-rco (RCO 35B; the Unsloth 35B model files were deleted, its vision and MTP folders kept),
+  pack, learned files, prompt cache, serving binary, MTP head, DFlash2 pack, vision build and the Pi LoRA under /home/Projects/serving. The generator of the server settings is make_qwen4_cfg.py in the job temp folder.
 - Do not push anything here to `origin` (Niko1221/Strata); the only push remote is `hotrod`.
 
 ## 0. The plan (16 Dec 2026)
