@@ -649,3 +649,354 @@ Open: the stand-in rules were tuned for a candidate set of resident host experts
 ### 14.3 Later: loop passes on demand (user, 15 Dec evening)
 
 For later, not for now. The same router that decides when the donor is needed can decide that a particular decode needs MORE DEPTH: it adds layers as extra loop passes (the engine's loop machinery already runs a layer range twice: loop types 1-6, `--loop-auto`, the pass-2 planner, `docs/SPEC-loop-pass2-planner.md`, `docs/SPEC-loop-speed.md`, `docs/OWN_MODE_LEARNER.md`), and it chooses the experts of the extra passes itself (host experts, or donor experts recruited under the rules of 14.1). Same principles as 14.2: easy tokens take no extra pass and keep the 35B's speed; the hard ones pay for the extra depth; speed is reported as a distribution, not limited; intelligence gained is the pass condition. It repurposes the existing loop pipeline (no second loop mechanism), and it needs the demand signal of the live adapter (14, 16) first.
+
+## 15. Router training: the window expert chooser (15 Dec 2026, branch router-train)
+
+**Plain words.** Given the attention window of a token at an attention layer, and the token's router input, the chooser says
+which experts of that layer the model will pick over the next W tokens. The answer is a set: the top-N of 256 scores, with N the
+cache budget. It exists so that the next window's experts can be fetched from the SSD and placed in RAM or VRAM before the
+engine needs them. It is the offline warm start of the live learner adapter (§14): the frozen router, then the adapter parts.
+
+**Task (as implemented, tools/router_train/).**
+- Input for layer L (an attention layer: 3, 7, ..., 39) and token t of a request: x_t (the router input of L, H = 2048 for the
+  35B, float16 storage), w_t (the head-mean attention of t over the last M = 40 positions of the same layer, float16), and the
+  layer (one cell per layer, §15.2). No new record is needed beyond the existing ATTNW window (§12.13).
+- Target: the SET of the model's own picks (the recorded top-8 ids of the router at L) for tokens t+1..t+W of the same request,
+  W in {1, 4, 8}. Multi-hot over 256 experts; the union of the window's picks. Self-supervised: the labels are the model's
+  own choices. `window_targets` in model.py; rows whose window runs past the request end are not used.
+- Output: a score per expert of layer L. The chosen set = top-N, N in {8, 16, 32, 64}.
+- Loss: binary cross entropy with logits, averaged over the batch and the 256 experts. Why BCE: the output is a set, not one
+  choice; a softmax would spread its mass over the 8W experts of the window and make them compete, while BCE gives each expert
+  its own probability of being in the window, and the top-N of those is the set.
+- Metric: recall@N = |true set and top-N| / |true set|, averaged over rows. Placement (cold start per request and layer): the
+  windows of W tokens start at 0, W, 2W, ..; at each start the cache is the top-N predicted set; the picks of the window's
+  tokens are hits or misses. The same accesses through an LRU cache of N experts give the LRU miss rate (misses / accesses).
+
+**Data (tools/router_train/build_dataset.py).** The trace is attnw_test/trace.rtr2 (the current recorder, 20 prompts, prefill
+only). It gives 126,600 rows: 10 attention layers x 12,660 prompt tokens. Shards: one file per request, 532 MB in total (budget
+3 GB), float16 for x and w. Split by request, seeded (seed 0): train 14 requests [1, 2, 4, 6, 8, 9, 10, 11, 12, 13, 15, 16, 18, 19],
+validation 3 [3, 14, 17], test 3 [5, 7, 20]. Sanity: the model's own router (the GGUF tensors blk.<l>.ffn_gate_inp.weight,
+F32, read with the gguf package) reproduces the recorded top-8 on 256 rows of every attention layer, exact (agreement 1.0 on all
+ten). The recorder writes the attention window at PREFILL only (trace_reader.py, the ATTNW record follows the prefill record):
+decode-time attention is not recorded, so this training uses prompt rows only.
+
+**Model (tools/router_train/model.py), on aar_router.py.**
+- g = (1 - alpha) W_r x + alpha phi(w) A + b, alpha = sigmoid(G [x || phi(w)]), phi(w) = [w || log(1 + |rfft w|)], M' = 61.
+- W_r is the model's own router of the layer, FROZEN (AarRouter train_router=False). The model's weights are never changed.
+- G is factored (rank 32, Linear(2109, 32, no bias) then Linear(32, 256)): the full G of AarRouter is 540k per layer.
+- Trainable: A (61 x 256), G (factored), output bias b (256), per layer: 91,808 each, 918,080 for ten layers (under the 5M cap).
+  The frozen copies are 5,242,880 (not trained, not counted).
+- INIT: alpha = 0.5 for every expert (the second gate layer is zero with bias 0), A = 0, b = 0. Not exact alpha = 0, because
+  AarRouter's exact init gives every gradient to A and G zero (aar_router.py). At this start the scores are 0.5 W_r x, so the
+  chooser ranks experts exactly as the model's router does (the top-N equals the own router's: tested), and every trainable part
+  gets a nonzero gradient (test_every_trainable_part_gets_gradient).
+- The layer id is implicit: each layer has its own cell.
+- x-only baseline: the same model with w = 0 (phi(w) = 0): the gate sees x only (use_attn=False; --no-attn).
+
+**Donor columns (open for later, §14 gates).** Every expert's score depends only on its own rows: W_r[e] (frozen), A[:, e],
+up.weight[e], up.bias[e], b[e]; the shared inputs and the shared bottleneck `down` mix no experts. So donor experts are appended
+as extra rows after the 256 host experts with `append_experts(model, n)`: the new rows start at score 0 (no effect on the host),
+their W_r rows are set from the donor's mapped router rows, and only they are trained. Host columns are bit-identical before and
+after (test_donor_columns_do_not_change_host_scores). Tonight's labels are only the host's own next-window experts. Donor labels
+(the router prefers the 35B's own experts for generic tasks and recruits donor experts for difficult or specialised ones)
+come from the donor value test and the jump-term price (§13, §12.12), which do not exist yet.
+
+**Adapter file (for the engine side later).** `save_adapter` writes adapter_W<w>[_noattn].npz (float32 arrays: cellNN_A, _down,
+_up_w, _up_b, _b, one set per attention layer) and .json (format, layer ids, M, M', rank, H, host and donor counts, use_attn,
+the combine formula, the init, the split, the seed, the best step and score). The model's own router is not in the file: the
+engine keeps it, and the adapter is added to it. The resumable training state (Adam, step) is a separate file, last.pt.
+
+**Training (tools/router_train/train.py, run_all.sh).** One layer per step, batch 256 rows drawn without replacement inside the
+layer; the batch order is a pure function of (seed, epoch), so a resumed run takes the same batches (test_resume_gives_the_same
+_loss_curve). Adam, lr 3e-3. Evaluation every 500 steps on all validation rows: BCE, recall@N for N = 8, 16, 32, 64, the mean
+alpha. Early stop: the score (mean recall over the four N) must rise by more than 1e-3 within 12 evaluations; the adapter of the
+best score is written at every new best. Measured speed on this CPU: about 3.3 ms per step (batch 256, 4 threads).
+
+**LEAKY, request-level split (superseded, see the corrected section below): baselines before training (validation requests 3, 14, 17; recall@N, and the placement miss rate miss@N).** Full tables are written by eval.py to /mnt/nvme/strata-data/qdh/router/train/ (eval_W<w>_<split>.txt) after the runs.
+
+| W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | (a) frequency | 0.201 | 0.284 | 0.416 | 0.626 | 0.799 | 0.716 | 0.585 | 0.374 |
+| 1 | (b) own router, token t | 0.403 | 0.536 | 0.649 | 0.757 | 0.597 | 0.464 | 0.351 | 0.243 |
+| 1 | LRU, same N | | | | | 0.700 | 0.476 | 0.306 | 0.145 |
+| 4 | (a) frequency | 0.145 | 0.220 | 0.348 | 0.564 | 0.799 | 0.716 | 0.584 | 0.374 |
+| 4 | (b) own router, token t | 0.255 | 0.376 | 0.498 | 0.634 | 0.666 | 0.551 | 0.438 | 0.319 |
+| 4 | LRU, same N | | | | | 0.700 | 0.475 | 0.305 | 0.144 |
+| 8 | (a) frequency | 0.116 | 0.184 | 0.306 | 0.519 | 0.799 | 0.715 | 0.583 | 0.373 |
+| 8 | (b) own router, token t | 0.193 | 0.301 | 0.423 | 0.569 | 0.692 | 0.579 | 0.467 | 0.347 |
+| 8 | LRU, same N | | | | | 0.699 | 0.474 | 0.305 | 0.144 |
+
+Note the LRU column is reactive: it has no look-ahead, so it is only a reference for the cache policy, not for prediction.
+
+**Results.** Trained models and the x-only baseline: the results table is appended to this section when the runs finish, from
+/mnt/nvme/strata-data/qdh/router/train/eval_W<w>_test.txt (and the training log train.log).
+
+## 16. Live attention features and the live adapter update (design study, 15 Dec 2026; no engine change)
+
+*Question (owner): why can the router not get the attention values live and train live, instead of from recordings?*
+
+**Short answer.** It can, and the engine already does most of it: the look-ahead learner (LAL1) labels, trains, checks and saves
+itself in the serving process, with no offline pipeline. What is missing is one output: the head-mean attention window of a
+query over its last M positions, which is produced today only in the prefill loop as a measurement. Recordings are not needed to
+*start* a live learner (an empty adapter is exactly the model's router). They are needed to decide, before the decode kernel is
+built, whether the attention input helps at all, and to give fixed inputs for regression tests.
+
+*Tags: READ = seen in the code at the file:line given. INFERRED = reasoned from that code or from arithmetic, not measured. Nothing
+here was built or run.* Geometry used: the 35B (`kQwen4Geometry`, include/strata/core/geometry.hpp:83-108): 40 layers, 10 QSA
+(attention) layers at every 4th, 16 query heads, 2 KV heads, head_dim 256, n_embd H = 2048, 256 experts, top-8; M = 40.
+
+### 16.1 Where the window weights could come from on the decode path
+
+- READ: the only producer is `attnw_kernel` / `attn_window_record` (src/prefill/kernels.cu:2983, 3043), launched from the prefill
+  layer loop (src/prefill/prefill.cpp:4952-4960). src/core/verify.cpp has no reference to it (grep count 0), so neither the verify
+  window nor the decode step produces a window.
+- READ: decode attention enters `qsa_decode_attn_step` (src/core/layer.cpp:1392-1394) on the fast path; otherwise the gather and
+  `qsa_attend_step` path (layer.cpp:1395-1410), and `native_flash_attn_short` (layer.cpp:1400, context <= 256) is a third kernel.
+  The verify window calls `qsa_decode_attn_batch` / `_slots` / `_rows` (src/core/verify.cpp:5354, 5381, 5400, 5426); the MTP
+  drafter calls `qsa_decode_attn_batch` (src/core/mtp.cpp:1785).
+- READ: the kernel is `attn_chunk_body` (src/kernels/cuda/qsa_decode_attn.cu:155). Each block takes 64 cells of one KV head and
+  scores the G = 8 query heads of that KV head (score stores at lines 236, 263, 275), takes the chunk max and exp-sum per head
+  (280-289; `sp` is overwritten by exp at 286), then the values (292-). `attn_merge_kernel` (756-776) turns the chunk partials into
+  each head's global max M_h and sum L_h and the output. **M_h and L_h are not stored**, and probabilities exist only
+  transiently in LDS (`sp[G][64]`).
+- READ: the selection width is `min(n_kv, idx_top_k + idx_block - 1)` = min(n_kv, 2051) (include/strata/kernels/qsa.hpp:133-136).
+  Below 2051 cells every cell is selected, so all 40 window positions are present. Above it, the selection is top-k over 4-cell
+  blocks (include/strata/kernels/qsa_select.hpp header). I did not find a rule that forces the newest blocks in. INFERRED: past 2051
+  cells some window positions may be absent and get weight 0, which is the convention `window_probs` already uses
+  (tools/predictor/attnw_reference.py:40-43).
+- READ: the chunk kernel has several dispatch variants (`launch_chunks_batch`, qsa_decode_attn.cu:995-1088): lane-cell scoring
+  (1029), gfx906 query swizzle, `attn_chunk_q8_v3_kernel` (376, used when `attn_v3_on()`), the pre-75 build variant (602), and the
+  tensor-core split path (src/kernels/cuda/qsa_prompt_attn.cu:2240, opt-in via STRATA_QSA_SPLIT_ATTN). Each has its own score store
+  (263/275 default, 236 lane-cell, 441 q8 v3, 680/702 pre-75). Which one serves the 35B depends on env and KV format: not determined.
+
+**Cost per token per QSA layer (INFERRED from the geometry; Q4 KV at 0.5625 B per element; W = 2051 selected cells).**
+
+| Way to get the window | extra MAC | extra K bytes read | extra output |
+| --- | --- | --- | --- |
+| Current decode attention (reference) | 16.8 M (scores + PV) | KV 1.18 MB | none |
+| `attnw_kernel` as written: full softmax over the selection, per query head | 8.4 M (50% of the attention) | 4.7 MB (K re-read per query head: 8x the K-only traffic of the current kernel, 0.59 MB) | 40 floats (head-mean) |
+| Window scores only, given M_h and L_h per head | 0.16 M (0.29% of the layer's ~55 M weight MAC) | 11.5 KB standalone | none |
+| **Fused into `attn_chunk_body`**: window cells' raw scores stored while the chunk holds them | 0 beyond the scores already computed | 0 | 16 x 40 floats = 2.56 KB per token per layer, then a finalize pass (16 x 40 exps) |
+
+Layer weight work for scale (INFERRED): attention projections 27.3 M MAC, MoE 28.3 M MAC (top-8 plus shared, n_ff 512) per token.
+
+**Graph capture.** INFERRED: yes. The fused store is predicated on `steps[kStepPos]`, which is device memory (include/strata/kernels/qsa.hpp:157);
+the grid and M are fixed; the buffer is fixed-size and cleared with a fixed-size memset. The QSA layer is already captured with
+capacity-sized grids and device-side counts (src/core/layer.cpp:1376-1384, qsa.hpp:138-150). The standalone `attn_window_record`
+launches without a host sync, but its `check()` (kernels.cu:3056) is not verified for capture.
+
+**Buffers.** Raw window scores `[n_q][n_head][M]` fp32, 2.56 KB per token per QSA layer, written by the chunk blocks (each window
+position belongs to exactly one chunk, so the writes do not race). Initialise to -FLT_MAX so an absent position gives exp = 0.
+The finalize pass reads the chunks' `part_m` / `part_l` (layout at qsa_decode_attn.cu:995-1010) exactly as the merge does, so the
+merge kernels (v1 and v2) need no change. Output: w[m] = (1/n_head) sum_h exp(raw[h][m] - M_h) / L_h. This is the same arithmetic
+as `attnw_kernel`'s (kernels.cu:2983-3037), with the normalisers taken from the merge instead of recomputed.
+
+Recommendation: fused store plus a separate finalize kernel, first for one variant (the default `attn_chunk_kernel` path); the other
+variants fall back to `attn_window_record` or are refused while the switch is on.
+
+### 16.2 The live label and the ring buffer
+
+- READ: the learner's per-visit state is `LaLearn` (src/kernels/cuda/native_router.cu:3365-3450): `x [V][8][H]` (each visit's
+  input), `lab [V][8][NE]` (each visit's label), `pred`, `u`, the rank and score counters. Allocation: native_router.cu:3501-3560.
+- READ: the input is the layer's post-mix state, `mixed_ + tb*N` (src/core/verify.cpp:5612), saved to `s.x` at
+  native_router.cu:3722-3741. The label is this layer's router logits, `logits_ + tb*NE`, copied at verify.cpp:5793-5797
+  (`la_learn_label`, native_router.cu:3818-3834).
+- READ: targets are the visits 1, 2 and 4 layers ahead (native_router.cu:2886), inside the same window (`la_learn_set_pairs`,
+  verify.cpp:4291). **So the layer-ahead label is produced in the same window** (the window runs all layers); no ring is needed for it.
+- READ: the batch runs after the window on a side stream (`la_learn_post_launch`, native_router.cu:3986-4012); the next window waits
+  on its done event (`la_learn_pre_launch`, 3847-3877). The pipelined variant (`STRATA_LA_LEARN_NEXT=2`) keeps `kLaCopies = kLaIn + 1 = 4`
+  input copies (native_router.cu:2900-2901) and a 4-word host ring (2903). That is a ring of 3 windows, already built.
+- **For a label one window later** (the owner's "next window's experts"): the pipelined copies provide the delay. The buffer
+  holds the window's x, label and attention window until the next window's picks arrive.
+
+**Size.** INFERRED from the shapes:
+- per token per layer, learner: x 8,192 B + label 1,024 B = 9,216 B (fp32);
+- per token per QSA layer, attention window: 2,560 B raw (or 160 B head-mean);
+- one 8-token window, 40 visits: x + label 2.95 MB; four copies (pipelined) 11.8 MB; the attention windows add 205 KB per window
+  (10 QSA layers x 8 tokens x 2,560 B), 0.8 MB with four copies.
+
+**Reuse.** One more buffer `[V][8][n_head*M]` beside `x` in `LaLearn`, written next to `xsave` in `la_learn_forward_at`, copied with
+`la_learn_label`, and indexed by the same visit as `lab`. Nothing new in the scheduling: the existing copies, words and events carry it.
+
+### 16.3 The live update step
+
+- READ: the learner already holds a low-rank correction per (layer, dist) over the router input: slots 1-3 are ranks 4, 8, 16,
+  `B(Ax)`, with slot 0 the plain router (native_router.cu:2862-2868, `la_rank` at 2910). Per set: A (r x H), B (NE x r), AdamW moments
+  (LaLearn, 3371-3380).
+- READ: one batch per window runs the kernels in this order: rank, score, prep, grad, upd_b, upd_a, decide, reinit
+  (native_router.cu:2866-2869).
+- READ: training runs only when a set is due (`la_cadence::launch_needed`, native_router.cu:3944 and 4004); a frozen leader trains
+  every 4 windows, rising to 16 (include/strata/kernels/la_cadence.hpp:29-30 and `frozen_period`).
+- READ: the online tuner's rule is "a candidate must be faster by 3% (`min_gain` 0.03, include/strata/core/online_tuner.hpp:62) and pass a
+  one-sided 1% paired test"; it is applied to knob settings timed on decode windows (src/program/generate.cpp:12320-12323), not to
+  learner quality. The learner's own wait counters (`win_pending`, `win_waited`, `wait_ms_total`; native_router.cu:3423-3424, 3857)
+  are the speed guard on the serving path.
+
+**Costs (INFERRED from the shapes, Nsd = 3 x 40 = 120 sets).**
+- The AAR form (tools/predictor/aar_router.py, `count_params` at 44-55): M' = 61 with the DFT bins; dense G = E x (d + M') gives 555,776 new
+  parameters per attention layer (A 15,616, G 539,904, bias 256), plus a 524,288 router copy; ten layers 5.56 M. Section 15 in the
+  working tree (another agent's, uncommitted) describes a factored G of rank 32 with 91,808 trainable parameters per layer.
+- Rank-r slot over [x]: r(H + NE) params: 9,216 (r=4), 18,432 (r=8), 36,864 (r=16). All three slots: 64,512 per set; with AdamW m and v:
+  774 KB per set, 93 MB for 120 sets.
+- Attention slot over [w] only: r(M' + NE), 1.3 to 5 K params.
+- FLOP: a rank-r slot forward is 2r(H + NE) = 18.4 K (r=4) per token; forward plus backward about 3x. One training window of all
+  sets: about 372 MFLOP, 46 MFLOP per token, 0.8% of about 6 GFLOP per token of a 3B-active model. The batch runs on the side
+  stream, so it adds GPU work only in trained windows (the cadence above).
+- Where: the side stream, after the window's end event, never the stream the host waits on (native_router.cu:3371, 3986-4012).
+
+**Guard.** INFERRED: the existing wait counters and the cadence bound the cost. A slot whose cost exceeds its gain should park, as
+the design's section 11 rule says, and the on/off setting of any new slot is a single knob for the online tuner's 3% test.
+
+### 16.4 The held-out check without a separate pass
+
+- READ: the score is prequential. `la_b_score_k` is "the prequential score" (native_router.cu:3097-3099), and it runs in the batch before
+  the training kernels of the same window (order at 2866-2869). Each window's picks are scored by the weights trained on earlier windows.
+- READ: the decision (`la_decide_one`, native_router.cu:3218-3221): a candidate replaces the leader when it beats it by a Newcombe 90%
+  interval on at least 200 picks (`kLaMinPicks`, 2893); a (layer, dist) freezes after 2000 picks without a change (`kLaFreezePicks`,
+  2893); a reset happens when the plain router (slot 0) beats the leader over the recent 500 picks (`kLaRecPicks`, 2893; counters at 3305-3309).
+- READ: the rollback target is the empty adapter. `la_b_reinit_k` (native_router.cu:3337-3346) zeroes B and the moments and draws A
+  afresh. The correction is added to the router GEMV, so B = 0 gives the plain router (src/core/verify.cpp:4410-4411, "p0 (the router GEMV's
+  logits) + correction"). INFERRED: this is the rollback, and it is exact.
+- READ: the file. `la_save_inst` writes header `LAL1`, version, L, H, NE, K and the model fingerprint lo/hi (native_router.cu:4276-4300),
+  in a temporary file then a rename. It is written at request end (`la_learn_request_end`, verify.cpp:4371-4378; generate.cpp:20563,
+  20702) and loaded at start, from `predictor-<fingerprint hex>.bin` beside the profile directory (generate.cpp:15218-15220). A file
+  of another model is refused (native_router.cu:4350). The online tuner's file, `online-tune.txt`, is keyed the same way
+  (generate.cpp:12358-12375; include/strata/core/learned_identity.hpp:43-48).
+- Proposed: an attention slot in the same LAL1 structure (a new version), with the same score, decide and reinit kernels, saved
+  beside the same predictor file. No second check pass.
+- Limit: today the learner only drives loading (design section 3). Its score measures prefetch accuracy, not output quality. Quality
+  risk starts when committed picks use the adapter (design section 14, gate 4).
+
+### 16.5 Why recordings still help
+
+- **Warm start is not needed for safety.** An empty adapter is the plain router, so a live start cannot lose quality; it only delays
+  the gain (INFERRED from 16.4). The LAL1 file already gives a warm start across restarts.
+- **Measure before building.** The recordings give a fixed set on which the same rows are scored with and without the attention input
+  (the RTR2 ATTNW records and `read_attnw_records`, tools/predictor/aar_router.py:107-117). A live run has no counterfactual, and
+  sampled runs differ, so a with/without comparison needs replay (INFERRED).
+- **Regression tests.** Fixed inputs give bit-exact checks (the existing parity harnesses use synthetic data, for example
+  src/kernels/qsa_prompt_attn_parity.cpp).
+- **What would make them unnecessary:** (1) the decode window kernel agrees with the prefill recording on the same tokens (stage 1
+  gate); (2) live prequential recall with the attention slot beats the no-attention slot beyond the Wilson noise; (3) a replay
+  harness that reproduces a live window bit for bit, so regressions do not need the file.
+
+### 16.6 Staged plan
+
+Decision first: the offline with/without-attention recall (the run described as tonight's) decides whether stages 1 to 4 start.
+If the attention input does not raise recall on the recordings, none of them is built.
+
+| Stage | What | Exit gate | Existing mechanism repurposed |
+| --- | --- | --- | --- |
+| 1. Decode window, record only | store window raw scores in `attn_chunk_body` (default variant) behind `STRATA_ATTNW_DECODE=M`; finalize kernel after the merge; other variants fall back to `attn_window_record` or are refused | (a) decode w equals `attnw_reference.py` within 1e-4 on synthetic inputs; (b) decode w equals the prefill recording on the same prompt rows; (c) switch off: output bytes identical; (d) window overhead below 1% of window time, measured, else park | `attn_chunk_body` (qsa_decode_attn.cu:155), `attn_merge_kernel` (756), `launch_merge_batch` (1090); trace writer `router_trace_attnw` (src/core/expert_source.cpp:7432); `window_probs` (attnw_reference.py:40); `read_attnw_records` (aar_router.py:107) |
+| 2. Ring and join | add the `[V][8][n_head*M]` buffer to `LaLearn`, written with `xsave` and `lab`, copied with the pipelined copies for a next-window label | the buffer's rows equal the trace records bit for bit over the 20 prompts; with the switch off the LAL1 file is byte-identical | `LaLearn` (native_router.cu:3365), allocation (3501), `la_learn_forward_at` (3722), `la_learn_label` (3818), copies (2900) |
+| 3. Live update | an attention slot (rank r over [x, w]) in LAL1, trained by the existing batch; saved in the same predictor file; rollback to B = 0 | (a) on the recordings the held-out recall with attention beats the no-attention slot beyond the Newcombe noise; (b) live: the wait counters stay near zero and tok/s is unchanged on the discovery panel; (c) an empty adapter is bit-identical to the plain router | `la_b_score_k` (3099), `la_decide_one` (3218), `la_b_reinit_k` (3337), `la_save_inst` (4276), `la_learn_request_end` (verify.cpp:4371) |
+| 4. Donor columns | donor rows in the same adapter (the donor's mapped router rows, as in the chooser's donor design) | the donor value test of design section 14, gate 1, passes first | the donor row (`STRATA_QDH_ROW`) and section 14 gates |
+
+**Smallest first step:** stage 1, default variant only, recording only, no learner change. Its gates (a) to (c) need one GPU session and
+no model change.
+
+### 16.7 What could not be determined
+
+- Which kernel variant and KV format the 35B serving config uses (the dispatch depends on env and pools).
+- Whether the cell ids stay equal to logical positions under KV streaming (the window code assumes this; attnw_kernel's comment says
+  "ascending logical cells (= positions)", src/prefill/kernels.cu:2996). Not checked in the streaming path.
+- Whether the newest blocks are always selected past 2051 cells (I did not read `qsa_block_topk` in full).
+- Any timing: nothing was built or run.
+- The result of the offline run described as tonight's (with and without attention): not in the repository.
+- The AAR paper beyond the report summary in section 4a.
+
+**LEAKY, request-level split (superseded): trained results (15 Dec, test requests 5, 7, 20; recall@N, and miss@N the placement miss rate; from eval_W<w>_test.txt).**
+Single seed, 3 test requests: no confidence intervals were computed, so differences under about 0.02 are not established.
+
+| W | method | R@8 | R@16 | R@32 | R@64 | miss@8 | miss@16 | miss@32 | miss@64 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | attention window | 0.743 | 0.841 | 0.891 | 0.935 | 0.257 | 0.159 | 0.109 | 0.065 |
+| 1 | x only (no attention) | 0.725 | 0.847 | 0.888 | 0.927 | 0.275 | 0.153 | 0.112 | 0.073 |
+| 1 | own router (b) | 0.363 | 0.493 | 0.607 | 0.719 | 0.637 | 0.508 | 0.393 | 0.281 |
+| 4 | attention window | 0.333 | 0.600 | 0.822 | 0.915 | 0.587 | 0.338 | 0.148 | 0.068 |
+| 4 | x only (no attention) | 0.314 | 0.576 | 0.830 | 0.915 | 0.610 | 0.360 | 0.141 | 0.068 |
+| 4 | own router (b) | 0.229 | 0.342 | 0.460 | 0.596 | 0.708 | 0.595 | 0.487 | 0.365 |
+| 8 | attention window | 0.226 | 0.428 | 0.714 | 0.893 | 0.656 | 0.448 | 0.210 | 0.075 |
+| 8 | x only (no attention) | 0.215 | 0.408 | 0.703 | 0.897 | 0.680 | 0.471 | 0.219 | 0.072 |
+| 8 | own router (b) | 0.176 | 0.276 | 0.392 | 0.534 | 0.736 | 0.631 | 0.525 | 0.401 |
+| all | frequency (a) | 0.096-0.146 | 0.166-0.227 | 0.295-0.366 | 0.513-0.585 | 0.85 | 0.77 | 0.63 | 0.42 |
+| all | LRU, same N (reactive) | - | - | - | - | 0.74 (W1 0.735) | 0.52 | 0.34 | 0.18 |
+
+Reading. (1) Both learned choosers beat the router's own scores and the frequency baseline by a wide margin at every window and N,
+and the placement miss rate at N = 16 is about 0.34 (W=4) against 0.60 for the own router and 0.52 for the reactive LRU.
+(2) The attention window adds a small gain at small N only: +0.011 to +0.019 at R@8 and, for W=4 and W=8, +0.024 and +0.020 at
+R@16. At R@32 and R@64 the x-only model is level or better. On prompt rows of 20 requests the attention input is NOT what
+makes the chooser work: most of the gain comes from the learned gate and output bias on x. So the answer to "does the training
+need the attention recordings" is: not for this data; the x-only form is nearly as good. The recorder writes the attention window
+at PREFILL only (trace_reader.py: the ATTNW record follows the prefill record), so a live decode-time learner would need either a
+decode-time attention recording or the x-only form. The planted-rule test (synthetic, attention-defined targets) shows the model
+does use the window when the target needs it (R@16 0.21 vs 0.06 for x-only).
+(3) Early stop under the min-delta rule (1e-3) came at steps 13,000-19,000 (about 1 minute of CPU each).
+Adapters: /mnt/nvme/strata-data/qdh/router/train/ckpt/W<w>[_noattn]/adapter_W<w>[_noattn].{npz,json}.
+
+### 15.1 Leakage found and removed (16 Dec 2026): corrected results, leak-free split
+
+**Leakage found and removed.** The 20 requests of attnw_test are 5 TEXTS at 4 prefix lengths each (255/511/767/999 tokens): texts
+{1,2,3,4}, {5,6,7,8}, {9,10,11,12}, {13,14,15,16}, {17,18,19,20}. Verified from the token ids (prefix pairs listed by
+/tmp/prefix_check.py): every request is a prefix of the longest one of its text. The request-level split of §15 (train 14, val
+3, test 3) therefore had the SAME text on both sides: val 3 and test 5, 7, 20 share their text with train requests. The
+learned gate and bias, the frequency baseline and the recall of the tables above were measured on texts the model had seen.
+Those tables are kept, labelled "LEAKY, request-level split (superseded)". Prefixes of one text are NOT exact copies: their rows
+differ by numerical noise (the same tokens, a different prefill chunking: 78% of rows have identical top-8, 99% set overlap),
+so they are near-duplicates. They are now kept on one side of every split.
+
+**Corrected protocol.**
+- d5 (attnw_test): 5 texts = the 5 folds (leave-one-text-out). Setting cv5: fold k tests on text k, validates on text k+1,
+  trains on the other 3 texts. Setting mix adds attn1 (below).
+- attn1 (pairs_attn.rtr2, 35B, H 2048, M 40): 240 requests, and every request is a DIFFERENT text (union-find over the prefix
+  relation: no two prefix-related; unrelated requests share only a 17-token template, median). 130 texts were kept (seeded):
+  100 for training, 30 for test; a1 texts are never in training. Shards 950 MB (budget 1 GB), in the same folder, manifest2.json.
+- Setting mix, fold k: test = text k of d5 AND the 30 a1 test texts; validation = text k+1 of d5; train = the 3 other d5 texts
+  and the 100 a1 train texts.
+- 5 folds x 3 seeds (0, 1, 2: init and batch order) x windows 1, 4, 8 x two settings = 90 configurations; each trains the attention
+  model and the x-only model on the same data and seed (sweep.py, run_sweep.sh). Early stop on the validation text (min delta
+  1e-3, patience 12 evaluations; at most 20,000 steps). Aggregation: aggregate.py (mean +- sample std over the 15 fold-seed pairs;
+  paired attention minus x-only on the same pairs). Results: results.jsonl and table.txt in /mnt/nvme/strata-data/qdh/router/train/sweep/.
+
+**Corrected recall@N on UNSEEN texts (mean +- std over 15 pairs; R@16 unless said).**
+
+| setting, test part | W | attn | x-only | own router (b) | freq (a) | LRU miss@16 vs attn miss@16 |
+|---|---|---|---|---|---|---|
+| cv5, d5 held-out text | 1 | 0.358+-0.113 | 0.360+-0.120 | 0.550+-0.068 | 0.157+-0.107 | LRU 0.465 / attn 0.642 / own 0.450 |
+| cv5, d5 held-out text | 4 | 0.242+-0.101 | 0.237+-0.098 | 0.388+-0.053 | 0.132+-0.085 | LRU 0.465 / attn 0.724 / own 0.535 |
+| cv5, d5 held-out text | 8 | 0.198+-0.077 | 0.196+-0.077 | 0.312+-0.044 | 0.118+-0.072 | LRU 0.465 / attn 0.756 / own 0.571 |
+| mix, d5 held-out text | 1 | 0.392+-0.079 | 0.388+-0.082 | 0.550+-0.068 | 0.120+-0.052 | LRU 0.465 / attn 0.608 / own 0.450 |
+| mix, d5 held-out text | 4 | 0.284+-0.058 | 0.281+-0.059 | 0.388+-0.053 | 0.104+-0.040 | LRU 0.465 / attn 0.668 / own 0.535 |
+| mix, d5 held-out text | 8 | 0.228+-0.051 | 0.227+-0.052 | 0.312+-0.044 | 0.096+-0.033 | LRU 0.465 / attn 0.705 / own 0.571 |
+| mix, a1 unseen texts (30) | 1 | 0.762+-0.086 | 0.760+-0.086 | 0.507 | 0.451 | LRU 0.503 / attn 0.238 / own 0.493 |
+| mix, a1 unseen texts (30) | 4 | 0.507+-0.067 | 0.500+-0.065 | 0.360 | 0.358 | LRU 0.503 / attn 0.404 / own 0.561 |
+| mix, a1 unseen texts (30) | 8 | 0.395+-0.044 | 0.387+-0.040 | 0.290 | 0.301 | LRU 0.504 / attn 0.450 / own 0.598 |
+
+(The LRU and placement columns are the miss rates at N = 16; the a1 own and freq values have no spread across pairs, since their
+scores do not depend on the fold.) Full tables for every N and every method: table.txt.
+
+**Paired attention minus x-only (same folds and seeds), R@16:**
+- cv5 d5: W=1 -0.002+-0.009 (7/15 positive), W=4 +0.005+-0.011 (14/15), W=8 +0.002+-0.001 (15/15).
+- mix d5: W=1 +0.004+-0.004 (14/15), W=4 +0.003+-0.002 (15/15), W=8 +0.001+-0.002 (12/15).
+- mix a1 unseen texts: W=1 +0.002+-0.002 (14/15), W=4 +0.008+-0.003 (15/15), W=8 +0.008+-0.005 (15/15).
+So the attention window adds a SMALL but consistent gain of about +0.001 to +0.008 at R@16 (larger at R@8 on a1: +0.011 at W=1). The earlier
+"+0.01 to +0.02" was one seed on the leaky split; with the spread across folds it is at the level of a few thousandths.
+
+**Does the learned chooser beat the model's own router and the frequency baseline on unseen texts?**
+- Frequency: yes, everywhere (all windows, all N, both parts).
+- The model's own router (its scores on token t): NOT on held-out d5 texts (cv5 and mix: at W=1 R@16 0.36-0.39 vs 0.55, at N=64 about equal;
+  the gap is -0.08 to -0.19 at R@16 across settings and windows). It beats the own router ONLY on the 30 unseen attn1 texts, when 100 attn1 texts are in training
+  (+0.26 at W=1, +0.15 at W=4, +0.11 at W=8). So the learned chooser generalises across texts with a broad training set and does not
+  generalise from 3 texts (d5). The own-router comparison is therefore decided by the number of training texts, not by the method alone.
+- Placement: on the a1 unseen texts the learned chooser's miss rate at N=16 (W=4: 0.404) is lower than the own router's (0.561) and the
+  LRU's (0.503, which is reactive); on the d5 held-out text it is higher than LRU at every W (LRU 0.465 at N=16).
+
+**Reading.** The gain over the frequency baseline is real and holds on unseen texts. The gain over the model's own router on unseen texts
+exists only with more training texts (a1 mix), and it is not there with the 3 d5 texts. The attention window adds a small consistent
+amount (about 0.001-0.008 R@16). The answer to "does the training need the attention recordings": no, not for most of the gain; with a
+broad set of training texts the attention input adds a small measurable margin, and with 3 texts it adds nothing measurable. The recorder
+writes attention at prefill only, so a live decode-time learner would need the x-only form or a decode-time attention recording.
+
+**Limits.** 5 d5 texts and 240 a1 texts, one model, rows from prompts of 121-218 (a1) and 255-999 (d5) tokens; the d5 texts are long and
+similar, the a1 texts short. The a1 test texts are 30; the paired spreads are over 15 fold-seed pairs (the 5 folds of the d5 texts are not
+independent of the a1 split, which is fixed). The old tables (leaky) are kept above for the record only.

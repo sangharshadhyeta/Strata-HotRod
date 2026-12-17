@@ -1,5 +1,114 @@
 # The living model: a system that slowly rewrites its router and experts
 
+**Revision 16 Dec 2026 (owner's direction; section 0 is the current plan).** The 35B gets additional experts and layers of its own,
+trained with the base frozen, called only when needed, chosen by a trained router that also reads attention. It replaces the donor
+plan (Qwen3.8 experts mapped into Qwen4) as the next work. Where sections 1-8 disagree with section 0, section 0 holds.
+
+## 0. The plan (16 Dec 2026)
+
+### 0.1 What is built
+
+- **Base:** Qwen4-35B-A3B (GSQ-RCO), frozen. No weight of the model file changes.
+- **New experts:** a few per layer, the host's own expert shape, initialised from host experts, trained on the host's own hidden state.
+  They sit **beside** the router's top-8 with their own weight, not inside it, so with the switch off the output is byte-identical.
+- **Extra layers:** extra loop passes over a layer range with a trained adapter, taken only on demand.
+- **Router:** the model's own router unchanged, plus a small trained part that decides (a) whether this window needs more, (b) which new
+  experts, (c) whether to take an extra pass. Inputs: the hidden state and the attention-mixed state. Each use carries a cost.
+- **Teacher (16 Dec, owner: the DistillKit way):** Qwen3.8 on HotRod, offline. It answers a broad general prompt mix (no verified-answer
+  requirement); the new experts learn its top-k probabilities (that the two tokenizers match is to be checked).
+- **Tiers:** common base experts on the card, the rest in RAM/SSD as today; new experts live in RAM or on the SSD.
+
+### 0.2 Why the donor plan stopped
+
+Qwen3.8 experts need a map into and out of Qwen4's state; return-map R² was 0.58 at layer 0 and 0.10 at layer 39. At layer 39 the donor
+raised the loss; on five hard questions the fixed row solved nothing more; the pool arm was stopped. Experts trained on the host's own
+state need no map. **Nothing yet shows that new experts help**; step 1 below is that test.
+
+### 0.3 Every HotRod feature and its job here
+
+State: **as is** = used unchanged; **extend** = small addition; **port** = exists, not ready for this model; **new** = not built.
+
+| Feature | Job in this plan | State |
+| --- | --- | --- |
+| VRAM expert cache, adaptive swaps | keeps the common base experts on the card; a new expert earns a slot only by use | as is |
+| RAM tier, page cache, SSD reads | home of the new experts; same tiers, no second cache | extend (the donor pool's own `DonorTier` is dropped for the engine's expert source) |
+| CPU expert pool | computes new experts that are not on the card, no VRAM for them | extend |
+| Read-ahead and I/O threads, O_DIRECT | reads the new experts the router asked for before the layer needs them | as is |
+| Look-ahead learner and predictor file | also predicts which new experts the next layers will call | extend |
+| Live learner (`LaLearn`: rank 4/8/16, held-out score, 90% decision, rollback) | the live update of the router's trained part | extend |
+| Window chooser (branch router-train) | picks experts for the next window; beat LRU on unseen text (prompt rows only) | extend, add the engine path |
+| Attention-window recorder, decode-attention kernel | the attention input, recorded for training and then live | recorder as is; decode kernel written, not built |
+| Router trace and score recording | training data from real traffic, switch off costs nothing | as is |
+| Router jump term | correct training signal when a small change flips a pick | as is (offline) |
+| Loop pass choice (`STRATA_LOOP_SKIP` / `STRATA_LOOP_MORE`: per-window confidence from the drafter, learned thresholds, shadow windows as the check) and `--loop-auto` | the router's ready-made decision for whether a window takes the second pass, stops after one, or takes more; also on the prompt read | extend (written for own mode; `OWN_MODE_LEARNER.md` 9.12 says unbuilt but later text mentions fixes on 12 Dec: its real state is to be checked) |
+| Demand gate (entropy) | first "needs more" signal; replaced if the trained one is better | as is (built; speed and usefulness not measured) |
+| Outcome-reward trainer | tunes thresholds and costs from right/wrong answers and length | extend (not yet run) |
+| QDH row hook (additive expert beside top-8) | the attach point of the new experts, without maps | extend |
+| Loop passes, loop adapter, pass-2 planner | the "extra layers", on demand; new experts live in pass 2 | by code, runs on Qwen4 only in own mode (no trained file; branch q4-loop); not yet run on a GPU |
+| Stand-ins and their learners | unchanged for base experts (ranks 3-7, weight under 0.099). New experts are never stood in for | as is |
+| Mask | applies to base experts only; new experts are excluded, or their rare use would mask them | extend |
+| Re-check (fragile, stop) | offline: marks tokens and answers where the model was unsure, as training samples; stays off in serving | as is |
+| MTP drafter | unchanged; drafts are verified by the model with the new experts applied, so output stays right and acceptance may fall | extend (verify path) |
+| Layer-major prompt reading | new-expert reads batched once per layer | extend |
+| K/V streaming, 262K context, fused top-8 router, mode by fit | unchanged; the new columns are computed beside the fused kernel | as is |
+| Prompt cache | the saved conversation key includes the new experts' version | extend |
+| Calibration and tuners | learn the gate and costs on this PC by default | extend |
+| IQ pack and converter | puts trained new experts into the format the kernels read | new |
+| Monitor and About pages | switch, new-expert picks, gate state, extra passes | extend |
+| Vision | unchanged | as is |
+| Low-rank copies, route prior, HC and GR kernel switches | unchanged, outside this plan | as is |
+| Donor pool, donor maps, donor stand-in test | stopped; code stays on its branches | - |
+
+Missing altogether: **training of expert weights**. The last layer's gradient can be computed from recordings; anything deeper needs a
+backward pass through the model's layers, which does not exist here, and may not fit 12 GB.
+
+### 0.4 Order of work (each step gates the next)
+
+| Step | Work | Passes if | Engine change | GPU/8095 |
+| --- | --- | --- | --- | --- |
+| 1 | Train a few new experts at layer 39 offline, from recordings plus the teacher's top-k probabilities | loss on text never trained on beats the plain 35B and a same-size adapter control | none | recording only |
+| 2 | Train the router to call them sparingly (cost per use; with and without attention input) | same gain with few calls | none | none |
+| 3 | Load them through the row hook and the real tiers | switch off byte-identical; right answers rise on a panel, read by hand | yes | yes |
+| 4 | Deeper layers: build the backward pass, train at several depths | gain over step 3 | training side | yes |
+| 5 | Extra loop passes on demand (run own mode on Qwen4 first) | gain on hard questions; easy ones keep their speed | yes | yes |
+| 6 | Live learning of the router's part, with held-out check and rollback | better than the frozen step-3 router on later traffic | yes | yes |
+
+**Pass condition throughout:** right answers, read by hand. Speed is reported as a distribution, not capped; an easy question should
+take no new expert and no extra pass.
+
+**If step 1 shows nothing:** it does not rule out deeper layers, only the cheap version; decide then whether to pay for step 4.
+
+### 0.5 Open, for the owner
+
+- Nothing on the data: general prompts, distilled from the teacher.
+
+### 0.6 Own distillation: match the larger model's hidden state, no regression (owner, 16 Dec; under test)
+
+- **Target:** the teacher's (Qwen3.8) hidden state, not judged answers. **Coordinate:** the 35B's own state space; the 35B is unchanged.
+- **Bridge, from weights and states only:** the two models share the vocabulary. Read each state through its own output head; the
+  difference of the two token distributions, pulled back through the 35B's head and final norm, is the direction in the 35B's space.
+- **Write, not fit:** a new expert stores (35B state -> direction) entries directly; no solve, no gradient steps, no stored answers.
+- **Limits:** only what shows as a token preference crosses over (most at the last layer, less earlier); the teacher must read the same
+  text (idle time); direct writing may memorise and not generalise.
+- **Test (CPU, being built):** plain student and teacher, the direction applied directly (upper bound), the written memory, controls,
+  ridge regression as a reference only; held out by text.
+
+**Result (17 Dec; 5 texts, 998 rows each, leave-one-text-out; branch expert-train, `match.py`, result in
+`/mnt/nvme/strata-data/qdh/expert-train/qfn_lastlayer/match/`):**
+- The direction itself works: applied token by token with the teacher present, KL to the teacher falls 20-40% on all five texts and
+  next-token loss falls on all five (agent 3.63 -> 3.07, english 1.71 -> 1.53).
+- Written memory across texts: no change (about 0.001), the same as shuffled, mean-direction and ridge controls.
+- Not a fault in the read: a stored state returns its own direction exactly. A similar state's direction is nearly unrelated
+  (cosine 0.09), so nothing recurs to be remembered.
+- Within one text (first 700 rows stored, rest read; setting picked on the read rows): only the agent text gained (KL 3.71 -> 3.39),
+  english and code did not.
+
+The DistillKit-style capture (branch expert-train) is prepared, not run, and held.
+
+Related router detail: `DESIGN-router.md` sections 14-16 (branch router-train); 14.1-14.3 (branch router-rec).
+
+---
+
 **Revision 14 Dec 2026.** What changed: sections 3.2 and 3.3 now describe the router of [DESIGN-router.md](DESIGN-router.md) - one
 trained router across all layers that reads what each layer's mixing step brought in, says what to load ahead, commits the
 selection and may point to donor experts, with the model's weights frozen and the router starting as an exact copy of the model's
