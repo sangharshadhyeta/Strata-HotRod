@@ -5,9 +5,15 @@
   const STORE = "strata.browser-mcp.servers.v1";
   const LIMIT = 6000, MAX_RESPONSE = 1024 * 1024, MAX_TOOLS = 16;
   const abortError = () => new DOMException("Aborted", "AbortError");
+  // https only, because a tool call carries the conversation: plain http would send it in clear text on the network.
+  // http is kept for a server on this PC (localhost, 127.0.0.1, [::1]), which never leaves the machine.
+  const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/;
   function urlOf(value) {
-    const u = new URL(value);
-    if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.hash) throw new Error("Use an HTTP(S) URL without credentials or a fragment.");
+    let u;
+    try { u = new URL(String(value).trim()); } catch (_) { throw new Error("Enter a full URL that starts with https://"); }
+    if (u.username || u.password || u.hash) throw new Error("Use a URL without a username, password or # fragment.");
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && LOCAL_HOST.test(u.hostname)))
+      throw new Error("Use an https:// URL. Plain http would send your conversation unencrypted over the network; http:// is only accepted for localhost, 127.0.0.1 and [::1] (this PC).");
     return u.href;
   }
   function scopedSignal(parent, ms = 30000) {
