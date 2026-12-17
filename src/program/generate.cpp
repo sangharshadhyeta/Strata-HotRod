@@ -14232,6 +14232,21 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+#if defined(STRATA_HAVE_DFLASH2)
+        // DFlash2's two opt-in depth switches (both off by default: the window is then the request's --spec-min-p gate, as before).
+        // STRATA_DF2_MINP=p (0..1): the probability gate of a DFlash2 window, in place of --spec-min-p.  The gate was set for the MTP's
+        //   probabilities; on the DFlash2 selector's 1/z it ends 19% of rounds before their first draft and offers 3.2 of 7 drafts a
+        //   round (serve logs, 17 Dec).  0 = no gate for DFlash2 (the window runs its whole length).
+        // STRATA_DF2_ADAPT=1: the window's depth per round from the measured per-position acceptance and round time
+        //   (Dflash2DepthModel, the engine's DraftPolicy cost model).  The verifier still keeps the exact-match prefix, so the output is unchanged.
+        static const double df2_minp_env = [] {
+            const char* e = std::getenv("STRATA_DF2_MINP");
+            return e != nullptr && e[0] != '\0' ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+        }();
+        static const bool df2_adapt_on = [] { const char* e = std::getenv("STRATA_DF2_ADAPT"); return e != nullptr && e[0] == '1'; }();
+        strata::spec::DraftPolicy df2_cost(S_mtp);   // round ms by window size (observed on the DFlash2 rounds; the MTP is not drafting)
+        strata::core::Dflash2DepthModel df2_depth;
+#endif
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
@@ -19380,15 +19395,26 @@ int main(int argc, char** argv) {
             };
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (use_mtp && req_spec_min_p > 0.0) {
+#if defined(STRATA_HAVE_DFLASH2)
+                // the probability gate: the request's --spec-min-p, or STRATA_DF2_MINP for a DFlash2 round (see above)
+                const double gate_minp = use_df2 && df2_minp_env >= 0.0 ? df2_minp_env : req_spec_min_p;
+#else
+                const double gate_minp = req_spec_min_p;
+#endif
+                if (use_mtp && gate_minp > 0.0) {
                     T = 1;
-                    while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                    while (T < S_mtp && dprob[(size_t) T - 1] >= (float) gate_minp) ++T;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && o.draft_conf > 0.0) {   // --draft-conf (as the CLI loop): the window ends where the chance that every draft so far holds falls below P
                     T = 1;
                     double chain = 1.0;
                     while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                }
+                if (use_df2 && df2_adapt_on && !first_window && !rb_fresh) {   // STRATA_DF2_ADAPT=1: the depth that the measured acceptance and round time pick
+                    double cost[strata::core::Dflash2DepthModel::kPos + 2] = {};
+                    for (int t = 1; t <= S_mtp && t <= strata::core::Dflash2DepthModel::kPos + 1; ++t) cost[t] = df2_cost.cost_ms(t);
+                    T = std::min(T, df2_depth.pick(S_mtp, cost));
                 }
 #endif
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -19822,6 +19848,14 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+#if defined(STRATA_HAVE_DFLASH2)
+                    // STRATA_DF2_ADAPT's inputs: this DFlash2 round's time (verify + commit + draft) by its window size, and its drafts by position
+                    // (a suffix window is not a DFlash2 round)
+                    if (use_df2 && !merged && !from_sfx) {
+                        df2_cost.observe(false, T, a, 0, msd(tw0, tw3));
+                        if (T > 1) df2_depth.observe(T - 1, a);
+                    }
+#endif
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
