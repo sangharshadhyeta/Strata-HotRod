@@ -1,9 +1,10 @@
 # LoRA adapters on the Qwen engine: state and design
 
-Issue: sangharshadhyeta/Strata-HotRod #12, "Lora support ?". Status: the loaders and the validation are built and
-tested on the CPU; the run-time apply for a user adapter is not built, so `--lora` refuses after validation. Nothing
-here was run on a GPU. Numbers are either *computed* from the model's tensor shapes (the sum is shown) or *measured*
-(none yet for user adapters).
+Issue: sangharshadhyeta/Strata-HotRod #12, "Lora support ?". Status: the loaders, the validation and the run-time apply
+are built. The loaders and the float reference are CPU-tested. The apply is compiled (CUDA build) and has a GPU parity
+test written (`tests/cuda/proj_lora_parity_test.cu`) that has not been run yet. No run with a real adapter has been
+made, and nothing is measured for user adapters. Numbers are either *computed* from the model's tensor shapes (the sum
+is shown) or *measured* (none yet).
 
 ## 1. What is in the tree
 
@@ -11,11 +12,13 @@ here was run on a GPU. Numbers are either *computed* from the model's tensor sha
 |---|---|---|
 | Looped-adapter LoRA (run-time apply) | `src/kernels/cuda/loop_adapter.cu`, hooks in `src/core/verify.cpp`, `src/prefill/prefill.cpp`, `src/kernels/cuda/shared_expert.cu` | built; used by `--loop-adapter` |
 | Safetensors reader (host, no CUDA) | `include/strata/artifact/safetensors.hpp` | moved out of `loop_adapter.cu`; the code is unchanged apart from the error prefix and the fp16 wrapper |
-| User-adapter loader: GGUF LoRA and PEFT folder | `include/strata/artifact/lora_adapter.hpp` | built, CPU-tested, not applied |
+| User-adapter loader: GGUF LoRA and PEFT folder | `include/strata/artifact/lora_adapter.hpp` | built, CPU-tested |
+| Run-time apply of user adapters (CUDA) | `include/strata/kernels/proj_lora.hpp`, `src/kernels/cuda/proj_lora.cu` | built; registry keyed by (layer, target), no pass; GPU parity test written, not run |
+| Shared apply kernels | `lora_apply_f32` / `lora_apply_f16` in `src/kernels/cuda/loop_adapter.cu` | the loop's `loop_lora_add` now calls them (same launches, same order) |
 | Float reference of the low-rank apply | `add_lora_reference` in `lora_adapter.hpp` | the reference the engine's kernels must match |
-| `--lora PATH[:SCALE]`, `--lora-scale F` | `src/program/generate.cpp` | validate, then refuse |
+| `--lora PATH[:SCALE]`, `--lora-scale F` | `src/program/generate.cpp` | validate, load, apply |
 | Server config key `"lora"` | `serve/runconfig.py` (`lora_args`), `serve/server.py` (`engine_args`) | mirrored to repeated `--lora` flags |
-| Adapter digest | `adapter_digest` in `lora_adapter.hpp`; `session_model_fingerprint(..., adapter_digest)` in `src/core/conversation_file.cpp`; `learned_identity_set` and `learned_key_line` in `include/strata/core/learned_identity.hpp` | built; the engine does not pass it yet |
+| Adapter digest | `adapter_digest` in `lora_adapter.hpp`; `session_model_fingerprint(..., adapter_digest)` in `src/core/conversation_file.cpp`; `learned_identity_set` and `learned_key_line` in `include/strata/core/learned_identity.hpp` | built; passed by `generate.cpp` at both places that compute the model identity |
 | Synthetic fixtures | `tools/make_lora_fixture.py`, `tools/test_make_lora_fixture.py` | stdlib Python |
 
 The loop adapter is the trained loop checkpoint of the looped model (its own `.safetensors` file with a sidecar
@@ -93,8 +96,12 @@ Each is one line, printed with the prefix `strata generate: --lora <file> refuse
 - Server config: `"lora": [{"path": "...", "scale": 1.0}, ...]`. Each entry becomes `--lora PATH:SCALE`. A malformed
   entry (not an object, no path, a bad scale, an unknown key) is refused by name when the arguments are built. The key
   is not on the Settings page; it is edited in the run config file.
-- Today, any `--lora` validates each adapter and then refuses with `the run-time apply is not wired yet`, exiting with
-  status 2 before any model is loaded.
+- Refused at start (status 2): `--lora` on a HIP, SYCL or Metal build (the apply is CUDA-only), `--lora` with
+  `--layer-split` (one GPU only), `--lora` without `--native` or `--model` (the geometry is needed), and any adapter that
+  fails validation (section 3).
+- With adapters, each is loaded onto the device once, after the model's geometry is known and before the first decode.
+  It prints one line: `strata generate: --lora <path>: rank R, scale S, N projections, M MiB on the device`. The host
+  copies are released after the upload.
 
 ## 5. The digest
 
@@ -106,24 +113,65 @@ adapter.
   adapters keeps every existing fingerprint.
 - `learned_key_line` appends ` adapter <digest>` only when an adapter is set, so learned state trained with an adapter
   is not loaded without it. Without an adapter the line is unchanged.
-- The engine does not pass the digest yet; that wiring belongs to the step that applies the adapter.
+- `generate.cpp` computes the digest from the adapters' files and their effective scale (spec scale times `--lora-scale`),
+  and passes it to `session_model_fingerprint` and `learned_identity_set` at both places that compute the model identity
+  (the early identity for the learned files, and the session identity for saved prompt state). A run without adapters
+  passes an empty digest, so its keys are unchanged.
 
-## 6. Where the run-time apply goes (not built)
+## 6. The run-time apply (built, step 2)
 
-Each adapted projection needs `y += scale * B (A x)` on the same stream as its base product, with the adapter's
-buffers fixed when the CUDA graph is captured. The loop adapter already does this for its own targets
-(`loop_lora_add`, keyed by pass, layer and target). A user adapter needs a `(layer, target)` table beside it, and the
-loop lookup stays as it is. The hook sites are the ones the loop adapter uses:
+Each adapted projection gets `y += scale * B (A x)` on the same stream as its base product, after the base product and
+before anything reads the result. The device buffers are allocated and uploaded once, in `proj_lora_load`, before the
+first decode, so their addresses are fixed when a CUDA graph is captured.
 
-- `src/core/verify.cpp`: the decode and speculative-window projections (GDN qkv, z, out; QSA q, k, v, o; the shared
-  expert).
-- `src/prefill/prefill.cpp`: the same projections for prompts.
-- `src/kernels/cuda/shared_expert.cu`: the shared expert's three projections.
-- Not hooked: the MTP drafter (`src/core/mtp.cpp`). The verifier applies the adapter, so emitted tokens come from the
-  adapted model; the drafter's acceptance with an adapter is unmeasured.
+- **Registry** (`proj_lora.cu`): a table keyed by (layer, `LoopTarget`), with no pass index. Each entry holds the device
+  `a` ([rank, in]) and `b_eff` ([out, rank]) with the scale folded into B on upload. Several adapters on one
+  (layer, target) are applied in load order, one after the other, additively. The loop adapter's lookup
+  (`LoopAdapter::lora`, by pass, layer and target) is not changed, and the two are additive on the same projection.
+- **Apply**: the same kernels as the loop adapter (`lora_proj_a_f32/f16_kernel`, `lora_proj_b_add_kernel`, and the cuBLAS
+  path for `n_tok >= 8`), through `lora_apply_f32` and `lora_apply_f16` in `loop_adapter.cu`. `loop_lora_add` and
+  `loop_lora_add_f16` call the same functions with the same arguments, so the loop's launches are unchanged.
+- **Scratch**: three slots, one per stream class (`kProjLoraSlotMain` for verify and prefill, `kProjLoraSlotShared` for
+  the shared expert's side stream, `kProjLoraSlotSide` for the QSA queries on a side branch). Two streams that run at the
+  same time never share a buffer. Sizes: rank up to 64 times 256 rows, and an FP16 staging buffer of 256 rows times the
+  widest input.
+- **Empty registry**: every entry point returns before any launch when no pair is loaded (`proj_lora_active()`), and the
+  call sites are unchanged for it except for the extra argument of the `has_*` checks, which are false.
 
-The learned tables (stand-ins, look-ahead, profiles) were trained on base activations. With an adapter they should be
-keyed by the digest (section 5) or not trained. That choice belongs to the apply step.
+Hook sites (all `proj_lora_add` or `proj_lora_add_f16`, next to the loop's call):
+
+- `src/core/verify.cpp`: the GDN block (`has_gdn_l`, `has_ab_l`, 4907-4910): qkv 4951, a and b 4985-4986, z 4998, out
+  5053; the QSA block (`has_qsa_l`, 5064): q in `q_chain` 5202 (slot Side when the chain runs on the side branch), k and v
+  5264-5266, o 5467. The shared-expert call passes `loop_on ? pass : -1, l` (the layer on every run), at 6000. The
+  `has_*` checks include the user pairs, so the unfused order (no side branch and no fused gate) holds for a user-adapted
+  layer. The GDN a/b scratch (`ab_alpha_`, `ab_beta_`, 3870-3886) is taken when a user pair is on a or b, with or without
+  the loop (the arena count and the carve take the same sizes).
+- `src/prefill/prefill.cpp`: `lora_on` (4096, next to `loop_on`, which is unchanged). The sites: GDN qkv, z, a, b (4611-4620)
+  and out (the f16 form, 4631); QSA k, v, q (4651-4658) and o (the f16 form, 4923); shared gate, up (5121-5124) and down
+  (the f16 form, 5128).
+- `src/kernels/cuda/shared_expert.cu` (251-269): gate and up after their projections, and down after the down projection; the
+  fused SwiGLU-quantize path is not used when a down pair is on (the down pair reads the FP32 SwiGLU output).
+
+Not hooked:
+
+- The router (`mlp.gate`, `LoopTarget::kMoeGate`): refused at load (section 3).
+- The MTP drafter (`src/core/mtp.cpp`): it runs the base projections. The verifier applies the adapter, so the emitted
+  tokens are the adapted model's, but the drafter's guesses come from the base model and acceptance is expected to fall.
+  Not measured yet; the measurement is the MTP acceptance count with and without the adapter.
+
+Other interactions:
+
+- Loop adapter: a user pair on a looped layer applies on every visit of that layer, on each pass (a user pair has no pass
+  index). The loop's own pair for that pass is applied first.
+- Learned state: the stand-ins, the look-ahead and the profiles were trained on base activations. An adapter changes the
+  residual stream, so they are not right for the adapted model. In this step they are not disabled, but their files are
+  keyed by the adapter digest (section 5): a file made without the adapter is not loaded with it, and the reverse. Whether
+  the learners should stay on with an adapter is a question for the measurement (section 9).
+- Multi-GPU: refused (`--layer-split`). The adapter is on the one device.
+- No hot swap: the adapter set is fixed at start. A scale change needs a restart.
+
+Not verified yet: the parity test on a GPU, the byte-identity of a run without adapters on a GPU, the acceptance with an
+adapter, and the quality of an adapted run.
 
 ## 7. Costs
 
@@ -154,8 +202,13 @@ Host memory: a PEFT adapter is read whole and converted to float, so a 512 MiB f
 - `tools/test_make_lora_fixture.py`: the synthetic PEFT folders and GGUF files have the expected key names, shapes,
   alpha and refusal cases, and the same seed gives the same bytes.
 
-Not yet: a GPU parity test of the apply against the reference, an end-to-end run with an adapter, the MTP acceptance
-measurement, and any quality check.
+- `tests/cuda/proj_lora_parity_test.cu` (GPU; in the CUDA build, exit 77 without a device; not run yet): the base-name
+  map and the refusals on the host; one projection with f32 input at n_tok 1 and above the cuBLAS threshold, the same
+  with FP16 input, against `add_lora_reference`; a (layer, target) with no pair is byte-identical; the empty registry is
+  byte-identical for both entry points.
+
+Not yet: running the GPU parity test, the byte-identity of a run without adapters, an end-to-end run with an adapter, the
+MTP acceptance measurement, and any quality check.
 
 ## 9. Open questions
 

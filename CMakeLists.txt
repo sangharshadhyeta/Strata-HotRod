@@ -481,6 +481,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/loop_adapter.cu
+                          src/kernels/cuda/proj_lora.cu
                           src/kernels/cuda/loop_own_row.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -673,6 +674,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(subfit_apply_test PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME subfit_apply_test COMMAND subfit_apply_test)
     set_tests_properties(subfit_apply_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # --lora: the user-adapter apply (proj_lora.hpp) against the float reference, f32 and f16 input, n_tok 1 and above the cuBLAS
+    # threshold, the empty-registry byte identity (exit 77 without a device; compiled here, run on a GPU by the coordinator)
+    add_executable(proj_lora_parity_test tests/cuda/proj_lora_parity_test.cu)
+    target_include_directories(proj_lora_parity_test PRIVATE include)
+    target_link_libraries(proj_lora_parity_test PRIVATE strata_kernels strata_artifact CUDA::cudart)
+    add_test(NAME proj_lora_parity_test COMMAND proj_lora_parity_test)
+    set_tests_properties(proj_lora_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/exchange_storage_test.cpp")
     add_executable(exchange_storage_test tests/core/exchange_storage_test.cpp)

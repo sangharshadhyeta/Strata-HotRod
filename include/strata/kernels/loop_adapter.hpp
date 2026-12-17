@@ -16,6 +16,9 @@
 
 namespace strata::kernels {
 
+/// The FP32 rows the LoRA apply takes per chunk (loop_adapter.cu's kChunkTok; the user adapters size their scratch by it).
+inline constexpr int kLoraChunkTok = 256;
+
 enum class LoopTarget : int {
     kGdnQkv = 0,
     kGdnZ = 1,
@@ -251,6 +254,14 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
                        LoopTarget target, int n_tok, void* stream);
+
+/// The apply of one pair (shared with the user adapters, proj_lora.hpp): y += (x A^T) B_eff^T for n_tok rows on `stream`
+/// (a cudaStream_t).  `tmp` is [kChunkTok, rank] floats; `blas` is a cublasHandle_t or null (then the custom kernels run).
+/// The f16 form also takes `f16_tmp` ([kChunkTok, f16_max_in] floats, null: no cuBLAS path).  Both are CUDA-only.
+void lora_apply_f32(const LoopLoraPair& lp, const float* x, int x_ld, float* y, int y_ld, int n_tok, void* stream,
+                    float* tmp, void* blas);
+void lora_apply_f16(const LoopLoraPair& lp, const uint16_t* x_f16, int x_ld, float* y, int y_ld, int n_tok, void* stream,
+                    float* tmp, void* blas, float* f16_tmp, int f16_max_in);
 
 /// Batched GDN alpha/beta epilogue for `n_tok` rows:
 ///   gate_out[t, h] = softplus(alpha[t, h] + dt[h]) * ssm_a[h]

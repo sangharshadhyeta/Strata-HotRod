@@ -20,6 +20,7 @@
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/proj_lora.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -225,6 +226,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
     // Looped adapter: shared-expert gate/up/down LoRA deltas for this (pass, layer); off unless the caller names a pass
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+    // User adapters (--lora, proj_lora.hpp): keyed by the layer alone; the caller names the layer on every run (-1: none)
+    const bool has_user_sh = loop_layer >= 0 && proj_lora_has_sh(loop_layer);
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
@@ -244,10 +247,15 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
         loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
     }
+    if (has_user_sh) {
+        proj_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_layer, LoopTarget::kShGate, n_tok, stream, kProjLoraSlotShared);
+        proj_lora_add(x, (int) n_embd, up, (int) n_ff, loop_layer, LoopTarget::kShUp, n_tok, stream, kProjLoraSlotShared);
+    }
     // the down LoRA reads the SwiGLU output in FP32 (gate), which the fused swiglu+quantize path never writes
     const bool has_down_lora = has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+    const bool has_down_user = has_user_sh && proj_lora_has(loop_layer, LoopTarget::kShDown);
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled() && !has_down_lora) {
+    if (fused_swiglu_q81_enabled() && !has_down_lora && !has_down_user) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
@@ -256,6 +264,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     if (has_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+    if (has_down_user) {
+        proj_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_layer, LoopTarget::kShDown, n_tok, stream, kProjLoraSlotShared);
     }
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();

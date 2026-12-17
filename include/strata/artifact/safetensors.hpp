@@ -142,12 +142,12 @@ struct JsonParser {
     }
 };
 
-bool parse_json(const std::string& text, JsonVal& root) {
+inline bool parse_json(const std::string& text, JsonVal& root) {
     JsonParser jp{text.data(), text.data() + text.size()};
     return jp.parse_val(root);
 }
 
-bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
+inline bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err,
                           const std::string& who = "loop_adapter") {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = who + ": cannot open " + path; return false; }
