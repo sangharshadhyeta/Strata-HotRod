@@ -12,7 +12,7 @@
 "use strict";
 (function (root) {
   // [code, the language's own name].  A new language is a locales/<code>.json file plus one line here.
-  const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["ja", "日本語"], ["ko", "한국어"],
+  const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["fa", "فارسی"], ["ja", "日本語"], ["ko", "한국어"],
                      ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"]];
   let lang = "en", catalog = null, rules = null;
 
@@ -48,7 +48,10 @@
         if (attr) el.setAttribute(attr, text); else el.textContent = text;
       }
     }
-    if (root.document && root.document.documentElement) root.document.documentElement.lang = lang;
+    if (root.document && root.document.documentElement) {
+      root.document.documentElement.lang = lang;
+      root.document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+    }
   }
 
   const known = (code) => LANGUAGES.some((l) => l[0] === code);
@@ -58,7 +61,7 @@
     let next = null;
     if (code !== "en") {
       try {
-        const r = await root.fetch(`web/locales/${code}.json`);
+        const r = await root.fetch(`/web/locales/${code}.json`);
         const j = r.ok ? await r.json() : null;
         if (j && typeof j === "object" && !Array.isArray(j)) next = j;
       } catch (e) { /* the English text stays */ }
