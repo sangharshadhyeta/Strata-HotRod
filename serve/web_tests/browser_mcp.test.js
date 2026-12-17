@@ -127,3 +127,15 @@ test("the built-in Exa server is listed with its own id, so consent can be asked
   assert.equal(exa.id, "exa");
   assert.equal(new URL(exa.url).host, "mcp.exa.ai");
 });
+
+test("the chat keeps its newest tool results within the history budget; older ones become a marker", () => {
+  const fresh = reload();
+  assert.equal(fresh.HISTORY_LIMIT, 24000);
+  // five results of 6,000 characters: the newest four fit the 24,000 budget
+  assert.deepEqual(fresh.historyKeep([6000, 6000, 6000, 6000, 6000]), [false, true, true, true, true]);
+  // a result that does not fit stops the walk: it and everything older is dropped
+  assert.deepEqual(fresh.historyKeep([5, 30000, 3]), [false, false, true]);
+  assert.deepEqual(fresh.historyKeep([]), []);
+  assert.deepEqual(fresh.historyKeep([10, 10], 10), [false, true]);
+  assert.match(fresh.droppedMarker(1234), /dropped from this chat's history.*1234 characters/);
+});

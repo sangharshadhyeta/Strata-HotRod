@@ -2058,23 +2058,31 @@ $("chat").addEventListener("toggle", (e) => {
 }, true);
 
 function apiMessages(draft) {       // draft: a user message not sent yet, read as the last one (the draft warm)
-  const out = [];
-  for (const m of draft ? [...messages, draft] : messages) {
+  const out = [], list = draft ? [...messages, draft] : messages;
+  // the tool results the request re-sends, over the whole chat: the newest that fit the budget go in full
+  const inHistory = (m) => m.role === "user" || !(busy && busy.msg === m);
+  const results = list.filter(inHistory).flatMap((m) => ranTools(m));
+  const keep = StrataBrowserMcp.historyKeep(results.map((t) => String(t.result).length));
+  const kept = new Set(results.filter((_, i) => keep[i]));
+  for (const m of list) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
-      out.push(...assistantMessages(m));
+      out.push(...assistantMessages(m, kept));
     }
   }
   return out;
 }
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and
 // their results (as the model read them), then the rest - so the next question can build on what the tools found.
-function assistantMessages(m) {
-  const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+function ranTools(m) {
+  return (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+}
+function assistantMessages(m, kept) {
+  const ran = ranTools(m);
   // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
   // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
   // The server leaves such a turn out of the prompt itself (serve/frontend.py, #843); reasoning_content rides along.
@@ -2091,9 +2099,11 @@ function assistantMessages(m) {
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
     for (const t of calls) {
-      const pictures = t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
-      const content = pictures.length ? [{type: "text", text: t.result}, ...pictures.map((im) =>
-        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : t.result;
+      const full = !kept || kept.has(t);                  // an older result past the chat's budget is a marker now
+      const text = full ? t.result : StrataBrowserMcp.droppedMarker(String(t.result).length);
+      const pictures = full && t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
+      const content = pictures.length ? [{type: "text", text}, ...pictures.map((im) =>
+        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : text;
       out.push({role: "tool", tool_call_id: t.id, content});
     }
     pos = at;

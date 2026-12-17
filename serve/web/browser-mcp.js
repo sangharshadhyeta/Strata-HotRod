@@ -177,6 +177,22 @@
     const text = content || (r.structuredContent !== undefined ? JSON.stringify(r.structuredContent) : "No text result (binary content is not forwarded).");
     return {ok:!r.isError, text:text.slice(0,LIMIT), chars:text.length, truncated:text.length>LIMIT};
   }
-  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,grant,granted,Transport};
+  // Tool text kept in the chat's history, over the whole chat. Each result is still capped (LIMIT) and a message
+  // gets at most 12,000 characters of results; this is what every later request re-sends. Newest results win:
+  // the older ones are replaced by a marker, so the context stops growing with every tool-using turn.
+  const HISTORY_LIMIT = 24000;
+  function historyKeep(lengths, budget = HISTORY_LIMIT) {
+    const keep = new Array(lengths.length).fill(false);
+    let left = budget;
+    for (let i = lengths.length - 1; i >= 0; i--) {
+      if (lengths[i] > left) break;
+      keep[i] = true; left -= lengths[i];
+    }
+    return keep;
+  }
+  function droppedMarker(chars) {
+    return `[Tool output dropped from this chat's history to save context (${chars} characters). Call the tool again if the answer needs it.]`;
+  }
+  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,grant,granted,historyKeep,droppedMarker,HISTORY_LIMIT,Transport};
   if (typeof module !== "undefined" && module.exports) module.exports = root.StrataBrowserMcp;
 })(globalThis);
