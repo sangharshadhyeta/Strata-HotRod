@@ -14,11 +14,17 @@
   const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/;
   function urlOf(value) {
     let u;
-    try { u = new URL(String(value).trim()); } catch (_) { throw new Error("Enter a full URL that starts with https://"); }
-    if (u.username || u.password || u.hash) throw new Error("Use a URL without a username, password or # fragment.");
+    // one message per rule: a full URL; no username, password or # fragment; https (http only for this PC)
+    try { u = new URL(String(value).trim()); } catch (_) { throw new Error(tr("bm.urlFull", "Enter a full URL that starts with https://")); }
+    if (u.username || u.password) throw new Error(tr("bm.urlCredentials", "The address must not contain a username or password."));
+    if (u.hash) throw new Error(tr("bm.urlFragment", "The address must not contain a # fragment."));
     if (u.protocol !== "https:" && !(u.protocol === "http:" && LOCAL_HOST.test(u.hostname)))
-      throw new Error("Use an https:// URL. Plain http would send your conversation unencrypted over the network; http:// is only accepted for localhost, 127.0.0.1 and [::1] (this PC).");
+      throw new Error(tr("bm.urlScheme", "Use an https:// URL. Plain http would send your conversation unencrypted over the network; http:// is only accepted for localhost, 127.0.0.1 and [::1] (this PC)."));
     return u.href;
+  }
+  // redirect:"manual" makes a redirect an opaque answer, so it can be told from a network failure and named as one
+  function refuseRedirect(r) {
+    if (r.type === "opaqueredirect") throw new Error(tr("bm.redirected", "The server answered with a redirect, which is refused. Enter the final address itself."));
   }
   function scopedSignal(parent, ms = 30000) {
     const c = new AbortController();
@@ -79,7 +85,8 @@
         if (this.session) headers.set("Mcp-Session-Id", this.session);
         if (this.version) headers.set("MCP-Protocol-Version", this.version);
         const payload = {jsonrpc:"2.0", method, ...(params ? {params} : {}), ...(!notify ? {id} : {})};
-        const r = await fetch(this.url, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
+        const r = await fetch(this.url, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"manual", cache:"no-store", referrerPolicy:"no-referrer"});
+        refuseRedirect(r);
         if (!r.ok) {
           if (r.body) r.body.cancel().catch(() => {});
           const err = new Error(`MCP HTTP ${r.status}${r.status === 404 ? " — reconnect if the session expired" : ""}`);
@@ -100,7 +107,7 @@
           if (signal && signal.aborted) throw abortError();
           throw new Error("MCP request timed out");
         }
-        if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
+        if (e instanceof TypeError) throw new Error(tr("bm.connectFailed", "MCP connection failed (network, CORS or mixed content). Check the remote server's browser access."));
         throw e;
       } finally { deadline.close(); }
     }
@@ -145,7 +152,8 @@
       try {
         this.ac = new AbortController();
         const headers = new Headers(this.extra); headers.set("Accept", "text/event-stream");
-        const r = await fetch(this.url, {method:"GET", headers, signal:this.ac.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
+        const r = await fetch(this.url, {method:"GET", headers, signal:this.ac.signal, credentials:"omit", redirect:"manual", cache:"no-store", referrerPolicy:"no-referrer"});
+        refuseRedirect(r);
         if (!r.ok) { if (r.body) r.body.cancel().catch(() => {}); throw new Error(`MCP HTTP ${r.status} from the address: not a Streamable HTTP or an HTTP+SSE MCP server`); }
         if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("The address did not open an MCP event stream"); }
         this.pump(r.body.getReader());
@@ -155,7 +163,7 @@
         await this.close();
         if (signal && signal.aborted) throw abortError();
         if (deadline.signal.aborted && !(e instanceof Error && /timed out/.test(e.message))) throw new Error("MCP request timed out");
-        if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
+        if (e instanceof TypeError) throw new Error(tr("bm.connectFailed", "MCP connection failed (network, CORS or mixed content). Check the remote server's browser access."));
         throw e;
       } finally { deadline.close(); }
     }
@@ -205,7 +213,8 @@
         headers.set("Content-Type", "application/json");
         if (this.version) headers.set("MCP-Protocol-Version", this.version);
         const payload = {jsonrpc:"2.0", method, ...(params ? {params} : {}), ...(!notify ? {id} : {})};
-        const r = await fetch(this.post, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
+        const r = await fetch(this.post, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"manual", cache:"no-store", referrerPolicy:"no-referrer"});
+        refuseRedirect(r);
         if (r.body) r.body.cancel().catch(() => {});
         if (!r.ok) throw new Error(`MCP HTTP ${r.status}`);
         if (notify) return;
@@ -220,7 +229,7 @@
           if (signal && signal.aborted) throw abortError();
           throw new Error("MCP request timed out");
         }
-        if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
+        if (e instanceof TypeError) throw new Error(tr("bm.connectFailed", "MCP connection failed (network, CORS or mixed content). Check the remote server's browser access."));
         throw e;
       } finally { this.pending.delete(id); deadline.close(); }
     }

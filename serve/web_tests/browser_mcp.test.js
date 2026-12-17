@@ -10,6 +10,8 @@ const path = require("node:path");
 const mem = new Map();
 globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
                            removeItem: (k) => mem.delete(k)};
+// the page's translation (serve/web/i18n.js); the English text stands in node
+globalThis.tr = (key, english) => english;
 const bm = require(path.join(__dirname, "..", "web", "browser-mcp.js"));
 
 test.beforeEach(() => { mem.clear(); });
@@ -18,7 +20,7 @@ test("MCP URLs must be https, except on this PC", () => {
   assert.throws(() => bm.add("Remote", "http://example.com/mcp"), /Use an https:\/\/ URL/);
   assert.throws(() => bm.add("Remote", "ftp://example.com/mcp"), /https/);
   assert.throws(() => bm.add("Remote", "example.com/mcp"), /starts with https/);
-  assert.throws(() => bm.add("Remote", "https://user:pw@example.com/mcp"), /without a username/);
+  assert.throws(() => bm.add("Remote", "https://user:pw@example.com/mcp"), /must not contain a username or password/);
   assert.throws(() => bm.add("Remote", "https://example.com/mcp#frag"), /fragment/);
   for (const ok of ["http://localhost:8765/mcp", "http://127.0.0.1:9000/mcp", "http://[::1]:9000/mcp"]) {
     assert.equal(bm.add("Local", ok).url, ok.replace(/\/$/, ""), ok);
