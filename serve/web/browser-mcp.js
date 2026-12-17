@@ -52,6 +52,22 @@
       throw new Error("MCP response ID not found");
     } finally { reader.cancel().catch(() => {}); }
   }
+  const VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+  // the MCP handshake and the tool list, over any transport with rpc(method, params, signal, notify)
+  async function handshake(t, signal) {
+    const init = await t.rpc("initialize", {protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"Strata Web", version:"1.0.0"}}, signal);
+    if (!VERSIONS.includes(init.protocolVersion)) throw new Error("Unsupported MCP protocol version");
+    t.version = init.protocolVersion;
+    await t.rpc("notifications/initialized", null, signal, true);
+    const tools = []; let cursor;
+    for (let i = 0; i < 8; i++) {
+      const result = await t.rpc("tools/list", cursor ? {cursor} : {}, signal);
+      if (!Array.isArray(result.tools)) throw new Error("Invalid MCP tools list");
+      tools.push(...result.tools); cursor = result.nextCursor;
+      if (!cursor || tools.length >= 100) break;
+    }
+    return tools;
+  }
   class Transport {
     constructor(url, extra = {}) { this.url = urlOf(url); this.extra = {...extra}; this.id = 0; this.session = null; this.version = null; }
     async rpc(method, params, signal, notify = false) {
@@ -63,7 +79,13 @@
         if (this.version) headers.set("MCP-Protocol-Version", this.version);
         const payload = {jsonrpc:"2.0", method, ...(params ? {params} : {}), ...(!notify ? {id} : {})};
         const r = await fetch(this.url, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
-        if (!r.ok) { if (r.body) r.body.cancel().catch(() => {}); throw new Error(`MCP HTTP ${r.status}${r.status === 404 ? " — reconnect if the session expired" : ""}`); }
+        if (!r.ok) {
+          if (r.body) r.body.cancel().catch(() => {});
+          const err = new Error(`MCP HTTP ${r.status}${r.status === 404 ? " — reconnect if the session expired" : ""}`);
+          // the old HTTP+SSE transport has no POST to the address (it answers 400, 404 or 405): try it
+          if (method === "initialize" && [400, 404, 405].includes(r.status)) err.legacyHint = true;
+          throw err;
+        }
         const session = r.headers.get("Mcp-Session-Id"); if (session) this.session = session;
         if (notify) { if (r.body) r.body.cancel().catch(() => {}); return; }
         const j = await responseMessage(r, id);
@@ -78,24 +100,117 @@
         throw e;
       } finally { deadline.close(); }
     }
-    async connect(signal) {
-      const init = await this.rpc("initialize", {protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"Strata Web", version:"1.0.0"}}, signal);
-      if (!["2025-03-26", "2025-06-18", "2025-11-25"].includes(init.protocolVersion)) throw new Error("Unsupported MCP protocol version");
-      this.version = init.protocolVersion;
-      await this.rpc("notifications/initialized", null, signal, true);
-      const tools = []; let cursor;
-      for (let i = 0; i < 8; i++) {
-        const result = await this.rpc("tools/list", cursor ? {cursor} : {}, signal);
-        if (!Array.isArray(result.tools)) throw new Error("Invalid MCP tools list");
-        tools.push(...result.tools); cursor = result.nextCursor;
-        if (!cursor || tools.length >= 100) break;
-      }
-      return tools;
-    }
+    connect(signal) { return handshake(this, signal); }
     async close() {
       if (!this.session) return;
       const deadline = scopedSignal(null, 3000);
       try { const h = new Headers(this.extra); h.set("Mcp-Session-Id", this.session); if (this.version) h.set("MCP-Protocol-Version", this.version); const r = await fetch(this.url, {method:"DELETE",headers:h,signal:deadline.signal,credentials:"omit",redirect:"error",referrerPolicy:"no-referrer"}); if(r.body) r.body.cancel().catch(()=>{}); } catch (_) {} finally { deadline.close(); this.session = null; }
+    }
+  }
+  // The old HTTP+SSE transport (MCP 2024-11-05): a GET opens an event stream, whose first event `endpoint` names the
+  // address to POST requests to; the answers come back on the stream. Same safety as the Streamable transport: the
+  // endpoint must be on the same origin as the server's address, and the stream and every answer are size-capped.
+  function withDeadline(promise, signal) {
+    return new Promise((resolve, reject) => {
+      const stop = () => reject(signal.aborted && signal.reason instanceof Error ? signal.reason : new Error("MCP request timed out"));
+      if (signal.aborted) return stop();
+      signal.addEventListener("abort", stop, {once:true});
+      promise.then((v) => { signal.removeEventListener("abort", stop); resolve(v); }, (e) => { signal.removeEventListener("abort", stop); reject(e); });
+    });
+  }
+  class LegacyTransport {
+    constructor(url, extra = {}) {
+      this.url = urlOf(url); this.extra = {...extra}; this.id = 0; this.version = null;
+      this.post = null; this.pending = new Map(); this.ac = null; this.endpointPromise = null;
+    }
+    async connect(signal) {
+      const deadline = scopedSignal(signal, 30000);
+      this.endpointPromise = new Promise((res, rej) => { this.resolveEndpoint = res; this.rejectEndpoint = rej; });
+      this.endpointPromise.catch(() => {});
+      try {
+        this.ac = new AbortController();
+        const headers = new Headers(this.extra); headers.set("Accept", "text/event-stream");
+        const r = await fetch(this.url, {method:"GET", headers, signal:this.ac.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
+        if (!r.ok) { if (r.body) r.body.cancel().catch(() => {}); throw new Error(`MCP HTTP ${r.status} from the address: not a Streamable HTTP or an HTTP+SSE MCP server`); }
+        if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { if (r.body) r.body.cancel().catch(() => {}); throw new Error("The address did not open an MCP event stream"); }
+        this.pump(r.body.getReader());
+        this.post = await withDeadline(this.endpointPromise, deadline.signal);
+        return await handshake(this, signal);
+      } catch (e) {
+        await this.close();
+        if (signal && signal.aborted) throw abortError();
+        if (deadline.signal.aborted && !(e instanceof Error && /timed out/.test(e.message))) throw new Error("MCP request timed out");
+        if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
+        throw e;
+      } finally { deadline.close(); }
+    }
+    async pump(reader) {
+      const dec = new TextDecoder();
+      let buf = "", failure = new Error("The MCP event stream closed");
+      try {
+        for (;;) {
+          const {value, done} = await reader.read();
+          if (value) buf += dec.decode(value, {stream:true});
+          if (done) buf += dec.decode();
+          let m;
+          while ((m = /\r?\n\r?\n/.exec(buf))) { const raw = buf.slice(0, m.index); buf = buf.slice(m.index + m[0].length); this.dispatch(raw); }
+          if (buf.length > MAX_RESPONSE) throw new Error("MCP event too large");
+          if (done) break;
+        }
+      } catch (e) { failure = e; }
+      this.rejectEndpoint(failure);
+      for (const p of this.pending.values()) p.rej(failure);
+      this.pending.clear();
+    }
+    dispatch(raw) {
+      let name = "message"; const data = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.startsWith("event:")) name = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      }
+      const text = data.join("\n");
+      if (name === "endpoint") {
+        const ep = new URL(text, this.url);
+        if (ep.origin !== new URL(this.url).origin) this.rejectEndpoint(new Error("The server's message address is on another site; refused."));
+        else this.resolveEndpoint(ep.href);
+        return;
+      }
+      if (name !== "message" || !text) return;
+      let j; try { j = JSON.parse(text); } catch (_) { return; }
+      const p = j && j.id !== undefined ? this.pending.get(j.id) : null;
+      if (p) { this.pending.delete(j.id); p.res(j); }
+    }
+    async rpc(method, params, signal, notify = false) {
+      if (!this.post) throw new Error("MCP event stream not open");
+      const id = ++this.id, deadline = scopedSignal(signal);
+      let answer = null;
+      if (!notify) answer = new Promise((res, rej) => this.pending.set(id, {res, rej}));
+      try {
+        const headers = new Headers(this.extra);
+        headers.set("Content-Type", "application/json");
+        if (this.version) headers.set("MCP-Protocol-Version", this.version);
+        const payload = {jsonrpc:"2.0", method, ...(params ? {params} : {}), ...(!notify ? {id} : {})};
+        const r = await fetch(this.post, {method:"POST", headers, body:JSON.stringify(payload), signal:deadline.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"});
+        if (r.body) r.body.cancel().catch(() => {});
+        if (!r.ok) throw new Error(`MCP HTTP ${r.status}`);
+        if (notify) return;
+        const j = await withDeadline(answer, deadline.signal);
+        if (j.jsonrpc !== "2.0") throw new Error("Invalid JSON-RPC response");
+        if (j.error) throw new Error(String(j.error.message || "MCP error"));
+        if (!Object.hasOwn(j, "result")) throw new Error("Missing MCP result");
+        return j.result;
+      } catch (e) {
+        if (signal && signal.aborted) throw abortError();
+        if (deadline.signal.aborted && !(e instanceof Error && /timed out/.test(e.message))) throw new Error("MCP request timed out");
+        if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
+        throw e;
+      } finally { this.pending.delete(id); deadline.close(); }
+    }
+    async close() {
+      if (this.ac) { this.ac.abort(); this.ac = null; }
+      this.post = null;
+      for (const p of this.pending.values()) p.rej(abortError());
+      this.pending.clear();
     }
   }
   function parseHeaders(text) {
@@ -145,9 +260,17 @@
   async function connect(s, extra = {}) {
     if (s.status === "starting" || s.status === "ready") return;
     if (s.needsUrl) { s.status = "failed"; s.error = "Enter the full address, with its query string, to connect."; return; }
-    const t = new Transport(s.url, extra); s.transport = t; s.status = "starting"; s.error = ""; s.tools = []; s.skipped = 0;
+    let t = new Transport(s.url, extra); s.transport = t; s.status = "starting"; s.error = ""; s.tools = []; s.skipped = 0;
     try {
-      const raw = await t.connect();
+      let raw;
+      try { raw = await t.connect(); }
+      catch (e) {
+        // an old server (HTTP+SSE) answers the Streamable start with 400/404/405: try its transport, once
+        if (!e.legacyHint || s.transport !== t) throw e;
+        await t.close();
+        t = new LegacyTransport(s.url, extra); s.transport = t;
+        raw = await t.connect();
+      }
       if (s.transport !== t) { await t.close(); return; }
       const usable = raw.filter(x=>x && typeof x.name === "string" && x.name && x.inputSchema && x.inputSchema.type === "object" && (!s.builtin || x.name === "web_search_exa"));
       const fit = usable.filter(x=>schemaSize(x.inputSchema) <= MAX_SCHEMA);
@@ -193,6 +316,6 @@
   function droppedMarker(chars) {
     return `[Tool output dropped from this chat's history to save context (${chars} characters). Call the tool again if the answer needs it.]`;
   }
-  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,grant,granted,historyKeep,droppedMarker,HISTORY_LIMIT,Transport};
+  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,grant,granted,historyKeep,droppedMarker,HISTORY_LIMIT,Transport,LegacyTransport};
   if (typeof module !== "undefined" && module.exports) module.exports = root.StrataBrowserMcp;
 })(globalThis);

@@ -139,3 +139,91 @@ test("the chat keeps its newest tool results within the history budget; older on
   assert.deepEqual(fresh.historyKeep([10, 10], 10), [false, true]);
   assert.match(fresh.droppedMarker(1234), /dropped from this chat's history.*1234 characters/);
 });
+
+// An old HTTP+SSE MCP server (2024-11-05): GET /sse opens the stream, POST /messages?session=... takes requests, the
+// answers come back on the stream. POST to /sse is refused (405), as such servers do.
+function legacyStub({endpoint = null, sseType = "text/event-stream", tools = [{name: "echo", description: "Echo.", inputSchema: {type: "object", properties: {text: {type: "string"}}}}]} = {}) {
+  const sessions = new Map(), calls = [];
+  let n = 0;
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://stub");
+    if (req.method === "GET" && u.pathname === "/sse") {
+      res.writeHead(200, {"Content-Type": sseType, "Cache-Control": "no-cache"});
+      const id = String(++n);
+      sessions.set(id, res);
+      res.write(`event: endpoint\ndata: ${endpoint || `/messages?session=${id}`}\n\n`);
+      req.on("close", () => sessions.delete(id));
+      return;
+    }
+    if (req.method === "POST" && u.pathname === "/messages") {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        res.writeHead(202, {"Content-Type": "text/plain"}).end("Accepted");
+        const msg = JSON.parse(body), stream = sessions.get(u.searchParams.get("session"));
+        if (msg.id === undefined || !stream) return;
+        let result;
+        if (msg.method === "initialize") result = {protocolVersion: "2024-11-05", capabilities: {tools: {}}, serverInfo: {name: "old", version: "1"}};
+        else if (msg.method === "tools/list") result = {tools};
+        else if (msg.method === "tools/call") { calls.push(msg.params); result = {content: [{type: "text", text: "old says " + msg.params.arguments.text}]}; }
+        else result = {};
+        stream.write(`event: message\ndata: ${JSON.stringify({jsonrpc: "2.0", id: msg.id, result})}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(405).end("Method Not Allowed");
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({
+    url: `http://127.0.0.1:${server.address().port}/sse`, calls,
+    close: () => new Promise((done) => { for (const r of sessions.values()) r.end(); server.closeAllConnections(); server.close(() => done()); }),
+  })));
+}
+
+test("an old HTTP+SSE server is reached through its event stream after the Streamable start is refused", async () => {
+  const old = await legacyStub();
+  try {
+    const s = bm.add("Old", old.url);
+    await bm.connect(s);
+    assert.equal(s.status, "ready", s.error);
+    assert.deepEqual(s.tools.map((t) => t.remote), ["echo"]);
+    const {map} = bm.snapshot();
+    const t = map.get(s.tools[0].name);
+    const r = await bm.call(t, {text: "hi"});
+    assert.equal(r.text, "old says hi");
+    assert.deepEqual(old.calls[0].arguments, {text: "hi"});
+    bm.disconnect(s);
+    assert.equal(s.status, "idle");
+  } finally { await old.close(); }
+});
+
+test("an old server whose endpoint is on another site is refused", async () => {
+  const old = await legacyStub({endpoint: "https://evil.example.com/messages?session=1"});
+  try {
+    const s = bm.add("Old2", old.url);
+    await bm.connect(s);
+    assert.equal(s.status, "failed");
+    assert.match(s.error, /another site; refused/);
+    assert.deepEqual(old.calls, []);
+  } finally { await old.close(); }
+});
+
+test("an address that does not open an event stream is not taken for an old server", async () => {
+  const old = await legacyStub({sseType: "text/plain"});
+  try {
+    const s = bm.add("Old3", old.url);
+    await bm.connect(s);
+    assert.equal(s.status, "failed");
+    assert.match(s.error, /did not open an MCP event stream/);
+  } finally { await old.close(); }
+});
+
+test("an address that is neither transport fails with the HTTP status", async () => {
+  const nothing = http.createServer((req, res) => { res.writeHead(404).end("nope"); });
+  await new Promise((resolve) => nothing.listen(0, "127.0.0.1", resolve));
+  try {
+    const s = bm.add("Nothing", `http://127.0.0.1:${nothing.address().port}/mcp`);
+    await bm.connect(s);
+    assert.equal(s.status, "failed");
+    assert.match(s.error, /MCP HTTP 404/);
+  } finally { nothing.closeAllConnections(); nothing.close(); }
+});
