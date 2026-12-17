@@ -907,3 +907,9 @@ html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[d
   #sampling-btn .chat-settings-short { display: none; }
   #browser-mcp-btn { padding-inline: 5px; gap: 4px; }
 }
+/* Preserve digit order in RTL layouts. */
+.flip {
+    direction: ltr;
+    flex-direction: row;
+    unicode-bidi: isolate;
+}
