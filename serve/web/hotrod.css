@@ -802,3 +802,138 @@ body::after {
 /* the display's number field has no up/down arrows: the fader below it does that job */
 .eng-read .eng-num__in[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .eng-read .eng-num__in::-webkit-inner-spin-button, .eng-read .eng-num__in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* Persian: mirror the translated UI, but keep the technical views and code LTR. */
+html[dir="rtl"] .st-header__brand { direction: ltr; }
+html[dir="rtl"] .view--about .st-field:has(#lang) { direction: rtl; }
+html[dir="rtl"] .st-header .st-tabs { margin-inline-start: var(--st-s-2); margin-inline-end: 0; }
+html[dir="rtl"] .chat-sidebar { border-right: 0; border-left: 1px solid var(--st-line); }
+html[dir="rtl"] #sidebar-toggle .st-icon { transform: rotate(-90deg); }
+html[dir="rtl"] .chat-sidebar[data-open="false"] #sidebar-toggle .st-icon { transform: rotate(90deg); }
+html[dir="rtl"] .chat-item__title,
+html[dir="rtl"] .st-bubble th,
+html[dir="rtl"] .st-bubble td { text-align: start; }
+html[dir="rtl"] .st-bubble ul,
+html[dir="rtl"] .st-bubble ol { padding-left: 0; padding-right: var(--st-s-6); }
+html[dir="rtl"] .st-bubble blockquote { padding-left: 0; padding-right: var(--st-s-3); border-left: 0; border-right: 3px solid var(--st-line); }
+html[dir="rtl"] .st-collapse > summary .st-chev { margin-left: 0; margin-right: auto; }
+html[dir="rtl"] .cursor::after { margin-left: 0; margin-right: 2px; }
+html[dir="rtl"] .view--chat .composer-hint { margin-right: 0; margin-left: var(--st-s-2); }
+html[dir="rtl"] .st-drawer { left: 0; right: auto; border-left: 0; border-right: 1px solid var(--st-line); transform: translateX(-100%); }
+html[dir="rtl"] .st-drawer[data-open="true"] { transform: none; }
+html[dir="rtl"] #drawer-close .st-icon { transform: rotate(90deg); }
+html[dir="rtl"] .st-toasts { left: 20px; right: auto; }
+html[dir="rtl"] .st-code pre,
+html[dir="rtl"] .tool-call__pre,
+html[dir="rtl"] .tool-call__name,
+html[dir="rtl"] .katex,
+html[dir="rtl"] .st-drawer input[type="number"],
+html[dir="rtl"] .st-drawer input[type="range"] { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] .st-code pre,
+html[dir="rtl"] .tool-call__pre { text-align: left; }
+html[dir="rtl"] .st-bubble code.inline { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] .st-msg--user .st-bubble,
+html[dir="rtl"] .st-bubble > p,
+html[dir="rtl"] .st-bubble li,
+html[dir="rtl"] .thinking,
+html[dir="rtl"] .st-composer textarea,
+html[dir="rtl"] .history-editor textarea { unicode-bidi: plaintext; text-align: start; }
+/* Latin display fonts do not contain Persian glyphs; use the local UI fallback. */
+html[lang="fa"], html[lang="fa"] :is(.st-header, .view--chat, .view--monitor, .view--images, .view--about, .st-drawer, .st-toasts) { --st-font-display: "Vazirmatn", Tahoma, "Segoe UI", sans-serif; }
+html[lang="fa"] :is(.st-header, .view--chat, .st-drawer, .st-toasts) :is(.st-tab, .st-pill, .st-btn, .card-title, .st-badge, .sidebar-group, .tog__label) { letter-spacing: normal; }
+html[lang="fa"] .chat-empty__title { font-size: clamp(32px, 5vw, 58px); line-height: 1.4; letter-spacing: normal; }
+@media (max-width: 760px) {
+  html[dir="rtl"] .chat-sidebar[data-open="true"] { left: auto; right: 0; }
+}
+@media (max-width: 640px) {
+  html[dir="rtl"] .st-btn--send { margin-left: 0; margin-right: auto; }
+}
+
+html[lang="fa"] :is(.st-tab,.st-btn,.st-pill,.card-title,.st-metric__label,.st-badge,.st-table th,#state-label,.eng-sq__name,.eng-sq__state) { letter-spacing: normal; text-transform: none; line-height: 1.45; }
+html[dir="rtl"] :is(.view--monitor,.view--about,.view--images) :is(canvas,code,pre,.num,input[type="number"],input[type="range"],.eng-fader,.eng-range,.plate__id) { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] :is(.view--monitor,.view--about,.view--images) :is(.st-table th,.st-table td,dt,dd) { text-align: start; }
+
+/* Browser MCP settings */
+.browser-mcp-form { display:grid; gap:0.5rem; margin-block-start:1rem; }
+.browser-mcp-actions { display:flex; flex-wrap:wrap; gap:0.5rem; margin-block:0.5rem; }
+#browser-mcp-list { overflow-wrap:anywhere; }
+
+
+/* Chat: independent writing direction, logical spacing, local Persian typography. */
+html[lang="fa"] { --st-font: "Vazirmatn", Tahoma, system-ui, sans-serif; --st-lh-body: 1.8; }
+.view--chat { min-height: 0; overflow: hidden; }
+.chat-main { min-height: 0; min-width: 0; }
+.chat-scroll { min-width: 0; overflow-x: hidden; overscroll-behavior: contain; }
+.chat, .st-msg, .st-bubble, .st-composer { min-width: 0; max-inline-size: 100%; }
+.chat { max-inline-size: min(100%, 1100px); }
+.st-msg { max-inline-size: min(100%, 900px); }
+.st-composer { max-inline-size: min(100%, 1100px); }
+.st-composer__bar { flex-wrap: wrap; }
+.st-composer textarea { max-inline-size: 100%; text-align: start; unicode-bidi: plaintext; }
+.st-msg--user .st-bubble { max-inline-size: 100%; }
+.st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td), .st-msg--user .st-bubble, .thinking { text-align: start; }
+.st-bubble .prose-line { display: block; min-height: 1lh; unicode-bidi: isolate; }
+.st-bubble :is(ul, ol), html[dir="rtl"] .st-bubble :is(ul, ol) { padding: 0; padding-inline-start: var(--st-s-6); }
+.st-bubble blockquote, html[dir="rtl"] .st-bubble blockquote { padding: 0; padding-inline-start: var(--st-s-3); border: 0; border-inline-start: 3px solid var(--st-line); }
+.st-bubble :is(pre, .st-code, code.inline, .katex, .tool-call__pre) { direction: ltr; unicode-bidi: isolate; text-align: left; }
+.st-bubble :is(pre, .st-code, table) { max-inline-size: 100%; }
+.st-bubble :is(pre, .st-code, table) { overflow-x: auto; }
+.st-bubble :is(p, li, h3, h4, blockquote, th, td, .prose-line):dir(rtl), .thinking:dir(rtl), .st-composer textarea:dir(rtl), .history-editor textarea:dir(rtl) {
+  font-family: "Vazirmatn", Tahoma, system-ui, sans-serif; line-height: 1.95; letter-spacing: normal; }
+.st-bubble :is(pre, code), .st-bubble :is(pre, code):dir(ltr) { font-family: var(--st-font-mono); line-height: 1.6; }
+.st-bubble a { overflow-wrap: anywhere; unicode-bidi: isolate; }
+.history-editor textarea { unicode-bidi: plaintext; text-align: start; }
+html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[dir="rtl"] .st-bubble li { unicode-bidi: isolate; }
+/* Native modal: keyboard focus, Escape and backdrop are handled by the browser. */
+#browser-mcp-btn { flex: none; gap: 6px; height: 36px; padding-inline: 10px; font: 600 13px/1.4 var(--st-font); letter-spacing: normal; }
+#browser-mcp-count { display: inline-flex; min-width: 1.4em; justify-content: center; padding: 1px 5px; background: var(--st-surface-2); border-radius: 6px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+#browser-mcp-btn.mcp-enabled { color: var(--st-accent-text); border-color: var(--st-accent); }
+#browser-mcp-btn.mcp-enabled #browser-mcp-count { color: var(--st-accent-text); background: var(--st-accent-tint); }
+.browser-mcp-dialog { box-sizing: border-box; inline-size: min(560px, calc(100vw - 24px)); max-block-size: min(85vh, 85dvh); padding: 20px; margin: auto; color: var(--st-ink); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-lg); box-shadow: var(--st-sh-pop); overflow: auto; }
+.browser-mcp-dialog::backdrop { background: rgba(0,0,0,.52); }
+.browser-mcp-head, .browser-mcp-switch { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.browser-mcp-head h2 { font-size: 1.15rem; line-height:1.55; margin: 0; }
+.browser-mcp-switch { padding-block: 12px; border-block-end: 1px solid var(--st-line); }
+.browser-mcp-switch input { accent-color: var(--st-accent); inline-size: 20px; block-size: 20px; flex:none; }
+.browser-mcp-dialog .mcp-server { border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: 12px; }
+.browser-mcp-dialog .browser-mcp-form { border-block-start: 1px solid var(--st-line); padding-block-start: 14px; }
+.browser-mcp-dialog .st-input { width: 100%; min-width: 0; }
+.browser-mcp-dialog #browser-mcp-url { direction:ltr; text-align:left; }
+@media (max-width: 640px) { .st-composer__bar { gap:4px; } #browser-mcp-btn { padding-inline: 7px; } .browser-mcp-dialog { padding: 14px; } }
+/* Keep the send key on the same row on typical phone widths; the settings icon retains its accessible label. */
+@media (max-width: 430px) {
+  .st-composer__bar .st-btn--icon { width: 36px; height: 36px; padding: 0; }
+  #sampling-btn { width: 38px; min-width: 38px; padding: 0; justify-content: center; }
+  #sampling-btn .chat-settings-short { display: none; }
+  #browser-mcp-btn { padding-inline: 5px; gap: 4px; }
+}
+/* Preserve digit order in RTL layouts. */
+.flip {
+    direction: ltr;
+    flex-direction: row;
+    unicode-bidi: isolate;
+}
+/* Keep chat message positions independent of UI direction. */
+html[dir="rtl"] #chat > .st-msg--user {
+    align-self: flex-start;
+    align-items: flex-start;
+}
+
+html[dir="rtl"] #chat > .st-msg--assistant {
+    align-self: flex-end;
+}
+
+html[dir="rtl"] #chat > .st-msg--user .history-actions {
+    justify-content: flex-start;
+}
+
+/* Respect the detected direction of each prose block. */
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="rtl"] {
+    direction: rtl;
+    text-align: right;
+}
+
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="ltr"] {
+    direction: ltr;
+    text-align: left;
+}

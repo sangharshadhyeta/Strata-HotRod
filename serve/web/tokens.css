@@ -85,3 +85,13 @@
   --st-sh-pop:0 16px 48px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.4);
   color-scheme:dark;
 }
+
+/* Persian UI: local OFL-licensed Vazirmatn variable font. */
+@font-face { font-family: "Vazirmatn"; src: url("/fonts/Vazirmatn-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+html[lang="fa"] { --st-font: "Vazirmatn", Tahoma, "Segoe UI", sans-serif; --st-lh-body: 1.7; }
+
+/* Load Arabic-script glyphs only when needed, including Persian messages in an English UI. */
+@font-face { font-family: "Vazirmatn Arabic"; src: url("/fonts/Vazirmatn-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0600-06FF,U+0750-077F,U+0870-089F,U+08A0-08FF,U+FB50-FDFF,U+FE70-FEFF,U+200C-200D; }
+:root { --st-font: "Vazirmatn Arabic", "Outfit", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+
+:root[lang="fa"] { --st-font: "Vazirmatn", Tahoma, system-ui, sans-serif; }

@@ -12,9 +12,9 @@
 
   // what each dial shows: its reading, its range, where the red zone starts, its words, and the last minute of readings
   const SPEC = {
-    gpu: (d) => ({v: d.hw.gpu_util, min: 0, max: 100, step: 20, red: 90, unit: "%", label: "GPU LOAD", hist: d.h.gpu_util}),
+    gpu: (d) => ({v: d.hw.gpu_util, min: 0, max: 100, step: 20, red: 90, unit: "%", label: tr("ui.gpu_load", "GPU load"), hist: d.h.gpu_util}),
     cpu: (d) => ({v: d.hw.cpu, min: 0, max: 100, step: 20, red: 90, unit: "%", label: "CPU", hist: d.h.cpu}),
-    temp: (d) => ({v: d.hw.gpu_temp, min: 30, max: 110, step: 20, red: 85, unit: "°C", label: "GPU TEMP", hist: d.h.gpu_temp}),
+    temp: (d) => ({v: d.hw.gpu_temp, min: 30, max: 110, step: 20, red: 85, unit: "°C", label: tr("ui.gpu_temp", "GPU temp"), hist: d.h.gpu_temp}),
     vram: (d) => {
       const total = (d.hw.gpu_mem_total || 0) / GIB, used = (d.hw.gpu_mem_used || 0) / GIB;
       const top = total ? Math.ceil(total) : Math.max(8, Math.ceil(used));
@@ -25,7 +25,7 @@
     power: (d) => {
       const lim = d.hw.gpu_power_limit || 0, peak = Math.max(0, ...(d.h.gpu_power || []), d.hw.gpu_power || 0);
       const top = lim || Math.max(100, peak * 1.1), step = top > 150 ? 50 : 25;
-      return {v: d.hw.gpu_power, min: 0, max: Math.ceil(top / step) * step, step, red: lim ? 0.9 * lim : null, unit: "W", label: "POWER", hist: d.h.gpu_power};
+      return {v: d.hw.gpu_power, min: 0, max: Math.ceil(top / step) * step, step, red: lim ? 0.9 * lim : null, unit: "W", label: tr("ui.power", "Power"), hist: d.h.gpu_power};
     },
   };
 
@@ -58,7 +58,7 @@
     return {max, step: n === 2 ? max / 4 : max / 5};
   }
   SPEC.pcie = (d) => ({v: d.hw.gpu_pcie_rx_mb, min: 0, ...autoRange(d.h.gpu_pcie_rx_mb, d.hw.gpu_pcie_rx_mb, 100), red: null, unit: "MB/s", label: "PCIe RX", hist: d.h.gpu_pcie_rx_mb});
-  SPEC.disk = (d) => ({v: d.hw.disk_read_mb, min: 0, ...autoRange(d.h.disk_read_mb, d.hw.disk_read_mb, 500), red: null, unit: "MB/s", label: "DISK READ", hist: d.h.disk_read_mb});
+  SPEC.disk = (d) => ({v: d.hw.disk_read_mb, min: 0, ...autoRange(d.h.disk_read_mb, d.hw.disk_read_mb, 500), red: null, unit: "MB/s", label: tr("ui.disk_read", "Disk read"), hist: d.h.disk_read_mb});
 
   const dials = new Map();                                              // canvas -> {key, spec, cur, S, dpr, layer, sig}
   let ro = null, raf = 0, last = 0;
@@ -164,7 +164,8 @@
     for (let v = s.min; v <= s.max + 1e-6; v += s.step) { const [x, y] = pt(cx, cy, Rf * 0.60, ang(s, v)); c.fillText(numFmt(v), x, y + 1); }
     c.globalAlpha = .72; c.font = `400 ${(Rf * 0.15).toFixed(1)}px ${DISPLAY}`; c.fillText(s.unit, cx, cy - Rf * 0.30);
     c.globalAlpha = .9; c.font = `400 ${(Rf * 0.14).toFixed(1)}px ${DISPLAY}`;
-    c.fillText(s.label.split("").join(" "), cx, cy + Rf * 0.70); c.globalAlpha = 1;
+    if (document.documentElement.lang === "fa") c.font = `400 ${(Rf * 0.14).toFixed(1)}px Vazirmatn, Tahoma, sans-serif`;
+    c.fillText(document.documentElement.lang === "en" ? s.label.toUpperCase().split("").join(" ") : s.label, cx, cy + Rf * 0.70, Rf * 1.6); c.globalAlpha = 1;
     c.restore();
     g.layer = lay;
   }
@@ -302,7 +303,7 @@
     const next = card.classList.contains("is-dial") ? "graph" : "dial";
     const apply = () => {
       card.classList.toggle("is-dial", next === "dial"); card.classList.toggle("is-graph", next === "graph");
-      const words = next === "dial" ? "Show as a graph" : "Show as a dial";
+      const words = next === "dial" ? tr("ui.show_as_a_graph", "Show as a graph") : tr("ui.show_as_a_dial", "Show as a dial");
       b.setAttribute("aria-label", words); b.title = words;
       try { const m = JSON.parse(localStorage.getItem("strata.metricView") || "{}") || {}; m[card.dataset.m] = next; localStorage.setItem("strata.metricView", JSON.stringify(m)); } catch (err) { /* no storage: the choice lasts until the page is closed */ }
       markSolo();

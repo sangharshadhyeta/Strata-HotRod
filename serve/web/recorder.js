@@ -20,14 +20,14 @@
   // ------------------------------------------------------------------ markup
   root.innerHTML = `
     <div class="rec__head">
-      <span class="card-title">Throughput</span>
-      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span></span>
+      <span class="card-title" data-i18n="ui.throughput">Throughput</span>
+      <span class="rec__key"><i class="rec__sw rec__sw--read"></i><span data-i18n="ui.reading_the_prompt">reading the prompt</span><i class="rec__sw rec__sw--gen"></i><span data-i18n="ui.generating_lower">generating</span><i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden data-i18n="ui.redoing_after_a_rewind">redoing after a rewind</span></span>
     </div>
     <div class="rec__body">
-      <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
+      <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute" data-i18n-label="ui.decode_and_prefill_speed_over_the_last_minute"></canvas></div>
       <div class="rec__reads">
-        <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
-        <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
+        <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span data-i18n="ui.decode">Decode</span><em id="rec-decode-cap"></em></div>
+        <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span data-i18n="ui.prefill">Prefill</span><em id="rec-prefill-cap"></em></div>
       </div>
     </div>
 `;
