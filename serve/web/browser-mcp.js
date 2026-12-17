@@ -43,12 +43,13 @@
           while ((match = /\r?\n\r?\n/.exec(buffer))) {
             const event = buffer.slice(0, match.index); buffer = buffer.slice(match.index + match[0].length);
             const data = event.split(/\r?\n/).filter(x => x.startsWith("data:")).map(x => x.slice(5).trimStart()).join("\n");
-            if (data) { const j = JSON.parse(data); if (j.id === id) return j; }
+            // an answer has an id and no method; a request or notification from the server does not answer us
+            if (data) { const j = JSON.parse(data); if (j.id === id && !Object.hasOwn(j, "method")) return j; }
           }
         }
         if (done) break;
       }
-      if (!sse) { const j = JSON.parse(buffer); if (j.id === id) return j; }
+      if (!sse) { const j = JSON.parse(buffer); if (j.id === id && !Object.hasOwn(j, "method")) return j; }
       throw new Error("MCP response ID not found");
     } finally { reader.cancel().catch(() => {}); }
   }

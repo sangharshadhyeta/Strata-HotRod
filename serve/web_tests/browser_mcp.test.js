@@ -227,3 +227,39 @@ test("an address that is neither transport fails with the HTTP status", async ()
     assert.match(s.error, /MCP HTTP 404/);
   } finally { nothing.closeAllConnections(); nothing.close(); }
 });
+
+// A Streamable server that answers each request on an event stream and, before the answer, sends a request of its
+// own with the same id (as the spec allows). The answer must be the one taken, not the server's request.
+test("a server's own request on the event stream is not taken for the answer", async () => {
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const msg = JSON.parse(body);
+      if (msg.id === undefined) { res.writeHead(202).end(); return; }
+      if (msg.method === "initialize") {
+        res.writeHead(200, {"Content-Type": "application/json"});
+        res.end(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {name: "sse", version: "1"}}}));
+        return;
+      }
+      if (msg.method === "tools/list") {
+        res.writeHead(200, {"Content-Type": "application/json"});
+        res.end(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {tools: [{name: "echo", inputSchema: {type: "object"}}]}}));
+        return;
+      }
+      res.writeHead(200, {"Content-Type": "text/event-stream"});
+      res.write(`data: ${JSON.stringify({jsonrpc: "2.0", id: msg.id, method: "roots/list"})}\n\n`);
+      res.write(`data: ${JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {content: [{type: "text", text: "the answer"}]}})}\n\n`);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const fresh = reload();                              // a registry of its own (the shared one holds ten servers)
+    const s = fresh.add("SseFirst", `http://127.0.0.1:${server.address().port}/mcp`);
+    await fresh.connect(s);
+    assert.equal(s.status, "ready", s.error);
+    const t = fresh.snapshot().map.get(s.tools[0].name);
+    assert.equal((await fresh.call(t, {})).text, "the answer");
+  } finally { server.closeAllConnections(); server.close(); }
+});
