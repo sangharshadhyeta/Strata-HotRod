@@ -4729,7 +4729,7 @@ void Verifier::attnw_decode_record(int64_t l, int t0, int n, const strata::kerne
     cudaStreamSynchronize(cs);
     d.layer = l;
     for (int r = t0; r < t0 + n && d.left > 0; ++r) {
-        attnw_dump_row(d, qcur_ + (size_t) r * NH * HDn, sel_ + (size_t) r * (size_t) cap_, step_ + (size_t) r * kStepCount, cap_,
+        attnw_dump_row(d, qcur_ + (size_t) r * NH * HDn, sel_ + (size_t) r * (size_t) cap_, step_ + (size_t) r * strata::kernels::kStepCount, cap_,
                        aw_shapes_, p, h_aw_ + ((size_t) l * (size_t) max_t_ + (size_t) r) * M, aw_M_, l, cs);
         --d.left;
     }
