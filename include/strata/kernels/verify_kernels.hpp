@@ -179,6 +179,10 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
 /// row.  A row whose logits hold a NaN gives a NaN or a non-finite gap (the host treats those as close).  top1[t] = the row's top-1 id
 /// (the smaller id on a tie; STRATA_FRAGILE_RECHECK judges flips on it, not on the sampled token).  CUDA and HIP.
 void logits_margin_rows(const float* logits, int n_rows, int n, float* gap, int32_t* top1, void* stream);
+/// QDH demand gate (spec key `gate entropy`): ent[t] = the entropy in nats of softmax(logits[t]) for n_rows rows of n logits (one block a
+/// row; max-shifted; a term with exp = 0 adds nothing, so a -inf logit is safe).  A row with a NaN gives a NaN (the host does not observe
+/// it).  Graph-capturable.  CUDA and HIP.
+void logits_entropy_rows(const float* logits, int n_rows, int n, float* ent, void* stream);
 /// STRATA_MASK=learn: out[0] = KL(softmax(exact) || softmax(first)) over one row of n logits (one block; clamped at 0).
 void logit_kl(const float* exact, const float* first, int n, float* out, void* stream);
 /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls

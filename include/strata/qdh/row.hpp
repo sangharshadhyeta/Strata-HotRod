@@ -23,6 +23,7 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/qdh/demand_gate.hpp"
 
 #include <cstdint>
 #include <string>
@@ -55,6 +56,9 @@ struct RowSpec {
     int64_t donor_n_ff_req = 0;     ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_expert_req = 0; ///< optional check against the donor GGUF and the pack header (0: not given)
     float weight = 0.0f;            ///< g, in [0, 1]
+    /// demand gate (spec key `gate`, demand_gate.hpp): signal 0 = no gate (the row is always on); signal 1 = entropy, the row runs only while
+    /// the gate is on (its weight is 0 otherwise, so the row adds nothing and computes nothing)
+    DemandGateParams gate;
     std::string donor_pack;         ///< directory holding native_experts.txt
     std::string donor_shard_dir;    ///< directory holding the GGUF shards that native_experts.txt names (empty: donor_pack)
     /// the --native GGUF: the shard a pack line without a shard column (or with an empty field) reads from, as the engine's

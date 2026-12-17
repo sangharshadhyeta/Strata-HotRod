@@ -109,6 +109,88 @@ null guard (slot_of) and the new kernels, not called. Pool-only host buffers exi
 - Donor blob reads use the pack's native offsets per role (`native_experts.txt`), read by QdhRow; `donor_native`
   is needed for packs whose lines have no shard column.
 
+## Demand gate (spec key `gate`)
+
+Purpose: the donor row (fixed or pool) runs only while the model signals that it needs help. On easy tokens the gate is off and the
+row computes nothing and reads nothing, so the speed is the host's. Written and committed, NOT compiled and NOT run (the main session
+builds; no GPU was touched).
+
+Keys (one key per row, value `gate <signal> [options]`, options in any order, each once):
+
+    gate entropy on 2.5 off 1.5 ema 0.5 dwell 4 warm 8
+
+| option | meaning | default |
+|---|---|---|
+| `entropy` (signal) | the entropy (nats) of the model's next-token distribution at the last accepted row of the window | required |
+| `on T` | enter ON when the EMA of the signal is above T | 2.5 (mostly off) |
+| `off T` | leave ON when the EMA is below T; must be below `on` (hysteresis) | 1.5 |
+| `ema A` | EMA weight of the newest sample, 0 < A <= 1 | 0.5 |
+| `dwell W` | a state holds for at least W windows | 4 |
+| `warm N` | the gate is OFF for the first N windows | 8 |
+
+No `gate` key: the row is always on, and nothing in the gate runs (the ungated path is unchanged).
+
+Signal (computed, no token matching): `logits_entropy_rows` (src/kernels/cuda/verify_kernels.cu), one block per row of the head's
+own logits, max-shifted, in double. It is launched in the head's window graph (record_window) only when some row is gated. The
+window's signal is the entropy of its LAST ACCEPTED row: the row that produced the last token the window emits (the emitted() rule
+of run(): the window ends at the first draft its row before did not confirm). Read after the window's sync with one 4-byte copy
+(qdh_gate_window). Cost: one extra pass over the head's logits per window (n_vocab x T floats read); not measured.
+
+`margin` (the router's rank-8/9 score margin) is NOT built: this tree has no `route_topn_record` and no
+`STRATA_ROUTER_TRACE_SCORES` (the parser refuses it with that reason).
+
+State machine (include/strata/qdh/demand_gate.hpp, `DemandGate::observe`; the Python reference is tools/qdh/gate/gate_sim.py,
+`DemandGate.observe`, with the same rules line by line):
+
+1. Once per window, after it has ended, with the window's signal (NaN: not observed) and its row count.
+2. The window is accounted under the state it RAN with (the state before this step).
+3. windows += 1. A finite signal: ema = sig for the first sample, else A sig + (1 - A) ema; obs += 1.
+4. since += 1 (windows since the last switch; it starts at W, so the first switch is not held back).
+5. If windows >= warm and since >= W and obs > 0: OFF -> ON when ema > on; ON -> OFF when ema < off. A switch sets since = 0.
+6. The result is the state of the NEXT window, from windows that have already run only (no look-ahead; a test checks it).
+
+The state is mirrored in the row's weight g: g = spec weight when ON, g = 0 when OFF, written by `set_weights` between
+windows (the same upload as the pool's pool_fail). A gated row starts at g = 0. Why g and not a skip flag: every launch of
+the row already returns before any work when g == 0 (both maps, k_logits, k_topk, k_gu, k_down, k_add; k_row_begin still
+counts the row as seen), so
+the device side costs only its launch slots; `host_hop` returns at once when the gate is off (no CPU expert, no SSD read,
+no queued read). The pre-stage copies (q, picks, weights, skip) still run each window; they copy stale data that is not read
+(a captured copy cannot be skipped).
+
+Counters (since open, per row; one line `strata qdh gate: ...` after the row's report line, for v2 and pool rows alike, so the
+existing pool line keeps its format): windows on / off, rows on / off (rows = the window's row count T, not emitted tokens),
+switches, the mean signal in on and in off windows with its count, and the state now.
+
+Unset path: with no `gate` key nothing is new at run time. Setting STRATA_QDH_ROW only allocates the gate's T-float buffer in
+the verifier's arena (a size change of the arena, no numerical effect); the entropy launch and the window-end read are skipped
+because no row is gated. With STRATA_QDH_ROW unset nothing is allocated.
+
+Python: `tools/qdh/gate/row_specs.py` (`gate_value`, `parse_gate_value`, the `gate` key in parse_spec_v3, `--gate-entropy-on T`
+and its four companions with `--pool-v3`); tests `tools/qdh/test_row_specs_v3.py` (39 tests, 12 new) and
+`tools/qdh/test_gate_sim.py` (29 tests: warm-up, hysteresis, dwell, EMA, NaN, counters, no look-ahead, entropy, accepted row).
+
+Status line (for docs/STATUS-router.md, which is not on this branch): demand gate on the donor row, entropy signal, written and
+unverified (not compiled, not run).
+
+What is not done / unsure:
+- Not compiled, not run, not measured. The gate's threshold defaults (on 2.5, off 1.5) are guesses until the entropy distribution
+  of real windows is read; the training should set them.
+- The margin signal (see above).
+- Only the head stage (the last layer stage) observes the signal; a layer-split process is not checked. set_weights uses the
+  current device, and the row's device may differ from the head's device under a split (the pool_fail path has the same issue).
+- The gate observes every `Verifier::run` window and every pipelined window (`pl_finish`), except seg probe windows. The prompt
+  prefill (`prefill.run`) is not observed. Whether a few prompt-tail verifier windows are observed was not checked.
+- Batch windows (`batch_launch`, `run_slot_rows`) do not call the gate: the entropy launch is recorded in the shared record_window
+  but nothing reads it there, so a batch capture pays one kernel per window when a row is gated.
+- `qdh_gate_window` reads the entropy after the window. If a gated row exists but the launch was not recorded (the record happened
+  before the spec was read), the gate stays off and one line says so. Ordering was checked by reading init and run only.
+- The pipelined path: `pl_finish` is taken as the window's end; the next window's launch (`pl_launch`) must come after it. Read,
+  not verified under the pipelined loop.
+- The parser's number reading is strtod; the Python reader uses float(). They differ only on hex floats (strtod reads them).
+- SYCL (sycl/src/...) and any HIP build have their own copies of verify.cpp and the kernels; the gate is CUDA-only. The SYCL
+  verify.cpp does not call the new symbols, so it is not broken by them, but it has no gate.
+- The gate turns a row on and off by the weight only; the donor picks are still not gated by rank or weight (see "Not applied").
+
 ## Design points for later: learned choices
 
 Fixed by hand or by a rule today, each a place a learned choice could replace it:
@@ -137,3 +219,5 @@ Fixed by hand or by a rule today, each a place a learned choice could replace it
   `qdh_pool_rows_open`, the apply site (`post_launch` for pool rows), the capture-time zero-doorbell gate.
 - `src/program/generate.cpp`: `qdh_set_host_pool(&pool)` with a scope guard.
 - `tools/qdh/gate/row_specs.py`, `tools/qdh/test_row_specs_v3.py`: writer, reader, tests.
+- `include/strata/qdh/demand_gate.hpp`: the gate state machine (header-only); `tools/qdh/gate/gate_sim.py`, `tools/qdh/test_gate_sim.py`:
+  the Python reference and its tests.

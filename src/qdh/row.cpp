@@ -22,6 +22,7 @@
 #include <exception>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <utility>
 #include <string>
@@ -230,10 +231,73 @@ bool known_key(const std::string& key) {
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib"};
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate"};
     for (const char* k : kKeys)
         if (key == k) return true;
     return false;
+}
+
+// The gate key's value: `<signal> [on T] [off T] [ema A] [dwell W] [warm N]` (words in any order after the signal, each option once).
+// Numbers are read as doubles (strtod), so the Python reference reads the same values.  Defaults: demand_gate.hpp.
+bool parse_gate(const std::string& v, DemandGateParams& g, std::string& err) {
+    std::istringstream ss(v);
+    std::string sig;
+    ss >> sig;
+    if (sig == "entropy") {
+        g.signal = 1;
+    } else {
+        err = "qdh row: gate takes the signal 'entropy' (the router margin signal is not built in this tree): '" + v + "'";
+        return false;
+    }
+    auto num = [&](const std::string& t, double& out) {
+        char* end = nullptr;
+        const double d = std::strtod(t.c_str(), &end);
+        if (t.empty() || end == nullptr || *end != '\0' || !std::isfinite(d)) return false;
+        out = d;
+        return true;
+    };
+    std::vector<std::string> words;
+    for (std::string w; ss >> w;) words.push_back(w);
+    std::set<std::string> seen;
+    for (size_t i = 0; i < words.size(); i += 2) {
+        const std::string& k = words[i];
+        if (i + 1 >= words.size()) {
+            err = "qdh row: gate option '" + k + "' has no value";
+            return false;
+        }
+        const std::string& t = words[i + 1];
+        if (!seen.insert(k).second) {
+            err = "qdh row: gate option '" + k + "' given twice";
+            return false;
+        }
+        bool ok = true;
+        if (k == "on") ok = num(t, g.t_on);
+        else if (k == "off") ok = num(t, g.t_off);
+        else if (k == "ema") ok = num(t, g.ema);
+        else if (k == "dwell") ok = parse_int(t, g.dwell);
+        else if (k == "warm") ok = parse_int(t, g.warm);
+        else {
+            err = "qdh row: unknown gate option '" + k + "' (on, off, ema, dwell, warm)";
+            return false;
+        }
+        if (!ok) {
+            err = "qdh row: gate option '" + k + "' is not a number: " + t;
+            return false;
+        }
+    }
+    if (!(g.ema > 0.0 && g.ema <= 1.0)) {
+        err = "qdh row: gate ema must be in (0, 1]";
+        return false;
+    }
+    if (g.dwell < 0 || g.warm < 0) {
+        err = "qdh row: gate dwell and warm are whole numbers >= 0";
+        return false;
+    }
+    if (!(g.t_off < g.t_on)) {
+        err = "qdh row: gate off must be below on (hysteresis); give both";
+        return false;
+    }
+    return true;
 }
 
 // One row's keys (kv, read and checked for unknown and repeated keys) into s.  The v2 rules and messages are unchanged; `pick router`
@@ -415,6 +479,7 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
         err = "qdh row: a low-rank map's rank must be at least 1";
         return false;
     }
+    if (kv.count("gate") != 0 && !parse_gate(kv.at("gate"), r.gate, err)) return false;
     s = r;
     return true;
 }

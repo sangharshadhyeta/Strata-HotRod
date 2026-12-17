@@ -140,22 +140,92 @@ def pack_check(pack, native, label):
 POOL_PAIRS = [(0, 0, "a00_b00"), (1, 1, "a01_b01"), (2, 2, "a02_b02"), (4, 5, "a04_b05"), (14, 22, "a14_b22")]
 POOL_KEYS = ("topk", "pool_ram_mib", "min_prob", "scale")
 V2_ROUTER_KEYS = ("donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
+# the demand gate (spec key `gate`, include/strata/qdh/demand_gate.hpp): its defaults and the reader that mirrors the engine's parse_gate
+GATE_DEFAULTS = {"on": 2.5, "off": 1.5, "ema": 0.5, "dwell": 4, "warm": 8}
+GATE_SIGNALS = ("entropy",)
+GATE_INT_OPTS = ("dwell", "warm")
 V3_KEYS = ("host_layer", "donor_layer", "weight", "donor_pack", "donor_shard_dir", "donor_native", "dump_rows",
            "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank", "fwd_in_mean", "fwd_out_mean",
            "bwd_in_mean", "bwd_out_mean", "donor_n_embd", "donor_n_ff", "donor_n_expert", "pick", "topk", "pool_ram_mib",
            "min_prob", "scale", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
-           "donor_profile")
+           "donor_profile", "gate")
 REQUIRED = ("host_layer", "donor_layer", "weight", "donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
 
 
-def pool_block(host_layer, donor_layer, maps, donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale):
-    """One pool row's lines (a block of a v3 spec, no `row` line in it).  scale True: the router's softmax weights; False: unit weights."""
+def gate_value(signal="entropy", **opts):
+    """The value of a `gate` key: the signal, then all five options in the engine's order (defaults from GATE_DEFAULTS).  Refuses what
+    the engine refuses: an unknown signal or option, ema outside (0, 1], dwell or warm below 0, off not below on."""
+    if signal not in GATE_SIGNALS:
+        raise ValueError("gate takes the signal entropy: %r" % (signal,))
+    g = dict(GATE_DEFAULTS)
+    for k, v in opts.items():
+        if k not in GATE_DEFAULTS:
+            raise ValueError("unknown gate option %r" % (k,))
+        if v is not None:
+            g[k] = v
+    if not 0.0 < float(g["ema"]) <= 1.0:
+        raise ValueError("gate ema must be in (0, 1]")
+    if int(g["dwell"]) < 0 or int(g["warm"]) < 0:
+        raise ValueError("gate dwell and warm are whole numbers >= 0")
+    if not float(g["off"]) < float(g["on"]):
+        raise ValueError("gate off must be below on (hysteresis); give both")
+    parts = [signal]
+    for k in ("on", "off", "ema", "dwell", "warm"):
+        parts.append(k)
+        parts.append(repr(float(g[k])) if k in ("on", "off", "ema") else str(int(g[k])))
+    return " ".join(parts)
+
+
+def parse_gate_value(value):
+    """Reference reader of a `gate` value (the rules of row.cpp parse_gate): returns the parameter dict, or raises ValueError."""
+    words = value.split()
+    if not words or words[0] not in GATE_SIGNALS:
+        raise ValueError("gate takes the signal 'entropy' (the router margin signal is not built in this tree): %r" % value)
+    g = dict(GATE_DEFAULTS)
+    seen = set()
+    rest = words[1:]
+    for i in range(0, len(rest), 2):
+        k = rest[i]
+        if i + 1 >= len(rest):
+            raise ValueError("gate option %r has no value" % k)
+        t = rest[i + 1]
+        if k in seen:
+            raise ValueError("gate option %r given twice" % k)
+        seen.add(k)
+        if k not in GATE_DEFAULTS:
+            raise ValueError("unknown gate option %r (on, off, ema, dwell, warm)" % k)
+        if "_" in t:   # strtod and strtoll (the engine) read no digit separators; Python's float and int would
+            raise ValueError("gate option %r is not a number: %s" % (k, t))
+        try:
+            if k in GATE_INT_OPTS:
+                g[k] = int(t)
+            else:
+                x = float(t)
+                if x != x or x in (float("inf"), float("-inf")):
+                    raise ValueError
+                g[k] = x
+        except ValueError:
+            raise ValueError("gate option %r is not a number: %s" % (k, t))
+    if not 0.0 < g["ema"] <= 1.0:
+        raise ValueError("gate ema must be in (0, 1]")
+    if g["dwell"] < 0 or g["warm"] < 0:
+        raise ValueError("gate dwell and warm are whole numbers >= 0")
+    if not g["off"] < g["on"]:
+        raise ValueError("gate off must be below on (hysteresis); give both")
+    return g
+
+
+def pool_block(host_layer, donor_layer, maps, donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale, gate=None):
+    """One pool row's lines (a block of a v3 spec, no `row` line in it).  scale True: the router's softmax weights; False: unit weights.
+    gate: a gate value (gate_value) or None (always on)."""
     lines = ["host_layer %d" % host_layer, "donor_layer %d" % donor_layer, "pick router", "topk %d" % topk,
              "pool_ram_mib %d" % pool_ram_mib]
     if min_prob:
         lines.append("min_prob %s" % min_prob)
     if scale:
         lines.append("scale router")
+    if gate is not None:
+        lines.append("gate %s" % gate)
     lines += ["weight %s" % weight, "donor_pack %s" % donor_pack, "donor_shard_dir %s" % donor_gguf]
     if native:
         lines.append("donor_native %s" % native)
@@ -172,7 +242,7 @@ def pool_maps(tag):
 
 
 def pool_spec_v3(title, weight=0.1, topk=1, pool_ram_mib=512, min_prob=0.0, scale=False, pairs=None, donor_pack=DONOR_PACK,
-                 donor_gguf=DONOR_GGUF, native=DONOR_NATIVE):
+                 donor_gguf=DONOR_GGUF, native=DONOR_NATIVE, gate=None):
     """A v3 spec text: one `pick router` row per (host layer, donor layer, map tag) in `pairs` (default: the five fitted pairs), the rows
     separated by a line `row`.  Returns the text (nothing is written, no map is read)."""
     pairs = POOL_PAIRS if pairs is None else pairs
@@ -180,7 +250,7 @@ def pool_spec_v3(title, weight=0.1, topk=1, pool_ram_mib=512, min_prob=0.0, scal
     for i, (h, d, tag) in enumerate(pairs):
         if i > 0:
             out.append("row")
-        out += pool_block(h, d, pool_maps(tag), donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale)
+        out += pool_block(h, d, pool_maps(tag), donor_pack, donor_gguf, native, weight, topk, pool_ram_mib, min_prob, scale, gate)
     return "\n".join(out) + "\n"
 
 
@@ -236,6 +306,8 @@ def parse_spec_v3(text):
         w = float(kv["weight"])
         if not 0.0 <= w <= 1.0:
             raise ValueError("weight must be in [0, 1]")
+        if "gate" in kv:
+            parse_gate_value(kv["gate"])
         rows.append(dict(kv))
     hosts = [int(r["host_layer"]) for r in rows]
     for i in range(len(hosts)):
@@ -262,10 +334,24 @@ def main():
     ap.add_argument("--pool-ram-mib", type=int, default=512, help="the RAM tier's budget (MiB) of the pool rows")
     ap.add_argument("--min-prob", type=float, default=0.0)
     ap.add_argument("--scale", action="store_true", help="softmax weights (scale router) instead of unit weights")
+    ap.add_argument("--gate-entropy-on", type=float, metavar="T", help="pool rows: the demand gate on the entropy (nats); enters ON above T")
+    ap.add_argument("--gate-entropy-off", type=float, metavar="T", help="with --gate-entropy-on: leaves ON below T (default 1.5)")
+    ap.add_argument("--gate-ema", type=float, help="with --gate-entropy-on: EMA weight of the newest sample (default 0.5)")
+    ap.add_argument("--gate-dwell", type=int, help="with --gate-entropy-on: windows a state holds (default 4)")
+    ap.add_argument("--gate-warm", type=int, help="with --gate-entropy-on: windows held off at the start (default 8)")
     a = ap.parse_args()
+    gate = None
+    gate_flags = {"on": a.gate_entropy_on, "off": a.gate_entropy_off, "ema": a.gate_ema, "dwell": a.gate_dwell, "warm": a.gate_warm}
+    if any(v is not None for v in gate_flags.values()):
+        if a.gate_entropy_on is None:
+            ap.error("the gate options need --gate-entropy-on T")
+        try:
+            gate = gate_value("entropy", **gate_flags)
+        except ValueError as e:
+            ap.error(str(e))
     if a.pool_v3:
         text = pool_spec_v3("donor pool: five fitted pairs", weight=a.weight, topk=a.topk, pool_ram_mib=a.pool_ram_mib,
-                            min_prob=a.min_prob, scale=a.scale)
+                            min_prob=a.min_prob, scale=a.scale, gate=gate)
         with open(a.pool_v3, "w") as f:
             f.write(text)
         print("wrote", a.pool_v3)

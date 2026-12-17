@@ -439,6 +439,9 @@ public:
     /// QDH M5 (STRATA_QDH_ROW on the window path): the request's counter line, "" when the decode row is off.  Called at the request's end
     /// whatever the stand-in learner's state (the line and the dump file do not depend on it).
     std::string qdh_row_report();
+    /// QDH demand gate (spec key `gate`): after a window has ended and its tokens and out are final, the signal of its last accepted row
+    /// (the head's entropy, logits_entropy_rows) goes to every gated row (DecodeRow::gate_window).  Head stage only; nothing when no row is gated.
+    void qdh_gate_window(int T, const int32_t* tokens, const int32_t* out);
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
     /// per layer, experts ranked by use x best err / (decayed demand misses + 1); the top decile gets factor 4 (kept), the bottom decile 0.25
@@ -1210,6 +1213,8 @@ private:
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
+    float* gate_ent_ = nullptr;        ///< QDH demand gate: the head's entropy per row (T floats; null unless STRATA_QDH_ROW is set)
+    bool gate_ent_live_ = false;       ///< the head's window graph holds the entropy launch (set at record time when a gated row exists)
     float* dyn_gap_ = nullptr;         ///< STRATA_ROUTE_BUDGET_DYN: the head's top-1 minus top-2 raw logit per row (T floats; off: none)
     int32_t* dyn_top1_ = nullptr;      ///< STRATA_FRAGILE_RECHECK: the head's top-1 id per row (T ints; off: none); flips are judged on it
     float* row_shift_ = nullptr;       ///< STRATA_FRAGILE_RECHECK: per row, the stand-ins' moves this stage's layers made (T floats; off: none)
