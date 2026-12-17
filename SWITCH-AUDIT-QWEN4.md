@@ -63,7 +63,7 @@ updated to say this. No new learner was added. The inventory row "none (comment 
 
 - g++ -fsyntax-only (the given flags): src/prefill/prefill.cpp (after each edit, 0 errors), src/program/generate.cpp (0 errors).
 - nvcc -c src/prefill/moe_fused_iq.cu: 0 errors. The command as given fails at baseline too (`ggml-common.h` not found, moe_fused_iq.cu:39).
-  I added `-I /home/Projects/Strata/third_party/llama.cpp/ggml/src` (where ggml-common.h lives). Output went to /tmp/audit_check.o.
+  I added `-I /home/Projects/hotrod/Strata/third_party/llama.cpp/ggml/src` (where ggml-common.h lives). Output went to /tmp/audit_check.o.
 
 ## Numeric literals in the diff
 

@@ -4,7 +4,7 @@ Release: `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (the generic, unpruned on
 Target variant: **IQ3_S. LOCKED by the user on 2026-10-08. No further variant comparison.** The Q2_0 header was read earlier and is kept only as a size reference.
 
 **DECISION (user, 2026-10-10): this is no longer a from-scratch engine.** We fork Strata (branch `solid-wins` in
-`/home/Projects/Strata`, C++/CUDA engine with a Python server) and port solid.cpp's measured wins into it one concept at
+`/home/Projects/hotrod/Strata`, C++/CUDA engine with a Python server) and port solid.cpp's measured wins into it one concept at
 a time, each step built and tested against the previous build before the next (the hot-rod rule). This supersedes the
 earlier lines "written from scratch", "Host language: Python" and "GPU kernel route and allowed libraries: [OPEN]"
 (Strata's existing kernels and dequantisers are the route; vLLM and solid.cpp stay read-only references). Sections 1-11

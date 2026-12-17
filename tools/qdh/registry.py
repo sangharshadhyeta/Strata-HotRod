@@ -17,7 +17,7 @@ engine's xxHash64-style rounds) into a per-file digest; the list digest hashes r
 the value against the engine-written online-tune.txt sidecar of each pack (its first line carries the fingerprint).
 
 numpy is not needed. gguf-py is read from the engine's third_party copy. Run with
-  nice -n 19 /home/Projects/Strata/.venv/bin/python tools/qdh/registry.py init
+  nice -n 19 /home/Projects/hotrod/Strata/.venv/bin/python tools/qdh/registry.py init
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ import sys
 import time
 import sqlite3
 
-GGUF_PY = "/home/Projects/Strata/third_party/llama.cpp/gguf-py"
+GGUF_PY = "/home/Projects/hotrod/Strata/third_party/llama.cpp/gguf-py"
 DEFAULT_REGISTRY = "/mnt/nvme/strata-data/qdh/registry.sqlite"
 
 HOST_GGUF_DIR = "/home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL"

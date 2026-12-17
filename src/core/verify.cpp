@@ -11,7 +11,10 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/core/subfit_learn.hpp"
 #include "strata/core/risk_concentration.hpp"
+#include "strata/core/harm_idle.hpp"
 #include "strata/kernels/subfit_capture.hpp"
+#include "strata/kernels/qdh_row_apply.hpp"   // QDH phase 2, M5: the donor row on the decode path
+#include "strata/qdh/row_decode.hpp"
 #include <random>
 #include "strata/core/route_control.hpp"
 #include <cstring>
@@ -398,6 +401,7 @@ struct RouteResidentCfg {
     bool brake_on = true;                     ///< STRATA_FRAGILE_BRAKE: the per-request brake (off: req_b is auto_b for every request)
     float req_b = 0.1f;                       ///< this request's decode budget
     long long req_rc = 0, req_fl = 0;         ///< this request's re-checks and flips since its last brake
+    long long ho_rc = 0, ho_fl = 0;           ///< STRATA_HARM_IDLE: replayed rows settled and flipped (route_harm_idle_settle; the idle log line)
     long long req_tok = 0;                    ///< this request's committed decode tokens since its last brake (route_req_commit)
     long long req_wins = 0;                   ///< this request's decode windows (the grow check every kBrakeWindows)
     long long req_brakes = 0;                 ///< this request's brakes (the stats line takes it at the end)
@@ -2613,6 +2617,83 @@ long long g_sub_req_corr = 0, g_sub_req_subs = 0, g_sub_req_refused = 0;   // th
 std::unique_ptr<strata::core::subfit_learn::Learner> g_sub_learn;   // created with the stand-in learner's dims (make_sub_learn)
 std::unique_ptr<strata::core::subfit_learn::UploadPacker> g_sub_packer;   // the host side of the device tables (the mirror, the writes)
 uint64_t g_sub_learn_req = 0;                                         // the learner's samples since the request's end (the stats line)
+
+// QDH phase 2, M5 (STRATA_QDH_ROW on the window path; docs/qdh-proposals/engine_m5_notes.md).  Opened once, from Verifier::run (host code,
+// before any window is captured: the device allocations must not happen under a capture).  Unset: nothing is opened or allocated.
+std::vector<std::unique_ptr<strata::qdh::DecodeRow>> g_qdh_decs;   // one per row of the spec (v3 rows; one for v2)
+bool g_qdh_dec_tried = false;
+void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool blocked) {
+    if (g_qdh_dec_tried) return;
+    const char* spec = std::getenv("STRATA_QDH_ROW");
+    if (spec == nullptr || spec[0] == '\0') return;
+    g_qdh_dec_tried = true;
+    if (std::getenv("STRATA_QDH_TRIGGER") != nullptr && std::getenv("STRATA_QDH_TRIGGER")[0] != '\0') {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_TRIGGER is set, but the router's risk writer is not wired yet; the decode row is off\n");
+        return;
+    }
+    if (blocked) {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path (the loop adapter, latent experts or the remote expert "
+                             "option is on); the decode row is off\n");
+        return;
+    }
+    std::vector<strata::qdh::RowSpec> rows;
+    std::string err;
+    if (!strata::qdh::load_spec_rows(spec, rows, err)) {
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
+        return;
+    }
+    // the donor RAM tier: one per process, shared by the pool rows (budget: the largest pool_ram_mib of the spec)
+    uint64_t tier_mib = 0;
+    int n_pool = 0;
+    for (const auto& rs : rows)
+        if (rs.pool) {
+            tier_mib = std::max<uint64_t>(tier_mib, (uint64_t) rs.pool_ram_mib);
+            ++n_pool;
+        }
+    std::shared_ptr<strata::qdh::DonorTier> tier;
+    if (n_pool > 0) tier = std::make_shared<strata::qdh::DonorTier>(tier_mib << 20, (int) rows.size());
+    std::vector<std::unique_ptr<strata::qdh::DecodeRow>> ds;
+    for (size_t ri = 0; ri < rows.size(); ++ri) {
+        const auto& rs = rows[ri];
+        auto d = std::make_unique<strata::qdh::DecodeRow>();
+        if (!d->open(rs, n_embd, n_layers, max_t, tier, (int) ri, err)) {
+            std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
+            return;
+        }
+        ds.push_back(std::move(d));
+    }
+    for (const auto& d : ds) {
+        if (d->pool()) {
+            std::fprintf(stderr, "strata qdh: donor pool on layer %lld (donor layer %lld, weight %.3f, device memory %.1f MB, pinned host %.1f MB, "
+                                 "RAM tier %llu MiB)\n",
+                         (long long) d->host_layer(), (long long) d->donor_layer(), (double) d->spec_weight(),
+                         (double) d->device_bytes() / 1048576.0, (double) d->host_bytes() / 1048576.0, (unsigned long long) tier_mib);
+        } else {
+            std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window, device memory %.1f MB)\n",
+                         (long long) d->host_layer(), (double) d->spec_weight(), (long long) max_t, (double) d->device_bytes() / 1048576.0);
+        }
+    }
+    g_qdh_decs = std::move(ds);
+}
+// Between windows (before the window's graph is launched on `cs`): each row's dump poll, and the pool update (no-op for a v2 row).
+void qdh_between_windows() {
+    for (auto& d : g_qdh_decs) d->poll_dump();
+}
+// Pool rows (v3): the device part before the host's expert compute, at the router stage of layer l (before the doorbell); and the host's
+// compute of the picks, after the layer's doorbell wait and before the pool call of the layer.  Unset or no pool row: nothing.
+void qdh_pre_stage(int64_t l, int64_t tb, int n, const float* x_tb, cudaStream_t cs) {
+    for (auto& d : g_qdh_decs)
+        if (d->pool() && d->host_layer() == l && n > 0) d->pre_launch(tb, n, x_tb, cs);
+}
+void qdh_host_hop(int64_t l, int64_t tb, int n) {
+    for (auto& d : g_qdh_decs)
+        if (d->pool() && d->host_layer() == l && n > 0) d->host_hop(tb, n);
+}
+bool qdh_pool_rows_open() {
+    for (auto& d : g_qdh_decs)
+        if (d->pool()) return true;
+    return false;
+}
 // SPEC-substitute-fit shadow samples: the idle-time CPU evaluation of the stand-in on the exact input (subfit_shadow.hpp)
 std::unique_ptr<strata::core::subfit_shadow::Queue> g_shadow;
 std::string g_subfit_pack;                                            // --pack (Verifier::subfit_set_pack)
@@ -3313,6 +3394,14 @@ std::string Verifier::subfit_learn_report() {
                   (unsigned long long) sst.failed, (unsigned long long) g_shadow_nomatch, g_shadow ? g_shadow->pending() : (size_t) 0);
     g_shadow_taken = g_shadow_listed = g_shadow_nomatch = 0;
     return std::string(buf) + b2;
+}
+
+// QDH M5: the donor row's counter line for the request (rows applied / seen, and in router mode the picks and misses), "" when the row is
+// off.  Its own function, not part of the stand-in line: the row runs without the stand-in learner.
+std::string Verifier::qdh_row_report() {
+    std::string out;
+    for (auto& d : g_qdh_decs) out += d->report();
+    return out;
 }
 
 std::string Verifier::standin_learn_report() {
@@ -4231,6 +4320,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     }
                 }
             }
+            // QDH pool rows (v3): the host computes the donor picks in every window, so the doorbell must ring: no zero-doorbell graph
+            qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || strata::kernels::loop_adapter().loaded());
+            all_ok = all_ok && !qdh_pool_rows_open();
             all_resident_ = all_ok;
         }
     }
@@ -6035,6 +6127,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    mixed_ + (size_t) tb * N, (int) l, K, N, sp_.x, sp_.w, sp_.flag, cs);
         }
         if (!stage_mark(cs, kStRouter, err)) return false;
+        qdh_pre_stage(l, tb, n, mixed_ + (size_t) tb * N, cs);   // QDH pool rows: the donor's device part before the doorbell (no-op unless a pool row)
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -6469,6 +6562,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             MoEBuffers mb = ss.moe;
             mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
+        }
+        // QDH phase 2, M5 (STRATA_QDH_ROW): the donor row of the host layer, after the combine (bo_ is whole) and before the stream write.
+        // The routed part is the same combine with the shared row zeroed (the same variant as above, so the same hit rows); then
+        // bo_ += g[t] * (y - routed) on the device (rows with g == 0 untouched).  Unset: g_qdh_decs is empty and nothing here runs.
+        for (auto& dp : g_qdh_decs) {   // (one row per host layer: at most one matches l)
+            if (dp->host_layer() != l || n <= 0) continue;
+            strata::qdh::DecodeRow& qd = *dp;
+            float* const rt = qd.routed_dev() + (size_t) tb * N;
+            if (sg_gated_[grp]) {
+                native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, qd.zero_dev(), sh_g_ + tb, rt, N, K, n, cs, nullptr);
+            } else if (hits_in_combine) {
+                native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K, qd.zero_dev(), rt,
+                                                    N, K, n, cs, nullptr, nullptr, nullptr);
+            } else if (dec_batch && !g_no_combine_multi && n > 1 && native_moe_combine_enabled()) {
+                native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, qd.zero_dev(), rt, N, K, n, cs, nullptr);
+            } else {
+                for (int t = tb; t < te; ++t) {
+                    float* const ro = qd.routed_dev() + (size_t) t * N;
+                    if (learn) {   // the stand-in learner's per-row combine, without its tap (the tap records the shared-row sums; the row needs none)
+                        if (native_moe_combine_enabled())
+                            strata::kernels::native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, qd.zero_dev(), ro, g.n_embd, K, cs, nullptr);
+                        else
+                            strata::kernels::moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, qd.zero_dev(), ro, g.n_embd, K, cs, nullptr);
+                    } else {
+                        MoEBuffers mb = ss.moe;
+                        mb.weights = w_ + t * K; mb.shared = qd.zero_dev();
+                        if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, ro, cs, err)) return false;
+                    }
+                }
+            }
+            if (qd.pool())
+                qd.post_launch(tb, n, mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, cs);
+            else
+                strata::kernels::qdh_row_apply(qd.args(mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, tb, n), cs);
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
@@ -7838,6 +7965,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    // QDH phase 2, M5: the donor row's device state, allocated here (host code, before any window of this call is captured)
+    qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
+    qdh_between_windows();   // QDH M5: the dump slots taken by the last window (between windows: the last window has ended)
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -8128,6 +8258,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (lp_host_k) sink_.cpu_jobs = 0;
         // E14: the visit whose D rows a latent CPU share waits for (the same index the D stage's doorbell counts; the pool runs on this thread)
         strata::core::latent_visit_current() = (int64_t) (k / G);
+        qdh_host_hop(l, tb, n);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -8545,6 +8676,49 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     }
     std::fflush(out);
     return true;
+}
+
+// STRATA_HARM_IDLE: the exact top-1 of each row of the last window, in memory (window_logprobs' head read and argmax rule, no output).
+bool Verifier::window_exact_top1(int T, int32_t* top1, std::string& err) {
+    if (next_ != nullptr) return next_->window_exact_top1(T, top1, err);
+    const OnDevice on_device(device_);
+    if (n_vocab_ <= 0 || T <= 0 || top1 == nullptr) {
+        err = "window_exact_top1: no head logits for this window";
+        return false;
+    }
+    std::vector<float> h((size_t) T * (size_t) n_vocab_);
+#if defined(STRATA_GPU_METAL)
+    for (int t = 0; t < T; ++t)
+        if (!strata::metal_engine::window_copy_logits(metal_, t, h.data() + (size_t) t * (size_t) n_vocab_)) {
+            err = "window_exact_top1: the head logits copy failed";
+            return false;
+        }
+#else
+    if (head_logits_ == nullptr) {
+        err = "window_exact_top1: no head logits for this window";
+        return false;
+    }
+    // run() synchronized cs_ before returning, so the head of this window is complete
+    if (cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "window_exact_top1: the head logits copy failed";
+        return false;
+    }
+#endif
+    for (int t = 0; t < T; ++t)
+        top1[t] = (int32_t) strata::core::harm_idle_argmax(h.data() + (size_t) t * (size_t) n_vocab_, n_vocab_);
+    return true;
+}
+
+// STRATA_HARM_IDLE: a replayed row's flip, counted into the budget test's running arm (the same arrays route_fragile_settle feeds).
+void Verifier::route_harm_idle_settle(int arm, bool flipped) {
+    RouteResidentCfg& c = route_resident_cfg();
+    const int a = arm == 1 ? 1 : 0;
+    ++c.ho_rc;
+    ++c.auto_rc[a];
+    if (flipped) {
+        ++c.ho_fl;
+        ++c.auto_fl[a];
+    }
 }
 
 namespace { bool g_commit_async = false; }
@@ -10531,6 +10705,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
+    qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());   // QDH M5 (host, before capture)
+    qdh_between_windows();   // QDH M5: the dump slots taken by the last window
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
@@ -11156,6 +11332,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (aw_M_ > 0) attnw_dispatch(l, tb, n);   // STRATA_ATTNW_DECODE: this layer's rows' window (off: nothing)
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) (fl_k_ / G)].pass));
         strata::core::latent_visit_current() = (int64_t) (fl_k_ / G);   // E14: the plan step whose D rows the latent share waits for
+        qdh_host_hop(l, tb, n);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);

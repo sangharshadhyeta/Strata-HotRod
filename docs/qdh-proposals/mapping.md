@@ -2,7 +2,7 @@
 
 Status: design proposal, read-only. No code, builds, engine runs or downloads.
 
-Sources: the QDH README is `/home/Projects/Strata-living/README.md` (branch `living-model-q4`), read at Part II §3-5 and Part III §8-9; the brief's facts; `docs/DESIGN-living-model.md` and `SPEC.md` (HC = 4 streams, no layer norm, IMRoPE n_rot 64, base 1e7).
+Sources: the QDH README is `/home/Projects/hotrod/Strata-living/README.md` (branch `living-model-q4`), read at Part II §3-5 and Part III §8-9; the brief's facts; `docs/DESIGN-living-model.md` and `SPEC.md` (HC = 4 streams, no layer norm, IMRoPE n_rot 64, base 1e7).
 
 Direction conflict: the README makes QFN the host and the 35B a donor whose experts are adapted toward QFN's functional capability (§3.3, §5). The brief makes the 35B the host and QFN the donor. The maps below serve the brief. Under the README's direction, the same maps would be fitted the other way (35B -> QFN); M_out is approximately the pseudo-inverse of M_in only when the fit is near-orthogonal, so fit both directions and measure. Confirm which direction is intended.
 

@@ -1,6 +1,6 @@
 # QDH selection: mask and escalation set (RCO/GSQ-style), design proposal
 
-Read-only design, 14 Dec 2026. No code, builds, engine runs, GPU or downloads. Engine refs are to /home/Projects/Strata-q4 (same engine code as Strata-living).
+Read-only design, 14 Dec 2026. No code, builds, engine runs, GPU or downloads. Engine refs are to /home/Projects/hotrod/Strata-q4 (same engine code as Strata-living).
 
 ## 0. What the engine has today
 

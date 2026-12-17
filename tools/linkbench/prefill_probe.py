@@ -11,7 +11,7 @@ import json, os, sys, time, urllib.request
 url, name, repeats = sys.argv[1], sys.argv[2], int(sys.argv[3])
 T = "/root/.claude/jobs/743230e4/tmp"
 lengths = [int(x) for x in os.environ.get("PF_LENGTHS", "100,400,1600").split(",")]
-text = open("/home/Projects/Strata/SPEC.md", encoding="utf-8").read()
+text = open("/home/Projects/hotrod/Strata/SPEC.md", encoding="utf-8").read()
 
 
 def ask(prompt):

@@ -2,7 +2,7 @@
 
 Machine: RTX 3060 12 GB, i5-12400F, 31 GB RAM, NVMe on a PCIe 3.0 link (3.1 GB/s, one expert read ~0.55 ms).
 Model: Qwen3.8-Flash-Next IQ3_S (since 24 Oct the abliterated one on 8095). Sources: tools/predictor/README.md and
-docs/perf-ideas.md on branch router-predictor-trace (/home/Projects/Strata-pred), docs/NEXT-STEPS-2026-10-22.md on main,
+docs/perf-ideas.md on branch router-predictor-trace (/home/Projects/hotrod/Strata-pred), docs/NEXT-STEPS-2026-10-22.md on main,
 the job logs of 24 Oct, solid.cpp's docs/plan.md.
 
 ## The job

@@ -1,0 +1,527 @@
+// src/qdh/row_decode.cpp - QDH phase 2: the donor row's device state and, for pool rows (v3), the host compute.
+// See include/strata/qdh/row_decode.hpp for the sequence of one window.
+#include "strata/qdh/row_decode.hpp"
+
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/f16_bits.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace strata::qdh {
+namespace {
+
+strata::kernels::cpu::ExpertPool* g_host_pool = nullptr;   // qdh_set_host_pool
+
+// Allocates bytes on the device and clears them.  Synchronous: this runs before a window.
+bool alloc_zero(void** dev, size_t bytes, const char* what, std::string& err) {
+    if (cudaMalloc(dev, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: no device memory for ") + what + " (" + std::to_string(bytes / 1048576) + " MB)";
+        return false;
+    }
+    if (cudaMemset(*dev, 0, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: clearing ") + what + " failed";
+        return false;
+    }
+    return true;
+}
+
+// Pinned host memory (page-locked, so the captured copies to and from it run at the copy engine's rate), cleared.
+bool alloc_pinned(void** host, size_t bytes, const char* what, std::string& err) {
+    if (cudaHostAlloc(host, bytes > 0 ? bytes : 4, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: no pinned host memory for ") + what;
+        return false;
+    }
+    std::memset(*host, 0, bytes > 0 ? bytes : 4);
+    return true;
+}
+
+// Copies a host array of n elements of type T to a new device array (its size is checked by the caller).
+template <typename T>
+bool upload(T** dev, const T* host, size_t n, const char* what, std::string& err) {
+    if (!alloc_zero((void**) dev, std::max<size_t>(n, 1) * sizeof(T), what, err)) return false;
+    if (n > 0 && cudaMemcpy(*dev, host, n * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("qdh row: copy of ") + what + " to the device failed";
+        return false;
+    }
+    return true;
+}
+
+// A float vector as fp16 on the device.
+bool upload_half(uint16_t** dev, const std::vector<float>& v, const char* what, std::string& err) {
+    std::vector<uint16_t> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h[i] = strata::kernels::f16_from_f32(v[i]);
+    return upload<uint16_t>(dev, h.data(), h.size(), what, err);
+}
+
+}  // namespace
+
+void qdh_set_host_pool(strata::kernels::cpu::ExpertPool* pool) { g_host_pool = pool; }
+
+DecodeRow::~DecodeRow() { release(); }
+
+void DecodeRow::release() {
+    void** all[] = {(void**) &fwd_in_, (void**) &fwd_out_, (void**) &bwd_in_, (void**) &bwd_out_, (void**) &fwd_W_, (void**) &fwd_U_,
+                    (void**) &fwd_V_, (void**) &bwd_W_, (void**) &bwd_U_, (void**) &bwd_V_, (void**) &gate_, (void**) &up_, (void**) &down_,
+                    (void**) &router_w_, (void**) &slot_of_, (void**) &routed_, (void**) &zero_, (void**) &g_, (void**) &q_, (void**) &lr_,
+                    (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
+                    (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
+                    (void**) &dump_pick_, (void**) &dump_n_};
+    for (void** p : all) {
+        if (*p != nullptr) (void) cudaFree(*p);
+        *p = nullptr;
+    }
+    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hskip_};
+    for (void** p : pinned) {
+        if (*p != nullptr) (void) cudaFreeHost(*p);
+        *p = nullptr;
+    }
+    fwd_dev_ = kernels::QdhMapDev{};
+    bwd_dev_ = kernels::QdhMapDev{};
+    src_.reset();
+    tier_.reset();
+    nact_.clear();
+    tmp_.clear();
+    picks_host_ = hits_ = misses_ = skipped_host_ = 0;
+    pool_ = false;
+    pool_off_ = false;
+    device_bytes_ = host_bytes_ = 0;
+    open_ = false;
+}
+
+bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layers, int64_t max_t, std::shared_ptr<DonorTier> tier, int tier_row,
+                     std::string& err) {
+    release();
+    if (s.host_layer >= host_n_layers) {
+        err = "qdh row: host layer " + std::to_string(s.host_layer) + " is past the model's " + std::to_string(host_n_layers) + " layers";
+        return false;
+    }
+    if (s.pool && (!tier || tier_row < 0)) {
+        err = "qdh row: a pool row needs the donor RAM tier";
+        return false;
+    }
+    auto rowp = std::make_shared<QdhRow>();
+    if (!rowp->open(s, host_n_embd, err)) return false;
+    QdhRow& row = *rowp;
+    const bool pool = s.pool;
+    const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff(), NE = row.donor_n_expert();
+    router_ = row.router_mode();
+    pool_ = pool;
+    const Map& fm = row.fwd();
+    const Map& bm = row.bwd();
+    const int64_t K = router_ ? s.donor_top_n : 1;
+    const int64_t C = pool ? 0 : (int64_t) row.candidates().size();   // v2 candidates on the device; a pool keeps none
+    rmax_ = std::max<int64_t>(1, std::max(fm.rank, bm.rank));
+    host_layer_ = s.host_layer;
+    donor_layer_ = s.donor_layer;
+    H_ = H;
+    Q_ = Q;
+    F_ = F;
+    NE_ = NE;
+    K_ = K;
+    C_ = C;
+    max_t_ = max_t;
+    weight_ = s.weight;
+    renorm_ = s.donor_renorm;
+    min_prob_ = s.min_prob;
+    size_t bytes = 0, pinned = 0;
+    auto count = [&](size_t n, size_t elt) { bytes += n * elt; };
+    if (pool) {
+        src_ = rowp;
+        tier_ = tier;
+        tier_row_ = tier_row;
+    }
+    const size_t T = (size_t) max_t;
+
+    // 1. v2: the candidate experts, fp16 (gate and up [C][F][Q], down [C][Q][F]).  A pool has none on the device.
+    if (!pool) {
+        std::vector<float> gate, up, down;
+        std::vector<float> gh, uh, dh;
+        gh.reserve((size_t) (C * F * Q));
+        uh.reserve((size_t) (C * F * Q));
+        dh.reserve((size_t) (C * Q * F));
+        for (size_t c = 0; c < (size_t) C; ++c) {
+            if (!row.dense_expert(c, gate, up, down)) {
+                err = "qdh row: a candidate expert has no ggml dequantiser";
+                return false;
+            }
+            gh.insert(gh.end(), gate.begin(), gate.end());
+            uh.insert(uh.end(), up.begin(), up.end());
+            dh.insert(dh.end(), down.begin(), down.end());
+        }
+        if (!upload_half(&gate_, gh, "the donor experts (gate)", err) || !upload_half(&up_, uh, "the donor experts (up)", err) ||
+            !upload_half(&down_, dh, "the donor experts (down)", err))
+            return false;
+        count((size_t) (2 * C * F * Q + C * Q * F), 2);
+        std::vector<float>().swap(gh);
+        std::vector<float>().swap(uh);
+        std::vector<float>().swap(dh);
+        // 2. v2: the candidate slot of each donor expert (-1 when not a candidate)
+        std::vector<int32_t> slot((size_t) NE, -1);
+        for (size_t c = 0; c < row.candidates().size(); ++c) slot[(size_t) row.candidates()[c]] = (int32_t) c;
+        if (!upload<int32_t>(&slot_of_, slot.data(), slot.size(), "the candidate slots", err)) return false;
+        count((size_t) NE, 4);
+    }
+
+    // 3. the router (router mode), fp16 [NE][Q]
+    if (router_ && !upload_half(&router_w_, row.router_dense(), "the donor router", err)) return false;
+    if (router_) count((size_t) (NE * Q), 2);
+
+    // 4. the maps: fp16 weights (dense W, or U and V), fp32 means.  The device view: the pointers and dims the kernels take.
+    auto map_up = [&](const Map& m, uint16_t** W, uint16_t** U, uint16_t** V, float** in_m, float** out_m, kernels::QdhMapDev& dev,
+                      const char* name) {
+        dev = kernels::QdhMapDev{};
+        dev.din = (int) m.din;
+        dev.dout = (int) m.dout;
+        dev.rank = (int) m.rank;
+        if (m.rank == 0) {
+            if (!upload_half(W, m.W, name, err)) return false;
+            dev.W = *W;
+            count((size_t) (m.din * m.dout), 2);
+        } else {
+            if (!upload_half(U, m.U, name, err) || !upload_half(V, m.V, name, err)) return false;
+            dev.U = *U;
+            dev.V = *V;
+            count((size_t) ((m.din + m.dout) * m.rank), 2);
+        }
+        if (!upload<float>(in_m, m.in_mean.data(), m.in_mean.size(), name, err) || !upload<float>(out_m, m.out_mean.data(), m.out_mean.size(), name, err))
+            return false;
+        dev.in_mean = *in_m;
+        dev.out_mean = *out_m;
+        count((size_t) (m.din + m.dout), 4);
+        return true;
+    };
+    if (!map_up(fm, &fwd_W_, &fwd_U_, &fwd_V_, &fwd_in_, &fwd_out_, fwd_dev_, "the host -> donor map") ||
+        !map_up(bm, &bwd_W_, &bwd_U_, &bwd_V_, &bwd_in_, &bwd_out_, bwd_dev_, "the donor -> host map"))
+        return false;
+
+    // 5. the per-window scratch and the row buffers (max_t rows)
+    if (!alloc_zero((void**) &routed_, T * (size_t) H * 4, "the routed rows", err) ||
+        !alloc_zero((void**) &zero_, T * (size_t) H * 4, "the zero shared rows", err) ||
+        !alloc_zero((void**) &g_, T * 4, "the row weights", err) ||
+        !alloc_zero((void**) &q_, T * (size_t) Q * 4, "the row scratch q", err) ||
+        !alloc_zero((void**) &lr_, T * (size_t) rmax_ * 4, "the row scratch (rank)", err) ||
+        !alloc_zero((void**) &logits_, T * (size_t) (router_ ? NE : 1) * 4, "the router logits", err) ||
+        !alloc_zero((void**) &h_, T * (size_t) K * (size_t) F * 4, "the row scratch h", err) ||
+        !alloc_zero((void**) &ye_, T * (size_t) Q * 4, "the row scratch ye", err) ||
+        !alloc_zero((void**) &yb_, T * (size_t) H * 4, "the row scratch y", err) ||
+        !alloc_zero((void**) &wpick_, T * (size_t) K * 4, "the picks' weights", err) ||
+        !alloc_zero((void**) &pick_, T * (size_t) K * 4, "the picks", err) ||
+        !alloc_zero((void**) &slot_, T * 4, "the row slots", err) ||
+        !alloc_zero((void**) &counters_, 8 * sizeof(uint32_t), "the counters", err))
+        return false;
+    count(T * (size_t) H * 2, 4);
+    count(T * (size_t) (Q + rmax_ + (router_ ? NE : 1) + K * F + Q + H), 4);
+    count(T * (size_t) K, 8);
+    count(T + 4, 4);
+    count(8, 4);
+    if (pool) {   // the skip flags (device); the pinned host buffers (not VRAM) below
+        if (!alloc_zero((void**) &skip_, T * 4, "the skip flags", err)) return false;
+        count(T, 4);
+        const size_t Ks = (size_t) K, Qs = (size_t) Q;
+        if (!alloc_pinned(reinterpret_cast<void**>(&hq_), T * Qs * 4, "the donor input q", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hye_), T * Qs * 4, "the donor expert outputs", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hpick_), T * Ks * 4, "the picks", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hw_), T * Ks * 4, "the pick weights", err) ||
+            !alloc_pinned(reinterpret_cast<void**>(&hskip_), T * 4, "the skip flags (host)", err))
+            return false;
+        pinned = T * Qs * 4 * 2 + T * Ks * 4 * 2 + T * 4;
+        nact_.assign(T * strata::kernels::cpu::kNativeActBytes, 0);
+        tmp_.assign(T * Ks * Qs, 0.0f);
+    }
+    if (!router_) {   // fixed mode: every row's pick is the one expert, weight 1
+        std::vector<int32_t> pk(T * (size_t) K, (int32_t) s.donor_expert);
+        std::vector<float> wp(T * (size_t) K, 1.0f);
+        if (cudaMemcpy(pick_, pk.data(), pk.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(wpick_, wp.data(), wp.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "qdh row: writing the fixed picks failed";
+            release();
+            return false;
+        }
+    }
+
+    // 6. the per-row weights: the spec's weight on every row (set_weights overwrites them between windows)
+    const std::vector<float> g0(T, s.weight);
+    if (cudaMemcpy(g_, g0.data(), g0.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "qdh row: writing the row weights failed";
+        release();
+        return false;
+    }
+
+    // 7. the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.decode)
+    const char* dump_env = std::getenv("STRATA_QDH_ROW_DUMP");
+    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".decode" : std::string();
+    dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
+    dump_written_ = 0;
+    if (!dump_path_.empty()) {
+        const size_t S = (size_t) dump_slots_;
+        if (!alloc_zero((void**) &dump_x_, S * (size_t) H * 4, "the dump (x)", err) ||
+            !alloc_zero((void**) &dump_r_, S * (size_t) H * 4, "the dump (routed)", err) ||
+            !alloc_zero((void**) &dump_y_, S * (size_t) H * 4, "the dump (y)", err) ||
+            !alloc_zero((void**) &dump_w_, S * (size_t) K * 4, "the dump (weights)", err) ||
+            !alloc_zero((void**) &dump_pick_, S * (size_t) K * 4, "the dump (picks)", err) ||
+            !alloc_zero((void**) &dump_n_, sizeof(uint32_t), "the dump counter", err)) {
+            release();
+            return false;
+        }
+        count(S * (size_t) (3 * H), 4);
+        count(S * (size_t) (2 * K), 4);
+        count(1, 4);
+    }
+    device_bytes_ = bytes;
+    host_bytes_ = pinned;
+    picks_host_ = hits_ = misses_ = skipped_host_ = 0;
+    open_ = true;
+    return true;
+}
+
+kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float* routed_tb, int64_t tb, int n) const {
+    kernels::QdhRowArgs a;
+    a.x = x_tb;
+    a.bo = bo_tb;
+    a.routed = routed_tb;
+    a.g = g_ + tb;
+    a.n = n;
+    a.fwd = fwd_dev_;
+    a.bwd = bwd_dev_;
+    a.gate = gate_;
+    a.up = up_;
+    a.down = down_;
+    a.slot_of = pool_ ? nullptr : slot_of_;   // a pool row's misses are decided on the host
+    a.router = router_ ? router_w_ : nullptr;
+    a.renorm = renorm_;
+    a.min_prob = min_prob_;
+    a.skip = skip_ != nullptr ? skip_ + tb : nullptr;
+    a.hist = nullptr;
+    a.H = (int) H_;
+    a.Q = (int) Q_;
+    a.F = (int) F_;
+    a.NE = (int) NE_;
+    a.K = (int) K_;
+    a.q = q_ + tb * Q_;
+    a.lr = lr_ + tb * rmax_;
+    a.logits = router_ ? logits_ + tb * NE_ : nullptr;
+    a.h = h_ + tb * K_ * F_;
+    a.ye = ye_ + tb * Q_;
+    a.yb = yb_ + tb * H_;
+    a.pick = pick_ + tb * K_;
+    a.wpick = wpick_ + tb * K_;
+    a.slot = slot_ + tb;
+    a.counters = counters_;
+    a.dump_n = dump_n_;
+    a.dump_x = dump_x_;
+    a.dump_r = dump_r_;
+    a.dump_y = dump_y_;
+    a.dump_pick = dump_pick_;
+    a.dump_w = dump_w_;
+    a.dump_slots = (int) dump_slots_;
+    return a;
+}
+
+bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
+    if (!open_) return false;
+    if ((int64_t) g.size() != max_t_) {
+        err = "qdh row: the weight array has " + std::to_string(g.size()) + " rows, expected " + std::to_string(max_t_);
+        return false;
+    }
+    if (cudaMemcpy(g_, g.data(), g.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "qdh row: writing the row weights failed";
+        return false;
+    }
+    return true;
+}
+
+void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, void* stream) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const size_t Q = (size_t) Q_, K = (size_t) K_, N = (size_t) n, t0 = (size_t) tb;
+    kernels::qdh_row_pre(args(x_tb, nullptr, nullptr, tb, n), stream);
+    // the device part's results to the host, in stream order (the host reads them after the doorbell wait)
+    (void) cudaMemcpyAsync(hq_ + t0 * Q, q_ + t0 * Q, N * Q * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hpick_ + t0 * K, pick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hw_ + t0 * K, wpick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    (void) cudaMemcpyAsync(hskip_ + t0, skip_ + t0, N * 4, cudaMemcpyDeviceToHost, st);
+}
+
+void DecodeRow::post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const size_t Q = (size_t) Q_, N = (size_t) n, t0 = (size_t) tb;
+    (void) cudaMemcpyAsync(ye_ + t0 * Q, hye_ + t0 * Q, N * Q * 4, cudaMemcpyHostToDevice, st);
+    kernels::qdh_row_post(args(x_tb, bo_tb, routed_tb, tb, n), stream);
+}
+
+void DecodeRow::pool_fail(const char* why) {
+    std::fprintf(stderr, "strata qdh: the donor pool on layer %lld is off (%s); the decode row is off\n", (long long) host_layer_, why);
+    pool_off_ = true;
+    std::string err;
+    set_weights(std::vector<float>((size_t) max_t_, 0.0f), err);   // g = 0: the row adds nothing from now on
+}
+
+void DecodeRow::host_hop(int64_t tb, int n) {
+    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    strata::kernels::cpu::ExpertPool* pool = g_host_pool;
+    if (pool == nullptr) {
+        pool_fail("no host expert pool");
+        return;
+    }
+    using strata::kernels::cpu::ExpertJobMulti;
+    const size_t Q = (size_t) Q_, K = (size_t) K_, t0 = (size_t) tb;
+    const strata::kernels::cpu::NativeFmt& fmt = src_->native_format();
+    // the outputs of these rows start at zero: a skipped row or a row with no computed pick stays zero
+    std::fill(hye_ + t0 * Q, hye_ + (t0 + (size_t) n) * Q, 0.0f);
+    struct PickRef {
+        int r;
+        int k;
+        float w;
+    };
+    std::map<int64_t, std::vector<PickRef>> by_e;   // the picks of the window, by donor expert
+    for (int r = 0; r < n; ++r) {
+        const size_t t = t0 + (size_t) r;
+        if (hskip_[t] != 0) {
+            ++skipped_host_;
+            continue;
+        }
+        strata::kernels::cpu::native_quant_act(fmt, hq_ + t * Q, nact_.data() + (size_t) r * strata::kernels::cpu::kNativeActBytes);
+        for (size_t k = 0; k < K; ++k) {
+            const float w = hw_[t * K + k];
+            const int64_t e = hpick_[t * K + k];
+            if (w == 0.0f || e < 0 || e >= NE_) continue;
+            ++picks_host_;
+            by_e[e].push_back(PickRef{r, (int) k, w});
+        }
+    }
+    // hits are computed now; a miss is not computed in this window: it is queued for the background read and its pick contributes nothing
+    struct Job {
+        std::shared_ptr<const DonorBlob> blob;
+        std::vector<PickRef> picks;
+    };
+    std::vector<Job> jobs;
+    for (auto& kv : by_e) {
+        auto blob = tier_->get(tier_row_, kv.first);
+        if (!blob) {
+            misses_ += kv.second.size();
+            tier_->request(tier_row_, kv.first, src_);
+            continue;
+        }
+        hits_ += kv.second.size();
+        jobs.push_back(Job{blob, kv.second});
+    }
+    // the CPU compute: each job's picks in chunks of at most MAXT tokens (one read of the blob per chunk), run in batches of the pool's cap
+    std::vector<ExpertJobMulti> ej;
+    std::vector<std::pair<size_t, size_t>> chunk_range;   // (job, first pick) per ej
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        const auto& pk = jobs[ji].picks;
+        for (size_t from = 0; from < pk.size(); from += strata::kernels::cpu::MAXT) {
+            const size_t cnt = std::min<size_t>(strata::kernels::cpu::MAXT, pk.size() - from);
+            ExpertJobMulti j;
+            j.blob = jobs[ji].blob->data;
+            j.nt = (int) cnt;
+            for (size_t i = 0; i < cnt; ++i) {
+                const PickRef& p = pk[from + i];
+                j.nact[i] = nact_.data() + (size_t) p.r * strata::kernels::cpu::kNativeActBytes;
+                j.out[i] = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+            }
+            ej.push_back(j);
+            chunk_range.push_back({ji, from});
+        }
+    }
+    const size_t cap = (size_t) strata::kernels::cpu::ExpertPool::kMaxSplitMulti;   // a copy: the class constant is not defined out of line
+    for (size_t i0 = 0; i0 < ej.size(); i0 += cap) {
+        const int cnt = (int) std::min<size_t>(cap, ej.size() - i0);
+        pool->run_split_multi_native(fmt, ej.data() + i0, cnt);
+    }
+    // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
+    for (size_t c = 0; c < ej.size(); ++c) {
+        const auto& pk = jobs[chunk_range[c].first].picks;
+        for (size_t i = 0; i < (size_t) ej[c].nt; ++i) {
+            const PickRef& p = pk[chunk_range[c].second + i];
+            const float* o = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+            float* y = hye_ + (t0 + (size_t) p.r) * Q;
+            for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
+        }
+    }
+}
+
+void DecodeRow::copy_dump_out(uint32_t have) {
+    const size_t H = (size_t) H_, K = (size_t) K_, n = (size_t) have;
+    std::vector<float> x(n * H), r(n * H), y(n * H), w(n * K);
+    std::vector<int32_t> p(n * K);
+    if (cudaMemcpy(x.data(), dump_x_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(r.data(), dump_r_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(y.data(), dump_y_, n * H * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(w.data(), dump_w_, n * K * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(p.data(), dump_pick_, n * K * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::string err;
+    if (!write_dump_file(dump_path_, H_, K_, (int64_t) n, x.data(), r.data(), y.data(), p.data(), w.data(), err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        dump_failed_ = true;
+        return;
+    }
+    dump_written_ = have;
+}
+
+void DecodeRow::poll_dump() {
+    if (!open_ || dump_n_ == nullptr || dump_slots_ == 0 || dump_failed_ || dump_written_ >= (uint32_t) dump_slots_) return;
+    uint32_t taken = 0;
+    if (cudaMemcpy(&taken, dump_n_, sizeof taken, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const uint32_t have = taken < (uint32_t) dump_slots_ ? taken : (uint32_t) dump_slots_;   // the counter may pass the slots; they are not kept
+    if (have > dump_written_) copy_dump_out(have);
+}
+
+std::string DecodeRow::report() {
+    if (!open_ || counters_ == nullptr) return "";
+    uint32_t c[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (cudaMemcpy(c, counters_, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return "";
+    }
+    const uint32_t applied = c[0] - last_[0], seen = c[1] - last_[1], picks = c[2] - last_[2], missed = c[3] - last_[3];
+    for (int i = 0; i < 8; ++i) last_[i] = c[i];
+    poll_dump();   // the dump: the slots taken so far
+    char buf[224];
+    if (router_)
+        std::snprintf(buf, sizeof buf,
+                      "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request, donor picks %u (missed %u)\n",
+                      (long long) host_layer_, (double) weight_, applied, seen, picks, missed);
+    else
+        std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n",
+                      (long long) host_layer_, (double) weight_, applied, seen);
+    std::string out = buf;
+    if (!pool_) return out;
+    // pool: the cumulative host counters and the tier's (since open)
+    const DonorTier::RowStats ts = tier_->stats(tier_row_);
+    char pb[400];
+    std::snprintf(pb, sizeof pb,
+                  "strata qdh pool: layer %lld (donor %lld) since open: picks %llu, RAM hits %llu, misses %llu, rows skipped %llu (min_prob %.3f); "
+                  "SSD reads %llu, bytes read %.1f MiB, read failures %llu, dropped %llu; RAM tier %.1f of %.1f MiB\n",
+                  (long long) host_layer_, (long long) donor_layer_, (unsigned long long) picks_host_, (unsigned long long) hits_,
+                  (unsigned long long) misses_, (unsigned long long) skipped_host_, (double) min_prob_, (unsigned long long) ts.ssd_reads,
+                  (double) ts.bytes_read / 1048576.0, (unsigned long long) ts.read_fails, (unsigned long long) ts.dropped,
+                  (double) tier_->resident_bytes() / 1048576.0, (double) tier_->budget_bytes() / 1048576.0);
+    out += pb;
+    return out;
+}
+
+}  // namespace strata::qdh

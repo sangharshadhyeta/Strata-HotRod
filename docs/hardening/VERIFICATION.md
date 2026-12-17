@@ -76,7 +76,7 @@ The network-dependent rows were not rerun with network access, so their cause is
 - `tools/drafter/test_dflash_offline.py`, `tools/predictor/test_export_la_model.py`,
   `tools/predictor/test_token_table_check.py`, `tools/predictor/test_trace_reader.py`: exit 0 on both trees, script
   style (no unittest summary).
-- `serve/test_security.py` was run. Its grep matched the string `8095` and it has no `/home/Projects/Strata/data`
+- `serve/test_security.py` was run. Its grep matched the string `8095` and it has no `/home/Projects/hotrod/Strata/data`
   hit. The matches are only Host/Origin header literals; the test binds `port=0` and uses a mock engine. Under
   `unshare -rn` the test has no route to any host port, so it cannot reach the live server.
 

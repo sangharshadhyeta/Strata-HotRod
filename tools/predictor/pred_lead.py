@@ -14,7 +14,7 @@ torch.manual_seed(0)
 H, NL, E = 2560, 48, 512
 TRACE = "/mnt/nvme/strata-data/traces/trace_tok.bin"
 ROUTER = "/mnt/nvme/strata-data/traces/routers_f32.npy"
-OUT = "/home/Projects/Strata-train/tools/predictor/online_lead.out"
+OUT = "/home/Projects/hotrod/Strata-train/tools/predictor/online_lead.out"
 SET = {1: (1e-3, (0.1, 16)), 2: (1e-3, (0.1, 64)), 3: (1e-3, (0.1, 64)), 4: (1e-3, (0.1, 64)), 6: (1e-3, (0.1, 64))}
 HEADS = [1, 2, 3, 4, 6]
 B = 16
