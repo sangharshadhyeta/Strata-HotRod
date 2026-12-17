@@ -259,7 +259,8 @@ last run's lowest free VRAM plus this line.
   learner, MTP drafts with MTP slots, fused top-8 router, mode by fit (all in RAM when it fits, else tiered), RAM tier,
   adaptive swaps, route prior (opt-in), low-rank copies (opt-in), HC up-projection and multi-token stream kernels (opt-in: `STRATA_HC_UPMIX=1`, `STRATA_GR_UP75=1`; default on in the next push).
 - **Loop passes:** the code admits the Qwen4 shape (top-8 records, core layers 13-26). `--loop-adapter own` (no file) is the only mode that can run there, and it ran on a GPU on 16 Dec 2026 (two passes, four short prompts, answers correct, 55-73 tokens/s against 65-94 with the loop off; no quality claim). A trained adapter file is Qwen3.8's: its width (2560) is refused on Qwen4 at load. No Qwen4 adapter file exists yet.
-- **DFlash:** Qwen3.8-only.
+- **DFlash2 (opt-in):** works on Qwen4: `--draft dflash2 --draft-model PACK`, the pack made by `tools/dflash2_gguf_to_pack.py` from the Unsloth conversion of RadixArk/Qwen4-35B-A3B-Dflash2. Measured on one RTX 3060 (17 Dec 2026, six prompts, GSQ-RCO IQ3_XXS): about 83% of the drafts it reaches are accepted (MTP: 80%), 3.0 tokens per round against 2.6, and 91 tok/s against 96 with the MTP head, so it is not faster than MTP on this card; the MTP head stays the default.
+- **LoRA adapters:** `--lora PATH[:SCALE]` (repeatable; a PEFT folder or a llama.cpp GGUF LoRA), or a `"lora"` list in the server config. Applied at run time as extra low-rank products on the attention (QSA q/k/v/o), the GDN in_proj_qkv / in_proj_z / out_proj and the shared expert; refused with a reason: the router, routed experts, embeddings, the MTP head, DoRA, and the GDN in_proj_a / in_proj_b. With no `--lora` the output is byte-identical to the build without it.
 - **Speed switches checked on Qwen4 (13 Dec):** all seven earlier left off (`STRATA_QFUSE`, `STRATA_B6_MMVQ_ROWS`,
   `STRATA_EXP_MODE`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`, `STRATA_HC_UPMIX`, `STRATA_HC_Q8`) run correctly or fall back
   with a note; `STRATA_HC_UPMIX` and `STRATA_GR_UP75` become default on in the next push (=0 will turn them off).
@@ -325,7 +326,7 @@ this fork's own. Works at 512, 384, 257, 256, 130 and 96 experts per layer (Qwen
 
 Measured on Qwen3.8-Flash-Next on one RTX 3060 (UD-Q4_K_XL): a decode window takes about 130 ms with the loop off, 168 ms on. We claim no quality gain.
 
-**Looping** on Qwen4 is own mode only (no trained Qwen4 adapter exists); a short GPU run on 16 Dec 2026 was correct and about 25-35% slower. **DFlash** is Qwen3.8-only ([status](#qwen4-status)).
+**Looping** on Qwen4 is own mode only (no trained Qwen4 adapter exists); a short GPU run on 16 Dec 2026 was correct and about 25-35% slower. **DFlash2** on Qwen4 is opt-in and not faster than the MTP head on one RTX 3060 ([status](#qwen4-status)). **LoRA adapters** load with `--lora` ([status](#qwen4-status)).
 
 **Also:** MTP speculation (up to 3 drafted tokens; `--mtp`, `--spec 4` for Qwen4) · conversation cache (a 45K-token follow-up
 in about 0.4 s) · optional vision · the Monitor and About pages ([What you see](#what-you-see)).
