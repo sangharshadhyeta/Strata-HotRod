@@ -81,6 +81,17 @@
           <p id="browser-mcp-error" class="muted small" role="status"></p>
         </form>
       </dialog>
+      <dialog id="tool-consent" class="browser-mcp-dialog" aria-labelledby="tool-consent-title">
+        <h2 id="tool-consent-title" data-i18n="consent.title">Allow tool calls?</h2>
+        <p id="tool-consent-body" class="small"></p>
+        <pre id="tool-consent-list" class="tool-consent-list" dir="ltr"></pre>
+        <p class="muted small" data-i18n="consent.chatOnly">&ldquo;Allow for this chat&rdquo; lasts only for this chat, until the page is reloaded.</p>
+        <div class="browser-mcp-actions tool-consent-actions">
+          <button type="button" class="st-btn st-btn--secondary" id="tool-consent-deny" data-i18n="consent.deny">Deny</button>
+          <button type="button" class="st-btn st-btn--secondary" id="tool-consent-chat" data-i18n="consent.chat">Allow for this chat</button>
+          <button type="button" class="st-btn st-btn--primary" id="tool-consent-once" data-i18n="consent.once">Allow once</button>
+        </div>
+      </dialog>
       <div class="composer-wrap">
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
@@ -388,6 +399,7 @@
 <script src="web/history.js"></script>
 <script src="web/chatstore.js"></script>
 <script src="web/chats-ui.js"></script>
+<script src="web/prose-direction.js"></script>
 <script src="web/browser-mcp.js"></script>
 <script src="web/app.js"></script>
 <script src="web/recorder.js"></script>

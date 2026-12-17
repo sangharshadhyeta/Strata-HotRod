@@ -181,9 +181,11 @@ body { background: var(--st-bg); }
 .rec__canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
 .rec__reads { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--st-s-4); min-width: 0; }
-.rec__read { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto auto; column-gap: 7px; align-items: baseline; min-width: 0; }
-.rec__read b { grid-row: 2; font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
-.rec__read small { grid-row: 2; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
+.rec__read { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; column-gap: 7px; align-items: baseline; min-width: 0; }
+/* the numeral and its unit share one row: the numeral is fitted to the row (flip.js sets --flip-size), the unit sits after its last digit */
+.rec__num { grid-row: 2; grid-column: 1 / -1; display: flex; align-items: baseline; gap: 6px; direction: ltr; min-width: 0; max-width: 100%; }
+.rec__read b { --flip-max: 58px; min-width: 0; font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.rec__read small { flex: none; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
 .rec__read > span { grid-column: 1 / -1; grid-row: 1; margin: 0 0 6px; font: 400 17px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-top: 3px; }
 .rec__read em { grid-row: 3; margin-top: 6px; grid-column: 1 / -1; font: normal 400 12px var(--st-font); color: var(--st-ink-muted); min-height: 1.2em; }
 .rec__read--red b, .rec__read--red > span { color: var(--candy-hi); }
@@ -403,14 +405,14 @@ input.counter::placeholder, #s-max::placeholder, #s-seed::placeholder { color: c
   #pill { padding: 0 10px; }
   .rec { padding: var(--st-s-3) var(--st-s-4) 34px; }
   .rec { --rec-h: 170px; }
-  .rec__read b { font-size: 44px; }
+  .rec__read b { font-size: 44px; --flip-max: 44px; }
 }
 @media (max-width: 480px) { .st-header__brand { display: none; } }
 @media (max-width: 360px) {
   .st-tab { padding: 0 4px; font-size: 16px; }
   #unload-btn { padding: 0 8px; }
   .rec { --rec-h: 150px; }
-  .rec__read b { font-size: 36px; }
+  .rec__read b { font-size: 36px; --flip-max: 36px; }
 }
 @media (prefers-reduced-motion: reduce) { .vital__pen, .tog__lever, .st-toggle::after, .knob__cap, .sel__cap { transition: none; } }
 
@@ -487,13 +489,17 @@ body::after {
 
 /* ------------------------------------------------------------ flip-clock numerals (flip.js): split-flap cards in dark frames */
 .sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.flip { display: inline-flex; align-items: center; gap: .05em; vertical-align: middle; font-size: 1em; line-height: 1; letter-spacing: 0; }
-.fd { font: 400 .62em/1 var(--st-font-display); color: var(--st-ink); align-self: flex-end; padding: 0 .02em .12em; }
+/* the cards and the separators share one gap (--flip-gap), so every gap in a numeral is the same; the numeral's baseline is the digits' baseline */
+.flip { display: inline-flex; align-items: baseline; gap: var(--flip-gap, .05em); vertical-align: baseline; font-size: var(--flip-size, 1em); line-height: 1; letter-spacing: 0; }
+.fd { font: 400 .62em/1 var(--st-font-display); color: var(--st-ink); }
+.fd--sp { width: .2em; }
 .fc { --fc-ink: #1b1712; position: relative; display: inline-block; width: .66em; height: .98em; padding: .065em; box-sizing: border-box;
   border-radius: .15em; background: linear-gradient(180deg, #2a2724, #0c0b0a); color: var(--fc-ink);
   box-shadow: 0 .05em .09em rgba(0, 0, 0, .55), inset 0 .02em 0 rgba(255, 255, 255, .14), 0 0 0 .02em #050504; }
-.fc__face { position: relative; display: block; width: 100%; height: 100%; border-radius: .08em; perspective: 4.5em;
+.fc__face { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; border-radius: .08em; perspective: 4.5em;
   background: #f4f0e4; box-shadow: inset 0 0 .1em rgba(0, 0, 0, .28); }
+/* a hidden copy of the digit in the flow: it gives the card the digit's baseline (the halves are absolute and have none) */
+.fc__strut { font: normal 400 .86em/1 var(--st-font-display); letter-spacing: 0; visibility: hidden; }
 .fc__t, .fc__b, .fc__ft, .fc__fb { position: absolute; left: 0; right: 0; height: 50%; overflow: hidden; background: #f6f2e6; }
 .fc__t, .fc__ft { top: 0; border-radius: .08em .08em 0 0; background: linear-gradient(180deg, #fbf9f1, #efeadb); }
 .fc__b, .fc__fb { bottom: 0; border-radius: 0 0 .08em .08em; background: linear-gradient(180deg, #e8e3d3, #f4f0e4); }
@@ -517,11 +523,9 @@ body::after {
 /* the big readings carry the pen's colour in their digits; the vitals' digits are ink */
 .rec__read--red .fc { --fc-ink: #b0161e; }
 .rec__read--teal .fc { --fc-ink: #0b6f6a; }
-.rec__read b { display: inline-flex; align-items: center; line-height: 1; }
-.rec__read b .flip { font-size: 1em; }
-.metrics .st-metric__value { display: flex; align-items: center; gap: 6px; }
-.metrics .st-metric__value .flip { font-size: 30px; }
-@media (max-width: 560px) { .metrics .st-metric__value .flip { font-size: 26px; } }
+.rec__read b { display: inline-flex; align-items: baseline; line-height: 1; }
+.metrics .st-metric__value { --flip-max: 30px; display: flex; align-items: baseline; gap: 6px; direction: ltr; }
+@media (max-width: 560px) { .metrics .st-metric__value { --flip-max: 26px; } }
 @media (prefers-reduced-motion: reduce) { .fc.go .fc__ft, .fc.go .fc__fb { animation: none; } }
 
 /* ------------------------------------------------------------ the dials (web/gauges.js): every metric card carries a dial and its graph with a toggle
@@ -898,6 +902,8 @@ html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[d
 .browser-mcp-dialog .mcp-server { border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: 12px; }
 .browser-mcp-dialog .browser-mcp-form { border-block-start: 1px solid var(--st-line); padding-block-start: 14px; }
 .browser-mcp-dialog .st-input { width: 100%; min-width: 0; }
+.tool-consent-list { margin:0.5rem 0; padding:10px; max-block-size:40vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:0.85em; border:1px solid var(--st-line); border-radius:var(--st-r-md); }
+.tool-consent-actions { justify-content:flex-end; }
 .browser-mcp-dialog #browser-mcp-url { direction:ltr; text-align:left; }
 @media (max-width: 640px) { .st-composer__bar { gap:4px; } #browser-mcp-btn { padding-inline: 7px; } .browser-mcp-dialog { padding: 14px; } }
 /* Keep the send key on the same row on typical phone widths; the settings icon retains its accessible label. */

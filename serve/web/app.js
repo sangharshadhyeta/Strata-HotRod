@@ -101,8 +101,8 @@ function saveApiKey(notify = false) {
   apiKey = $("api-key").value.trim();                // usable even when browser storage is blocked or full
   const saved = store.set("apikey", apiKey);
   if (notify) {
-    if (saved) toast("success", "API key saved", "Kept in this browser only.");
-    else toast("warn", "API key used for this page only", "Browser storage is unavailable. Enter it again after reloading.");
+    if (saved) toast("success", tr("apikey.saved", "API key saved"), tr("apikey.savedNote", "Kept in this browser only."));
+    else toast("warn", tr("apikey.pageOnly", "API key used for this page only"), tr("apikey.pageOnlyNote", "Browser storage is unavailable. Enter it again after reloading."));
   }
 }
 $("api-key").oninput = () => saveApiKey();
@@ -995,6 +995,44 @@ $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (las
 
 // Browser MCP only: no server-side discovery or execution for the Web UI.
 let mcpInfo = {servers: [], tools: 0};
+// The consent dialog for one server: Allow once | Allow for this chat | Deny. Resolves to "once", "chat" or "deny"
+// (Escape, Stop and closing the dialog count as Deny).
+function askToolConsent(server, items, signal) {
+  const dlg = $("tool-consent");
+  $("tool-consent-body").textContent = tr("consent.body", "The model wants to run these tools on {server} ({host}). The arguments below are sent to {host}:", {server: server.name, host: new URL(server.url).host});
+  $("tool-consent-list").textContent = items.map((i) => `${i.tool}  ${i.raw}`).join("\n");
+  return new Promise((resolve) => {
+    let answer = "deny";
+    const pick = (v) => { answer = v; dlg.close(); };
+    $("tool-consent-once").onclick = () => pick("once");
+    $("tool-consent-chat").onclick = () => pick("chat");
+    $("tool-consent-deny").onclick = () => pick("deny");
+    const stop = () => dlg.close();
+    if (signal) { if (signal.aborted) { resolve("deny"); return; } signal.addEventListener("abort", stop, {once: true}); }
+    dlg.addEventListener("close", () => { if (signal) signal.removeEventListener("abort", stop); resolve(answer); }, {once: true});
+    dlg.showModal();
+    $("tool-consent-once").focus();
+  });
+}
+// The round's answers by server id: "allow" or "deny". A server already allowed for this chat is not asked again.
+async function roundConsent(chat, roundCalls, toolMap, controller) {
+  const byServer = new Map(), decided = new Map();
+  for (const c of roundCalls) {
+    const t = toolMap.get(c.function.name);
+    if (!t) continue;
+    if (!byServer.has(t.sid)) byServer.set(t.sid, {t, items: []});
+    byServer.get(t.sid).items.push({tool: t.remote, raw: c.function.arguments || "{}"});
+  }
+  for (const [sid, group] of byServer) {
+    if (StrataBrowserMcp.granted(chat, sid)) { decided.set(sid, "allow"); continue; }
+    const server = StrataBrowserMcp.servers.find((x) => x.id === sid);
+    if (!server) { decided.set(sid, "deny"); continue; }             // removed while the answer was being written
+    const answer = await askToolConsent(server, group.items, controller.signal);
+    if (answer === "chat") StrataBrowserMcp.grant(chat, sid);
+    decided.set(sid, answer === "deny" ? "deny" : "allow");
+  }
+  return decided;
+}
 function loadMcp() {
   const servers = StrataBrowserMcp.servers.map(s => ({name:s.name,status:s.status,transport:"Browser HTTP",error:s.error,tools:s.tools.map(t=>({tool:t.remote,description:t.description}))}));
   mcpInfo = {servers, tools: StrataBrowserMcp.snapshot().tools.length};
@@ -1016,7 +1054,8 @@ function renderBrowserMcp() {
     const status = document.createElement("span"); status.className = "muted small"; status.textContent = ` · ${mcpStateLabel((MCP_STATE[s.status] || ["",s.status])[1])} · ${s.tools.length}`;
     title.dir = "auto";
     const url = document.createElement("div"); url.className = "muted small"; url.dir = "ltr"; url.style.overflowWrap = "anywhere"; url.textContent = s.url;
-    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small"; error.textContent = s.error || "";
+    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small";
+    error.textContent = s.error || (s.skipped ? tr("bm.skipped", "{n} tools left out: their schema is over 8 KB", {n: s.skipped}) : "");
     const controls = document.createElement("div"); controls.className = "browser-mcp-actions";
     const button = document.createElement("button"); button.type="button"; button.className="st-btn st-btn--secondary";
     button.textContent = s.status === "ready" ? tr("bm.disconnect", "Disconnect") : tr("bm.connect", "Connect");
@@ -1024,7 +1063,12 @@ function renderBrowserMcp() {
     button.onclick = async () => {
       if (busy) return;
       if (s.status === "ready") { StrataBrowserMcp.disconnect(s); loadMcp(); return; }
-      if (!confirm(tr("bm.consent", "Connect directly from your browser? Tool arguments may be sent to this external server.") + "\n" + s.name + "\n" + s.url)) return;
+      if (s.needsUrl) {                                     // its query string was not saved: ask for the whole address
+        const full = prompt(tr("bm.askQuery", "The query string of this address is not saved. Enter the whole address:"), s.url);
+        if (!full) return;
+        try { StrataBrowserMcp.restoreUrl(s, full); } catch (e) { error.textContent = e.message; return; }
+      }
+      if (!confirm(tr("bm.consent", "Connect to {server} at {host}? The queries and arguments the model chooses are sent to {host} when it uses these tools. You are asked before each round of tool calls.", {server: s.name, host: new URL(s.url).host}) + "\n" + s.url)) return;
       let extra = {};
       if (!s.builtin) {
         const h = prompt(tr("bm.headers", "Optional HTTP headers (JSON object, session only). Leave empty for none."), "");
@@ -1443,7 +1487,7 @@ function pick(si, pos) {
 async function chooseSwitch(si, value, label) {
   const s = engSwitches[si];
   if (!s) return;
-  if (sameValue(value, s.value)) { engMsg("Nothing changed."); return; }
+  if (sameValue(value, s.value)) { engMsg(tr("ui.nothing_changed", "Nothing changed.")); return; }
   try {
     const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
     const b = await r.json();
@@ -1525,9 +1569,9 @@ function syncReloadKey(live) {
   const state = reloading ? "working" : reloadNeeded ? "needed" : reloadDone ? "done" : "idle";
   btn.dataset.state = state;
   btn.setAttribute("aria-disabled", state === "idle" || state === "done" || (state === "needed" && blocked) ? "true" : "false");
-  btn.title = state === "working" ? "Restarting the engine" : state === "done" ? "The engine runs with the saved settings"
-    : state === "idle" ? "Nothing to reload"
-    : blocked ? "A request is running or waiting: reload when it is done" : "Restart the engine with the saved settings";
+  btn.title = state === "working" ? tr("eng.reloadWorking", "Restarting the engine") : state === "done" ? tr("eng.reloadDone", "The engine runs with the saved settings")
+    : state === "idle" ? tr("eng.reloadIdle", "Nothing to reload")
+    : blocked ? tr("eng.reloadBlocked", "A request is running or waiting: reload when it is done") : tr("eng.reloadNow", "Restart the engine with the saved settings");
 }
 document.addEventListener("strata:metrics", (e) => syncReloadKey(e.detail && e.detail.live));
 $("eng-reload").addEventListener("click", async () => {
@@ -1542,7 +1586,7 @@ $("eng-reload").addEventListener("click", async () => {
     const r = await fetch("reload", {method: "POST", headers: headers(true), body: "{}"});
     const b = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    engMsg("The engine restarted with the saved settings.");
+    engMsg(tr("eng.restarted", "The engine restarted with the saved settings."));
     reloadNeeded = false;
     reloadDone = true;
     loadConfig();
@@ -1576,7 +1620,7 @@ $("cfg-save").addEventListener("click", async () => {
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     $("cfg-msg").textContent = b.changed.length
-      ? `Saved (${b.changed.join(", ")}); the earlier file is ${b.file}.bak. Press Reload to use it (a row marked needs a full restart: when Strata starts again).` : "Nothing changed.";
+      ? tr("cfg.saved", "Saved ({list}); the earlier file is {file}.bak. Press Reload to use it (a row marked needs a full restart: when Strata starts again).", {list: b.changed.join(", "), file: b.file}) : tr("ui.nothing_changed", "Nothing changed.");
     loadConfig();
   } catch (e) {
     $("cfg-msg").textContent = "";
@@ -1627,13 +1671,8 @@ function codeBlock(lang, code, complete) {
 }
 // Assign direction to each prose block independently of the interface language.
 // First strong letter is the Unicode bidi default; also handle a short Latin product name at the start of Persian prose.
-function proseDirection(value) {
-  const text = String(value || "").replace(/`[^`]*`/g, "").replace(/https?:\/\/[^\s]+/g, "");
-  const letters = [...text].filter(c => /\p{Letter}/u.test(c));
-  const rtl = letters.filter(c => /[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(c)).length;
-  if (!letters.length) return "auto";
-  return rtl && (/[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(letters[0]) || rtl / letters.length >= 0.4) ? "rtl" : "ltr";
-}
+// (serve/web/prose-direction.js: a sample of the text, so a long stream is cheap to repaint)
+function proseDirection(value) { return StrataProseDirection.direction(value); }
 function proseAttrs(text) { return `dir="${proseDirection(text)}"`; }
 function setProseLines(el, text) {
   el.replaceChildren();
@@ -1797,7 +1836,7 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) hydrateToo
 function safeToolMedia(url) { return typeof url === "string" && /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/.test(url); }
 function toolImages(t) {
   return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
-    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="Tool image" loading="lazy">` +
+    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}" alt="${esc(tr("tool.imageAlt", "Tool image"))}" loading="lazy">` +
     `<figcaption><a class="st-btn" data-tool-download="${esc(im.url)}" download="${esc(im.name || "generated-image.png")}">Download image</a></figcaption></figure>`).join("");
 }
 function hydrateToolImages(root) {
@@ -1813,7 +1852,7 @@ function hydrateToolImages(root) {
       img.src = blob;
       const a = img.closest("figure").querySelector("[data-tool-download]");
       a.href = blob;
-    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
+    }).catch(() => { img.alt = tr("tool.imageUnavailable", "Image unavailable; try refreshing"); });
   });
 }
 // the answer's text with the tool blocks where the model called them
@@ -2014,23 +2053,31 @@ $("chat").addEventListener("toggle", (e) => {
 }, true);
 
 function apiMessages(draft) {       // draft: a user message not sent yet, read as the last one (the draft warm)
-  const out = [];
-  for (const m of draft ? [...messages, draft] : messages) {
+  const out = [], list = draft ? [...messages, draft] : messages;
+  // the tool results the request re-sends, over the whole chat: the newest that fit the budget go in full
+  const inHistory = (m) => m.role === "user" || !(busy && busy.msg === m);
+  const results = list.filter(inHistory).flatMap((m) => ranTools(m));
+  const keep = StrataBrowserMcp.historyKeep(results.map((t) => String(t.result).length));
+  const kept = new Set(results.filter((_, i) => keep[i]));
+  for (const m of list) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
-      out.push(...assistantMessages(m));
+      out.push(...assistantMessages(m, kept));
     }
   }
   return out;
 }
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and
 // their results (as the model read them), then the rest - so the next question can build on what the tools found.
-function assistantMessages(m) {
-  const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+function ranTools(m) {
+  return (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
+}
+function assistantMessages(m, kept) {
+  const ran = ranTools(m);
   // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
   // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
   // The server leaves such a turn out of the prompt itself (serve/frontend.py, #843); reasoning_content rides along.
@@ -2047,9 +2094,11 @@ function assistantMessages(m) {
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
     for (const t of calls) {
-      const pictures = t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
-      const content = pictures.length ? [{type: "text", text: t.result}, ...pictures.map((im) =>
-        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : t.result;
+      const full = !kept || kept.has(t);                  // an older result past the chat's budget is a marker now
+      const text = full ? t.result : StrataBrowserMcp.droppedMarker(String(t.result).length);
+      const pictures = full && t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
+      const content = pictures.length ? [{type: "text", text}, ...pictures.map((im) =>
+        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : text;
       out.push({role: "tool", tool_call_id: t.id, content});
     }
     pos = at;
@@ -2334,6 +2383,9 @@ async function generateReply() {
     const turn = {role:"assistant",content:m.text.slice(roundStart),tool_calls:roundCalls};
     if (m.reasoning.length > reasonStart) turn.reasoning_content = m.reasoning.slice(reasonStart);
     body.messages.push(turn);
+    // Consent: one question per server for this round, before anything is sent (built-in Exa included). A round's
+    // calls to one server share the answer, so a round does not ask again for each call.
+    const decided = await roundConsent(chatId, roundCalls, browserTools.map, controller);
     for (const [i,c] of roundCalls.entries()) {
       if (controller.signal.aborted) throw new DOMException("Aborted","AbortError");
       const t=browserTools.map.get(c.function.name); let args, result, started=performance.now();
@@ -2346,7 +2398,7 @@ async function generateReply() {
         if (!t) throw new Error("Unknown or disabled browser tool");
         if (i>=2) throw new Error("Browser tool limit: two executions per round");
         if (resultBudget <= 0) throw new Error("Browser MCP result budget reached");
-        if (!t.builtin && !confirm(tr("bm.approve", "Allow this external tool call?") + "\n" + t.server + " / " + t.remote + "\n" + JSON.stringify(args))) throw new Error("Tool call declined by user");
+        if (decided.get(t.sid) !== "allow") throw new Error("Tool call declined by user");
         result=await StrataBrowserMcp.call(t,args,controller.signal);
         if (result.text.length > resultBudget) { result.text=result.text.slice(0,resultBudget); result.truncated=true; }
         resultBudget -= result.text.length;
