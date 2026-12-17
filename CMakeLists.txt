@@ -322,11 +322,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
-  # --lora: the adapter loader refuses what it cannot apply (wrong base model, routed experts, a shape that does not
-  # fit, a rank above 64, a NaN) and the float reference of the low-rank apply holds (synthetic GGUF files)
+  # --lora: the GGUF and PEFT adapter loaders refuse what they cannot apply (wrong base model, routed experts, DoRA, the
+  # router, a shape that does not fit, a rank above 64, a NaN, an architecture mismatch), the PEFT scale rule and the
+  # dense reference of the low-rank apply hold, and the digest and the PATH[:SCALE] spec (synthetic files, no GPU)
   add_executable(lora_adapter_test src/artifact/lora_adapter_test.cpp)
   target_link_libraries(lora_adapter_test PRIVATE strata_artifact)
   add_test(NAME lora_adapter_test COMMAND lora_adapter_test)
+  # the synthetic LoRA fixture writer (tools/make_lora_fixture.py) and its own read-back checks (stdlib Python only)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME make_lora_fixture_test COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_make_lora_fixture
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
@@ -484,6 +491,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/loop_adapter.cu
+                          src/kernels/cuda/proj_lora.cu
                           src/kernels/cuda/loop_own_row.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
@@ -677,6 +685,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(subfit_apply_test PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME subfit_apply_test COMMAND subfit_apply_test)
     set_tests_properties(subfit_apply_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # --lora: the user-adapter apply (proj_lora.hpp) against the float reference, f32 and f16 input, n_tok 1 and above the cuBLAS
+    # threshold, the empty-registry byte identity (exit 77 without a device; compiled here, run on a GPU by the coordinator)
+    add_executable(proj_lora_parity_test tests/cuda/proj_lora_parity_test.cu)
+    target_include_directories(proj_lora_parity_test PRIVATE include)
+    target_link_libraries(proj_lora_parity_test PRIVATE strata_kernels strata_artifact CUDA::cudart)
+    add_test(NAME proj_lora_parity_test COMMAND proj_lora_parity_test)
+    set_tests_properties(proj_lora_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/exchange_storage_test.cpp")
     add_executable(exchange_storage_test tests/core/exchange_storage_test.cpp)

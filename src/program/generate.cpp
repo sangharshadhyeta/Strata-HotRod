@@ -103,6 +103,7 @@
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/proj_lora.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -686,10 +687,11 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
-    // --lora FILE: a LoRA adapter (GGUF, llama.cpp format), validated at startup; the run-time apply is not built,
-    // so the option refuses after validation (docs/LORA-design.md).  Unset: nothing changes.
-    std::string lora;
-    float lora_scale = 1.0f;           // --lora-scale F: multiplies the adapter's own alpha / rank
+    // --lora PATH[:SCALE] (repeatable): a LoRA adapter (a GGUF file, or a PEFT folder / adapter_model.safetensors), validated
+    // against the base model's geometry at startup; the run-time apply is not built, so the option refuses after validation
+    // (docs/LORA-design.md).  Empty: nothing changes.
+    std::vector<std::string> loras;
+    float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -3412,7 +3414,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
-        else if (a == "--lora") o.lora = next("--lora");
+        else if (a == "--lora") o.loras.push_back(next("--lora"));
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3770,21 +3772,61 @@ int main(int argc, char** argv) {
         if (!ok) std::fprintf(stderr, "lora selftest: %s\n", why.c_str());
         return ok ? 0 : 1;
     }
-    if (!o.lora.empty()) {   // --lora: validate the whole file against the compiled geometry, then refuse (no apply yet)
+    // --lora PATH[:SCALE] (repeatable): each adapter is validated against the BASE MODEL's geometry here, and kept; it is loaded onto
+    // the device once the model's geometry is known (below, before any free-VRAM figure and before the first decode).  The
+    // adapter digest goes into the model identity, so a prompt cache or learned file made without an adapter is not reused with it.
+    std::vector<strata::lora::Adapter> lora_adapters;       // host copies, released after the upload
+    std::vector<strata::lora::AdapterSpec> lora_specs;      // path and the effective scale (spec scale * --lora-scale)
+    std::vector<strata::kernels::ProjLoraSource> lora_sources;
+    std::string lora_digest;                                // "" with no adapter
+    if (!o.loras.empty()) {
         if (!std::isfinite(o.lora_scale)) {
             std::fprintf(stderr, "strata generate: --lora-scale must be a finite number\n");
             return 2;
         }
-        strata::lora::Adapter adapter;
-        std::string lerr;
-        if (!strata::lora::load_adapter(o.lora, strata::core::kCompiledGeometry, adapter, lerr)) {
-            std::fprintf(stderr, "strata generate: --lora %s refused: %s\n", o.lora.c_str(), lerr.c_str());
+        auto refuse = [](const std::string& file, const std::string& why) {
+            std::fprintf(stderr, "strata generate: --lora %s refused: %s\n", file.c_str(), why.c_str());
             return 2;
+        };
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        return refuse("(this build)", "the user adapter's run-time apply is CUDA-only; this build has no CUDA path for it");
+#endif
+        if (!o.layer_split.empty())
+            return refuse("(--layer-split)", "a user adapter is loaded on one GPU; the layer split (several GPUs) is not wired for it");
+        if (o.native_preset.empty())
+            return refuse("(no base model)", "the base model's geometry is needed to check an adapter: give --native or --model");
+        // The loaded model's geometry: read from the model file's own metadata (the reader the load uses), then matched to
+        // the shapes this build runs (kCompiledGeometry for Qwen3.8-Flash-Next, kQwen4Geometry for Qwen4-35B-A3B).
+        strata::core::ModelGeometry base_geo;
+        try {
+            const strata::GgufFile meta(strata::gguf_split_paths(o.native_preset).front());
+            int64_t base_top_k = 0;
+            std::string gerr;
+            if (!strata::core::geometry_from_gguf(meta, base_geo, base_top_k, gerr))
+                return refuse(o.native_preset, "the base model: " + gerr);
+        } catch (const std::exception& e) {
+            return refuse(o.native_preset, std::string("the base model cannot be read: ") + e.what());
         }
-        std::fprintf(stderr, "strata generate: --lora %s refused: the run-time apply is not built yet (the adapter "
-                             "passed validation: %zu dense projections); see docs/LORA-design.md\n",
-                     o.lora.c_str(), adapter.pairs.size());
-        return 2;
+        const strata::core::GeometryMatch gm = strata::core::match_supported_geometry(base_geo);
+        if (!gm.ok) return refuse(o.native_preset, "the base model's shape is not one this build runs");
+        const strata::core::ModelGeometry& geo = strata::core::supported_geometry(gm.id);
+        lora_adapters.reserve(o.loras.size());
+        for (const std::string& spec : o.loras) {
+            strata::lora::AdapterSpec as;
+            if (!strata::lora::parse_lora_spec(spec, as)) return refuse(spec, "the path is empty");
+            strata::lora::Adapter adapter;
+            std::string lerr;
+            if (!strata::lora::load_adapter_any(as.path, geo, adapter, lerr)) return refuse(as.path, lerr);
+            strata::lora::AdapterSpec eff = as;
+            eff.scale = as.scale * o.lora_scale;
+            lora_specs.push_back(eff);
+            lora_adapters.push_back(std::move(adapter));
+        }
+        // no push_back after this point: the sources point into lora_adapters
+        for (size_t i = 0; i < lora_adapters.size(); ++i)
+            lora_sources.push_back({lora_specs[i].path, &lora_adapters[i], lora_specs[i].scale});
+        std::string derr;
+        if (!strata::lora::adapter_digest(lora_specs, lora_digest, derr)) return refuse("(digest)", derr);
     }
     if (o.conversation_cache_min_free_mib < 0) {   // auto (--conversation-cache-min-free-mib -1 or the default): 8% of MemTotal in 256 MiB steps
         unsigned long long mem_total_kb = 0;
@@ -4885,6 +4927,22 @@ int main(int argc, char** argv) {
                              "at every position\n",
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
+    }
+    // --lora: the user adapters onto the device (proj_lora.hpp): one line per adapter, then the host copies are released.  Loaded
+    // before the loop adapter's free-VRAM measurement, so the copies are excluded from it as its own weights are.
+    if (!lora_sources.empty()) {
+        std::vector<strata::kernels::ProjLoraReport> lrep;
+        std::string lerr;
+        if (!strata::kernels::proj_lora_load(lora_sources, g.n_layers, lrep, lerr)) {
+            std::fprintf(stderr, "strata generate: --lora refused: %s\n", lerr.c_str());
+            return 2;
+        }
+        for (const strata::kernels::ProjLoraReport& r : lrep)
+            std::fprintf(stderr, "strata generate: --lora %s: rank %lld, scale %.6g, %d projections, %.1f MiB on the device\n",
+                         r.label.c_str(), (long long) r.rank, (double) r.scale, r.projections, r.device_mib);
+        lora_sources.clear();
+        lora_adapters.clear();
+        lora_adapters.shrink_to_fit();
     }
     // --loop-adapter (the looped Qwen3.8-Flash-Next recurrent core): loaded here, before any free-VRAM figure below is read,
     // so every later measurement already excludes its weights; the stages that load later price its copy (stage_room).
@@ -8558,9 +8616,9 @@ int main(int argc, char** argv) {
     {
         uint64_t fp = 0;
         std::string fe;
-        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr)) {
+        if (strata::core::session_model_fingerprint(model_input_files(), fp, fe, nullptr, lora_digest)) {
             model_fp = fp;
-            strata::core::learned_identity_set(fp, g.n_layers, g.n_expert);
+            strata::core::learned_identity_set(fp, g.n_layers, g.n_expert, lora_digest);
         } else {
             std::fprintf(stderr, "strata: the model identity is unknown (%s): the learned state files are neither loaded nor saved\n", fe.c_str());
         }
@@ -11530,7 +11588,7 @@ int main(int argc, char** argv) {
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
-                if (!strata::core::session_model_fingerprint(files, fp, e, next_file))
+                if (!strata::core::session_model_fingerprint(files, fp, e, next_file, lora_digest))
                     return false;
                 model_fp = fp;
             }

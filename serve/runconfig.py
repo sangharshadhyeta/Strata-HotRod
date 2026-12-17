@@ -11,6 +11,7 @@ The earlier file is kept as strata-<model>.json.bak.  The server reads the confi
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -430,3 +431,35 @@ def load(path: str | Path) -> dict:
     if not isinstance(cfg, dict):
         raise ValueError(f"{Path(path).name} is not a JSON object")
     return cfg
+
+
+# The run config's "lora" key: LoRA adapters, [{"path": "...", "scale": 1.0}, ...].  Each one becomes one engine
+# "--lora PATH:SCALE" (the engine splits on the last ':' only for a number, so a path with ':' stays whole).  The engine
+# checks each adapter against the base model when it starts; this only checks the shape of the key.
+LORA_KEYS = ("path", "scale")
+
+
+def lora_args(cfg: dict) -> list[str]:
+    """The engine arguments for the config's "lora" list (none when the key is absent or empty).  ValueError for a
+    malformed entry, named by its position, so a typo never starts an engine without its adapter."""
+    items = cfg.get("lora")
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ValueError('"lora" must be a list of {"path": ..., "scale": ...} objects')
+    out: list[str] = []
+    for i, it in enumerate(items):
+        where = f'"lora" entry {i + 1}'
+        if not isinstance(it, dict):
+            raise ValueError(f"{where} must be an object with a path and an optional scale")
+        extra = sorted(set(it) - set(LORA_KEYS))
+        if extra:
+            raise ValueError(f"{where} has keys this engine does not read: {', '.join(extra)}")
+        path = it.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f'{where} needs a "path" (the adapter folder or file)')
+        scale = it.get("scale", 1.0)
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale < 0:
+            raise ValueError(f'{where}: "scale" must be a finite number, 0 or more')
+        out += ["--lora", f"{path}:{float(scale)!r}"]
+    return out

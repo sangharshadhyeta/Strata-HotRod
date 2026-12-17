@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/batch_rows.hpp"
+#include "strata/kernels/proj_lora.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
@@ -4027,6 +4028,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 for (int64_t l = 0; l < g.n_layers && !gdn_ab_used; ++l)
                     gdn_ab_used = strata::kernels::loop_adapter().has_lora(p, l, strata::kernels::LoopTarget::kGdnA) ||
                                   strata::kernels::loop_adapter().has_lora(p, l, strata::kernels::LoopTarget::kGdnB);
+            // a user adapter's GDN a/b pair (proj_lora) takes the same scratch
+            gdn_ab_used = gdn_ab_used || strata::kernels::proj_lora_has_any_layer(strata::kernels::LoopTarget::kGdnA) ||
+                          strata::kernels::proj_lora_has_any_layer(strata::kernels::LoopTarget::kGdnB);
             ab_alpha_ = gdn_ab_used ? b.take<float>(T * HV) : nullptr;
             ab_beta_ = gdn_ab_used ? b.take<float>(T * HV) : nullptr;
             // E8, C6: the pass-1 record (the loop types; a keep type adds the real outputs and the reuse map) is placed here with the rest
@@ -4039,6 +4043,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             lp_rec_ = lp_keeps ? b.take<uint16_t>(rs.rec) : nullptr;
             lp_reuse_ = lp_keeps ? b.take<int32_t>(rs.reuse) : nullptr;
             lp_enc_ = lp_keeps ? b.take<int32_t>(rs.enc) : nullptr;
+        } else {   // no loop: a user adapter's GDN a/b pair still needs the gate scratch (none otherwise, as before)
+            const bool user_ab = strata::kernels::proj_lora_has_any_layer(strata::kernels::LoopTarget::kGdnA) ||
+                                 strata::kernels::proj_lora_has_any_layer(strata::kernels::LoopTarget::kGdnB);
+            ab_alpha_ = user_ab ? b.take<float>(T * HV) : nullptr;
+            ab_beta_ = user_ab ? b.take<float>(T * HV) : nullptr;
         }
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -5178,9 +5187,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 // looped adapter: this layer's LoRA on the GDN projections (the side branches and the fused a/b path step aside)
-                const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
-                const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
-                                                  loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+                // (a user adapter's pair on this layer counts too: its apply needs the same unfused order; proj_lora.hpp)
+                const bool has_gdn_l = (loop_on && loop_adapter().has_gdn_lora(pass, l)) || proj_lora_has_gdn(l);
+                const bool has_ab_l = (loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB))) ||
+                                      proj_lora_has_ab(l);
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
                 const bool gdn_br = br && !has_gdn_l;
@@ -5219,7 +5230,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;   // the side mixer computes the gates on its branch
                 if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
-                if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                if (has_gdn_l) {
+                    loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                    proj_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, l, LoopTarget::kGdnQkv, n, cs, kProjLoraSlotMain);
+                }
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -5252,6 +5266,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
                     loop_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, cs);
+                    proj_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, l, LoopTarget::kGdnA, n, cs, kProjLoraSlotMain);
+                    proj_lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, l, LoopTarget::kGdnB, n, cs, kProjLoraSlotMain);
                     loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
                                          (const float*) wdt->data, (const float*) wsa->data,
                                          gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
@@ -5261,7 +5277,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
                 if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
-                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                if (has_gdn_l) {
+                    loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                    proj_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, l, LoopTarget::kGdnZ, n, cs, kProjLoraSlotMain);
+                }
                 stamp(l, 5, grp);
                 if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
@@ -5313,15 +5332,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
-                if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+                if (has_gdn_l) {
+                    loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+                    proj_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, l, LoopTarget::kGdnOut, n, cs,
+                                  kProjLoraSlotMain);
+                }
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = stp.qsa_slot;
                 // looped adapter: this layer's LoRA on the QSA projections
-                const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
-                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
-                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
-                                                   loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
+                const bool has_qsa_l = (loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
+                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
+                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO))) ||
+                                       proj_lora_has_qsa(l);
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -5455,9 +5479,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                      (int) (NH * 2 * HD), n, ns);
-                    if (has_qsa_l)
+                    if (has_qsa_l) {
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                       LoopTarget::kQsaQ, n, ns);
+                        // the queries may run on the side branch (ns != cs): its own scratch slot
+                        proj_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), l, LoopTarget::kQsaQ, n, ns,
+                                      ns == cs ? kProjLoraSlotMain : kProjLoraSlotSide);
+                    }
                     if (qb && !g_no_qb_q) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -5517,6 +5545,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   LoopTarget::kQsaK, n, cs);
                     loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaV, n, cs);
+                    proj_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), l, LoopTarget::kQsaK, n, cs,
+                                  kProjLoraSlotMain);
+                    proj_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), l, LoopTarget::kQsaV, n, cs,
+                                  kProjLoraSlotMain);
                 }
                 if (qb && !g_no_qb_k) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
@@ -5719,9 +5751,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
-                if (has_qsa_l)
+                if (has_qsa_l) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
+                    proj_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N, l,
+                                  LoopTarget::kQsaO, n, cs, kProjLoraSlotMain);
+                }
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -6260,7 +6295,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0),
-                                    loop_on ? pass : -1, loop_on ? l : -1);
+                                    loop_on ? pass : -1, l);
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
