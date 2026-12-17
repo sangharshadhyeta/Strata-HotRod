@@ -1,8 +1,60 @@
 # The living model: a system that slowly rewrites its router and experts
 
-**Revision 16 Dec 2026 (owner's direction; section 0 is the current plan).** The 35B gets additional experts and layers of its own,
+**Status 17 Dec 2026: paused, waiting for Qwen4 Air - see START HERE below.** **Revision 16 Dec 2026 (owner's direction; section 0 is the current plan).** The 35B gets additional experts and layers of its own,
 trained with the base frozen, called only when needed, chosen by a trained router that also reads attention. It replaces the donor
 plan (Qwen3.8 experts mapped into Qwen4) as the next work. Where sections 1-8 disagree with section 0, section 0 holds.
+
+## START HERE: where we left off (17 Dec 2026)
+
+**State: PAUSED, waiting for Qwen4 Air** (owner, 17 Dec). Resume when Qwen4 Air, or another clearly stronger model of the same family as the
+35B host, has open weights. As of 17 Dec 2026 Air is only an unofficial mention (a pull request name); no model card, no weights.
+`main` carries the finished features; this branch (`living-model`) carries every experiment, with the code, the tests and the numbers.
+
+### What was measured (one RTX 3060 12 GB, 31 GB RAM; sections of DESIGN-router.md and this file in brackets)
+- **Donor row, layer 0, fixed donor expert** (DESIGN-router 10): d089 13 of 17 right host alone vs 16 of 16 with the row (p = 0.058; the 20 new runs alone p = 0.5);
+  no shorter answers; the row costs 8.5% speed; on the hard questions no extra answer. **Donor pool** (5 rows): 32% slower, nothing extra solved; stopped.
+- **Donor value at layer 39** (DESIGN-router 13): the donor raised the loss. **Layer 0 selection**, 18 donor experts, no training: none lowered the loss;
+  the router's picks were no better than random (mean change +0.017 vs +0.018 nats); the permuted-map control was clearly worse (+0.053).
+- **Qwen3.8 as a teacher**: on the nine questions the 35B missed it solved 4, got 1 wrong and 4 ran out of the 600 s (it writes about 26 tok/s). Next-word loss
+  per text: better than the 35B on english, multilingual and agent text (agent 1.57 vs 3.63), worse on code and docs. Published scores: 91.7 vs 86.9 GPQA but 58.7 vs 61.8 DeepSWE.
+- **Matching Qwen3.8's last-layer state through the shared vocabulary, no regression** (section 0.6, tools/expert_train/match.py): applied per token with the teacher present,
+  KL to the teacher falls 20 to 40% on all five texts. A directly written memory, shuffled and mean controls and ridge regression do NOT transfer across texts
+  (the direction of the nearest stored state has cosine 0.09 with the needed one). Only the agent text gained within itself. Untested: a trained new expert on far more text.
+- **Entropy demand gate** built and unit-tested, its usefulness not shown (the host is sure most of the time: mean entropy about 0.2 nats). **Outcome-reward trainer**
+  (tools/qdh/train) built, 73 tests, never run on the GPU (probe: the cheap problem sizes need a per-family mix, 180 s cap).
+- **DFlash2 on Qwen4** (main has it, opt-in): about 83% of reached drafts accepted (MTP head 80%), 3.0 tokens per round vs 2.6, 91 vs 96 tok/s. The old "19%" was a bug fixed
+  earlier plus a counting artefact (drafts after a rejection are counted as offered). The two switches on this branch (STRATA_DF2_MINP, STRATA_DF2_ADAPT) did not help:
+  dropping the min-p gate 65 tok/s, adaptive depth 89 tok/s vs 91 default.
+- **Looping on Qwen4**: runs in own mode (no trained Qwen4 adapter exists), about 25% slower; no quality claim.
+
+### What is on `main` (finished) and what only here
+- main: LoRA adapters (`--lora PATH[:SCALE]`, PEFT folder or GGUF; refuses router, experts, embeddings, MTP, DoRA and the GDN in_proj_a / in_proj_b),
+  README corrections (loop, DFlash2), community bench pages. - Here only: donor row/pool/gate, the trainer, window chooser, router jump term, the new-expert trainer and
+  pack converter, the KD data capture scripts, DFlash2 gap switches, and the scripts of every run above.
+- **The real LoRA example**: AtomicChat/Qwen4-35B-A3B-Pi-LoRA (Apache-2.0, rank 8, alpha 16, layer 39 `q_proj` and `v_proj` only, 0.4 MB). Per its README it was trained by
+  reinforcement learning inside the Pi coding agent with a pass/fail grader (checkpoint 70) and passes 85 of 96 held-out UltraTerminal attempts vs 79 for the base model (their numbers,
+  not reproduced here). On our engine it loads in both formats, shifts next-word probabilities by a mean 0.009 nats and costs no speed. It is the template for the plan below:
+  a small adapter at layer 39 trained from outcomes, with the base frozen.
+
+### How to resume (in this order)
+1. Check Qwen4 Air. With a host and a clearly stronger same-family donor, re-run the cheap tests first: next-word loss of both per text (tools/expert_train/match.py), then the donor
+   value test at layers 0 and 39 (DESIGN-router 13). If the stronger model is not clearly better, stop.
+2. If it is: train new experts / a LoRA at layer 39 against its probabilities with the DistillKit loss (tools/expert_train/kd_loss.py). Fix first: `test_newexp.py`
+   finite-difference test fails (worst relative error 1.2e-3, docs/EXPERT-TRAINING.md 5). The 5-text set is far too small: the capture scripts for 300 prompts are written, not run
+   (tools/expert_train/kd, about 2.8 GB of disk, 1.5 to 2.5 h with 8095 down).
+3. A trained adapter is applied with `--lora` (main). Gate it with outcome checks read by hand, as before.
+
+### Known problems left open
+- `test_newexp.py` finite-difference test fails (above). - The scorer (tools/quant_quality.py) crashes with `--loop-adapter own` on every build tried ("route_cfg_set_experts ... was not called"),
+  so the loop path's byte identity is not tested there; loop-on was only smoke-tested through the server. - LoRA: not tested with long prompts, nor on a GPU with Qwen3.8 shapes; the GDN
+  in_proj_a / in_proj_b hook changes the base result even at scale 0 (found by bisection, 17 Dec) and is refused until fixed. - DFlash2: the debug line compares different tokens, cold-start beyond round 4 not logged.
+- Disk: the NVMe (500 GB) is full. Plan not done: move the 35B off, free the old recordings (about 184 GB under /mnt/nvme/strata-data/qdh, ask before deleting), and decide the DeepSeek V4.1 Flash 1214 download
+  (smallest GSQ-RCO build 223 GB from AtomicChat, a third-party publisher: unverified; ISTA-DASLab has no 1214 build). The only other disk is a 500 GB hard drive with Windows partitions (unknown content, unmounted).
+
+### Where things are
+- Scripts of every run in this note: `tools/qdh/runs-2026-12/` (copies; they use the job temp folder and the 8095 lock procedure of the session). Results and raw data (not in git):
+  /mnt/nvme/strata-data/qdh/{l0_select, lora_test*, df2_measure, df2gap_measure, qfn_misses, expert-train/qfn_lastlayer, train}. The Pi adapter: /mnt/nvme/lora-real/pi.
+- Do not push anything here to `origin` (Niko1221/Strata); the only push remote is `hotrod`.
 
 ## 0. The plan (16 Dec 2026)
 

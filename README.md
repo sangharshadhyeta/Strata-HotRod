@@ -1,4 +1,4 @@
-<p align="center"><i> Next: QDH - Qwen4-35B at full speed, with a stronger model's experts brought in only where they add quality, when Qwen4 Air comes (work so far: living-model branch).</i></p>
+<p align="center"><i> QDH - Qwen4-35B at full speed, with Qwen3.8 experts brought in only where they add quality (living-model branch): paused, waiting for Qwen4 Air.</i></p>
 
 <p align="center">We don't take on other hardware: we have only an NVIDIA card to test on, and only weekends, which go into new
 ideas for running big models on small machines. You are free to fork this and make your own changes for your hardware;
