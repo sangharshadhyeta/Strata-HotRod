@@ -995,6 +995,44 @@ $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (las
 
 // Browser MCP only: no server-side discovery or execution for the Web UI.
 let mcpInfo = {servers: [], tools: 0};
+// The consent dialog for one server: Allow once | Allow for this chat | Deny. Resolves to "once", "chat" or "deny"
+// (Escape, Stop and closing the dialog count as Deny).
+function askToolConsent(server, items, signal) {
+  const dlg = $("tool-consent");
+  $("tool-consent-body").textContent = tr("consent.body", "The model wants to run these tools on {server} ({host}). The arguments below are sent to {host}:", {server: server.name, host: new URL(server.url).host});
+  $("tool-consent-list").textContent = items.map((i) => `${i.tool}  ${i.raw}`).join("\n");
+  return new Promise((resolve) => {
+    let answer = "deny";
+    const pick = (v) => { answer = v; dlg.close(); };
+    $("tool-consent-once").onclick = () => pick("once");
+    $("tool-consent-chat").onclick = () => pick("chat");
+    $("tool-consent-deny").onclick = () => pick("deny");
+    const stop = () => dlg.close();
+    if (signal) { if (signal.aborted) { resolve("deny"); return; } signal.addEventListener("abort", stop, {once: true}); }
+    dlg.addEventListener("close", () => { if (signal) signal.removeEventListener("abort", stop); resolve(answer); }, {once: true});
+    dlg.showModal();
+    $("tool-consent-once").focus();
+  });
+}
+// The round's answers by server id: "allow" or "deny". A server already allowed for this chat is not asked again.
+async function roundConsent(chat, roundCalls, toolMap, controller) {
+  const byServer = new Map(), decided = new Map();
+  for (const c of roundCalls) {
+    const t = toolMap.get(c.function.name);
+    if (!t) continue;
+    if (!byServer.has(t.sid)) byServer.set(t.sid, {t, items: []});
+    byServer.get(t.sid).items.push({tool: t.remote, raw: c.function.arguments || "{}"});
+  }
+  for (const [sid, group] of byServer) {
+    if (StrataBrowserMcp.granted(chat, sid)) { decided.set(sid, "allow"); continue; }
+    const server = StrataBrowserMcp.servers.find((x) => x.id === sid);
+    if (!server) { decided.set(sid, "deny"); continue; }             // removed while the answer was being written
+    const answer = await askToolConsent(server, group.items, controller.signal);
+    if (answer === "chat") StrataBrowserMcp.grant(chat, sid);
+    decided.set(sid, answer === "deny" ? "deny" : "allow");
+  }
+  return decided;
+}
 function loadMcp() {
   const servers = StrataBrowserMcp.servers.map(s => ({name:s.name,status:s.status,transport:"Browser HTTP",error:s.error,tools:s.tools.map(t=>({tool:t.remote,description:t.description}))}));
   mcpInfo = {servers, tools: StrataBrowserMcp.snapshot().tools.length};
@@ -1030,7 +1068,7 @@ function renderBrowserMcp() {
         if (!full) return;
         try { StrataBrowserMcp.restoreUrl(s, full); } catch (e) { error.textContent = e.message; return; }
       }
-      if (!confirm(tr("bm.consent", "Connect directly from your browser? Tool arguments may be sent to this external server.") + "\n" + s.name + "\n" + s.url)) return;
+      if (!confirm(tr("bm.consent", "Connect to {server} at {host}? The queries and arguments the model chooses are sent to {host} when it uses these tools. You are asked before each round of tool calls.", {server: s.name, host: new URL(s.url).host}) + "\n" + s.url)) return;
       let extra = {};
       if (!s.builtin) {
         const h = prompt(tr("bm.headers", "Optional HTTP headers (JSON object, session only). Leave empty for none."), "");
@@ -2340,6 +2378,9 @@ async function generateReply() {
     const turn = {role:"assistant",content:m.text.slice(roundStart),tool_calls:roundCalls};
     if (m.reasoning.length > reasonStart) turn.reasoning_content = m.reasoning.slice(reasonStart);
     body.messages.push(turn);
+    // Consent: one question per server for this round, before anything is sent (built-in Exa included). A round's
+    // calls to one server share the answer, so a round does not ask again for each call.
+    const decided = await roundConsent(chatId, roundCalls, browserTools.map, controller);
     for (const [i,c] of roundCalls.entries()) {
       if (controller.signal.aborted) throw new DOMException("Aborted","AbortError");
       const t=browserTools.map.get(c.function.name); let args, result, started=performance.now();
@@ -2352,7 +2393,7 @@ async function generateReply() {
         if (!t) throw new Error("Unknown or disabled browser tool");
         if (i>=2) throw new Error("Browser tool limit: two executions per round");
         if (resultBudget <= 0) throw new Error("Browser MCP result budget reached");
-        if (!t.builtin && !confirm(tr("bm.approve", "Allow this external tool call?") + "\n" + t.server + " / " + t.remote + "\n" + JSON.stringify(args))) throw new Error("Tool call declined by user");
+        if (decided.get(t.sid) !== "allow") throw new Error("Tool call declined by user");
         result=await StrataBrowserMcp.call(t,args,controller.signal);
         if (result.text.length > resultBudget) { result.text=result.text.slice(0,resultBudget); result.truncated=true; }
         resultBudget -= result.text.length;

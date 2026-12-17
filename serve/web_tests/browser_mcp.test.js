@@ -110,3 +110,20 @@ test("an address saved by an earlier version with a query loses it at load", () 
   assert.equal(s.needsUrl, true);
   assert.ok(!mem.get("strata.browser-mcp.servers.v1").includes("OLDSECRET"));
 });
+
+test("Allow for this chat is per chat and per server, and a reload forgets it", () => {
+  const fresh = reload();
+  assert.equal(fresh.granted("chat-a", "exa"), false);
+  fresh.grant("chat-a", "exa");
+  assert.equal(fresh.granted("chat-a", "exa"), true);
+  assert.equal(fresh.granted("chat-b", "exa"), false, "another chat is not allowed");
+  assert.equal(fresh.granted("chat-a", "other"), false, "another server is not allowed");
+  assert.equal(reload().granted("chat-a", "exa"), false, "a reload forgets it");
+});
+
+test("the built-in Exa server is listed with its own id, so consent can be asked per server", () => {
+  const fresh = reload();
+  const exa = fresh.servers.find((s) => s.builtin);
+  assert.equal(exa.id, "exa");
+  assert.equal(new URL(exa.url).host, "mcp.exa.ai");
+});

@@ -898,6 +898,8 @@ html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[d
 .browser-mcp-dialog .mcp-server { border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: 12px; }
 .browser-mcp-dialog .browser-mcp-form { border-block-start: 1px solid var(--st-line); padding-block-start: 14px; }
 .browser-mcp-dialog .st-input { width: 100%; min-width: 0; }
+.tool-consent-list { margin:0.5rem 0; padding:10px; max-block-size:40vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:0.85em; border:1px solid var(--st-line); border-radius:var(--st-r-md); }
+.tool-consent-actions { justify-content:flex-end; }
 .browser-mcp-dialog #browser-mcp-url { direction:ltr; text-align:left; }
 @media (max-width: 640px) { .st-composer__bar { gap:4px; } #browser-mcp-btn { padding-inline: 7px; } .browser-mcp-dialog { padding: 14px; } }
 /* Keep the send key on the same row on typical phone widths; the settings icon retains its accessible label. */

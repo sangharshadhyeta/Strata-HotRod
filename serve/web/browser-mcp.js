@@ -159,9 +159,13 @@
   }
   function disconnect(s) { const t=s.transport; s.transport=null; s.status="idle"; s.tools=[]; s.error=""; if(t) t.close(); }
   function remove(s) { if(s.builtin) return; disconnect(s); const i=servers.indexOf(s); if(i>=0) servers.splice(i,1); save(); }
+  // "Allow for this chat": kept in memory only, so a reload forgets it. chat = the chat's id, sid = the server's id.
+  const grants = new Map();
+  function grant(chat, sid) { if (!grants.has(chat)) grants.set(chat, new Set()); grants.get(chat).add(sid); }
+  function granted(chat, sid) { const g = grants.get(chat); return !!g && g.has(sid); }
   function snapshot() {
     const map = new Map();
-    for (const s of servers) if (s.status === "ready") for(const t of s.tools) { if(map.size>=MAX_TOOLS) break; map.set(t.name,{...t, server:s.name, builtin:s.builtin, transport:s.transport}); }
+    for (const s of servers) if (s.status === "ready") for(const t of s.tools) { if(map.size>=MAX_TOOLS) break; map.set(t.name,{...t, sid:s.id, server:s.name, builtin:s.builtin, transport:s.transport}); }
     return {map, tools:Array.from(map.values(),t=>({type:"function",function:{name:t.name,description:t.description,parameters:t.schema}}))};
   }
   async function call(t, args, signal) {
@@ -173,6 +177,6 @@
     const text = content || (r.structuredContent !== undefined ? JSON.stringify(r.structuredContent) : "No text result (binary content is not forwarded).");
     return {ok:!r.isError, text:text.slice(0,LIMIT), chars:text.length, truncated:text.length>LIMIT};
   }
-  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,Transport};
+  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,grant,granted,Transport};
   if (typeof module !== "undefined" && module.exports) module.exports = root.StrataBrowserMcp;
 })(globalThis);
