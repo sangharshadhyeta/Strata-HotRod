@@ -109,8 +109,32 @@
   let saved = [];
   try { const x = JSON.parse(root.localStorage.getItem(STORE) || "[]"); if (Array.isArray(x)) saved = x; } catch (_) {}
   const servers = [{id:"exa", name:"Exa", url:EXA, builtin:true, status:"idle", tools:[]}];
-  for (const s of saved.slice(0, 10)) { try { if (/^[a-z0-9]{1,16}$/.test(s.id) && s.id !== "exa" && !servers.some(x=>x.id===s.id)) servers.push({id:s.id, name:String(s.name).slice(0,60), url:urlOf(s.url), status:"idle", tools:[]}); } catch (_) {} }
-  function save() { try { root.localStorage.setItem(STORE, JSON.stringify(servers.filter(s=>!s.builtin).map(({id,name,url})=>({id,name,url})))); } catch (_) {} }
+  // The query string is never saved: a ?key=... address may hold a secret. What is saved is origin + path, and a
+  // server that had a query asks for the whole address again when it is connected (restoreUrl).
+  const hasQuery = (u) => u.search !== "";
+  for (const s of saved.slice(0, 10)) {
+    try {
+      if (!/^[a-z0-9]{1,16}$/.test(s.id) || s.id === "exa" || servers.some(x=>x.id===s.id)) continue;
+      const u = new URL(urlOf(s.url));
+      servers.push({id:s.id, name:String(s.name).slice(0,60), url:u.origin + u.pathname, needsUrl:!!s.q || hasQuery(u), status:"idle", tools:[]});
+    } catch (_) {}
+  }
+  function save() {
+    try {
+      root.localStorage.setItem(STORE, JSON.stringify(servers.filter(s=>!s.builtin).map(s=>{
+        const u = new URL(s.url);
+        return {id:s.id, name:s.name, url:u.origin + u.pathname, q:(s.needsUrl || hasQuery(u)) ? 1 : 0};
+      })));
+    } catch (_) {}
+  }
+  if (saved.length) save();                    // rewrites what was saved: an address saved with a query loses it here
+  // the whole address of a server that needs its query string again; origin and path must be the saved ones
+  function restoreUrl(s, full) {
+    const u = new URL(urlOf(full)), base = new URL(s.url);
+    if (u.origin + u.pathname !== base.origin + base.pathname) throw new Error("Enter the saved address again, with its query string added.");
+    s.url = u.href; s.needsUrl = false;
+    return s;
+  }
   function add(name, url) {
     if (servers.length >= 11) throw new Error("Maximum 10 custom MCP servers.");
     const id = Array.from(root.crypto.getRandomValues(new Uint8Array(8)), x=>x.toString(16).padStart(2,"0")).join("");
@@ -120,6 +144,7 @@
   function alias(s, name, index) { return `bm_${s.id}_${index}_${name.replace(/[^a-zA-Z0-9_-]/g,"_")}`.slice(0,64); }
   async function connect(s, extra = {}) {
     if (s.status === "starting" || s.status === "ready") return;
+    if (s.needsUrl) { s.status = "failed"; s.error = "Enter the full address, with its query string, to connect."; return; }
     const t = new Transport(s.url, extra); s.transport = t; s.status = "starting"; s.error = ""; s.tools = []; s.skipped = 0;
     try {
       const raw = await t.connect();
@@ -148,6 +173,6 @@
     const text = content || (r.structuredContent !== undefined ? JSON.stringify(r.structuredContent) : "No text result (binary content is not forwarded).");
     return {ok:!r.isError, text:text.slice(0,LIMIT), chars:text.length, truncated:text.length>LIMIT};
   }
-  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,Transport};
+  root.StrataBrowserMcp = {servers,add,remove,connect,disconnect,snapshot,call,parseHeaders,restoreUrl,Transport};
   if (typeof module !== "undefined" && module.exports) module.exports = root.StrataBrowserMcp;
 })(globalThis);

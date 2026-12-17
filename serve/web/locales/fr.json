@@ -1,6 +1,7 @@
 {
   "bm.add": "Ajouter un serveur",
   "bm.approve": "Autoriser cet appel d’outil externe ?",
+  "bm.askQuery": "La chaîne de requête de cette adresse n'est pas enregistrée. Saisissez l'adresse complète :",
   "bm.connect": "Connecter",
   "bm.consent": "Se connecter directement depuis le navigateur ? Les arguments peuvent être envoyés à ce serveur externe.",
   "bm.disconnect": "Déconnecter",

@@ -69,3 +69,44 @@ test("when every tool is oversize the server fails and says why", async () => {
     assert.match(s.error, /1 left out: schema over 8 KB/);
   } finally { server.close(); }
 });
+
+// reload the registry as a new page would: same storage, fresh module state
+function reload() {
+  delete require.cache[require.resolve(path.join(__dirname, "..", "web", "browser-mcp.js"))];
+  return require(path.join(__dirname, "..", "web", "browser-mcp.js"));
+}
+
+test("the query string of a server address is not saved; a reload asks for it again", () => {
+  mem.clear();
+  const fresh = reload();
+  const s = fresh.add("Keyed", "https://tools.example.com/mcp?api_key=SECRET123");
+  assert.equal(s.url, "https://tools.example.com/mcp?api_key=SECRET123");
+  const stored = mem.get("strata.browser-mcp.servers.v1");
+  assert.ok(stored && !stored.includes("SECRET123"), stored);
+  const back = reload().servers.find((x) => x.name === "Keyed");
+  assert.equal(back.url, "https://tools.example.com/mcp");
+  assert.equal(back.needsUrl, true);
+  // the connect path refuses to run without the query
+  return reload().connect(back).then(() => {
+    assert.equal(back.status, "failed");
+    assert.match(back.error, /query string/);
+    // a different address is not accepted for this server
+    assert.throws(() => reload().restoreUrl(back, "https://evil.example.com/mcp?api_key=x"), /saved address/);
+    // the saved address with its query is
+    const again = reload().servers.find((x) => x.name === "Keyed");
+    assert.equal(bm_restore(again, "https://tools.example.com/mcp?api_key=SECRET123").url, "https://tools.example.com/mcp?api_key=SECRET123");
+    assert.equal(again.needsUrl, false);
+  });
+});
+
+function bm_restore(s, full) { return reload().restoreUrl(s, full); }
+
+test("an address saved by an earlier version with a query loses it at load", () => {
+  mem.clear();
+  mem.set("strata.browser-mcp.servers.v1", JSON.stringify([{id: "abcd1234", name: "Old", url: "https://old.example.com/mcp?token=OLDSECRET"}]));
+  const fresh = reload();
+  const s = fresh.servers.find((x) => x.name === "Old");
+  assert.equal(s.url, "https://old.example.com/mcp");
+  assert.equal(s.needsUrl, true);
+  assert.ok(!mem.get("strata.browser-mcp.servers.v1").includes("OLDSECRET"));
+});

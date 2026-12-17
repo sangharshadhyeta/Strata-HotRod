@@ -1,6 +1,7 @@
 {
   "bm.add": "Add server",
   "bm.approve": "Allow this external tool call?",
+  "bm.askQuery": "The query string of this address is not saved. Enter the whole address:",
   "bm.connect": "Connect",
   "bm.consent": "Connect directly from your browser? Tool arguments may be sent to this external server.",
   "bm.disconnect": "Disconnect",

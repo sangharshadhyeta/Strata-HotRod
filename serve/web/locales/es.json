@@ -1,6 +1,7 @@
 {
   "bm.add": "Añadir servidor",
   "bm.approve": "¿Permitir esta llamada a una herramienta externa?",
+  "bm.askQuery": "La cadena de consulta de esta dirección no se guarda. Escriba la dirección completa:",
   "bm.connect": "Conectar",
   "bm.consent": "¿Conectar directamente desde el navegador? Los argumentos pueden enviarse a este servidor externo.",
   "bm.disconnect": "Desconectar",

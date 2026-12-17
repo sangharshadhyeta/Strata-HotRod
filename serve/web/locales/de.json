@@ -1,6 +1,7 @@
 {
   "bm.add": "Server hinzufügen",
   "bm.approve": "Diesen externen Tool-Aufruf erlauben?",
+  "bm.askQuery": "Der Abfragteil (Query) dieser Adresse wird nicht gespeichert. Geben Sie die ganze Adresse ein:",
   "bm.connect": "Verbinden",
   "bm.consent": "Direkt aus dem Browser verbinden? Tool-Argumente können an diesen externen Server gesendet werden.",
   "bm.disconnect": "Trennen",

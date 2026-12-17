@@ -1025,6 +1025,11 @@ function renderBrowserMcp() {
     button.onclick = async () => {
       if (busy) return;
       if (s.status === "ready") { StrataBrowserMcp.disconnect(s); loadMcp(); return; }
+      if (s.needsUrl) {                                     // its query string was not saved: ask for the whole address
+        const full = prompt(tr("bm.askQuery", "The query string of this address is not saved. Enter the whole address:"), s.url);
+        if (!full) return;
+        try { StrataBrowserMcp.restoreUrl(s, full); } catch (e) { error.textContent = e.message; return; }
+      }
       if (!confirm(tr("bm.consent", "Connect directly from your browser? Tool arguments may be sent to this external server.") + "\n" + s.name + "\n" + s.url)) return;
       let extra = {};
       if (!s.builtin) {
