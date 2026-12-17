@@ -913,3 +913,27 @@ html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[d
     flex-direction: row;
     unicode-bidi: isolate;
 }
+/* Keep chat message positions independent of UI direction. */
+html[dir="rtl"] #chat > .st-msg--user {
+    align-self: flex-start;
+    align-items: flex-start;
+}
+
+html[dir="rtl"] #chat > .st-msg--assistant {
+    align-self: flex-end;
+}
+
+html[dir="rtl"] #chat > .st-msg--user .history-actions {
+    justify-content: flex-start;
+}
+
+/* Respect the detected direction of each prose block. */
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="rtl"] {
+    direction: rtl;
+    text-align: right;
+}
+
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="ltr"] {
+    direction: ltr;
+    text-align: left;
+}
