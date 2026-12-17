@@ -263,3 +263,37 @@ test("a server's own request on the event stream is not taken for the answer", a
     assert.equal((await fresh.call(t, {})).text, "the answer");
   } finally { server.closeAllConnections(); server.close(); }
 });
+
+test("Stop during a tool call tells the server to stop (notifications/cancelled with the call's id)", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const msg = JSON.parse(body);
+      seen.push(msg);
+      if (msg.id === undefined) { res.writeHead(202).end(); return; }
+      if (msg.method === "tools/call") return;             // never answers: the call is still running on the server
+      const result = msg.method === "initialize" ? {protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {name: "slow", version: "1"}}
+                                                 : {tools: [{name: "slow", inputSchema: {type: "object"}}]};
+      res.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify({jsonrpc: "2.0", id: msg.id, result}));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const fresh = reload();
+    const s = fresh.add("Slow", `http://127.0.0.1:${server.address().port}/mcp`);
+    await fresh.connect(s);
+    assert.equal(s.status, "ready", s.error);
+    const t = fresh.snapshot().map.get(s.tools[0].name);
+    const ac = new AbortController();
+    const running = fresh.call(t, {}, ac.signal);
+    setTimeout(() => ac.abort(), 150);
+    await assert.rejects(running, {name: "AbortError"});
+    let note = null;
+    for (let i = 0; i < 40 && !note; i++) { await new Promise((r) => setTimeout(r, 50)); note = seen.find((m) => m.method === "notifications/cancelled"); }
+    assert.ok(note, "no notifications/cancelled reached the server");
+    const call = seen.find((m) => m.method === "tools/call");
+    assert.equal(note.params.requestId, call.id);
+  } finally { server.closeAllConnections(); server.close(); }
+});

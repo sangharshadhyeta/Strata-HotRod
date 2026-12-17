@@ -95,8 +95,11 @@
         if (!Object.hasOwn(j, "result")) throw new Error("Missing MCP result");
         return j.result;
       } catch (e) {
-        if (signal && signal.aborted) throw abortError();
-        if (deadline.signal.aborted) throw new Error("MCP request timed out");
+        if ((signal && signal.aborted) || deadline.signal.aborted) {
+          if (!notify && method !== "initialize") { const h = new Headers(this.extra); if (this.session) h.set("Mcp-Session-Id", this.session); if (this.version) h.set("MCP-Protocol-Version", this.version); sendCancel(this.url, h, id); }
+          if (signal && signal.aborted) throw abortError();
+          throw new Error("MCP request timed out");
+        }
         if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
         throw e;
       } finally { deadline.close(); }
@@ -111,6 +114,17 @@
   // The old HTTP+SSE transport (MCP 2024-11-05): a GET opens an event stream, whose first event `endpoint` names the
   // address to POST requests to; the answers come back on the stream. Same safety as the Streamable transport: the
   // endpoint must be on the same origin as the server's address, and the stream and every answer are size-capped.
+  // Stop (or the 30-second limit) on a request the server may still be working on: tell it, as serve/mcp.py does.
+  // Fire and forget; an error here changes nothing for the page.
+  function sendCancel(url, headers, id) {
+    const h = new Headers(headers);
+    h.set("Content-Type", "application/json"); h.set("Accept", "application/json, text/event-stream");
+    const dl = scopedSignal(null, 3000);
+    fetch(url, {method:"POST", headers:h, body:JSON.stringify({jsonrpc:"2.0", method:"notifications/cancelled", params:{requestId:id, reason:"stopped in the page"}}),
+                signal:dl.signal, credentials:"omit", redirect:"error", cache:"no-store", referrerPolicy:"no-referrer"})
+      .then((r) => { if (r.body) r.body.cancel().catch(() => {}); }, () => {})
+      .finally(() => dl.close());
+  }
   function withDeadline(promise, signal) {
     return new Promise((resolve, reject) => {
       const stop = () => reject(signal.aborted && signal.reason instanceof Error ? signal.reason : new Error("MCP request timed out"));
@@ -201,8 +215,11 @@
         if (!Object.hasOwn(j, "result")) throw new Error("Missing MCP result");
         return j.result;
       } catch (e) {
-        if (signal && signal.aborted) throw abortError();
-        if (deadline.signal.aborted && !(e instanceof Error && /timed out/.test(e.message))) throw new Error("MCP request timed out");
+        if ((signal && signal.aborted) || deadline.signal.aborted) {
+          if (!notify && method !== "initialize" && this.post) { const h = new Headers(this.extra); if (this.version) h.set("MCP-Protocol-Version", this.version); sendCancel(this.post, h, id); }
+          if (signal && signal.aborted) throw abortError();
+          throw new Error("MCP request timed out");
+        }
         if (e instanceof TypeError) throw new Error("MCP connection failed (network, CORS or mixed content). Check the remote server's browser access.");
         throw e;
       } finally { this.pending.delete(id); deadline.close(); }
