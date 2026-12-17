@@ -12,9 +12,9 @@
 "use strict";
 (function (root) {
   // [code, the language's own name].  A new language is a locales/<code>.json file plus one line here.
-  const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["ja", "日本語"], ["ko", "한국어"],
+  const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["fa", "فارسی"], ["ja", "日本語"], ["ko", "한국어"],
                      ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"]];
-  let lang = "en", catalog = null, rules = null;
+  let lang = "en", catalog = null, rules = null, choice = 0;
 
   const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m));
   function pick(entry, vars) {
@@ -48,20 +48,27 @@
         if (attr) el.setAttribute(attr, text); else el.textContent = text;
       }
     }
-    if (root.document && root.document.documentElement) root.document.documentElement.lang = lang;
+    if (root.document && root.document.documentElement) {
+      root.document.documentElement.lang = lang;
+      root.document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+    }
   }
 
   const known = (code) => LANGUAGES.some((l) => l[0] === code);
   // load a catalog; English, or a catalog that cannot be read, leaves the English text in the code
+  // `choice` numbers the calls: a catalog that arrives after a newer choice was made is dropped, so the last choice
+  // the user made is the one shown, whatever order the fetches finish in.
   async function setLanguage(code) {
+    const mine = ++choice;
     code = known(code) ? code : "en";
     let next = null;
     if (code !== "en") {
       try {
-        const r = await root.fetch(`web/locales/${code}.json`);
+        const r = await root.fetch(`/web/locales/${code}.json`);
         const j = r.ok ? await r.json() : null;
         if (j && typeof j === "object" && !Array.isArray(j)) next = j;
       } catch (e) { /* the English text stays */ }
+      if (mine !== choice) return lang;
       if (!next) code = "en";
     }
     lang = code; catalog = next; rules = null;

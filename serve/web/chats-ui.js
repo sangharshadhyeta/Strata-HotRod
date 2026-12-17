@@ -90,7 +90,7 @@ function chatItem(c) {
   const t = H.chatTitle(c, untitled());
   const row = node("div", `chat-item${c.id === chatId ? " on" : ""}`);
   row.dataset.id = c.id;
-  row.innerHTML = `<button class="chat-item__title" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
+  row.innerHTML = `<button class="chat-item__title" dir="auto" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
     `<span class="chat-item__actions">` +
     `<button class="st-btn st-btn--icon" data-rename aria-label="${esc(tr("sidebar.rename", "Rename this chat"))}" title="${esc(tr("sidebar.renameShort", "Rename"))}">${icon("edit")}</button>` +
     `<button class="st-btn st-btn--icon" data-delete aria-label="${esc(tr("sidebar.delete", "Delete this chat"))}" title="${esc(tr("sidebar.deleteShort", "Delete"))}">${icon("trash")}</button>` +
@@ -325,6 +325,7 @@ function editAnswerAt(i) {
   const input = box.querySelector("textarea");
   input.setAttribute("aria-label", label);
   input.value = m.text || "";
+  const direction = () => { input.dir = proseDirection(input.value); }; direction(); input.addEventListener("input", direction);
   box.querySelector("p").textContent = (later ? tr("hist.editRemoves", {one: "Saving hides the {n} message after it. ", other: "Saving hides the {n} messages after it. "}, {n: later}) : "") +
     tr("hist.editNote", "The answer's old thinking and tool calls are removed. No request is sent.");
   const save = box.querySelector("[data-edit-save]");

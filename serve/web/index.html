@@ -34,7 +34,7 @@
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
-  <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
+  <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled data-i18n-title="model.waiting">&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
 </header>
@@ -45,7 +45,7 @@
     <!-- the chats kept in this browser (Chat settings > Chats): the open one is the chat on the right -->
     <aside class="chat-sidebar" id="sidebar" data-open="true" aria-label="Chats" data-i18n-label="sidebar.title" hidden>
       <div class="sidebar-head">
-        <button class="st-btn st-btn--icon" id="sidebar-toggle" type="button" title="Collapse the chat list" aria-label="Collapse the chat list" aria-expanded="true">
+        <button class="st-btn st-btn--icon" id="sidebar-toggle" type="button" title="Collapse the chat list" aria-label="Collapse the chat list" aria-expanded="true" data-i18n-title="sidebar.collapse" data-i18n-label="sidebar.collapse">
           <svg class="st-icon"><use href="web/sprite.svg#i-chevron"/></svg></button>
         <span class="card-title sidebar-title" data-i18n="sidebar.title">Chats</span>
         <button class="st-btn st-btn--icon" id="sidebar-new" type="button" title="New chat" aria-label="New chat" data-i18n-title="chat.new" data-i18n-label="chat.new">
@@ -62,16 +62,42 @@
         <div class="chat" id="chat">
           <div class="chat-empty" id="chat-empty">
             <div class="chat-empty__title" data-i18n="chat.empty">Ask anything</div>
-            <div class="chat-empty__sub" id="chat-empty-sub">The model runs on this PC. Nothing leaves it.</div>
+            <div class="chat-empty__sub" id="chat-empty-sub" data-i18n="ui.the_model_runs_on_this_pc_nothing_leaves_it">The model runs on this PC. Nothing leaves it.</div>
           </div>
         </div>
       </div>
+      <dialog id="browser-mcp-card" class="browser-mcp-dialog" aria-labelledby="browser-mcp-title">
+        <div class="browser-mcp-head"><h2 id="browser-mcp-title" data-i18n="bm.title">Browser MCP servers</h2><button type="button" class="st-btn st-btn--secondary" id="browser-mcp-close" data-i18n="close">Close</button></div>
+        <div class="browser-mcp-switch"><label for="browser-mcp-enabled" data-i18n="drawer.mcp">Use tools from MCP servers</label><input id="browser-mcp-enabled" type="checkbox"></div>
+        <p class="muted small" data-i18n="bm.note">Tools connect directly from your browser. External servers must allow CORS.</p>
+        <p class="muted small" data-i18n="bm.exa">Exa web search is preconfigured; connect to enable it (free, rate-limited).</p>
+        <div id="browser-mcp-list" class="mcp-list"></div>
+        <form id="browser-mcp-form" class="browser-mcp-form">
+          <label for="browser-mcp-name" data-i18n="bm.name">Server name</label>
+          <input id="browser-mcp-name" class="st-input" maxlength="60" required>
+          <label for="browser-mcp-url" data-i18n="bm.url">Streamable HTTP URL</label>
+          <input id="browser-mcp-url" class="st-input" type="url" dir="ltr" placeholder="https://example.com/mcp" required>
+          <button type="submit" class="st-btn st-btn--secondary" data-i18n="bm.add">Add server</button>
+          <p id="browser-mcp-error" class="muted small" role="status"></p>
+        </form>
+      </dialog>
+      <dialog id="tool-consent" class="browser-mcp-dialog" aria-labelledby="tool-consent-title">
+        <h2 id="tool-consent-title" data-i18n="consent.title">Allow tool calls?</h2>
+        <p id="tool-consent-body" class="small"></p>
+        <pre id="tool-consent-list" class="tool-consent-list" dir="ltr"></pre>
+        <p class="muted small" data-i18n="consent.chatOnly">&ldquo;Allow for this chat&rdquo; lasts only for this chat, until the page is reloaded.</p>
+        <div class="browser-mcp-actions tool-consent-actions">
+          <button type="button" class="st-btn st-btn--secondary" id="tool-consent-deny" data-i18n="consent.deny">Deny</button>
+          <button type="button" class="st-btn st-btn--secondary" id="tool-consent-chat" data-i18n="consent.chat">Allow for this chat</button>
+          <button type="button" class="st-btn st-btn--primary" id="tool-consent-once" data-i18n="consent.once">Allow once</button>
+        </div>
+      </dialog>
       <div class="composer-wrap">
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
-          <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
+          <textarea id="input" dir="auto" rows="2" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
           <div class="st-composer__bar">
-            <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file" data-i18n-label="composer.attachLabel">
+            <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file" data-i18n-label="composer.attachLabel" data-i18n-title="composer.attach">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
             <input type="file" id="file" multiple hidden>
             <button type="button" class="st-btn st-btn--icon" id="new-btn" title="New chat" aria-label="New chat" data-i18n-title="chat.new" data-i18n-label="chat.new">
@@ -81,6 +107,8 @@
             <button type="button" class="st-btn st-btn--secondary chat-settings-button" id="sampling-btn" title="Chat settings" aria-label="Chat settings" data-i18n-title="drawer.title" data-i18n-label="drawer.title">
               <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-settings"/></svg>
               <span class="chat-settings-label" data-i18n="drawer.title">Chat settings</span><span class="chat-settings-short" aria-hidden="true" data-i18n="drawer.short">Settings</span></button>
+            <button type="button" class="st-btn st-btn--secondary" id="browser-mcp-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="browser-mcp-card" data-i18n-title="bm.title" data-i18n-label="bm.title" title="Browser MCP servers" aria-label="Browser MCP servers">
+              <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-tool"/></svg><span>MCP</span><span id="browser-mcp-count" aria-hidden="true">0</span></button>
             <span class="spacer"></span>
             <span class="composer-hint" id="composer-hint"></span>
             <button type="button" class="st-btn st-btn--secondary" id="stop-btn" hidden>
@@ -97,18 +125,18 @@
   <section class="view view--images" id="view-images" role="tabpanel" aria-labelledby="tab-btn-images" hidden>
     <div class="about">
       <form class="st-card img-form" id="img-form">
-        <span class="card-title" id="img-title">Make an image</span>
-        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"></textarea>
+        <span class="card-title" id="img-title" data-i18n="ui.make_an_image">Make an image</span>
+        <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt" data-i18n-label="ui.prompt" data-i18n-placeholder="ui.describe_the_image"></textarea>
         <div class="img-row">
-          <label class="st-field">Size
+          <label class="st-field"><span data-i18n="ui.size">Size</span>
             <select class="st-input" id="img-size">
               <option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
               <option>768x768</option><option>512x512</option></select></label>
-          <label class="st-field">Seed
-            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"></label>
-          <button type="submit" class="st-btn st-btn--primary" id="img-go">Generate</button>
+          <label class="st-field"><span data-i18n="drawer.seed">Seed</span>
+            <input class="st-input" id="img-seed" type="number" min="0" placeholder="random" data-i18n-placeholder="ui.random"></label>
+          <button type="submit" class="st-btn st-btn--primary" id="img-go" data-i18n="ui.generate">Generate</button>
         </div>
-        <span class="composer-hint" id="img-hint">One image at a time; a chat request waits for it (and the other way round).</span>
+        <span class="composer-hint" id="img-hint" data-i18n="ui.one_image_at_a_time_a_chat_request_waits_for_it_and_the_other_way_round">One image at a time; a chat request waits for it (and the other way round).</span>
       </form>
       <div class="img-results" id="img-results"></div>
     </div>
@@ -119,21 +147,21 @@
     <div class="monitor">
       <div class="st-card state-card">
         <div class="state-card__head">
-          <span class="card-title">Model state</span>
+          <span class="card-title" data-i18n="ui.model_state">Model state</span>
           <span class="badges" id="state-badges">
-            <span class="st-badge" data-s="idle">Idle</span>
-            <span class="st-badge" data-s="unloaded">Unloaded</span>
-            <span class="st-badge st-badge--reading" data-s="reading">Reading</span>
-            <span class="st-badge st-badge--generating" data-s="generating">Generating</span>
-            <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
-            <span class="st-badge st-badge--error" data-s="error">Error</span>
+            <span class="st-badge" data-s="idle" data-i18n="pill.idle">Idle</span>
+            <span class="st-badge" data-s="unloaded" data-i18n="pill.unloaded">Unloaded</span>
+            <span class="st-badge st-badge--reading" data-s="reading" data-i18n="ui.reading">Reading</span>
+            <span class="st-badge st-badge--generating" data-s="generating" data-i18n="ui.generating">Generating</span>
+            <span class="st-badge st-badge--queued" data-s="queued" data-i18n="ui.queued">Queued</span>
+            <span class="st-badge st-badge--error" data-s="error" data-i18n="tool.error">Error</span>
           </span>
         </div>
-        <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
+        <div class="state-card__row"><span id="state-label" data-i18n="ui.waiting_for_a_request">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
 
-      <section class="st-card rec" id="recorder" aria-label="Throughput recorder"></section>
+      <section class="st-card rec" id="recorder" aria-label="Throughput recorder" data-i18n-label="ui.throughput_recorder"></section>
 
       <div class="metrics" id="metrics">
         <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
@@ -141,7 +169,7 @@
 
       <div class="monitor-row">
         <div class="st-card ctx-card">
-          <span class="card-title">Context fill</span>
+          <span class="card-title" data-i18n="ui.context_fill">Context fill</span>
           <div class="ctx-gauge">
             <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
               <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
@@ -152,29 +180,29 @@
             <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
           </div>
           <div class="bar-row"><span>VRAM</span><span class="muted" id="vram-text">&ndash;</span></div>
-          <div class="vram-stack" id="vram-stack" role="img" aria-label="VRAM by use">
+          <div class="vram-stack" id="vram-stack" role="img" aria-label="VRAM by use" data-i18n-label="ui.vram_by_use">
             <div class="vram-stack__seg vram-stack__seg--cache" id="vram-seg-cache" style="width:0%"></div>
             <div class="vram-stack__seg vram-stack__seg--rest" id="vram-seg-rest" style="width:0%"></div>
             <div class="vram-stack__seg vram-stack__seg--free" id="vram-seg-free" style="width:0%"></div>
           </div>
           <div class="vram-legend" id="vram-legend">
-            <span id="vram-key-cache"><i class="vram-key vram-key--cache"></i>Expert cache <b id="vram-val-cache">&ndash;</b></span>
-            <span id="vram-key-rest"><i class="vram-key vram-key--rest"></i>Weights, KV, buffers <b id="vram-val-rest">&ndash;</b></span>
-            <span id="vram-key-free"><i class="vram-key vram-key--free"></i>Free <b id="vram-val-free">&ndash;</b></span>
+            <span id="vram-key-cache"><i class="vram-key vram-key--cache"></i><span data-i18n="ui.expert_cache">Expert cache</span> <b id="vram-val-cache">&ndash;</b></span>
+            <span id="vram-key-rest"><i class="vram-key vram-key--rest"></i><span data-i18n="ui.weights_kv_buffers">Weights, KV, buffers</span> <b id="vram-val-rest">&ndash;</b></span>
+            <span id="vram-key-free"><i class="vram-key vram-key--free"></i><span data-i18n="ui.free">Free</span> <b id="vram-val-free">&ndash;</b></span>
           </div>
-          <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
+          <div class="bar-row"><span data-i18n="ui.system_ram">System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
           <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
+          <div class="bar-row"><span data-i18n="ui.gpu_temperature">GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
           <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
         </div>
         <div class="st-card req-card">
-          <div class="req-head"><span class="card-title">Recent requests</span>
-            <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
+          <div class="req-head"><span class="card-title" data-i18n="ui.recent_requests">Recent requests</span>
+            <button class="st-btn st-btn--secondary" id="req-all" hidden data-i18n="ui.show_all">Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
-              <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
-                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
-              <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
+              <thead><tr><th data-i18n="ui.time">Time</th><th data-i18n="ui.status">Status</th><th class="num" data-i18n="ui.prompt">Prompt</th><th class="num" data-i18n="ui.reused">Reused</th><th class="num" data-i18n="ui.output">Output</th>
+                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)" data-i18n-title="ui.new_prompt_tokens_per_second_excluding_reused_cache_tokens_engine_prompt_ti" data-i18n="ui.prefill_t_s">Prefill t/s</th><th class="num" data-i18n="ui.decode_t_s">Decode t/s</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)" data-i18n-title="ui.while_writing_the_answer_the_share_of_the_experts_looked_up_that_were_alrea" data-i18n="ui.vram_hit_rate">VRAM hit rate</th><th class="num" data-i18n="ui.duration">Duration</th></tr></thead>
+              <tbody id="req-body"><tr><td colspan="9" class="muted" data-i18n="ui.no_requests_yet">No requests yet</td></tr></tbody>
             </table>
           </div>
           <p class="muted req-totals" id="req-totals"></p>
@@ -182,11 +210,11 @@
       </div>
 
       <div class="st-card cc-card" id="cc-card">
-        <div class="req-head"><span class="card-title">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
+        <div class="req-head"><span class="card-title" data-i18n="ui.conversation_cache">Conversation cache</span><span class="muted small" id="cc-sum"></span></div>
         <div class="cc-bars" id="cc-bars" hidden>
-          <div><div class="bar-row"><span>Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
+          <div><div class="bar-row"><span data-i18n="ui.parked_conversations">Parked conversations</span><span class="muted" id="cc-slots-text">&ndash;</span></div>
             <div class="st-progress"><div class="st-progress__bar" id="cc-slots-bar" style="width:0%"></div></div></div>
-          <div><div class="bar-row"><span>Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
+          <div><div class="bar-row"><span data-i18n="ui.their_memory_ram">Their memory (RAM)</span><span class="muted" id="cc-mem-text">&ndash;</span></div>
             <div class="st-progress"><div class="st-progress__bar" id="cc-mem-bar" style="width:0%"></div></div></div>
         </div>
         <dl class="facts" id="cc-facts"></dl>
@@ -194,40 +222,39 @@
       </div>
 
       <div class="st-card mcp-card" id="mcp-card" hidden>
-        <div class="req-head"><span class="card-title">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
+        <div class="req-head"><span class="card-title" data-i18n="ui.mcp_servers">MCP servers</span><span class="muted small" id="mcp-sum"></span></div>
         <div class="mcp-list" id="mcp-list"></div>
-        <p class="muted small mcp-note">Their tools run on this PC with your rights, when the model decides to call them
-          (in this page's chat only; switch it off in Sampling).</p>
+        <p class="muted small mcp-note" data-i18n="bm.note">Tools connect directly from your browser. External servers must allow CORS.</p>
       </div>
 
       <div class="st-card res-card" id="res-card" hidden>
-        <div class="req-head"><span class="card-title">Experts in VRAM</span><span class="muted small" id="res-sum"></span></div>
-        <canvas class="res-canvas" id="res-canvas" role="img" aria-label="Map of the experts held in GPU memory: one block per layer, one cell per expert"></canvas>
+        <div class="req-head"><span class="card-title" data-i18n="ui.experts_in_vram">Experts in VRAM</span><span class="muted small" id="res-sum"></span></div>
+        <canvas class="res-canvas" id="res-canvas" role="img" aria-label="Map of the experts held in GPU memory: one block per layer, one cell per expert" data-i18n-label="ui.map_of_the_experts_held_in_gpu_memory_one_block_per_layer_one_cell_per_expe"></canvas>
         <div class="res-legend" aria-hidden="true">
-          <span><i class="res-sw res-sw--0"></i>not in VRAM</span><span><i class="res-sw res-sw--1"></i>resident, idle</span>
-          <span><i class="res-sw res-sw--2"></i>resident, used</span><span><i class="res-sw res-sw--3"></i>resident, hot</span>
-          <span data-code="7" hidden><i class="res-sw res-sw--7"></i>in a ring slot (copied ahead)</span>
-          <span data-code="8" hidden><i class="res-sw res-sw--8"></i>in RAM</span>
-          <span data-code="6" hidden><i class="res-sw res-sw--6"></i>kept fast (balance)</span>
-          <span data-code="5" hidden><i class="res-sw res-sw--5"></i>soft-masked (balance)</span>
-          <span data-code="4" hidden><i class="res-sw res-sw--4"></i>masked</span>
+          <span><i class="res-sw res-sw--0"></i><span data-i18n="ui.not_in_vram">not in VRAM</span></span><span><i class="res-sw res-sw--1"></i><span data-i18n="ui.resident_idle">resident, idle</span></span>
+          <span><i class="res-sw res-sw--2"></i><span data-i18n="ui.resident_used">resident, used</span></span><span><i class="res-sw res-sw--3"></i><span data-i18n="ui.resident_hot">resident, hot</span></span>
+          <span data-code="7" hidden><i class="res-sw res-sw--7"></i><span data-i18n="ui.in_a_ring_slot_copied_ahead">in a ring slot (copied ahead)</span></span>
+          <span data-code="8" hidden><i class="res-sw res-sw--8"></i><span data-i18n="ui.in_ram">in RAM</span></span>
+          <span data-code="6" hidden><i class="res-sw res-sw--6"></i><span data-i18n="ui.kept_fast_balance">kept fast (balance)</span></span>
+          <span data-code="5" hidden><i class="res-sw res-sw--5"></i><span data-i18n="ui.soft_masked_balance">soft-masked (balance)</span></span>
+          <span data-code="4" hidden><i class="res-sw res-sw--4"></i><span data-i18n="ui.masked">masked</span></span>
         </div>
-        <p class="muted small res-note">One block per layer (layer 0 top left, reading across), one square per expert. The engine refreshes the map every couple of seconds while it swaps experts in and out.</p>
+        <p class="muted small res-note" data-i18n="ui.one_block_per_layer_layer_0_top_left_reading_across_one_square_per_expert_t">One block per layer (layer 0 top left, reading across), one square per expert. The engine refreshes the map every couple of seconds while it swaps experts in and out.</p>
       </div>
 
       <div class="st-card tl-card" id="tl-card">
-        <div class="req-head"><span class="card-title">Decode timeline</span>
+        <div class="req-head"><span class="card-title" data-i18n="ui.decode_timeline">Decode timeline</span>
           <span class="tl-head-right"><span class="muted small" id="tl-sum"></span>
-          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-reset" hidden>Live</button>
-          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-btn" aria-pressed="false">Pause</button>
-          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-engine" aria-pressed="false">Record</button></span></div>
-        <div class="tl-off" id="tl-off">Off. While on (the default), the engine stamps the host's times of each decode layer and each expert read the I/O
+          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-reset" hidden data-i18n="ui.live">Live</button>
+          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-btn" aria-pressed="false" data-i18n="ui.pause">Pause</button>
+          <button type="button" class="st-btn st-btn--secondary tl-btn" id="tl-engine" aria-pressed="false" data-i18n="ui.record">Record</button></span></div>
+        <div class="tl-off" id="tl-off" data-i18n="ui.off_while_on_the_default_the_engine_stamps_the_host_s_times_of_each_decode_">Off. While on (the default), the engine stamps the host's times of each decode layer and each expert read the I/O
           threads make (a clock read per step, nothing on the GPU), and the last 15 seconds scroll past here.</div>
         <div id="tl-body" hidden>
           <div class="tl-why" id="tl-why"></div>
-          <canvas class="tl-canvas" id="tl-canvas" role="img" aria-label="Timeline of the last decode windows: GPU, host thread and I/O threads"></canvas>
+          <canvas class="tl-canvas" id="tl-canvas" role="img" aria-label="Timeline of the last decode windows: GPU, host thread and I/O threads" data-i18n-label="ui.timeline_of_the_last_decode_windows_gpu_host_thread_and_i_o_threads"></canvas>
           <div class="res-legend" id="tl-legend" aria-hidden="true"></div>
-          <p class="muted small res-note">Measured on the host. The GPU's time is what passes between the host's hand-offs: from the plan to the CPU's
+          <p class="muted small res-note" data-i18n="ui.measured_on_the_host_the_gpu_s_time_is_what_passes_between_the_host_s_hand_">Measured on the host. The GPU's time is what passes between the host's hand-offs: from the plan to the CPU's
             rows it computes the experts in VRAM (and may wait for the rows), after the rows it combines and runs the next layer's attention. Double-click or scroll to zoom (shift + double-click zooms out), drag to pan: that stops the scroll, and Live follows the engine again. Pause freezes the view while the engine keeps recording; Record stops or starts the engine's stamps. A gap marker means windows the engine overwrote before they were sent.</p>
         </div>
         <div class="tl-tip" id="tl-tip" hidden></div>
@@ -239,50 +266,50 @@
   <section class="view view--about" id="view-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
     <div class="about">
       <div class="st-card">
-        <span class="card-title">Model and engine</span>
+        <span class="card-title" data-i18n="ui.model_and_engine">Model and engine</span>
         <dl class="facts" id="facts-engine"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">This PC</span>
+        <span class="card-title" data-i18n="ui.this_pc">This PC</span>
         <dl class="facts" id="facts-hw"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">Connect your tools</span>
-        <p class="muted">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
+        <span class="card-title" data-i18n="ui.connect_your_tools">Connect your tools</span>
+        <p class="muted" data-i18n="ui.any_openai_or_anthropic_compatible_client_works_with_these_addresses">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
         <dl class="facts" id="facts-api"></dl>
       </div>
       <div class="st-card">
-        <span class="card-title">Settings</span>
+        <span class="card-title" data-i18n="drawer.short">Settings</span>
         <div class="st-field">
-          <label class="st-label" for="api-key">API key <output>only if the server was started with one</output></label>
-          <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Not needed">
+          <label class="st-label" for="api-key"><span data-i18n="ui.api_key">API key</span> <output data-i18n="ui.only_if_the_server_was_started_with_one">only if the server was started with one</output></label>
+          <input class="st-input" id="api-key" type="password" autocomplete="off" placeholder="Not needed" data-i18n-placeholder="ui.not_needed">
         </div>
         <div class="st-field">
           <label class="st-label" for="lang"><span data-i18n="settings.language">Language</span></label>
           <select class="st-input" id="lang"></select>
-          <span class="muted small" data-i18n="settings.languageNote">Chat, its settings and the buttons above are translated. The Monitor, Images and About views are still in English.</span>
+          <span class="muted small" data-i18n="settings.languageNote">Choose the interface language. Some technical descriptions may remain in English.</span>
         </div>
-        <div class="toggle-row"><span>Dark theme</span>
-          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme"></button></div>
-        <p class="muted small">Chats, settings and the key are kept in this browser only.
-          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata on GitHub</a></p>
+        <div class="toggle-row"><span data-i18n="ui.dark_theme">Dark theme</span>
+          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme" data-i18n-label="ui.dark_theme"></button></div>
+        <p class="muted small"><span data-i18n="ui.chats_settings_and_the_key_are_kept_in_this_browser_only">Chats, settings and the key are kept in this browser only.</span>
+          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer" data-i18n="ui.strata_on_github">Strata on GitHub</a></p>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
-        <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
-        <p class="muted small">Kept in the model's run config for every client. An empty field is the default. Reload
+        <div class="req-head"><span class="card-title" data-i18n="ui.model_settings">Model settings</span><span class="muted small" id="cfg-file"></span></div>
+        <p class="muted small" data-i18n="ui.kept_in_the_model_s_run_config_for_every_client_an_empty_field_is_the_defau">Kept in the model's run config for every client. An empty field is the default. Reload
           (below) starts the engine again with them; a row marked "needs a full restart" takes effect when Strata starts again.</p>
         <form class="cfg-form" id="cfg-form"></form>
-        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Save</button>
+        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button" data-i18n="hist.save">Save</button>
           <span class="muted small" id="cfg-msg" role="status"></span></div>
       </div>
       <div class="st-card eng-card" id="eng-card" hidden>
-        <div class="req-head"><span class="card-title">Engine switches</span><span class="muted small" id="eng-file"></span></div>
-        <p class="muted small">Red: in use. White: off, or the engine's default. Each key is saved in the run config as soon as it is pressed. Reload restarts the engine
+        <div class="req-head"><span class="card-title" data-i18n="ui.engine_switches">Engine switches</span><span class="muted small" id="eng-file"></span></div>
+        <p class="muted small" data-i18n="ui.red_in_use_white_off_or_the_engine_s_default_each_key_is_saved_in_the_run_c">Red: in use. White: off, or the engine's default. Each key is saved in the run config as soon as it is pressed. Reload restarts the engine
           with the saved settings (not while a request runs or waits). Default is the engine's own choice.</p>
         <div class="eng-form" id="eng-list"></div>
         <div class="eng-reload-row">
           <button class="eng-key eng-key--one eng-key--reload eng-sidekey" id="eng-reload" type="button" aria-pressed="false" aria-disabled="false"
-            aria-label="Reload the engine with the saved settings"><span class="eng-key__face"><span class="eng-key__word">Reload</span></span></button>
+            aria-label="Reload the engine with the saved settings" data-i18n-label="ui.reload_the_engine_with_the_saved_settings"><span class="eng-key__face"><span class="eng-key__word" data-i18n="ui.reload">Reload</span></span></button>
           <span class="muted small" id="eng-msg" role="status"></span>
         </div>
       </div>
@@ -330,11 +357,11 @@
       data-i18n="drawer.mathNote">draw equations in answers as formulas (works offline)</span></span>
       <button class="st-toggle" id="s-math" role="switch" aria-checked="false" aria-label="Render math" data-i18n-label="drawer.math"></button></div>
     <div class="toggle-row" id="mcp-row" hidden><span><span data-i18n="drawer.mcp">Use tools from MCP servers</span><br><span class="muted small"
-      id="mcp-row-sub">the model may call them while it answers</span></span>
+      id="mcp-row-sub" data-i18n="ui.the_model_may_call_them_while_it_answers">the model may call them while it answers</span></span>
       <button class="st-toggle" id="s-mcp" role="switch" aria-checked="true" aria-label="Use tools from MCP servers" data-i18n-label="drawer.mcp"></button></div>
-    <div class="toggle-row" id="esp-row" hidden><span>Experimental speed projection<br><span class="muted small">the
+    <div class="toggle-row" id="esp-row" hidden><span><span data-i18n="ui.experimental_speed_projection">Experimental speed projection</span><br><span class="muted small" data-i18n="ui.the_engine_s_control_vector_off_the_stock_model_switching_reads_the_chat_ag">the
       engine's control vector; off = the stock model. Switching reads the chat again once</span></span>
-      <button class="st-toggle" id="s-esp" role="switch" aria-checked="true" aria-label="Experimental speed projection"></button></div>
+      <button class="st-toggle" id="s-esp" role="switch" aria-checked="true" aria-label="Experimental speed projection" data-i18n-label="ui.experimental_speed_projection"></button></div>
     <div class="toggle-row"><span><span data-i18n="drawer.share">Use for other apps too</span><br><span class="muted small" data-i18n="drawer.shareNote">omp and other API clients get
       these settings for anything they do not set themselves</span></span>
       <button class="st-toggle" id="s-share" role="switch" aria-checked="false" aria-label="Use for other apps too" data-i18n-label="drawer.share"></button></div>
@@ -372,6 +399,8 @@
 <script src="web/history.js"></script>
 <script src="web/chatstore.js"></script>
 <script src="web/chats-ui.js"></script>
+<script src="web/prose-direction.js"></script>
+<script src="web/browser-mcp.js"></script>
 <script src="web/app.js"></script>
 <script src="web/recorder.js"></script>
 <script src="web/gauges.js"></script>

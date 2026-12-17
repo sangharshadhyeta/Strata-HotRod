@@ -181,9 +181,11 @@ body { background: var(--st-bg); }
 .rec__canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
 .rec__reads { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--st-s-4); min-width: 0; }
-.rec__read { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto auto; column-gap: 7px; align-items: baseline; min-width: 0; }
-.rec__read b { grid-row: 2; font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
-.rec__read small { grid-row: 2; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
+.rec__read { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; column-gap: 7px; align-items: baseline; min-width: 0; }
+/* the numeral and its unit share one row: the numeral is fitted to the row (flip.js sets --flip-size), the unit sits after its last digit */
+.rec__num { grid-row: 2; grid-column: 1 / -1; display: flex; align-items: baseline; gap: 6px; direction: ltr; min-width: 0; max-width: 100%; }
+.rec__read b { --flip-max: 58px; min-width: 0; font: 400 58px/.9 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.rec__read small { flex: none; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
 .rec__read > span { grid-column: 1 / -1; grid-row: 1; margin: 0 0 6px; font: 400 17px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-top: 3px; }
 .rec__read em { grid-row: 3; margin-top: 6px; grid-column: 1 / -1; font: normal 400 12px var(--st-font); color: var(--st-ink-muted); min-height: 1.2em; }
 .rec__read--red b, .rec__read--red > span { color: var(--candy-hi); }
@@ -403,14 +405,14 @@ input.counter::placeholder, #s-max::placeholder, #s-seed::placeholder { color: c
   #pill { padding: 0 10px; }
   .rec { padding: var(--st-s-3) var(--st-s-4) 34px; }
   .rec { --rec-h: 170px; }
-  .rec__read b { font-size: 44px; }
+  .rec__read b { font-size: 44px; --flip-max: 44px; }
 }
 @media (max-width: 480px) { .st-header__brand { display: none; } }
 @media (max-width: 360px) {
   .st-tab { padding: 0 4px; font-size: 16px; }
   #unload-btn { padding: 0 8px; }
   .rec { --rec-h: 150px; }
-  .rec__read b { font-size: 36px; }
+  .rec__read b { font-size: 36px; --flip-max: 36px; }
 }
 @media (prefers-reduced-motion: reduce) { .vital__pen, .tog__lever, .st-toggle::after, .knob__cap, .sel__cap { transition: none; } }
 
@@ -487,13 +489,17 @@ body::after {
 
 /* ------------------------------------------------------------ flip-clock numerals (flip.js): split-flap cards in dark frames */
 .sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.flip { display: inline-flex; align-items: center; gap: .05em; vertical-align: middle; font-size: 1em; line-height: 1; letter-spacing: 0; }
-.fd { font: 400 .62em/1 var(--st-font-display); color: var(--st-ink); align-self: flex-end; padding: 0 .02em .12em; }
+/* the cards and the separators share one gap (--flip-gap), so every gap in a numeral is the same; the numeral's baseline is the digits' baseline */
+.flip { display: inline-flex; align-items: baseline; gap: var(--flip-gap, .05em); vertical-align: baseline; font-size: var(--flip-size, 1em); line-height: 1; letter-spacing: 0; }
+.fd { font: 400 .62em/1 var(--st-font-display); color: var(--st-ink); }
+.fd--sp { width: .2em; }
 .fc { --fc-ink: #1b1712; position: relative; display: inline-block; width: .66em; height: .98em; padding: .065em; box-sizing: border-box;
   border-radius: .15em; background: linear-gradient(180deg, #2a2724, #0c0b0a); color: var(--fc-ink);
   box-shadow: 0 .05em .09em rgba(0, 0, 0, .55), inset 0 .02em 0 rgba(255, 255, 255, .14), 0 0 0 .02em #050504; }
-.fc__face { position: relative; display: block; width: 100%; height: 100%; border-radius: .08em; perspective: 4.5em;
+.fc__face { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; border-radius: .08em; perspective: 4.5em;
   background: #f4f0e4; box-shadow: inset 0 0 .1em rgba(0, 0, 0, .28); }
+/* a hidden copy of the digit in the flow: it gives the card the digit's baseline (the halves are absolute and have none) */
+.fc__strut { font: normal 400 .86em/1 var(--st-font-display); letter-spacing: 0; visibility: hidden; }
 .fc__t, .fc__b, .fc__ft, .fc__fb { position: absolute; left: 0; right: 0; height: 50%; overflow: hidden; background: #f6f2e6; }
 .fc__t, .fc__ft { top: 0; border-radius: .08em .08em 0 0; background: linear-gradient(180deg, #fbf9f1, #efeadb); }
 .fc__b, .fc__fb { bottom: 0; border-radius: 0 0 .08em .08em; background: linear-gradient(180deg, #e8e3d3, #f4f0e4); }
@@ -517,11 +523,9 @@ body::after {
 /* the big readings carry the pen's colour in their digits; the vitals' digits are ink */
 .rec__read--red .fc { --fc-ink: #b0161e; }
 .rec__read--teal .fc { --fc-ink: #0b6f6a; }
-.rec__read b { display: inline-flex; align-items: center; line-height: 1; }
-.rec__read b .flip { font-size: 1em; }
-.metrics .st-metric__value { display: flex; align-items: center; gap: 6px; }
-.metrics .st-metric__value .flip { font-size: 30px; }
-@media (max-width: 560px) { .metrics .st-metric__value .flip { font-size: 26px; } }
+.rec__read b { display: inline-flex; align-items: baseline; line-height: 1; }
+.metrics .st-metric__value { --flip-max: 30px; display: flex; align-items: baseline; gap: 6px; direction: ltr; }
+@media (max-width: 560px) { .metrics .st-metric__value { --flip-max: 26px; } }
 @media (prefers-reduced-motion: reduce) { .fc.go .fc__ft, .fc.go .fc__fb { animation: none; } }
 
 /* ------------------------------------------------------------ the dials (web/gauges.js): every metric card carries a dial and its graph with a toggle
@@ -802,3 +806,140 @@ body::after {
 /* the display's number field has no up/down arrows: the fader below it does that job */
 .eng-read .eng-num__in[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .eng-read .eng-num__in::-webkit-inner-spin-button, .eng-read .eng-num__in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* Persian: mirror the translated UI, but keep the technical views and code LTR. */
+html[dir="rtl"] .st-header__brand { direction: ltr; }
+html[dir="rtl"] .view--about .st-field:has(#lang) { direction: rtl; }
+html[dir="rtl"] .st-header .st-tabs { margin-inline-start: var(--st-s-2); margin-inline-end: 0; }
+html[dir="rtl"] .chat-sidebar { border-right: 0; border-left: 1px solid var(--st-line); }
+html[dir="rtl"] #sidebar-toggle .st-icon { transform: rotate(-90deg); }
+html[dir="rtl"] .chat-sidebar[data-open="false"] #sidebar-toggle .st-icon { transform: rotate(90deg); }
+html[dir="rtl"] .chat-item__title,
+html[dir="rtl"] .st-bubble th,
+html[dir="rtl"] .st-bubble td { text-align: start; }
+html[dir="rtl"] .st-bubble ul,
+html[dir="rtl"] .st-bubble ol { padding-left: 0; padding-right: var(--st-s-6); }
+html[dir="rtl"] .st-bubble blockquote { padding-left: 0; padding-right: var(--st-s-3); border-left: 0; border-right: 3px solid var(--st-line); }
+html[dir="rtl"] .st-collapse > summary .st-chev { margin-left: 0; margin-right: auto; }
+html[dir="rtl"] .cursor::after { margin-left: 0; margin-right: 2px; }
+html[dir="rtl"] .view--chat .composer-hint { margin-right: 0; margin-left: var(--st-s-2); }
+html[dir="rtl"] .st-drawer { left: 0; right: auto; border-left: 0; border-right: 1px solid var(--st-line); transform: translateX(-100%); }
+html[dir="rtl"] .st-drawer[data-open="true"] { transform: none; }
+html[dir="rtl"] #drawer-close .st-icon { transform: rotate(90deg); }
+html[dir="rtl"] .st-toasts { left: 20px; right: auto; }
+html[dir="rtl"] .st-code pre,
+html[dir="rtl"] .tool-call__pre,
+html[dir="rtl"] .tool-call__name,
+html[dir="rtl"] .katex,
+html[dir="rtl"] .st-drawer input[type="number"],
+html[dir="rtl"] .st-drawer input[type="range"] { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] .st-code pre,
+html[dir="rtl"] .tool-call__pre { text-align: left; }
+html[dir="rtl"] .st-bubble code.inline { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] .st-msg--user .st-bubble,
+html[dir="rtl"] .st-bubble > p,
+html[dir="rtl"] .st-bubble li,
+html[dir="rtl"] .thinking,
+html[dir="rtl"] .st-composer textarea,
+html[dir="rtl"] .history-editor textarea { unicode-bidi: plaintext; text-align: start; }
+/* Latin display fonts do not contain Persian glyphs; use the local UI fallback. */
+html[lang="fa"], html[lang="fa"] :is(.st-header, .view--chat, .view--monitor, .view--images, .view--about, .st-drawer, .st-toasts) { --st-font-display: "Vazirmatn", Tahoma, "Segoe UI", sans-serif; }
+html[lang="fa"] :is(.st-header, .view--chat, .st-drawer, .st-toasts) :is(.st-tab, .st-pill, .st-btn, .card-title, .st-badge, .sidebar-group, .tog__label) { letter-spacing: normal; }
+html[lang="fa"] .chat-empty__title { font-size: clamp(32px, 5vw, 58px); line-height: 1.4; letter-spacing: normal; }
+@media (max-width: 760px) {
+  html[dir="rtl"] .chat-sidebar[data-open="true"] { left: auto; right: 0; }
+}
+@media (max-width: 640px) {
+  html[dir="rtl"] .st-btn--send { margin-left: 0; margin-right: auto; }
+}
+
+html[lang="fa"] :is(.st-tab,.st-btn,.st-pill,.card-title,.st-metric__label,.st-badge,.st-table th,#state-label,.eng-sq__name,.eng-sq__state) { letter-spacing: normal; text-transform: none; line-height: 1.45; }
+html[dir="rtl"] :is(.view--monitor,.view--about,.view--images) :is(canvas,code,pre,.num,input[type="number"],input[type="range"],.eng-fader,.eng-range,.plate__id) { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] :is(.view--monitor,.view--about,.view--images) :is(.st-table th,.st-table td,dt,dd) { text-align: start; }
+
+/* Browser MCP settings */
+.browser-mcp-form { display:grid; gap:0.5rem; margin-block-start:1rem; }
+.browser-mcp-actions { display:flex; flex-wrap:wrap; gap:0.5rem; margin-block:0.5rem; }
+#browser-mcp-list { overflow-wrap:anywhere; }
+
+
+/* Chat: independent writing direction, logical spacing, local Persian typography. */
+html[lang="fa"] { --st-font: "Vazirmatn", Tahoma, system-ui, sans-serif; --st-lh-body: 1.8; }
+.view--chat { min-height: 0; overflow: hidden; }
+.chat-main { min-height: 0; min-width: 0; }
+.chat-scroll { min-width: 0; overflow-x: hidden; overscroll-behavior: contain; }
+.chat, .st-msg, .st-bubble, .st-composer { min-width: 0; max-inline-size: 100%; }
+.chat { max-inline-size: min(100%, 1100px); }
+.st-msg { max-inline-size: min(100%, 900px); }
+.st-composer { max-inline-size: min(100%, 1100px); }
+.st-composer__bar { flex-wrap: wrap; }
+.st-composer textarea { max-inline-size: 100%; text-align: start; unicode-bidi: plaintext; }
+.st-msg--user .st-bubble { max-inline-size: 100%; }
+.st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td), .st-msg--user .st-bubble, .thinking { text-align: start; }
+.st-bubble .prose-line { display: block; min-height: 1lh; unicode-bidi: isolate; }
+.st-bubble :is(ul, ol), html[dir="rtl"] .st-bubble :is(ul, ol) { padding: 0; padding-inline-start: var(--st-s-6); }
+.st-bubble blockquote, html[dir="rtl"] .st-bubble blockquote { padding: 0; padding-inline-start: var(--st-s-3); border: 0; border-inline-start: 3px solid var(--st-line); }
+.st-bubble :is(pre, .st-code, code.inline, .katex, .tool-call__pre) { direction: ltr; unicode-bidi: isolate; text-align: left; }
+.st-bubble :is(pre, .st-code, table) { max-inline-size: 100%; }
+.st-bubble :is(pre, .st-code, table) { overflow-x: auto; }
+.st-bubble :is(p, li, h3, h4, blockquote, th, td, .prose-line):dir(rtl), .thinking:dir(rtl), .st-composer textarea:dir(rtl), .history-editor textarea:dir(rtl) {
+  font-family: "Vazirmatn", Tahoma, system-ui, sans-serif; line-height: 1.95; letter-spacing: normal; }
+.st-bubble :is(pre, code), .st-bubble :is(pre, code):dir(ltr) { font-family: var(--st-font-mono); line-height: 1.6; }
+.st-bubble a { overflow-wrap: anywhere; unicode-bidi: isolate; }
+.history-editor textarea { unicode-bidi: plaintext; text-align: start; }
+html[dir="rtl"] .st-msg--user .st-bubble, html[dir="rtl"] .st-bubble > p, html[dir="rtl"] .st-bubble li { unicode-bidi: isolate; }
+/* Native modal: keyboard focus, Escape and backdrop are handled by the browser. */
+#browser-mcp-btn { flex: none; gap: 6px; height: 36px; padding-inline: 10px; font: 600 13px/1.4 var(--st-font); letter-spacing: normal; }
+#browser-mcp-count { display: inline-flex; min-width: 1.4em; justify-content: center; padding: 1px 5px; background: var(--st-surface-2); border-radius: 6px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+#browser-mcp-btn.mcp-enabled { color: var(--st-accent-text); border-color: var(--st-accent); }
+#browser-mcp-btn.mcp-enabled #browser-mcp-count { color: var(--st-accent-text); background: var(--st-accent-tint); }
+.browser-mcp-dialog { box-sizing: border-box; inline-size: min(560px, calc(100vw - 24px)); max-block-size: min(85vh, 85dvh); padding: 20px; margin: auto; color: var(--st-ink); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-lg); box-shadow: var(--st-sh-pop); overflow: auto; }
+.browser-mcp-dialog::backdrop { background: rgba(0,0,0,.52); }
+.browser-mcp-head, .browser-mcp-switch { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.browser-mcp-head h2 { font-size: 1.15rem; line-height:1.55; margin: 0; }
+.browser-mcp-switch { padding-block: 12px; border-block-end: 1px solid var(--st-line); }
+.browser-mcp-switch input { accent-color: var(--st-accent); inline-size: 20px; block-size: 20px; flex:none; }
+.browser-mcp-dialog .mcp-server { border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: 12px; }
+.browser-mcp-dialog .browser-mcp-form { border-block-start: 1px solid var(--st-line); padding-block-start: 14px; }
+.browser-mcp-dialog .st-input { width: 100%; min-width: 0; }
+.tool-consent-list { margin:0.5rem 0; padding:10px; max-block-size:40vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:0.85em; border:1px solid var(--st-line); border-radius:var(--st-r-md); }
+.tool-consent-actions { justify-content:flex-end; }
+.browser-mcp-dialog #browser-mcp-url { direction:ltr; text-align:left; }
+@media (max-width: 640px) { .st-composer__bar { gap:4px; } #browser-mcp-btn { padding-inline: 7px; } .browser-mcp-dialog { padding: 14px; } }
+/* Keep the send key on the same row on typical phone widths; the settings icon retains its accessible label. */
+@media (max-width: 430px) {
+  .st-composer__bar .st-btn--icon { width: 36px; height: 36px; padding: 0; }
+  #sampling-btn { width: 38px; min-width: 38px; padding: 0; justify-content: center; }
+  #sampling-btn .chat-settings-short { display: none; }
+  #browser-mcp-btn { padding-inline: 5px; gap: 4px; }
+}
+/* Preserve digit order in RTL layouts. */
+.flip {
+    direction: ltr;
+    flex-direction: row;
+    unicode-bidi: isolate;
+}
+/* Keep chat message positions independent of UI direction. */
+html[dir="rtl"] #chat > .st-msg--user {
+    align-self: flex-start;
+    align-items: flex-start;
+}
+
+html[dir="rtl"] #chat > .st-msg--assistant {
+    align-self: flex-end;
+}
+
+html[dir="rtl"] #chat > .st-msg--user .history-actions {
+    justify-content: flex-start;
+}
+
+/* Respect the detected direction of each prose block. */
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="rtl"] {
+    direction: rtl;
+    text-align: right;
+}
+
+#chat .st-bubble :is(p, .prose-line, li, h3, h4, blockquote, th, td)[dir="ltr"] {
+    direction: ltr;
+    text-align: left;
+}

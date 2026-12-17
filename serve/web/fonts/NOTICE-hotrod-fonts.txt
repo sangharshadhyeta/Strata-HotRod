@@ -1,2 +1,3 @@
 Bebas Neue (Dharma Type) and Pacifico (Vernon Adams, Jacques Le Bailly, Jasper de Waard, Botjo Nikoltchev) are used under the SIL Open Font License 1.1, the same licence as Outfit (see OFL.txt).
+Vazirmatn (Copyright 2015 The Vazirmatn Project Authors, https://github.com/rastikerdar/vazirmatn) is used for Persian and Arabic script under the SIL Open Font License 1.1 (see OFL-Vazirmatn.txt). Its file is Vazirmatn-Variable.woff2.
 The fonts are served from this folder; nothing is loaded from another site.
