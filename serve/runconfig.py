@@ -439,6 +439,17 @@ def load(path: str | Path) -> dict:
 LORA_KEYS = ("path", "scale")
 
 
+def ple_patch_args(cfg: dict) -> list[str]:
+    """The run config's "ple_patch" key: the path of a patch over the n-gram (PLE) table, one engine "--ple-patch PATH".  The
+    engine checks it against the table when it starts (row width, row count, checksum); this only checks the shape of the key."""
+    p = cfg.get("ple_patch")
+    if p is None or p == "":
+        return []
+    if not isinstance(p, str) or not p.strip():
+        raise ValueError('"ple_patch" must be the path of a patch file (a string)')
+    return ["--ple-patch", p]
+
+
 def lora_args(cfg: dict) -> list[str]:
     """The engine arguments for the config's "lora" list (none when the key is absent or empty).  ValueError for a
     malformed entry, named by its position, so a typo never starts an engine without its adapter."""

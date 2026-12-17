@@ -50,6 +50,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/ngram/ple_patch.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -689,6 +690,9 @@ struct Options {
     // against the base model's geometry at startup; the run-time apply is not built, so the option refuses after validation
     // (docs/LORA-design.md).  Empty: nothing changes.
     std::vector<std::string> loras;
+    // --ple-patch PATH: a patch over the n-gram (PLE) table, "STRPLEP1" file (ngram/ple_patch.hpp): the model reads T = T0 + patch.
+    // Written by a writer that is not part of this engine; this only reads and applies it. Needs the PLE table (--ple-gguf).
+    std::string ple_patch;
     float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
@@ -3413,6 +3417,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--lora") o.loras.push_back(next("--lora"));
+        else if (a == "--ple-patch") o.ple_patch = next("--ple-patch");
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -5399,10 +5404,15 @@ int main(int argc, char** argv) {
     // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
+    std::unique_ptr<strata::ngram::PlePatch> ple_patch;   // declared before the table: the table is destroyed first
     strata::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host;   // sized after open: 16 * table width floats (the gather's output)
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    if (!o.ple_patch.empty() && o.ple_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: --ple-patch needs the n-gram table (--ple-gguf); this run reads none\n");
+        return 1;
+    }
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -5434,6 +5444,21 @@ int main(int argc, char** argv) {
             return 1;
         }
         ple_emb_host.assign((size_t) 16 * ple_table.dim(), 0.0f);
+        if (!o.ple_patch.empty()) {
+            std::string perr;
+            ple_patch = strata::ngram::PlePatch::open(o.ple_patch, ple_table.dim(), ple_table.rows(), perr);
+            if (!ple_patch || !ple_table.set_patch(ple_patch.get(), perr)) {
+                std::fprintf(stderr, "strata generate: --ple-patch %s refused: %s\n", o.ple_patch.c_str(), perr.c_str());
+                return 1;
+            }
+            // the patch changes what every cached state means: its digest joins the adapters' in the session fingerprint and the
+            // learned identity (and only when a patch is loaded, so a run without one has the keys it always had)
+            const std::string pd = ple_patch->digest();
+            if (!pd.empty()) lora_digest += (lora_digest.empty() ? "" : "+") + std::string("ple:") + pd;
+            std::fprintf(stderr, "strata generate: --ple-patch %s: %zu rows written over a %llu-row table of %u-value rows, %u blocks, digest %s\n",
+                         o.ple_patch.c_str(), ple_patch->size(), (unsigned long long) ple_table.rows(), (unsigned) ple_table.dim(),
+                         (unsigned) ple_patch->clock(), pd.empty() ? "(empty: no effect)" : pd.c_str());
+        }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {

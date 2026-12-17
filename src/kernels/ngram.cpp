@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/ngram/ple_patch.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -267,6 +268,13 @@ struct PleTable::Impl {
     uint32_t dim = PLE_HEAD_DIM;      // values per row: the table's ne0, read from the file in open (160, or 128 for Qwen4)
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row: fmt->row_bytes scaled to dim (90 at dim 160)
     void decode(const uint8_t* row, float* out) const { decode_row(fmt->id, row, scale, dim, out); }
+    // The patch over the table (ngram/ple_patch.hpp). Read on every row, so an atomic pointer and no lock here; the patch
+    // takes its own shared lock and returns at once while it is empty.
+    std::atomic<const strata::ngram::PlePatch*> patch{nullptr};
+    void add_patch(const uint32_t* rows, size_t n, float* out) const {
+        const strata::ngram::PlePatch* p = patch.load(std::memory_order_acquire);
+        if (p != nullptr) p->add_rows(rows, n, out);
+    }
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -510,6 +518,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         }
         impl_->decode(raw, out160);
         impl_->bytes_read += impl_->rb;
+        impl_->add_patch(&row, 1, out160);
         return;
     }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
@@ -518,6 +527,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
     }
     impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
     impl_->bytes_read += impl_->rb;
+    impl_->add_patch(&row, 1, out160);
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
@@ -556,9 +566,10 @@ bool PleTable::collect(float* out2560, std::string& err) {
         for (int h = 0; h < PLE_N_HEADS; ++h)
             impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * impl_->dim);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        impl_->add_patch(impl_->rows, PLE_N_HEADS, out2560);
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->dim);
+    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->dim);   // read_row adds the patch
     return true;
 }
 
@@ -596,6 +607,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     }
                 }
                 impl_->bytes_read += (uint64_t) n * impl_->rb;
+                impl_->add_patch(rows, n, out);
                 return true;
             }
         }
@@ -605,6 +617,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * impl_->dim);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
+        impl_->add_patch(rows, n, out);
         return true;
     }
     wait_prefetches();
@@ -643,6 +656,23 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     }
     return true;
 }
+
+bool PleTable::set_patch(const strata::ngram::PlePatch* patch, std::string& err) {
+    if (patch != nullptr) {
+        if (!is_open()) { err = "PleTable::set_patch: the table is not open"; return false; }
+        if (patch->dim() != impl_->dim) {
+            err = "ple patch: its rows are " + std::to_string(patch->dim()) + " values wide, this table's are " + std::to_string(impl_->dim);
+            return false;
+        }
+        if (patch->n_rows() != impl_->n_rows) {
+            err = "ple patch: it is for a table of " + std::to_string(patch->n_rows()) + " rows, this one has " + std::to_string(impl_->n_rows);
+            return false;
+        }
+    }
+    impl_->patch.store(patch, std::memory_order_release);
+    return true;
+}
+const strata::ngram::PlePatch* PleTable::patch() const { return impl_->patch.load(std::memory_order_acquire); }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 

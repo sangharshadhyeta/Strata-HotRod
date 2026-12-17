@@ -1,0 +1,38 @@
+# The n-gram patch: the memory side of Delta N-gram
+
+Qwen-family models with a PLE n-gram table read 16 hashed rows per token (8 bigram heads, 8 trigram heads) and add them into the
+residual stream. The model reads `T = T0 + patch`: `T0` is the frozen table in the model file, the patch is a sparse FP32 overlay
+held in RAM. Remove the patch and the original model comes back exactly. Method: *Delta N-gram: Forward-Only Continual Writing
+into a Language Model's Native N-gram Memory*, arXiv 2610.31125 (the operator below is its D1; no code of that paper is used).
+
+## What is here
+
+- `include/strata/ngram/ple_patch.hpp`, `src/ngram/ple_patch.cpp`: the store.
+  - D1 write, per block of events `(row, v, beta)`: for a row with `n` events `A = sum(beta*v)/n`, `w = sum(beta)/n`,
+    `delta <- (1-w)*delta + A`, count + 1. Averaging keeps a row bounded (`|delta+| <= max(|delta|, V)`). Events with `beta = 0`
+    still count in `n`.
+  - Optional lazy decay `alpha^elapsed` (default `alpha = 1`: none). A read applies it and writes nothing back.
+  - File format `STRPLEP1` (rows in order, checksum), a 16-hex digest of the content (empty while the patch is empty).
+  - Thread-safe: reads share a lock and return at once while the patch is empty.
+- `PleTable::set_patch`: every row any read returns (decode, prompt batches, `read_row`, the prefetched fast lane, both I/O modes)
+  gets the patch row added after the base row is decoded. The reader's row cache holds base rows only.
+- `--ple-patch PATH` (engine) / `"ple_patch": "PATH"` (server config): load a patch and apply it. Refused if the file is for another
+  row width or row count (Qwen4-35B-A3B: 128-value Q8_0 rows, 160,003,584 of them; Qwen3.8: 160 values, 320,001,536 rows) or fails
+  its checksum. The patch digest joins the session fingerprint and the learned identity, only when a patch is loaded, so a run
+  without one keeps the keys it always had and a prompt-cache entry made under another patch is never reused.
+- `src/ngram/ple_patch_test.cpp` (`ple_patch_test --selftest`, CPU only): D1 against hand-computed values, the bound, decay, file,
+  digest, refusals, threads; then on real `PleTable`s (Qwen4 and Qwen3.8 layouts, direct and mmap): an empty patch changes no byte,
+  a patched row reads as base + patch to the bit, a removed patch gives the original bytes back.
+
+## What is not here
+
+The **writer**: the network that turns the model's hidden states into the targets `v` and gates `beta` for a block of text. In the
+paper it is a trained 4.1M-parameter network tied to one host model (Qwen3.8-Flash-Next, 160-value rows); its checkpoints do not fit
+Qwen4's 128-value rows. Until a writer exists, a patch can only be made by hand or by a tool that calls `write_block`. Nothing in the
+engine writes to the patch while serving.
+
+## Open points
+
+- Quality is unmeasured: no patch has been run through a model yet, only through table reads.
+- Prompt cache: a changed patch changes the digest and so the cache key; a patch edited *while serving* (a future writer) needs the
+  cached prompt states to be keyed by `PlePatch::version()` or kept base-only. Not done.
