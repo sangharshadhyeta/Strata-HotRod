@@ -1671,13 +1671,8 @@ function codeBlock(lang, code, complete) {
 }
 // Assign direction to each prose block independently of the interface language.
 // First strong letter is the Unicode bidi default; also handle a short Latin product name at the start of Persian prose.
-function proseDirection(value) {
-  const text = String(value || "").replace(/`[^`]*`/g, "").replace(/https?:\/\/[^\s]+/g, "");
-  const letters = [...text].filter(c => /\p{Letter}/u.test(c));
-  const rtl = letters.filter(c => /[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(c)).length;
-  if (!letters.length) return "auto";
-  return rtl && (/[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(letters[0]) || rtl / letters.length >= 0.4) ? "rtl" : "ltr";
-}
+// (serve/web/prose-direction.js: a sample of the text, so a long stream is cheap to repaint)
+function proseDirection(value) { return StrataProseDirection.direction(value); }
 function proseAttrs(text) { return `dir="${proseDirection(text)}"`; }
 function setProseLines(el, text) {
   el.replaceChildren();
