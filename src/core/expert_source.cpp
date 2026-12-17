@@ -7120,6 +7120,14 @@ void expert_dispatch_set_scores(const uint16_t* ids, const float* lg) {
     t_scores_ids = ids;
     t_scores_lg = lg;
 }
+thread_local const float* t_aw_w = nullptr;       // STRATA_ATTNW_DECODE: the window rows of the next pool call (null: none)
+thread_local const int32_t* t_aw_pos = nullptr;   // the same rows' positions
+thread_local int64_t t_aw_n = 0;                  // the rows the verifier handed over
+void expert_dispatch_set_attnw(const float* w, const int32_t* pos, int64_t n_tok) {
+    t_aw_w = w;
+    t_aw_pos = pos;
+    t_aw_n = n_tok;
+}
 
 namespace {
 // STRATA_ROUTER_TRACE=<file> (measurement only, off by default): one record per call of expert_pool_dispatch_multi, i.e. for every MoE layer of every
@@ -7156,16 +7164,25 @@ int router_scores_env_n() {
     const int v = std::atoi(e);
     return v >= 9 && v <= 16 ? v : 0;
 }
+// STRATA_ATTNW_DECODE=M (8..64): the window of the decode attention, in the side file <trace>.attnwd (RAD1).  0 when unset or out of range.
+int64_t router_attnw_decode_env_m() {
+    const char* e = std::getenv("STRATA_ATTNW_DECODE");
+    if (e == nullptr || *e == 0) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    return v >= 8 && v <= 64 ? (int64_t) v : 0;
+}
 struct RouterTrace {
     std::mutex mu;
     FILE* f = nullptr;
     FILE* fs = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the side file (null: off)
+    FILE* fa = nullptr;   // STRATA_ATTNW_DECODE: the RAD1 side file (null: off)
     uint32_t step = 0;
     uint32_t request = 0;
     uint64_t calls = 0;
     ~RouterTrace() {
         if (f != nullptr) std::fclose(f);
         if (fs != nullptr) std::fclose(fs);
+        if (fa != nullptr) std::fclose(fa);
     }
 };
 RouterTrace& router_trace() { static RouterTrace t; return t; }
@@ -7197,6 +7214,21 @@ bool router_trace_on() {
                 std::fwrite(&sm, 4, 1, t.fs);
                 std::fwrite(&sv, 4, 1, t.fs);
                 std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES=%d: the router's top-%d of every decode row in %s\n", sn, sn, sp.c_str());
+            }
+        }
+        const int64_t am = router_attnw_decode_env_m();
+        if (am > 0) {
+            const std::string ap = std::string(p) + ".attnwd";
+            t.fa = std::fopen(ap.c_str(), "wb");
+            if (t.fa == nullptr) {
+                std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE: cannot open %s, off\n", ap.c_str());
+            } else {
+                const uint32_t am_magic = 0x31444152u;   // "RAD1"
+                const uint32_t am32 = (uint32_t) am;
+                std::fwrite(&am_magic, 4, 1, t.fa);
+                std::fwrite(&am32, 4, 1, t.fa);
+                std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE=%lld: the decode attention window of every QSA layer and row in %s\n",
+                             (long long) am, ap.c_str());
             }
         }
         return true;
@@ -7248,6 +7280,24 @@ void router_scores_write(int64_t layer, const uint16_t* ids, const float* lg, in
     for (int64_t tk = 0; tk < n_tok; ++tk) {
         std::fwrite(ids + (size_t) (tk * N), 2, (size_t) N, t.fs);
         std::fwrite(lg + (size_t) (tk * N), 4, (size_t) N, t.fs);
+    }
+}
+// STRATA_ATTNW_DECODE: one RAD1 record for the decode record just written (same call, same step): u32 step | u16 layer | u8 n_tok | u8 0, then per
+// token i32 pos | f32[M] (the head-mean window, oldest first).  w and pos are host-mapped (verify wrote them on the device).
+void router_attnw_decode_write(int64_t layer, const int32_t* pos, const float* w, int64_t n_tok, int64_t M) {
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.fa == nullptr) return;
+    const uint32_t step = t.step;
+    const uint16_t l16 = (uint16_t) layer;
+    const uint8_t nt = (uint8_t) n_tok, zero = 0;
+    std::fwrite(&step, 4, 1, t.fa);
+    std::fwrite(&l16, 2, 1, t.fa);
+    std::fwrite(&nt, 1, 1, t.fa);
+    std::fwrite(&zero, 1, 1, t.fa);
+    for (int64_t tk = 0; tk < n_tok; ++tk) {
+        std::fwrite(pos + tk, 4, 1, t.fa);
+        std::fwrite(w + (size_t) (tk * M), 4, (size_t) M, t.fa);
     }
 }
 }  // namespace
@@ -7385,6 +7435,24 @@ int router_trace_scores_n() {
         return router_trace().fs != nullptr ? sn : 0;
     }();
     return n;
+}
+
+// STRATA_ATTNW_DECODE=M with STRATA_ROUTER_TRACE: M when the RAD1 side file is open; 0 otherwise (a note once when the trace is off)
+int64_t router_trace_attnw_decode_m() {
+    static const int64_t m = [] {
+        const int64_t am = router_attnw_decode_env_m();
+        if (am == 0) {
+            const char* e = std::getenv("STRATA_ATTNW_DECODE");
+            if (e != nullptr && *e != 0) std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE=%s: not a number in 8..64, off\n", e);
+            return (int64_t) 0;
+        }
+        if (!router_trace_on()) {
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE needs STRATA_ROUTER_TRACE (set it too): ignored\n");
+            return (int64_t) 0;
+        }
+        return router_trace().fa != nullptr ? am : (int64_t) 0;
+    }();
+    return m;
 }
 
 bool router_trace_prefill_on() { return router_trace_on() && router_trace_prefill_env(); }
@@ -7726,6 +7794,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (t_scores_ids != nullptr && t_scores_lg != nullptr && router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16 &&
         router_trace_scores_n() > 0)
         router_scores_write(d.layers, t_scores_ids, t_scores_lg, n_tok, router_trace_scores_n());
+    // STRATA_ATTNW_DECODE: the window the verifier recorded for this layer's rows (the same rows, the same step as the record above)
+    if (t_aw_w != nullptr && t_aw_pos != nullptr && router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16 &&
+        router_trace_attnw_decode_m() > 0) {
+        static bool said = false;
+        if (t_aw_n == n_tok) router_attnw_decode_write(d.layers, t_aw_pos, t_aw_w, n_tok, router_trace_attnw_decode_m());
+        else if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE: layer %lld: %lld window rows for a %lld-row call, not recorded\n",
+                         (long long) d.layers, (long long) t_aw_n, (long long) n_tok);
+        }
+    }
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses

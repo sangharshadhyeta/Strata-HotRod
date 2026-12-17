@@ -80,6 +80,22 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  void* stream);
 void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
                                 float* attn, int64_t n_q, int v2, void* stream);
+/// STRATA_ATTNW_DECODE (stage 1, recording only; docs/DESIGN-router.md section 16.7): why the decode window cannot be recorded for
+/// these pools, shape and M (1..64), or nullptr when it can.  Refused: the lane-cell, pre-sm_75 / Daily, INT8 v3, gfx906 query-swizzle
+/// chunk kernels (the window reads the default kernel's partials), and shapes or M outside the compiled range.
+const char* qsa_decode_attn_window_refusal(const QsaAttnPools& pools, const QsaShapes& s, int64_t M);
+/// The head-mean attention probability of each query row over its last M positions, right after qsa_decode_attn_batch (or its
+/// per-row form) of the same call: q [n_q][n_head][256] as the attention read it, ids/steps/pools as the call got them, and
+/// `scratch` the call's partials.  Writes w [n_q][M] (window entry m = position pos - M + 1 + m, zero before position 0 and where
+/// not selected; normalised over the selection, mean over ALL query heads) and pos_out [n_q].  Nothing is launched when the window
+/// is refused (qsa_decode_attn_window_refusal).  Graph-capture safe: one fixed-grid launch, device-side step table, no allocation.
+void qsa_decode_attn_window(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                            const QsaShapes& s, const float* scratch, int64_t M, float* w, int32_t* pos_out, int64_t n_q,
+                            void* stream);
+/// Debug (STRATA_ATTNW_DECODE_DUMP): out [cap][n_kv_head][256] = the dequantised K row of each selected cell of one query row
+/// (entry j = ids[j]; zero for a cell with page -1).  Only the first width = step[kStepWidth] entries are written.
+void qsa_decode_attn_window_dump_k(const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                                   const QsaShapes& s, float* out, void* stream);
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,

@@ -972,7 +972,90 @@ If the attention input does not raise recall on the recordings, none of them is 
 **Smallest first step:** stage 1, default variant only, recording only, no learner change. Its gates (a) to (c) need one GPU session and
 no model change.
 
-### 16.7 What could not be determined
+### 16.7 Stage 1 as built (recording only; switch STRATA_ATTNW_DECODE; nothing compiled or run by the author)
+
+Built on branch decode-attnw from router-train 8a6c0ca08. Nothing was compiled, run or measured by the author; the gates of 16.6 are the main session's.
+
+**Switch.** `STRATA_ATTNW_DECODE=M` (M 8..64; unset = off). It needs `STRATA_ROUTER_TRACE=<trace>` (otherwise one stderr note, off).
+Debug: `STRATA_ATTNW_DECODE_DUMP=<file>` with `STRATA_ATTNW_DECODE_DUMP_LAYER=<l>` (default: the first recorded layer) and
+`STRATA_ATTNW_DECODE_DUMP_N=<rows>` (default 4). The dump runs only on an eager window (a captured window skips it with one note).
+
+**Where it is computed (READ: the code as built).**
+- Kernel (src/kernels/cuda/qsa_decode_attn.cu, after `launch_merge_batch`): `attnw_window_kernel<G, KV_MODE>` (one block per query row, 256 threads).
+  It does not touch the attention kernels. It reads the chunk partials the attention call already left in its scratch (part_m, part_l, the
+  inputs of attn_merge_kernel, 756-780), computes M_h and L_h per head with the merge's own expressions, recomputes the score q.k * scale of
+  each window cell (the same load8 dequantisation as attn_chunk_body), and forms p = exp(s - M_h) / L_h; output w[m] = (1/n_head) sum_h p.
+  Chosen over storing M_h and L_h from the merge: the partials are already in memory, so the attention kernels and their argument lists are
+  unchanged. Entry points: `qsa_decode_attn_window` and `qsa_decode_attn_window_refusal` (qsa_decode_attn.cu, after qsa_decode_attn_batch;
+  declared in include/strata/kernels/qsa_decode_attn.hpp), and `qsa_decode_attn_window_dump_k` for the debug dump.
+- Call sites (src/core/verify.cpp): after each decode attention call of a QSA layer, in all four branches of the decode attention:
+  rows (`qsa_decode_attn_batch_rows`, ~5497), slots (~5532), per-row batch (~5546), and the main path (~5572, one call for the n rows).
+  Batch branches use one call per row over that row's own pools; the main path one call for the group.
+- Per layer buffers (verify.cpp, Verifier members in verify.hpp next to rs_n_): h_aw_ [layers][max_t][M] floats and h_aw_pos_ [layers][max_t],
+  host-mapped, allocated only when the switch is on (init, after the router-score block).
+- Hand-off (verify.cpp `attnw_dispatch`, 4 pool-call sites next to the STRATA_ROUTER_TRACE_SCORES hand-offs): the pool call of layer l gets
+  the rows' windows through `expert_dispatch_set_attnw`; the pool (src/core/expert_source.cpp, `expert_pool_dispatch_multi`) writes one RAD1
+  record right after the RTR1 and RSC1 records of the same call, with the same step.
+
+**Side files.** `<trace>.attnwd`, magic RAD1 (reader tools/router_grad/rad1.py):
+
+| part | layout |
+| --- | --- |
+| header | `u32 "RAD1"` (0x31444152), `u32 M` |
+| record (one per pool call of a QSA layer) | `u32 step`, `u16 layer`, `u8 n_tok`, `u8 0` |
+| per token | `i32 pos`, `f32[M]` (head-mean probability over positions pos-M+1..pos, oldest first) |
+
+Bytes: 8 + n_tok * (4 + 4M) per record; per token per QSA layer 4 + 4M = 164 B at M = 40 (the 160 B of 16.2 plus the position).
+
+Debug dump `AWD1` (written by attnw_dump_row, verify.cpp): header `"AWD1"`, `u32 M`, `u32 n_head`, `u32 n_kv_head`, `u32 head_dim`, `u32 0xFFFFFFFF` (read to EOF);
+per row: `u32 layer`, `i32 pos`, `u32 width`, `i32 ids[width]`, `f32 q[n_head][256]` (as the attention read it, rotated where the KV is),
+`f32 k[width][n_kv][256]` (the selection's K rows, dequantised as the attention reads them, in ids order), `f32 w[M]` (the kernel's output).
+
+Checker: tools/router_grad/check_attnwd.py reads RAD1 and the dump, computes tools/predictor/attnw_reference.py for each dumped row
+(K placed at its cell id), and prints the max abs error of the dump's w and of the RAD1 row with the same (layer, pos). Exit 0 at 1e-4.
+
+**Deviations from 16.6 (the code forced them).**
+- The RAD1 file is NOT aligned j-th to j-th with the trace: the trace has one record per MoE layer, RAD1 one per QSA layer. Join by (step, layer).
+- M_h and L_h are not stored by the attention kernel: they are recomputed from the chunk partials in scratch (see above). The attention kernels are unchanged.
+- Cells vs positions: the window assumes cell id == position. Refused at init when any QSA state has kv_mode != 0 (KV streaming or ring).
+- The per-layer buffers replace one shared buffer, so no host read can race a later layer's write.
+
+**Variants (qsa_decode_attn_window_refusal, qsa_decode_attn.cu).** Covered: the default chunk kernel (attn_chunk_kernel, the
+launch_chunks_batch path with no variant env set). Refused with one line at init (the switch is then off): STRATA_ATTN_LANECELL=1
+(lane-cell scoring), pre-sm_75 or STRATA_ATTN_DAILY=1 (attn_chunk_kernel_pre75, on a card below sm_75 too), STRATA_ATTN_V3 on INT8 KV
+(attn_chunk_q8_v3_kernel, Turing with STRATA_SM75_PERF), STRATA_QSA_SPLIT_ATTN (qsa_decode_attn_split), and on HIP the gfx906 query swizzle.
+Shapes outside the compiled instances (G 8 or 12, head_dim 256) and M outside 1..64 are refused too. The 35B serving config's variant and
+KV format were NOT determined here: the main session must read the serving env (see 16.8).
+
+**Guards (default path unchanged).**
+- Switch unset: `router_trace_attnw_decode_m()` returns 0 without touching the trace (expert_source.cpp); Verifier::init sets aw_M_ = 0.
+- Every new call site is `if (aw_M_ > 0)` (verify.cpp: init, free list, 4 record sites, 4 dispatch sites, 4 clears). No allocation, no launch.
+- The pool call reads one thread-local pointer (`t_aw_w`, null when off) before anything else; the writer runs only when it is set.
+- No existing kernel body or argument list changed; `attn_chunk_body`, the merge kernels and the split/lane/v3/pre-75 kernels are untouched.
+- RouterTrace gains `fa` (null when off); the RTR1 and RSC1 writers are unchanged.
+
+**Graph capture (INFERRED from the code).** The window kernel: fixed grid n rows, device step table, no host sync, no allocation. The
+record call runs inside record_window, so it is captured with the window. The per-layer `aw_have_` flags are set at capture time, which
+is fine because every QSA layer records in every window. The dump does host syncs and is skipped under capture.
+
+**Cost.** Per row per QSA layer: M * n_head * 256 fused multiply-adds (164 K at M 40, 16 heads), plus one extra launch per call (fixed grid),
+and the chunk partials read again (n_chunks * n_head * 2 floats). No timing counter was added (the design's cudaEvent counter was not
+built). The 1% overhead gate (16.6 (d)) is NOT measured.
+
+**What is not verified.**
+- Nothing compiled or run. The C++ was re-read; a brace and parenthesis count of the added lines balances (the one `};` on the
+  hosts list is a modified line whose opening brace is unchanged).
+- The kernel against attnw_reference.py (gate (a)); the dump checker was self-tested on synthetic data only (exact pair passes, a 0.05
+  perturbation fails).
+- Which decode branch the 35B serving config takes (solo or batch; the rows/slots/per-row branches need batch_rec_).
+- The layer index of the pool call at one batch site (verify.cpp ~10798 passes `lb_ + k`, the recording uses the loop's layer): not checked.
+- The host reads RAD1 rows at the pool call, after the GPU has finished that layer's attention. This relies on the same ordering RSC1 relies on.
+- Whether cell id == position holds in every serving config (only kv_mode is checked at init).
+- `expf` in the window vs `__expf` in the merge: differences are at the 1e-7 level, expected inside 1e-4.
+- Past 2051 selected cells: the kernel gives weight 0 to window positions not in the selection (the prefill convention); the selection rule was not read in full.
+- M_h and L_h from the partials: the kernel reads `part_m` and `part_l` of the same call; the scratch must not be reused in between (true on the same stream).
+
+### 16.8 What could not be determined
 
 - Which kernel variant and KV format the 35B serving config uses (the dispatch depends on env and pools).
 - Whether the cell ids stay equal to logical positions under KV streaming (the window code assumes this; attnw_kernel's comment says

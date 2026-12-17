@@ -1102,6 +1102,19 @@ private:
     uint16_t* h_rs_ids_ = nullptr; uint16_t* m_rs_ids_ = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the router's top-N ids per row (T * rs_n_), host-mapped
     float* h_rs_lg_ = nullptr;     float* m_rs_lg_ = nullptr;        // the same picks' raw logits (T * rs_n_); both null unless rs_n_ > 0
     int rs_n_ = 0;                 // STRATA_ROUTER_TRACE_SCORES = N; 0: off (no buffers, no kernel launch, no pool hand-off)
+    // STRATA_ATTNW_DECODE=M (stage 1, recording only; docs/DESIGN-router.md 16.7): the head-mean window of each decode row at each QSA
+    // layer, host-mapped per layer: h_aw_ [aw_layers_][max_t_][M] floats, h_aw_pos_ [aw_layers_][max_t_] positions.  aw_M_ 0: off (nothing
+    // allocated, launched or handed to the pool).  aw_have_[l] is set when layer l's window is recorded (at capture or at run time).
+    int64_t aw_M_ = 0;
+    int aw_layers_ = 0;
+    float* h_aw_ = nullptr;        float* m_aw_ = nullptr;
+    int32_t* h_aw_pos_ = nullptr;  int32_t* m_aw_pos_ = nullptr;
+    std::vector<uint8_t> aw_have_;
+    strata::kernels::QsaShapes aw_shapes_;
+    // one window for `n` rows t0.. of layer l, right after that layer's attention over `p` (the rows' own pools); nothing when off
+    void attnw_decode_record(int64_t l, int t0, int n, const strata::kernels::QsaAttnPools& p, cudaStream_t cs);
+    // the pool call of layer l for rows tb.. (n rows) gets their window (or none when layer l has none)
+    void attnw_dispatch(int64_t l, int tb, int n);
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
