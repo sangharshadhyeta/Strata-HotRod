@@ -59,6 +59,20 @@ engine writes to the patch while serving.
 - Not measured: whether a patch can be written for many facts, what it does to the model's quality over time, how it fares on a writer
   that has to find the rows itself (the oracle searched with the answer known).
 
+## Closed-form rows from facts: the decoding test (18 Dec, negative)
+
+The idea: build a patch row straight from a fact's tokens, with no search and no trained writer, by inverting a linear readout of the table (find the row whose linear decode is the fact's next token). It can only work if the rows the model already holds carry the next token in a linearly readable form, so that was tested first (`ple_patch_tool dump`, `tools/ple_patch/decode_probe.py`; CPU only, the table read-only).
+
+Setup: 19,928 positions of the real token history (the 16 base rows of each position, 2,048 values, and the token that follows), split by 3-gram so no key is in both sets, next tokens limited to the 300 most frequent (65% of positions), ridge regression to the next token, held-out.
+
+| decoder | top-1 | top-5 |
+|---|---|---|
+| always the commonest token | 0.049 | |
+| **ridge on the 16 rows** | **0.189** | **0.333** |
+| plain lookup by the current token, trained on the same data | 0.276 | 0.474 |
+
+The rows carry next-token information (about 4 times the commonest-token rate) but less than a lookup on the current token alone, so a linear readout of them is weak. A row inverted from that readout would not be what the model reads: the model passes the rows through key and query norms, a 4-token convolution and gates first. The stopping rule was set before the run (go on only if the rows decode better than the plain lookup), so the closed-form route is **not built**. Caveats: one corpus (a single user's history), 10,515 training positions, a linear decoder only, no engine run. This does not show that no closed form exists; it shows the simplest one has nothing to start from.
+
 ## Open points
 
 - Quality is unmeasured: no patch has been run through a model yet, only through table reads.

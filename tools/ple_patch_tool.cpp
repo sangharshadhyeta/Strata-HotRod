@@ -56,9 +56,11 @@ int main(int argc, char** argv) {
     }
     const bool alias = argc >= 2 && std::strcmp(argv[1], "alias") == 0;
     const bool info = argc >= 2 && std::strcmp(argv[1], "info") == 0;
+    const bool dump = argc >= 2 && std::strcmp(argv[1], "dump") == 0;
     if (info && (shard1.empty() || table.empty() || ctx.empty())) { std::fprintf(stderr, "usage: ple_patch_tool info --shard1 GGUF --table GGUF --ctx a,b,c   (oldest token first)\n"); return 2; }
     if (alias && (shard1.empty() || table.empty() || ctx.empty() || alias_to.empty() || out.empty())) { std::fprintf(stderr, "usage: ple_patch_tool alias --shard1 GGUF --table GGUF --ctx a,b,c --alias-to d,e,f [--heads 8-15] [--alpha A] --out PATCH\n"); return 2; }
-    if (!info && !alias && (argc < 2 || std::strcmp(argv[1], "make") != 0 || shard1.empty() || table.empty() || tokens.empty() || out.empty())) {
+    if (dump && (shard1.empty() || table.empty() || tokens.empty() || out.empty())) { std::fprintf(stderr, "usage: ple_patch_tool dump --shard1 GGUF --table GGUF --tokens FILE --out ROWS.f32 [--positions META.txt]   (the 16 base rows of every position, float32 [P,16,D]; META: segment, position, next token)\n"); return 2; }
+    if (!info && !alias && !dump && (argc < 2 || std::strcmp(argv[1], "make") != 0 || shard1.empty() || table.empty() || tokens.empty() || out.empty())) {
         std::fprintf(stderr, "usage: ple_patch_tool make --shard1 GGUF --table GGUF --tokens FILE [--per-seg N] [--scale S] [--seed K] [--empty] --out PATCH [--positions OUT.txt]\n");
         return 2;
     }
@@ -110,6 +112,35 @@ int main(int argc, char** argv) {
         for (int h = h0, i = 0; h <= h1; ++h, ++i) ev.push_back({ra[h], 1.0f, tg[(size_t) i].data()});
         if (!ap.write_block(ev.data(), ev.size(), err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         if (!ap.save(out, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        return 0;
+    }
+    if (dump) {   // every position's 16 base rows as float32 [P,16,D], and "segment position next-token" per position: for reading what the table holds
+        std::ofstream ro(out, std::ios::binary), mo;
+        if (!posout.empty()) mo.open(posout);
+        std::ifstream in(tokens);
+        std::string line;
+        std::vector<float> base(D);
+        size_t n_pos = 0;
+        while (std::getline(in, line)) {
+            const size_t c = line.find(':');
+            if (c == std::string::npos) continue;
+            const std::string name = line.substr(0, c);
+            std::vector<int32_t> ids;
+            std::stringstream ss(line.substr(c + 1));
+            for (std::string x; std::getline(ss, x, ',');) ids.push_back((int32_t) std::atoi(x.c_str()));
+            for (size_t p = 2; p + 1 < ids.size(); ++p) {
+                const int32_t prev[2] = {ids[p - 2], ids[p - 1]};
+                uint32_t rr[k::PLE_N_HEADS];
+                k::ngram_rows(&ids[p], prev, 1, C, rr);
+                for (int h = 0; h < k::PLE_N_HEADS; ++h) {
+                    t.read_row(rr[h], base.data());
+                    ro.write(reinterpret_cast<const char*>(base.data()), (std::streamsize) (D * sizeof(float)));
+                }
+                if (mo.is_open()) mo << name << " " << p << " " << ids[p + 1] << "\n";
+                ++n_pos;
+            }
+        }
+        std::fprintf(stderr, "ple_patch_tool dump: %zu positions x %d rows x %u values -> %s\n", n_pos, k::PLE_N_HEADS, (unsigned) D, out.c_str());
         return 0;
     }
     if (info) {   // the 16 rows a text ending in these three tokens reads, and the RMS of each base row
