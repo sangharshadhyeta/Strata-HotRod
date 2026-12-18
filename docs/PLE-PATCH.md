@@ -64,3 +64,7 @@ engine writes to the patch while serving.
 - Quality is unmeasured: no patch has been run through a model yet, only through table reads.
 - Prompt cache: a changed patch changes the digest and so the cache key; a patch edited *while serving* (a future writer) needs the
   cached prompt states to be keyed by `PlePatch::version()` or kept base-only. Not done.
+
+## What would go into it
+
+Not every note should become patch rows. The conversation memory can choose: `POST /v1/memory/candidates` lists the facts that repeated across conversations and are still current (see [MEMORY.md](MEMORY.md#choosing-what-to-write-into-the-n-gram-patch)). That is the selector; the writer is still missing.

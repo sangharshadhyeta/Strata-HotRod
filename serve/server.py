@@ -4952,6 +4952,11 @@ class Service:
             if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (off, lim)) or lim > 200 or not isinstance(q, str):
                 raise ValueError("offset, limit: whole numbers (limit up to 200); query: a string")
             return {"object": "memory.notes", **store.list_notes(off, lim, q)}
+        if op == "candidates":
+            n, lim = req.get("min_convs", 2), req.get("limit", 20)
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (n, lim)) or lim > 200:
+                raise ValueError("min_convs, limit: whole numbers from 1 (limit up to 200)")
+            return {"object": "memory.candidates", "candidates": store.patch_candidates(n, lim)}
         if op == "add":
             nid = store.add_note(req.get("text") if isinstance(req.get("text"), str) else "")
             if nid is None:
@@ -6991,8 +6996,8 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/memory/notes", "/v1/memory/add", "/v1/memory/edit", "/v1/memory/delete"):   # look at and change the stored notes
-                    if path != "/v1/memory/notes" and not self._own_page("notes can be changed"):
+                if path in ("/v1/memory/notes", "/v1/memory/candidates", "/v1/memory/add", "/v1/memory/edit", "/v1/memory/delete"):   # look at and change the stored notes
+                    if path not in ("/v1/memory/notes", "/v1/memory/candidates") and not self._own_page("notes can be changed"):
                         return
                     try:
                         self._json(200, svc.memory_notes(path, req))
