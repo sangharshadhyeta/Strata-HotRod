@@ -155,12 +155,25 @@ public:
     /// place in the bf16 arena (read back, added in f32, rounded once to bf16, written back).  `patched` = layers changed.
     /// Refuses (false, `err`) a router that is not bf16 or not of the file's shape.  The caller sets the device first.
     bool apply_router_delta(const RouterDelta& d, int64_t& patched, std::string& err);
+    /// --router-delta (reloaded while serving): the same correction, but repeatable and reversible.  The first time a layer is touched its original
+    /// bf16 router is kept on the host (n_expert x n_embd x 2 bytes), every call computes W' from that original (never from an earlier W'), and a layer
+    /// the file no longer lists (or lists with alpha 0) is put back as it was.  `d` null: every layer back.  `patched` / `restored` = layers written.
+    /// Not to be mixed with apply_router_delta on the same table (its result would be taken for the original).  The caller sets the device first.
+    /// After every call the layers it wrote are read back from the card and compared byte for byte with what was meant to be there (the corrected
+    /// matrix, or the kept original); a difference is an error.  `held` = layers with a kept original, `digest` = FNV-1a of those layers' bytes now
+    /// on the card (equal to the originals' digest when nothing is corrected).
+    bool set_router_delta_live(const RouterDelta* d, int64_t& patched, int64_t& restored, std::string& err);
+    /// The FNV-1a of the kept originals of the layers held (see set_router_delta_live), for the log.
+    uint64_t router_base_digest() const;
+    uint64_t router_arena_digest(std::string& err) const;
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
 private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
+    std::map<int64_t, std::vector<uint16_t>> router_base_;   ///< set_router_delta_live: a layer's original router, kept the first time it is patched
+    std::set<int64_t> router_patched_;                       ///< the layers now holding a correction
     LoadReport report_;
     std::string pack_dir_;
 };

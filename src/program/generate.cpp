@@ -696,6 +696,7 @@ struct Options {
     // Written by a writer that is not part of this engine; this only reads and applies it. Needs the PLE table (--ple-gguf).
     std::string ple_patch;
     bool ple_patch_watch = false;      // --ple-patch-watch: reload the patch file before a request whenever its modification time changed
+    std::string router_delta;          // --router-delta PATH: a router correction file (RDL1, as STRATA_ROUTER_DELTA) applied at the start and read again between requests when it changes or is removed
     float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
@@ -3429,6 +3430,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora") o.loras.push_back(next("--lora"));
         else if (a == "--ple-patch") o.ple_patch = next("--ple-patch");
         else if (a == "--ple-patch-watch") o.ple_patch_watch = true;
+        else if (a == "--router-delta") o.router_delta = next("--router-delta");
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -8699,6 +8701,83 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // --router-delta PATH: the same side file, but live.  Applied now (before the consumers that copy a router) and read again before each request
+    // when its modification time changed or it was removed: the new W' is computed from the model's own router (kept on the host the first time a layer
+    // is touched), a layer the file stops listing goes back to the original, and a removed file puts every layer back.  Writers replace the file
+    // atomically (write beside it, rename).  Not with STRATA_ROUTER_DELTA (it would be taken for the original) or STRATA_ROUTER_MODULE (its copy of
+    // the routers would keep the old matrix).  The look-ahead's 8-bit copy of the routers (STRATA_LA_GEMV_Q8) is made once and only predicts picks.
+    // router_delta_sync returns 0 when nothing changed, 1 when the routers were changed, -1 when the file was refused or a copy failed (the routers may
+    // then be part way: the caller flushes and the digest is set to a value no file has).
+    bool router_delta_present = false;
+    std::filesystem::file_time_type router_delta_mtime{};
+    auto router_delta_sync = [&]() -> int {
+        if (o.router_delta.empty()) return 0;
+        std::error_code mec;
+        const bool present = std::filesystem::exists(o.router_delta, mec) && !mec;
+        std::filesystem::file_time_type mt{};
+        if (present) {
+            mt = std::filesystem::last_write_time(o.router_delta, mec);
+            if (mec) return 0;
+        }
+        if (present == router_delta_present && (!present || mt == router_delta_mtime)) return 0;
+        router_delta_present = present;       // not tried again until the file changes again
+        router_delta_mtime = mt;
+        const char* envd = std::getenv("STRATA_ROUTER_DELTA");
+        const char* envm = std::getenv("STRATA_ROUTER_MODULE");
+        if ((envd != nullptr && envd[0] != '\0') || (envm != nullptr && envm[0] != '\0')) {
+            std::fprintf(stderr, "strata: --router-delta %s refused: STRATA_ROUTER_DELTA and STRATA_ROUTER_MODULE cannot be combined with it\n", o.router_delta.c_str());
+            return 0;                     // nothing was touched: nothing to flush
+        }
+        strata::core::RouterDelta rd;
+        std::string why, aerr;
+        const strata::core::RouterDelta* dp = nullptr;
+        if (present) {
+            if (!strata::core::router_delta_read_file(o.router_delta, rd, why) ||
+                !strata::core::router_delta_check(rd, model_fp.value_or(0), g.n_layers, g.n_expert, g.n_embd, why)) {
+                std::fprintf(stderr, "strata: --router-delta %s refused: %s; the routers stay as they are\n", o.router_delta.c_str(), why.c_str());
+                return 0;                 // nothing was touched: nothing to flush
+            }
+            dp = &rd;
+        }
+        int prev_dev = 0;
+        (void) cudaGetDevice(&prev_dev);
+        int64_t patched = 0, restored = 0;
+        bool ok = wt.set_router_delta_live(dp, patched, restored, aerr);
+        for (auto& st : stages) {
+            if (!ok || !st) continue;
+            int64_t p2 = 0, r2 = 0;
+            (void) cudaSetDevice(st->dev);
+            ok = st->wt.set_router_delta_live(dp, p2, r2, aerr);
+            patched += p2;
+            restored += r2;
+        }
+        (void) cudaSetDevice(prev_dev);
+        if (!ok) {
+            router_delta_digest = ~(uint64_t) 0;   // the routers may be part way: no file has this digest
+            std::fprintf(stderr, "strata: --router-delta %s: %s (the routers may be part way: write the file again or remove it)\n", o.router_delta.c_str(), aerr.c_str());
+            return -1;
+        }
+        router_delta_digest = dp != nullptr ? rd.digest : 0;
+        // the routers on the card against the kept originals: after a removal (or a file with no layer left) they must be byte-identical
+        uint64_t arena_d = 0, base_d = wt.router_base_digest();
+        {
+            std::string derr;
+            arena_d = wt.router_arena_digest(derr);
+            for (auto& st : stages) {
+                if (!st) continue;
+                (void) cudaSetDevice(st->dev);
+                arena_d ^= st->wt.router_arena_digest(derr);
+                base_d ^= st->wt.router_base_digest();
+            }
+            (void) cudaSetDevice(prev_dev);
+        }
+        std::fprintf(stderr, "strata: --router-delta %s: %lld layer(s) corrected, %lld put back, file digest %016llx%s; routers on the card %016llx, originals %016llx (%s)\n",
+                     o.router_delta.c_str(), (long long) patched, (long long) restored, (unsigned long long) router_delta_digest,
+                     dp != nullptr ? "" : " (the file is gone: the model's own routers)", (unsigned long long) arena_d, (unsigned long long) base_d,
+                     arena_d == base_d ? "identical: no layer is corrected" : "differ: some layers are corrected");
+        return 1;
+    };
+    (void) router_delta_sync();
     // The learned profile in use (taken before the model's files were opened, so it is checked here, at the identity): its <profile>.key sidecar
     // must name this model.  A profile without a sidecar is accepted (it gets one at its next save).  Another model's: the file and its key are
     // set aside as <profile>.stale-<their identity> (nothing is deleted); this start keeps the experts it already placed, writes nothing, and the
@@ -11599,6 +11678,7 @@ int main(int argc, char** argv) {
         bool live_ok = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
+        bool flush_by_router = false;   // the pending flush is for a changed --router-delta (only the log line differs)
         std::vector<ConvCheckpoint> checks;
         // STRATA_CKPT_POOL: the dropped checkpoints' storage, reused.  STRATA_SLOT_CKPT_MOVE turns it on too: a moved
         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
@@ -15567,6 +15647,12 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
+            if (router_delta_sync() != 0) {   // --router-delta: the routers changed since the last request, so nothing computed under the old ones is continued
+                nan_flush = true;
+                flush_by_router = true;
+                config_fp.reset();             // the session fingerprint carries the file's digest
+                std::fprintf(stderr, "strata serve: the router correction changed: the live session, its checkpoints and the parked conversations are dropped at the next request\n");
+            }
             if (o.ple_patch_watch && ple_patch) {   // a patch file written while serving takes effect at the next request
                 std::error_code mec;
                 const auto mt = std::filesystem::last_write_time(o.ple_patch, mec);
@@ -16422,6 +16508,8 @@ int main(int argc, char** argv) {
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
                 nan_flush = false;
+                const bool flush_router_now = flush_by_router;
+                flush_by_router = false;
                 const size_t n_checks = checks.size();
                 live_ok = false;
                 checks.clear();
@@ -16445,9 +16533,10 @@ int main(int argc, char** argv) {
                         sl.checks.clear();
                         ++n_slots;
                     }
-                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                std::fprintf(stderr, "strata serve: %s: dropped the live session, %zu "
                                      "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
-                                     "not kept after their reply); reading this prompt from token 0\n", n_checks,
+                                     "not kept after their reply); reading this prompt from token 0\n",
+                             flush_router_now ? "after a router correction change (--router-delta)" : "after non-finite logits (#879)", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }

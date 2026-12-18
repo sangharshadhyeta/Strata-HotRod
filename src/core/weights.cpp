@@ -651,4 +651,95 @@ bool WeightTable::apply_router_delta(const RouterDelta& d, int64_t& patched, std
     return true;
 }
 
+bool WeightTable::set_router_delta_live(const RouterDelta* d, int64_t& patched, int64_t& restored, std::string& err) {
+    patched = restored = 0;
+    std::set<int64_t> want;
+    if (d)
+        for (const RouterDeltaLayer& L : d->layers)
+            if (L.alpha != 0.f) want.insert(L.layer);
+    auto arena = [&](int64_t layer) -> WeightRef* {
+        const auto it = table_.find("blk." + std::to_string(layer) + ".ffn_gate_inp.weight");
+        return (it == table_.end() || !it->second.resident || it->second.data == nullptr) ? nullptr : &it->second;
+    };
+    // 1. a layer corrected before and not listed now goes back to its original
+    for (auto it = router_patched_.begin(); it != router_patched_.end();) {
+        if (want.count(*it)) { ++it; continue; }
+        WeightRef* r = arena(*it);
+        const auto base = router_base_.find(*it);
+        if (r != nullptr && base != router_base_.end()) {
+            if (cudaMemcpy((void*) r->data, base->second.data(), base->second.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "blk." + std::to_string(*it) + ".ffn_gate_inp.weight: restoring the original router failed";
+                return false;
+            }
+            std::vector<uint16_t> back(base->second.size());
+            if (cudaMemcpy(back.data(), r->data, back.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess || back != base->second) {
+                err = "blk." + std::to_string(*it) + ".ffn_gate_inp.weight: the restored router differs from the original";
+                return false;
+            }
+            ++restored;
+        }
+        it = router_patched_.erase(it);
+    }
+    if (d == nullptr) return true;
+    const uint64_t elems = (uint64_t) d->n_expert * (uint64_t) d->n_embd;
+    // 2. the layers the file lists
+    for (const RouterDeltaLayer& L : d->layers) {
+        if (L.alpha == 0.f) continue;
+        WeightRef* r = arena(L.layer);
+        if (r == nullptr) continue;   // not in this table
+        if (r->kind != WeightKind::Bf16InF32 || (uint64_t) r->elements != elems || r->bytes != elems * 2) {
+            err = "blk." + std::to_string(L.layer) + ".ffn_gate_inp.weight is not a bf16 router of " + std::to_string(d->n_expert) + " x " + std::to_string(d->n_embd);
+            return false;
+        }
+        std::vector<uint16_t>& base = router_base_[L.layer];
+        if (base.empty()) {   // the first touch: the arena still holds the model's own router
+            base.resize((size_t) elems);
+            if (cudaMemcpy(base.data(), r->data, (size_t) elems * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                base.clear();
+                err = "blk." + std::to_string(L.layer) + ".ffn_gate_inp.weight: read back of the original router failed";
+                return false;
+            }
+        }
+        std::vector<uint16_t> h(base);
+        for (int64_t e = 0; e < d->n_expert; ++e) {
+            const float ab = L.alpha * L.b[(size_t) e];
+            for (int64_t j = 0; j < d->n_embd; ++j) {
+                uint16_t& v = h[(size_t) (e * d->n_embd + j)];
+                v = router_delta_f32_to_bf16(router_delta_bf16_to_f32(v) + ab * L.w[(size_t) j]);   // one rounding, from the original
+            }
+        }
+        if (cudaMemcpy((void*) r->data, h.data(), (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "blk." + std::to_string(L.layer) + ".ffn_gate_inp.weight: upload of the corrected router failed";
+            return false;
+        }
+        std::vector<uint16_t> back(h.size());
+        if (cudaMemcpy(back.data(), r->data, back.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess || back != h) {
+            err = "blk." + std::to_string(L.layer) + ".ffn_gate_inp.weight: the corrected router read back differs from what was written";
+            return false;
+        }
+        router_patched_.insert(L.layer);
+        ++patched;
+    }
+    return true;
+}
+
+uint64_t WeightTable::router_base_digest() const {
+    uint64_t h = 1469598103934665603ull;
+    for (const auto& kv : router_base_)
+        for (uint16_t v : kv.second) { h ^= (uint64_t) (v & 0xff); h *= 1099511628211ull; h ^= (uint64_t) (v >> 8); h *= 1099511628211ull; }
+    return h;
+}
+
+uint64_t WeightTable::router_arena_digest(std::string& err) const {
+    uint64_t h = 1469598103934665603ull;
+    for (const auto& kv : router_base_) {
+        const auto it = table_.find("blk." + std::to_string(kv.first) + ".ffn_gate_inp.weight");
+        if (it == table_.end() || it->second.data == nullptr) continue;
+        std::vector<uint16_t> back(kv.second.size());
+        if (cudaMemcpy(back.data(), it->second.data, back.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "read back of a router failed"; return 0; }
+        for (uint16_t v : back) { h ^= (uint64_t) (v & 0xff); h *= 1099511628211ull; h ^= (uint64_t) (v >> 8); h *= 1099511628211ull; }
+    }
+    return h;
+}
+
 }  // namespace strata::core
