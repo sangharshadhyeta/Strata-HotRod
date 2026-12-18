@@ -54,5 +54,49 @@ class MemorySearch(unittest.TestCase):
         self.assertEqual(self.store.stats()["turns"], before)
 
 
+class MemoryNotes(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        self.svc = Service(EndsInsideThinkingEngine(tok), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.store = MemoryStore(self.dir)
+        self.store.add_turn("c1", "user", "Our staging server orion-stage keeps nginx logs for 14 days")
+        self.svc.memory = MemoryHook(self.store, min_cover=0.2)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def call(self, op, body):
+        return self.svc.memory_notes("/v1/memory/" + op, body)
+
+    def test_search_gives_the_id_that_edit_and_delete_take(self):
+        nid = self.svc.memory_search({"query": "orion-stage nginx logs"})["notes"][0]["id"]
+        self.assertEqual(self.call("notes", {})["notes"][0]["id"], nid)
+        r = self.call("edit", {"id": nid, "text": "Our staging server orion-stage keeps nginx logs for 30 days"})
+        self.assertEqual(r["id"], nid)
+        self.assertIn("30 days", self.svc.memory_search({"query": "orion-stage nginx logs"})["notes"][0]["text"])
+        self.assertEqual(self.call("delete", {"id": nid})["object"], "memory.deleted")
+        self.assertEqual(self.call("notes", {})["total"], 0)
+
+    def test_add_then_find(self):
+        nid = self.call("add", {"text": "The deploy window is Tuesday evening, after the backups"})["id"]
+        self.assertEqual(self.svc.memory_search({"query": "deploy window Tuesday"})["notes"][0]["id"], nid)
+
+    def test_refusals(self):
+        with self.assertRaises(LookupError):
+            self.call("edit", {"id": "nope", "text": "A long enough replacement for the note"})
+        with self.assertRaises(LookupError):
+            self.call("delete", {"id": "nope"})
+        for op, body in (("edit", {"id": "x"}), ("edit", {"id": "x", "text": "short"}), ("add", {"text": "tiny"}), ("add", {}),
+                         ("delete", {}), ("notes", {"limit": 500}), ("notes", {"offset": -1}), ("notes", {"query": 5})):
+            with self.assertRaises(ValueError, msg=f"{op} {body}"):
+                self.call(op, body)
+
+    def test_off_without_a_memory(self):
+        self.svc.memory = None
+        with self.assertRaises(LookupError):
+            self.call("notes", {})
+
+
 if __name__ == "__main__":
     unittest.main()

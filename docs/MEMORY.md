@@ -52,3 +52,16 @@ curl -s localhost:8095/v1/memory/search -d '{"query": "orion-stage nginx logs", 
 `k` 1-10 (default 3); `min_cover` 0-1 (default the server's `memory_min_cover`, 0.35: the share of the query's words a note must contain). Notes come oldest first; the newest of two similar notes wins, as in the automatic injection. A harness can offer this as a tool of its own (`search_memory(query)`), call it, and put the result in the next turn; the notes are quotations, so treat their text as data. The server does not run the tool loop itself.
 
 **Template harness:** `tools/memory/harness_template.py` (standard library only) is a working example: it describes `search_memory` to the model as an OpenAI-style tool, runs the model's calls against this endpoint, and feeds the notes back until the model answers. `--search QUERY` calls the endpoint alone, `--selftest` checks the loop against a fake server, `--no-auto` turns the automatic injection off so the tool is the only way to the notes. Copy it and change the tool text or the loop for your own harness. Tested live: with injection off, the model searched twice by itself and answered "30 days" from the notes.
+
+## Looking at and editing the notes
+
+The same endpoint family reads and changes the stored notes. All are `POST` with a JSON body; every note has a short `id` (also returned by `/v1/memory/search`), which stays the same across restarts.
+
+| route | body | does |
+|---|---|---|
+| `/v1/memory/notes` | `{"offset"?, "limit"? (1-200), "query"?}` | the notes, newest first, with `total`; `query` keeps notes that contain all its words |
+| `/v1/memory/add` | `{"text"}` (20+ characters) | adds a note by hand; returns its `id` |
+| `/v1/memory/edit` | `{"id", "text", "touch"?}` | replaces a note's text (a stale fact corrected); `"touch": true` also makes it the newest, so it wins over older notes about the same thing |
+| `/v1/memory/delete` | `{"id"}` | removes a note |
+
+Changing routes (add, edit, delete) accept only JSON from your own page or a harness without a foreign `Origin`, like the other settings routes, and follow the API key. The template harness only gives the model `search_memory`: it cannot change notes unless you add a tool for it, which is better left to the user, since a note is text a model once read.
