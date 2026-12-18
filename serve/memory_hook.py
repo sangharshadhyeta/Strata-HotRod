@@ -6,7 +6,8 @@
   same bytes: the start of the prompt does not change from turn to turn and the prompt cache keeps working (a block that changed each turn would
   make the whole conversation be read again every time).
 * Passages of the current conversation, and passages already in the prompt, are never retrieved: nothing is read twice.
-* A finished turn (the user's last message and the answer) is logged as text after the answer ends.
+* A finished turn is logged as text after the answer ends: the user's last message always; the model's answer only with log_answers (off by
+  default: an answer written with notes in front of it repeats them, and "I don't know" or a guess stored as a note later comes back as a fact).
 Off unless the server is given "memory_path"; a request can turn it off with "strata_memory": false.
 """
 from __future__ import annotations
@@ -33,12 +34,13 @@ def text_of(content) -> str:
 
 
 class MemoryHook:
-    def __init__(self, store: MemoryStore, k: int = 3, max_chars: int = 1800, min_score: float = 3.0,
-                 max_convs: int = 256, query_chars: int = 1000):
+    def __init__(self, store: MemoryStore, k: int = 3, max_chars: int = 1800, min_cover: float = 0.35,
+                 max_convs: int = 256, query_chars: int = 1000, log_answers: bool = False):
         self.store = store
         self.k = k
         self.max_chars = max_chars
-        self.min_score = min_score
+        self.min_cover = min_cover              # a note must contain this share of the question's distinct words
+        self.log_answers = log_answers          # the model's own answers are NOT logged by default: they repeat old notes, refusals and guesses
         self.max_convs = max_convs
         self.query_chars = query_chars
         self._blocks: "collections.OrderedDict[str, tuple[str, int]]" = collections.OrderedDict()
@@ -74,7 +76,7 @@ class MemoryHook:
                     break
             present = "\n".join(text_of(m.get("content")) for m in messages)
             passages = self.store.search(query, k=self.k, exclude_conv=key, max_chars=self.max_chars,
-                                         min_score=self.min_score, present_in=present)
+                                         min_cover=self.min_cover, present_in=present)
             held = (format_context(passages), len(passages))
             with self._lock:
                 self._blocks[key] = held          # also an empty block: "no notes" is frozen too
@@ -113,5 +115,7 @@ class MemoryHook:
             held = self._blocks.get(key)
         # an answer written WITH notes in front of it mostly repeats them: logging it would copy an old fact into a newer note and keep it alive
         # after the user has corrected it.  Such a conversation logs what the user said only.
-        ok_asst = False if (held is not None and held[1] > 0) else self.store.add_turn(key, "assistant", answer)
+        ok_asst = False
+        if self.log_answers and not (held is not None and held[1] > 0):
+            ok_asst = self.store.add_turn(key, "assistant", answer)
         return ok_user or ok_asst

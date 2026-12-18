@@ -8397,10 +8397,11 @@ def main() -> int:
     # file, its arguments and the model, so a rebuilt engine or another setting never restores an old one.
     if cfg.get("memory_path"):
         # "memory_path": a folder for the conversation memory (serve/memory.py): the finished turns are kept as text, and a new conversation gets the few most relevant
-        # earlier passages in its first message ("memory_notes" 3, "memory_max_chars" 1800, "memory_min_score" 3.0, "memory_max_mb" 5: the log's size, about 14 MB of RAM per MB); "strata_memory": false in a request turns it off
+        # earlier passages in its first message ("memory_notes" 3, "memory_max_chars" 1800, "memory_min_cover" 0.35, "memory_log_answers" false, "memory_max_mb" 5: the log's size, about 14 MB of RAM per MB); "strata_memory": false in a request turns it off
         try:
             svc.memory = MemoryHook(MemoryStore(slot_save_dir(cfg["memory_path"], cfg.get("cwd")), max_file_bytes=int(float(cfg.get("memory_max_mb") or 5) * 1_000_000)), k=int(cfg.get("memory_notes") or 3),
-                                    max_chars=int(cfg.get("memory_max_chars") or 1800), min_score=float(cfg.get("memory_min_score") or 3.0))
+                                    max_chars=int(cfg.get("memory_max_chars") or 1800), min_cover=float(cfg.get("memory_min_cover") or 0.35),
+                                    log_answers=cfg.get("memory_log_answers") is True)
             st = svc.memory.store.stats()
             print(f"[strata] memory on: {st['turns']} turns of {st['conversations']} conversations in {cfg['memory_path']}", flush=True)
         except (OSError, ValueError) as e:
