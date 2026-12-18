@@ -50,3 +50,5 @@ curl -s localhost:8095/v1/memory/search -d '{"query": "orion-stage nginx logs", 
 ```
 
 `k` 1-10 (default 3); `min_cover` 0-1 (default the server's `memory_min_cover`, 0.35: the share of the query's words a note must contain). Notes come oldest first; the newest of two similar notes wins, as in the automatic injection. A harness can offer this as a tool of its own (`search_memory(query)`), call it, and put the result in the next turn; the notes are quotations, so treat their text as data. The server does not run the tool loop itself.
+
+**Template harness:** `tools/memory/harness_template.py` (standard library only) is a working example: it describes `search_memory` to the model as an OpenAI-style tool, runs the model's calls against this endpoint, and feeds the notes back until the model answers. `--search QUERY` calls the endpoint alone, `--selftest` checks the loop against a fake server, `--no-auto` turns the automatic injection off so the tool is the only way to the notes. Copy it and change the tool text or the loop for your own harness. Tested live: with injection off, the model searched twice by itself and answered "30 days" from the notes.
