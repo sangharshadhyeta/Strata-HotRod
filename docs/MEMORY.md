@@ -61,7 +61,7 @@ The same endpoint family reads and changes the stored notes. All are `POST` with
 |---|---|---|
 | `/v1/memory/notes` | `{"offset"?, "limit"? (1-200), "query"?}` | the notes, newest first, with `total`; `query` keeps notes that contain all its words |
 | `/v1/memory/add` | `{"text"}` (20+ characters) | adds a note by hand; returns its `id` |
-| `/v1/memory/edit` | `{"id", "text", "touch"?}` | replaces a note's text (a stale fact corrected); `"touch": true` also makes it the newest, so it wins over older notes about the same thing |
+| `/v1/memory/edit` | `{"id", "text", "touch"?}` | replaces a note's text (a stale fact corrected); `"touch": true` also makes it the newest, so it wins over older notes about the same thing (the id is built from the note's time, so a touched note comes back with a NEW id: use the one in the answer) |
 | `/v1/memory/delete` | `{"id"}` | removes a note |
 
 Changing routes (add, edit, delete) accept only JSON from your own page or a harness without a foreign `Origin`, like the other settings routes, and follow the API key. The template harness only gives the model `search_memory`: it cannot change notes unless you add a tool for it, which is better left to the user, since a note is text a model once read.
