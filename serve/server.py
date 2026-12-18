@@ -3897,6 +3897,9 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.facts_path = None                           # the engine's facts file (serve/facts_file.py), set when the memory is on and "memory_facts" is not false
+        self.facts_version = -1
+        self.facts_min_convs = 2                         # a fact must have come up in this many conversations (notes added by hand always count)
         self.memory_tool_model = True                    # the memory search is a tool of the web chat's model (the toggle; "memory_tool_model")
         self.memory_tool_assistants = False              # tools/strata_mcp.py's strata_memory_search may read the notes ("memory_tool_assistants")
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
@@ -4880,6 +4883,7 @@ class Service:
             nid = store.add_note(req.get("text") if isinstance(req.get("text"), str) else "")
             if nid is None:
                 raise ValueError("text: at least 20 characters")
+            self.facts_sync()
             return {"object": "memory.note", "id": nid}
         nid = req.get("id")
         if op == "edit":
@@ -4890,14 +4894,34 @@ class Service:
             note = store.edit_note(nid, req["text"], touch=req.get("touch") is True)
             if note is None:
                 raise LookupError("no such note")
+            self.facts_sync()
             return {"object": "memory.note", **note}
         if op == "delete":
             if not isinstance(nid, str):
                 raise ValueError("send the note's id")
             if not store.delete_note(nid):
                 raise LookupError("no such note")
+            self.facts_sync()
             return {"object": "memory.deleted", "id": nid}
         raise LookupError("not found")
+
+    def facts_sync(self, force: bool = False) -> None:
+        """Rewrite the engine's facts file (serve/facts_file.py) when the notes changed since it was last written: the memory's current facts,
+        tokenized.  Never fails a request."""
+        if self.memory is None or not getattr(self, "facts_path", None):
+            return
+        try:
+            v = self.memory.store.version
+            if not force and v == self.facts_version:
+                return
+            cands = self.memory.store.patch_candidates(min_convs=self.facts_min_convs, limit=200, always="manual")
+            facts = [self.tok.encode(c["text"]) for c in cands]
+            self.facts_version = v
+            from serve import facts_file
+            if facts_file.write(self.facts_path, facts, 0, 0x7FFFFFFF - 1):
+                print(f"[strata] memory: {len(facts)} facts written for the engine ({self.facts_path})", flush=True)
+        except Exception as e:                       # the facts only help; they must never fail a request
+            print(f"[strata] memory: the facts file could not be written ({type(e).__name__}: {e})", flush=True)
 
     def memory_tools(self, req: dict | None = None) -> dict:
         """POST /v1/memory/tools {"model"?: bool, "assistants"?: bool}: the two toggles of the memory search tools (and their state).  They are kept
@@ -7370,6 +7394,7 @@ def make_handler(svc: Service):
                 if done:                              # not when the client left: that answer is not a finished turn
                     try:
                         svc.memory.record(raw_messages, "".join(parts))
+                        svc.facts_sync()
                     except Exception as e:           # logging must never fail a request
                         print(f"[strata] memory: could not log the turn ({type(e).__name__}: {e})", flush=True)
 
@@ -8703,6 +8728,10 @@ def main() -> int:
             tj = json.loads(Path(os.path.join(os.path.dirname(svc.memory.store.path), "tools.json")).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        if cfg.get("memory_facts") is not False:         # the engine's facts file, rewritten now so it matches the tokenizer that is loaded
+            svc.facts_path = os.path.join(os.path.dirname(svc.memory.store.path), "facts.bin")
+            svc.facts_min_convs = int(cfg.get("memory_facts_min_convs") or 2)
+            svc.facts_sync(force=True)
         svc.memory_tool_model = tj.get("model") if isinstance(tj.get("model"), bool) else cfg.get("memory_tool_model") is not False
         svc.memory_tool_assistants = tj.get("assistants") if isinstance(tj.get("assistants"), bool) else cfg.get("memory_tool_assistants") is True
         if hub is None:
