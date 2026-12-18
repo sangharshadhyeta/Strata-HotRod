@@ -76,7 +76,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
-from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve.mcp import McpCancelled, McpHub, MemoryTool, hub_from_config, settings_from  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve.winjob import contain  # noqa: E402
@@ -3961,6 +3961,8 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.memory_tool_model = True                    # the memory search is a tool of the web chat's model (the toggle; "memory_tool_model")
+        self.memory_tool_assistants = False              # tools/strata_mcp.py's strata_memory_search may read the notes ("memory_tool_assistants")
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
         # server's model); the next request after an unload starts the engine again
@@ -4972,6 +4974,27 @@ class Service:
                 raise LookupError("no such note")
             return {"object": "memory.deleted", "id": nid}
         raise LookupError("not found")
+
+    def memory_tools(self, req: dict | None = None) -> dict:
+        """POST /v1/memory/tools {"model"?: bool, "assistants"?: bool}: the two toggles of the memory search tools (and their state).  They are kept
+        in tools.json beside the notes, so a restart keeps them; the config's "memory_tool_model" / "memory_tool_assistants" are the first state."""
+        if self.memory is None:
+            raise LookupError('the conversation memory is off (set "memory_path" in the config)')
+        req = req or {}
+        for k in ("model", "assistants"):
+            if k in req and not isinstance(req[k], bool):
+                raise ValueError(f"{k}: true or false")
+        if "model" in req:
+            self.memory_tool_model = req["model"]
+        if "assistants" in req:
+            self.memory_tool_assistants = req["assistants"]
+        if req:
+            try:
+                with open(os.path.join(os.path.dirname(self.memory.store.path), "tools.json"), "w", encoding="utf-8") as f:
+                    json.dump({"model": self.memory_tool_model, "assistants": self.memory_tool_assistants}, f)
+            except OSError as e:
+                print(f"[strata] memory: the tool toggles could not be saved ({e})", flush=True)
+        return {"object": "memory.tools", "model": self.memory_tool_model, "assistants": self.memory_tool_assistants}
 
     def memory_for(self, messages, req, warm=False):
         """The conversation memory (serve/memory_hook.py): the messages with the notes block in the first user message, or the same list.  Off
@@ -6976,7 +6999,18 @@ def make_handler(svc: Service):
                     except LookupError as e:
                         self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
+                if path == "/v1/memory/tools":               # the two toggles of the memory search tools
+                    if req and not self._own_page("the memory tools can be switched"):
+                        return
+                    try:
+                        self._json(200, svc.memory_tools(req))
+                    except LookupError as e:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    return
                 if path == "/v1/memory/search":              # the conversation memory as data, for a harness or a tool (read-only)
+                    if self.headers.get("X-Strata-Client") == "assistant-mcp" and svc.memory is not None and not svc.memory_tool_assistants:
+                        self._json(403, {"error": {"type": "invalid_request_error", "message": "the memory search for AI assistants is turned off (POST /v1/memory/tools {\"assistants\": true})"}})
+                        return
                     try:
                         self._json(200, svc.memory_search(req))
                     except LookupError as e:
@@ -8696,6 +8730,17 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
+    if svc.memory is not None:                           # the memory's own tool for the web chat's model (a toggle; nothing starts)
+        tj = {}
+        try:
+            tj = json.loads(Path(os.path.join(os.path.dirname(svc.memory.store.path), "tools.json")).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        svc.memory_tool_model = tj.get("model") if isinstance(tj.get("model"), bool) else cfg.get("memory_tool_model") is not False
+        svc.memory_tool_assistants = tj.get("assistants") if isinstance(tj.get("assistants"), bool) else cfg.get("memory_tool_assistants") is True
+        if hub is None:
+            hub = McpHub({}, settings_from(cfg))
+        hub.servers["memory"] = MemoryTool(svc.memory_search, lambda: svc.memory_tool_model, hub.settings)
     if hub is not None:
         import atexit
         svc.mcp = hub

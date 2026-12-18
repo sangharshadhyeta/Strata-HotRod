@@ -234,7 +234,7 @@ class Protocol(FakeRoot):
         self.assertEqual(init["serverInfo"]["name"], "strata")
         names = [t["name"] for t in r[2]["result"]["tools"]]
         self.assertEqual(names, ["strata_status", "strata_models", "strata_install", "strata_start", "strata_stop",
-                                 "strata_logs", "strata_benchmark", "strata_connect_info"])
+                                 "strata_logs", "strata_benchmark", "strata_memory_search", "strata_connect_info"])
         for t in r[2]["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertFalse(t["inputSchema"]["additionalProperties"])
@@ -272,7 +272,7 @@ class Protocol(FakeRoot):
                            timeout=60, env=dict(os.environ))
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         self.assertEqual(sorted(m["id"] for m in lines), [1, 2, 3])
-        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 8)
+        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 9)
         self.assertIn("ready", p.stderr)
 
     def test_not_a_strata_folder(self):
@@ -607,6 +607,40 @@ class Helpers(unittest.TestCase):
         self.assertIsNone(r["model"])
         r = s.recommend({"ram_gb": 64, "gpus": [{**gpu[0], "vram_gb": 12.0}], "cpu": {"avx2": True}})
         self.assertEqual(r["context"], 32768)
+
+
+class MemorySearchTool(unittest.TestCase):
+    """strata_memory_search: the call to the running server, with its three answers (notes, off, no memory)."""
+
+    def run_tool(self, status, body):
+        sent = {}
+
+        def fake(url, method="GET", body_=None, api_key=None, timeout=3.0, headers=None):
+            if url.endswith("/v1/memory/search"):
+                sent.update(url=url, body=body_, headers=headers)
+                return status, body
+            return 200, {"status": "ok"}
+        tools = M.Tools.__new__(M.Tools)
+        tools.s = type("St", (), {"ports": lambda self, p: [8095], "probe": lambda self, p, deep=False: {"port": p},
+                                  "api_key_for": lambda self, p: "k"})()
+        old = M.http_json
+        M.http_json = fake
+        try:
+            return tools.strata_memory_search("orion nginx"), sent
+        finally:
+            M.http_json = old
+
+    def test_notes_come_back_and_the_call_says_it_is_an_assistant(self):
+        r, sent = self.run_tool(200, {"notice": "[quotations]", "notes": [{"date": "2026-12-18 07:19", "age": "today", "role": "user", "text": "30 days"}]})
+        self.assertEqual(r["notes"][0]["text"], "30 days")
+        self.assertEqual(sent["headers"], {"X-Strata-Client": "assistant-mcp"})
+        self.assertTrue(sent["url"].endswith(":8095/v1/memory/search"))
+
+    def test_off_and_no_memory_are_tool_errors(self):
+        with self.assertRaisesRegex(M.ToolError, "turned off"):
+            self.run_tool(403, {})
+        with self.assertRaisesRegex(M.ToolError, "no conversation memory"):
+            self.run_tool(404, {})
 
 
 if __name__ == "__main__":
