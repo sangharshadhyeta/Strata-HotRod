@@ -5,7 +5,7 @@ A new conversation can start with the few most relevant passages of earlier ones
 
 ## How it works (serve/memory.py, serve/memory_hook.py)
 - **Logging.** When an answer has finished, the user's last message and the answer are appended as text (turns under 20 characters are skipped; a turn is cut at 8,000
-  characters; the file keeps at most 50 MB, dropping the oldest half). Nothing is logged for a client that left before the answer ended, for a warm prefill, or when the
+  characters; the file keeps at most `memory_max_mb` (5) MB, dropping the oldest half). Nothing is logged for a client that left before the answer ended, for a warm prefill, or when the
   request says `"strata_memory": false`.
 - **Retrieval, once per conversation.** At the first request of a conversation (a conversation is known by a hash of its first user message, which clients resend every
   turn) the last user message is the query; BM25 over passages of at most 600 characters (words only, no stemming; no regular expressions anywhere) picks up to
@@ -30,3 +30,11 @@ A new conversation can start with the few most relevant passages of earlier ones
 - Word matching (BM25): no meaning, no stemming ("log" does not match "logs"); an embedding model could replace the scoring behind the same two calls.
 - Only text from this server's own chats; the token history file (docs/TOKEN-HISTORY.md) is a different record (ids, for the drafter).
 - Notes from old conversations can be wrong or stale; the header says so.
+
+## How heavy is it (measured, 18 Dec; this PC has 31 GB of RAM and a 12 GB card that the model nearly fills)
+| piece | RAM | VRAM | disk | CPU |
+|---|---|---|---|---|
+| memory index (BM25) | 8.6 KB per note: 70 MB at the default 5 MB log cap (8,000 notes); 700 MB would be a 50 MB log | 0 | the log, 5 MB at most | search 7 ms over 4,000 notes, add 0.1 ms, reload from the log 0.15 s |
+| token history in the engine | 32 MiB at 500,000 tokens (the default; 2M tokens = 128 MiB) | 0 | 2 MB | appends a request's tokens when it ends |
+| notes in the prompt | 0 | 0 | 0 | about 170 extra prompt tokens (2 notes, 701 characters) at the start of a conversation, read once |
+| nomic embeddings (NOT enabled) | about 0.4-1 GB while its server runs, plus vectors 1.5 KB per note | 0 (run on the CPU) | model 274 MB | 7 notes a second to index, 16 ms per query |

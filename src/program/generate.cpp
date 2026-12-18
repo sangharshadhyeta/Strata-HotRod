@@ -1050,9 +1050,9 @@ struct Options {
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
     // --suffix-history PATH: the text of earlier requests, kept on disk between runs, as a second place the suffix drafter looks when the
-    // current request has no match (spec/suffix_drafter.hpp). --suffix-history-tokens N: how many tokens it keeps (about 64 bytes of RAM each).
+    // current request has no match (spec/suffix_drafter.hpp). --suffix-history-tokens N: how many tokens it keeps (about 64 bytes of RAM each; default 500,000 = 32 MiB).
     std::string suffix_history;
-    long long suffix_history_tokens = 2000000;
+    long long suffix_history_tokens = 500000;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches

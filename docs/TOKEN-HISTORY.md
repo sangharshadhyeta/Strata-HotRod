@@ -4,7 +4,7 @@ One small file per model (`--suffix-history PATH`; the server key `"suffix_histo
 answer. It is an append log ("STRSFX02"): a header (the model's vocabulary size, so another model's file is refused), then one record per request:
 a count, the ids, a checksum. A request is appended the moment it ends, while the engine is idle (no timer; only the tokens that are new, so a
 continued conversation adds its new turn). The file is rewritten whole only when the history drops its oldest half (the capacity is
-`--suffix-history-tokens`, default 2,000,000 tokens, about 128 MB of RAM and 8 MB on disk) or when a load found a torn last record, an old-version file, or more
+`--suffix-history-tokens`, default 500,000 tokens, 32 MiB of RAM and 2 MB on disk; 2,000,000 would be 128 MiB of RAM) or when a load found a torn last record, an old-version file, or more
 than fits. Reading a file drops a damaged last record and keeps the ones before it.
 
 **Either setting saves tokens.** `"suffix_history"` names the file; when it is not set but `"prompt_cache_path"` is, the server derives `<prompt cache folder>.tokens`

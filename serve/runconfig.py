@@ -443,7 +443,7 @@ def suffix_history_args(cfg: dict) -> list[str]:
     """The engine's "--suffix-history PATH": the file it keeps the tokens of every request in (the repeat drafter looks phrases up in it, and it is
     the tokens-only tier of the prompt cache).  Either setting saves tokens: the config's "suffix_history" names the file, and when it does not but
     "prompt_cache_path" is set, the file is "<prompt cache folder>.tokens" ("token_history": false turns that off).  "suffix_history_tokens" is
-    how many tokens it keeps (default 2,000,000, about 64 bytes of RAM each)."""
+    how many tokens it keeps (default 500,000, about 64 bytes of RAM each = 32 MiB)."""
     p = cfg.get("suffix_history")
     if p is not None and p != "" and (not isinstance(p, str) or not p.strip()):
         raise ValueError('"suffix_history" must be the path of a history file (a string)')
