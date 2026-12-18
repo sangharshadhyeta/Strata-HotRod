@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import codecs
 import ctypes
+import datetime
 import json
 import math
 import os
@@ -55,10 +56,10 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 try:   # serve/memory.py + memory_hook.py: the conversation memory (config "memory_path"), same two ways of importing
-    from .memory import MemoryStore
+    from .memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label
     from .memory_hook import MemoryHook
 except ImportError:
-    from memory import MemoryStore
+    from memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label
     from memory_hook import MemoryHook
 try:   # serve/prompt_cache.py: the prompt cache on disk (config "prompt_cache_path"); imported as the serve package, or run as a script
     from .prompt_cache import PromptCache
@@ -4798,6 +4799,27 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    def memory_search(self, req: dict) -> dict:
+        """POST /v1/memory/search {"query", "k"?, "min_cover"?}: the best notes of the conversation memory for a query, as data (a harness or a tool
+        of the model calls it).  Read-only; nothing is logged.  Raises LookupError when the memory is off, ValueError for a bad body."""
+        if self.memory is None:
+            raise LookupError('the conversation memory is off (set "memory_path" in the config)')
+        q = req.get("query")
+        if not isinstance(q, str) or not q.strip():
+            raise ValueError("query: the words to look for (a non-empty string)")
+        k = req.get("k", 3)
+        if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 10:
+            raise ValueError("k: a whole number from 1 to 10")
+        cover = req.get("min_cover", self.memory.min_cover)
+        if isinstance(cover, bool) or not isinstance(cover, (int, float)) or not 0 <= cover <= 1:
+            raise ValueError("min_cover: a number from 0 to 1")
+        found = self.memory.store.search(q[:self.memory.query_chars], k=k, max_chars=self.memory.max_chars, min_cover=float(cover))
+        today = datetime.date.today()
+        return {"object": "memory.search", "notice": MEMORY_HEADER,
+                "notes": [{"role": n["role"], "text": n["text"], "time": n["t"], "age": memory_age_label(n["t"], today),
+                           "date": datetime.datetime.fromtimestamp(n["t"]).strftime("%Y-%m-%d %H:%M")}
+                          for n in sorted(found, key=lambda n: n["t"])]}
+
     def memory_for(self, messages, req, warm=False):
         """The conversation memory (serve/memory_hook.py): the messages with the notes block in the first user message, or the same list.  Off
         without "memory_path", for a warm prefill, and for a request with "strata_memory": false.  The block is retrieved once per conversation
@@ -6779,6 +6801,12 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/memory/search":              # the conversation memory as data, for a harness or a tool (read-only)
+                    try:
+                        self._json(200, svc.memory_search(req))
+                    except LookupError as e:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 # 20 Oct: the warm reads (Service.warm) - a prompt read that makes no completion and is not recorded as a request.
                 # Any harness can warm through its usual endpoint, in either dialect, in one of these ways:
