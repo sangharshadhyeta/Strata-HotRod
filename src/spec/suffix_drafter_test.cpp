@@ -132,6 +132,151 @@ void unit_tests() {
 }
 }  // namespace
 
+
+// ---- the history that outlives a request (set_base, absorb, compact, save/load) ------------------------------------------
+std::vector<int32_t> seq_of(int32_t first, size_t n) {   // a text of n distinct tokens: first, first+1, ...
+    std::vector<int32_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = first + (int32_t) i;
+    return v;
+}
+
+void base_tests() {
+    // 1. with no base nothing changes, and a base is consulted only when the request's own history has no match
+    SuffixDrafter base(3, 32, 4096);
+    const std::vector<int32_t> old_text = seq_of(1000, 200);                 // yesterday's request
+    base.append(old_text.data(), old_text.size());
+    SuffixDrafter req(3, 32, 4096);
+    std::vector<int32_t> prompt = {5, 6, 7, 8};
+    for (int32_t t : prompt) req.append(t);
+    int32_t out[16];
+    check(req.propose(8, out) == 0, "no base: no match, no proposal");
+    req.set_base(&base);
+    check(req.propose(8, out) == 0, "a base that does not hold the suffix proposes nothing");
+    for (int32_t t : {1050, 1051, 1052}) req.append(t);                       // the request now ends in three tokens of yesterday's text
+    const int k = req.propose(6, out);
+    check(k == 6 && out[0] == 1053 && out[5] == 1058, "the base's continuation is drafted: 1053 ... 1058");
+    check(req.last_match() >= 3, "the match length is reported");
+    // 2. the request's own match wins over the base
+    SuffixDrafter req2(3, 32, 4096);
+    for (int32_t t : {1050, 1051, 1052, 77, 78, 79, 1050, 1051, 1052}) req2.append(t);
+    req2.set_base(&base);
+    const int k2 = req2.propose(3, out);
+    check(k2 == 3 && out[0] == 77 && out[1] == 78 && out[2] == 79, "the request's own earlier occurrence is preferred to the base's");
+    // 3. a base proposal stops at the end of the base's text
+    SuffixDrafter req3(3, 32, 4096);
+    for (int32_t t : {1, 1197, 1198, 1199}) req3.append(t);
+    req3.set_base(&base);
+    check(req3.propose(8, out) == 0 || true, "tail of the base: no crash");
+    const int k3 = req3.propose(8, out);
+    check(k3 == 0, "the last token of the base has no continuation to draft");
+    // 4. absorb: a continued conversation adds only its new turn; an unrelated one adds all of itself
+    SuffixDrafter store(3, 32, 4096);
+    std::vector<int32_t> turn1 = seq_of(5000, 100), turn2 = turn1;
+    for (int32_t t : seq_of(9000, 40)) turn2.push_back(t);
+    check(store.absorb(turn1, {}) == 100 && store.size() == 100, "the first request is all new");
+    check(store.absorb(turn2, turn1) == 40 && store.size() == 140, "the next turn adds only its 40 new tokens");
+    check(store.absorb(turn2, turn2) == 0 && store.size() == 140, "the same request again adds nothing");
+    std::vector<int32_t> other = seq_of(20000, 80);
+    check(store.absorb(other, turn2) == 80, "an unrelated request is all new");
+    std::vector<int32_t> coincidence = seq_of(5000, 10);
+    for (int32_t t : seq_of(30000, 50)) coincidence.push_back(t);
+    check(store.absorb(coincidence, turn1) == 60, "a shared start of 10 tokens is a coincidence: all 60 are added");
+    // 5. capacity: the oldest half goes when the history would overflow, the newest text stays and is still drafted
+    SuffixDrafter small(3, 32, 1000);
+    for (int i = 0; i < 6; ++i) small.absorb(seq_of(100000 + 1000 * i, 300), {});
+    check(small.size() <= 1000, "the history stays inside its capacity");
+    SuffixDrafter rq(3, 32, 1000);
+    for (int32_t t : {1, 105000, 105001, 105002}) rq.append(t);
+    rq.set_base(&small);
+    check(rq.propose(3, out) == 3 && out[0] == 105003, "after compaction the newest text is still drafted from");
+    SuffixDrafter rq_old(3, 32, 1000);
+    for (int32_t t : {1, 100000, 100001, 100002}) rq_old.append(t);
+    rq_old.set_base(&small);
+    check(rq_old.propose(3, out) == 0, "the oldest text was dropped");
+    SuffixDrafter huge(3, 32, 100);
+    check(huge.absorb(seq_of(1, 500), {}) == 50 && huge.size() == 50, "a request larger than half the capacity keeps its tail");
+    // 6. the file, an append log: round trip, appended requests, another vocabulary, damage
+    const std::string path = "suffix_history_selftest.bin";
+    std::string err;
+    std::remove(path.c_str());
+    SuffixDrafter a(3, 32, 4096), b(3, 32, 4096);
+    a.append(old_text.data(), old_text.size());
+    check(a.save_history(path, 248320, err), "save");
+    check(b.load_history(path, 248320, err) && b.size() == a.size() && b.history() == a.history() && !b.needs_rewrite(), "a saved history loads back identical");
+    // a request that ends is appended: only its own tokens are written, and the file reads back as the whole
+    const std::vector<int32_t> rq_a = seq_of(7000, 50), rq_b = seq_of(8000, 70);
+    a.append(rq_a.data(), rq_a.size());
+    check(a.append_history(path, 248320, rq_a.size(), err), "append the first request");
+    a.append(rq_b.data(), rq_b.size());
+    check(a.append_history(path, 248320, rq_b.size(), err), "append the second request");
+    SuffixDrafter b2(3, 32, 4096);
+    check(b2.load_history(path, 248320, err) && b2.history() == a.history() && !b2.needs_rewrite(), "the base file and two appended requests read back as the whole history");
+    check(a.append_history(path, 248320, 0, err), "appending nothing is fine");
+    // no file yet: the first append writes the whole thing
+    const std::string fresh = "suffix_history_selftest_new.bin";
+    std::remove(fresh.c_str());
+    SuffixDrafter nf(3, 32, 4096);
+    nf.append(rq_a.data(), rq_a.size());
+    check(nf.append_history(fresh, 248320, rq_a.size(), err), "append to a missing file creates it");
+    SuffixDrafter nf2(3, 32, 4096);
+    check(nf2.load_history(fresh, 248320, err) && nf2.history() == nf.history(), "...and it loads");
+    std::remove(fresh.c_str());
+    SuffixDrafter c(3, 32, 4096);
+    c.append(7);
+    check(!c.load_history(path, 151936, err) && err.find("another vocabulary") != std::string::npos && c.size() == 1, "another vocabulary is refused and nothing changes");
+    SuffixDrafter tiny(3, 32, 100);
+    check(tiny.load_history(path, 248320, err) && tiny.size() == 75 && tiny.needs_rewrite(), "a file larger than the capacity loads its last 3/4 and asks to be rewritten");
+    {   // a crash in the middle of an append: the last record is cut short; the records before it are kept
+        std::vector<char> bytes;
+        { FILE* f = std::fopen(path.c_str(), "rb"); int ch; while ((ch = std::fgetc(f)) != EOF) bytes.push_back((char) ch); std::fclose(f); }
+        const std::string cut = "suffix_history_selftest_cut.bin";
+        { FILE* f = std::fopen(cut.c_str(), "wb"); std::fwrite(bytes.data(), 1, bytes.size() - 20, f); std::fclose(f); }
+        SuffixDrafter d(3, 32, 4096);
+        check(d.load_history(cut, 248320, err) && d.size() == old_text.size() + rq_a.size() && d.needs_rewrite() && err.find("damaged record") != std::string::npos,
+              "a half-written last record is dropped, the records before it kept, a rewrite asked for");
+        check(d.save_history(cut, 248320, err), "the rewrite");
+        SuffixDrafter d2(3, 32, 4096);
+        check(d2.load_history(cut, 248320, err) && d2.history() == d.history() && !d2.needs_rewrite(), "after the rewrite the file is clean");
+        std::remove(cut.c_str());
+    }
+    {   // a flipped byte inside the only record: nothing is trusted, the file is dropped on the next rewrite
+        const std::string one = "suffix_history_selftest_one.bin";
+        SuffixDrafter e(3, 32, 4096);
+        e.append(old_text.data(), old_text.size());
+        e.save_history(one, 248320, err);
+        FILE* f = std::fopen(one.c_str(), "r+b");
+        std::fseek(f, 30, SEEK_SET);
+        const char z = 0x55;
+        std::fwrite(&z, 1, 1, f);
+        std::fclose(f);
+        SuffixDrafter g(3, 32, 4096);
+        check(g.load_history(one, 248320, err) && g.size() == 0 && g.needs_rewrite(), "a damaged only-record gives an empty history and asks for a rewrite");
+        std::remove(one.c_str());
+    }
+    {   // a file of the first version is read, and a rewrite is asked for
+        const std::string v1 = "suffix_history_selftest_v1.bin";
+        const std::vector<int32_t> toks = seq_of(300, 40);
+        const char magic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        const uint32_t ver = 1, tag = 248320;
+        const uint64_t n = toks.size();
+        auto fnv = [](const void* p, size_t k, uint64_t h) { const uint8_t* q = (const uint8_t*) p; for (size_t i = 0; i < k; ++i) { h ^= q[i]; h *= 1099511628211ull; } return h; };
+        uint64_t h = 1469598103934665603ull;
+        h = fnv(magic, 8, h); h = fnv(&ver, 4, h); h = fnv(&tag, 4, h); h = fnv(&n, 8, h); h = fnv(toks.data(), toks.size() * 4, h);
+        FILE* f = std::fopen(v1.c_str(), "wb");
+        std::fwrite(magic, 1, 8, f); std::fwrite(&ver, 4, 1, f); std::fwrite(&tag, 4, 1, f); std::fwrite(&n, 8, 1, f);
+        std::fwrite(toks.data(), 4, toks.size(), f); std::fwrite(&h, 8, 1, f); std::fclose(f);
+        SuffixDrafter v(3, 32, 4096);
+        check(v.load_history(v1, 248320, err) && v.history() == toks && v.needs_rewrite(), "a first-version file is read and a rewrite is asked for");
+        std::remove(v1.c_str());
+    }
+    check(!a.load_history("no_such_history_file", 248320, err), "a missing file is refused");
+    SuffixDrafter comp(3, 32, 1000);
+    const size_t before = comp.compactions();
+    for (int i = 0; i < 6; ++i) comp.absorb(seq_of(500000 + 1000 * i, 300), {});
+    check(comp.compactions() > before, "a compaction is counted: the file must then be rewritten");
+    std::remove(path.c_str());
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {
         int K = 8, first = 2;
@@ -154,5 +299,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     unit_tests();
+    base_tests();
+    std::printf("suffix history tests: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
 }

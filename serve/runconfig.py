@@ -439,6 +439,41 @@ def load(path: str | Path) -> dict:
 LORA_KEYS = ("path", "scale")
 
 
+def suffix_history_args(cfg: dict) -> list[str]:
+    """The engine's "--suffix-history PATH": the file it keeps the tokens of every request in (the repeat drafter looks phrases up in it, and it is
+    the tokens-only tier of the prompt cache).  Either setting saves tokens: the config's "suffix_history" names the file, and when it does not but
+    "prompt_cache_path" is set, the file is "<prompt cache folder>.tokens" ("token_history": false turns that off).  "suffix_history_tokens" is
+    how many tokens it keeps (default 500,000, about 64 bytes of RAM each = 32 MiB)."""
+    p = cfg.get("suffix_history")
+    if p is not None and p != "" and (not isinstance(p, str) or not p.strip()):
+        raise ValueError('"suffix_history" must be the path of a history file (a string)')
+    try:
+        from .token_history import history_path_for
+    except ImportError:   # run as a script
+        from token_history import history_path_for
+    path = history_path_for(cfg)
+    if path is None:
+        return []
+    out = ["--suffix-history", path]
+    n = cfg.get("suffix_history_tokens")
+    if n is not None:
+        if isinstance(n, bool) or not isinstance(n, int) or n < 4096:
+            raise ValueError('"suffix_history_tokens" must be a whole number, 4096 or more')
+        out += ["--suffix-history-tokens", str(n)]
+    return out
+
+
+def ple_patch_args(cfg: dict) -> list[str]:
+    """The run config's "ple_patch" key: the path of a patch over the n-gram (PLE) table, one engine "--ple-patch PATH".  The
+    engine checks it against the table when it starts (row width, row count, checksum); this only checks the shape of the key."""
+    p = cfg.get("ple_patch")
+    if p is None or p == "":
+        return []
+    if not isinstance(p, str) or not p.strip():
+        raise ValueError('"ple_patch" must be the path of a patch file (a string)')
+    return ["--ple-patch", p]
+
+
 def lora_args(cfg: dict) -> list[str]:
     """The engine arguments for the config's "lora" list (none when the key is absent or empty).  ValueError for a
     malformed entry, named by its position, so a typo never starts an engine without its adapter."""

@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace strata::spec {
@@ -35,6 +36,35 @@ public:
     /// only part of the suffix being matched and may be read back as part of a periodic continuation.
     int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out);
 
+    // ---- a history that outlives the request (--suffix-history) --------------------------------------------------------
+    // The serve loop resets this drafter for every request, so a phrase the user typed yesterday can never be drafted today.
+    // A second drafter, the BASE, holds the text of earlier requests (and is kept on disk between runs); `propose` asks it only when
+    // this drafter's own history has no match, so what a request drafts from itself is exactly what it drafted before.  The base is
+    // not owned and must not change during a `propose`.
+    void set_base(const SuffixDrafter* base) { base_ = base; }
+    /// Append the tokens of `seq` that `previous` (the request before it) did not already hold: a continued conversation is its old
+    /// text plus a new turn, so only the new turn is new.  A shared start shorter than 32 tokens is a coincidence, not a continued
+    /// conversation, and all of `seq` is added.  Keeps the history inside its capacity by dropping the oldest half when it would
+    /// overflow.  Returns the tokens appended.
+    size_t absorb(const std::vector<int32_t>& seq, const std::vector<int32_t>& previous);
+    /// Keep the last `keep` tokens only and rebuild the index.
+    void compact(size_t keep);
+    size_t capacity_tokens() const { return capacity_tokens_; }
+    /// The history as a file, an append log ("STRSFX02"): a header (the vocabulary size, so another model's file is refused), then one record per
+    /// save: a count, that many token ids, a checksum of the record.  `save_history` writes the whole history as one record (a new file, atomically);
+    /// `append_history` adds the last `count` tokens as one more record to the file, so a request that just ended costs the write of its own tokens
+    /// only and a crash loses at most the request in flight.  `compactions()` counts the times the oldest half was dropped: the file then no
+    /// longer matches the history and must be rewritten with `save_history`.
+    bool save_history(const std::string& path, uint32_t vocab_tag, std::string& err) const;
+    bool append_history(const std::string& path, uint32_t vocab_tag, size_t count, std::string& err) const;
+    size_t compactions() const { return compactions_; }
+    /// Replace the history with a file's records (the last 3/4 of the capacity if the file holds more; "STRSFX01" files of the first version are read
+    /// too).  A file made for another vocabulary or with a bad header is refused and the history stays as it was.  A damaged or half-written LAST
+    /// record is dropped and the records before it are kept; `needs_rewrite()` is then true (as it is for a first-version file): appending after a
+    /// bad tail would hide the new records, so the caller writes the file anew with `save_history`.
+    bool load_history(const std::string& path, uint32_t vocab_tag, std::string& err);
+    bool needs_rewrite() const { return needs_rewrite_; }
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
@@ -47,13 +77,19 @@ private:
         uint8_t n = 0;
     };
     Slot* find_slot(uint64_t key, bool insert);
+    const Slot* find_slot_ro(uint64_t key) const;
     uint64_t key_at(size_t end) const;
+    int propose_from_base(uint64_t key, size_t cur, int max_k, int32_t* out);
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
     int last_match_ = 0;
+    size_t capacity_tokens_ = 0;
+    size_t compactions_ = 0;
+    bool needs_rewrite_ = false;
+    const SuffixDrafter* base_ = nullptr;
 };
 
 }  // namespace strata::spec

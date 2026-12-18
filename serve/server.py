@@ -54,6 +54,12 @@ from pathlib import Path
 from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
+try:   # serve/memory.py + memory_hook.py: the conversation memory (config "memory_path"), same two ways of importing
+    from .memory import MemoryStore
+    from .memory_hook import MemoryHook
+except ImportError:
+    from memory import MemoryStore
+    from memory_hook import MemoryHook
 try:   # serve/prompt_cache.py: the prompt cache on disk (config "prompt_cache_path"); imported as the serve package, or run as a script
     from .prompt_cache import PromptCache
 except ImportError:
@@ -3056,6 +3062,9 @@ def engine_args(cfg: dict) -> list[str]:
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
               "--vision to write them)", flush=True)
+    if "--suffix-history" not in args:   # not when the config's own engine arguments already name the file
+        args += runconfig.suffix_history_args(cfg)   # "suffix_history": "PATH" -> --suffix-history PATH (repeat drafting from earlier conversations)
+    args += runconfig.ple_patch_args(cfg)   # "ple_patch": "PATH" -> --ple-patch PATH (a patch over the n-gram table)
     args += runconfig.lora_args(cfg)   # "lora": [{"path", "scale"}] -> --lora PATH:SCALE, one per adapter (refused by the engine for now)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
@@ -3907,6 +3916,7 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.pcache = None                            # the prompt cache on disk (config "prompt_cache_path"; off when None)
         self.capture = None                           # the capture record (serve/capture.py; off when None - nothing is written then)
+        self.memory = None                            # the conversation memory (config "memory_path"; off when None): serve/memory_hook.py
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -4906,6 +4916,21 @@ class Service:
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
+
+    def memory_for(self, messages, req, warm=False):
+        """The conversation memory (serve/memory_hook.py): the messages with the notes block in the first user message, or the same list.  Off
+        without "memory_path", for a warm prefill, and for a request with "strata_memory": false.  The block is retrieved once per conversation
+        and kept, so the start of the prompt is the same on every turn."""
+        if self.memory is None or warm or req.get("strata_memory") is False:
+            return messages
+        try:
+            out, info = self.memory.augment(messages)
+        except Exception as e:                       # the memory must never fail a request
+            print(f"[strata] memory: retrieval failed ({type(e).__name__}: {e}); the request goes without notes", flush=True)
+            return messages
+        if info and info["fresh"]:
+            print(f"[strata] memory: {info['notes']} notes ({info['chars']} chars) added to conversation {info['key'][:8]}", flush=True)
+        return out
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -7233,6 +7258,33 @@ def make_handler(svc: Service):
             self._cors()
             self.end_headers()
 
+        def _memorize(self, items, api, raw_messages, req, warm=False):
+            """Log the finished turn for the conversation memory (the user's last message and the answer, from the messages as the client sent them)."""
+            if svc.memory is None or warm or req.get("strata_memory") is False:
+                return items
+            return self._memorized(items, api, raw_messages)
+
+        def _memorized(self, items, api, raw_messages):
+            parts, done = [], False
+            try:
+                for item in items:
+                    if item is not None:
+                        try:
+                            if api == "openai":
+                                parts.append(item["choices"][0]["delta"].get("content") or "")
+                            else:
+                                parts.append((item[1].get("delta") or {}).get("text") or "")
+                        except (KeyError, IndexError, TypeError, AttributeError):
+                            pass
+                    yield item
+                done = True
+            finally:
+                if done:                              # not when the client left: that answer is not a finished turn
+                    try:
+                        svc.memory.record(raw_messages, "".join(parts))
+                    except Exception as e:           # logging must never fail a request
+                        print(f"[strata] memory: could not log the turn ({type(e).__name__}: {e})", flush=True)
+
         def _capture(self, items, api):
             """Retain bounded input/output for the monitor without changing the API response (the items as they
             are when the monitor is off)."""
@@ -7282,6 +7334,8 @@ def make_handler(svc: Service):
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             self._no_local_images(messages)
+            raw_messages = messages                                  # as the client sent them (the memory logs these, not the notes it added)
+            messages = svc.memory_for(messages, req, warm)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
@@ -7322,6 +7376,7 @@ def make_handler(svc: Service):
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
+            chunks = self._memorize(chunks, "openai", raw_messages, req, warm)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -7537,6 +7592,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
+            raw_messages = messages
+            messages = svc.memory_for(messages, req, warm)
             callable_tools, _deferred = anthropic_tools(req)   # #4663: the deferred tools are callable, though unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = callable_tools = None
@@ -7558,6 +7615,7 @@ def make_handler(svc: Service):
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force)
             events = self._capture(events, "anthropic")
+            events = self._memorize(events, "anthropic", raw_messages, req, warm)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
@@ -8476,6 +8534,17 @@ def main() -> int:
     # "prompt_cache_path": the prompt cache on disk (serve/prompt_cache.py): a long prompt that had to be read is saved by itself, and
     # restored by itself before a request that continues it, also after a restart.  An entry carries a fingerprint of the engine
     # file, its arguments and the model, so a rebuilt engine or another setting never restores an old one.
+    if cfg.get("memory_path"):
+        # "memory_path": a folder for the conversation memory (serve/memory.py): the finished turns are kept as text, and a new conversation gets the few most relevant
+        # earlier passages in its first message ("memory_notes" 3, "memory_max_chars" 1800, "memory_min_cover" 0.35, "memory_log_answers" false, "memory_max_mb" 5: the log's size, about 14 MB of RAM per MB); "strata_memory": false in a request turns it off
+        try:
+            svc.memory = MemoryHook(MemoryStore(slot_save_dir(cfg["memory_path"], cfg.get("cwd")), max_file_bytes=int(float(cfg.get("memory_max_mb") or 5) * 1_000_000)), k=int(cfg.get("memory_notes") or 3),
+                                    max_chars=int(cfg.get("memory_max_chars") or 1800), min_cover=float(cfg.get("memory_min_cover") or 0.35),
+                                    log_answers=cfg.get("memory_log_answers") is True)
+            st = svc.memory.store.stats()
+            print(f"[strata] memory on: {st['turns']} turns of {st['conversations']} conversations in {cfg['memory_path']}", flush=True)
+        except (OSError, ValueError) as e:
+            print(f"[strata] memory not started: {e}", flush=True)
     if cfg.get("prompt_cache_path"):
         try:
             fp = prompt_cache_fingerprint(cfg)

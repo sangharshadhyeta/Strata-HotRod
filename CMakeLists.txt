@@ -503,6 +503,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/latent.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
+                          src/ngram/ple_patch.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
@@ -1480,6 +1481,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+
+  # The PLE patch (the memory side of Delta N-gram): the D1 operator, its file and its hook in PleTable. CPU and a temp file only.
+  add_executable(ple_patch_test src/ngram/ple_patch_test.cpp)
+  target_include_directories(ple_patch_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_patch_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_patch_selftest COMMAND ple_patch_test --selftest)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

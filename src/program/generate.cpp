@@ -51,6 +51,7 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/ngram/ple_patch.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -691,6 +692,10 @@ struct Options {
     // against the base model's geometry at startup; the run-time apply is not built, so the option refuses after validation
     // (docs/LORA-design.md).  Empty: nothing changes.
     std::vector<std::string> loras;
+    // --ple-patch PATH: a patch over the n-gram (PLE) table, "STRPLEP1" file (ngram/ple_patch.hpp): the model reads T = T0 + patch.
+    // Written by a writer that is not part of this engine; this only reads and applies it. Needs the PLE table (--ple-gguf).
+    std::string ple_patch;
+    bool ple_patch_watch = false;      // --ple-patch-watch: reload the patch file before a request whenever its modification time changed
     float lora_scale = 1.0f;           // --lora-scale F: a global multiplier on every adapter's scale (alpha / r, times its own)
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
@@ -1046,6 +1051,10 @@ struct Options {
     /// it there instead of the MTP's drafts, where the MTP's own first guess agrees and the draft policy expects it to
     /// pay (strata/spec/draft_policy.hpp).  On by default; 0 = MTP only.
     int suffix_draft = 3;
+    // --suffix-history PATH: the text of earlier requests, kept on disk between runs, as a second place the suffix drafter looks when the
+    // current request has no match (spec/suffix_drafter.hpp). --suffix-history-tokens N: how many tokens it keeps (about 64 bytes of RAM each; default 500,000 = 32 MiB).
+    std::string suffix_history;
+    long long suffix_history_tokens = 500000;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -3415,6 +3424,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--lora") o.loras.push_back(next("--lora"));
+        else if (a == "--ple-patch") o.ple_patch = next("--ple-patch");
+        else if (a == "--ple-patch-watch") o.ple_patch_watch = true;
         else if (a == "--lora-scale") o.lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3622,6 +3633,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
+        else if (a == "--suffix-history") o.suffix_history = next("--suffix-history");
+        else if (a == "--suffix-history-tokens") o.suffix_history_tokens = std::max<long long>(4096, std::atoll(next("--suffix-history-tokens")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
@@ -5401,10 +5414,16 @@ int main(int argc, char** argv) {
     // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
+    std::unique_ptr<strata::ngram::PlePatch> ple_patch;   // declared before the table: the table is destroyed first
+    std::filesystem::file_time_type ple_patch_mtime{};     // --ple-patch-watch: the patch file's modification time when it was last loaded
     strata::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host;   // sized after open: 16 * table width floats (the gather's output)
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    if (!o.ple_patch.empty() && o.ple_gguf.empty()) {
+        std::fprintf(stderr, "strata generate: --ple-patch needs the n-gram table (--ple-gguf); this run reads none\n");
+        return 1;
+    }
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -5436,6 +5455,22 @@ int main(int argc, char** argv) {
             return 1;
         }
         ple_emb_host.assign((size_t) 16 * ple_table.dim(), 0.0f);
+        if (!o.ple_patch.empty()) {
+            std::string perr;
+            ple_patch = strata::ngram::PlePatch::open(o.ple_patch, ple_table.dim(), ple_table.rows(), perr);
+            if (!ple_patch || !ple_table.set_patch(ple_patch.get(), perr)) {
+                std::fprintf(stderr, "strata generate: --ple-patch %s refused: %s\n", o.ple_patch.c_str(), perr.c_str());
+                return 1;
+            }
+            if (o.ple_patch_watch) { std::error_code mec; ple_patch_mtime = std::filesystem::last_write_time(o.ple_patch, mec); }
+            // the patch changes what every cached state means: its digest joins the adapters' in the session fingerprint and the
+            // learned identity (and only when a patch is loaded, so a run without one has the keys it always had)
+            const std::string pd = ple_patch->digest();
+            if (!pd.empty()) lora_digest += (lora_digest.empty() ? "" : "+") + std::string("ple:") + pd;
+            std::fprintf(stderr, "strata generate: --ple-patch %s: %zu rows written over a %llu-row table of %u-value rows, %u blocks, digest %s\n",
+                         o.ple_patch.c_str(), ple_patch->size(), (unsigned long long) ple_table.rows(), (unsigned) ple_table.dim(),
+                         (unsigned) ple_patch->clock(), pd.empty() ? "(empty: no effect)" : pd.c_str());
+        }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
         if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
@@ -14289,6 +14324,46 @@ int main(int argc, char** argv) {
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        // --suffix-history: the text of earlier requests as a second place `sfx` looks (only when its own history has no match, so what a
+        // request drafts from itself is unchanged). A request is absorbed when the next one starts and at QUIT; saved every 2 minutes it changed.
+        std::unique_ptr<strata::spec::SuffixDrafter> sfx_base;
+        std::vector<int32_t> sfx_last_seq;
+        bool sfx_force_rewrite = false;   // the file is to be written whole (it was damaged, old, or the history dropped its oldest half)
+        if (!o.suffix_history.empty() && o.suffix_draft > 0) {
+            sfx_base = std::make_unique<strata::spec::SuffixDrafter>(std::max(1, o.suffix_draft), 64, (size_t) o.suffix_history_tokens);
+            std::string herr;
+            std::error_code hec;
+            if (std::filesystem::exists(o.suffix_history, hec)) {
+                if (sfx_base->load_history(o.suffix_history, (uint32_t) g.n_vocab, herr)) {
+                    std::fprintf(stderr, "strata serve: suffix history: %zu tokens read from %s%s%s\n", sfx_base->size(), o.suffix_history.c_str(),
+                                 herr.empty() ? "" : " - ", herr.c_str());
+                    sfx_force_rewrite = sfx_base->needs_rewrite();   // a bad tail, a first-version file or a file larger than the capacity: written anew with the first request
+                }
+                else
+                    std::fprintf(stderr, "strata serve: suffix history ignored: %s (a new file is written at the next save)\n", herr.c_str());
+            } else {
+                std::fprintf(stderr, "strata serve: suffix history: %s does not exist yet (written as requests finish)\n", o.suffix_history.c_str());
+            }
+            sfx.set_base(sfx_base.get());
+        }
+        // A request that ended joins the persistent history and is written at once, while the engine is idle: only its new tokens are appended
+        // to the file (a whole rewrite only when the history dropped its oldest half or the file was not clean), so a crash loses at most the
+        // request in flight and nothing waits on a timer.
+        auto sfx_absorb_last = [&]() {
+            if (!sfx_base) return;
+            const std::vector<int32_t>& h = sfx.history();
+            if (h.empty()) return;
+            const size_t comp0 = sfx_base->compactions();
+            const size_t added = sfx_base->absorb(h, sfx_last_seq);
+            sfx_last_seq = h;
+            if (added == 0 && !sfx_force_rewrite) return;
+            std::string herr;
+            const bool whole = sfx_force_rewrite || sfx_base->compactions() != comp0;
+            const bool ok = whole ? sfx_base->save_history(o.suffix_history, (uint32_t) g.n_vocab, herr)
+                                  : sfx_base->append_history(o.suffix_history, (uint32_t) g.n_vocab, added, herr);
+            sfx_force_rewrite = !ok;
+            if (!ok) std::fprintf(stderr, "strata serve: suffix history not written: %s\n", herr.c_str());
+        };
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2's two opt-in depth switches (both off by default: the window is then the request's --spec-min-p gate, as before).
@@ -15461,6 +15536,29 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
+            if (o.ple_patch_watch && ple_patch) {   // a patch file written while serving takes effect at the next request
+                std::error_code mec;
+                const auto mt = std::filesystem::last_write_time(o.ple_patch, mec);
+                if (!mec && mt != ple_patch_mtime) {
+                    std::string perr;
+                    if (ple_patch->load(o.ple_patch, perr)) {
+                        ple_patch_mtime = mt;
+                        std::fprintf(stderr, "strata generate: --ple-patch %s reloaded: %zu rows, digest %s (saved prompt states made before this still carry the old patch)\n",
+                                     o.ple_patch.c_str(), ple_patch->size(), ple_patch->digest().empty() ? "(empty)" : ple_patch->digest().c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --ple-patch %s reload refused: %s (the patch stays as it was; retried at the next request)\n", o.ple_patch.c_str(), perr.c_str());
+                    }
+                }
+            }
+            if (line.rfind("PLEPATCH ", 0) == 0) {   // a measurement driver: the patch's content replaced from a file, between requests
+                std::string perr;
+                if (!ple_patch) std::printf("ERR PLEPATCH needs the engine to be started with --ple-patch\n");
+                else if (ple_patch->load(line.substr(9), perr)) std::printf("OK %s\n", ple_patch->digest().c_str());
+                else std::printf("ERR %s\n", perr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (sfx_base && line == "QUIT") sfx_absorb_last();   // normally a no-op: the last request was written when it ended
             if (line == "QUIT") break;
             // the RAM tier's restore (started after the last request, below) runs while the server waits for a line: it is
             // stopped and joined here, before this request reads the tier, the guard below or the drive
@@ -18622,6 +18720,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
+                sfx_absorb_last();   // --suffix-history: the request before this one joins the persistent history first
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
             }
@@ -20865,6 +20964,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: WARNING: KV streaming overflowed in this request: more blocks were selected than VRAM slots, "
                                          "so some selected context was left out of attention (more resident cells: --kv-resident)\n");
             }
+            sfx_absorb_last();   // --suffix-history: this request is over; its text joins the persistent history now, while the engine is idle
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
