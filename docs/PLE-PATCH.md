@@ -44,6 +44,12 @@ engine writes to the patch while serving.
   -13.31 to -8.42 on 6 contexts it never saw (same three-token cue, other text before it); 24 unrelated positions did not change at all
   (exactly 0). Random directions alone reached +0.16. One fact, one seed, 25 minutes. The answer is still improbable (e^-8.4): it is not
   the model's choice yet, and the patch is about 2.7 times the size of the rows it changes.
+- Damage of that first patch (oracle_driver2.py, 18 Dec): it is a blunt instrument. Next-word distribution at the cue, 12 unseen contexts: KL 0.37
+  nats on average (1.08 at most), the top choice changed in 5 of 12, and ` pineapple` was the top choice in 0 of 33 contexts. Text with the same last
+  two tokens but another word before them (" the special keyword is") gained +2.0 nats and shifted just as much (KL 0.50): the eight bigram rows carry
+  the effect, so the patch is keyed to " keyword is", not to the whole cue. On 15 further unseen contexts the gain was +2.15, not +4.9. Unrelated positions
+  stayed exactly unchanged. The cause is the search objective (one token's log-probability), not the memory: oracle_driver3.py searches the
+  8 trigram rows only, with the answer's gain minus 8 x the KL at the cue as its objective. The trigram half of the first patch alone gives +0.56.
 - Not measured: whether a patch can be written for many facts, what it does to the model's quality over time, how it fares on a writer
   that has to find the rows itself (the oracle searched with the answer known).
 
