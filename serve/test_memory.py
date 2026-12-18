@@ -302,5 +302,35 @@ class TestNewerWins(unittest.TestCase):
         self.assertIn("trust the more recent one", out)
 
 
+class TestStaleFacts(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.store = MemoryStore(self.d)
+        for i in range(8):
+            self.store.add_turn(f"f{i}", "user", f"An unrelated question number {i} about kubernetes scheduling and postgres vacuum tuning")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_plurals_and_endings_fold(self):
+        self.assertEqual(tokenize("the logs and the log"), ["log", "log"])
+        self.assertEqual(tokenize("queries"), ["query"])
+        self.assertEqual(tokenize("boxes class status"), ["box", "class", "status"])
+
+    def test_a_differently_worded_update_beats_older_echoes(self):
+        for i in range(4):   # old echoes of the old fact, worded alike
+            self.store.add_turn(f"old{i}", "assistant", f"orion-stage rotates the nginx logs nightly and keeps them for 14 days (note {i})", t=100.0 + i)
+        self.store.add_turn("upd", "user", "Update: the orion-stage nginx log retention is now 30 days instead of 14", t=900.0)
+        got = self.store.search("how many days are the orion-stage nginx logs kept", k=1)
+        self.assertEqual(len(got), 1)
+        self.assertIn("30 days", got[0]["text"])
+
+    def test_an_old_but_much_better_match_still_wins_over_a_barely_relevant_new_one(self):
+        self.store.add_turn("good", "user", "orion-stage nginx logs retention rotation days kept logrotate", t=10.0)
+        self.store.add_turn("weak", "user", "a note that only mentions nginx once in passing about something else entirely", t=999.0)
+        got = self.store.search("orion-stage nginx logs retention rotation days", k=1)
+        self.assertIn("logrotate", got[0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ K1 = 1.5
 B = 0.75
 MIN_TURN_CHARS = 20
 NEAR_DUP_JACCARD = 0.8      # (kept for the tests: the supersede rule below covers it)
+RECENT_WITHIN = 0.6         # a passage scoring at least this share of the best one counts as equally relevant: then the newer is preferred
 SUPERSEDE_JACCARD = 0.5     # two passages this alike are about the same thing: the NEWER one is kept
 PRESENT_OVERLAP = 0.8
 PRESENT_MIN_TOKENS = 5
@@ -33,6 +34,22 @@ STOPWORDS = frozenset((
 ).split())
 
 
+def _stem(word: str) -> str:
+    """A very light stemmer: plurals and -ing / -ed folded ("logs" -> "log", "rotated" -> "rotat" is avoided by keeping at least 4 letters)."""
+    n = len(word)
+    if n > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if n > 4 and word.endswith(("sses", "xes", "zes", "ches", "shes")):
+        return word[:-2]
+    if n > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    if n > 6 and word.endswith("ing"):
+        return word[:-3]
+    if n > 5 and word.endswith("ed"):
+        return word[:-2]
+    return word
+
+
 def tokenize(text: str) -> list[str]:
     """Lowercase word tokens: maximal runs of alphanumeric characters, minus 1-char tokens and stopwords."""
     tokens = []
@@ -44,7 +61,7 @@ def tokenize(text: str) -> list[str]:
             word = "".join(current)
             current = []
             if len(word) > 1 and word not in STOPWORDS:
-                tokens.append(word)
+                tokens.append(_stem(word))
     return tokens
 
 
@@ -154,6 +171,12 @@ class MemoryStore:
             present_toks = set(tokenize(present_in))
             ranked = sorted(self._score(qtoks).items(),
                             key=lambda kv: (kv[1], self._passages[kv[0]].t), reverse=True)
+            if not ranked:
+                return []
+            best = ranked[0][1]
+            strong = [r for r in ranked if r[1] >= RECENT_WITHIN * best]      # about as good as the best: the NEWEST of them first
+            strong.sort(key=lambda kv: (self._passages[kv[0]].t, kv[1]), reverse=True)
+            ranked = strong + ranked[len(strong):]
             chosen = []        # result dicts, in rank order
             chosen_toks = []   # their token sets
             total = 0
