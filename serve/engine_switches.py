@@ -187,6 +187,13 @@ ROWS = [
     ("--spec", "Drafted words per step", "number", 0.0, "How many words the drafter guesses ahead; 0 turns drafting off.",
      num(0, True)),
     ("--spec-min-p", "Drafter confidence", "number", 0.0, "Guesses below this probability are not offered.", num()),
+    ("--facts-bias", "Facts bias", "number", 0.0,
+     "The conversation memory's facts (About > Conversation memory): where the text so far reproduces the start of a fact, this is added to the logit of "
+     "the token the fact continues with, so the model finishes the stored sentence with the stored value. 0 = off (the facts then only draft: the model "
+     "verifies every draft and output is unchanged). Tested at 12 with a match of 6 tokens. Applies at the next Reload.", num()),
+    ("--facts-bias-min", "Facts bias: tokens to match", "number", 4.0,
+     "How many tokens of a fact the text must already reproduce before the bias applies (3 or more). A longer match is surer and fires less often.",
+     num(3, True)),
     ("--suffix-draft", "Repeat drafting", "number", 3.0, "Guess from text already seen; the match length, 0 turns it off.",
      num(0, True)),
     ("--mtp-hnorm", "Drafter input", "words", "pooled", "What the drafter is fed.", words("stream")),

@@ -3965,6 +3965,7 @@ class Service:
         self.facts_path = None                           # the engine's facts file (serve/facts_file.py), set when the memory is on and "memory_facts" is not false
         self.facts_version = -1
         self.facts_min_convs = 2                         # a fact must have come up in this many conversations (notes added by hand always count)
+        self.facts_on = True                             # About > Conversation memory: off writes an empty facts file (nothing is drafted or biased)
         self.memory_tool_model = True                    # the memory search is a tool of the web chat's model (the toggle; "memory_tool_model")
         self.memory_tool_assistants = False              # tools/strata_mcp.py's strata_memory_search may read the notes ("memory_tool_assistants")
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
@@ -4996,7 +4997,7 @@ class Service:
             v = self.memory.store.version
             if not force and v == self.facts_version:
                 return
-            cands = self.memory.store.patch_candidates(min_convs=self.facts_min_convs, limit=200, always="manual")
+            cands = self.memory.store.patch_candidates(min_convs=self.facts_min_convs, limit=200, always="manual") if self.facts_on else []
             facts = [self.tok.encode(c["text"]) for c in cands]
             self.facts_version = v
             from serve import facts_file
@@ -5011,20 +5012,31 @@ class Service:
         if self.memory is None:
             raise LookupError('the conversation memory is off (set "memory_path" in the config)')
         req = req or {}
-        for k in ("model", "assistants"):
+        for k in ("model", "assistants", "facts"):
             if k in req and not isinstance(req[k], bool):
                 raise ValueError(f"{k}: true or false")
+        n = req.get("facts_min_convs")
+        if "facts_min_convs" in req and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 20):
+            raise ValueError("facts_min_convs: a whole number from 1 to 20")
         if "model" in req:
             self.memory_tool_model = req["model"]
         if "assistants" in req:
             self.memory_tool_assistants = req["assistants"]
+        if "facts" in req:
+            self.facts_on = req["facts"]
+        if "facts_min_convs" in req:
+            self.facts_min_convs = n
+        if "facts" in req or "facts_min_convs" in req:
+            self.facts_sync(force=True)                  # the engine reads the new file before its next request
         if req:
             try:
                 with open(os.path.join(os.path.dirname(self.memory.store.path), "tools.json"), "w", encoding="utf-8") as f:
-                    json.dump({"model": self.memory_tool_model, "assistants": self.memory_tool_assistants}, f)
+                    json.dump({"model": self.memory_tool_model, "assistants": self.memory_tool_assistants, "facts": self.facts_on,
+                               "facts_min_convs": self.facts_min_convs}, f)
             except OSError as e:
                 print(f"[strata] memory: the tool toggles could not be saved ({e})", flush=True)
-        return {"object": "memory.tools", "model": self.memory_tool_model, "assistants": self.memory_tool_assistants}
+        return {"object": "memory.tools", "model": self.memory_tool_model, "assistants": self.memory_tool_assistants, "facts": self.facts_on,
+                "facts_min_convs": self.facts_min_convs, "facts_enabled": self.facts_path is not None}
 
     def memory_for(self, messages, req, warm=False):
         """The conversation memory (serve/memory_hook.py): the messages with the notes block in the first user message, or the same list.  Off
@@ -8773,7 +8785,9 @@ def main() -> int:
             pass
         if cfg.get("memory_facts") is not False:         # the engine's facts file, rewritten now so it matches the tokenizer that is loaded
             svc.facts_path = os.path.join(os.path.dirname(svc.memory.store.path), "facts.bin")
-            svc.facts_min_convs = int(cfg.get("memory_facts_min_convs") or 2)
+            svc.facts_min_convs = tj["facts_min_convs"] if isinstance(tj.get("facts_min_convs"), int) and 1 <= tj["facts_min_convs"] <= 20 \
+                else int(cfg.get("memory_facts_min_convs") or 2)
+            svc.facts_on = tj["facts"] if isinstance(tj.get("facts"), bool) else True
             svc.facts_sync(force=True)
         svc.memory_tool_model = tj.get("model") if isinstance(tj.get("model"), bool) else cfg.get("memory_tool_model") is not False
         svc.memory_tool_assistants = tj.get("assistants") if isinstance(tj.get("assistants"), bool) else cfg.get("memory_tool_assistants") is True
