@@ -1053,6 +1053,9 @@ struct Options {
     // current request has no match (spec/suffix_drafter.hpp). --suffix-history-tokens N: how many tokens it keeps (about 64 bytes of RAM each; default 500,000 = 32 MiB).
     std::string suffix_history;
     long long suffix_history_tokens = 500000;
+    std::string facts;                 // --facts: the conversation memory's facts as tokens ("STRFACT1", written by the server); reloaded when the file changes
+    double facts_bias = 0.0;           // --facts-bias W: add W to the logit of the token a fact continues with (0: off); drafting from the facts needs no weight
+    int facts_bias_min = 4;            // --facts-bias-min N: only where the text so far reproduces at least N tokens of a fact
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -3633,6 +3636,9 @@ int main(int argc, char** argv) {
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--suffix-history") o.suffix_history = next("--suffix-history");
         else if (a == "--suffix-history-tokens") o.suffix_history_tokens = std::max<long long>(4096, std::atoll(next("--suffix-history-tokens")));
+        else if (a == "--facts") o.facts = next("--facts");
+        else if (a == "--facts-bias") o.facts_bias = std::max(0.0, std::atof(next("--facts-bias")));
+        else if (a == "--facts-bias-min") o.facts_bias_min = std::max(3, std::atoi(next("--facts-bias-min")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
@@ -14302,6 +14308,31 @@ int main(int argc, char** argv) {
             }
             sfx.set_base(sfx_base.get());
         }
+        // --facts: the memory's facts as a third place `sfx` looks (after its own text and the history), and the source of the optional bias.  The
+        // server rewrites the file when a note changes; it is read again between requests when its modification time is new.
+        std::unique_ptr<strata::spec::SuffixDrafter> facts_idx;
+        int32_t facts_sep = -1;
+        std::filesystem::file_time_type facts_mtime{};
+        auto facts_refresh = [&]() {
+            if (o.facts.empty() || o.suffix_draft <= 0) return;
+            std::error_code fec;
+            const auto mt = std::filesystem::last_write_time(o.facts, fec);
+            if (fec || (facts_idx && mt == facts_mtime)) return;
+            if (!facts_idx) {
+                facts_idx = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) 1 << 17);
+            }
+            std::string ferr;
+            if (facts_idx->load_token_file(o.facts, (uint32_t) g.n_vocab, facts_sep, ferr)) {
+                facts_mtime = mt;
+                sfx.set_facts(facts_idx.get(), facts_sep);
+                std::fprintf(stderr, "strata serve: facts: %zu tokens read from %s (bias %.3g from %d tokens)\n", facts_idx->size(), o.facts.c_str(),
+                             o.facts_bias, o.facts_bias_min);
+            } else {
+                facts_mtime = mt;                  // not tried again until the file changes
+                std::fprintf(stderr, "strata serve: facts ignored: %s\n", ferr.c_str());
+            }
+        };
+        facts_refresh();
         // A request that ended joins the persistent history and is written at once, while the engine is idle: only its new tokens are appended
         // to the file (a whole rewrite only when the history dropped its oldest half or the file was not clean), so a crash loses at most the
         // request in flight and nothing waits on a timer.
@@ -18552,6 +18583,7 @@ int main(int argc, char** argv) {
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx_absorb_last();   // --suffix-history: the request before this one joins the persistent history first
+                facts_refresh();     // --facts: a changed file is read now, between requests
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
             }
@@ -18567,7 +18599,7 @@ int main(int argc, char** argv) {
             if (use_df2) df2.reset();
 #endif
             strata::core::Verifier::route_budget_begin(n);   // STRATA_ROUTE_BUDGET_DYN: this request's first decode window runs at b_lo (n: the prompt tokens, the size class)
-            int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
+            int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0, fb_windows = 0, fb_rows = 0;
             // #4677 (upstream Strata, ported by hand): a window commits only the accepted rows this request can still emit (max_new) and ends at
             // the first EOS, so the conversation the session parks is exactly what the client got and the next continuation reuses it instead of
             // falling back to an older checkpoint.  On by default; STRATA_SERVE_STOP_BOUND=0 turns it off.  It changes no emitted token.
@@ -19587,6 +19619,26 @@ int main(int argc, char** argv) {
                         if (g_bk[(size_t) r] != strata::core::gate::kNone)
                             pass_c = pass_c == pass_c ? std::min(pass_c, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
                     ver.set_pass_confidence(pass_c);
+                }
+                {   // --facts-bias: row i continues the request's text + the window's first i drafts; where that reproduces >= N tokens of a fact, the fact's next token gets W
+                    int32_t fb_tok[strata::kernels::kVerifyMaxT];
+                    float fb_val[strata::kernels::kVerifyMaxT];
+                    bool fb_any = false;
+                    if (facts_idx && o.facts_bias > 0.0 && !first_window && !rb_fresh) {
+                        const int n_rows = std::min(T, (int) strata::kernels::kVerifyMaxT);
+                        for (int i = 0; i < n_rows; ++i) {
+                            int32_t tk = -1;
+                            const bool hit = i <= 32 && sfx.fact_next(window.data() + 1, i, o.facts_bias_min, tk);
+                            fb_tok[i] = hit ? tk : -1;
+                            fb_val[i] = hit ? (float) o.facts_bias : 0.0f;
+                            fb_any = fb_any || hit;
+                        }
+                    }
+                    ver.set_pos_bias(fb_tok, fb_val, fb_any ? std::min(T, (int) strata::kernels::kVerifyMaxT) : 0);
+                    if (fb_any) {
+                        ++fb_windows;
+                        for (int i = 0; i < std::min(T, (int) strata::kernels::kVerifyMaxT); ++i) fb_rows += fb_tok[i] >= 0;
+                    }
                 }
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -20779,6 +20831,8 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+            if (fb_windows > 0)
+                std::fprintf(stderr, "strata serve: facts bias: %lld windows, %lld rows boosted\n", (long long) fb_windows, (long long) fb_rows);
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);

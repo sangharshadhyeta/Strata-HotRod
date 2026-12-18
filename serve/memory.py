@@ -141,6 +141,7 @@ class MemoryStore:
         self.max_turn_chars = max_turn_chars
         self.passage_chars = passage_chars
         self._lock = threading.Lock()
+        self.version = 0     # counts index changes: anything that adds, edits or removes a note raises it (the facts file is rewritten when it moved)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
         if os.path.exists(self.path):
@@ -229,11 +230,12 @@ class MemoryStore:
             return {"total": len(recs), "notes": [{"id": note_id(r["conv"], r["role"], r["t"]), "conv": r["conv"], "role": r["role"],
                                                    "t": r["t"], "text": r["text"]} for r in page]}
 
-    def patch_candidates(self, min_convs: int = 2, limit: int = 20) -> list[dict]:
+    def patch_candidates(self, min_convs: int = 2, limit: int = 20, always: str | None = None) -> list[dict]:
         """The notes worth writing into the n-gram patch (docs/PLE-PATCH.md), chosen by what the memory already knows: a fact that came up in at least
         `min_convs` different conversations (so it is not a one-off) and is not superseded (of the notes about the same thing, the newest stands, so a
         corrected fact is written once, in its corrected form).  Notes are grouped by the same word-overlap rule the search uses (SUPERSEDE_JACCARD).
-        Most-repeated first, then newest.  -> [{"id", "text", "convs", "notes", "t"}].  Nothing is written anywhere: this only chooses."""
+        Most-repeated first, then newest.  `always`: notes of this conversation name (the ones added by hand) are listed whatever their count.
+        -> [{"id", "text", "convs", "notes", "t"}].  Nothing is written anywhere: this only chooses."""
         with self._lock:
             groups: list[dict] = []
             for rec in sorted(self._records, key=lambda r: r["t"]):
@@ -242,13 +244,14 @@ class MemoryStore:
                     continue
                 g = next((g for g in groups if len(toks & g["toks"]) / len(toks | g["toks"]) >= SUPERSEDE_JACCARD), None)
                 if g is None:
-                    g = {"toks": toks, "convs": set(), "notes": 0}
+                    g = {"toks": toks, "convs": set(), "notes": 0, "always": False}
                     groups.append(g)
                 g.update(rec=rec, toks=toks)                     # the newest note of the group stands
                 g["convs"].add(rec["conv"])
                 g["notes"] += 1
+                g["always"] = g["always"] or (always is not None and rec["conv"] == always)
             out = [{"id": note_id(g["rec"]["conv"], g["rec"]["role"], g["rec"]["t"]), "text": g["rec"]["text"], "convs": len(g["convs"]),
-                    "notes": g["notes"], "t": g["rec"]["t"]} for g in groups if len(g["convs"]) >= max(1, min_convs)]
+                    "notes": g["notes"], "t": g["rec"]["t"]} for g in groups if g["always"] or len(g["convs"]) >= max(1, min_convs)]
             out.sort(key=lambda c: (c["convs"], c["t"]), reverse=True)
             return out[:max(limit, 0)]
 
@@ -355,6 +358,7 @@ class MemoryStore:
         self._build_index()
 
     def _build_index(self) -> None:
+        self.version += 1    # even when no note is left: the facts file must then be emptied
         self._passages = []
         self._postings = {}  # token -> indices of passages containing it
         self._total_len = 0
@@ -362,6 +366,7 @@ class MemoryStore:
             self._index_turn(rec)
 
     def _index_turn(self, rec: dict) -> None:
+        self.version += 1
         for part in split_passages(rec["text"], self.passage_chars):
             p = _Passage(part, rec["conv"], rec["role"], rec["t"])
             idx = len(self._passages)

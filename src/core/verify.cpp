@@ -2509,6 +2509,8 @@ Verifier::~Verifier() {
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (pos_bias_tok_d_) cudaFree(pos_bias_tok_d_);
+    if (pos_bias_val_d_) cudaFree(pos_bias_val_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (pf_cs_) cudaStreamDestroy(pf_cs_);
@@ -2545,6 +2547,25 @@ Verifier::~Verifier() {
     h_stopp_ = nullptr;
     m_stopid_ = nullptr;
     m_stopp_ = nullptr;
+}
+
+void Verifier::set_pos_bias(const int32_t* tok, const float* val, int n) {
+    constexpr int KT = strata::kernels::kVerifyMaxT;
+    if (next_) next_->set_pos_bias(tok, val, n);
+    if (n <= 0 || tok == nullptr || val == nullptr) { pos_bias_on_ = false; return; }
+    if (n > KT) n = KT;
+    if (!pos_bias_tok_d_ && (cudaMalloc((void**) &pos_bias_tok_d_, KT * sizeof(int32_t)) != cudaSuccess ||
+                             cudaMalloc((void**) &pos_bias_val_d_, KT * sizeof(float)) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        if (pos_bias_tok_d_) { cudaFree(pos_bias_tok_d_); pos_bias_tok_d_ = nullptr; }
+        pos_bias_on_ = false;                                // no memory for it: the window runs without the bias
+        return;
+    }
+    int32_t t[KT];
+    float v[KT];
+    for (int i = 0; i < KT; ++i) { t[i] = i < n ? tok[i] : -1; v[i] = i < n ? val[i] : 0.0f; }
+    pos_bias_on_ = cudaMemcpy(pos_bias_tok_d_, t, sizeof t, cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(pos_bias_val_d_, v, sizeof v, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -8168,8 +8189,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || pos_bias_on_)) {
         SamplerParams sp = sampling_;
+        if (pos_bias_on_) { sp.pos_bias_tok = pos_bias_tok_d_; sp.pos_bias_val = pos_bias_val_d_; }
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
@@ -11072,8 +11094,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || pos_bias_on_)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
+        if (pos_bias_on_) { sp.pos_bias_tok = pos_bias_tok_d_; sp.pos_bias_val = pos_bias_val_d_; }
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {

@@ -89,7 +89,11 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
-    if (best_len < min_match_) return base_ != nullptr ? propose_from_base(key, cur, max_k, out) : 0;
+    if (best_len < min_match_) {
+        const int kb = base_ != nullptr ? propose_from_base(key, cur, max_k, out) : 0;
+        if (kb > 0 || facts_ == nullptr) return kb;
+        return propose_from(facts_, key, cur, max_k, out, true);   // last: the memory's facts
+    }
     last_match_ = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
@@ -97,22 +101,77 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     return k;
 }
 
-int SuffixDrafter::propose_from_base(uint64_t key, size_t cur, int max_k, int32_t* out) {
-    const Slot* s = base_->find_slot_ro(key);
+int SuffixDrafter::propose_from(const SuffixDrafter* src, uint64_t key, size_t cur, int max_k, int32_t* out, bool stop_at_sep) {
+    const Slot* s = src->find_slot_ro(key);
     if (s == nullptr) return 0;
     size_t best_end = 0;
     int best_len = 0;
     for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];                             // an end position in the base's history
+        const size_t p = s->pos[w];                             // an end position in the other drafter's history
         int len = 0;
-        while (len < max_match_ && len <= (int) p && (size_t) len <= cur && base_->hist_[p - len] == hist_[cur - len]) ++len;
+        while (len < max_match_ && len <= (int) p && (size_t) len <= cur && src->hist_[p - len] == hist_[cur - len]) ++len;
         if (len > best_len) { best_len = len; best_end = p; }
     }
     if (best_len < min_match_) return 0;
-    last_match_ = best_len;
     int k = 0;
-    for (size_t q = best_end + 1; q < base_->hist_.size() && k < max_k; ++q) out[k++] = base_->hist_[q];   // the base's own text only
+    for (size_t q = best_end + 1; q < src->hist_.size() && k < max_k; ++q) {   // the other drafter's own text only
+        if (stop_at_sep && src->hist_[q] == facts_sep_) break;                   // a fact ends where the next one starts
+        out[k++] = src->hist_[q];
+    }
+    if (k > 0) last_match_ = best_len;
     return k;
+}
+
+bool SuffixDrafter::fact_next(const int32_t* extra, int n_extra, int min_len, int32_t& tok, int* len_out) {
+    if (facts_ == nullptr || n_extra < 0 || n_extra > 32 || min_len < 3) return false;
+    const size_t n0 = hist_.size();
+    hist_.insert(hist_.end(), extra, extra + n_extra);     // only part of the suffix being matched, as in propose_after
+    bool found = false;
+    const size_t n = hist_.size();
+    if (n >= 4) {
+        const size_t cur = n - 1;
+        if (const Slot* s = facts_->find_slot_ro(key_at(cur))) {
+            size_t best_end = 0;
+            int best_len = 0;
+            for (int w = 0; w < s->n; ++w) {
+                const size_t p = s->pos[w];
+                int len = 0;
+                while (len < max_match_ && len <= (int) p && (size_t) len <= cur && facts_->hist_[p - len] == hist_[cur - len]) ++len;
+                if (len > best_len) { best_len = len; best_end = p; }
+            }
+            if (best_len >= min_len && best_end + 1 < facts_->hist_.size() && facts_->hist_[best_end + 1] != facts_sep_) {
+                tok = facts_->hist_[best_end + 1];
+                if (len_out) *len_out = best_len;
+                found = true;
+            }
+        }
+    }
+    hist_.resize(n0);
+    return found;
+}
+
+bool SuffixDrafter::load_token_file(const std::string& path, uint32_t vocab_tag, int32_t& sep, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) { err = "cannot open " + path; return false; }
+    std::vector<unsigned char> data;
+    unsigned char buf[65536];
+    for (size_t r; (r = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + r);
+    std::fclose(f);
+    if (data.size() < 32 || std::memcmp(data.data(), "STRFACT1", 8) != 0) { err = path + " is not a facts file"; return false; }
+    uint32_t tag, sp; uint64_t n;
+    std::memcpy(&tag, &data[8], 4); std::memcpy(&sp, &data[12], 4); std::memcpy(&n, &data[16], 8);
+    if (tag != 0 && tag != vocab_tag) { err = path + " is for another vocabulary"; return false; }   // 0: the server's own tokenizer, rewritten at its start
+    if (n > (uint64_t) capacity_tokens_ || 24 + 4 * n + 8 != data.size()) { err = path + " is truncated or larger than the facts index"; return false; }
+    uint64_t h = 1469598103934665603ull;                    // FNV-1a over the header after the magic and the ids
+    for (size_t i = 8; i < 24 + 4 * n; ++i) { h ^= data[i]; h *= 1099511628211ull; }
+    uint64_t want; std::memcpy(&want, &data[24 + 4 * n], 8);
+    if (h != want) { err = path + " is damaged (checksum)"; return false; }
+    std::vector<int32_t> toks((size_t) n);
+    if (n) std::memcpy(toks.data(), &data[24], 4 * (size_t) n);
+    reset();
+    sep = (int32_t) sp;
+    append(toks.data(), toks.size());
+    return true;
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
