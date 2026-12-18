@@ -92,6 +92,15 @@ class MemoryNotes(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"{op} {body}"):
                 self.call(op, body)
 
+    def test_candidates_through_the_endpoint(self):
+        self.store.add_turn("c2", "user", "Our staging server orion-stage keeps nginx logs for 14 days")
+        r = self.call("candidates", {})
+        self.assertEqual(r["object"], "memory.candidates")
+        self.assertEqual(len(r["candidates"]), 1)
+        self.assertEqual(r["candidates"][0]["convs"], 2)
+        with self.assertRaises(ValueError):
+            self.call("candidates", {"min_convs": 0})
+
     def test_off_without_a_memory(self):
         self.svc.memory = None
         with self.assertRaises(LookupError):

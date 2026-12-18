@@ -65,3 +65,7 @@ The same endpoint family reads and changes the stored notes. All are `POST` with
 | `/v1/memory/delete` | `{"id"}` | removes a note |
 
 Changing routes (add, edit, delete) accept only JSON from your own page or a harness without a foreign `Origin`, like the other settings routes, and follow the API key. The template harness only gives the model `search_memory`: it cannot change notes unless you add a tool for it, which is better left to the user, since a note is text a model once read.
+
+## Choosing what to write into the n-gram patch
+
+`POST /v1/memory/candidates {"min_convs"?: 2, "limit"?: 20}` (or `python -m serve.memory DIR candidates [MIN_CONVS]`) lists the notes worth putting into the n-gram patch ([PLE-PATCH.md](PLE-PATCH.md)): a fact that came up in at least `min_convs` different conversations, so it is not a one-off, and that is not superseded: of the notes about the same thing the newest stands, so a corrected fact (14 days, then 30) is listed once, as 30. Most-repeated first. It only chooses; it writes nothing and removes nothing. The writer that would turn a candidate into patch rows does not exist yet (the cheap writers we tried leaked or found nothing), so this is the selector that goes in front of it.
