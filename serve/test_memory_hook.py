@@ -21,7 +21,7 @@ class Hook(unittest.TestCase):
         self.store.add_turn("old", "assistant", "Use logrotate with a nightly cron entry for the nginx log directory on the staging server.")
         for i, topic in enumerate(("kubernetes pod scheduling", "postgres vacuum tuning", "python packaging wheels", "terraform state locking", "redis eviction policies")):
             self.store.add_turn(f"filler{i}", "user", f"Some unrelated earlier question about {topic} and how it behaves in production")
-        self.hook = MemoryHook(self.store, k=3, min_score=0.5)
+        self.hook = MemoryHook(self.store, k=3, min_cover=0.2, log_answers=True)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -86,10 +86,28 @@ class Hook(unittest.TestCase):
         self.assertFalse(self.hook.record([{"role": "system", "content": "x"}], "an answer long enough to count"))
 
     def test_the_frozen_blocks_are_bounded(self):
-        h = MemoryHook(self.store, max_convs=3, min_score=0.5)
+        h = MemoryHook(self.store, max_convs=3, min_cover=0.2)
         for i in range(6):
             h.augment([{"role": "user", "content": f"conversation number {i} about nginx logs rotation on staging"}])
         self.assertLessEqual(len(h._blocks), 3)
+
+
+class Defaults(unittest.TestCase):
+    def test_answers_are_not_logged_by_default_and_notes_are_found_in_a_small_memory(self):
+        d = tempfile.mkdtemp()
+        try:
+            store = MemoryStore(d)
+            hook = MemoryHook(store)                                       # the defaults
+            self.assertTrue(hook.record([{"role": "user", "content": "Please remember that our staging server orion-stage keeps nginx logs for 14 days"}],
+                                        "I do not have any information about orion-stage, sorry about that"))
+            self.assertEqual(store.stats()["turns"], 1)                    # only the user's turn
+            out, info = hook.augment([{"role": "user", "content": "How long does orion-stage keep its nginx logs?"}])
+            self.assertIsNotNone(info)                                     # found by coverage although the memory holds one note
+            self.assertIn("14 days", out[0]["content"])
+            out2, info2 = hook.augment([{"role": "user", "content": "What is the capital of Australia and its population?"}])
+            self.assertIsNone(info2)                                       # nothing like a perfect match: no notes
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

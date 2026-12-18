@@ -161,15 +161,19 @@ class MemoryStore:
         return True
 
     def search(self, query: str, k: int = 4, exclude_conv: str | None = None, max_chars: int = 2400,
-               min_score: float = 0.0, present_in: str = "") -> list[dict]:
-        """Best BM25 passages for query, skipping exclude_conv, near-duplicates and text already in present_in."""
+               min_score: float = 0.0, present_in: str = "", min_cover: float = 0.0) -> list[dict]:
+        """Best BM25 passages for query, skipping exclude_conv, near-duplicates and text already in present_in.  `min_cover`: the share of the query's
+        distinct words (after stopwords and stemming) a passage must contain; unlike min_score it does not depend on how many passages the memory holds."""
         qtoks = set(tokenize(query))
         with self._lock:
             if not qtoks or not self._passages:
                 return []
             norm_present = _normalize(present_in)
             present_toks = set(tokenize(present_in))
-            ranked = sorted(self._score(qtoks).items(),
+            scores = self._score(qtoks)
+            # coverage: the share of the question's distinct words a passage contains.  BM25's absolute scores grow and shrink with the size of the memory
+            # (every word is "common" in a memory of one note), so a floor on the score does not work; a floor on the coverage does, at any size.
+            ranked = sorted(((i, v) for i, v in scores.items() if len(self._passages[i].toks & qtoks) >= min_cover * len(qtoks)),
                             key=lambda kv: (kv[1], self._passages[kv[0]].t), reverse=True)
             if not ranked:
                 return []
