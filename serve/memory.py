@@ -92,6 +92,32 @@ def _normalize(text: str) -> str:
     return " ".join(text.lower().split())
 
 
+MAX_TAGS = 8
+MAX_TAG_CHARS = 64
+
+
+def normalize_tags(value) -> tuple:
+    """The tags a harness sent, as a sorted tuple of unique strings.  None or "" -> ().  A string is a comma-separated list.  ValueError for
+    a bad value (more than MAX_TAGS tags, a tag over MAX_TAG_CHARS characters or with a control character, a non-string)."""
+    if value is None or value == "":
+        return ()
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)) or not all(isinstance(x, str) for x in items):
+        raise ValueError("tags: a string (comma separated) or a list of strings")
+    out = sorted({x.strip() for x in items if x.strip()})
+    if len(out) > MAX_TAGS:
+        raise ValueError(f"tags: at most {MAX_TAGS}")
+    if any(len(x) > MAX_TAG_CHARS or any(ord(c) < 32 for c in x) for x in out):
+        raise ValueError(f"tags: each at most {MAX_TAG_CHARS} characters, no control characters")
+    return tuple(out)
+
+
+def _visible(tags, scope) -> bool:
+    """Whether a note with `tags` is seen by a request whose tags are `scope`: an untagged note is seen by everyone; a tagged one by a request that
+    has one of its tags.  scope None: no filter (the page, the command line)."""
+    return scope is None or not tags or bool(set(tags) & set(scope))
+
+
 def _parse_record(line: str) -> dict | None:
     """Return the log record on this line, or None when the line is corrupt or malformed."""
     try:
@@ -110,9 +136,10 @@ def note_id(conv: str, role: str, t: float) -> str:
 
 
 class _Passage:
-    __slots__ = ("text", "conv", "role", "t", "tf", "length", "toks")
+    __slots__ = ("text", "conv", "role", "t", "tf", "length", "toks", "tags")
 
-    def __init__(self, text: str, conv: str, role: str, t: float):
+    def __init__(self, text: str, conv: str, role: str, t: float, tags: tuple = ()):
+        self.tags = tags
         self.text = text
         self.conv = conv
         self.role = role
@@ -149,7 +176,7 @@ class MemoryStore:
         self._records = self._load()
         self._build_index()
 
-    def add_turn(self, conv: str, role: str, text: str, t: float | None = None) -> bool:
+    def add_turn(self, conv: str, role: str, text: str, t: float | None = None, tags=()) -> bool:
         """Store one turn. Returns False (and stores nothing) for short, empty or badly-typed input."""
         if not isinstance(conv, str) or role not in ROLES or not isinstance(text, str):
             return False
@@ -158,6 +185,9 @@ class MemoryStore:
             return False
         rec = {"t": float(time.time() if t is None else t), "conv": conv,
                "role": role, "text": body[:self.max_turn_chars]}
+        tags = normalize_tags(tags)
+        if tags:
+            rec["tags"] = list(tags)
         with self._lock:
             self._append(rec)
             self._records.append(rec)
@@ -168,7 +198,7 @@ class MemoryStore:
         return True
 
     def search(self, query: str, k: int = 4, exclude_conv: str | None = None, max_chars: int = 2400,
-               min_score: float = 0.0, present_in: str = "", min_cover: float = 0.0) -> list[dict]:
+               min_score: float = 0.0, present_in: str = "", min_cover: float = 0.0, scope=None) -> list[dict]:
         """Best BM25 passages for query, skipping exclude_conv, near-duplicates and text already in present_in.  `min_cover`: the share of the query's
         distinct words (after stopwords and stemming) a passage must contain; unlike min_score it does not depend on how many passages the memory holds."""
         qtoks = set(tokenize(query))
@@ -197,6 +227,8 @@ class MemoryStore:
                 p = self._passages[idx]
                 if exclude_conv is not None and p.conv == exclude_conv:
                     continue
+                if not _visible(p.tags, scope):
+                    continue
                 if _repeats_present(p, norm_present, present_toks):
                     continue
                 # a passage about the same thing as one already chosen: the newer of the two stays (a fact that changed since: 14 days -> 30 days)
@@ -204,7 +236,7 @@ class MemoryStore:
                 if same is not None:
                     if p.t > chosen[same]["t"]:
                         total -= len(chosen[same]["text"])
-                        chosen[same] = {"text": p.text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t)}
+                        chosen[same] = {"text": p.text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t), "tags": list(p.tags)}
                         chosen_toks[same] = p.toks
                         total += len(p.text)
                     continue
@@ -215,22 +247,23 @@ class MemoryStore:
                     if chosen:
                         break
                     text = text[:max(max_chars - 3, 0)] + "..."  # the first passage is cut rather than dropped
-                chosen.append({"text": text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t)})
+                chosen.append({"text": text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t), "tags": list(p.tags)})
                 chosen_toks.append(p.toks)
                 total += len(text)
             return chosen
 
-    def list_notes(self, offset: int = 0, limit: int = 50, query: str = "") -> dict:
+    def list_notes(self, offset: int = 0, limit: int = 50, query: str = "", scope=None) -> dict:
         """The stored notes (whole turns), newest first: {"total", "notes": [{"id", "conv", "role", "t", "text"}]}.  `query`: only notes that contain
         all its words (after stemming); the order stays newest first."""
         qtoks = set(tokenize(query))
         with self._lock:
-            recs = sorted((r for r in self._records if not qtoks or qtoks <= set(tokenize(r["text"]))), key=lambda r: r["t"], reverse=True)
+            recs = sorted((r for r in self._records if _visible(r.get("tags"), scope) and (not qtoks or qtoks <= set(tokenize(r["text"])))),
+                          key=lambda r: r["t"], reverse=True)
             page = recs[max(offset, 0):max(offset, 0) + max(limit, 0)]
             return {"total": len(recs), "notes": [{"id": note_id(r["conv"], r["role"], r["t"]), "conv": r["conv"], "role": r["role"],
-                                                   "t": r["t"], "text": r["text"]} for r in page]}
+                                                   "t": r["t"], "text": r["text"], "tags": list(r.get("tags") or [])} for r in page]}
 
-    def patch_candidates(self, min_convs: int = 2, limit: int = 20, always: str | None = None) -> list[dict]:
+    def patch_candidates(self, min_convs: int = 2, limit: int = 20, always: str | None = None, scope=None) -> list[dict]:
         """The notes worth writing into the n-gram patch (docs/PLE-PATCH.md), chosen by what the memory already knows: a fact that came up in at least
         `min_convs` different conversations (so it is not a one-off) and is not superseded (of the notes about the same thing, the newest stands, so a
         corrected fact is written once, in its corrected form).  Notes are grouped by the same word-overlap rule the search uses (SUPERSEDE_JACCARD).
@@ -239,6 +272,8 @@ class MemoryStore:
         with self._lock:
             groups: list[dict] = []
             for rec in sorted(self._records, key=lambda r: r["t"]):
+                if not _visible(rec.get("tags"), scope):
+                    continue
                 toks = frozenset(tokenize(rec["text"]))
                 if not toks:
                     continue
@@ -255,12 +290,12 @@ class MemoryStore:
             out.sort(key=lambda c: (c["convs"], c["t"]), reverse=True)
             return out[:max(limit, 0)]
 
-    def add_note(self, text: str, role: str = "user", conv: str = "manual") -> str | None:
+    def add_note(self, text: str, role: str = "user", conv: str = "manual", tags=()) -> str | None:
         """Add a note by hand (a fact to keep): its id, or None for text that is too short / badly typed."""
         t = time.time()
-        return note_id(conv, role, t) if self.add_turn(conv, role, text, t=t) else None
+        return note_id(conv, role, t) if self.add_turn(conv, role, text, t=t, tags=tags) else None
 
-    def edit_note(self, nid: str, text: str, touch: bool = False) -> dict | None:
+    def edit_note(self, nid: str, text: str, touch: bool = False, tags=None) -> dict | None:
         """Replace a note's text (a stale fact corrected).  `touch`: also give it the time of now, so it counts as the newest.  -> the note, or None
         (no such id, or the text is too short / badly typed).  The note keeps its conversation; its id changes only with `touch`."""
         if not isinstance(text, str) or len(text.strip()) < MIN_TURN_CHARS:
@@ -271,9 +306,16 @@ class MemoryStore:
                     rec["text"] = text.strip()[:self.max_turn_chars]
                     if touch:
                         rec["t"] = time.time()
+                    if tags is not None:                      # None keeps the tags; a list (even empty) replaces them
+                        nt = normalize_tags(tags)
+                        if nt:
+                            rec["tags"] = list(nt)
+                        else:
+                            rec.pop("tags", None)
                     self._write_all()
                     self._build_index()
-                    return {"id": note_id(rec["conv"], rec["role"], rec["t"]), "conv": rec["conv"], "role": rec["role"], "t": rec["t"], "text": rec["text"]}
+                    return {"id": note_id(rec["conv"], rec["role"], rec["t"]), "conv": rec["conv"], "role": rec["role"], "t": rec["t"], "text": rec["text"],
+                            "tags": list(rec.get("tags") or [])}
         return None
 
     def delete_note(self, nid: str) -> bool:
@@ -368,7 +410,8 @@ class MemoryStore:
     def _index_turn(self, rec: dict) -> None:
         self.version += 1
         for part in split_passages(rec["text"], self.passage_chars):
-            p = _Passage(part, rec["conv"], rec["role"], rec["t"])
+            tg = rec.get("tags")
+            p = _Passage(part, rec["conv"], rec["role"], rec["t"], tuple(tg) if isinstance(tg, list) and all(isinstance(x, str) for x in tg) else ())
             idx = len(self._passages)
             self._passages.append(p)
             self._total_len += p.length

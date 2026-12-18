@@ -45,37 +45,42 @@ def post(url: str, key: str, path: str, body: dict, timeout: float = 600) -> dic
         raise SystemExit(f"{path}: HTTP {e.code}: {e.read().decode('utf8', 'replace')[:300]}")
 
 
-def search_memory(url: str, key: str, query: str, k: int = 3) -> dict:
-    return post(url, key, "/v1/memory/search", {"query": query, "k": k})
+def search_memory(url: str, key: str, query: str, k: int = 3, tags: list | None = None) -> dict:
+    body = {"query": query, "k": k}
+    if tags:
+        body["tags"] = tags
+    return post(url, key, "/v1/memory/search", body)
 
 
-def run_tool(url: str, key: str, call: dict) -> str:
+def run_tool(url: str, key: str, call: dict, tags: list | None = None) -> str:
     """One tool call from the model -> the text for its `tool` message."""
     fn = call.get("function", {})
     try:
         args = json.loads(fn.get("arguments") or "{}")
         if fn.get("name") != "search_memory" or not isinstance(args.get("query"), str):
             return json.dumps({"error": "unknown tool or missing query"})
-        r = search_memory(url, key, args["query"], int(args.get("k", 3)))
+        r = search_memory(url, key, args["query"], int(args.get("k", 3)), tags)
     except (ValueError, SystemExit) as e:
         return json.dumps({"error": str(e)[:200]})
     return json.dumps({"notice": r["notice"], "notes": [{"date": n["date"], "age": n["age"], "text": n["text"]} for n in r["notes"]]
                        or "nothing found"})
 
 
-def ask(url: str, key: str, question: str, model: str = "", auto: bool = True, max_rounds: int = 4, verbose: bool = True) -> str:
+def ask(url: str, key: str, question: str, model: str = "", auto: bool = True, max_rounds: int = 4, verbose: bool = True, tags: list | None = None) -> str:
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}]
     for round_ in range(max_rounds):
         body = {"model": model, "messages": messages, "tools": [TOOL], "temperature": 0, "max_tokens": 1500, "stream": False}
         if not auto:
             body["strata_memory"] = False           # no automatic notes: only the tool can reach the memory
+        if tags:
+            body["strata_tags"] = tags              # this harness's project / user / client: the memory keeps and finds notes under it
         msg = post(url, key, "/v1/chat/completions", body)["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
         if not calls:
             return msg.get("content") or ""
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
         for c in calls:
-            out = run_tool(url, key, c)
+            out = run_tool(url, key, c, tags)
             if verbose:
                 print(f"[tool] round {round_ + 1}: {c['function']['name']}({c['function'].get('arguments')}) -> {out[:160]}", file=sys.stderr)
             messages.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
@@ -106,10 +111,11 @@ def selftest() -> int:
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}"
-    answer = ask(url, "k", "How long are logs kept?", auto=False, verbose=False)
+    answer = ask(url, "k", "How long are logs kept?", auto=False, verbose=False, tags=["alpha"])
     srv.shutdown()
     ok = (answer == "30 days" and [p for p, _ in seen] == ["/v1/chat/completions", "/v1/memory/search", "/v1/chat/completions"]
-          and seen[0][1]["strata_memory"] is False and seen[0][1]["tools"][0]["function"]["name"] == "search_memory")
+          and seen[0][1]["strata_memory"] is False and seen[0][1]["tools"][0]["function"]["name"] == "search_memory"
+          and seen[0][1]["strata_tags"] == ["alpha"] and seen[1][1]["tags"] == ["alpha"])
     print("selftest:", "OK" if ok else f"FAILED {answer!r} {[p for p, _ in seen]}")
     return 0 if ok else 1
 
@@ -123,17 +129,18 @@ def main() -> int:
     ap.add_argument("--search", help="call the endpoint with this query and print the notes (no model)")
     ap.add_argument("--no-auto", action="store_true", help='send "strata_memory": false: the tool is the only way to the notes')
     ap.add_argument("--max-rounds", type=int, default=4)
+    ap.add_argument("--tags", default="", help="comma separated tags (a project, a client): notes are kept and found under them; untagged notes are seen by every tag")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
     if a.search:
-        for n in search_memory(a.url, a.key, a.search)["notes"]:
+        for n in search_memory(a.url, a.key, a.search, tags=[t.strip() for t in a.tags.split(",") if t.strip()])["notes"]:
             print(f"{n['date']}  ({n['age']}, {n['role']})  {n['text']}")
         return 0
     if not a.question:
         ap.error("give a question, --search QUERY or --selftest")
-    print(ask(a.url, a.key, a.question, a.model, auto=not a.no_auto, max_rounds=a.max_rounds))
+    print(ask(a.url, a.key, a.question, a.model, auto=not a.no_auto, max_rounds=a.max_rounds, tags=[t.strip() for t in a.tags.split(",") if t.strip()]))
     return 0
 
 

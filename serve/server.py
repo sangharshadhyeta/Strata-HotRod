@@ -56,10 +56,10 @@ from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 try:   # serve/memory.py + memory_hook.py: the conversation memory (config "memory_path"), same two ways of importing
-    from .memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label
+    from .memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label, normalize_tags
     from .memory_hook import MemoryHook
 except ImportError:
-    from memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label
+    from memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label, normalize_tags
     from memory_hook import MemoryHook
 try:   # serve/prompt_cache.py: the prompt cache on disk (config "prompt_cache_path"); imported as the serve package, or run as a script
     from .prompt_cache import PromptCache
@@ -3947,6 +3947,7 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.request_tags = threading.local()            # the tags the harness sent with the request this thread is serving (strata_tags / X-Strata-Tags)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -4925,6 +4926,12 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    def memory_scope(self, req: dict):
+        """(scope, tags) of a memory call: `"tags"` in the body, else the tags the request came with (header X-Strata-Tags); `"all_tags": true`: no filter
+        (scope None: the page and tools that look at every note).  A note without tags is seen by everyone; a tagged one by a call with one of its tags."""
+        tags = normalize_tags(req["tags"]) if "tags" in req else tuple(getattr(self.request_tags, "tags", ()))
+        return (None if req.get("all_tags") is True else tags), tags
+
     def memory_search(self, req: dict) -> dict:
         """POST /v1/memory/search {"query", "k"?, "min_cover"?}: the best notes of the conversation memory for a query, as data (a harness or a tool
         of the model calls it).  Read-only; nothing is logged.  Raises LookupError when the memory is off, ValueError for a bad body."""
@@ -4939,11 +4946,12 @@ class Service:
         cover = req.get("min_cover", self.memory.min_cover)
         if isinstance(cover, bool) or not isinstance(cover, (int, float)) or not 0 <= cover <= 1:
             raise ValueError("min_cover: a number from 0 to 1")
-        found = self.memory.store.search(q[:self.memory.query_chars], k=k, max_chars=self.memory.max_chars, min_cover=float(cover))
+        scope, _ = self.memory_scope(req)
+        found = self.memory.store.search(q[:self.memory.query_chars], k=k, max_chars=self.memory.max_chars, min_cover=float(cover), scope=scope)
         today = datetime.date.today()
         return {"object": "memory.search", "notice": MEMORY_HEADER,
                 "notes": [{"id": n["id"], "role": n["role"], "text": n["text"], "time": n["t"], "age": memory_age_label(n["t"], today),
-                           "date": datetime.datetime.fromtimestamp(n["t"]).strftime("%Y-%m-%d %H:%M")}
+                           "date": datetime.datetime.fromtimestamp(n["t"]).strftime("%Y-%m-%d %H:%M"), "tags": n["tags"]}
                           for n in sorted(found, key=lambda n: n["t"])]}
 
     def memory_notes(self, path: str, req: dict) -> dict:
@@ -4952,18 +4960,19 @@ class Service:
         if self.memory is None:
             raise LookupError('the conversation memory is off (set "memory_path" in the config)')
         store, op = self.memory.store, path.rsplit("/", 1)[-1]
+        scope, tags = self.memory_scope(req)
         if op == "notes":
             off, lim, q = req.get("offset", 0), req.get("limit", 50), req.get("query", "")
             if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (off, lim)) or lim > 200 or not isinstance(q, str):
                 raise ValueError("offset, limit: whole numbers (limit up to 200); query: a string")
-            return {"object": "memory.notes", **store.list_notes(off, lim, q)}
+            return {"object": "memory.notes", **store.list_notes(off, lim, q, scope=scope)}
         if op == "candidates":
             n, lim = req.get("min_convs", 2), req.get("limit", 20)
             if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (n, lim)) or lim > 200:
                 raise ValueError("min_convs, limit: whole numbers from 1 (limit up to 200)")
-            return {"object": "memory.candidates", "candidates": store.patch_candidates(n, lim)}
+            return {"object": "memory.candidates", "candidates": store.patch_candidates(n, lim, scope=scope)}
         if op == "add":
-            nid = store.add_note(req.get("text") if isinstance(req.get("text"), str) else "")
+            nid = store.add_note(req.get("text") if isinstance(req.get("text"), str) else "", tags=tags)
             if nid is None:
                 raise ValueError("text: at least 20 characters")
             self.facts_sync()
@@ -4974,7 +4983,7 @@ class Service:
                 raise ValueError("send the note's id and the new text")
             if len(req["text"].strip()) < 20:
                 raise ValueError("text: at least 20 characters")
-            note = store.edit_note(nid, req["text"], touch=req.get("touch") is True)
+            note = store.edit_note(nid, req["text"], touch=req.get("touch") is True, tags=normalize_tags(req["tags"]) if "tags" in req else None)
             if note is None:
                 raise LookupError("no such note")
             self.facts_sync()
@@ -4997,7 +5006,8 @@ class Service:
             v = self.memory.store.version
             if not force and v == self.facts_version:
                 return
-            cands = self.memory.store.patch_candidates(min_convs=self.facts_min_convs, limit=200, always="manual") if self.facts_on else []
+            # only the untagged notes: one facts file serves every request, so a tagged (project) note is never a fact the bias could pull into another project
+            cands = self.memory.store.patch_candidates(min_convs=self.facts_min_convs, limit=200, always="manual", scope=()) if self.facts_on else []
             facts = [self.tok.encode(c["text"]) for c in cands]
             self.facts_version = v
             from serve import facts_file
@@ -5045,7 +5055,7 @@ class Service:
         if self.memory is None or warm or req.get("strata_memory") is False:
             return messages
         try:
-            out, info = self.memory.augment(messages)
+            out, info = self.memory.augment(messages, normalize_tags(req.get("strata_tags")))
         except Exception as e:                       # the memory must never fail a request
             print(f"[strata] memory: retrieval failed ({type(e).__name__}: {e}); the request goes without notes", flush=True)
             return messages
@@ -6977,6 +6987,9 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 req.pop("_strata_warm", None)                # only Service.warm sets it: a client's body cannot make a warm
+                if req.get("strata_tags") is None and self.headers.get("X-Strata-Tags"):
+                    req["strata_tags"] = self.headers.get("X-Strata-Tags")      # the harness's tags (the memory's scope): a header or a body field
+                svc.request_tags.tags = normalize_tags(req.get("strata_tags"))   # ValueError: a 400 like any bad body
                 req.pop("_strata_harm", None)                # likewise the harm pass marker (STRATA_HARM_IDLE)
                 req.pop("_strata_harm_from", None)           # and its reply boundary
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -7412,9 +7425,9 @@ def make_handler(svc: Service):
             """Log the finished turn for the conversation memory (the user's last message and the answer, from the messages as the client sent them)."""
             if svc.memory is None or warm or req.get("strata_memory") is False:
                 return items
-            return self._memorized(items, api, raw_messages)
+            return self._memorized(items, api, raw_messages, normalize_tags(req.get("strata_tags")))
 
-        def _memorized(self, items, api, raw_messages):
+        def _memorized(self, items, api, raw_messages, tags=()):
             parts, done = [], False
             try:
                 for item in items:
@@ -7431,7 +7444,7 @@ def make_handler(svc: Service):
             finally:
                 if done:                              # not when the client left: that answer is not a finished turn
                     try:
-                        svc.memory.record(raw_messages, "".join(parts))
+                        svc.memory.record(raw_messages, "".join(parts), tags=tags)
                         svc.facts_sync()
                     except Exception as e:           # logging must never fail a request
                         print(f"[strata] memory: could not log the turn ({type(e).__name__}: {e})", flush=True)

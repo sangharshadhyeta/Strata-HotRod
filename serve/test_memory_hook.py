@@ -134,5 +134,34 @@ class Defaults(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
 
+class Tagged(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.store = MemoryStore(self.dir)
+        self.hook = MemoryHook(self.store, min_cover=0.2)
+        self.hook.record([{"role": "user", "content": "Project alpha database runs on port 5433 behind the proxy"}], "ok", tags=("alpha",))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def ask(self, tags):
+        out, info = self.hook.augment([{"role": "user", "content": "Which port does the project database run on behind the proxy?"}], tags)
+        return out, info
+
+    def test_the_turn_is_logged_with_the_request_tags_and_only_that_tag_sees_it(self):
+        self.assertEqual(self.store.list_notes(scope=None)["notes"][0]["tags"], ["alpha"])
+        out, info = self.ask(("alpha",))
+        self.assertIsNotNone(info)
+        self.assertIn("5433", out[0]["content"])
+        for other in ((), ("beta",)):
+            out, info = self.ask(other)
+            self.assertIsNone(info)                                  # another project, or no tag: the note is not seen
+            self.assertNotIn("5433", out[0]["content"])
+
+    def test_the_same_words_under_another_tag_are_another_conversation(self):
+        self.assertNotEqual(MemoryHook.conv_key([{"role": "user", "content": "hello there"}], ("a",)),
+                            MemoryHook.conv_key([{"role": "user", "content": "hello there"}], ("b",)))
+
+
 if __name__ == "__main__":
     unittest.main()

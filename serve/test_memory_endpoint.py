@@ -248,5 +248,55 @@ class FactsSync(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir, "facts.bin")))
 
 
+class MemoryTagsThroughTheServer(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        self.svc = Service(EndsInsideThinkingEngine(tok), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.store = MemoryStore(self.dir)
+        self.svc.memory = MemoryHook(self.store, min_cover=0.2)
+        self.svc.facts_path = os.path.join(self.dir, "facts.bin")
+        self.svc.facts_min_convs = 1
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_add_search_and_list_by_tag(self):
+        self.svc.memory_notes("/v1/memory/add", {"text": "Project alpha database runs on port 5433 behind the proxy", "tags": ["alpha"]})
+        self.svc.memory_notes("/v1/memory/add", {"text": "Beta cache listens on port 6543 inside the private cluster network", "tags": "beta"})
+        q = {"query": "database cache port proxy cluster"}
+        self.assertEqual([n["text"].split()[1] for n in self.svc.memory_search({**q, "tags": ["alpha"]})["notes"]], ["alpha"])
+        self.assertEqual([n["text"].split()[0] for n in self.svc.memory_search({**q, "tags": ["beta"]})["notes"]], ["Beta"])
+        self.assertEqual(self.svc.memory_search({**q, "tags": ["alpha"]})["notes"][0]["tags"], ["alpha"])
+        self.assertEqual(self.svc.memory_search(q)["notes"], [])                                  # no tag: only untagged notes
+        self.assertEqual(len(self.svc.memory_search({**q, "all_tags": True})["notes"]), 2)       # the page's view
+        self.assertEqual(self.svc.memory_notes("/v1/memory/notes", {"tags": ["beta"]})["total"], 1)
+        self.assertEqual(self.svc.memory_notes("/v1/memory/notes", {"all_tags": True})["total"], 2)
+
+    def test_the_tags_of_the_request_are_the_default(self):
+        self.svc.memory_notes("/v1/memory/add", {"text": "Project alpha database runs on port 5433 behind the proxy", "tags": ["alpha"]})
+        self.svc.request_tags.tags = ("alpha",)                    # what the server sets from strata_tags / X-Strata-Tags
+        try:
+            self.assertEqual(len(self.svc.memory_search({"query": "database port proxy"})["notes"]), 1)
+            added = self.svc.memory_notes("/v1/memory/add", {"text": "Project alpha cron runs every night at two in the morning"})
+            self.assertEqual(self.store.list_notes(scope=None)["notes"][0]["tags"], ["alpha"])
+        finally:
+            self.svc.request_tags.tags = ()
+        self.assertEqual(self.svc.memory_search({"query": "database port proxy"})["notes"], [])
+
+    def test_a_bad_tag_is_a_value_error(self):
+        with self.assertRaises(ValueError):
+            self.svc.memory_search({"query": "x y z", "tags": [1]})
+
+    def test_the_turns_of_a_tagged_request_are_logged_with_the_tag_and_never_become_facts(self):
+        self.svc.memory.record([{"role": "user", "content": "Project alpha database runs on port 5433 behind the proxy"}], "ok", tags=("alpha",))
+        self.svc.memory.record([{"role": "user", "content": "Project alpha database runs on port 5433 behind the proxy now"}], "ok", tags=("alpha",))
+        self.svc.facts_sync(force=True)
+        from serve import facts_file
+        self.assertEqual(facts_file.read(self.svc.facts_path, 248320)[0], [])                    # a project's notes are not in the shared facts file
+        self.svc.memory_notes("/v1/memory/add", {"text": "The shared style rule is four spaces and no tabs anywhere"})
+        self.assertEqual(len(facts_file.read(self.svc.facts_path, 248320)[0]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,8 +49,9 @@ class MemoryHook:
         self._lock = threading.Lock()
 
     @staticmethod
-    def conv_key(messages) -> str | None:
-        """A conversation's key: a hash of its system message and its first user message (the same on every turn, since clients resend the history)."""
+    def conv_key(messages, tags=()) -> str | None:
+        """A conversation's key: a hash of its system message, its first user message and the request's tags (the same on every turn, since clients
+        resend the history; the same words under another tag are another conversation)."""
         system = ""
         for m in messages:
             if m.get("role") == "system":
@@ -60,16 +61,18 @@ class MemoryHook:
             if m.get("role") == "user":
                 text = text_of(m.get("content")).strip()
                 if text:
-                    return hashlib.sha1((system + "\x00" + text[:2000]).encode("utf-8", "replace")).hexdigest()[:20]
+                    return hashlib.sha1((system + "\x00" + text[:2000] + "\x00" + ",".join(tags)).encode("utf-8", "replace")).hexdigest()[:20]
                 return None
         return None
 
-    def augment(self, messages: list) -> tuple[list, dict | None]:
+    def augment(self, messages: list, tags=()) -> tuple[list, dict | None]:
         """-> (the messages to use, {"key", "notes", "chars", "fresh"} or None when there is nothing to say).  The caller's list and its dicts are not
         changed.  Until a conversation finds notes it asks again at every turn (a conversation that opens with "hi" must not be shut out for good); once
         notes are found the block is attached to the user message of that turn and stays attached to the SAME message on every later turn: the prompt
-        before that message is unchanged, so the prompt cache keeps it, and the block's bytes are the same each time."""
-        key = self.conv_key(messages)
+        before that message is unchanged, so the prompt cache keeps it, and the block's bytes are the same each time.  `tags`: the request's tags; it
+        sees the notes with one of them and the untagged ones, and no others."""
+        tags = tuple(tags)
+        key = self.conv_key(messages, tags)
         if key is None:
             return messages, None
         now = time.time()
@@ -88,7 +91,7 @@ class MemoryHook:
             query = text_of(messages[last_user].get("content")).strip()[:self.query_chars] if last_user is not None else ""
             present = "\n".join(text_of(m.get("content")) for m in messages)
             passages = self.store.search(query, k=self.k, exclude_conv=key, max_chars=self.max_chars,
-                                         min_cover=self.min_cover, present_in=present)
+                                         min_cover=self.min_cover, present_in=present, scope=tags)
             if not passages or last_user is None:
                 return messages, None                  # nothing yet: ask again next turn
             held = (format_context(passages), len(passages), last_user, now)
@@ -109,9 +112,10 @@ class MemoryHook:
         out[idx] = m2
         return out, {"key": key, "notes": notes, "chars": len(block), "fresh": fresh, "message": idx}
 
-    def record(self, messages: list, answer: str) -> bool:
-        """Log the turn that just ended: the last user message and the answer, under the conversation's key."""
-        key = self.conv_key(messages)
+    def record(self, messages: list, answer: str, tags=()) -> bool:
+        """Log the turn that just ended: the last user message and the answer, under the conversation's key, with the request's tags."""
+        tags = tuple(tags)
+        key = self.conv_key(messages, tags)
         if key is None:
             return False
         last = ""
@@ -119,12 +123,12 @@ class MemoryHook:
             if m.get("role") == "user":
                 last = text_of(m.get("content")).strip()
                 break
-        ok_user = self.store.add_turn(key, "user", last)
+        ok_user = self.store.add_turn(key, "user", last, tags=tags)
         with self._lock:
             held = self._blocks.get(key)
         # an answer written WITH notes in front of it mostly repeats them: logging it would copy an old fact into a newer note and keep it alive
         # after the user has corrected it.  Such a conversation logs what the user said only.
         ok_asst = False
         if self.log_answers and not (held is not None and held[1] > 0):
-            ok_asst = self.store.add_turn(key, "assistant", answer)
+            ok_asst = self.store.add_turn(key, "assistant", answer, tags=tags)
         return ok_user or ok_asst

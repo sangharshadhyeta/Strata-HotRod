@@ -92,3 +92,16 @@ About > Conversation memory has the switch (off writes an empty file at once and
 With the stronger setting 8 of 8 exact-answer prompts were right with a fact stored and the bias never fired on them. A paraphrased question does not find the fact: the bias only completes a sentence that starts with the fact's own words, which is what an n-gram memory does. For finding a fact from a question, use the notes in the prompt (BM25) or the search tools above. The default is off (0): turn it on in Engine switches, and the tested values are 12 and 6.
 
 Limits: a fact that is quoted with a different continuation than the user wants (an edited sentence) is pulled toward the stored one while the match lasts; edit or delete the note and the file follows at once. The per-position bias is applied by the generic sampler: windows with it do not use the greedy cluster shortcut. Speed was not compared with and without it (84-87 tok/s on long answers with a fact stored).
+
+## Tags: keeping projects apart
+
+The harness decides the tags. A request carries them in `"strata_tags"` (a list, or a comma separated string) or the header `X-Strata-Tags`; the body wins. At most 8 tags of 64 characters each, no control characters (otherwise a 400).
+
+* A note logged from a tagged request keeps those tags.
+* **A request sees the notes that have one of its tags, and the untagged notes. It does not see notes with other tags.** A request with no tags sees only the untagged notes, so a harness that never tags behaves as before and never sees a tagged project's notes. The rule applies to the notes put in the prompt, to the search and list endpoints, to `search_memory` and `list_memory` (they use the tags of the request the model is answering), and to the index.
+* The same opening words under another tag are another conversation, so a frozen note block is never reused across tags.
+* `/v1/memory/add` and `/v1/memory/edit` take `"tags"` (edit: omitted keeps them, `[]` clears them); search, notes and candidates take `"tags"` to look under other tags than the request's, and `"all_tags": true` to look at every note (the page's memory box does).
+* **Facts** (the engine's n-gram index) come only from the untagged notes. One facts file serves every request, so a project's note is never a fact the bias could pull into another project.
+* Not scoped: the token history (it is only used for drafts the model verifies) and the notes already in the log are untagged until you retag them with `/v1/memory/edit`.
+
+`tools/memory/harness_template.py --tags alpha,client-x` shows a harness sending them.

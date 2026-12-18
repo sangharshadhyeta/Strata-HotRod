@@ -35,7 +35,7 @@ class TestSearch(MemoryTestCase):
         self.store.add_turn("c", "assistant", "Budget notes: the budget was cut by ten percent in March.")
         res = self.store.search("budget review")
         self.assertEqual(res[0]["conv"], "a")
-        self.assertEqual(set(res[0]), {"text", "conv", "role", "t", "score", "id"})
+        self.assertEqual(set(res[0]), {"text", "conv", "role", "t", "score", "id", "tags"})
         self.assertGreater(res[0]["score"], res[-1]["score"])
 
     def test_no_shared_words_returns_empty(self):
@@ -414,6 +414,62 @@ class TestPatchCandidates(unittest.TestCase):
         self.st.add_turn("c1", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=2000.0)
         self.assertEqual(self.st.patch_candidates(), [])
         self.assertEqual(self.st.list_notes()["total"], 2)             # choosing writes and removes nothing
+
+
+class TestTags(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.st = MemoryStore(self.dir)
+        self.st.add_turn("g", "user", "The shared coding style rule is four spaces and no tabs anywhere", t=1000.0)
+        self.st.add_turn("a", "user", "Project alpha database runs on port 5433 behind the proxy", t=2000.0, tags=["alpha"])
+        self.st.add_turn("b", "user", "Beta cache listens on port 6543 inside the private cluster network", t=3000.0, tags=("beta", "client-x"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def texts(self, found):
+        return sorted(n["text"].split()[1] for n in found)
+
+    def test_normalize_tags(self):
+        from serve.memory import normalize_tags
+        self.assertEqual(normalize_tags(None), ())
+        self.assertEqual(normalize_tags(" b, a ,a"), ("a", "b"))
+        self.assertEqual(normalize_tags(["z", "y"]), ("y", "z"))
+        for bad in (5, [1], ["x" * 65], ["a\nb"], [str(i) for i in range(9)], {"a": 1}):
+            with self.assertRaises(ValueError):
+                normalize_tags(bad)
+
+    def test_a_request_sees_its_own_tags_and_the_untagged_notes_only(self):
+        q = "database cache port proxy cluster shared coding style rule"
+        self.assertEqual(self.texts(self.st.search(q, k=5, scope=("alpha",))), sorted(["alpha", "shared"]))   # alpha + the untagged
+        self.assertEqual(self.texts(self.st.search(q, k=5, scope=("client-x",))), sorted(["cache", "shared"]))  # any one of a note's tags
+        self.assertEqual(self.texts(self.st.search(q, k=5, scope=())), ["shared"])                              # an untagged request: untagged only
+        self.assertEqual(len(self.st.search(q, k=5, scope=None)), 3)                                            # no filter: the page
+
+    def test_listing_candidates_and_the_tags_in_the_answer(self):
+        self.assertEqual(self.st.list_notes(scope=("alpha",))["total"], 2)
+        self.assertEqual(self.st.list_notes(scope=())["total"], 1)
+        self.assertEqual(self.st.list_notes()["total"], 3)
+        self.assertEqual([n["tags"] for n in self.st.list_notes(scope=None)["notes"]], [["beta", "client-x"], ["alpha"], []])
+        self.assertEqual(len(self.st.patch_candidates(min_convs=1, scope=("alpha",))), 2)
+        self.assertEqual(len(self.st.patch_candidates(min_convs=1, scope=())), 1)
+
+    def test_tags_survive_a_reload_and_can_be_changed(self):
+        again = MemoryStore(self.dir)
+        self.assertEqual(again.list_notes(scope=("alpha",))["total"], 2)
+        nid = [n for n in again.list_notes(scope=None)["notes"] if "alpha" in n["text"]][0]["id"]
+        self.assertEqual(again.edit_note(nid, "Project alpha database runs on port 5433 behind the proxy", tags=["gamma"])["tags"], ["gamma"])
+        self.assertEqual(again.list_notes(scope=("alpha",))["total"], 1)
+        self.assertEqual(again.list_notes(scope=("gamma",))["total"], 2)
+        self.assertEqual(again.edit_note(nid, "Project alpha database runs on port 5433 behind the proxy")["tags"], ["gamma"])   # tags=None keeps them
+        self.assertEqual(again.edit_note(nid, "Project alpha database runs on port 5433 behind the proxy", tags=[])["tags"], [])   # [] clears them
+        self.assertEqual(again.list_notes(scope=())["total"], 2)
+
+    def test_add_note_with_tags(self):
+        nid = self.st.add_note("Project gamma uses the staging cluster in the eu region only", tags=["gamma"])
+        self.assertIsNotNone(nid)
+        self.assertEqual(self.st.list_notes(scope=("alpha",))["total"], 2)
+        self.assertEqual(self.st.list_notes(scope=("gamma",))["total"], 2)
 
 
 if __name__ == "__main__":
