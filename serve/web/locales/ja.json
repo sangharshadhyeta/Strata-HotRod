@@ -245,5 +245,22 @@
   "tool.running": "実行中",
   "tool.skipped": "未実行",
   "tool.writing": "書き込み中",
-  "undo": "元に戻す"
+  "undo": "元に戻す",
+  "api.remove": "このリクエストを一覧から外す",
+  "api.removeShort": "外す",
+  "api.clear": "クリア",
+  "api.clearTitle": "終了した API リクエストをすべて一覧から外す",
+  "memory.search": "メモリを検索",
+  "memory.searching": "検索中…",
+  "memory.none": "一致するメモはありません",
+  "memory.edit": "このメモを編集",
+  "memory.delete": "このメモを削除",
+  "memory.save": "保存",
+  "memory.cancel": "キャンセル",
+  "memory.toolModel": "チャットモデルがメモリを検索できる",
+  "memory.toolAssistants": "AI アシスタントがメモリを検索できる (MCP)",
+  "memory.card": "会話メモリ",
+  "memory.cardNote": "以前の会話から残したメモです。左のチャット一覧で検索・編集・削除できます。これらのスイッチは、ツールとして検索できる相手を決めます。サーバーが設定を保持します。",
+  "memory.toolModelNote": "内蔵ツール。「MCP サーバーのツールを使う」がオンのときに提供されます",
+  "memory.toolAssistantsNote": "Claude Code など Strata の MCP サーバーを使うツール向け。初期設定はオフ"
 }

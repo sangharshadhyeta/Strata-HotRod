@@ -245,5 +245,22 @@
   "tool.running": "Läuft",
   "tool.skipped": "Nicht ausgeführt",
   "tool.writing": "Schreibt",
-  "undo": "Rückgängig"
+  "undo": "Rückgängig",
+  "api.remove": "Diese Anfrage aus der Liste entfernen",
+  "api.removeShort": "Entfernen",
+  "api.clear": "Leeren",
+  "api.clearTitle": "Alle beendeten API-Anfragen aus dieser Liste entfernen",
+  "memory.search": "Gedächtnis durchsuchen",
+  "memory.searching": "Suche läuft…",
+  "memory.none": "Keine Notiz passt",
+  "memory.edit": "Diese Notiz bearbeiten",
+  "memory.delete": "Diese Notiz löschen",
+  "memory.save": "Speichern",
+  "memory.cancel": "Abbrechen",
+  "memory.toolModel": "Das Chat-Modell darf das Gedächtnis durchsuchen",
+  "memory.toolAssistants": "KI-Assistenten dürfen das Gedächtnis durchsuchen (MCP)",
+  "memory.card": "Gesprächsgedächtnis",
+  "memory.cardNote": "Notizen aus früheren Gesprächen. Suchen, bearbeiten und löschen Sie sie in der Chatliste links. Diese Schalter bestimmen, wer sie als Werkzeug durchsuchen darf; der Server merkt sie sich.",
+  "memory.toolModelNote": "ein eingebautes Werkzeug, angeboten, wenn „Werkzeuge von MCP-Servern verwenden“ an ist",
+  "memory.toolAssistantsNote": "für Werkzeuge wie Claude Code, die Stratas MCP-Server nutzen; standardmäßig aus"
 }

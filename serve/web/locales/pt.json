@@ -245,5 +245,22 @@
   "tool.running": "Em execução",
   "tool.skipped": "Não executada",
   "tool.writing": "Escrevendo",
-  "undo": "Desfazer"
+  "undo": "Desfazer",
+  "api.remove": "Remover esta solicitação da lista",
+  "api.removeShort": "Remover",
+  "api.clear": "Limpar",
+  "api.clearTitle": "Remover desta lista todas as solicitações de API concluídas",
+  "memory.search": "Pesquisar na memória",
+  "memory.searching": "Pesquisando…",
+  "memory.none": "Nenhuma nota corresponde",
+  "memory.edit": "Editar esta nota",
+  "memory.delete": "Excluir esta nota",
+  "memory.save": "Salvar",
+  "memory.cancel": "Cancelar",
+  "memory.toolModel": "O modelo do chat pode pesquisar na memória",
+  "memory.toolAssistants": "Assistentes de IA podem pesquisar na memória (MCP)",
+  "memory.card": "Memória de conversas",
+  "memory.cardNote": "Notas guardadas de conversas anteriores. Pesquise, edite e exclua-as na lista de chats à esquerda. Estes interruptores decidem quem pode pesquisá-las como ferramenta; o servidor os guarda.",
+  "memory.toolModelNote": "uma ferramenta integrada, oferecida quando «Usar ferramentas de servidores MCP» está ativado",
+  "memory.toolAssistantsNote": "para ferramentas como o Claude Code que usam o servidor MCP do Strata; desativado por padrão"
 }

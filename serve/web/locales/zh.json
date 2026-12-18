@@ -245,5 +245,22 @@
   "tool.running": "运行中",
   "tool.skipped": "未运行",
   "tool.writing": "正在写入",
-  "undo": "撤销"
+  "undo": "撤销",
+  "api.remove": "从列表中移除此请求",
+  "api.removeShort": "移除",
+  "api.clear": "清空",
+  "api.clearTitle": "从此列表中移除所有已结束的 API 请求",
+  "memory.search": "搜索记忆",
+  "memory.searching": "正在搜索…",
+  "memory.none": "没有匹配的笔记",
+  "memory.edit": "编辑此笔记",
+  "memory.delete": "删除此笔记",
+  "memory.save": "保存",
+  "memory.cancel": "取消",
+  "memory.toolModel": "聊天模型可以搜索记忆",
+  "memory.toolAssistants": "AI 助手可以搜索记忆（MCP）",
+  "memory.card": "对话记忆",
+  "memory.cardNote": "保存自以前对话的笔记。可在左侧的聊天列表中搜索、编辑和删除。这些开关决定谁可以把它们当作工具来搜索；服务器会记住设置。",
+  "memory.toolModelNote": "内置工具，在“使用 MCP 服务器的工具”开启时提供",
+  "memory.toolAssistantsNote": "适用于使用 Strata MCP 服务器的工具，如 Claude Code；默认关闭"
 }
