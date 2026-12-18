@@ -4379,17 +4379,24 @@ struct Model::Impl {
                     fmt = 1;
                 } else if (tw->dtype == "IQ4_NL") {
                     fmt = 2;
+                } else if (tw->dtype == "Q3_K") {
+                    fmt = 4;   // (the AtomicChat 1214 sets: ggml Q3_K superblocks of 256 values, 110 bytes, scales inside)
                 } else if (pk.get("layers." + id + ".engram.embed.scale") != nullptr) {
                     fmt = 3;   // (an old pack: FP8 codes in one tensor, their E8M0 scales in another)
                 } else {
                     std::fprintf(stderr,
                                  "ds4: Engram layer %s: engram.embed.weight type %s is not one the Engram reader handles "
-                                 "(MXFP8, Q6_K, IQ4_NL)\n",
+                                 "(MXFP8, Q6_K, Q3_K, IQ4_NL)\n",
                                  id.c_str(), tw->dtype.c_str());
                     std::exit(2);
                 }
                 if (fmt == 1 && pk.eg_hd % 256 != 0) {
                     err = "Engram layer " + id + ": Q6_K rows of " + std::to_string(pk.eg_hd) +
+                          " values (not whole superblocks of 256)";
+                    return false;
+                }
+                if (fmt == 4 && pk.eg_hd % 256 != 0) {
+                    err = "Engram layer " + id + ": Q3_K rows of " + std::to_string(pk.eg_hd) +
                           " values (not whole superblocks of 256)";
                     return false;
                 }
@@ -10540,6 +10547,7 @@ struct Model::Impl {
         const bool mx8 = fmt == 0;   // (a GGUF: the scales between the codes, one per 32)
         const bool q6k = fmt == 1;   // (a GGUF: one Q6_K superblock a 256 values, its scales inside)
         const bool iq4 = fmt == 2;   // (a GGUF: 18-byte blocks a 32 values, d and 16 nibble bytes, no scales)
+        const bool q3k = fmt == 4;   // (a GGUF: one Q3_K superblock a 256 values, 110 bytes, its scales inside)
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         int64_t hits = 0;
         {
@@ -10589,8 +10597,8 @@ struct Model::Impl {
                             r.mx8 = true;
                             r.n = (uint32_t) (hd / 32 * 33);
                             r.off = tw->off + (uint64_t) id * r.n;
-                        } else if (q6k || iq4) {   // (into the row's code bytes; its scale bytes unused)
-                            r.n = (uint32_t) (q6k ? hd / 256 * 210 : hd / 32 * 18);
+                        } else if (q6k || iq4 || q3k) {   // (into the row's code bytes; its scale bytes unused)
+                            r.n = (uint32_t) (q6k ? hd / 256 * 210 : q3k ? hd / 256 * 110 : hd / 32 * 18);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else {
                             r.n = (uint32_t) hd;
