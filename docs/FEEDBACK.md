@@ -9,6 +9,7 @@ What a learner can use without rerunning a question: the client says what happen
 | field | |
 |---|---|
 | `id` | the `id` of the completion (`chatcmpl-…`; for `/v1/messages` the message id). The server remembers the last 500 finished completions **in memory only**: nothing is written for a completion nobody labels. |
+| (opt-out) | A request sent with `"strata_memory": false` is not remembered at all, so it cannot be labelled by id; label it with `messages` and `answer`. A server with no `memory_path` has no feedback log. |
 | `label` | `accepted`, `rejected` (a regenerate is a rejection of the answer it replaced), or `edited` (needs `text`: the answer the client kept). |
 | `text` | with `edited`: the kept text. |
 | `messages`, `answer` | when the id has left the ring or the server restarted: the prompt messages and the answer to label. |
