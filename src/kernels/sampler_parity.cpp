@@ -517,6 +517,46 @@ int main(int argc, char** argv) {
         std::vector<float> unchanged(l.size());
         check(cudaMemcpy(unchanged.data(), raw.l, l.size() * sizeof(float), cudaMemcpyDeviceToHost), "raw logits");
         if (unchanged != l) ++bad;
+        // The per-position bias (the conversation memory's facts, docs/MEMORY.md): row t adds val[t] to ONE token's logit, tok[t] (-1: none).  It must equal
+        // the same addition done on the host, with and without penalties and the dense bias, greedy and sampled, and it must change nothing when no row has a token.
+        {
+            std::vector<int32_t> ptok(NT, -1);
+            std::vector<float> pval(NT, 0.0f);
+            for (int t = 0; t < NT; t += 2) { ptok[t] = (t * 5 + 3) % NV; pval[t] = 6.0f + (float) t; }   // every second row; the others none
+            std::vector<float> padj = l;
+            for (int t = 0; t < NT; ++t) if (ptok[t] >= 0) padj[(size_t) t * NV + ptok[t]] += pval[t];
+            int32_t* dt = nullptr; float* dv = nullptr;
+            check(cudaMalloc(&dt, NT * sizeof(int32_t)), "pos bias tok malloc");
+            check(cudaMalloc(&dv, NT * sizeof(float)), "pos bias val malloc");
+            check(cudaMemcpy(dt, ptok.data(), NT * sizeof(int32_t), cudaMemcpyHostToDevice), "pos bias tok upload");
+            check(cudaMemcpy(dv, pval.data(), NT * sizeof(float), cudaMemcpyHostToDevice), "pos bias val upload");
+            std::vector<int32_t> none(NT, -1);
+            int32_t* dn = nullptr;
+            check(cudaMalloc(&dn, NT * sizeof(int32_t)), "pos bias none malloc");
+            check(cudaMemcpy(dn, none.data(), NT * sizeof(int32_t), cudaMemcpyHostToDevice), "pos bias none upload");
+            DeviceRows praw(l, NT, hist, 4), pexpected(padj, NT, hist, 4);
+            int pbad = 0, moved = 0;
+            for (bool greedy : {true, false}) for (bool penalty : {false, true}) {
+                strata::kernels::SamplerParams p;
+                p.greedy = greedy; p.temperature = greedy ? 0 : 0.8f; p.seed = 71; p.top_k = 16;
+                if (penalty) { p.penalty_last_n = 4; p.penalty_freq = 3; p.penalty_repeat = 1.1f; }
+                const auto want = pexpected.sample(p, nullptr);
+                p.pos_bias_tok = dt; p.pos_bias_val = dv;
+                const auto got = praw.sample(p, nullptr);
+                if (got != want) ++pbad;
+                p.pos_bias_tok = dn;                                  // a token of -1 in every row: the same as no bias
+                DeviceRows plain(l, NT, hist, 4);
+                p.pos_bias_tok = nullptr; p.pos_bias_val = nullptr;
+                const auto base = plain.sample(p, nullptr);
+                p.pos_bias_tok = dn; p.pos_bias_val = dv;
+                if (praw.sample(p, nullptr) != base) ++pbad;
+                for (int t = 0; t < NT; ++t) if (got[t] != base[t]) ++moved;
+            }
+            if (moved == 0) ++pbad;                                    // the bias must have an effect at all
+            if (pbad) std::fprintf(stderr, "sampler_parity: per-position bias differs from the host addition (%d)\n", pbad);
+            bad += pbad;
+            cudaFree(dt); cudaFree(dv); cudaFree(dn);
+        }
         // The reporter's vocabulary scale, with only one permitted token: masked entries cannot win top-k tails.
         const int vocab = 248320;
         std::vector<float> large(vocab, 100), bans(vocab, -std::numeric_limits<float>::infinity());

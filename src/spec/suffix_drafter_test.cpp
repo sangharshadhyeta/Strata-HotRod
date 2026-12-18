@@ -277,6 +277,66 @@ void base_tests() {
     std::remove(path.c_str());
 }
 
+// ---- the facts index -----------------------------------------------------------------------------------------------------------------
+static void write_facts(const std::string& path, uint32_t tag, int32_t sep, const std::vector<int32_t>& toks, bool bad_sum = false) {
+    std::vector<unsigned char> b(24 + 4 * toks.size() + 8);
+    std::memcpy(b.data(), "STRFACT1", 8);
+    const uint32_t sp = (uint32_t) sep; const uint64_t n = toks.size();
+    std::memcpy(&b[8], &tag, 4); std::memcpy(&b[12], &sp, 4); std::memcpy(&b[16], &n, 8);
+    if (n) std::memcpy(&b[24], toks.data(), 4 * toks.size());
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 8; i < 24 + 4 * toks.size(); ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    if (bad_sum) ++h;
+    std::memcpy(&b[24 + 4 * toks.size()], &h, 8);
+    FILE* f = std::fopen(path.c_str(), "wb"); std::fwrite(b.data(), 1, b.size(), f); std::fclose(f);
+}
+
+void facts_tests() {
+    const int32_t SEP = 999;
+    // two facts: 10 11 12 13 14 15 16 17 and 20 21 22 23 24 25, separated
+    const std::vector<int32_t> facts = {10, 11, 12, 13, 14, 15, 16, 17, SEP, 20, 21, 22, 23, 24, 25, SEP};
+    const std::string path = "suffix_facts_test.bin";
+    write_facts(path, 1000, SEP, facts);
+    SuffixDrafter fd(3, 64, 1u << 12);
+    int32_t sep = 0; std::string err;
+    check(fd.load_token_file(path, 1000, sep, err) && sep == SEP && fd.size() == facts.size(), "a facts file loads: tokens and separator");
+    check(!fd.load_token_file(path, 1001, sep, err), "a facts file for another vocabulary is refused");
+    write_facts(path, 1000, SEP, facts, true);
+    check(!fd.load_token_file(path, 1000, sep, err) && fd.size() == facts.size(), "a damaged facts file is refused and the text stays");
+    write_facts(path, 1000, SEP, facts);
+    write_facts(path, 0, SEP, facts);
+    check(fd.load_token_file(path, 1000, sep, err), "a facts file with vocabulary 0 (the server's own tokenizer) loads");
+    std::remove(path.c_str());
+
+    SuffixDrafter d(3, 64, 1u << 12);
+    d.set_facts(&fd, SEP);
+    int32_t out[8];
+    // the request's text reproduces the start of fact 1: its own history has no match, so the facts draft the rest (up to the fact's end)
+    const std::vector<int32_t> text = {5, 6, 7, 10, 11, 12, 13};
+    d.append(text.data(), text.size());
+    const int k = d.propose(8, out);
+    check(k == 4 && out[0] == 14 && out[3] == 17, "a fact is drafted from its own start and stops at its end (the separator)");
+    // fact_next: the next token of the longest match, at least min_len long
+    int32_t tok = -1; int len = 0;
+    check(d.fact_next(nullptr, 0, 4, tok, &len) && tok == 14 && len >= 4, "fact_next: the token after a 4-token match");
+    check(!d.fact_next(nullptr, 0, 6, tok), "fact_next: no answer when the match is shorter than min_len");
+    const int32_t more[1] = {14};
+    check(d.fact_next(more, 1, 4, tok) && tok == 15, "fact_next reads the history followed by the window's drafts");
+    check(d.size() == text.size(), "fact_next leaves the history as it was");
+    const int32_t at_end[5] = {14, 15, 16, 17, 18};
+    check(!d.fact_next(at_end, 4, 4, tok), "nothing after the last token of a fact");
+    // a request with a match of its own does not ask the facts
+    SuffixDrafter e(3, 64, 1u << 12);
+    e.set_facts(&fd, SEP);
+    const std::vector<int32_t> own = {10, 11, 12, 13, 99, 98, 10, 11, 12, 13};
+    e.append(own.data(), own.size());
+    check(e.propose(4, out) >= 1 && out[0] == 99, "the request's own text comes before the facts");
+    // no facts set: nothing changes
+    SuffixDrafter n(3, 64, 1u << 12);
+    n.append(text.data(), text.size());
+    check(n.propose(8, out) == 0 && !n.fact_next(nullptr, 0, 4, tok), "without facts nothing is proposed");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {
         int K = 8, first = 2;
@@ -300,6 +360,7 @@ int main(int argc, char** argv) {
     }
     unit_tests();
     base_tests();
+    facts_tests();
     std::printf("suffix history tests: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
 }

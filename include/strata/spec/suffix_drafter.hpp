@@ -65,6 +65,20 @@ public:
     bool load_history(const std::string& path, uint32_t vocab_tag, std::string& err);
     bool needs_rewrite() const { return needs_rewrite_; }
 
+    // ---- the facts index (docs/MEMORY.md, "Facts in the n-gram index") --------------------------------------------------------
+    // The conversation memory's current facts (its selector's answer), tokenized and kept in a third drafter that is never reset by a request
+    // and never compacted: `set_facts` hangs it on this one.  `propose` asks it last (after the request's own text and the history), so a fact
+    // is drafted when the text so far reproduces its start; the model verifies every draft, so output is unchanged.  `fact_next` is the same
+    // lookup for ONE token with a minimum match length, for the optional bias in the sampler (the caller decides what to do with it).
+    // Facts are separated by `sep` in the facts drafter's text; a continuation stops at it.  Not owned; must not change during a call.
+    void set_facts(const SuffixDrafter* facts, int32_t sep) { facts_ = facts; facts_sep_ = sep; }
+    /// The token that followed the longest occurrence, in the facts only, of the history followed by `extra` (n_extra <= 32), if that match
+    /// is at least `min_len` tokens and the fact does not end there.  False: nothing.  `len` (optional) receives the match length.
+    bool fact_next(const int32_t* extra, int n_extra, int min_len, int32_t& tok, int* len = nullptr);
+    /// Replace this drafter's text with a facts file ("STRFACT1": magic, vocabulary size, separator id, token count, ids, checksum).  A file
+    /// for another vocabulary, with a bad checksum or truncated, is refused and the text stays as it was.  `sep` receives the separator id.
+    bool load_token_file(const std::string& path, uint32_t vocab_tag, int32_t& sep, std::string& err);
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
@@ -79,7 +93,8 @@ private:
     Slot* find_slot(uint64_t key, bool insert);
     const Slot* find_slot_ro(uint64_t key) const;
     uint64_t key_at(size_t end) const;
-    int propose_from_base(uint64_t key, size_t cur, int max_k, int32_t* out);
+    int propose_from(const SuffixDrafter* src, uint64_t key, size_t cur, int max_k, int32_t* out, bool stop_at_sep);
+    int propose_from_base(uint64_t key, size_t cur, int max_k, int32_t* out) { return propose_from(base_, key, cur, max_k, out, false); }
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
@@ -90,6 +105,8 @@ private:
     size_t compactions_ = 0;
     bool needs_rewrite_ = false;
     const SuffixDrafter* base_ = nullptr;
+    const SuffixDrafter* facts_ = nullptr;
+    int32_t facts_sep_ = -1;
 };
 
 }  // namespace strata::spec

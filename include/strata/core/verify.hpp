@@ -194,6 +194,10 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    // The next window's per-row facts bias (docs/MEMORY.md): row t adds `val[t]` to the logit of token `tok[t]` (-1: none), for the rows 0..n-1 of the
+    // window about to run; the rows past n get none.  n = 0 clears it.  Applied with the sampling, outside the captured graph, so it changes
+    // freely from window to window.  Greedy windows take the generic sampler while it is set.  Forwarded to the final stage of a layer split.
+    void set_pos_bias(const int32_t* tok, const float* val, int n);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -764,6 +768,9 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    int32_t* pos_bias_tok_d_ = nullptr;   ///< set_pos_bias: [kVerifyMaxT] on the device
+    float* pos_bias_val_d_ = nullptr;
+    bool pos_bias_on_ = false;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): the pass-1 record of each core layer, one slice per core layer, rows = the window's
