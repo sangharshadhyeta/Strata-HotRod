@@ -57,9 +57,11 @@ from urllib.parse import parse_qs, urlsplit
 
 try:   # serve/memory.py + memory_hook.py: the conversation memory (config "memory_path"), same two ways of importing
     from .memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label, normalize_tags
+    from .feedback import FeedbackLog
     from .memory_hook import MemoryHook
 except ImportError:
     from memory import MemoryStore, HEADER as MEMORY_HEADER, _age_label as memory_age_label, normalize_tags
+    from feedback import FeedbackLog
     from memory_hook import MemoryHook
 try:   # serve/prompt_cache.py: the prompt cache on disk (config "prompt_cache_path"); imported as the serve package, or run as a script
     from .prompt_cache import PromptCache
@@ -3898,6 +3900,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.feedback = None                             # serve/feedback.py's FeedbackLog (outcome labels for finished completions) when the memory is on
         self.facts_path = None                           # the engine's facts file (serve/facts_file.py), set when the memory is on and "memory_facts" is not false
         self.facts_version = -1
         self.facts_min_convs = 2                         # a fact must have come up in this many conversations (notes added by hand always count)
@@ -4843,6 +4846,25 @@ class Service:
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
+
+    def feedback_record(self, req: dict) -> dict:
+        """POST /v1/feedback {"id", "label": accepted|rejected|edited, "text"? (edited), "messages"? + "answer"? (when the id has left the ring), "tags"?}:
+        what happened to a completion.  LookupError: the feedback log is off or the completion is unknown; ValueError for a bad body."""
+        if self.feedback is None:
+            raise LookupError('the feedback log is off (it needs "memory_path" in the config)')
+        rec = self.feedback.record(req.get("id") if isinstance(req.get("id"), str) else None, req.get("label"), req.get("text"), req.get("messages"),
+                                   req.get("answer"), req.get("tags"))
+        return {"object": "feedback.recorded", "id": rec["id"], "label": rec["label"], "tags": rec["tags"], **self.feedback.stats()}
+
+    def feedback_pairs(self, req: dict) -> dict:
+        """POST /v1/feedback/pairs {"limit"?, "tags"?, "all_tags"?}: the preference pairs (same prompt: chosen, rejected) the labels make, newest first."""
+        if self.feedback is None:
+            raise LookupError('the feedback log is off (it needs "memory_path" in the config)')
+        lim = req.get("limit", 200)
+        if isinstance(lim, bool) or not isinstance(lim, int) or not 1 <= lim <= 2000:
+            raise ValueError("limit: a whole number from 1 to 2000")
+        scope, _ = self.memory_scope(req)
+        return {"object": "feedback.pairs", "pairs": self.feedback.pairs(scope=scope, limit=lim), **self.feedback.stats()}
 
     def memory_scope(self, req: dict):
         """(scope, tags) of a memory call: `"tags"` in the body, else the tags the request came with (header X-Strata-Tags); `"all_tags": true`: no filter
@@ -6982,6 +7004,14 @@ def make_handler(svc: Service):
                     except LookupError as e:
                         self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
+                if path in ("/v1/feedback", "/v1/feedback/pairs"):   # what happened to a completion; the preference pairs the labels make
+                    if path == "/v1/feedback" and not self._own_page("feedback can be recorded"):
+                        return
+                    try:
+                        self._json(200, svc.feedback_record(req) if path == "/v1/feedback" else svc.feedback_pairs(req))
+                    except LookupError as e:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    return
                 if path == "/v1/memory/tools":               # the two toggles of the memory search tools
                     if req and not self._own_page("the memory tools can be switched"):
                         return
@@ -7403,14 +7433,16 @@ def make_handler(svc: Service):
             return self._memorized(items, api, raw_messages, normalize_tags(req.get("strata_tags")))
 
         def _memorized(self, items, api, raw_messages, tags=()):
-            parts, done = [], False
+            parts, done, cid = [], False, None
             try:
                 for item in items:
                     if item is not None:
                         try:
                             if api == "openai":
+                                cid = cid or item.get("id")
                                 parts.append(item["choices"][0]["delta"].get("content") or "")
                             else:
+                                cid = cid or ((item[1].get("message") or {}).get("id"))
                                 parts.append((item[1].get("delta") or {}).get("text") or "")
                         except (KeyError, IndexError, TypeError, AttributeError):
                             pass
@@ -7420,6 +7452,8 @@ def make_handler(svc: Service):
                 if done:                              # not when the client left: that answer is not a finished turn
                     try:
                         svc.memory.record(raw_messages, "".join(parts), tags=tags)
+                        if svc.feedback is not None:
+                            svc.feedback.note(cid, raw_messages, "".join(parts), tags)
                         svc.facts_sync()
                     except Exception as e:           # logging must never fail a request
                         print(f"[strata] memory: could not log the turn ({type(e).__name__}: {e})", flush=True)
@@ -8754,6 +8788,8 @@ def main() -> int:
             tj = json.loads(Path(os.path.join(os.path.dirname(svc.memory.store.path), "tools.json")).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+        if cfg.get("memory_feedback") is not False:      # outcome labels for finished completions (docs/FEEDBACK.md)
+            svc.feedback = FeedbackLog(os.path.dirname(svc.memory.store.path))
         if cfg.get("memory_facts") is not False:         # the engine's facts file, rewritten now so it matches the tokenizer that is loaded
             svc.facts_path = os.path.join(os.path.dirname(svc.memory.store.path), "facts.bin")
             svc.facts_min_convs = tj["facts_min_convs"] if isinstance(tj.get("facts_min_convs"), int) and 1 <= tj["facts_min_convs"] <= 20 \
