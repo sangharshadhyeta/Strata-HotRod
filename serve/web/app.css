@@ -323,6 +323,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .sidebar-group { margin: 0; padding: var(--st-s-3) 8px var(--st-s-1); font-size: var(--st-fs-xs);
                  font-weight: var(--st-fw-bold); letter-spacing: .04em; text-transform: uppercase; color: var(--st-ink-muted); }
 .memory-box { padding: 0 8px 4px; }
+.memory-tools { display: flex; flex-direction: column; gap: 2px; padding-top: 6px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.memory-tool { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .memory-results { max-height: 40vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
 .memory-note__head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .memory-note__actions { display: flex; flex: none; }

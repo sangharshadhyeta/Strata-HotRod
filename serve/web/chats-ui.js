@@ -112,6 +112,7 @@ function renderSidebar() {
   // Saved chats off: the panel holds the API section only; the chat controls (search, New chat, count) stay hidden
   $("sidebar-new").hidden = $("sidebar-search").hidden = $("sidebar-foot").hidden = !listOn;
   $("memory-box").hidden = !(apiList && apiList.memory);          // the conversation memory is on in the server: its search box
+  if (apiList && apiList.memory && !memoryToolsLoaded) { memoryToolsLoaded = true; loadMemoryTools(); }
   // the search reads every chat's message text, so the whole store is in memory after the first load
   const list = listOn ? H.filterChats(chats, sidebarQuery, untitled()) : [];
   const box = $("sidebar-list");
@@ -529,6 +530,15 @@ function memoryNoteClick(e) {
       .catch((err) => { text.textContent = old + "  (" + String(err.message || err) + ")"; });
   }
 }
+// the two switches of the memory search tools (the web chat's model; AI assistants through the MCP server), kept by the server
+async function loadMemoryTools() {
+  try {
+    const j = await memoryCall("tools", {});
+    $("memory-tool-model").checked = j.model;
+    $("memory-tool-assistants").checked = j.assistants;
+  } catch (e) { /* the memory is off: the box is hidden anyway */ }
+}
+let memoryToolsLoaded = false;
 let apiDrawn = "";                    // the list as last drawn: a poll that changes nothing draws nothing
 async function loadApiList() {
   let j;
@@ -682,6 +692,8 @@ function initChats() {
   startApiPoll();
   $("sidebar-new").onclick = startChat;
   $("memory-results").addEventListener("click", memoryNoteClick);
+  for (const [id, key] of [["memory-tool-model", "model"], ["memory-tool-assistants", "assistants"]])
+    $(id).addEventListener("change", () => memoryCall("tools", {[key]: $(id).checked}).catch(() => loadMemoryTools()));
   $("memory-search").addEventListener("keydown", (e) => { if (e.key === "Enter") searchMemory(); });
   $("memory-search").addEventListener("input", () => { if (!$("memory-search").value.trim()) $("memory-results").innerHTML = ""; });
   $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });

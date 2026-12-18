@@ -271,5 +271,7 @@
   "memory.edit": "Edit this note",
   "memory.delete": "Delete this note",
   "memory.save": "Save",
-  "memory.cancel": "Cancel"
+  "memory.cancel": "Cancel",
+  "memory.toolModel": "The chat model can search memory",
+  "memory.toolAssistants": "AI assistants can search memory (MCP)"
 }

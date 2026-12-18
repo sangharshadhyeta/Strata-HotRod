@@ -56,6 +56,10 @@
       <div class="memory-box" id="memory-box" hidden>
         <input class="st-input sidebar-search" id="memory-search" type="search" placeholder="Search memory"
                autocomplete="off" aria-label="Search memory" data-i18n-placeholder="memory.search" data-i18n-label="memory.search">
+        <div class="memory-tools">
+          <label class="memory-tool"><input type="checkbox" id="memory-tool-model"> <span data-i18n="memory.toolModel">The chat model can search memory</span></label>
+          <label class="memory-tool"><input type="checkbox" id="memory-tool-assistants"> <span data-i18n="memory.toolAssistants">AI assistants can search memory (MCP)</span></label>
+        </div>
         <div class="memory-results" id="memory-results" aria-live="polite"></div>
       </div>
       <div class="sidebar-list" id="sidebar-list"></div>

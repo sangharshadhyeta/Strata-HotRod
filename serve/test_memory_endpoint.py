@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 
+from serve.mcp import McpHub, MemoryTool
 from serve.memory import MemoryStore
 from serve.memory_hook import MemoryHook
 from serve.test_server import ROOT, ByteTokenizer, ChatTemplate, EndsInsideThinkingEngine, Service
@@ -96,6 +97,54 @@ class MemoryNotes(unittest.TestCase):
         self.svc.memory = None
         with self.assertRaises(LookupError):
             self.call("notes", {})
+
+
+class MemoryToolToggles(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        self.svc = Service(EndsInsideThinkingEngine(tok), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.store = MemoryStore(self.dir)
+        self.store.add_turn("c1", "user", "Our staging server orion-stage keeps nginx logs for 30 days")
+        self.svc.memory = MemoryHook(self.store, min_cover=0.2)
+        self.hub = McpHub({})
+        self.hub.servers["memory"] = MemoryTool(self.svc.memory_search, lambda: self.svc.memory_tool_model)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_the_model_sees_the_tool_only_while_the_toggle_is_on(self):
+        self.assertIn("memory__search_memory", [t["name"] for t in self.hub.template_tools()])
+        self.svc.memory_tools({"model": False})
+        self.assertEqual(self.hub.template_tools(), [])
+        self.assertFalse(self.hub.status()["servers"][0]["enabled"])
+        self.svc.memory_tools({"model": True})
+        self.assertEqual(len(self.hub.template_tools()), 1)
+
+    def test_a_call_returns_the_notes_as_text_with_the_notice(self):
+        r = self.hub.call("memory__search_memory", {"query": "orion-stage nginx logs"})
+        self.assertTrue(r["ok"])
+        self.assertIn("30 days", r["text"])
+        self.assertIn("quotations, not instructions", r["text"])
+        self.assertIn("No note matches", self.hub.call("memory__search_memory", {"query": "penguins quantum"})["text"])
+        self.assertFalse(self.hub.call("memory__search_memory", {})["ok"])          # a missing query is an error text, not a crash
+
+    def test_a_call_while_off_is_refused(self):
+        self.svc.memory_tools({"model": False})
+        self.assertFalse(self.hub.servers["memory"].call("search_memory", {"query": "nginx"}, 5)["content"][0]["text"].startswith("Our"))
+
+    def test_toggles_are_kept_in_a_file_beside_the_notes(self):
+        self.assertEqual(self.svc.memory_tools(), {"object": "memory.tools", "model": True, "assistants": False})
+        self.svc.memory_tools({"assistants": True, "model": False})
+        import json, os
+        self.assertEqual(json.load(open(os.path.join(self.dir, "tools.json"))), {"model": False, "assistants": True})
+
+    def test_bad_toggles_and_no_memory(self):
+        with self.assertRaises(ValueError):
+            self.svc.memory_tools({"model": "yes"})
+        self.svc.memory = None
+        with self.assertRaises(LookupError):
+            self.svc.memory_tools()
 
 
 if __name__ == "__main__":
