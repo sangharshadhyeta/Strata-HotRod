@@ -229,6 +229,29 @@ class MemoryStore:
             return {"total": len(recs), "notes": [{"id": note_id(r["conv"], r["role"], r["t"]), "conv": r["conv"], "role": r["role"],
                                                    "t": r["t"], "text": r["text"]} for r in page]}
 
+    def patch_candidates(self, min_convs: int = 2, limit: int = 20) -> list[dict]:
+        """The notes worth writing into the n-gram patch (docs/PLE-PATCH.md), chosen by what the memory already knows: a fact that came up in at least
+        `min_convs` different conversations (so it is not a one-off) and is not superseded (of the notes about the same thing, the newest stands, so a
+        corrected fact is written once, in its corrected form).  Notes are grouped by the same word-overlap rule the search uses (SUPERSEDE_JACCARD).
+        Most-repeated first, then newest.  -> [{"id", "text", "convs", "notes", "t"}].  Nothing is written anywhere: this only chooses."""
+        with self._lock:
+            groups: list[dict] = []
+            for rec in sorted(self._records, key=lambda r: r["t"]):
+                toks = frozenset(tokenize(rec["text"]))
+                if not toks:
+                    continue
+                g = next((g for g in groups if len(toks & g["toks"]) / len(toks | g["toks"]) >= SUPERSEDE_JACCARD), None)
+                if g is None:
+                    g = {"toks": toks, "convs": set(), "notes": 0}
+                    groups.append(g)
+                g.update(rec=rec, toks=toks)                     # the newest note of the group stands
+                g["convs"].add(rec["conv"])
+                g["notes"] += 1
+            out = [{"id": note_id(g["rec"]["conv"], g["rec"]["role"], g["rec"]["t"]), "text": g["rec"]["text"], "convs": len(g["convs"]),
+                    "notes": g["notes"], "t": g["rec"]["t"]} for g in groups if len(g["convs"]) >= max(1, min_convs)]
+            out.sort(key=lambda c: (c["convs"], c["t"]), reverse=True)
+            return out[:max(limit, 0)]
+
     def add_note(self, text: str, role: str = "user", conv: str = "manual") -> str | None:
         """Add a note by hand (a fact to keep): its id, or None for text that is too short / badly typed."""
         t = time.time()
@@ -389,7 +412,7 @@ def format_context(passages: list[dict], now: float | None = None) -> str:
 
 
 def _cli(argv: list) -> int:
-    """python -m serve.memory DIR stats | list [N] | search QUERY | forget CONV | clear  - look at, search and edit the memory by hand."""
+    """python -m serve.memory DIR stats | list [N] | candidates [MIN_CONVS] | search QUERY | forget CONV | clear  - look at, search and edit the memory by hand."""
     if len(argv) < 2:
         print(_cli.__doc__)
         return 2
@@ -400,6 +423,10 @@ def _cli(argv: list) -> int:
         n = int(rest[0]) if rest else 20
         for rec in store._records[-n:]:
             print(f"{datetime.datetime.fromtimestamp(rec['t']):%Y-%m-%d %H:%M}  {rec['conv'][:8]}  {rec['role']:9} {rec['text'][:110]!r}")
+    elif cmd == "candidates":
+        n = int(rest[0]) if rest else 2
+        for c in store.patch_candidates(min_convs=n):
+            print(f"{c['convs']} conversations  {datetime.datetime.fromtimestamp(c['t']):%Y-%m-%d %H:%M}  {c['id']}  {c['text'][:110]!r}")
     elif cmd == "search" and rest:
         for p in store.search(" ".join(rest), k=5, min_score=0.0):
             print(f"{p['score']:6.2f}  {datetime.datetime.fromtimestamp(p['t']):%Y-%m-%d}  {p['role']:9} {p['text'][:140]!r}")

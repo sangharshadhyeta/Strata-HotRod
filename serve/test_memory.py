@@ -383,5 +383,38 @@ class TestEditing(unittest.TestCase):
         self.assertIsNone(self.st.add_note("tiny"))
 
 
+class TestPatchCandidates(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.st = MemoryStore(self.dir)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_fact_repeated_in_two_conversations_is_a_candidate_a_one_off_is_not(self):
+        self.st.add_turn("c1", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=1000.0)
+        self.st.add_turn("c2", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=2000.0)
+        self.st.add_turn("c3", "user", "The office printer is on the third floor of the main building", t=3000.0)
+        got = self.st.patch_candidates()
+        self.assertEqual(len(got), 1)
+        self.assertIn("orion-stage", got[0]["text"])
+        self.assertEqual((got[0]["convs"], got[0]["notes"]), (2, 2))
+        self.assertEqual(len(self.st.patch_candidates(min_convs=1)), 2)
+
+    def test_a_corrected_fact_stands_once_in_its_newest_form(self):
+        self.st.add_turn("c1", "user", "The staging server orion-stage keeps its nginx logs for 14 days", t=1000.0)
+        self.st.add_turn("c2", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=2000.0)
+        got = self.st.patch_candidates()
+        self.assertEqual(len(got), 1)
+        self.assertIn("30 days", got[0]["text"])
+        self.assertNotIn("14", got[0]["text"])
+
+    def test_same_conversation_repeats_do_not_count_and_nothing_is_changed(self):
+        self.st.add_turn("c1", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=1000.0)
+        self.st.add_turn("c1", "user", "The staging server orion-stage keeps its nginx logs for 30 days", t=2000.0)
+        self.assertEqual(self.st.patch_candidates(), [])
+        self.assertEqual(self.st.list_notes()["total"], 2)             # choosing writes and removes nothing
+
+
 if __name__ == "__main__":
     unittest.main()
