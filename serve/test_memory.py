@@ -35,7 +35,7 @@ class TestSearch(MemoryTestCase):
         self.store.add_turn("c", "assistant", "Budget notes: the budget was cut by ten percent in March.")
         res = self.store.search("budget review")
         self.assertEqual(res[0]["conv"], "a")
-        self.assertEqual(set(res[0]), {"text", "conv", "role", "t", "score"})
+        self.assertEqual(set(res[0]), {"text", "conv", "role", "t", "score", "id"})
         self.assertGreater(res[0]["score"], res[-1]["score"])
 
     def test_no_shared_words_returns_empty(self):
@@ -330,6 +330,57 @@ class TestStaleFacts(unittest.TestCase):
         self.store.add_turn("weak", "user", "a note that only mentions nginx once in passing about something else entirely", t=999.0)
         got = self.store.search("orion-stage nginx logs retention rotation days", k=1)
         self.assertIn("logrotate", got[0]["text"])
+
+
+class TestEditing(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.st = MemoryStore(self.dir)
+        self.st.add_turn("c1", "user", "The staging server keeps its nginx logs for 14 days", t=1000.0)
+        self.st.add_turn("c2", "user", "The office printer is on the third floor of the building", t=2000.0)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_list_is_newest_first_with_stable_ids(self):
+        got = self.st.list_notes()
+        self.assertEqual([n["text"][:10] for n in got["notes"]], ["The office", "The stagin"])
+        self.assertEqual(got["total"], 2)
+        again = MemoryStore(self.dir).list_notes()                    # the ids are the same after a reload
+        self.assertEqual([n["id"] for n in again["notes"]], [n["id"] for n in got["notes"]])
+        self.assertEqual(len(self.st.list_notes(offset=1, limit=1)["notes"]), 1)
+        self.assertEqual(self.st.list_notes(query="nginx logs")["total"], 1)
+
+    def test_edit_replaces_the_text_in_the_log_and_the_index(self):
+        nid = [n for n in self.st.list_notes()["notes"] if "nginx" in n["text"]][0]["id"]
+        new = self.st.edit_note(nid, "The staging server keeps its nginx logs for 30 days")
+        self.assertEqual(new["id"], nid)                              # the time is kept: the id too
+        self.assertIn("30 days", self.st.search("staging nginx logs")[0]["text"])
+        self.assertIn("30 days", MemoryStore(self.dir).list_notes(query="nginx")["notes"][0]["text"])
+        self.assertTrue(all("14" not in n["text"] for n in self.st.search("nginx logs days")))
+
+    def test_edit_with_touch_makes_it_the_newest(self):
+        nid = self.st.list_notes()["notes"][1]["id"]
+        new = self.st.edit_note(nid, "The staging server keeps its nginx logs for 30 days", touch=True)
+        self.assertGreater(new["t"], 2000.0)
+        self.assertIn("staging", self.st.list_notes()["notes"][0]["text"])
+
+    def test_bad_edits_change_nothing(self):
+        self.assertIsNone(self.st.edit_note("nope", "A perfectly long enough replacement text"))
+        nid = self.st.list_notes()["notes"][0]["id"]
+        self.assertIsNone(self.st.edit_note(nid, "short"))
+        self.assertIsNone(self.st.edit_note(nid, 5))
+        self.assertEqual(self.st.list_notes()["total"], 2)
+
+    def test_delete_and_add(self):
+        nid = self.st.list_notes()["notes"][0]["id"]
+        self.assertTrue(self.st.delete_note(nid))
+        self.assertFalse(self.st.delete_note(nid))
+        self.assertEqual(self.st.list_notes()["total"], 1)
+        self.assertEqual(MemoryStore(self.dir).list_notes()["total"], 1)
+        new = self.st.add_note("Remember that the deploy window is Tuesday evening")
+        self.assertEqual(self.st.list_notes()["notes"][0]["id"], new)
+        self.assertIsNone(self.st.add_note("tiny"))
 
 
 if __name__ == "__main__":
