@@ -439,6 +439,14 @@ def load(path: str | Path) -> dict:
 LORA_KEYS = ("path", "scale")
 
 
+def facts_args(cfg: dict) -> list[str]:
+    try:
+        from .facts_file import facts_args as _f
+    except ImportError:   # run as a script
+        from facts_file import facts_args as _f
+    return _f(cfg)
+
+
 def suffix_history_args(cfg: dict) -> list[str]:
     """The engine's "--suffix-history PATH": the file it keeps the tokens of every request in (the repeat drafter looks phrases up in it, and it is
     the tokens-only tier of the prompt cache).  Either setting saves tokens: the config's "suffix_history" names the file, and when it does not but

@@ -1,4 +1,5 @@
 """POST /v1/memory/search: the conversation memory as data (Service.memory_search)."""
+import os
 import shutil
 import tempfile
 import unittest
@@ -168,6 +169,57 @@ class MemoryToolToggles(unittest.TestCase):
         self.svc.memory = None
         with self.assertRaises(LookupError):
             self.svc.memory_tools()
+
+
+class FactsSync(unittest.TestCase):
+    """The server rewrites the engine's facts file when a note is added, edited or deleted."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        self.svc = Service(EndsInsideThinkingEngine(tok), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.store = MemoryStore(self.dir)
+        self.svc.memory = MemoryHook(self.store)
+        self.svc.facts_path = os.path.join(self.dir, "facts.bin")
+        self.svc.facts_min_convs = 2
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def facts(self):
+        from serve import facts_file
+        return facts_file.read(self.svc.facts_path, 248320)[0] if os.path.exists(self.svc.facts_path) else None
+
+    def test_a_note_added_by_hand_is_a_fact_at_once_and_follows_edit_and_delete(self):
+        r = self.svc.memory_notes("/v1/memory/add", {"text": "The staging server orion-stage keeps its nginx logs for 14 days"})
+        self.assertEqual(len(self.facts()), 1)
+        nid = r["id"]
+        self.svc.memory_notes("/v1/memory/edit", {"id": nid, "text": "The staging server orion-stage keeps its nginx logs for 30 days"})
+        got = self.facts()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(bytes(got[0]).decode(), "The staging server orion-stage keeps its nginx logs for 30 days")
+        self.svc.memory_notes("/v1/memory/delete", {"id": nid})
+        self.assertEqual(self.facts(), [])
+
+    def test_a_turn_said_once_is_not_a_fact_but_said_in_two_conversations_it_is(self):
+        self.store.add_turn("c1", "user", "Our staging server orion-stage keeps its nginx logs for 30 days")
+        self.svc.facts_sync()
+        self.assertEqual(self.facts(), [])
+        self.store.add_turn("c2", "user", "Our staging server orion-stage keeps its nginx logs for 30 days")
+        self.svc.facts_sync()
+        self.assertEqual(len(self.facts()), 1)
+
+    def test_nothing_is_rewritten_when_the_notes_did_not_change(self):
+        self.svc.memory_notes("/v1/memory/add", {"text": "The staging server orion-stage keeps its nginx logs for 14 days"})
+        t = os.stat(self.svc.facts_path).st_mtime_ns
+        self.svc.facts_sync()
+        self.svc.facts_sync(force=True)             # even a forced one finds the same bytes and writes nothing
+        self.assertEqual(os.stat(self.svc.facts_path).st_mtime_ns, t)
+
+    def test_off_without_a_path_or_a_memory(self):
+        self.svc.facts_path = None
+        self.svc.memory_notes("/v1/memory/add", {"text": "The staging server orion-stage keeps its nginx logs for 14 days"})
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "facts.bin")))
 
 
 if __name__ == "__main__":
