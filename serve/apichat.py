@@ -201,6 +201,25 @@ class ApiChats:
             chats = [self._summary(e) for e in reversed(self.entries.values())]
         return {"enabled": self.enabled, "size": self.size, "chats": chats}
 
+    def remove(self, entry_id: str) -> bool:
+        """Take one finished entry out of the list (False: no such entry, or its request is still running)."""
+        with self.cond:
+            e = self.entries.get(entry_id)
+            if e is None or e["state"] in ACTIVE:
+                return False
+            del self.entries[entry_id]
+            self.cond.notify_all()                 # a page following it sees the entry gone and stops
+            return True
+
+    def clear(self) -> int:
+        """Take every finished entry out of the list; the requests still running stay.  -> how many went."""
+        with self.cond:
+            gone = [k for k, e in self.entries.items() if e["state"] not in ACTIVE]
+            for k in gone:
+                del self.entries[k]
+            self.cond.notify_all()
+            return len(gone)
+
     def view(self, entry_id: str):
         """One entry in full (its reply as far as it has come), or None."""
         with self.cond:

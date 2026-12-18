@@ -260,5 +260,16 @@
   "tool.running": "Running",
   "tool.skipped": "Not run",
   "tool.writing": "Writing",
-  "undo": "Undo"
+  "undo": "Undo",
+  "api.remove": "Remove this request from the list",
+  "api.removeShort": "Remove",
+  "api.clear": "Clear",
+  "api.clearTitle": "Remove all finished API requests from this list",
+  "memory.search": "Search memory",
+  "memory.searching": "Searching…",
+  "memory.none": "No note matches",
+  "memory.edit": "Edit this note",
+  "memory.delete": "Delete this note",
+  "memory.save": "Save",
+  "memory.cancel": "Cancel"
 }

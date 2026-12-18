@@ -273,7 +273,77 @@ class Over(unittest.TestCase):
         self.svc.api_chats = ApiChats(enabled=False)
         _http(self.base, "/v1/chat/completions", _chat_body())
         listing = json.loads(_http(self.base, "/api/chats")[1])
-        self.assertEqual(listing, {"enabled": False, "size": 50, "chats": []})
+        self.assertEqual(listing, {"enabled": False, "size": 50, "chats": [], "memory": False})
+
+
+class RemoveAndClear(unittest.TestCase):
+    """The X on a row and Clear in the page's list: finished requests go, a running one stays."""
+
+    def _entry(self, chats, state):
+        e = chats.begin("/v1/chat/completions", _chat_body())
+        e["state"] = state
+        return e
+
+    def test_remove_takes_one_finished_entry_and_keeps_the_running_one(self):
+        chats = ApiChats()
+        done, running = self._entry(chats, "done"), self._entry(chats, "answering")
+        self.assertFalse(chats.remove(running["id"]))
+        self.assertFalse(chats.remove("nope"))
+        self.assertTrue(chats.remove(done["id"]))
+        self.assertEqual([c["id"] for c in chats.listing()["chats"]], [running["id"]])
+
+    def test_clear_removes_every_finished_entry_only(self):
+        chats = ApiChats()
+        for st in ("done", "disconnected", "done"):
+            self._entry(chats, st)
+        running = self._entry(chats, "waiting")
+        self.assertEqual(chats.clear(), 3)
+        self.assertEqual([c["id"] for c in chats.listing()["chats"]], [running["id"]])
+        self.assertEqual(chats.clear(), 0)
+
+
+class RemoveRoute(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "</think>\n\n" + ANSWER, max_context=CTX)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        self.svc.api_chats = ApiChats()
+        self.svc.memory = None
+
+    def _ids(self):
+        return [c["id"] for c in json.loads(_http(self.base, "/api/chats")[1])["chats"]]
+
+    def test_the_x_and_clear_through_the_route(self):
+        for _ in range(2):
+            self.assertEqual(_http(self.base, "/v1/chat/completions", _chat_body())[0], 200)
+        a, b = self._ids()
+        status, body = _http(self.base, "/api/chats/delete", {"id": a})
+        self.assertEqual((status, json.loads(body)), (200, {"removed": 1}))
+        self.assertEqual(self._ids(), [b])
+        self.assertEqual(json.loads(_http(self.base, "/api/chats/delete", {"id": a})[1]), {"removed": 0})
+        self.assertEqual(json.loads(_http(self.base, "/api/chats/delete", {"all": True})[1]), {"removed": 1})
+        self.assertEqual(self._ids(), [])
+
+    def test_a_bad_body_and_a_foreign_page_are_refused(self):
+        self.assertEqual(_http(self.base, "/api/chats/delete", {})[0], 400)
+        self.assertEqual(_http(self.base, "/api/chats/delete", {"all": "yes"})[0], 400)
+        status, _ = _http(self.base, "/api/chats/delete", {"all": True}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+    def test_the_list_says_whether_the_memory_is_on(self):
+        self.assertFalse(json.loads(_http(self.base, "/api/chats")[1])["memory"])
+        self.svc.memory = object()
+        self.assertTrue(json.loads(_http(self.base, "/api/chats")[1])["memory"])
 
 
 if __name__ == "__main__":

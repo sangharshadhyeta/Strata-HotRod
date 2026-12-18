@@ -4854,9 +4854,43 @@ class Service:
         found = self.memory.store.search(q[:self.memory.query_chars], k=k, max_chars=self.memory.max_chars, min_cover=float(cover))
         today = datetime.date.today()
         return {"object": "memory.search", "notice": MEMORY_HEADER,
-                "notes": [{"role": n["role"], "text": n["text"], "time": n["t"], "age": memory_age_label(n["t"], today),
+                "notes": [{"id": n["id"], "role": n["role"], "text": n["text"], "time": n["t"], "age": memory_age_label(n["t"], today),
                            "date": datetime.datetime.fromtimestamp(n["t"]).strftime("%Y-%m-%d %H:%M")}
                           for n in sorted(found, key=lambda n: n["t"])]}
+
+    def memory_notes(self, path: str, req: dict) -> dict:
+        """POST /v1/memory/notes | add | edit | delete: look at and change the stored notes (the endpoint a harness or the page uses).  Raises LookupError
+        when the memory is off or the id is unknown, ValueError for a bad body.  Note ids come from /v1/memory/search and /v1/memory/notes."""
+        if self.memory is None:
+            raise LookupError('the conversation memory is off (set "memory_path" in the config)')
+        store, op = self.memory.store, path.rsplit("/", 1)[-1]
+        if op == "notes":
+            off, lim, q = req.get("offset", 0), req.get("limit", 50), req.get("query", "")
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (off, lim)) or lim > 200 or not isinstance(q, str):
+                raise ValueError("offset, limit: whole numbers (limit up to 200); query: a string")
+            return {"object": "memory.notes", **store.list_notes(off, lim, q)}
+        if op == "add":
+            nid = store.add_note(req.get("text") if isinstance(req.get("text"), str) else "")
+            if nid is None:
+                raise ValueError("text: at least 20 characters")
+            return {"object": "memory.note", "id": nid}
+        nid = req.get("id")
+        if op == "edit":
+            if not isinstance(nid, str) or not isinstance(req.get("text"), str):
+                raise ValueError("send the note's id and the new text")
+            if len(req["text"].strip()) < 20:
+                raise ValueError("text: at least 20 characters")
+            note = store.edit_note(nid, req["text"], touch=req.get("touch") is True)
+            if note is None:
+                raise LookupError("no such note")
+            return {"object": "memory.note", **note}
+        if op == "delete":
+            if not isinstance(nid, str):
+                raise ValueError("send the note's id")
+            if not store.delete_note(nid):
+                raise LookupError("no such note")
+            return {"object": "memory.deleted", "id": nid}
+        raise LookupError("not found")
 
     def memory_for(self, messages, req, warm=False):
         """The conversation memory (serve/memory_hook.py): the messages with the notes block in the first user message, or the same list.  Off
@@ -6823,6 +6857,16 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
+                if path == "/api/chats/delete":              # the page's API requests list: the X on a row ({"id"}) and Clear ({"all": true})
+                    if not self._own_page("API requests can be removed from the list"):
+                        return
+                    if req.get("all") is True:
+                        self._json(200, {"removed": svc.api_chats.clear()})
+                    elif isinstance(req.get("id"), str):
+                        self._json(200, {"removed": int(svc.api_chats.remove(req["id"]))})
+                    else:
+                        raise ValueError('send {"id": "<request id>"} or {"all": true}')
+                    return
                 if path == "/v1/monitor/timeline":           # the Monitor's decode timeline: on / off (host times only)
                     if not self._own_page("the timeline can be switched on or off"):
                         return
@@ -6846,6 +6890,14 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path in ("/v1/memory/notes", "/v1/memory/add", "/v1/memory/edit", "/v1/memory/delete"):   # look at and change the stored notes
+                    if path != "/v1/memory/notes" and not self._own_page("notes can be changed"):
+                        return
+                    try:
+                        self._json(200, svc.memory_notes(path, req))
+                    except LookupError as e:
+                        self._json(404, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return
                 if path == "/v1/memory/search":              # the conversation memory as data, for a harness or a tool (read-only)
                     try:
@@ -7212,7 +7264,7 @@ def make_handler(svc: Service):
             the request that writes it, and a follower that goes away is simply dropped."""
             rest = path[len("/api/chats"):].strip("/")
             if not rest:
-                return self._json(200, svc.api_chats.listing())
+                return self._json(200, {**svc.api_chats.listing(), "memory": svc.memory is not None})   # "memory": the page shows its search box
             entry_id, _, tail = rest.partition("/")
             if tail == "":
                 view = svc.api_chats.view(entry_id)

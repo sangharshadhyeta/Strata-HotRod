@@ -322,6 +322,17 @@ main { flex: 1; min-height: 0; display: flex; }
 .sidebar-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 .sidebar-group { margin: 0; padding: var(--st-s-3) 8px var(--st-s-1); font-size: var(--st-fs-xs);
                  font-weight: var(--st-fw-bold); letter-spacing: .04em; text-transform: uppercase; color: var(--st-ink-muted); }
+.memory-box { padding: 0 8px 4px; }
+.memory-results { max-height: 40vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
+.memory-note__head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.memory-note__actions { display: flex; flex: none; }
+.memory-note__actions .st-btn--icon { width: 26px; height: 26px; }
+.memory-note__actions .st-icon { width: 14px; height: 14px; }
+.memory-note__box { width: 100%; resize: vertical; font-size: var(--st-fs-sm); }
+.memory-note__bar { display: flex; gap: 6px; padding-top: 4px; }
+.memory-note { font-size: var(--st-fs-sm); padding: 6px 8px; border-radius: var(--st-r-md); background: var(--st-surface-2); overflow-wrap: anywhere; }
+.api-group { display: flex; align-items: center; justify-content: space-between; }
+.api-clear { padding: 0 8px; min-height: 22px; font-size: var(--st-fs-xs); letter-spacing: 0; text-transform: none; }
 .chat-item { display: flex; align-items: center; gap: 2px; border-radius: var(--st-r-md); }
 .chat-item.on { background: var(--st-surface-2); }
 .chat-item__title { flex: 1; min-width: 0; border: 0; background: transparent; cursor: pointer; text-align: left;

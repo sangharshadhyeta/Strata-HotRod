@@ -6,6 +6,7 @@ Standard library only, no regular expressions. The log is <directory>/memory.jso
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -103,6 +104,11 @@ def _parse_record(line: str) -> dict | None:
     return None
 
 
+def note_id(conv: str, role: str, t: float) -> str:
+    """A note's id: a short hash of what makes it that note (its conversation, role and time); the same on every load, not stored in the log."""
+    return hashlib.sha1(f"{conv}\x00{role}\x00{t!r}".encode("utf-8", "replace")).hexdigest()[:12]
+
+
 class _Passage:
     __slots__ = ("text", "conv", "role", "t", "tf", "length", "toks")
 
@@ -197,7 +203,7 @@ class MemoryStore:
                 if same is not None:
                     if p.t > chosen[same]["t"]:
                         total -= len(chosen[same]["text"])
-                        chosen[same] = {"text": p.text, "conv": p.conv, "role": p.role, "t": p.t, "score": score}
+                        chosen[same] = {"text": p.text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t)}
                         chosen_toks[same] = p.toks
                         total += len(p.text)
                     continue
@@ -208,10 +214,51 @@ class MemoryStore:
                     if chosen:
                         break
                     text = text[:max(max_chars - 3, 0)] + "..."  # the first passage is cut rather than dropped
-                chosen.append({"text": text, "conv": p.conv, "role": p.role, "t": p.t, "score": score})
+                chosen.append({"text": text, "conv": p.conv, "role": p.role, "t": p.t, "score": score, "id": note_id(p.conv, p.role, p.t)})
                 chosen_toks.append(p.toks)
                 total += len(text)
             return chosen
+
+    def list_notes(self, offset: int = 0, limit: int = 50, query: str = "") -> dict:
+        """The stored notes (whole turns), newest first: {"total", "notes": [{"id", "conv", "role", "t", "text"}]}.  `query`: only notes that contain
+        all its words (after stemming); the order stays newest first."""
+        qtoks = set(tokenize(query))
+        with self._lock:
+            recs = sorted((r for r in self._records if not qtoks or qtoks <= set(tokenize(r["text"]))), key=lambda r: r["t"], reverse=True)
+            page = recs[max(offset, 0):max(offset, 0) + max(limit, 0)]
+            return {"total": len(recs), "notes": [{"id": note_id(r["conv"], r["role"], r["t"]), "conv": r["conv"], "role": r["role"],
+                                                   "t": r["t"], "text": r["text"]} for r in page]}
+
+    def add_note(self, text: str, role: str = "user", conv: str = "manual") -> str | None:
+        """Add a note by hand (a fact to keep): its id, or None for text that is too short / badly typed."""
+        t = time.time()
+        return note_id(conv, role, t) if self.add_turn(conv, role, text, t=t) else None
+
+    def edit_note(self, nid: str, text: str, touch: bool = False) -> dict | None:
+        """Replace a note's text (a stale fact corrected).  `touch`: also give it the time of now, so it counts as the newest.  -> the note, or None
+        (no such id, or the text is too short / badly typed).  The note keeps its conversation; its id changes only with `touch`."""
+        if not isinstance(text, str) or len(text.strip()) < MIN_TURN_CHARS:
+            return None
+        with self._lock:
+            for rec in self._records:
+                if note_id(rec["conv"], rec["role"], rec["t"]) == nid:
+                    rec["text"] = text.strip()[:self.max_turn_chars]
+                    if touch:
+                        rec["t"] = time.time()
+                    self._write_all()
+                    self._build_index()
+                    return {"id": note_id(rec["conv"], rec["role"], rec["t"]), "conv": rec["conv"], "role": rec["role"], "t": rec["t"], "text": rec["text"]}
+        return None
+
+    def delete_note(self, nid: str) -> bool:
+        with self._lock:
+            keep = [r for r in self._records if note_id(r["conv"], r["role"], r["t"]) != nid]
+            if len(keep) == len(self._records):
+                return False
+            self._records = keep
+            self._write_all()
+            self._build_index()
+            return True
 
     def forget(self, conv: str | None = None, before: float | None = None) -> int:
         """Remove the turns of conv and/or the turns older than before. Returns the number of turns removed."""

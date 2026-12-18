@@ -104,13 +104,14 @@ function chatItem(c) {
   return row;
 }
 // the side panel shows when Saved chats is on, or when the server has API requests to list (then only that section)
-function apiPanelOn() { return listOn || !!(apiList && apiList.enabled && apiList.chats.length); }
+function apiPanelOn() { return listOn || !!(apiList && ((apiList.enabled && apiList.chats.length) || apiList.memory)); }
 function renderSidebar() {
   const panel = apiPanelOn();
   $("sidebar").hidden = !panel;
   if (!panel) return;
   // Saved chats off: the panel holds the API section only; the chat controls (search, New chat, count) stay hidden
   $("sidebar-new").hidden = $("sidebar-search").hidden = $("sidebar-foot").hidden = !listOn;
+  $("memory-box").hidden = !(apiList && apiList.memory);          // the conversation memory is on in the server: its search box
   // the search reads every chat's message text, so the whole store is in memory after the first load
   const list = listOn ? H.filterChats(chats, sidebarQuery, untitled()) : [];
   const box = $("sidebar-list");
@@ -118,7 +119,15 @@ function renderSidebar() {
   // the API requests come first, under their own heading (hidden while a search is typed: it searches the chats)
   const apis = apiList && apiList.enabled && !sidebarQuery.trim() ? apiList.chats : [];
   if (apis.length) {
-    box.appendChild(node("p", "sidebar-group", tr("api.group", "API requests")));
+    const head = node("div", "sidebar-group api-group");
+    head.appendChild(node("span", "", tr("api.group", "API requests")));
+    if (apis.some((a) => a.state !== "waiting" && a.state !== "answering")) {
+      const clear = node("button", "st-btn api-clear", tr("api.clear", "Clear"));
+      clear.dataset.apiClear = "1";
+      clear.title = tr("api.clearTitle", "Remove all finished API requests from this list");
+      head.appendChild(clear);
+    }
+    box.appendChild(head);
     for (const a of apis) box.appendChild(apiItem(a));
   }
   if (!listOn) return;
@@ -458,9 +467,67 @@ function apiItem(a) {
   row.dataset.api = a.id;
   const t = a.preview || tr("api.untitled", "API request");
   const state = a.state === "waiting" ? tr("api.waiting", "waiting") : a.state === "answering" ? tr("api.answering", "answering") : "";
+  // a request still running shows its state; a finished one has the X (a running one cannot be removed)
   row.innerHTML = `<button class="chat-item__title" data-open-api title="${esc(t)}">${esc(t)}</button>` +
-    (state ? `<span class="chat-item__actions muted small">${esc(state)}</span>` : "");
+    (state ? `<span class="chat-item__actions muted small">${esc(state)}</span>`
+           : `<span class="chat-item__actions"><button class="st-btn st-btn--icon" data-api-remove aria-label="${esc(tr("api.remove", "Remove this request from the list"))}" title="${esc(tr("api.removeShort", "Remove"))}">${icon("x")}</button></span>`);
   return row;
+}
+// the X on a row ({id}) and Clear ({all}): the server forgets finished requests; nothing is kept in the browser
+async function removeApi(body) {
+  try {
+    const r = await fetch("api/chats/delete", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
+    if (!r.ok) return;
+  } catch (e) { return; }
+  apiDrawn = "";                                        // draw again whatever the list says
+  await loadApiList();
+}
+// the conversation memory (docs/MEMORY.md): Enter in the box asks the server for the best notes; they are quotations, shown as text
+async function searchMemory() {
+  const q = $("memory-search").value.trim(), out = $("memory-results");
+  if (!q) { out.innerHTML = ""; return; }
+  out.innerHTML = `<p class="muted small">${esc(tr("memory.searching", "Searching…"))}</p>`;
+  let j;
+  try {
+    const r = await fetch("v1/memory/search", {method: "POST", headers: headers(true), body: JSON.stringify({query: q, k: 5})});
+    j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+  } catch (e) { out.innerHTML = `<p class="muted small">${esc(String(e.message || e))}</p>`; return; }
+  if (!j.notes.length) { out.innerHTML = `<p class="muted small">${esc(tr("memory.none", "No note matches"))}</p>`; return; }
+  out.innerHTML = j.notes.slice().reverse().map((n) =>        // the newest first
+    `<div class="memory-note" data-id="${esc(n.id)}"><div class="memory-note__head muted small"><span>${esc(n.date)} · ${esc(n.age)} · ${esc(n.role)}</span>` +
+    `<span class="memory-note__actions"><button class="st-btn st-btn--icon" data-note-edit title="${esc(tr("memory.edit", "Edit this note"))}" aria-label="${esc(tr("memory.edit", "Edit this note"))}">${icon("edit")}</button>` +
+    `<button class="st-btn st-btn--icon" data-note-delete title="${esc(tr("memory.delete", "Delete this note"))}" aria-label="${esc(tr("memory.delete", "Delete this note"))}">${icon("x")}</button></span></div>` +
+    `<div class="memory-note__text">${esc(n.text)}</div></div>`).join("");
+}
+async function memoryCall(op, body) {
+  const r = await fetch("v1/memory/" + op, {method: "POST", headers: headers(true), body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+  return j;
+}
+// the pencil turns a note's text into a box (Save / Cancel); the X deletes it; both go to the server, which rewrites the log
+function memoryNoteClick(e) {
+  const note = e.target.closest(".memory-note");
+  if (!note) return;
+  const id = note.dataset.id, text = note.querySelector(".memory-note__text");
+  if (e.target.closest("[data-note-delete]")) {
+    memoryCall("delete", {id}).then(() => note.remove()).catch((err) => { text.textContent = String(err.message || err); });
+  } else if (e.target.closest("[data-note-edit]") && !note.querySelector("textarea")) {
+    const box = document.createElement("textarea");
+    box.className = "st-input memory-note__box";
+    box.value = text.textContent;
+    box.rows = 4;
+    const bar = node("div", "memory-note__bar");
+    const save = node("button", "st-btn", tr("memory.save", "Save")), cancel = node("button", "st-btn", tr("memory.cancel", "Cancel"));
+    bar.append(save, cancel);
+    const old = text.textContent;
+    text.replaceChildren(box, bar);
+    cancel.onclick = () => { text.textContent = old; };
+    save.onclick = () => memoryCall("edit", {id, text: box.value, touch: true})
+      .then((r) => { text.textContent = r.text; note.dataset.id = r.id; })
+      .catch((err) => { text.textContent = old + "  (" + String(err.message || err) + ")"; });
+  }
 }
 let apiDrawn = "";                    // the list as last drawn: a poll that changes nothing draws nothing
 async function loadApiList() {
@@ -614,12 +681,25 @@ function initChats() {
   $("sidebar-toggle").onclick = () => setSidebar(!sidebarOpen, true);
   startApiPoll();
   $("sidebar-new").onclick = startChat;
+  $("memory-results").addEventListener("click", memoryNoteClick);
+  $("memory-search").addEventListener("keydown", (e) => { if (e.key === "Enter") searchMemory(); });
+  $("memory-search").addEventListener("input", () => { if (!$("memory-search").value.trim()) $("memory-results").innerHTML = ""; });
   $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });
   $("sidebar-list").addEventListener("click", (e) => {
     // a click inside the rename field is caret placement, not a click on the row: the row's handler would open the chat,
     // which re-renders the list and takes the field away mid-click
     if (e.target.closest(".chat-item__input")) return;
+    if (e.target.closest("[data-api-clear]")) {
+      if (apiOpen) { clearApi(); renderChat(); }
+      removeApi({all: true});
+      return;
+    }
     const api = e.target.closest(".api-item");
+    if (api && e.target.closest("[data-api-remove]")) {
+      if (apiOpen === api.dataset.api) { clearApi(); renderChat(); }
+      removeApi({id: api.dataset.api});
+      return;
+    }
     if (api) {                                         // the open one again: back to the chat on the screen
       if (apiOpen === api.dataset.api) closeApi();
       else openApi(api.dataset.api);
