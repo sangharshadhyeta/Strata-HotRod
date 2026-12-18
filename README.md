@@ -331,6 +331,15 @@ Measured on Qwen3.8-Flash-Next on one RTX 3060 (UD-Q4_K_XL): a decode window tak
 **Also:** MTP speculation (up to 3 drafted tokens; `--mtp`, `--spec 4` for Qwen4) · conversation cache (a 45K-token follow-up
 in about 0.4 s) · optional vision · the Monitor and About pages ([What you see](#what-you-see)).
 
+**Memory and history (all off unless configured).** A **conversation memory** keeps notes from earlier conversations, finds the best ones with
+BM25 and puts them in the first user message, with a notice that they are quotations (`"memory_path"`;
+[docs/MEMORY.md](docs/MEMORY.md)). The same notes are served as data by `POST /v1/memory/search` and can be listed, added, edited and
+deleted through `/v1/memory/*`; a built-in `search_memory` tool for the web chat's model and a `strata_memory_search` tool for AI
+assistants each have their own switch. A **token history** (`--suffix-history`, 32 MiB at the default) lets the repeat drafter use text from earlier requests
+([docs/TOKEN-HISTORY.md](docs/TOKEN-HISTORY.md)); it gave no speed-up on Qwen4 with MTP, and output is unchanged. An experimental **n-gram patch**
+(`--ple-patch`, [docs/PLE-PATCH.md](docs/PLE-PATCH.md)) is off, because no cheap way to write it worked. What each costs in RAM, and nothing when off:
+[docs/FOOTPRINT.md](docs/FOOTPRINT.md). A template for your own harness: `tools/memory/harness_template.py`.
+
 </div>
 
 ## Can Qwen3.8-Flash-Next run on an RTX 3060 12 GB with low RAM?
@@ -929,5 +938,19 @@ supporting evidence and not a proof of the rule used here.
   expert, or experts kept) by optimising the allocation against the model's own calibration loss, with the weights themselves
   left untouched. `STRATA_LAYER_SENS` borrows only RCO's idea of spending a fixed budget unevenly across layers, using a
   measured per-layer error map instead of RCO's gradient-based search, and the engine's per-layer learning (`STRATA_LAYER_LEARN`) now measures that error itself from the work it does anyway, so each layer settles on its own skip threshold. GSQ's idea of choosing the rounding against block-output reconstruction on calibration text, and RCO's of spending a fixed budget unevenly, are what the data-aware low-rank copies (`STRATA_LOWRANK`, 4-bit factors fitted against the layer's own activations) borrow; the copies are opt-in and not shown to beat skipping in the engine.
+</div>
+</details>
+
+<details>
+<summary><b>Research behind the memory, the token history and the n-gram patch</b></summary>
+
+<div align="justify">
+
+- **Delta N-gram** ([2610.31125](https://arxiv.org/abs/2610.31125)): the sparse patch on the n-gram table and its blend-and-decay update, which `--ple-patch` implements; the paper's trained writer is not built here.
+- **Temporal Validity in Retrieval Memory** ([2606.26511](https://arxiv.org/abs/2606.26511)) and **STALE** ([2605.06527](https://arxiv.org/abs/2605.06527)): why a memory must treat a changed fact differently from a duplicate; the memory's newer-wins rule and its stale-fact test follow from them.
+- **EngramEdit** ([2610.10533](https://arxiv.org/abs/2610.10533)): fact editing in n-gram memory, read as related work.
+
+What was taken, what was not, and what our tests found: [docs/RESEARCH-memory.md](docs/RESEARCH-memory.md).
+
 </div>
 </details>
