@@ -14284,15 +14284,17 @@ int main(int argc, char** argv) {
         // request drafts from itself is unchanged). A request is absorbed when the next one starts and at QUIT; saved every 2 minutes it changed.
         std::unique_ptr<strata::spec::SuffixDrafter> sfx_base;
         std::vector<int32_t> sfx_last_seq;
-        bool sfx_base_dirty = false;
-        Clock::time_point sfx_base_saved = Clock::now();
+        bool sfx_force_rewrite = false;   // the file is to be written whole (it was damaged, old, or the history dropped its oldest half)
         if (!o.suffix_history.empty() && o.suffix_draft > 0) {
             sfx_base = std::make_unique<strata::spec::SuffixDrafter>(std::max(1, o.suffix_draft), 64, (size_t) o.suffix_history_tokens);
             std::string herr;
             std::error_code hec;
             if (std::filesystem::exists(o.suffix_history, hec)) {
-                if (sfx_base->load_history(o.suffix_history, (uint32_t) g.n_vocab, herr))
-                    std::fprintf(stderr, "strata serve: suffix history: %zu tokens read from %s\n", sfx_base->size(), o.suffix_history.c_str());
+                if (sfx_base->load_history(o.suffix_history, (uint32_t) g.n_vocab, herr)) {
+                    std::fprintf(stderr, "strata serve: suffix history: %zu tokens read from %s%s%s\n", sfx_base->size(), o.suffix_history.c_str(),
+                                 herr.empty() ? "" : " - ", herr.c_str());
+                    sfx_force_rewrite = sfx_base->needs_rewrite();   // a bad tail, a first-version file or a file larger than the capacity: written anew with the first request
+                }
                 else
                     std::fprintf(stderr, "strata serve: suffix history ignored: %s (a new file is written at the next save)\n", herr.c_str());
             } else {
@@ -14300,18 +14302,23 @@ int main(int argc, char** argv) {
             }
             sfx.set_base(sfx_base.get());
         }
-        auto sfx_absorb_last = [&]() {   // the request that just ended (its prompt and what it produced) joins the persistent history
+        // A request that ended joins the persistent history and is written at once, while the engine is idle: only its new tokens are appended
+        // to the file (a whole rewrite only when the history dropped its oldest half or the file was not clean), so a crash loses at most the
+        // request in flight and nothing waits on a timer.
+        auto sfx_absorb_last = [&]() {
             if (!sfx_base) return;
             const std::vector<int32_t>& h = sfx.history();
             if (h.empty()) return;
-            if (sfx_base->absorb(h, sfx_last_seq) > 0) sfx_base_dirty = true;
+            const size_t comp0 = sfx_base->compactions();
+            const size_t added = sfx_base->absorb(h, sfx_last_seq);
             sfx_last_seq = h;
-        };
-        auto sfx_save = [&](const char* why) {
-            if (!sfx_base) return;
+            if (added == 0 && !sfx_force_rewrite) return;
             std::string herr;
-            if (sfx_base->save_history(o.suffix_history, (uint32_t) g.n_vocab, herr)) { sfx_base_dirty = false; sfx_base_saved = Clock::now(); }
-            else std::fprintf(stderr, "strata serve: suffix history not saved (%s): %s\n", why, herr.c_str());
+            const bool whole = sfx_force_rewrite || sfx_base->compactions() != comp0;
+            const bool ok = whole ? sfx_base->save_history(o.suffix_history, (uint32_t) g.n_vocab, herr)
+                                  : sfx_base->append_history(o.suffix_history, (uint32_t) g.n_vocab, added, herr);
+            sfx_force_rewrite = !ok;
+            if (!ok) std::fprintf(stderr, "strata serve: suffix history not written: %s\n", herr.c_str());
         };
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -15492,10 +15499,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
-            if (sfx_base) {
-                if (line == "QUIT") { sfx_absorb_last(); sfx_save("exit"); }
-                else if (sfx_base_dirty && Clock::now() - sfx_base_saved >= std::chrono::seconds(120)) sfx_save("periodic");
-            }
+            if (sfx_base && line == "QUIT") sfx_absorb_last();   // normally a no-op: the last request was written when it ended
             if (line == "QUIT") break;
             // the RAM tier's restore (started after the last request, below) runs while the server waits for a line: it is
             // stopped and joined here, before this request reads the tier, the guard below or the drive
@@ -20771,6 +20775,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: WARNING: KV streaming overflowed in this request: more blocks were selected than VRAM slots, "
                                          "so some selected context was left out of attention (more resident cells: --kv-resident)\n");
             }
+            sfx_absorb_last();   // --suffix-history: this request is over; its text joins the persistent history now, while the engine is idle
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);

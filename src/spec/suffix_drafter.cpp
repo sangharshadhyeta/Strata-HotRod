@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace strata::spec {
 
@@ -126,6 +127,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
 
 void SuffixDrafter::compact(size_t keep) {
     if (keep >= hist_.size()) return;
+    ++compactions_;
     std::vector<int32_t> tail(hist_.end() - (ptrdiff_t) keep, hist_.end());
     std::fill(table_.begin(), table_.end(), Slot{});
     hist_.clear();
@@ -148,11 +150,18 @@ size_t SuffixDrafter::absorb(const std::vector<int32_t>& seq, const std::vector<
 }
 
 namespace {
-constexpr char kHistMagic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+constexpr char kHistMagic1[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};   // the first version: one record, a whole-file checksum
+constexpr char kHistMagic2[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '2'};   // the append log
 uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
+}
+bool write_record(FILE* f, const int32_t* toks, size_t n) {
+    const uint32_t n32 = (uint32_t) n;
+    uint64_t h = fnv(&n32, 4);
+    h = fnv(toks, n * sizeof(int32_t), h);
+    return std::fwrite(&n32, 4, 1, f) == 1 && (n == 0 || std::fwrite(toks, sizeof(int32_t), n, f) == n) && std::fwrite(&h, 8, 1, f) == 1;
 }
 }  // namespace
 
@@ -160,44 +169,76 @@ bool SuffixDrafter::save_history(const std::string& path, uint32_t vocab_tag, st
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { err = "suffix history: cannot write " + tmp; return false; }
-    const uint32_t ver = 1;
-    const uint64_t n = hist_.size();
-    uint64_t h = fnv(kHistMagic, 8);
-    h = fnv(&ver, 4, h); h = fnv(&vocab_tag, 4, h); h = fnv(&n, 8, h);
-    h = fnv(hist_.data(), hist_.size() * sizeof(int32_t), h);
-    bool ok = std::fwrite(kHistMagic, 1, 8, f) == 8 && std::fwrite(&ver, 4, 1, f) == 1 && std::fwrite(&vocab_tag, 4, 1, f) == 1 &&
-              std::fwrite(&n, 8, 1, f) == 1 && (hist_.empty() || std::fwrite(hist_.data(), sizeof(int32_t), hist_.size(), f) == hist_.size()) &&
-              std::fwrite(&h, 8, 1, f) == 1;
+    const uint32_t ver = 2;
+    bool ok = std::fwrite(kHistMagic2, 1, 8, f) == 8 && std::fwrite(&ver, 4, 1, f) == 1 && std::fwrite(&vocab_tag, 4, 1, f) == 1;
+    if (ok && !hist_.empty()) ok = write_record(f, hist_.data(), hist_.size());
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) { std::remove(tmp.c_str()); err = "suffix history: write to " + tmp + " failed"; return false; }
     if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); err = "suffix history: cannot move " + tmp + " to " + path; return false; }
     return true;
 }
 
+bool SuffixDrafter::append_history(const std::string& path, uint32_t vocab_tag, size_t count, std::string& err) const {
+    if (count == 0) return true;
+    if (count > hist_.size()) count = hist_.size();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return save_history(path, vocab_tag, err);      // no file yet: the whole history, atomically
+    std::fclose(f);
+    f = std::fopen(path.c_str(), "ab");
+    if (!f) { err = "suffix history: cannot append to " + path; return false; }
+    const bool ok = write_record(f, hist_.data() + (hist_.size() - count), count);
+    const bool closed = std::fclose(f) == 0;
+    if (!ok || !closed) { err = "suffix history: append to " + path + " failed"; return false; }
+    return true;
+}
+
 bool SuffixDrafter::load_history(const std::string& path, uint32_t vocab_tag, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "suffix history: cannot open " + path; return false; }
-    char magic[8]; uint32_t ver = 0, tag = 0; uint64_t n = 0;
-    bool ok = std::fread(magic, 1, 8, f) == 8 && std::fread(&ver, 4, 1, f) == 1 && std::fread(&tag, 4, 1, f) == 1 && std::fread(&n, 8, 1, f) == 1;
-    if (!ok || std::string(magic, 8) != std::string(kHistMagic, 8)) { std::fclose(f); err = "suffix history: " + path + " is not a history file"; return false; }
-    if (ver != 1) { std::fclose(f); err = "suffix history: " + path + " has format version " + std::to_string(ver); return false; }
+    char magic[8]; uint32_t ver = 0, tag = 0;
+    bool ok = std::fread(magic, 1, 8, f) == 8 && std::fread(&ver, 4, 1, f) == 1 && std::fread(&tag, 4, 1, f) == 1;
+    const bool v1 = ok && std::memcmp(magic, kHistMagic1, 8) == 0, v2 = ok && std::memcmp(magic, kHistMagic2, 8) == 0;
+    if (!v1 && !v2) { std::fclose(f); err = "suffix history: " + path + " is not a history file"; return false; }
     if (tag != vocab_tag) { std::fclose(f); err = "suffix history: " + path + " is for another vocabulary (" + std::to_string(tag) + ", this model has " + std::to_string(vocab_tag) + ")"; return false; }
-    if (n > (1ull << 33)) { std::fclose(f); err = "suffix history: " + path + " has an impossible length"; return false; }
-    std::vector<int32_t> toks((size_t) n);
-    ok = n == 0 || std::fread(toks.data(), sizeof(int32_t), toks.size(), f) == toks.size();
-    uint64_t sum = 0;
-    ok = ok && std::fread(&sum, 8, 1, f) == 1;
-    std::fclose(f);
-    if (!ok) { err = "suffix history: " + path + " is truncated"; return false; }
-    uint64_t h = fnv(kHistMagic, 8);
-    h = fnv(&ver, 4, h); h = fnv(&tag, 4, h); h = fnv(&n, 8, h); h = fnv(toks.data(), toks.size() * sizeof(int32_t), h);
-    if (h != sum) { err = "suffix history: " + path + " fails its checksum (damaged)"; return false; }
+    std::vector<int32_t> toks;
+    bool tail_bad = false;
+    if (v1) {   // version 1: a count, the ids, a checksum of the whole file
+        uint64_t n = 0;
+        ok = std::fread(&n, 8, 1, f) == 1 && n <= (1ull << 33);
+        if (ok) { toks.resize((size_t) n); ok = n == 0 || std::fread(toks.data(), sizeof(int32_t), toks.size(), f) == toks.size(); }
+        uint64_t sum = 0;
+        ok = ok && std::fread(&sum, 8, 1, f) == 1;
+        if (ok) {
+            uint64_t h = fnv(kHistMagic1, 8);
+            h = fnv(&ver, 4, h); h = fnv(&tag, 4, h); h = fnv(&n, 8, h); h = fnv(toks.data(), toks.size() * sizeof(int32_t), h);
+            ok = h == sum;
+        }
+        std::fclose(f);
+        if (!ok) { err = "suffix history: " + path + " is damaged"; return false; }
+    } else {    // version 2: records until the end of the file; a bad last record ends the read
+        for (;;) {
+            uint32_t n32 = 0;
+            const size_t got = std::fread(&n32, 1, 4, f);
+            if (got == 0) break;                                   // a clean end
+            if (got != 4 || n32 > (1u << 31)) { tail_bad = true; break; }
+            std::vector<int32_t> rec(n32);
+            uint64_t sum = 0;
+            if ((n32 != 0 && std::fread(rec.data(), sizeof(int32_t), n32, f) != n32) || std::fread(&sum, 8, 1, f) != 1) { tail_bad = true; break; }
+            uint64_t h = fnv(&n32, 4);
+            h = fnv(rec.data(), rec.size() * sizeof(int32_t), h);
+            if (h != sum) { tail_bad = true; break; }
+            toks.insert(toks.end(), rec.begin(), rec.end());
+        }
+        std::fclose(f);
+    }
     for (int32_t t : toks) if (t < 0 || (uint32_t) t >= vocab_tag) { err = "suffix history: " + path + " holds a token id outside the vocabulary"; return false; }
     std::fill(table_.begin(), table_.end(), Slot{});
     hist_.clear();
     last_match_ = 0;
     const size_t keep = std::min(toks.size(), capacity_tokens_ * 3 / 4);
     append(toks.data() + (toks.size() - keep), keep);
+    needs_rewrite_ = v1 || tail_bad || keep < toks.size();
+    if (tail_bad) err = "suffix history: " + path + " ended in a damaged record, which was dropped";
     return true;
 }
 

@@ -195,28 +195,85 @@ void base_tests() {
     check(rq_old.propose(3, out) == 0, "the oldest text was dropped");
     SuffixDrafter huge(3, 32, 100);
     check(huge.absorb(seq_of(1, 500), {}) == 50 && huge.size() == 50, "a request larger than half the capacity keeps its tail");
-    // 6. the file: round trip, another vocabulary, damage
+    // 6. the file, an append log: round trip, appended requests, another vocabulary, damage
     const std::string path = "suffix_history_selftest.bin";
     std::string err;
+    std::remove(path.c_str());
     SuffixDrafter a(3, 32, 4096), b(3, 32, 4096);
     a.append(old_text.data(), old_text.size());
     check(a.save_history(path, 248320, err), "save");
-    check(b.load_history(path, 248320, err) && b.size() == a.size() && b.history() == a.history(), "a saved history loads back identical");
+    check(b.load_history(path, 248320, err) && b.size() == a.size() && b.history() == a.history() && !b.needs_rewrite(), "a saved history loads back identical");
+    // a request that ends is appended: only its own tokens are written, and the file reads back as the whole
+    const std::vector<int32_t> rq_a = seq_of(7000, 50), rq_b = seq_of(8000, 70);
+    a.append(rq_a.data(), rq_a.size());
+    check(a.append_history(path, 248320, rq_a.size(), err), "append the first request");
+    a.append(rq_b.data(), rq_b.size());
+    check(a.append_history(path, 248320, rq_b.size(), err), "append the second request");
+    SuffixDrafter b2(3, 32, 4096);
+    check(b2.load_history(path, 248320, err) && b2.history() == a.history() && !b2.needs_rewrite(), "the base file and two appended requests read back as the whole history");
+    check(a.append_history(path, 248320, 0, err), "appending nothing is fine");
+    // no file yet: the first append writes the whole thing
+    const std::string fresh = "suffix_history_selftest_new.bin";
+    std::remove(fresh.c_str());
+    SuffixDrafter nf(3, 32, 4096);
+    nf.append(rq_a.data(), rq_a.size());
+    check(nf.append_history(fresh, 248320, rq_a.size(), err), "append to a missing file creates it");
+    SuffixDrafter nf2(3, 32, 4096);
+    check(nf2.load_history(fresh, 248320, err) && nf2.history() == nf.history(), "...and it loads");
+    std::remove(fresh.c_str());
     SuffixDrafter c(3, 32, 4096);
     c.append(7);
     check(!c.load_history(path, 151936, err) && err.find("another vocabulary") != std::string::npos && c.size() == 1, "another vocabulary is refused and nothing changes");
     SuffixDrafter tiny(3, 32, 100);
-    check(tiny.load_history(path, 248320, err) && tiny.size() == 75, "a file larger than the capacity loads its last 3/4 of it");
-    {
-        FILE* f = std::fopen(path.c_str(), "r+b");
+    check(tiny.load_history(path, 248320, err) && tiny.size() == 75 && tiny.needs_rewrite(), "a file larger than the capacity loads its last 3/4 and asks to be rewritten");
+    {   // a crash in the middle of an append: the last record is cut short; the records before it are kept
+        std::vector<char> bytes;
+        { FILE* f = std::fopen(path.c_str(), "rb"); int ch; while ((ch = std::fgetc(f)) != EOF) bytes.push_back((char) ch); std::fclose(f); }
+        const std::string cut = "suffix_history_selftest_cut.bin";
+        { FILE* f = std::fopen(cut.c_str(), "wb"); std::fwrite(bytes.data(), 1, bytes.size() - 20, f); std::fclose(f); }
+        SuffixDrafter d(3, 32, 4096);
+        check(d.load_history(cut, 248320, err) && d.size() == old_text.size() + rq_a.size() && d.needs_rewrite() && err.find("damaged record") != std::string::npos,
+              "a half-written last record is dropped, the records before it kept, a rewrite asked for");
+        check(d.save_history(cut, 248320, err), "the rewrite");
+        SuffixDrafter d2(3, 32, 4096);
+        check(d2.load_history(cut, 248320, err) && d2.history() == d.history() && !d2.needs_rewrite(), "after the rewrite the file is clean");
+        std::remove(cut.c_str());
+    }
+    {   // a flipped byte inside the only record: nothing is trusted, the file is dropped on the next rewrite
+        const std::string one = "suffix_history_selftest_one.bin";
+        SuffixDrafter e(3, 32, 4096);
+        e.append(old_text.data(), old_text.size());
+        e.save_history(one, 248320, err);
+        FILE* f = std::fopen(one.c_str(), "r+b");
         std::fseek(f, 30, SEEK_SET);
         const char z = 0x55;
         std::fwrite(&z, 1, 1, f);
         std::fclose(f);
+        SuffixDrafter g(3, 32, 4096);
+        check(g.load_history(one, 248320, err) && g.size() == 0 && g.needs_rewrite(), "a damaged only-record gives an empty history and asks for a rewrite");
+        std::remove(one.c_str());
     }
-    SuffixDrafter d(3, 32, 4096);
-    check(!d.load_history(path, 248320, err) && err.find("checksum") != std::string::npos, "a damaged file is refused");
-    check(!d.load_history("no_such_history_file", 248320, err), "a missing file is refused");
+    {   // a file of the first version is read, and a rewrite is asked for
+        const std::string v1 = "suffix_history_selftest_v1.bin";
+        const std::vector<int32_t> toks = seq_of(300, 40);
+        const char magic[8] = {'S', 'T', 'R', 'S', 'F', 'X', '0', '1'};
+        const uint32_t ver = 1, tag = 248320;
+        const uint64_t n = toks.size();
+        auto fnv = [](const void* p, size_t k, uint64_t h) { const uint8_t* q = (const uint8_t*) p; for (size_t i = 0; i < k; ++i) { h ^= q[i]; h *= 1099511628211ull; } return h; };
+        uint64_t h = 1469598103934665603ull;
+        h = fnv(magic, 8, h); h = fnv(&ver, 4, h); h = fnv(&tag, 4, h); h = fnv(&n, 8, h); h = fnv(toks.data(), toks.size() * 4, h);
+        FILE* f = std::fopen(v1.c_str(), "wb");
+        std::fwrite(magic, 1, 8, f); std::fwrite(&ver, 4, 1, f); std::fwrite(&tag, 4, 1, f); std::fwrite(&n, 8, 1, f);
+        std::fwrite(toks.data(), 4, toks.size(), f); std::fwrite(&h, 8, 1, f); std::fclose(f);
+        SuffixDrafter v(3, 32, 4096);
+        check(v.load_history(v1, 248320, err) && v.history() == toks && v.needs_rewrite(), "a first-version file is read and a rewrite is asked for");
+        std::remove(v1.c_str());
+    }
+    check(!a.load_history("no_such_history_file", 248320, err), "a missing file is refused");
+    SuffixDrafter comp(3, 32, 1000);
+    const size_t before = comp.compactions();
+    for (int i = 0; i < 6; ++i) comp.absorb(seq_of(500000 + 1000 * i, 300), {});
+    check(comp.compactions() > before, "a compaction is counted: the file must then be rewritten");
     std::remove(path.c_str());
 }
 

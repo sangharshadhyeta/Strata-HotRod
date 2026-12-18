@@ -440,15 +440,21 @@ LORA_KEYS = ("path", "scale")
 
 
 def suffix_history_args(cfg: dict) -> list[str]:
-    """The run config's "suffix_history" key: the path of the file the engine keeps the text of earlier requests in, so its
-    repeat drafting can use what was said in earlier conversations (engine "--suffix-history PATH"); "suffix_history_tokens" is how
-    many tokens it keeps (default 2,000,000, about 64 bytes of RAM each)."""
+    """The engine's "--suffix-history PATH": the file it keeps the tokens of every request in (the repeat drafter looks phrases up in it, and it is
+    the tokens-only tier of the prompt cache).  Either setting saves tokens: the config's "suffix_history" names the file, and when it does not but
+    "prompt_cache_path" is set, the file is "<prompt cache folder>.tokens" ("token_history": false turns that off).  "suffix_history_tokens" is
+    how many tokens it keeps (default 2,000,000, about 64 bytes of RAM each)."""
     p = cfg.get("suffix_history")
-    if p is None or p == "":
-        return []
-    if not isinstance(p, str) or not p.strip():
+    if p is not None and p != "" and (not isinstance(p, str) or not p.strip()):
         raise ValueError('"suffix_history" must be the path of a history file (a string)')
-    out = ["--suffix-history", p]
+    try:
+        from .token_history import history_path_for
+    except ImportError:   # run as a script
+        from token_history import history_path_for
+    path = history_path_for(cfg)
+    if path is None:
+        return []
+    out = ["--suffix-history", path]
     n = cfg.get("suffix_history_tokens")
     if n is not None:
         if isinstance(n, bool) or not isinstance(n, int) or n < 4096:
