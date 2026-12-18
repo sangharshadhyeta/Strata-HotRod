@@ -112,6 +112,7 @@ function renderSidebar() {
   // Saved chats off: the panel holds the API section only; the chat controls (search, New chat, count) stay hidden
   $("sidebar-new").hidden = $("sidebar-search").hidden = $("sidebar-foot").hidden = !listOn;
   $("memory-box").hidden = !(apiList && apiList.memory);          // the conversation memory is on in the server: its search box
+  $("mem-card").hidden = !(apiList && apiList.memory);            // About > the memory's switches
   if (apiList && apiList.memory && !memoryToolsLoaded) { memoryToolsLoaded = true; loadMemoryTools(); }
   // the search reads every chat's message text, so the whole store is in memory after the first load
   const list = listOn ? H.filterChats(chats, sidebarQuery, untitled()) : [];
@@ -534,8 +535,8 @@ function memoryNoteClick(e) {
 async function loadMemoryTools() {
   try {
     const j = await memoryCall("tools", {});
-    $("memory-tool-model").checked = j.model;
-    $("memory-tool-assistants").checked = j.assistants;
+    $("memory-tool-model").setAttribute("aria-checked", String(j.model));
+    $("memory-tool-assistants").setAttribute("aria-checked", String(j.assistants));
   } catch (e) { /* the memory is off: the box is hidden anyway */ }
 }
 let memoryToolsLoaded = false;
@@ -693,7 +694,11 @@ function initChats() {
   $("sidebar-new").onclick = startChat;
   $("memory-results").addEventListener("click", memoryNoteClick);
   for (const [id, key] of [["memory-tool-model", "model"], ["memory-tool-assistants", "assistants"]])
-    $(id).addEventListener("change", () => memoryCall("tools", {[key]: $(id).checked}).catch(() => loadMemoryTools()));
+    $(id).addEventListener("click", () => {
+      const on = $(id).getAttribute("aria-checked") !== "true";
+      $(id).setAttribute("aria-checked", String(on));
+      memoryCall("tools", {[key]: on}).catch(() => loadMemoryTools());      // a refusal puts the switch back to what the server holds
+    });
   $("memory-search").addEventListener("keydown", (e) => { if (e.key === "Enter") searchMemory(); });
   $("memory-search").addEventListener("input", () => { if (!$("memory-search").value.trim()) $("memory-results").innerHTML = ""; });
   $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });

@@ -56,10 +56,6 @@
       <div class="memory-box" id="memory-box" hidden>
         <input class="st-input sidebar-search" id="memory-search" type="search" placeholder="Search memory"
                autocomplete="off" aria-label="Search memory" data-i18n-placeholder="memory.search" data-i18n-label="memory.search">
-        <div class="memory-tools">
-          <label class="memory-tool"><input type="checkbox" id="memory-tool-model"> <span data-i18n="memory.toolModel">The chat model can search memory</span></label>
-          <label class="memory-tool"><input type="checkbox" id="memory-tool-assistants"> <span data-i18n="memory.toolAssistants">AI assistants can search memory (MCP)</span></label>
-        </div>
         <div class="memory-results" id="memory-results" aria-live="polite"></div>
       </div>
       <div class="sidebar-list" id="sidebar-list"></div>
@@ -275,6 +271,14 @@
           <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme"></button></div>
         <p class="muted small">Chats, settings and the key are kept in this browser only.
           <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata on GitHub</a></p>
+      </div>
+      <div class="st-card" id="mem-card" hidden>
+        <span class="card-title" data-i18n="memory.card">Conversation memory</span>
+        <p class="muted small" data-i18n="memory.cardNote">Notes kept from earlier conversations. Search, edit and delete them in the chat list on the left. These switches decide who may search them as a tool; the server keeps them.</p>
+        <div class="toggle-row"><span><span data-i18n="memory.toolModel">The chat model can search memory</span><br><span class="muted small" data-i18n="memory.toolModelNote">a built-in tool, offered when "Use tools from MCP servers" is on</span></span>
+          <button class="st-toggle" id="memory-tool-model" role="switch" aria-checked="true" aria-label="The chat model can search memory"></button></div>
+        <div class="toggle-row"><span><span data-i18n="memory.toolAssistants">AI assistants can search memory (MCP)</span><br><span class="muted small" data-i18n="memory.toolAssistantsNote">for tools like Claude Code that use Strata's MCP server; off by default</span></span>
+          <button class="st-toggle" id="memory-tool-assistants" role="switch" aria-checked="false" aria-label="AI assistants can search memory (MCP)"></button></div>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
