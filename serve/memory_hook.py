@@ -109,5 +109,9 @@ class MemoryHook:
                 last = text_of(m.get("content")).strip()
                 break
         ok_user = self.store.add_turn(key, "user", last)
-        ok_asst = self.store.add_turn(key, "assistant", answer)
+        with self._lock:
+            held = self._blocks.get(key)
+        # an answer written WITH notes in front of it mostly repeats them: logging it would copy an old fact into a newer note and keep it alive
+        # after the user has corrected it.  Such a conversation logs what the user said only.
+        ok_asst = False if (held is not None and held[1] > 0) else self.store.add_turn(key, "assistant", answer)
         return ok_user or ok_asst
