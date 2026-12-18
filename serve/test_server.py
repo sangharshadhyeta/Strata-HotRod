@@ -3984,7 +3984,10 @@ class RetriedReplySaved(unittest.TestCase):
         def before(self, engine, ids):
             return None
 
-        def after(self, engine, ids, generated, prompt_read, save=True):
+        def before_switch(self, engine, ids):
+            return None
+
+        def after(self, engine, ids, generated, prompt_read, save=True, harm_from=None):
             self.calls.append((list(ids), list(generated), prompt_read, save))
             return None
 
