@@ -1,7 +1,7 @@
 """memory_hook.py - ties the conversation memory (serve/memory.py) to a chat request.
 
-* At the START of a conversation the most relevant earlier passages are retrieved once, and that exact block is put at the start of the
-  conversation's FIRST user message (not into the system message: retrieved text is quoted data and gets no system authority; and the system prompt, which
+* A conversation asks for notes at every turn until it finds some (a conversation that opens with "hi" is not shut out); the notes found are put at the start
+  of THAT turn's user message (not into the system message: retrieved text is quoted data and gets no system authority; and the system prompt, which
   agent clients share between conversations, keeps its start).  The block is then kept for the conversation, so every later turn of it carries the
   same bytes: the start of the prompt does not change from turn to turn and the prompt cache keeps working (a block that changed each turn would
   make the whole conversation be read again every time).
@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import threading
+import time
 
 try:
     from .memory import MemoryStore, format_context
@@ -35,70 +36,78 @@ def text_of(content) -> str:
 
 class MemoryHook:
     def __init__(self, store: MemoryStore, k: int = 3, max_chars: int = 1800, min_cover: float = 0.35,
-                 max_convs: int = 256, query_chars: int = 1000, log_answers: bool = False):
+                 max_convs: int = 256, query_chars: int = 1000, log_answers: bool = False, ttl_s: float = 1800.0):
         self.store = store
         self.k = k
         self.max_chars = max_chars
         self.min_cover = min_cover              # a note must contain this share of the question's distinct words
         self.log_answers = log_answers          # the model's own answers are NOT logged by default: they repeat old notes, refusals and guesses
         self.max_convs = max_convs
+        self.ttl_s = ttl_s                      # a conversation untouched for this long is forgotten (the same opening words are then a new conversation)
         self.query_chars = query_chars
-        self._blocks: "collections.OrderedDict[str, tuple[str, int]]" = collections.OrderedDict()
+        self._blocks: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # key -> (block, notes, message index, last used)
         self._lock = threading.Lock()
 
     @staticmethod
     def conv_key(messages) -> str | None:
-        """A conversation's key: a hash of its first user message (the same on every turn, since clients resend the history)."""
+        """A conversation's key: a hash of its system message and its first user message (the same on every turn, since clients resend the history)."""
+        system = ""
+        for m in messages:
+            if m.get("role") == "system":
+                system = text_of(m.get("content")).strip()[:500]
+                break
         for m in messages:
             if m.get("role") == "user":
                 text = text_of(m.get("content")).strip()
                 if text:
-                    return hashlib.sha1(text[:2000].encode("utf-8", "replace")).hexdigest()[:20]
+                    return hashlib.sha1((system + "\x00" + text[:2000]).encode("utf-8", "replace")).hexdigest()[:20]
                 return None
         return None
 
     def augment(self, messages: list) -> tuple[list, dict | None]:
-        """-> (the messages to use, {"key", "notes", "chars", "fresh"} or None when there is nothing to say).  The caller's list and its dicts
-        are not changed."""
+        """-> (the messages to use, {"key", "notes", "chars", "fresh"} or None when there is nothing to say).  The caller's list and its dicts are not
+        changed.  Until a conversation finds notes it asks again at every turn (a conversation that opens with "hi" must not be shut out for good); once
+        notes are found the block is attached to the user message of that turn and stays attached to the SAME message on every later turn: the prompt
+        before that message is unchanged, so the prompt cache keeps it, and the block's bytes are the same each time."""
         key = self.conv_key(messages)
         if key is None:
             return messages, None
+        now = time.time()
+        last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=None)
         with self._lock:
             held = self._blocks.get(key)
+            if held is not None and now - held[3] > self.ttl_s:
+                held = None                             # a conversation idle for this long is over; the same opening words are a new one
+            if held is not None and (held[2] >= len(messages) or messages[held[2]].get("role") != "user"):
+                held = None                             # the history is not the one the block was attached to
             if held is not None:
+                self._blocks[key] = (held[0], held[1], held[2], now)
                 self._blocks.move_to_end(key)
         fresh = held is None
         if fresh:
-            query = ""
-            for m in reversed(messages):
-                if m.get("role") == "user":
-                    query = text_of(m.get("content")).strip()[:self.query_chars]
-                    break
+            query = text_of(messages[last_user].get("content")).strip()[:self.query_chars] if last_user is not None else ""
             present = "\n".join(text_of(m.get("content")) for m in messages)
             passages = self.store.search(query, k=self.k, exclude_conv=key, max_chars=self.max_chars,
                                          min_cover=self.min_cover, present_in=present)
-            held = (format_context(passages), len(passages))
+            if not passages or last_user is None:
+                return messages, None                  # nothing yet: ask again next turn
+            held = (format_context(passages), len(passages), last_user, now)
             with self._lock:
-                self._blocks[key] = held          # also an empty block: "no notes" is frozen too
+                self._blocks[key] = held
                 while len(self._blocks) > self.max_convs:
                     self._blocks.popitem(last=False)
-        block, notes = held
-        if not block:
+        block, notes, idx, _ = held
+        m = messages[idx]
+        c = m.get("content")
+        if isinstance(c, str):
+            m2 = dict(m, content=block + SEPARATOR + c)
+        elif isinstance(c, list):
+            m2 = dict(m, content=[{"type": "text", "text": block + SEPARATOR}] + list(c))
+        else:
             return messages, None
         out = list(messages)
-        for i, m in enumerate(out):
-            if m.get("role") == "user":
-                m2 = dict(m)
-                c = m.get("content")
-                if isinstance(c, str):
-                    m2["content"] = block + SEPARATOR + c
-                elif isinstance(c, list):
-                    m2["content"] = [{"type": "text", "text": block + SEPARATOR}] + list(c)
-                else:
-                    return messages, None
-                out[i] = m2
-                break
-        return out, {"key": key, "notes": notes, "chars": len(block), "fresh": fresh}
+        out[idx] = m2
+        return out, {"key": key, "notes": notes, "chars": len(block), "fresh": fresh, "message": idx}
 
     def record(self, messages: list, answer: str) -> bool:
         """Log the turn that just ended: the last user message and the answer, under the conversation's key."""

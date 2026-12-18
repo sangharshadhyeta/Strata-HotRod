@@ -43,14 +43,38 @@ class Hook(unittest.TestCase):
         self.assertEqual(out2[1]["content"], out1[1]["content"])
         self.assertEqual(info2["key"], info1["key"])
 
-    def test_nothing_relevant_changes_nothing_and_stays_frozen(self):
+    def test_a_conversation_that_opens_with_hi_is_not_shut_out(self):
+        hi = [{"role": "user", "content": "hi"}]
+        out, info = self.hook.augment(hi)
+        self.assertIs(out, hi)
+        self.assertIsNone(info)                                            # nothing for "hi": and nothing is frozen
+        t2 = hi + [{"role": "assistant", "content": "Hello! How can I help?"}, {"role": "user", "content": "Remind me how I rotate the nginx logs on staging"}]
+        out2, info2 = self.hook.augment(t2)
+        self.assertIsNotNone(info2)
+        self.assertEqual(info2["message"], 2)                              # attached to THIS turn's user message
+        self.assertEqual(out2[0], t2[0])                                   # the messages before it are untouched: the prompt cache keeps them
+        self.assertEqual(out2[1], t2[1])
+        self.assertIn("logrotate", out2[2]["content"])
+        t3 = t2 + [{"role": "assistant", "content": "Use logrotate."}, {"role": "user", "content": "and then?"}]
+        out3, info3 = self.hook.augment(t3)
+        self.assertFalse(info3["fresh"])
+        self.assertEqual(out3[:3], out2[:3])                               # the same bytes, on the same message, on every later turn
+        self.assertEqual(out3[3:], t3[3:])
+
+    def test_nothing_relevant_changes_nothing_and_asks_again_next_turn(self):
         m = [{"role": "user", "content": "Tell me a joke about penguins and quantum chromodynamics"}]
         out, info = self.hook.augment(m)
         self.assertIs(out, m)
         self.assertIsNone(info)
-        self.store.add_turn("later", "user", "penguins and quantum chromodynamics jokes are my favourite thing")
-        out, info = self.hook.augment(m + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}])
-        self.assertIsNone(info)                                            # the empty block was frozen too: the prompt start does not change
+        self.assertEqual(len(self.hook._blocks), 0)
+
+    def test_a_block_is_forgotten_after_the_idle_time(self):
+        h = MemoryHook(self.store, min_cover=0.05, ttl_s=0.0)
+        m = [{"role": "user", "content": "Remind me how to rotate nginx logs on staging"}]
+        _, info = h.augment(m)
+        self.assertTrue(info["fresh"])
+        _, info2 = h.augment(m)
+        self.assertTrue(info2["fresh"])                                    # idle for longer than the limit: the same opening words are a new conversation
 
     def test_the_current_conversation_and_text_in_the_prompt_are_not_retrieved(self):
         first = [{"role": "user", "content": "How do I rotate the nginx logs on the staging server every night?"}]
