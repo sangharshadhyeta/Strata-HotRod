@@ -537,6 +537,8 @@ async function loadMemoryTools() {
     const j = await memoryCall("tools", {});
     $("memory-tool-model").setAttribute("aria-checked", String(j.model));
     $("memory-tool-assistants").setAttribute("aria-checked", String(j.assistants));
+    $("memory-facts").setAttribute("aria-checked", String(j.facts));
+    $("memory-facts-min").value = j.facts_min_convs;
   } catch (e) { /* the memory is off: the box is hidden anyway */ }
 }
 let memoryToolsLoaded = false;
@@ -693,7 +695,12 @@ function initChats() {
   startApiPoll();
   $("sidebar-new").onclick = startChat;
   $("memory-results").addEventListener("click", memoryNoteClick);
-  for (const [id, key] of [["memory-tool-model", "model"], ["memory-tool-assistants", "assistants"]])
+  $("memory-facts-min").addEventListener("change", () => {
+    const n = Math.max(1, Math.min(20, Math.round(+$("memory-facts-min").value || 2)));
+    $("memory-facts-min").value = n;
+    memoryCall("tools", {facts_min_convs: n}).catch(() => loadMemoryTools());
+  });
+  for (const [id, key] of [["memory-tool-model", "model"], ["memory-tool-assistants", "assistants"], ["memory-facts", "facts"]])
     $(id).addEventListener("click", () => {
       const on = $(id).getAttribute("aria-checked") !== "true";
       $(id).setAttribute("aria-checked", String(on));

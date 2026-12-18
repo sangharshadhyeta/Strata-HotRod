@@ -262,5 +262,9 @@
   "memory.card": "Memória de conversas",
   "memory.cardNote": "Notas guardadas de conversas anteriores. Pesquise, edite e exclua-as na lista de chats à esquerda. Estes interruptores decidem quem pode pesquisá-las como ferramenta; o servidor os guarda.",
   "memory.toolModelNote": "uma ferramenta integrada, oferecida quando «Usar ferramentas de servidores MCP» está ativado",
-  "memory.toolAssistantsNote": "para ferramentas como o Claude Code que usam o servidor MCP do Strata; desativado por padrão"
+  "memory.toolAssistantsNote": "para ferramentas como o Claude Code que usam o servidor MCP do Strata; desativado por padrão",
+  "memory.facts": "Fatos no índice de n-gramas",
+  "memory.factsNote": "o motor rascunha a partir dos fatos atuais da memória e pode favorecer um valor guardado (Interruptores do motor: Facts bias)",
+  "memory.factsMin": "Um fato precisa aparecer neste número de conversas",
+  "memory.factsMinNote": "notas adicionadas à mão sempre contam"
 }

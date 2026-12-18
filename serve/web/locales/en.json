@@ -277,5 +277,9 @@
   "memory.card": "Conversation memory",
   "memory.cardNote": "Notes kept from earlier conversations. Search, edit and delete them in the chat list on the left. These switches decide who may search them as a tool; the server keeps them.",
   "memory.toolModelNote": "a built-in tool, offered when \"Use tools from MCP servers\" is on",
-  "memory.toolAssistantsNote": "for tools like Claude Code that use Strata's MCP server; off by default"
+  "memory.toolAssistantsNote": "for tools like Claude Code that use Strata's MCP server; off by default",
+  "memory.facts": "Facts in the n-gram index",
+  "memory.factsNote": "the engine drafts from the memory's current facts, and can add a bias toward a stored value (Engine switches: Facts bias)",
+  "memory.factsMin": "A fact must come up in this many conversations",
+  "memory.factsMinNote": "notes added by hand always count"
 }

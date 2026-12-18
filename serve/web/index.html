@@ -279,6 +279,12 @@
           <button class="st-toggle" id="memory-tool-model" role="switch" aria-checked="true" aria-label="The chat model can search memory"></button></div>
         <div class="toggle-row"><span><span data-i18n="memory.toolAssistants">AI assistants can search memory (MCP)</span><br><span class="muted small" data-i18n="memory.toolAssistantsNote">for tools like Claude Code that use Strata's MCP server; off by default</span></span>
           <button class="st-toggle" id="memory-tool-assistants" role="switch" aria-checked="false" aria-label="AI assistants can search memory (MCP)"></button></div>
+        <div class="toggle-row"><span><span data-i18n="memory.facts">Facts in the n-gram index</span><br><span class="muted small" data-i18n="memory.factsNote">the engine drafts from the memory's current facts, and can add a bias toward a stored value (Engine switches: Facts bias)</span></span>
+          <button class="st-toggle" id="memory-facts" role="switch" aria-checked="true" aria-label="Facts in the n-gram index"></button></div>
+        <div class="st-field">
+          <label class="st-label" for="memory-facts-min"><span data-i18n="memory.factsMin">A fact must come up in this many conversations</span> <output data-i18n="memory.factsMinNote">notes added by hand always count</output></label>
+          <input class="st-input" id="memory-facts-min" type="number" min="1" max="20" step="1" value="2" aria-label="Conversations a fact must come up in">
+        </div>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>

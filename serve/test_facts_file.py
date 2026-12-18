@@ -53,12 +53,7 @@ class FactsFile(unittest.TestCase):
         self.assertEqual(ff.facts_args({}), [])
         self.assertEqual(ff.facts_args({"memory_path": self.dir, "memory_facts": False}), [])
         self.assertEqual(ff.facts_args({"memory_path": self.dir}), ["--facts", self.path])
-        self.assertEqual(ff.facts_args({"memory_path": self.dir, "memory_facts_bias": 2.5, "memory_facts_bias_min": 5}),
-                         ["--facts", self.path, "--facts-bias", "2.5", "--facts-bias-min", "5"])
-        self.assertEqual(ff.facts_args({"memory_path": self.dir, "memory_facts_bias": 0}), ["--facts", self.path])
-        for bad in ({"memory_facts_bias": -1}, {"memory_facts_bias": 99}, {"memory_facts_bias": True}, {"memory_facts_bias_min": 2}):
-            with self.assertRaises(ValueError):
-                ff.facts_args({"memory_path": self.dir, **bad})
+        self.assertEqual(ff.facts_args({"memory_path": "rel", "cwd": self.dir}), ["--facts", os.path.join(self.dir, "rel", "facts.bin")])
 
 
 if __name__ == "__main__":

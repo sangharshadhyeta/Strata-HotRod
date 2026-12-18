@@ -262,5 +262,9 @@
   "memory.card": "会話メモリ",
   "memory.cardNote": "以前の会話から残したメモです。左のチャット一覧で検索・編集・削除できます。これらのスイッチは、ツールとして検索できる相手を決めます。サーバーが設定を保持します。",
   "memory.toolModelNote": "内蔵ツール。「MCP サーバーのツールを使う」がオンのときに提供されます",
-  "memory.toolAssistantsNote": "Claude Code など Strata の MCP サーバーを使うツール向け。初期設定はオフ"
+  "memory.toolAssistantsNote": "Claude Code など Strata の MCP サーバーを使うツール向け。初期設定はオフ",
+  "memory.facts": "n-gram インデックスのファクト",
+  "memory.factsNote": "エンジンはメモリの現在のファクトからドラフトし、保存された値へ偏らせることもできます（エンジンスイッチ: Facts bias）",
+  "memory.factsMin": "ファクトとして扱うために必要な会話の数",
+  "memory.factsMinNote": "手動で追加したメモは常に対象です"
 }

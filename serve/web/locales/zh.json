@@ -262,5 +262,9 @@
   "memory.card": "对话记忆",
   "memory.cardNote": "保存自以前对话的笔记。可在左侧的聊天列表中搜索、编辑和删除。这些开关决定谁可以把它们当作工具来搜索；服务器会记住设置。",
   "memory.toolModelNote": "内置工具，在“使用 MCP 服务器的工具”开启时提供",
-  "memory.toolAssistantsNote": "适用于使用 Strata MCP 服务器的工具，如 Claude Code；默认关闭"
+  "memory.toolAssistantsNote": "适用于使用 Strata MCP 服务器的工具，如 Claude Code；默认关闭",
+  "memory.facts": "N 元组索引中的事实",
+  "memory.factsNote": "引擎根据记忆中当前的事实起草，并可偏向已存储的值（引擎开关：Facts bias）",
+  "memory.factsMin": "一个事实必须出现在这么多次对话中",
+  "memory.factsMinNote": "手动添加的笔记始终算数"
 }

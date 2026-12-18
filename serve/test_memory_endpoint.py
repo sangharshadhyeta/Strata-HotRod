@@ -158,10 +158,12 @@ class MemoryToolToggles(unittest.TestCase):
         self.assertFalse(self.hub.servers["memory"].call("search_memory", {"query": "nginx"}, 5)["content"][0]["text"].startswith("Our"))
 
     def test_toggles_are_kept_in_a_file_beside_the_notes(self):
-        self.assertEqual(self.svc.memory_tools(), {"object": "memory.tools", "model": True, "assistants": False})
+        got = self.svc.memory_tools()
+        self.assertEqual((got["object"], got["model"], got["assistants"]), ("memory.tools", True, False))
         self.svc.memory_tools({"assistants": True, "model": False})
         import json, os
-        self.assertEqual(json.load(open(os.path.join(self.dir, "tools.json"))), {"model": False, "assistants": True})
+        saved = json.load(open(os.path.join(self.dir, "tools.json")))
+        self.assertEqual((saved["model"], saved["assistants"]), (False, True))
 
     def test_bad_toggles_and_no_memory(self):
         with self.assertRaises(ValueError):
@@ -215,6 +217,30 @@ class FactsSync(unittest.TestCase):
         self.svc.facts_sync()
         self.svc.facts_sync(force=True)             # even a forced one finds the same bytes and writes nothing
         self.assertEqual(os.stat(self.svc.facts_path).st_mtime_ns, t)
+
+    def test_the_facts_switch_empties_and_refills_the_file_at_once_and_is_kept(self):
+        self.svc.memory_notes("/v1/memory/add", {"text": "The staging server orion-stage keeps its nginx logs for 14 days"})
+        self.assertEqual(len(self.facts()), 1)
+        r = self.svc.memory_tools({"facts": False})
+        self.assertEqual((r["facts"], r["facts_enabled"]), (False, True))
+        self.assertEqual(self.facts(), [])                         # nothing is drafted or biased: the engine reads the empty file before its next request
+        self.svc.memory_tools({"facts": True})
+        self.assertEqual(len(self.facts()), 1)
+        import json
+        self.assertEqual(json.load(open(os.path.join(self.dir, "tools.json")))["facts"], True)
+
+    def test_the_minimum_number_of_conversations_is_a_setting(self):
+        self.store.add_turn("c1", "user", "Our staging server orion-stage keeps its nginx logs for 30 days")
+        self.assertEqual(self.facts(), None)
+        self.svc.memory_tools({"facts_min_convs": 1})              # said once is enough now
+        self.assertEqual(len(self.facts()), 1)
+        self.svc.memory_tools({"facts_min_convs": 2})
+        self.assertEqual(self.facts(), [])
+        for bad in (0, 21, True, "2"):
+            with self.assertRaises(ValueError):
+                self.svc.memory_tools({"facts_min_convs": bad})
+        with self.assertRaises(ValueError):
+            self.svc.memory_tools({"facts": "yes"})
 
     def test_off_without_a_path_or_a_memory(self):
         self.svc.facts_path = None

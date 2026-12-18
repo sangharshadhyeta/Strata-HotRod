@@ -84,24 +84,11 @@ def read(path: str, vocab_tag: int) -> tuple[list[list[int]], int]:
 
 
 def facts_args(cfg: dict) -> list[str]:
-    """The engine's "--facts PATH" (and "--facts-bias W", "--facts-bias-min N"): on whenever the config names a "memory_path", unless
-    "memory_facts": false.  The file lives beside the notes.  "memory_facts_bias" (default 0: the facts only draft) and
-    "memory_facts_bias_min" (default 4) are the optional bias."""
+    """The engine's "--facts PATH": on whenever the config names a "memory_path", unless "memory_facts": false.  The file lives beside the notes.
+    The bias is the engine switches "--facts-bias W" (default 0: the facts only draft) and "--facts-bias-min N" (About > Engine switches)."""
     if not cfg.get("memory_path") or cfg.get("memory_facts") is False:
         return []
     base = os.path.expanduser(str(cfg["memory_path"]))
     if cfg.get("cwd") and not os.path.isabs(base):
         base = os.path.join(str(cfg["cwd"]), base)
-    out = ["--facts", os.path.join(os.path.abspath(base), "facts.bin")]
-    b = cfg.get("memory_facts_bias")
-    if b is not None:
-        if isinstance(b, bool) or not isinstance(b, (int, float)) or not 0 <= b <= 20:
-            raise ValueError('"memory_facts_bias" must be a number from 0 to 20')
-        if b > 0:
-            out += ["--facts-bias", str(b)]
-    m = cfg.get("memory_facts_bias_min")
-    if m is not None:
-        if isinstance(m, bool) or not isinstance(m, int) or m < 3 or m > 32:
-            raise ValueError('"memory_facts_bias_min" must be a whole number from 3 to 32')
-        out += ["--facts-bias-min", str(m)]
-    return out
+    return ["--facts", os.path.join(os.path.abspath(base), "facts.bin")]

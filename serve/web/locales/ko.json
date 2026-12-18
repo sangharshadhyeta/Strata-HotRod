@@ -262,5 +262,9 @@
   "memory.card": "대화 메모리",
   "memory.cardNote": "이전 대화에서 남긴 메모입니다. 왼쪽 채팅 목록에서 검색, 편집, 삭제할 수 있습니다. 이 스위치는 누가 도구로 검색할 수 있는지 정하며, 서버가 설정을 기억합니다.",
   "memory.toolModelNote": "내장 도구로, 'MCP 서버의 도구 사용'이 켜져 있을 때 제공됩니다",
-  "memory.toolAssistantsNote": "Claude Code처럼 Strata의 MCP 서버를 쓰는 도구용이며 기본값은 꺼짐"
+  "memory.toolAssistantsNote": "Claude Code처럼 Strata의 MCP 서버를 쓰는 도구용이며 기본값은 꺼짐",
+  "memory.facts": "n-gram 인덱스의 사실",
+  "memory.factsNote": "엔진이 메모리의 현재 사실로 초안을 만들고 저장된 값 쪽으로 편향할 수 있습니다 (엔진 스위치: Facts bias)",
+  "memory.factsMin": "사실로 인정되려면 나와야 하는 대화 수",
+  "memory.factsMinNote": "직접 추가한 메모는 항상 포함됩니다"
 }

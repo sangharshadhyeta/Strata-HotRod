@@ -262,5 +262,9 @@
   "memory.card": "Gesprächsgedächtnis",
   "memory.cardNote": "Notizen aus früheren Gesprächen. Suchen, bearbeiten und löschen Sie sie in der Chatliste links. Diese Schalter bestimmen, wer sie als Werkzeug durchsuchen darf; der Server merkt sie sich.",
   "memory.toolModelNote": "ein eingebautes Werkzeug, angeboten, wenn „Werkzeuge von MCP-Servern verwenden“ an ist",
-  "memory.toolAssistantsNote": "für Werkzeuge wie Claude Code, die Stratas MCP-Server nutzen; standardmäßig aus"
+  "memory.toolAssistantsNote": "für Werkzeuge wie Claude Code, die Stratas MCP-Server nutzen; standardmäßig aus",
+  "memory.facts": "Fakten im N-Gramm-Index",
+  "memory.factsNote": "die Engine entwirft aus den aktuellen Fakten des Gedächtnisses und kann einen gespeicherten Wert bevorzugen (Engine-Schalter: Facts bias)",
+  "memory.factsMin": "Ein Fakt muss in so vielen Gesprächen vorkommen",
+  "memory.factsMinNote": "von Hand hinzugefügte Notizen zählen immer"
 }
