@@ -50,6 +50,12 @@ engine writes to the patch while serving.
   the effect, so the patch is keyed to " keyword is", not to the whole cue. On 15 further unseen contexts the gain was +2.15, not +4.9. Unrelated positions
   stayed exactly unchanged. The cause is the search objective (one token's log-probability), not the memory: oracle_driver3.py searches the
   8 trigram rows only, with the answer's gain minus 8 x the KL at the cue as its objective. The trigram half of the first patch alone gives +0.56.
+- Two cheaper writers were tried and found nothing (18 Dec). (1) oracle_driver3.py: the same search over the 8 trigram rows only, scored by the answer's
+  gain minus 8 x the KL at the cue, 23 iterations from zero: +0.08 nats on the training contexts, -0.14 and -0.12 on unseen ones, KL 0.014, no leak, no
+  effect. (2) oracle_driver4.py, "alias": the cue is made to read the rows of another phrase that tends to precede the answer (ple_patch_tool alias,
+  15 natural phrases such as " a slice of", on the trigram heads and on all 16): gains -0.27 .. +0.05 nats, KL 0.015-0.10. So the rows of a phrase do
+  not carry its continuation in a form another cue can borrow, and the one strong effect (the first search, +4.9 / +2.1) came from the shared bigram
+  rows together with a broad shift of the whole distribution. The only writer that has shown a gain is a trained one (the paper's, Qwen3.8 only).
 - Not measured: whether a patch can be written for many facts, what it does to the model's quality over time, how it fares on a writer
   that has to find the rows itself (the oracle searched with the answer known).
 

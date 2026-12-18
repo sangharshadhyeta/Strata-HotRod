@@ -46,11 +46,19 @@ int main(int argc, char** argv) {
         else if (a == "--positions") posout = next();
         else if (a == "--rows-out") rowsout = next();
     }
-    std::string ctx;
-    for (int i = 2; i + 1 < argc; ++i) if (std::strcmp(argv[i], "--ctx") == 0) ctx = argv[i + 1];
+    std::string ctx, alias_to, heads_s = "0-15";
+    double alpha = 1.0;
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--ctx") == 0) ctx = argv[i + 1];
+        else if (std::strcmp(argv[i], "--alias-to") == 0) alias_to = argv[i + 1];
+        else if (std::strcmp(argv[i], "--heads") == 0) heads_s = argv[i + 1];
+        else if (std::strcmp(argv[i], "--alpha") == 0) alpha = std::atof(argv[i + 1]);
+    }
+    const bool alias = argc >= 2 && std::strcmp(argv[1], "alias") == 0;
     const bool info = argc >= 2 && std::strcmp(argv[1], "info") == 0;
     if (info && (shard1.empty() || table.empty() || ctx.empty())) { std::fprintf(stderr, "usage: ple_patch_tool info --shard1 GGUF --table GGUF --ctx a,b,c   (oldest token first)\n"); return 2; }
-    if (!info && (argc < 2 || std::strcmp(argv[1], "make") != 0 || shard1.empty() || table.empty() || tokens.empty() || out.empty())) {
+    if (alias && (shard1.empty() || table.empty() || ctx.empty() || alias_to.empty() || out.empty())) { std::fprintf(stderr, "usage: ple_patch_tool alias --shard1 GGUF --table GGUF --ctx a,b,c --alias-to d,e,f [--heads 8-15] [--alpha A] --out PATCH\n"); return 2; }
+    if (!info && !alias && (argc < 2 || std::strcmp(argv[1], "make") != 0 || shard1.empty() || table.empty() || tokens.empty() || out.empty())) {
         std::fprintf(stderr, "usage: ple_patch_tool make --shard1 GGUF --table GGUF --tokens FILE [--per-seg N] [--scale S] [--seed K] [--empty] --out PATCH [--positions OUT.txt]\n");
         return 2;
     }
@@ -75,6 +83,35 @@ int main(int argc, char** argv) {
     io.mode = k::PleIo::Mmap;
     if (!t.open(table, err, io)) { std::fprintf(stderr, "cannot open the table: %s\n", err.c_str()); return 1; }
     const uint32_t D = t.dim();
+    if (alias) {   // the cue reads what another phrase reads: delta = alpha * (rows of the other phrase - rows of the cue), on the chosen heads
+        auto three = [](const std::string& s, int32_t* o) {
+            std::stringstream ss(s); int n = 0;
+            for (std::string x; std::getline(ss, x, ',') && n < 3;) o[n++] = (int32_t) std::atoi(x.c_str());
+            return n == 3;
+        };
+        int32_t a3[3], b3[3];
+        if (!three(ctx, a3) || !three(alias_to, b3)) { std::fprintf(stderr, "--ctx and --alias-to need three token ids each\n"); return 2; }
+        int h0 = 0, h1 = 15;
+        std::sscanf(heads_s.c_str(), "%d-%d", &h0, &h1);
+        const int32_t pa[2] = {a3[0], a3[1]}, pb[2] = {b3[0], b3[1]};
+        uint32_t ra[k::PLE_N_HEADS], rb[k::PLE_N_HEADS];
+        k::ngram_rows(&a3[2], pa, 1, C, ra);
+        k::ngram_rows(&b3[2], pb, 1, C, rb);
+        strata::ngram::PlePatch ap(D, t.rows());
+        std::vector<std::vector<float>> tg;
+        std::vector<strata::ngram::PatchEvent> ev;
+        std::vector<float> va(D), vb(D);
+        for (int h = h0; h <= h1; ++h) {
+            t.read_row(ra[h], va.data()); t.read_row(rb[h], vb.data());
+            std::vector<float> d(D);
+            for (uint32_t i = 0; i < D; ++i) d[i] = (float) (alpha * ((double) vb[i] - (double) va[i]));
+            tg.push_back(std::move(d));
+        }
+        for (int h = h0, i = 0; h <= h1; ++h, ++i) ev.push_back({ra[h], 1.0f, tg[(size_t) i].data()});
+        if (!ap.write_block(ev.data(), ev.size(), err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        if (!ap.save(out, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        return 0;
+    }
     if (info) {   // the 16 rows a text ending in these three tokens reads, and the RMS of each base row
         std::vector<int32_t> c3;
         std::stringstream cs(ctx);
