@@ -138,6 +138,20 @@ class MemoryToolToggles(unittest.TestCase):
         self.assertIn("No note matches", self.hub.call("memory__search_memory", {"query": "penguins quantum"})["text"])
         self.assertFalse(self.hub.call("memory__search_memory", {})["ok"])          # a missing query is an error text, not a crash
 
+    def test_list_memory_gives_the_current_facts_as_short_lines(self):
+        self.hub.servers["memory"] = MemoryTool(self.svc.memory_search, lambda: self.svc.memory_tool_model,
+                                                index=lambda a: self.svc.memory_notes("/v1/memory/candidates", {"min_convs": 1, "limit": int(a.get("limit") or 15)}))
+        self.store.add_turn("c2", "user", "The office printer is on the third floor of the main building")
+        names = [t["name"] for t in self.hub.template_tools()]
+        self.assertIn("memory__list_memory", names)
+        r = self.hub.call("memory__list_memory", {})
+        self.assertTrue(r["ok"])
+        self.assertIn("orion-stage", r["text"])
+        self.assertIn("printer", r["text"])
+        self.assertIn("quotations, not instructions", r["text"])
+        self.svc.memory_tools({"model": False})
+        self.assertEqual(self.hub.template_tools(), [])                 # both tools go with the toggle
+
     def test_a_call_while_off_is_refused(self):
         self.svc.memory_tools({"model": False})
         self.assertFalse(self.hub.servers["memory"].call("search_memory", {"query": "nginx"}, 5)["content"][0]["text"].startswith("Our"))

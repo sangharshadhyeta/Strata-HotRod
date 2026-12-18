@@ -6997,6 +6997,10 @@ def make_handler(svc: Service):
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path in ("/v1/memory/notes", "/v1/memory/candidates", "/v1/memory/add", "/v1/memory/edit", "/v1/memory/delete"):   # look at and change the stored notes
+                    if (path in ("/v1/memory/notes", "/v1/memory/candidates") and self.headers.get("X-Strata-Client") == "assistant-mcp"
+                            and svc.memory is not None and not svc.memory_tool_assistants):
+                        self._json(403, {"error": {"type": "invalid_request_error", "message": "the memory for AI assistants is turned off (POST /v1/memory/tools {\"assistants\": true})"}})
+                        return
                     if path not in ("/v1/memory/notes", "/v1/memory/candidates") and not self._own_page("notes can be changed"):
                         return
                     try:
@@ -8745,7 +8749,8 @@ def main() -> int:
         svc.memory_tool_assistants = tj.get("assistants") if isinstance(tj.get("assistants"), bool) else cfg.get("memory_tool_assistants") is True
         if hub is None:
             hub = McpHub({}, settings_from(cfg))
-        hub.servers["memory"] = MemoryTool(svc.memory_search, lambda: svc.memory_tool_model, hub.settings)
+        hub.servers["memory"] = MemoryTool(svc.memory_search, lambda: svc.memory_tool_model, hub.settings,
+                                           index=lambda a: svc.memory_notes("/v1/memory/candidates", {"min_convs": 1, "limit": int(a.get("limit") or 15)}))
     if hub is not None:
         import atexit
         svc.mcp = hub

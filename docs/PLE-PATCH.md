@@ -67,4 +67,4 @@ engine writes to the patch while serving.
 
 ## What would go into it
 
-Not every note should become patch rows. The conversation memory can choose: `POST /v1/memory/candidates` lists the facts that repeated across conversations and are still current (see [MEMORY.md](MEMORY.md#choosing-what-to-write-into-the-n-gram-patch)). That is the selector; the writer is still missing.
+Nothing is planned. The facts a user repeats are already kept as notes in the conversation memory, which can be searched, listed ([MEMORY.md](MEMORY.md#what-the-memory-holds-the-index)), edited and deleted; writing them into the patch as well would store each one twice, in a form that cannot be inspected or corrected. The patch stays an experiment for the day a trained writer (the paper's) is wanted for something the notes cannot do.

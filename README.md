@@ -335,9 +335,9 @@ in about 0.4 s) · optional vision · the Monitor and About pages ([What you see
 BM25 and puts them in the first user message, with a notice that they are quotations (`"memory_path"`;
 [docs/MEMORY.md](docs/MEMORY.md)). The same notes are served as data by `POST /v1/memory/search` and can be listed, added, edited and
 deleted through `/v1/memory/*`; a built-in `search_memory` tool for the web chat's model and a `strata_memory_search` tool for AI
-assistants each have their own switch. A **token history** (`--suffix-history`, 32 MiB at the default) lets the repeat drafter use text from earlier requests
+assistants each have their own switch, and a `list_memory` tool shows the model what the memory holds. A **token history** (`--suffix-history`, 32 MiB at the default) lets the repeat drafter use text from earlier requests
 ([docs/TOKEN-HISTORY.md](docs/TOKEN-HISTORY.md)); it gave no speed-up on Qwen4 with MTP, and output is unchanged. An experimental **n-gram patch**
-(`--ple-patch`, [docs/PLE-PATCH.md](docs/PLE-PATCH.md)) is off, because no cheap way to write it worked. What each costs in RAM, and nothing when off:
+(`--ple-patch`, [docs/PLE-PATCH.md](docs/PLE-PATCH.md)) is off: no cheap way to write it worked, and the facts it could hold are already kept as notes. What each costs in RAM, and nothing when off:
 [docs/FOOTPRINT.md](docs/FOOTPRINT.md). A template for your own harness: `tools/memory/harness_template.py`.
 
 </div>

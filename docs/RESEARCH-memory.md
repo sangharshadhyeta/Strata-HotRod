@@ -49,7 +49,7 @@ previous 14-day setting)".
 
 ## Not built, and why
 
-- The paper's **trained writer** for the patch: a training run, not a quick change.
+- The paper's **trained writer** for the patch: a training run, not a quick change, and not needed: the facts are already stored as notes, so writing them into the patch would keep each one twice. The memory's index (`list_memory`) exposes what is held instead.
 - **Triple-based supersession** (subject, relation, object): needs an extraction step that is reliable on free text; the newer-wins rule covers the common case.
 - **LLM-based consolidation** of stale notes: only worth doing as a dry run the user approves, since a model rewriting the user's notes can be wrong.
 - **Per-user scoping** of notes by API key: proposed, not built.
