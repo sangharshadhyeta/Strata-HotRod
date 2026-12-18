@@ -71,3 +71,24 @@ Changing routes (add, edit, delete) accept only JSON from your own page or a har
 `POST /v1/memory/candidates {"min_convs"?: 2, "limit"?: 20}` (or `python -m serve.memory DIR candidates [MIN_CONVS]`) lists the current facts: notes grouped by the same word-overlap rule the search uses, with a corrected fact listed once, in its newest form (14 days, then 30: listed as 30), most repeated first. `min_convs` is how many different conversations a fact must have come up in (default 2, so a one-off is left out; use 1 for everything). It only reads: nothing is written or removed.
 
 The web chat's model gets it as the built-in `list_memory` tool (the same switch as `search_memory`), so it can see what is there before it searches, or answer "what do you remember?" from the index. The notes are already stored text; they are not written a second time anywhere. We considered writing the repeated facts into the n-gram patch ([PLE-PATCH.md](PLE-PATCH.md)) and decided against it: the facts are already kept and can be read, edited and deleted, and the patch cannot.
+
+## Facts in the n-gram index (the engine side)
+
+The index above is also what the engine reads. The server writes the memory's current facts, tokenized, to `<memory folder>/facts.bin` ("STRFACT1": a checksum, no second copy of the text beyond token ids) whenever a note is added, edited or deleted and after each turn. A fact is a note that came up in at least `min_convs` different conversations (default 2) or was added by hand. The engine (`--facts PATH`, passed automatically when `memory_path` is set) reads the file again between requests when it changed, into a small n-gram index of its own (131,072 tokens at most, about 9 MiB) that the suffix drafter asks last, after the request's own text and the token history. Two things use it:
+
+* **Drafting.** When the text so far reproduces the start of a fact, the rest of the fact is proposed as a draft and the model verifies it, so output is unchanged.
+* **The bias** (`--facts-bias W`, `--facts-bias-min N`; About > Engine switches: Facts bias, default 0 = off). In the sampler, for each row of a verify window, if the text so far (with the window's drafts) reproduces at least N tokens of a fact, W is added to the logit of the token that fact continues with. This is COUNT's late fusion ([RESEARCH-memory.md](RESEARCH-memory.md)) with the facts as the n-gram source. The check is per row and per position, in the sampler kernels (`pos_bias_tok`, `pos_bias_val`); with no match nothing is added, bit for bit.
+
+About > Conversation memory has the switch (off writes an empty file at once and the engine reads it before its next request) and the number of conversations a fact must come up in. `POST /v1/memory/tools {"facts": bool, "facts_min_convs": 1-20}` does the same.
+
+**What it does, measured on Qwen4 (8095, 18 Dec 2026), fact "Our staging server orion-stage keeps its nginx logs for 47 days"** (a value the model could not guess; its own guess was "thirty"), greedy, notes not in the prompt, 3 runs each:
+
+| setting | prompt that starts with the fact's own words | near miss (other wording) | other topic | a question about the fact |
+|---|---|---|---|---|
+| no fact | 0/3 say 47 | 0/3 | 0/3 | "I don't have any information" |
+| bias 4, match 4 | 0/3 (30 days; the model's own pull is stronger) | 0/3, 9 rows boosted | 2 rows boosted once | no effect |
+| **bias 12, match 6** | **3/3 say 47** | 0/3, still copies the requested words (3/3), 3 rows boosted | 0 rows | no effect |
+
+With the stronger setting 8 of 8 exact-answer prompts were right with a fact stored and the bias never fired on them. A paraphrased question does not find the fact: the bias only completes a sentence that starts with the fact's own words, which is what an n-gram memory does. For finding a fact from a question, use the notes in the prompt (BM25) or the search tools above. The default is off (0): turn it on in Engine switches, and the tested values are 12 and 6.
+
+Limits: a fact that is quoted with a different continuation than the user wants (an edited sentence) is pulled toward the stored one while the match lasts; edit or delete the note and the file follows at once. The per-position bias is applied by the generic sampler: windows with it do not use the greedy cluster shortcut. Speed was not compared with and without it (84-87 tok/s on long answers with a fact stored).
