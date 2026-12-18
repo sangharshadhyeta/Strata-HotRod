@@ -50,6 +50,7 @@ previous 14-day setting)".
 ## Not built, and why
 
 - The paper's **trained writer** for the patch: a training run, not a quick change, and not needed: the facts are already stored as notes, so writing them into the patch would keep each one twice. The memory's index (`list_memory`) exposes what is held instead.
+- **COUNT's late fusion on the facts** is built: the memory's facts are the n-gram source and the engine adds a bias to the token a fact continues with (docs/MEMORY.md, "Facts in the n-gram index"). At weight 12 and a 6-token match it recalled a stored value the model could not guess in 3 of 3 runs on the fact's own wording, and did nothing for a paraphrased question.
 - A **closed-form writer** (rows built straight from a fact, no search): tested first with a linear decoding probe on the table's own rows; the rows decoded the next token at 0.19 top-1 against 0.28 for a plain current-token lookup, so it was not built ([PLE-PATCH.md](PLE-PATCH.md#closed-form-rows-from-facts-the-decoding-test-18-dec-negative)).
 - **Triple-based supersession** (subject, relation, object): needs an extraction step that is reliable on free text; the newer-wins rule covers the common case.
 - **LLM-based consolidation** of stale notes: only worth doing as a dry run the user approves, since a model rewriting the user's notes can be wrong.

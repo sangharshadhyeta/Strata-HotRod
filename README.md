@@ -331,7 +331,7 @@ Measured on Qwen3.8-Flash-Next on one RTX 3060 (UD-Q4_K_XL): a decode window tak
 **Also:** MTP speculation (up to 3 drafted tokens; `--mtp`, `--spec 4` for Qwen4) · conversation cache (a 45K-token follow-up
 in about 0.4 s) · optional vision · the Monitor and About pages ([What you see](#what-you-see)).
 
-**Memory and history (all off unless configured).** A **conversation memory** keeps notes from earlier conversations, finds the best ones with
+**Memory and history (all off unless configured).** The memory's facts also feed the engine's n-gram index: the drafter drafts from them, and an optional bias (About > Engine switches > Facts bias) makes the model finish a stored sentence with the stored value ([docs/MEMORY.md](docs/MEMORY.md#facts-in-the-n-gram-index-the-engine-side)). A **conversation memory** keeps notes from earlier conversations, finds the best ones with
 BM25 and puts them in the first user message, with a notice that they are quotations (`"memory_path"`;
 [docs/MEMORY.md](docs/MEMORY.md)). The same notes are served as data by `POST /v1/memory/search` and can be listed, added, edited and
 deleted through `/v1/memory/*`; a built-in `search_memory` tool for the web chat's model and a `strata_memory_search` tool for AI
