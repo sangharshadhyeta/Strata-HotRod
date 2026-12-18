@@ -491,13 +491,13 @@ async function searchMemory() {
   out.innerHTML = `<p class="muted small">${esc(tr("memory.searching", "Searching…"))}</p>`;
   let j;
   try {
-    const r = await fetch("v1/memory/search", {method: "POST", headers: headers(true), body: JSON.stringify({query: q, k: 5})});
+    const r = await fetch("v1/memory/search", {method: "POST", headers: headers(true), body: JSON.stringify({query: q, k: 5, all_tags: true})});
     j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
   } catch (e) { out.innerHTML = `<p class="muted small">${esc(String(e.message || e))}</p>`; return; }
   if (!j.notes.length) { out.innerHTML = `<p class="muted small">${esc(tr("memory.none", "No note matches"))}</p>`; return; }
   out.innerHTML = j.notes.slice().reverse().map((n) =>        // the newest first
-    `<div class="memory-note" data-id="${esc(n.id)}"><div class="memory-note__head muted small"><span>${esc(n.date)} · ${esc(n.age)} · ${esc(n.role)}</span>` +
+    `<div class="memory-note" data-id="${esc(n.id)}"><div class="memory-note__head muted small"><span>${esc(n.date)} · ${esc(n.age)} · ${esc(n.role)}${(n.tags || []).length ? " · " + esc(n.tags.join(", ")) : ""}</span>` +
     `<span class="memory-note__actions"><button class="st-btn st-btn--icon" data-note-edit title="${esc(tr("memory.edit", "Edit this note"))}" aria-label="${esc(tr("memory.edit", "Edit this note"))}">${icon("edit")}</button>` +
     `<button class="st-btn st-btn--icon" data-note-delete title="${esc(tr("memory.delete", "Delete this note"))}" aria-label="${esc(tr("memory.delete", "Delete this note"))}">${icon("x")}</button></span></div>` +
     `<div class="memory-note__text">${esc(n.text)}</div></div>`).join("");
