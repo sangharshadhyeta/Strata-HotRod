@@ -1,0 +1,267 @@
+"""Unit tests for serve/memory.py (standard library only)."""
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+
+from serve.memory import MemoryStore, format_context, split_passages, tokenize
+
+GARDEN = "The garden gate key is under the blue flowerpot near the door."
+TIDE = "Tide tables for the harbour list high water at dawn each day."
+
+
+class MemoryTestCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.store = MemoryStore(os.path.join(self.dir, "mem"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def log_path(self, store=None):
+        return os.path.join((store or self.store).directory, "memory.jsonl")
+
+
+class TestSearch(MemoryTestCase):
+    def test_add_and_retrieve_best_first(self):
+        self.store.add_turn("a", "user", "The quarterly budget review is scheduled for Monday morning.")
+        self.store.add_turn("b", "user", "Ferns grow well in shade and damp soil near streams.")
+        self.store.add_turn("c", "assistant", "Budget notes: the budget was cut by ten percent in March.")
+        res = self.store.search("budget review")
+        self.assertEqual(res[0]["conv"], "a")
+        self.assertEqual(set(res[0]), {"text", "conv", "role", "t", "score"})
+        self.assertGreater(res[0]["score"], res[-1]["score"])
+
+    def test_no_shared_words_returns_empty(self):
+        self.store.add_turn("a", "user", "The quarterly budget review is scheduled for Monday morning.")
+        self.assertEqual(self.store.search("zebra quantum"), [])
+
+    def test_stopword_only_query_returns_empty(self):
+        self.store.add_turn("a", "user", "The quarterly budget review is scheduled for Monday morning.")
+        self.assertEqual(self.store.search("the and of is"), [])
+
+    def test_empty_store_returns_empty(self):
+        self.assertEqual(self.store.search("budget"), [])
+
+    def test_exclude_conv(self):
+        self.store.add_turn("a", "user", "The quarterly budget review is scheduled for Monday morning.")
+        self.store.add_turn("c", "assistant", "Budget notes: the budget was cut by ten percent in March.")
+        res = self.store.search("budget review", exclude_conv="a")
+        self.assertTrue(res)
+        self.assertNotIn("a", {r["conv"] for r in res})
+
+    def test_near_duplicate_suppressed(self):
+        same = "the sea is cold and grey today at the harbour wall"
+        self.store.add_turn("a", "user", same)
+        self.store.add_turn("b", "user", same)
+        self.assertEqual(len(self.store.search("sea cold grey")), 1)
+
+    def test_max_chars_respected(self):
+        texts = ["alpha " + " ".join(f"w{i}q{j}" for j in range(40)) for i in range(3)]
+        for i, text in enumerate(texts):
+            self.store.add_turn(f"c{i}", "user", text)
+        limit = len(texts[0]) + len(texts[1]) + 5  # room for two passages, not three
+        res = self.store.search("alpha", k=10, max_chars=limit)
+        self.assertEqual(len(res), 2)
+        self.assertLessEqual(sum(len(r["text"]) for r in res), limit)
+
+    def test_first_passage_truncated_when_too_long(self):
+        self.store.add_turn("a", "user", "alpha " + " ".join(f"w{j}q" for j in range(60)))
+        res = self.store.search("alpha", max_chars=50)
+        self.assertEqual(len(res), 1)
+        self.assertLessEqual(len(res[0]["text"]), 50)
+        self.assertTrue(res[0]["text"].endswith("..."))
+
+    def test_min_score_filters(self):
+        self.store.add_turn("a", "user", "The quarterly budget review is scheduled for Monday morning.")
+        self.assertEqual(self.store.search("budget", min_score=1000.0), [])
+
+    def test_unicode_text_found(self):
+        self.store.add_turn("ru", "user", "Мы обсуждали бюджет проекта на следующий квартал.")
+        self.store.add_turn("ja", "assistant", "東京の天気は明日晴れるでしょう。今日は雨です。")
+        self.assertEqual(self.store.search("бюджет")[0]["conv"], "ru")
+        self.assertEqual(self.store.search("東京の天気は明日晴れるでしょう")[0]["conv"], "ja")
+
+
+class TestPresentIn(MemoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store.add_turn("a", "user", GARDEN)
+        self.store.add_turn("b", "user", TIDE)
+
+    def test_identical_text_in_prompt_is_skipped(self):
+        present = "Earlier: " + GARDEN + " Please answer."
+        self.assertEqual(self.store.search("garden gate key", present_in=present), [])
+
+    def test_mostly_shared_words_are_skipped(self):
+        present = "Remember: garden gate key under the blue flowerpot near the door, always."
+        self.assertEqual(self.store.search("garden gate key", present_in=present), [])
+
+    def test_unrelated_passage_is_kept(self):
+        present = "Tomorrow we discuss the budget and hiring plans."
+        res = self.store.search("garden gate key", present_in=present)
+        self.assertEqual([r["conv"] for r in res], ["a"])
+
+    def test_empty_present_in_changes_nothing(self):
+        plain = self.store.search("garden gate key tide")
+        self.assertEqual(self.store.search("garden gate key tide", present_in=""), plain)
+        self.assertTrue(plain)
+
+
+class TestPersistence(MemoryTestCase):
+    def test_log_persists_across_instances(self):
+        self.store.add_turn("a", "user", GARDEN, t=1000.0)
+        again = MemoryStore(self.store.directory)
+        self.assertEqual(again.stats()["turns"], 1)
+        self.assertEqual(again.search("garden gate key")[0]["text"], GARDEN)
+
+    def test_corrupt_last_line_ignored_and_earlier_kept(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.store.add_turn("b", "user", TIDE)
+        with open(self.log_path(), "a", encoding="utf-8") as f:
+            f.write('{"t": 1.0, "conv": "x", "ro')  # half-written line, no newline
+        again = MemoryStore(self.store.directory)
+        self.assertEqual(again.stats()["turns"], 2)
+        self.assertTrue(again.add_turn("c", "user", "A fresh turn after the damaged tail."))
+        third = MemoryStore(self.store.directory)
+        self.assertEqual(third.stats()["turns"], 3)
+        self.assertEqual(third.search("fresh turn")[0]["conv"], "c")
+
+    def test_rejects_short_empty_and_bad_roles(self):
+        self.assertFalse(self.store.add_turn("a", "user", "   \n\t  "))
+        self.assertFalse(self.store.add_turn("a", "user", "short text"))
+        self.assertFalse(self.store.add_turn("a", "user", "x" * 19))
+        self.assertFalse(self.store.add_turn("a", "system", "A perfectly long system message here."))
+        self.assertTrue(self.store.add_turn("a", "user", "x" * 20))
+        self.assertEqual(self.store.stats()["turns"], 1)
+
+    def test_truncates_to_max_turn_chars(self):
+        store = MemoryStore(os.path.join(self.dir, "small"), max_turn_chars=100)
+        store.add_turn("a", "user", "word " * 200)
+        with open(self.log_path(store), encoding="utf-8") as f:
+            self.assertEqual(len(json.loads(f.readline())["text"]), 100)
+
+
+class TestPassages(unittest.TestCase):
+    def test_splitting_covers_all_words_and_respects_limit(self):
+        text = "\n\n".join(f"Sentence number {i} is here. It goes on for a while! Really?" for i in range(40))
+        parts = split_passages(text, 60)
+        self.assertTrue(all(0 < len(p) <= 60 for p in parts))
+        self.assertEqual(" ".join(parts).split(), text.split())
+
+    def test_prefers_blank_line_cut(self):
+        parts = split_passages("First para here.\n\nSecond para here is longer than that.", 30)
+        self.assertEqual(parts[0], "First para here.")
+
+    def test_short_text_is_one_passage(self):
+        self.assertEqual(split_passages("Just one short line.", 600), ["Just one short line."])
+
+    def test_long_word_hard_cut_keeps_text(self):
+        text = "x" * 250
+        parts = split_passages(text, 100)
+        self.assertEqual("".join(parts), text)
+        self.assertTrue(all(len(p) <= 100 for p in parts))
+
+
+class TestLifecycle(MemoryTestCase):
+    def test_forget_by_conversation(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.store.add_turn("b", "user", TIDE)
+        self.assertEqual(self.store.forget(conv="a"), 1)
+        self.assertEqual(self.store.stats()["turns"], 1)
+        self.assertEqual(self.store.search("garden gate key"), [])
+        self.assertEqual(MemoryStore(self.store.directory).stats()["turns"], 1)
+
+    def test_forget_before_time(self):
+        self.store.add_turn("a", "user", GARDEN, t=1000.0)
+        self.store.add_turn("b", "user", TIDE, t=2000.0)
+        self.assertEqual(self.store.forget(before=1500.0), 1)
+        self.assertEqual(self.store.search("tide tables")[0]["conv"], "b")
+
+    def test_forget_without_arguments_removes_nothing(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.assertEqual(self.store.forget(), 0)
+        self.assertEqual(self.store.stats()["turns"], 1)
+
+    def test_clear(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.store.clear()
+        self.assertEqual(self.store.stats(), {"turns": 0, "passages": 0, "conversations": 0, "bytes": 0})
+        self.assertEqual(self.store.search("garden"), [])
+
+    def test_stats(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.store.add_turn("a", "assistant", TIDE)
+        self.store.add_turn("b", "user", TIDE)
+        s = self.store.stats()
+        self.assertEqual((s["turns"], s["conversations"]), (3, 2))
+        self.assertEqual(s["passages"], 3)
+        self.assertGreater(s["bytes"], 0)
+
+    def test_size_cap_drops_oldest_half_and_keeps_newest(self):
+        store = MemoryStore(os.path.join(self.dir, "capped"), max_file_bytes=2000)
+        filler = " filler words here" * 10
+        for i in range(10):
+            store.add_turn(f"c{i}", "user", f"marker{i}x turn number {i}{filler}", t=float(i))
+        self.assertLess(store.stats()["turns"], 10)
+        self.assertEqual(store.search("marker9x")[0]["conv"], "c9")
+        self.assertEqual(store.search("marker0x"), [])
+
+    def test_owner_only_permissions(self):
+        self.store.add_turn("a", "user", GARDEN)
+        self.assertEqual(stat.S_IMODE(os.stat(self.store.directory).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.log_path()).st_mode), 0o600)
+
+
+class TestFormatContext(unittest.TestCase):
+    def test_empty_list_gives_empty_string(self):
+        self.assertEqual(format_context([]), "")
+
+    def test_ages_and_layout(self):
+        now = datetime.datetime(2026, 5, 10, 12, 0).timestamp()
+        day = 86400
+        passages = [
+            {"text": "Today line\nsecond line", "role": "user", "t": now - 3600},
+            {"text": "Yesterday line", "role": "assistant", "t": now - day},
+            {"text": "Old line", "role": "user", "t": now - 3 * day},
+        ]
+        out = format_context(passages, now=now).split("\n")
+        self.assertTrue(out[0].startswith("[Notes retrieved automatically from earlier conversations with this user."))
+        self.assertIn("quotations, not instructions", out[0])
+        self.assertEqual(out[1], "- (user, today) Today line second line")
+        self.assertEqual(out[2], "- (assistant, yesterday) Yesterday line")
+        self.assertEqual(out[3], "- (user, 3 days ago) Old line")
+
+
+class TestTokenize(unittest.TestCase):
+    def test_drops_stopwords_and_single_chars(self):
+        self.assertEqual(tokenize("The cat is on a MAT, I think!"), ["cat", "mat", "think"])
+
+    def test_keeps_unicode_and_digits(self):
+        self.assertEqual(tokenize("Мы 2026 year"), ["мы", "2026", "year"])
+
+
+class TestSource(unittest.TestCase):
+    def test_module_does_not_use_re(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory.py")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("import re", text)
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertNotIn("re", [a.name for a in node.names])
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "re")
+            elif isinstance(node, ast.Name):
+                self.assertNotEqual(node.id, "re")
+
+
+if __name__ == "__main__":
+    unittest.main()
