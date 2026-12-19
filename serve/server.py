@@ -849,6 +849,49 @@ EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default -
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
+# S14 (the DeepSeek side's rule, serve/server.py there): a chat request may declare how strict its stand-ins are with one object,
+# "strata_standin": {"floor": 0..9, "budget_mult": 0..8}.  The server checks the shape and the absolute range and sends the two keys
+# (standin_floor=N, standin_mult=F) on the GEN line; the engine bounds them by its own ceilings (STRATA_REQ_STANDIN_MIN_FLOOR,
+# STRATA_REQ_STANDIN_MAX_MULT) and says what it ran with.  Absent = no key at all: the request is exactly today's.
+STANDIN_FLOOR_MAX = 9
+STANDIN_MULT_MAX = 8.0
+STANDIN_FIELDS = ("floor", "budget_mult")
+
+
+def standin_request(sampling) -> tuple[dict | None, list[str]]:
+    """The request's "strata_standin" object checked: ({"floor": int, "budget_mult": float} with only the fields given and valid, or None when
+    there is nothing to send), and one sentence per field that was dropped or moved into the absolute range.  Absent field: (None, []).
+    A value of the wrong type is dropped (the engine's own setting stays), never guessed; a number outside the range is clamped."""
+    req = (sampling or {}).get("strata_standin")
+    if req is None:
+        return None, []
+    if not isinstance(req, dict):
+        return None, ["strata_standin must be an object like {\"floor\": 3, \"budget_mult\": 2.0}: ignored"]
+    out: dict = {}
+    notes: list[str] = []
+    for key in req:
+        if key not in STANDIN_FIELDS:
+            notes.append(f"strata_standin.{key} is not a known field ({', '.join(STANDIN_FIELDS)}): ignored")
+    floor = req.get("floor")
+    if floor is not None:
+        if isinstance(floor, int) and not isinstance(floor, bool):
+            clamped = max(0, min(STANDIN_FLOOR_MAX, floor))
+            if clamped != floor:
+                notes.append(f"strata_standin.floor {floor} is outside 0..{STANDIN_FLOOR_MAX}: using {clamped}")
+            out["floor"] = clamped
+        else:
+            notes.append(f"strata_standin.floor {floor!r} is not a whole number: ignored")
+    mult = req.get("budget_mult")
+    if mult is not None:
+        if isinstance(mult, (int, float)) and not isinstance(mult, bool) and math.isfinite(float(mult)):
+            clamped_m = max(0.0, min(STANDIN_MULT_MAX, float(mult)))
+            if clamped_m != float(mult):
+                notes.append(f"strata_standin.budget_mult {mult} is outside 0..{STANDIN_MULT_MAX:g}: using {clamped_m:g}")
+            out["budget_mult"] = clamped_m
+        else:
+            notes.append(f"strata_standin.budget_mult {mult!r} is not a finite number: ignored")
+    return (out or None), notes
+
 
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
@@ -1269,6 +1312,27 @@ class StrataEngine:
                 except ValueError:
                     pass
 
+    def append_ids(self, ids: list, timeout: float = 900.0) -> str:
+        """`APPEND <ids>` between requests (the caller holds the service FIFO): the tokens are read onto the end of the held
+        conversation with no token sampled (the engine's APPEND command, generate.cpp).  -> the engine's answer line
+        (APPENDED <held tokens> <ms>); ValueError with its reason on ERR; EngineDied when it ended or did not answer."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self._write_line("APPEND " + ",".join(str(int(x)) for x in ids))
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer APPEND") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused APPEND")
+            if line.startswith("APPENDED"):
+                return line
+
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -1361,6 +1425,14 @@ class StrataEngine:
             v = tune.get("tail_skip")
             if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 9:
                 keys += f" tail_skip={v}"
+        # S14: "strata_standin" = {"floor": N, "budget_mult": F}: this request's own stand-in strictness.  The engine bounds it by its ceilings
+        # and logs it.  Absent = no key at all.  (Notes are printed by the request path, not here: this function runs once per engine line.)
+        standin, _standin_notes = standin_request(sampling)
+        if standin:
+            if "floor" in standin:
+                keys += f" standin_floor={standin['floor']}"
+            if "budget_mult" in standin:
+                keys += f" standin_mult={standin['budget_mult']!r}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -4306,6 +4378,34 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
+    def append(self, ids, standin_only: bool = False) -> dict:
+        """POST /v1/strata/append {"ids": [...]}: the token ids read onto the end of the held conversation with nothing sampled
+        (a donor model kept current as the other model writes; DeepSeek's route of the same name). standin_only is reserved:
+        this engine has no stand-in-only read yet, so true is refused."""
+        if standin_only:
+            raise ValueError("standin_only is not available on this engine yet")
+        if not hasattr(self.engine, "append_ids"):
+            raise ValueError("this engine has no APPEND")
+        if getattr(self.engine, "batch", 0):
+            raise ValueError("not with parallel requests (--batch)")
+        if not isinstance(ids, list) or not ids or len(ids) > 20000 or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in ids):
+            raise ValueError("ids: a list of 1 to 20000 token ids")
+        if not self.loaded():
+            raise ValueError("the model is not loaded: there is no held conversation to extend")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            answer = self.engine.append_ids(ids)
+            if self.pcache is not None:
+                self.pcache.held = None          # the engine holds the appended conversation now, not what the cache recorded
+            return {"status": "ok", "answer": answer}
+        finally:
+            self.fifo.release()
+
+    def encode(self, text: str) -> list[int]:
+        """POST /v1/strata/encode {"text": ...}: the token ids of a text as the prompt path encodes it (no special tokens parsed)."""
+        return [int(x) for x in self.tok.encode(text, parse_special=False)]
+
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
         started with), applied between requests - a request that is running finishes first (up to wait_s).  Only an
@@ -5414,6 +5514,9 @@ class Service:
             # _strata_harm (STRATA_HARM_IDLE) stays: sampling_keys turns it into harm=1 on the engine line
         else:
             self._supersede(ids)
+        # S14: the request's stand-in strictness, checked here once per request (the notes say what was dropped or moved; sampling_keys sends the rest)
+        for note in standin_request(sampling)[1]:
+            print(f"[strata] {note}", flush=True)
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         defaults = {**model_card_sampling(self.model_arch, thinking), **self.sampling_defaults, **self.shared}
@@ -7093,6 +7196,29 @@ def make_handler(svc: Service):
                         elif not on and open_span is not None:
                             open_span["end"] = time.time()
                     self._json(200, {"active": on})
+                    return
+                if path == "/v1/strata/append":              # a donor kept current on another model's text: read, nothing sampled
+                    if not self._own_page("the held conversation can be extended"):
+                        return
+                    try:
+                        so = req.get("standin_only", False)
+                        if not isinstance(so, bool):
+                            raise ValueError("standin_only: true or false (default false)")
+                        self._json(200, svc.append(req.get("ids"), standin_only=so))
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/strata/encode":              # the token ids of a text as the prompt path encodes it
+                    if not self._own_page("the tokenizer can be read"):
+                        return
+                    txt = req.get("text")
+                    if not isinstance(txt, str) or len(txt) > 2_000_000:
+                        raise ValueError("text: a string of at most 2 million characters")
+                    self._json(200, {"ids": svc.encode(txt)})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
