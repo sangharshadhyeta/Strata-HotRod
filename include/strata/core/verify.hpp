@@ -298,6 +298,14 @@ public:
     /// route_budget_begin at a request's first window, route_budget_window before each window (decode or prompt), and
     /// route_budget_after after a decode window's sync and before its commit.  Off (no calls change anything) when unset.
     static void route_budget_begin(int64_t prompt_tokens);
+    /// S14 (per-request stand-in strictness, serve GEN keys standin_floor / standin_mult; generate.cpp): the floor the stand-ins run with
+    /// (the first rank a stand-in may replace; a value at or above the model's last rank + 1 = none) and the factor on the budgets.
+    struct StandinSetting {
+        int floor = 0;
+        float mult = 1.0f;
+    };
+    static StandinSetting standin_setting();
+    static void set_standin_setting(StandinSetting s);   // between requests and windows; off (no-op on the device) when the stand-ins are off
     /// `auto_ok` = false (a decode-loop window that holds prompt tokens, a merged one): the decode budget stays the static one, not the AUTO search's
     void route_budget_window(bool decode, bool auto_ok = true);
     void route_budget_after(int n_keep);

@@ -168,6 +168,8 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <set>
 #include <system_error>
 #include <vector>
+// S14: standin_floor / standin_mult (the request keys) - the pure parse, limits and resolve shared with the DeepSeek engine
+#include "../dsv41/ds4_standin_req.hpp"
 
 namespace {
 // the session-level latent MoE tables (latent-experts branch): loaded once, before the expert cache is sized; empty for a non-latent pack
@@ -16236,6 +16238,10 @@ int main(int argc, char** argv) {
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             double req_tail_weight = -1.0;   // tail_weight=<tau>: STRATA_TAIL_WEIGHT for this request (0 = off, -1 = the value in force)
             int req_tail_skip = -1;          // tail_skip=<R>: the tail skip rank for this request (0 = off, -1 = the value in force)
+            // S14: standin_floor=<N> / standin_mult=<F>: this request's stand-in strictness (absent = the setting in force; ceilings from
+            // STRATA_REQ_STANDIN_MIN_FLOOR / _MAX_MULT, see ds4_standin_req.hpp).  Applied and restored with the tail keys below.
+            int req_standin_floor = strata::ds4::standin_req::kAbsent;
+            float req_standin_mult = strata::ds4::standin_req::kMultAbsent;
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
             // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
@@ -16296,6 +16302,15 @@ int main(int argc, char** argv) {
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "tail_weight") req_tail_weight = std::clamp((double) fv, 0.0, 0.99);
                     else if (key == "tail_skip") req_tail_skip = std::clamp((int) std::lround(fv), 0, strata::core::model_last_rank(9));
+                    else if (key == "standin_floor") {   // a value that is not a whole number leaves the setting in force, and says so
+                        int f = 0;
+                        if (strata::ds4::standin_req::parse_int(tok.substr(eq + 1), 0, 1000000, f)) req_standin_floor = f;
+                        else std::fprintf(stderr, "strata: request: standin_floor '%s' is not a whole number of 0 or more: ignored\n", tok.c_str() + eq + 1);
+                    } else if (key == "standin_mult") {
+                        float m = 0.0f;
+                        if (strata::ds4::standin_req::parse_real(tok.substr(eq + 1), m) && m >= 0.0f) req_standin_mult = m;
+                        else std::fprintf(stderr, "strata: request: standin_mult '%s' is not a number of 0 or more: ignored\n", tok.c_str() + eq + 1);
+                    }
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -18292,6 +18307,31 @@ int main(int argc, char** argv) {
                     if (!ts_over) { ts_saved = strata::core::tail_skip_rank(); ts_over = true; }
                     strata::core::set_tail_skip_rank(req_tail_skip);
                 } else if (ts_over) { strata::core::set_tail_skip_rank(ts_saved); ts_over = false; }
+                // S14: this request's stand-in strictness (DeepSeek's rule: stricter or looser within the environment ceilings, the note says what
+                // was moved).  The defaults come back when a later request does not ask.  Stand-ins off: ignored, said.  A batch slot (BGEN) shares
+                // one window with the other slots, so its keys are ignored, said.
+                static bool sa_over = false;
+                static strata::core::Verifier::StandinSetting sa_saved;
+                const bool sa_asked = (req_standin_floor != strata::ds4::standin_req::kAbsent || req_standin_mult != strata::ds4::standin_req::kMultAbsent);
+                if (sa_asked && admit_slot >= 0) {
+                    std::fprintf(stderr, "strata: request: stand-in strictness is not applied to a batch slot (BGEN): ignored\n");
+                } else if (sa_asked && strata::kernels::route_cfg_floor() < 0) {
+                    std::fprintf(stderr, "strata: request: stand-in strictness asked but the stand-ins are off: ignored\n");
+                } else if (sa_asked) {
+                    if (!sa_over) sa_saved = strata::core::Verifier::standin_setting();
+                    namespace standin_req = strata::ds4::standin_req;
+                    standin_req::Asked ask;
+                    ask.floor = req_standin_floor;
+                    ask.mult = req_standin_mult;
+                    std::string sa_note;
+                    const standin_req::Applied ap = standin_req::resolve(ask, standin_req::limits_from_env(sa_saved.floor), &sa_note);
+                    if (!sa_note.empty()) std::fprintf(stderr, "strata: request: stand-in strictness clamped: %s\n", sa_note.c_str());
+                    strata::core::Verifier::set_standin_setting({ap.floor, ap.mult});
+                    sa_over = true;
+                } else if (sa_over) {
+                    strata::core::Verifier::set_standin_setting(sa_saved);
+                    sa_over = false;
+                }
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));

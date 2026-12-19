@@ -213,6 +213,7 @@ struct RouteResidentCfg {
     float budget = 0.0f;  ///< STRATA_ROUTE_BUDGET=<b>: a missed pick of rank < lo is replaced only when w * gap <= b (w: its weight, gap: its logit minus the stand-in's); 0: off
     float budget_tail = 0.0f;  ///< STRATA_ROUTE_BUDGET_TAIL=<b>: a missed pick of rank >= lo is replaced only when w * gap <= b (the margin does not apply); 0: off
     float edge = -1.0f;   ///< STRATA_ROUTE_RESIDENT_EDGE=<logits>: the rank below `lo` is replaced only by a close substitute
+    float req_mult = 1.0f;  ///< S14: this request's factor on the budgets pushed to the kernels (standin_mult; 1 when the request asked nothing)
     // STRATA_ROUTE_BUDGET_DYN=<b_hi>,<gap_min>[,<b_lo>]: decode only, and it overrides `budget` there.  The next decode window runs at
     // b_lo when the smallest top-1 minus top-2 raw-logit gap over the rows the last window kept is below gap_min (a NaN counts as
     // below), else at b_hi.  A request's first decode window runs at b_lo.  Prompt windows keep `budget`, or b_lo when that is 0.
@@ -9475,9 +9476,10 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
         static const bool fixed = [] { const char* v = std::getenv("STRATA_ROUTE_BUDGET_FIXED"); return v == nullptr || std::atoi(v) != 0; }();
         if (fixed && c.auto_b > 0.0f) {
             static const bool budget_low_on = [] { const char* v = std::getenv("STRATA_ROUTE_BUDGET_LOW"); return v != nullptr && std::atoi(v) != 0; }();
-            const float bd = decode ? c.auto_b : c.budget;
-            const float td = decode ? c.auto_b : c.budget_tail;
-            const float low = budget_low_on ? bd : (decode ? 0.0f : c.budget);
+            const float rm = c.req_mult;   // S14: this request's budget factor (1 when none)
+            const float bd = (decode ? c.auto_b : c.budget) * rm;
+            const float td = (decode ? c.auto_b : c.budget_tail) * rm;
+            const float low = budget_low_on ? bd : (decode ? 0.0f : c.budget * rm);
             c.win_low = low;
             c.win_tail = td;
             strata::kernels::route_cfg_set_budgets(low, td);
@@ -9569,9 +9571,10 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
     } else if (brake_step) {
         strata::kernels::route_cfg_set_floor(c.lo);
     }
-    c.win_low = low;
-    c.win_tail = tail;
-    strata::kernels::route_cfg_set_budgets(low, tail);
+    const float rm = c.req_mult;   // S14: this request's budget factor (1 when none)
+    c.win_low = low * rm;
+    c.win_tail = tail * rm;
+    strata::kernels::route_cfg_set_budgets(low * rm, tail * rm);
     // STRATA_STANDIN_LEARN: this window's record and capture mode.  The y_e capture belongs to the fragile successor (its row 0 is the
     // exact re-decision in both forms: the row-only successor keeps win_exact false, so keying on win_exact alone never captured y_e
     // and every sample's y_e stayed zero since row-only became the default).
@@ -9936,7 +9939,22 @@ void Verifier::route_budget_after(int n_keep) {
         }
     }
     c.dyn_cur_hi = !close;
-    strata::kernels::route_cfg_set_budget(c.dyn_cur_hi ? c.dyn_hi : c.dyn_lo);
+    strata::kernels::route_cfg_set_budget((c.dyn_cur_hi ? c.dyn_hi : c.dyn_lo) * c.req_mult);   // S14: x this request's factor
+}
+
+// S14: the per-request stand-in strictness (serve GEN keys standin_floor / standin_mult; generate.cpp applies and restores it).  The floor is
+// the same host value the kernels read (route_cfg_set_floor), so the stand-in rules, the look-ahead's tail read and the brake all see it.
+Verifier::StandinSetting Verifier::standin_setting() {
+    const RouteResidentCfg& c = route_resident_cfg();
+    return StandinSetting{c.lo, c.req_mult};
+}
+void Verifier::set_standin_setting(StandinSetting s) {
+    RouteResidentCfg& c = route_resident_cfg();
+    // a floor above the model's last rank means no stand-in at all (ranks 0..hi): clamped there, as the brake does
+    const int fl = std::max(0, std::min(s.floor, strata::core::clamp_rank(c.hi) + 1));
+    c.lo = fl;
+    c.req_mult = std::max(0.0f, s.mult);
+    strata::kernels::route_cfg_set_floor(fl);
 }
 
 bool Verifier::route_budget_take(long long& n_hi, long long& n_lo, float& b_hi, float& b_lo, float& gap_min) {
