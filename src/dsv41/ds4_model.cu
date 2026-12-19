@@ -7611,6 +7611,7 @@ struct Model::Impl {
             return a.first > b.first;
         });
         if (cand.size() > (size_t) (c.S + c.ring_n)) cand.resize((size_t) (c.S + c.ring_n));
+        if (pf_only) cand.clear();   // (an APPENDS read: no early reads of likely experts - nothing is read from the files for picks the stand-ins took)
         std::vector<char> is((size_t) l.n_exp, 0);
         int j = 0;
         for (const auto& x : cand) {
