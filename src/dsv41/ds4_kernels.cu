@@ -771,6 +771,16 @@ __global__ void standin_restore_kernel(int* idx, const int* __restrict__ pre, in
     if (idx[a] != p && vs[p] >= n_res && (vs[p] - n_res < n_queued || need[p] != 0)) idx[a] = p;
 }
 
+// The stand-ins-only rule (an APPENDS read): every pick still off the card after route_standin (the layer had fewer resident experts than
+// picks, so the swaps ran out of candidates) takes the layer's fallback resident expert, keeping its weight - so nothing of the chunk is
+// read from the files or computed on the CPU lane.  fallback < 0 (the layer has no resident expert): the picks stay as they are.
+__global__ void standin_only_kernel(int* idx, int n, int k, const int* __restrict__ vs, int n_res, int fallback) {
+    const int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= n || fallback < 0) return;
+    const size_t a = (size_t) (q / k) * kPicks + q % k;
+    if (vs[idx[a]] >= n_res) idx[a] = fallback;
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
                               float* __restrict__ h) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3038,6 +3048,14 @@ void route_standin_agree(int* idx, const int* pre, int T, int k, const int* vs, 
     cudaMemsetAsync(need, 0, (size_t) n_exp * sizeof(int), s);
     strata_ds4_launch(standin_mark_kernel, cdiv(T * k, kThreads), kThreads, 0, s, idx, T * k, k, vs, n_res, need);
     strata_ds4_launch(standin_restore_kernel, cdiv(T * k, kThreads), kThreads, 0, s, idx, pre, T * k, k, vs, n_res, need, n_queued);
+#endif
+}
+
+void route_standin_only(int* idx, int T, int k, const int* vs, int n_res, int fallback, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    (void) idx; (void) T; (void) k; (void) vs; (void) n_res; (void) fallback; (void) s;
+#else
+    if (T > 0) strata_ds4_launch(standin_only_kernel, cdiv(T * k, kThreads), kThreads, 0, s, idx, T * k, k, vs, n_res, fallback);
 #endif
 }
 

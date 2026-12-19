@@ -135,6 +135,8 @@ void route_standin(const float* logits, const float* bias, int n, int k, int T, 
 /// row still took after route_standin (before the restore), 0 for the others.
 void route_standin_agree(int* idx, const int* pre, int T, int k, const int* vs, int n_res, int n_exp, int* need, cudaStream_t s,
                          int n_queued = 0);
+/// The stand-ins-only rule: every pick still off the card takes `fallback` (a resident expert of the layer; < 0: none, nothing changes).
+void route_standin_only(int* idx, int T, int k, const int* vs, int n_res, int fallback, cudaStream_t s);
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);

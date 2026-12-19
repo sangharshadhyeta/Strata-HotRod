@@ -1328,10 +1328,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         //  APPEND <id,id,...>: tokens read onto the end of the conversation the model holds, in feed-unit pieces through the usual
         //            prompt path (stand-ins, ring, tiers as for any prompt), nothing sampled - a donor kept current on another model's text
         //            as it appears (answers APPENDED <state tokens> <ms>); the next prompt that continues the held tokens reads only what is new.
-        if (line.rfind("APPEND ", 0) == 0) {
+        // APPENDS <ids>: the same read with the stand-ins only (nothing from the files or the CPU lane: see Model::set_standin_only)
+        const bool app_only = line.rfind("APPENDS ", 0) == 0;
+        if (line.rfind("APPEND ", 0) == 0 || app_only) {
             std::vector<int> ids;
             bool bad = false;
-            for (size_t i = 7; i < line.size() && !bad;) {
+            for (size_t i = app_only ? 8 : 7; i < line.size() && !bad;) {
                 size_t j = line.find(',', i);
                 if (j == std::string::npos) j = line.size();
                 char* endp = nullptr;
@@ -1345,6 +1347,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else if (batched) e = "not with --batch";
             else if (m.tokens().empty()) e = "the model holds no conversation yet";
             else if ((long long) (m.tokens().size() + ids.size() + 2) > (long long) m.max_context()) e = "past the context";
+            if (e.empty() && app_only && !m.set_standin_only(true)) e = "stand-ins only needs STRATA_PREFILL_STANDIN=1";
             if (e.empty()) {
                 const double ta = now_ms();
                 m.set_progress({});
@@ -1354,6 +1357,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     const size_t n = std::min(unit, ids.size() - at);
                     if (!m.feed(ids.data() + at, (int) n, 0, e)) { if (e.empty()) e = "the read failed"; }
                 }
+                if (app_only) m.set_standin_only(false);
                 if (e.empty()) {
                     std::printf("APPENDED %zu %.1f\n", m.tokens().size(), now_ms() - ta);
                     std::fflush(stdout);

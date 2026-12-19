@@ -1595,12 +1595,12 @@ class StrataEngine:
                 except ValueError:
                     pass
 
-    def append_ids(self, ids: list, timeout: float = 900.0) -> str:
+    def append_ids(self, ids: list, standin_only: bool = False, timeout: float = 900.0) -> str:
         """`APPEND <ids>` between requests (the caller holds the service FIFO): the tokens are read onto the end of the held conversation.
         -> the engine's answer line (APPENDED <state tokens> <ms>); ValueError with its reason on ERR; EngineDied when it ended."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self._write_line("APPEND " + ",".join(str(int(x)) for x in ids))
+        self._write_line(("APPENDS " if standin_only else "APPEND ") + ",".join(str(int(x)) for x in ids))
         deadline = time.time() + timeout
         while True:
             try:
@@ -5367,7 +5367,7 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
-    def append(self, ids) -> dict:
+    def append(self, ids, standin_only: bool = False) -> dict:
         """POST /v1/strata/append {"ids": [...]}: the token ids read onto the end of the held conversation (a donor kept current as the other model writes)."""
         if not hasattr(self.engine, "append_ids"):
             raise ValueError("this engine has no APPEND")
@@ -5376,7 +5376,7 @@ class Service:
         if not self.fifo.acquire(timeout=self.vram_wait_s):
             raise ModelBusy("a request is still running; try again when it has finished")
         try:
-            return {"status": "ok", "answer": self.engine.append_ids(ids)}
+            return {"status": "ok", "answer": self.engine.append_ids(ids, standin_only=bool(standin_only))}
         finally:
             self.fifo.release()
 
@@ -8540,7 +8540,10 @@ def make_handler(svc: Service):
                     if not self._own_page("the held conversation can be extended"):
                         return
                     try:
-                        self._json(200, svc.append(req.get("ids")))
+                        so = req.get("standin_only", False)
+                        if not isinstance(so, bool):
+                            raise ValueError("standin_only: true or false (default false)")
+                        self._json(200, svc.append(req.get("ids"), standin_only=so))
                     except ModelBusy as e:
                         self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
                     except ValueError as e:

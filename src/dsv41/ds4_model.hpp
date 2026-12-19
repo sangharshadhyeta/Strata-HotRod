@@ -185,6 +185,9 @@ public:
     bool cancelled() const;   // the last feed() / feed_mark() ended early on a Stop
     /// true: the following feeds route exactly - without the prompt stand-ins (STRATA_PREFILL_STANDIN) - until false again.
     void set_prompt_exact(bool on);
+    /// An APPENDS read: while on, the prompt stand-ins take every pick to a resident expert of its layer and nothing is read from the files or
+    /// computed on the CPU lane.  false (and nothing changes) when `on` and STRATA_PREFILL_STANDIN is not set.
+    bool set_standin_only(bool on);
     int64_t pos() const;
     int64_t max_context() const;
     int vocab() const;

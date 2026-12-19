@@ -1652,6 +1652,7 @@ struct Model::Impl {
     // needed.  pf_chunks .. pf_kept, since the last report (a request's): layer chunks, picks replaced, expert reads saved, and
     // queued experts no row took after the stand-ins, whose picks went back for the queue alone.
     bool pf_on = false, pf_exact = false;
+    bool pf_only = false;   // Model::set_standin_only (an APPENDS read): the prompt rule takes every pick to a resident expert and nothing is read or computed off the card
     float standin_edge = 0.0f, standin_budget = 0.0f;   // (the settings' values, as standin_init read them)
     int64_t pf_end = 0;
     int *pf_pre = nullptr, *pf_pre_h = nullptr, *pf_need = nullptr, *pf_need_h = nullptr;
@@ -15883,11 +15884,21 @@ struct Model::Impl {
                 const int nr = std::min(kVlRows, sa_rows - r0);
                 VlBits vb;
                 const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
+                // (stand-ins only: every rank may swap, with no limit on the score gap; the layer's candidates may run out - see below)
                 route_standin(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, c.ridx + (size_t) r0 * kPicks,
-                              c.rw + (size_t) r0 * kPicks, l.vs_dev, L0.n_slots, standin_floor, standin_edge, standin_budget,
-                              rmk.m != nullptr, s, l.gate_bias_vl, vl ? &vb : nullptr);
+                              c.rw + (size_t) r0 * kPicks, l.vs_dev, L0.n_slots, pf_only ? 0 : standin_floor, pf_only ? 1e30f : standin_edge,
+                              pf_only ? 1e30f : standin_budget, rmk.m != nullptr, s, l.gate_bias_vl, vl ? &vb : nullptr);
             }
-            route_standin_agree(c.ridx, pf_pre, T, l.k_exp, l.vs_dev, L0.n_slots, l.n_exp, pf_need, s, n_queued);
+            if (pf_only) {
+                // the picks the swaps had no candidate for (fewer resident experts than picks) take the layer's first resident expert; no
+                // agree rule (it would give picks back to the files); a layer with none resident keeps its picks
+                int fb = -1;
+                for (int e = 0; e < l.n_exp && fb < 0; ++e)
+                    if (l.vs_pin[e] >= 0 && l.vs_pin[e] < L0.n_slots) fb = e;
+                route_standin_only(c.ridx, T, l.k_exp, l.vs_dev, L0.n_slots, fb, s);
+                CK(cudaMemsetAsync(pf_need, 0, (size_t) l.n_exp * 4, s));
+            } else
+                route_standin_agree(c.ridx, pf_pre, T, l.k_exp, l.vs_dev, L0.n_slots, l.n_exp, pf_need, s, n_queued);
             CK(cudaMemcpyAsync(pf_need_h, pf_need, (size_t) l.n_exp * 4, cudaMemcpyDeviceToHost, s));   // (for the report)
         }
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
@@ -18684,6 +18695,11 @@ int Model::chunk_unit() const { return p_->chunk > 0 ? p_->chunk : feed_unit(); 
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_prompt_exact(bool on) { p_->pf_exact = on; }
+bool Model::set_standin_only(bool on) {
+    if (on && !p_->pf_on) return false;   // (the prompt stand-ins' buffers exist only with STRATA_PREFILL_STANDIN=1)
+    p_->pf_only = on;
+    return true;
+}
 bool Model::cancelled() const { return p_->halted; }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter, const penalty::Params* pen,
                   const int32_t* window, int row) {
