@@ -94,13 +94,58 @@ ROWS = [
 ]
 
 
+# the topic of each row: the page groups the keys by it
+TOPICS = {
+    "DS4_RING": "speed",
+    "DS4_RING_PIN": "speed",
+    "DS4_RING_STICKY": "speed",
+    "DS4_PICK_MIN": "speed",
+    "DS4_AHEAD": "speed",
+    "DS4_AHEAD_ORDER": "speed",
+    "DS4_RA_ORDER": "speed",
+    "DS4_READAHEAD_MB": "speed",
+    "DS4_SWAP_SECOND_PASS": "speed",
+    "DS4_CROSS_SWAP": "speed",
+    "DS4_XS_BUDGET": "speed",
+    "DS4_READERS": "speed",
+    "DS4_FLOW": "speed",
+    "DS4_WARM": "speed",
+    "STRATA_DS4_PROMPT_SKIP": "speed",
+    "--max-context": "memory",
+    "DS4_COPY_PIN": "memory",
+    "DS4_LEND": "memory",
+    "DS4_LEND_RING": "memory",
+    "DS4_SLOT_SHARE": "memory",
+    "DS4_PLACE_BY_VALUE": "memory",
+    "DS4_STORE_SPARE": "memory",
+    "DS4_STORE_GB": "memory",
+    "STRATA_KV_HOST": "memory",
+    "--no-expert-cache": "memory",
+    "DS4_STANDIN_LEARN": "learning",
+    "DS4_STANDIN_BALANCE": "learning",
+    "STRATA_LA_EXACT_W": "learning",
+    "STRATA_LA_LEARN": "learning",
+    "DS4_CHUNK_LEARN": "learning",
+    "DS4_STANDIN_POOL": "learning",
+    "STRATA_STANDIN": "quality",
+    "DS4_MASK": "quality",
+    "STRATA_ROUTE_RESIDENT_RANKS": "quality",
+    "STRATA_ROUTE_RESIDENT_EDGE": "quality",
+    "STRATA_DS4_REUSE": "serving",
+    "STRATA_DS4_SLOT_KEEP": "serving",
+    "STRATA_DS4_SLOT_GB": "serving",
+}
+
+
 def switches() -> dict:
     """The rows as runconfig.SWITCHES entries, in the page's order."""
     out = {}
     for name, title, kind, default, help_, extra in ROWS:
+        topic = TOPICS.get(name, "serving")
         s = {"kind": kind, "default": default, "help": help_, "title": title, "restart": "reload", "arch": "deepseek41",
              "write": ("flag" if "on_flag" in extra else "arg") if name.startswith("--") else "env"}
         s.update(extra)
+        s["group"] = topic
         if kind == "number":
             s.update({"min_open": False, "off": False})
         out[name] = s
