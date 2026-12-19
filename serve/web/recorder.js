@@ -21,7 +21,7 @@
   root.innerHTML = `
     <div class="rec__head">
       <span class="card-title">Throughput</span>
-      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span><i class="rec__sw rec__sw--donor-read" hidden></i><span class="rec__donor" hidden>donor reading</span><i class="rec__sw rec__sw--donor" hidden></i><span class="rec__donor" hidden>donor writing</span></span>
+      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span><i class="rec__sw rec__sw--donor-read" hidden></i><span class="rec__donor" hidden>donor prefill</span><i class="rec__sw rec__sw--donor" hidden></i><span class="rec__donor" hidden>donor writing</span></span>
     </div>
     <div class="rec__body">
       <div class="rec__main">
@@ -31,7 +31,7 @@
         <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
         <div class="rec__read rec__read--purple" id="rec-dn-decode-box" hidden><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
-        <div class="rec__read rec__read--blue" id="rec-dn-read-box" hidden><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
+        <div class="rec__read rec__read--blue" id="rec-dn-read-box" hidden><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor prefill</span></div>
       </div>
     </div>
 `;
@@ -96,8 +96,11 @@
     S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
     const dnOn = !!S.donor;   // a donor model is configured: its counters are there, idle or not
     $("rec-dn-decode-box").hidden = !dnOn; $("rec-dn-read-box").hidden = !dnOn;
-    $("rec-dn-read").textContent = S.dnRead.length ? S.dnRead[S.dnRead.length - 1].toFixed(0) : "–";
-    $("rec-dn-decode").textContent = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1].toFixed(1) : "–";
+    // like the model's own two: the last speed it had, "–" until it has had one (an idle donor is no reading of zero)
+    const lastPos = (a) => { for (let i = a.length - 1; i >= 0; i--) if (a[i] > 0) return a[i]; return null; };
+    S.dnLastRead = lastPos(S.dnRead) ?? S.dnLastRead; S.dnLastDecode = lastPos(S.dnDecode) ?? S.dnLastDecode;
+    $("rec-dn-read").textContent = S.dnLastRead != null ? S.dnLastRead.toFixed(0) : "–";
+    $("rec-dn-decode").textContent = S.dnLastDecode != null ? S.dnLastDecode.toFixed(1) : "–";
     $("rec-decode").textContent = lead("mv-speed");
     $("rec-prefill").textContent = lead("mv-prefill");
     $("rec-decode-cap").textContent = cap("ms-speed");
