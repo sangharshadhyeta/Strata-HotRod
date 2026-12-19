@@ -138,6 +138,9 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
 /// anyway: the replacement saved nothing), and the token's weights are the softmax of its chosen logits again.  `needed` is n_expert int32 of scratch.
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream,
                     int64_t k = 10);
+/// STRATA_PREFILL_STANDIN_ONLY (after standin_route, no agree): every pick still off the card (res < 0) takes `fallback`, a resident expert
+/// of the layer, keeping its weight.  The ids of T rows at stride k.  fallback < 0 (no resident expert): nothing changes.
+void standin_only(int32_t* ids, const int32_t* res, int64_t T, int32_t fallback, void* stream, int64_t k = 10);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].  Qwen3.8 dims only
 /// (n_e 2560, n_ff 640): other values refuse.
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream, int64_t n_e = 2560, int64_t n_ff = 640);

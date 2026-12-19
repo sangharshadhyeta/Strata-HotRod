@@ -3415,6 +3415,7 @@ struct PrefillStandin {
     int32_t* pre = nullptr;               // device: the router's own top-10 of the chunk (before the stand-ins)
     int32_t* needed = nullptr;            // device: STRATA_PREFILL_STANDIN_AGREE's scratch, n_expert int32
     bool agree = false;                   // STRATA_PREFILL_STANDIN_AGREE=1: an expert is read or replaced for every token alike (standin_agree)
+    bool only = false;                    // STRATA_PREFILL_STANDIN_ONLY=1: every pick goes to a resident expert, nothing is read (standin_only; no agree)
     std::vector<int32_t> pre_h;           // host: `pre` after the layer's sync (the router's picks, the counts' "wanted")
     std::vector<char> before, after;      // host: distinct experts of one layer, the router's picks and the dispatched ones
 
@@ -3467,6 +3468,9 @@ struct PrefillStandin {
         const char* ag = std::getenv("STRATA_PREFILL_STANDIN_AGREE");
         if ((ag == nullptr || std::atoi(ag) != 0) && cudaMalloc((void**) &needed, (size_t) ne * sizeof(int32_t)) == cudaSuccess) agree = true;
         else (void) cudaGetLastError();
+        // STRATA_PREFILL_STANDIN_ONLY=1 (default off): the stand-ins-only read of a background prompt, see the chunk's stand-in call.  Not with the agree rule
+        if (const char* so = std::getenv("STRATA_PREFILL_STANDIN_ONLY"); so != nullptr && std::atoi(so) != 0) only = true;
+        if (only) agree = false;
         pre_h.resize((size_t) T * K);
         before.resize((size_t) ne);
         after.resize((size_t) ne);
@@ -3500,8 +3504,8 @@ struct PrefillStandin {
     }
     void report() const {
         if (on)
-            std::fprintf(stderr, "strata prefill: stand-ins: %lld picks replaced, %lld expert reads saved (STRATA_PREFILL_STANDIN%s)\n",
-                         (long long) picks, (long long) reads_saved, agree ? ", agree" : "");
+            std::fprintf(stderr, "strata prefill: stand-ins: %lld picks replaced, %lld expert reads saved (STRATA_PREFILL_STANDIN%s%s)\n",
+                         (long long) picks, (long long) reads_saved, agree ? ", agree" : "", only ? ", only" : "");
     }
 };
 }  // namespace
@@ -5249,6 +5253,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (lp_later && strata::kernels::loop_keeps(lp_type))
                         strata::kernels::loop_reuse_mark(m.ids, lp_or, lp_sb, (int) T, 0, lp_ru, m.lrec.cnt, cs);
                     bool sa_now = false;   // this layer's stand-ins ran: the host copy of the picks and the tallies below apply
+                    // STRATA_PREFILL_STANDIN_ONLY (off with a loop adapter): every pick goes to a resident expert, so nothing is read
+                    const bool sa_only = sa.only && !loop_on;
                     if (sa.on && !lp_exact) {
                         cudaMemcpyAsync(sa.res + (size_t) l * (size_t) g.n_expert, m.host_res + (size_t) l * (size_t) g.n_expert,
                                         (size_t) g.n_expert * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
@@ -5263,10 +5269,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return StandinRule{floor_over ? P.lo : sa.lo, P.hi >= 0 ? P.hi : sa.hi, floor_over ? -1.0f : sa.edge,
                                                no_budget ? 0.0f : sa.budget, no_budget ? 0.0f : sa.budget_tail, sa.wmax};
                         };
-                        standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.margin, sa.pre, cs,
-                                      rule_of(lp_pick), rule_of(lp_norec), &lp_pick, &lp_norec, K);
-                        if (sa.agree)
-                            standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs, K);
+                        if (sa_only) {
+                            // every rank may swap, with no score gap limit (DeepSeek's APPENDS rule); a pick with no resident candidate left
+                            // takes the layer's first resident expert, keeping its weight.  No agree rule: it would give picks back to the files
+                            const StandinRule only_rule{0, (int) K - 1, -1.0f, 0.0f, 0.0f, 0.0f};
+                            const int32_t* row = m.host_res + (size_t) l * (size_t) g.n_expert;
+                            int32_t fb = -1;
+                            for (int64_t e = 0; e < g.n_expert && fb < 0; ++e)
+                                if (row[e] >= 0) fb = (int32_t) e;
+                            standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, 1e30f, sa.pre, cs,
+                                          only_rule, only_rule, nullptr, nullptr, K);
+                            standin_only(m.ids, sa.res + (size_t) l * (size_t) g.n_expert, T, fb, cs, K);
+                        } else {
+                            standin_route(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.margin, sa.pre, cs,
+                                          rule_of(lp_pick), rule_of(lp_norec), &lp_pick, &lp_norec, K);
+                            if (sa.agree)
+                                standin_agree(m.logits, m.ids, m.w, T, g.n_expert, sa.res + (size_t) l * (size_t) g.n_expert, sa.pre, sa.needed, cs, K);
+                        }
                         sa_now = true;
                     }
                     // --loop-adapter: pass 1 marks the ranks whose served pick is not the router's (after the stand-ins and their agree)
@@ -5498,7 +5517,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (sa_now) {   // the stream is idle now: the router's own picks, before the stand-ins, to the host
                             cudaMemcpy(sa.pre_h.data(), sa.pre, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost);
                         }
-                        if (la_n > 0) {   // the sample is on the host: predict the next layers' experts and warm their pages now
+                        if (la_n > 0 && !sa_only) {   // the sample is on the host: predict the next layers' experts and warm their pages now (not with STANDIN_ONLY: the warm reads files)
                             la_x_.resize(la_bf_.size());
                             for (size_t i = 0; i < la_bf_.size(); ++i) {
                                 const uint32_t bits = (uint32_t) la_bf_[i] << 16;

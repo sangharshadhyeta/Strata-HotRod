@@ -2380,6 +2380,12 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         for (int r = 0; r < K; ++r) id[r] = my[r];
     }
 }
+// STRATA_PREFILL_STANDIN_ONLY: a pick still off the card after standin_route takes the layer's resident fallback, keeping its weight (nothing read).
+__global__ void standin_only_k(int32_t* __restrict__ ids, const int32_t* __restrict__ res, int64_t n, int32_t fallback) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (res[ids[i]] < 0) ids[i] = fallback;
+}
 // STRATA_PREFILL_STANDIN_AGREE: an expert is read OR replaced, for every token alike.  A read is saved only when every pick of a non-resident expert in the chunk is replaced; where
 // one token keeps the expert (an exact pick) the expert is read anyway, and replacing its other picks saves nothing and only loses accuracy.  Pass 1 marks the non-resident experts the
 // stand-in pass left in the picks (they will be read); pass 2 puts the router's own pick back wherever it was replaced away from a marked expert, and gives a token whose ten changed its
@@ -3408,6 +3414,12 @@ void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T,
     standin_agree_mark_k<<<blocks_for(T * k), 256, 0, (cudaStream_t) stream>>>(ids, res, T * k, needed);
     standin_agree_restore_k<<<(unsigned) ((T + 127) / 128), 128, 0, (cudaStream_t) stream>>>(logits, ids, weights, pre, res, needed, (int) n_expert, T, (int) k);
     check("standin_agree");
+}
+void standin_only(int32_t* ids, const int32_t* res, int64_t T, int32_t fallback, void* stream, int64_t k) {
+    if (k < 1 || k > kStandinKMax) refuse_shape("standin_only (experts a token: 1..32)", k, kStandinKMax);
+    if (fallback < 0 || T <= 0) return;   // no resident expert in the layer: the picks stay
+    standin_only_k<<<blocks_for(T * k), 256, 0, (cudaStream_t) stream>>>(ids, res, T * k, fallback);
+    check("standin_only");
 }
 // The canonical Q2_0 blob (blob_dequant*) exists for Qwen3.8's dims only (1280 x 640 gate/up codes, 2560 x 160 down codes): other
 // dims refuse here, before the launch.  The native packs never reach it (they dequantize through the iq_ kernels).
