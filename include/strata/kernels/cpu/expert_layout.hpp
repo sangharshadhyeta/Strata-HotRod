@@ -112,7 +112,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                         int64_t model_embd = 0, int64_t model_ff = 0);
 /// The newest native_experts.txt this engine reads.  v4 = v3 plus the per-role shard column `gate,up,down`,
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
-/// v5 is Hadamard-folded experts (another engine's format; this one has no kernels for it and refuses it by name).
+/// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models (DeepSeek's packs).  An
+/// engine that cannot rotate the activations refuses the pack by name instead of running it wrong: the DeepSeek path reads v5, the Qwen path refuses it.
 /// v6 = latent A-only packs (`expert_embd` / `expert_ff` in the header, the five-column NVFP4 line form).
 /// v7 = v6 plus the model the pack was built for (`model_embd N, model_ff M` in the header): a latent pack is refused for any other
 /// model's shape.  A v6 pack has no model shape: it is the Qwen3.8 2560/640 pack and loads only for that shape.
