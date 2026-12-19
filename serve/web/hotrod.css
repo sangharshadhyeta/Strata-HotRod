@@ -817,13 +817,11 @@ body::after {
 .ctx-line--own { color: var(--candy-hi); }
 .ctx-line--donor { color: var(--rec-donor-text, #a77fd6); }
 
-/* the donor's two counters under the paper: reading (blue) and decode (purple), as the model's own two beside it */
-.rec__dreads { display: flex; gap: var(--st-s-6, 32px); margin-top: var(--st-s-3); }
+/* the donor's two counters under the paper: the same flip-card readings as the model's own, in the donor's two colours */
+.rec__dreads { display: grid; grid-template-columns: 1fr 1fr; gap: var(--st-s-4); margin-top: var(--st-s-4); }
 .rec__dreads[hidden] { display: none; }
-.rec__dread { display: grid; grid-template-columns: auto 1fr; column-gap: 7px; align-items: baseline; }
-.rec__dread > span { grid-column: 1 / -1; font: 400 14px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-bottom: 2px; }
-.rec__dread b { font: 400 34px/.95 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
-.rec__dread small { font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
-.rec__dread--read b, .rec__dread--read > span { color: var(--rec-donor-read); }
-.rec__dread--write b, .rec__dread--write > span { color: var(--rec-donor); }
+.rec__read--blue b, .rec__read--blue > span { color: var(--rec-donor-read); }
+.rec__read--purple b, .rec__read--purple > span { color: var(--rec-donor); }
+.rec__read--blue .fc { --fc-ink: #1f5fa8; }
+.rec__read--purple .fc { --fc-ink: #5b3590; }
 .rec__main { min-width: 0; display: grid; gap: 0; }

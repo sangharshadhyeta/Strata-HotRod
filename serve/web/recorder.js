@@ -27,8 +27,8 @@
       <div class="rec__main">
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
         <div class="rec__dreads" id="rec-dreads" hidden>
-          <div class="rec__dread rec__dread--read"><span>Donor reading</span><b id="rec-dn-read">–</b><small>tok/s</small></div>
-          <div class="rec__dread rec__dread--write"><span>Donor decode</span><b id="rec-dn-decode">–</b><small>tok/s</small></div>
+          <div class="rec__read rec__read--blue"><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
+          <div class="rec__read rec__read--purple"><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
         </div>
       </div>
       <div class="rec__reads">
@@ -254,7 +254,7 @@
       if (x1 < plotL || x0 > xc) continue;                                  // (out of the window: nothing to draw)
       const vis0 = Math.max(x0, plotL);
       const rd = sp.phase === "read";                                       // the donor reading (its stand-ins catching up): a paler pin, named "reading"
-      pins.push({vis0, x1, rd, model: typeof sp.tok_s === "number" ? sp.tok_s.toFixed(1) + " tok/s" : ""});
+      pins.push({vis0, x1, rd, model: ""});
       ctx.fillStyle = rd ? C.bandDonorRead : C.bandDonor; ctx.fillRect(vis0, yTop - 12 * sc, x1 - vis0, ph + 24 * sc);
       // (no rule at the pin's start: the band and its colour say it)
     }

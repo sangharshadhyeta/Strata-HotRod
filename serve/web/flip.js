@@ -64,7 +64,7 @@
     n.replaceWith(sr, build(text, old));
   }
 
-  const IDS = ["rec-decode", "rec-prefill"];
+  const IDS = ["rec-decode", "rec-prefill", "rec-dn-read", "rec-dn-decode"];
   const VITALS = () => document.querySelectorAll('.metrics [id^="mv-"]');
   document.addEventListener("strata:metrics", () => {
     for (const id of IDS) dress(document.getElementById(id), id);
