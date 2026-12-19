@@ -29,11 +29,9 @@
       </div>
       <div class="rec__reads">
         <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
+        <div class="rec__read rec__read--purple" id="rec-dn-decode-box" hidden><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
-        <div class="rec__dreads" id="rec-dreads" hidden>
-          <div class="rec__read rec__read--blue"><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
-          <div class="rec__read rec__read--purple"><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
-        </div>
+        <div class="rec__read rec__read--blue" id="rec-dn-read-box" hidden><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
       </div>
     </div>
 `;
@@ -97,7 +95,7 @@
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
     S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
     const dnOn = !!S.donor;   // a donor model is configured: its counters are there, idle or not
-    $("rec-dreads").hidden = !dnOn;
+    $("rec-dn-decode-box").hidden = !dnOn; $("rec-dn-read-box").hidden = !dnOn;
     $("rec-dn-read").textContent = S.dnRead.length ? S.dnRead[S.dnRead.length - 1].toFixed(0) : "–";
     $("rec-dn-decode").textContent = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1].toFixed(1) : "–";
     $("rec-decode").textContent = lead("mv-speed");
