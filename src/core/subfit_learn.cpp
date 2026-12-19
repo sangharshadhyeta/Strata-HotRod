@@ -13,12 +13,6 @@
 
 namespace strata::core::subfit_learn {
 
-namespace {
-
-constexpr uint32_t kFileMagic = 0x4e4c4653u;   // bytes "SFLN" in file order (little endian)
-constexpr uint32_t kFileVersion = 2;   // 2: the expert count follows n_layers
-constexpr uint32_t kLegacyFileVersion = 1;   // 1: no expert count (512-expert models only; read for that count, never written)
-
 uint64_t splitmix(uint64_t& s) {
     uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -27,6 +21,12 @@ uint64_t splitmix(uint64_t& s) {
 }
 
 double uniform_open(uint64_t& s) { return ((double) (splitmix(s) >> 11) + 0.5) * (1.0 / 9007199254740992.0); }
+
+namespace {
+
+constexpr uint32_t kFileMagic = 0x4e4c4653u;   // bytes "SFLN" in file order (little endian)
+constexpr uint32_t kFileVersion = 2;   // 2: the expert count follows n_layers
+constexpr uint32_t kLegacyFileVersion = 1;   // 1: no expert count (512-expert models only; read for that count, never written)
 
 // --- file helpers (little endian, the host's layout; the file is read back by the same engine)
 void put(std::vector<uint8_t>& o, const void* p, size_t n) {

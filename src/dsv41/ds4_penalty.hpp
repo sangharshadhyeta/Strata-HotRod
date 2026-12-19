@@ -17,6 +17,8 @@
 #include <cstring>
 #include <vector>
 
+#include "strata/kernels/sampler.hpp"   // Qwen's penalty_counts_prompt / penalty_window_from (host-only inline functions)
+
 namespace strata::ds4::penalty {
 
 constexpr int kWindowCap = 4096;     ///< the longest window (main's kPenaltyWindowCap): a penalty_last_n above it is cut to it
@@ -45,15 +47,15 @@ inline bool usable_repeat(float v) { return std::isfinite(v) && v > 0.0f; }
 inline bool usable_additive(float v) { return std::isfinite(v); }
 
 /// penalty_counts_prompt: STRATA_PENALTY_PROMPT=1 counts the whole prompt; any other value (or none) is the reply-only default.
-inline bool counts_prompt(const char* env) { return env != nullptr && env[0] == '1'; }
+inline bool counts_prompt(const char* env) { return strata::kernels::penalty_counts_prompt(env); }
 
 /// The first index of the request's prompt ids the history counts (main's pen_gen0).  By default the window starts at the LAST
 /// prompt token, the one the first decode step feeds in, and holds the reply after it: the prompt's own tokens, earlier
 /// assistant turns included, are not counted (#4590).  counts_prompt: the whole prompt.  pen_from = N (>= 0): starts at N when
 /// that is earlier (a continued request whose reply began at N).
 inline size_t history_start(size_t n_prompt, bool whole_prompt, long long pen_from) {
-    if (n_prompt == 0 || whole_prompt) return 0;
-    size_t s = n_prompt - 1;
+    if (n_prompt == 0) return 0;
+    size_t s = strata::kernels::penalty_window_from(n_prompt - 1, whole_prompt);   // Qwen: 0 when the whole prompt counts, else the last prompt token
     if (pen_from >= 0 && (size_t) pen_from < s) s = (size_t) pen_from;
     return s;
 }

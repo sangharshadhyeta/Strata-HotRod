@@ -70,6 +70,11 @@ double gain_env(const char* v, double dflt);   ///< a gain bar from the environm
 uint16_t f32_to_f16(float f);
 float f16_to_f32(uint16_t h);
 
+/// The splitmix64 generator: advances s and returns the next 64 bits.  uniform_open: a double in (0, 1) from the next 53 bits (never 0 or 1).
+/// The DeepSeek engine's fit uses the same two (src/dsv41/ds4_subfit.hpp), so the feature matrix is the same on both engines.
+uint64_t splitmix(uint64_t& s);
+double uniform_open(uint64_t& s);
+
 /// The layer's feature matrix A (r rows of n): splitmix64 uniforms, Box-Muller normals, scaled by 1/sqrt(n).  Deterministic in
 /// (layer, seed, r, n).
 void features(int layer, int n, int r, uint64_t seed, std::vector<float>& A);

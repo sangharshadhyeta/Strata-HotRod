@@ -28,6 +28,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "strata/core/subfit_learn.hpp"   // the fit math (splitmix, uniform_open, features, ridge_solve, the f16 conversions) is Qwen's
+
 namespace ds4sf {
 
 constexpr int kDefRank = 16;            // DS4_SUBFIT_RANK default
@@ -59,121 +61,30 @@ inline double env_gain(const char* v, double dflt) {
     return std::isfinite(g) ? std::max(-1.0, std::min(1.0, g)) : dflt;
 }
 
-// ---- IEEE half (round to nearest even; overflow to infinity)
-inline uint16_t f32_to_f16(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, sizeof x);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    uint32_t mant = x & 0x7fffffu;
-    const int32_t exp = (int32_t) ((x >> 23) & 0xffu);
-    if (exp == 0xff) return (uint16_t) (sign | 0x7c00u | (mant ? 0x200u : 0u));
-    const int32_t e = exp - 127 + 15;
-    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
-    if (e <= 0) {
-        if (e < -10) return (uint16_t) sign;
-        mant |= 0x800000u;
-        const int shift = 14 - e;
-        uint32_t m = mant >> shift;
-        const uint32_t rem = mant & ((1u << shift) - 1u), half = 1u << (shift - 1);
-        if (rem > half || (rem == half && (m & 1u))) ++m;
-        return (uint16_t) (sign | m);
-    }
-    uint32_t h = sign | ((uint32_t) e << 10) | (mant >> 13);
-    const uint32_t rem = mant & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
-    return (uint16_t) h;
-}
-inline float f16_to_f32(uint16_t h) {
-    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16;
-    const uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
-    uint32_t x;
-    if (e == 0) {
-        if (m == 0) {
-            x = sign;
-        } else {
-            int32_t ee = -1;
-            uint32_t mm = m;
-            while (!(mm & 0x400u)) {
-                mm <<= 1;
-                --ee;
-            }
-            mm &= 0x3ffu;
-            x = sign | (uint32_t) (ee - 13 + 127) << 23 | mm << 13;
-        }
-    } else if (e == 31) {
-        x = sign | 0x7f800000u | (m << 13);
-    } else {
-        x = sign | (e + 127 - 15) << 23 | m << 13;
-    }
-    float f;
-    std::memcpy(&f, &x, sizeof f);
-    return f;
-}
+// ---- the fit math is Qwen's (strata::core::subfit_learn: src/core/subfit_learn.cpp, include/strata/core/subfit_learn.hpp).  The DS names
+// below are the same functions, except that features() hands back the fp16 values the device holds and ridge_solve() refuses a trace
+// that is not finite (the Qwen code is kept as it is, so the Qwen engine's behaviour does not move).
+using strata::core::subfit_learn::f32_to_f16;
+using strata::core::subfit_learn::f16_to_f32;
+using strata::core::subfit_learn::splitmix;
+using strata::core::subfit_learn::uniform_open;
 
-inline uint64_t splitmix(uint64_t& s) {
-    uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
-}
-inline double uniform_open(uint64_t& s) { return ((double) (splitmix(s) >> 11) + 0.5) * (1.0 / 9007199254740992.0); }
-
-/// The layer's feature matrix A (r rows of n), already rounded to fp16 (the device holds exactly these values): Box-Muller normals / sqrt(n).
+/// The layer's feature matrix A (r rows of n), already rounded to fp16 (the device holds exactly these values): Qwen's features() values, each
+/// rounded to fp16.  Same seeded stream, so the fp16 values are the ones the Qwen learner's features_f16() gives.
 inline void features(int layer, int n, int r, uint64_t seed, std::vector<uint16_t>& A16) {
-    uint64_t s = seed * 0x100000001b3ULL + (uint64_t) (layer + 1) * 0x9e3779b97f4a7c15ULL;
-    A16.assign((size_t) r * (size_t) n, 0);
-    const double scale = 1.0 / std::sqrt((double) n);
-    for (size_t i = 0; i < A16.size(); i += 2) {
-        const double u1 = uniform_open(s), u2 = uniform_open(s);
-        const double rad = std::sqrt(-2.0 * std::log(u1)), th = 6.283185307179586 * u2;
-        A16[i] = f32_to_f16((float) (rad * std::cos(th) * scale));
-        if (i + 1 < A16.size()) A16[i + 1] = f32_to_f16((float) (rad * std::sin(th) * scale));
-    }
+    std::vector<float> A;
+    strata::core::subfit_learn::features(layer, n, r, seed, A);
+    A16.resize(A.size());
+    for (size_t i = 0; i < A.size(); ++i) A16[i] = f32_to_f16(A[i]);
 }
 
-/// B[j * r + k] = sum_m inv(ZtZ + lambda I)[k][m] (ZtYe[m][j] - c ZtYs[m][j]).  false (B untouched) when the system has no positive pivot.
+/// B[j * r + k] = sum_m inv(ZtZ + lambda I)[k][m] (ZtYe[m][j] - c ZtYs[m][j]).  false (B untouched) when the system has no positive pivot, or its trace is not finite.
 inline bool ridge_solve(const double* ZtZ, const float* ZtYe, const float* ZtYs, double c, int r, int n, double lambda_rel,
                         std::vector<float>& B) {
     double trace = 0.0;
     for (int k = 0; k < r; ++k) trace += ZtZ[k * r + k];
-    if (!(trace > 0.0) || !std::isfinite(trace)) return false;
-    const double lam = lambda_rel * trace / (double) r;
-    std::vector<double> L((size_t) r * r, 0.0);
-    for (int i = 0; i < r; ++i)
-        for (int j = 0; j <= i; ++j) {
-            double sum = ZtZ[i * r + j] + (i == j ? lam : 0.0);
-            for (int k = 0; k < j; ++k) sum -= L[(size_t) i * r + k] * L[(size_t) j * r + k];
-            if (i == j) {
-                if (!(sum > 0.0)) return false;
-                L[(size_t) i * r + i] = std::sqrt(sum);
-            } else {
-                L[(size_t) i * r + j] = sum / L[(size_t) j * r + j];
-            }
-        }
-    std::vector<double> M((size_t) r * r, 0.0), y((size_t) r);
-    for (int col = 0; col < r; ++col) {
-        for (int i = 0; i < r; ++i) {
-            double sum = (i == col) ? 1.0 : 0.0;
-            for (int k = 0; k < i; ++k) sum -= L[(size_t) i * r + k] * y[(size_t) k];
-            y[(size_t) i] = sum / L[(size_t) i * r + i];
-        }
-        for (int i = r - 1; i >= 0; --i) {
-            double sum = y[(size_t) i];
-            for (int k = i + 1; k < r; ++k) sum -= L[(size_t) k * r + i] * M[(size_t) k * r + col];
-            M[(size_t) i * r + col] = sum / L[(size_t) i * r + i];
-        }
-    }
-    B.assign((size_t) n * r, 0.0f);
-    std::vector<double> t((size_t) r);
-    for (int j = 0; j < n; ++j) {
-        for (int m = 0; m < r; ++m) t[(size_t) m] = (double) ZtYe[(size_t) m * n + j] - c * (double) ZtYs[(size_t) m * n + j];
-        for (int k = 0; k < r; ++k) {
-            double sum = 0.0;
-            for (int m = 0; m < r; ++m) sum += M[(size_t) k * r + m] * t[(size_t) m];
-            B[(size_t) j * r + k] = (float) sum;
-        }
-    }
-    return true;
+    if (!std::isfinite(trace)) return false;
+    return strata::core::subfit_learn::ridge_solve(ZtZ, ZtYe, ZtYs, c, r, n, lambda_rel, B);
 }
 
 struct Config {
