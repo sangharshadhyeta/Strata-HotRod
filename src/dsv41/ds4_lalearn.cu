@@ -6,6 +6,7 @@
 // not ported.
 #include "ds4_lalearn.cuh"
 #include "ds4_launch.h"
+#include "strata/kernels/la_cadence.hpp"   // the 90% Wilson interval and Newcombe's bound (shared with the Qwen batch)
 
 #include <cuda_fp16.h>
 
@@ -38,7 +39,8 @@ constexpr int kMinPicks = 200, kFreezePicks = 2000, kRecPicks = 500, kLeaderEver
 constexpr unsigned long long kCadStep = 2000;
 constexpr int kCadMax = 4 * kLeaderEvery;
 constexpr unsigned long long kCadMinRecent = 100;
-constexpr float kLr = 1e-3f, kB1 = 0.9f, kB2 = 0.999f, kEps = 1e-8f, kWd = 1e-3f, kZ90 = 1.6448536f;
+constexpr float kLr = 1e-3f, kB1 = 0.9f, kB2 = 0.999f, kEps = 1e-8f, kWd = 1e-3f;
+namespace la_cadence = ::strata::kernels::la_cadence;   // Newcombe's bound: la_cadence::diff_lo (the same arithmetic as before)
 constexpr float kPad = -1e30f;   // the logit of a padding expert (never a pick, zero gradient)
 
 int dist_index(int dist) {
@@ -299,20 +301,6 @@ __global__ void la_b_upd_a_k(LaBatch a) {
 
 // the window's decision, one thread per (s,d): the leader (a candidate beats the leader by a Newcombe Wilson 90% interval on >= 200 picks
 // since the last change), the freeze (2000 picks without a change), the reset (the plain router beats a leader over the recent 500)
-__host__ __device__ inline void la_wilson(float p, float n, float& lo, float& hi) {
-    const float z2 = kZ90 * kZ90, den = 1.0f + z2 / n;
-    const float c = (p + z2 / (2.0f * n)) / den;
-    const float h = kZ90 * sqrtf(p * (1.0f - p) / n + z2 / (4.0f * n * n)) / den;
-    lo = c - h;
-    hi = c + h;
-}
-// Newcombe's lower bound for p1 - p2 from two Wilson 90% intervals over n1 and n2 picks
-__device__ __forceinline__ float la_diff_lo(float p1, float n1, float p2, float n2) {
-    float l1, u1, l2, u2;
-    la_wilson(p1, n1, l1, u1);
-    la_wilson(p2, n2, l2, u2);
-    return (p1 - p2) - sqrtf((p1 - l1) * (p1 - l1) + (u2 - p2) * (u2 - p2));
-}
 __global__ void la_b_decide_k(LaBatch a) {   // grid ceil(Nsd / 64), block 64
     const int sd = blockIdx.x * blockDim.x + threadIdx.x;
     if (sd == 0) atomicAdd(a.nwin, 1ull);
@@ -329,7 +317,7 @@ __global__ void la_b_decide_k(LaBatch a) {   // grid ceil(Nsd / 64), block 64
         for (int k = 0; k < kSlots; ++k) {
             if (k == L) continue;
             const float p = (float) c[3 + k] / nS;
-            if (p > bestp && la_diff_lo(p, nS, pL, nS) > 0.0f) { best = k; bestp = p; }
+            if (p > bestp && la_cadence::diff_lo(p, nS, pL, nS) > 0.0f) { best = k; bestp = p; }
         }
         if (best >= 0) {
             L = best;
@@ -349,7 +337,7 @@ __global__ void la_b_decide_k(LaBatch a) {   // grid ceil(Nsd / 64), block 64
     if (L != 0 && nR >= kRecPicks) {   // the plain router beats the leader over the recent picks: back to the plain router
         const float p0 = (float) c[7] / nR, pL = (float) c[7 + L] / nR;
         // two failing blocks in a row: one 90% test per 500 picks over 144 (layer, head) pairs fires by chance about one time in 20
-        c[17] = la_diff_lo(p0, nR, pL, nR) > 0.0f ? c[17] + 1 : 0;
+        c[17] = la_cadence::diff_lo(p0, nR, pL, nR) > 0.0f ? c[17] + 1 : 0;
         if (c[17] >= 2) {
             c[17] = 0;
             a.lead[sd] = 0;
@@ -381,7 +369,7 @@ __global__ void la_b_decide_k(LaBatch a) {   // grid ceil(Nsd / 64), block 64
             if (c[1] >= kCadMinRecent && c[0] > 0) {
                 const float nLong = (float) c[0], nRec = (float) c[1];
                 const float pLong = (float) c[3 + Lc] / nLong, pRec = (float) c[7 + Lc] / nRec;
-                if (la_diff_lo(pLong, nLong, pRec, nRec) > 0.0f) base = c[0];
+                if (la_cadence::diff_lo(pLong, nLong, pRec, nRec) > 0.0f) base = c[0];
             }
             const unsigned long long since = c[0] > base ? c[0] - base : 0ull;
             a.cad[sd] = since < kCadStep ? kLeaderEvery : since < 2 * kCadStep ? 2 * kLeaderEvery : kCadMax;
