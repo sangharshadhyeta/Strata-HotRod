@@ -818,7 +818,7 @@ body::after {
 .ctx-line--donor { color: var(--rec-donor-text, #a77fd6); }
 
 /* the donor's two counters under the paper: the same flip-card readings as the model's own, in the donor's two colours */
-.rec__dreads { display: grid; grid-template-columns: 1fr 1fr; gap: var(--st-s-4); margin-top: var(--st-s-4); }
+.rec__dreads { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--st-s-4); }
 .rec__dreads[hidden] { display: none; }
 .rec__read--blue b, .rec__read--blue > span { color: var(--rec-donor-read); }
 .rec__read--purple b, .rec__read--purple > span { color: var(--rec-donor); }

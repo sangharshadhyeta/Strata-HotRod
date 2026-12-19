@@ -26,14 +26,14 @@
     <div class="rec__body">
       <div class="rec__main">
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
-        <div class="rec__dreads" id="rec-dreads" hidden>
-          <div class="rec__read rec__read--blue"><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
-          <div class="rec__read rec__read--purple"><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
-        </div>
       </div>
       <div class="rec__reads">
         <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
+        <div class="rec__dreads" id="rec-dreads" hidden>
+          <div class="rec__read rec__read--blue"><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor reading</span></div>
+          <div class="rec__read rec__read--purple"><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
+        </div>
       </div>
     </div>
 `;
