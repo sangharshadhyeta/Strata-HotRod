@@ -1595,6 +1595,49 @@ class StrataEngine:
                 except ValueError:
                     pass
 
+    def append_ids(self, ids: list, timeout: float = 900.0) -> str:
+        """`APPEND <ids>` between requests (the caller holds the service FIFO): the tokens are read onto the end of the held conversation.
+        -> the engine's answer line (APPENDED <state tokens> <ms>); ValueError with its reason on ERR; EngineDied when it ended."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self._write_line("APPEND " + ",".join(str(int(x)) for x in ids))
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer APPEND") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused APPEND")
+            if line.startswith("APPENDED"):
+                return line
+
+    def kept_command(self, verb: str, path: str, timeout: float = 300.0) -> str:
+        """`SAVEKEPT <file.bin>` / `ADOPT <file.bin>` between requests (the caller holds the service FIFO): the conversation the model holds
+        is written to the file (with its .meta), or a slot file made outside the engine joins the engine's kept conversations.
+        -> the engine's answer line (SAVEDKEPT <tokens> / ADOPTED <count>); ValueError with its reason on ERR; EngineDied when it ended."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        if any(c in path for c in "\r\n\0") or verb not in ("SAVEKEPT", "ADOPT"):
+            raise ValueError("bad command")
+        self._write_line(f"{verb} {path}")
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied(f"the engine did not answer {verb}") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or f"the engine refused {verb}")
+            if line.startswith("SAVEDKEPT") or line.startswith("ADOPTED"):
+                return line
+
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
         expert cache until that much VRAM is free, or grows it back when more is free; None: back to the reserve it
@@ -5324,6 +5367,37 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
 
+    def append(self, ids) -> dict:
+        """POST /v1/strata/append {"ids": [...]}: the token ids read onto the end of the held conversation (a donor kept current as the other model writes)."""
+        if not hasattr(self.engine, "append_ids"):
+            raise ValueError("this engine has no APPEND")
+        if not isinstance(ids, list) or not ids or len(ids) > 20000 or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in ids):
+            raise ValueError("ids: a list of 1 to 20000 token ids")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            return {"status": "ok", "answer": self.engine.append_ids(ids)}
+        finally:
+            self.fifo.release()
+
+    def kept(self, verb: str, filename) -> dict:
+        """POST /v1/strata/save_kept and /v1/strata/adopt {"file": name}: SAVEKEPT / ADOPT through the engine, between requests, for a file in
+        slot_save_path (a donor model kept current on another model's text: the conversation it holds is saved, or a slot made from the other
+        model's state is taken in).  -> {"status": "ok", "answer": <the engine's line>}."""
+        if not self.slot_save_path or not hasattr(self.engine, "kept_command"):
+            raise ValueError("needs slot_save_path in the config and an engine with SAVEKEPT / ADOPT")
+        why = slot_filename_problem(filename)
+        if why:
+            raise ValueError(f"file {why}")
+        if not str(filename).endswith(".bin"):
+            raise ValueError("file must end in .bin")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            return {"status": "ok", "answer": self.engine.kept_command(verb, os.path.join(self.slot_save_path, filename))}
+        finally:
+            self.fifo.release()
+
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
         started with), applied between requests - a request that is running finishes first (up to wait_s).  Only an
@@ -8449,6 +8523,38 @@ def make_handler(svc: Service):
                             svc.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
+                    return
+                if path in ("/v1/strata/save_kept", "/v1/strata/adopt"):   # a donor model kept current on another model's text (the relay)
+                    if not self._own_page("the kept conversations can be changed"):
+                        return
+                    try:
+                        self._json(200, svc.kept("SAVEKEPT" if path.endswith("save_kept") else "ADOPT", req.get("file")))
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/strata/append":
+                    if not self._own_page("the held conversation can be extended"):
+                        return
+                    try:
+                        self._json(200, svc.append(req.get("ids")))
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/strata/encode":              # the token ids of a text exactly as the prompt path encodes an assistant prefix (no special parsing)
+                    if not self._own_page("the tokenizer can be read"):
+                        return
+                    txt = req.get("text")
+                    if not isinstance(txt, str) or len(txt) > 2_000_000:
+                        raise ValueError("text: a string of at most 2 million characters")
+                    self._json(200, {"ids": [int(x) for x in svc.tok.encode(txt, parse_special=False)]})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):

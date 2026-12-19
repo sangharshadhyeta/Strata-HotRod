@@ -1823,6 +1823,8 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __shared__ int mcand[kPicks], n_mc, mwant, mmoved;
     __shared__ float mval[kPicks];
     const int t = blockIdx.x;
+    const bool cand_st = pc.ram == 2 && pc.dg != nullptr;   // DS4_STANDIN_RAM=2: the RAM store's experts are stand-in candidates too
+    const bool keep_st = pc.ram >= 1 && pc.dg != nullptr;   // DS4_STANDIN_RAM=1|2: an off-card pick that is in the RAM store is kept (read from RAM), as a card-resident pick is
     logits += (size_t) t * 1024;
     if (bias_vl != nullptr && ((vl >> t) & 1u)) bias = bias_vl;
     if (mev != nullptr && mev_reset && threadIdx.x == 0 && t == 0) mev->n = 0u;   // (DS4_MASK=learn: this token's list starts empty)
@@ -1879,8 +1881,11 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     const int r0 = sti != nullptr ? max(0, sti->floor - (sti->edge > 0.0f ? 1 : 0)) : k;
     if (threadIdx.x == 0) {
         int m = 0;
-        for (int r = r0; r < k; ++r) m += vram[pick[r]] == 0ull;
+        for (int r = r0; r < k; ++r) m += vram[pick[r]] == 0ull && !(keep_st && pc.dg[pick[r]] != 0);
         want = m;
+        if (keep_st && sti != nullptr)   // (DS4_STANDIN_RAM=1: the store picks the rule leaves in RAM, counted apart from the stand-in counts)
+            for (int r = r0; r < k; ++r)
+                if (vram[pick[r]] == 0ull && pc.dg[pick[r]] != 0) atomicAdd(&sti->rs_kept[r], 1ull);
         n_cand = 0;
     }
     __syncthreads();
@@ -1888,7 +1893,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
         for (int i = threadIdx.x; i < n; i += blockDim.x)
-            if (vram[i] != 0ull && (bs[i] > best || (bs[i] == best && i < bix))) best = bs[i], bix = i;
+            if ((vram[i] != 0ull || (cand_st && pc.dg[i] != 0)) && (bs[i] > best || (bs[i] == best && i < bix))) best = bs[i], bix = i;
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, best, o);
             const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
@@ -1928,6 +1933,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
             float risk = 0.0f;
             for (int r = r0; r < k && c < n_cand; ++r) {
                 if (vram[pick[r]] != 0ull) continue;
+                if (keep_st && pc.dg[pick[r]] != 0) continue;   // (DS4_STANDIN_RAM=1: a RAM-store pick stays, see rs_kept)
                 atomicAdd(&sti->offered[r], 1ull);
                 if (sti->wmax > 0.0f && wk[r] >= sti->wmax) {   // (Q7, STRATA_ROUTE_WMAX) a heavy pick stays exact: no stand-in
                     atomicAdd(&sti->refused[0], 1ull);
@@ -1960,6 +1966,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                     if (q < kMaskEvCap) mev->e[q] = MaskEv{mev_layer, orig[r], wk[r] * xr, 0};
                 }
                 pick[r] = cand[c++];
+                if (cand_st && vram[pick[r]] == 0ull) atomicAdd(&sti->rs_cand[r], 1ull);   // (DS4_STANDIN_RAM=2: a RAM-store expert substituted)
                 if (pair_c != nullptr) {
                     const int fs = sfr.fit != nullptr ? (int) sfr.fit[(size_t) orig[r] * n + pick[r]] : -1;
                     if (fs >= 0) sfs[r] = fs;   // Q1: the fit's own scalar is applied in the combine; the weight stays the pick's
@@ -1969,7 +1976,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 took = 1;
                 risk += wk[r] * xr;
             }
-            if (pc.dg != nullptr) {   // DS4_STANDIN_DIAG: what the same rule would do for the SSD picks if the RAM store's experts were candidates too (counters only)
+            if (pc.dg != nullptr && pc.diag) {   // DS4_STANDIN_DIAG: what the same rule would do for the SSD picks if the RAM store's experts were candidates too (counters only)
                 int sh[kPicks];
                 int nsh = 0, need = 0;
                 for (int r = r0; r < k; ++r) need += vram[orig[r]] == 0ull && pc.dg[orig[r]] == 0;

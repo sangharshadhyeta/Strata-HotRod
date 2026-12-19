@@ -1638,7 +1638,9 @@ struct Model::Impl {
     // then counts what the stand-in rule would do if the store's experts were candidates too (Standin::dg_*), printed beside the stand-in counts
     unsigned char* dg_tab = nullptr;
     std::vector<unsigned char> dg_h;
-    bool dg_on = false;
+    bool dg_on = false;                 // the membership table is up (DS4_STANDIN_DIAG or DS4_STANDIN_RAM)
+    bool dg_diag = false;               // DS4_STANDIN_DIAG=1: the diagnostic counters run
+    int dg_ram = 0;                     // DS4_STANDIN_RAM (opt-in, default 0 = off): 1 a RAM-store pick is kept; 2 RAM-store experts are stand-in candidates
     // STRATA_PREFILL_STANDIN=1 (opt-in; unset or 0: nothing of it runs), with the decode stand-ins on (Strata-HotRod's prompt
     // stand-ins and their agree rule): every layer chunk's picks take the stand-in rule with the settings' floor, edge and budget (not
     // the tuner's live budget), then route_standin_agree.  The counts (profile, heat, CPU-lane hits, trace, the path model) keep the
@@ -2377,6 +2379,8 @@ struct Model::Impl {
     int xin_n = std::getenv("DS4_XIN_N") ? std::atoi(std::getenv("DS4_XIN_N")) : 1024;
     std::array<int, 64> xin_got{};
     std::FILE* trace_f = std::getenv("DS4_TRACE") != nullptr ? std::fopen(std::getenv("DS4_TRACE"), "wb") : nullptr;
+    // DS4_TRACE_FLUSH=1: every trace record is flushed as it is written, so a reader can follow the picks while the engine runs (default: buffered, the file fills at exit)
+    const bool trace_flush = std::getenv("DS4_TRACE_FLUSH") != nullptr && std::atoi(std::getenv("DS4_TRACE_FLUSH")) != 0;
     struct ProfMark {
         const Dev* d;
         cudaEvent_t ev;
@@ -2606,6 +2610,7 @@ struct Model::Impl {
                     if (h.offered[r] > 0) line += " " + std::to_string(r) + ": " + std::to_string(h.taken[r]) + " / " + std::to_string(h.offered[r]);
                 std::fprintf(stderr, "%s\n", line.c_str());
                 dg_print(h, "ds4: request: ");
+                rs_print(h, "ds4: request: ");
                 if (req_loose) {   // S14: this request's own counts (the line above is cumulative)
                     std::string rl = "ds4: request: stand-ins at this request's strictness (floor " + std::to_string(req_applied.floor) + ", budget x" +
                                      std::to_string(req_applied.mult) + "; rank: taken / offered, this request only):";
@@ -2688,6 +2693,7 @@ struct Model::Impl {
                     if (h.offered[r] > 0) line += " " + std::to_string(r) + ": " + std::to_string(h.taken[r]) + " / " + std::to_string(h.offered[r]);
                 std::fprintf(stderr, "%s\n", line.c_str());
                 dg_print(h, "");
+                rs_print(h, "");
             }
             if (fr_on)
                 std::fprintf(stderr, "stand-ins: %lld decode tokens took them, %lld re-checked exactly, %lld of those changed the top token\n",
@@ -2845,6 +2851,7 @@ struct Model::Impl {
             return false;
         }
         d.allocs.push_back(v);
+        if (dr_cap != nullptr) dr_cap->push_back({v, b});   // (DS4_DENSE_RING: the load's blocks, for the pack; null otherwise)
         if (acct) *acct += b;
         else d.scratch += b;
         p = (T*) v;
@@ -3873,6 +3880,7 @@ struct Model::Impl {
             }
         }
 
+        dense_ring_decide();   // (DS4_DENSE_RING: which trunk layers stream, before the split counts their dense bytes)
         // the split: each layer's dense weights + its experts, the head on the last GPU
         for (Layer& l : L) {
             const std::string& P = l.name;
@@ -3885,7 +3893,7 @@ struct Model::Impl {
             for (int gi = 0; gi < g.o_groups; ++gi) b += mat_bytes(P + "attn.wo_a.slice." + std::to_string(gi));
             b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + tensor_bytes(P + "ffn.gate.weight");
             b += (size_t) g.win * win_rb() + (2u << 20);
-            l.dense_bytes = b;
+            l.dense_bytes = dense_ring_streamed(l) ? (size_t) g.win * win_rb() + (2u << 20) : b;   // (a streamed layer's weights are in its slot)
         }
         const size_t head_b = mat_bytes("head") + (size_t) g.vocab * 4 + (16u << 20);
         const size_t per_dev_fixed = (size_t) o.reserve_mib << 20;
@@ -4224,6 +4232,7 @@ struct Model::Impl {
             CK(cudaEventRecord(ev_seed, devs[(size_t) d_dev].st));
         }
         // the dense weights, each device's layers by a thread of its own
+        if (dring.on) dr_cap = &dr_blocks;   // (DS4_DENSE_RING: the blocks this load makes, for the pack)
         {
             std::vector<std::string> errs(devs.size());
             std::vector<std::thread> th;
@@ -4241,6 +4250,7 @@ struct Model::Impl {
         }
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
+        if (dring.on && !dense_ring_finish(err)) return false;   // (DS4_DENSE_RING: the two slots; before the experts take the VRAM)
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
         // host-mapped, the steps' slots
         // (only where every member holds its rows of the markov head: a type load_dense does not take keeps the lead's)
@@ -5536,13 +5546,26 @@ struct Model::Impl {
         standin_floor = h.floor;
         standin_edge = h.edge;
         standin_budget = h.budget;
-        if (const char* dgv = std::getenv("DS4_STANDIN_DIAG"); dgv != nullptr && std::atoi(dgv) != 0 &&
-            cudaMalloc((void**) &dg_tab, L.size() * (size_t) g.n_exp) == cudaSuccess) {
+        // DS4_STANDIN_DIAG=1 (counters only) and DS4_STANDIN_RAM=1|2 (opt-in) share the RAM store's membership table; both off: nothing is allocated
+        const char* dgv = std::getenv("DS4_STANDIN_DIAG");
+        const char* rmv = std::getenv("DS4_STANDIN_RAM");
+        dg_diag = dgv != nullptr && std::atoi(dgv) != 0;
+        dg_ram = rmv != nullptr && (std::atoi(rmv) == 1 || std::atoi(rmv) == 2) ? std::atoi(rmv) : 0;
+        if ((dg_diag || dg_ram != 0) && cudaMalloc((void**) &dg_tab, L.size() * (size_t) g.n_exp) == cudaSuccess) {
             (void) cudaMemset(dg_tab, 0, L.size() * (size_t) g.n_exp);
             dg_h.assign(L.size() * (size_t) g.n_exp, 0);
             dg_on = true;
-            std::fprintf(stderr, "ds4: stand-ins: DS4_STANDIN_DIAG on (counters only: SSD picks that a RAM-store candidate would serve; slower, for a measurement run)\n");
-        } else (void) cudaGetLastError();
+            if (dg_diag)
+                std::fprintf(stderr, "ds4: stand-ins: DS4_STANDIN_DIAG on (counters only: SSD picks that a RAM-store candidate would serve; slower, for a measurement run)\n");
+            if (dg_ram == 1)
+                std::fprintf(stderr, "ds4: stand-ins: DS4_STANDIN_RAM=1 on (an off-card pick that is in the RAM store is kept, read from RAM; not swapped)\n");
+            if (dg_ram == 2)
+                std::fprintf(stderr, "ds4: stand-ins: DS4_STANDIN_RAM=2 on (RAM-store picks kept, and the RAM store's experts are stand-in candidates for the SSD picks)\n");
+        } else {
+            dg_diag = false;
+            dg_ram = 0;
+            (void) cudaGetLastError();
+        }
         const char* fr = std::getenv("STRATA_FRAGILE_RECHECK");
         if (fr == nullptr || std::atoi(fr) != 0) {
             cudaSetDevice(devs[(size_t) head_dev].id);
@@ -7940,6 +7963,205 @@ struct Model::Impl {
         return true;
     }
 
+    // ---- DS4_DENSE_RING=K (opt-in, off unless set). The last nl - K trunk layers' dense weights (attention, the shared expert,
+    // the norms, the hyper-connection tensors) leave the device after their load: one pinned blob per layer, and two device
+    // slots of the largest image take them in turn. WHY: the experts follow the HotRod tiers, so the VRAM these weights give up
+    // goes to more resident experts (the dense weights had no tier of their own). The layer after n is always n + 1 (after the
+    // last streamed layer, the first one again on the next token), so the prefetch needs no prediction. The router (gate_w,
+    // gate_bias, gate_bias_vl) stays resident: the next layer's lookahead reads it while this layer runs.
+    struct DenseField {
+        void** at;   // where the pointer lives: a x3::Mat's raw / trellis / suh / svh (kind 0), a float or f16 field (kind 1)
+        int kind;
+    };
+    struct DenseBlock {
+        void* dev;       // a device block of the load (dalloc's), freed by the pack
+        size_t bytes, at;   // its size, and its place in the layer's image
+    };
+    struct DenseRef {
+        void** at;       // the field
+        size_t off;      // its place in the image (a slot holds the image at the same offsets)
+    };
+    struct DenseStreamed {
+        int il = 0;
+        uint8_t* host = nullptr;            // pinned: the layer's device blocks back to back (the image)
+        size_t bytes = 0;
+        std::vector<DenseBlock> blocks;
+        std::vector<DenseRef> refs;
+    };
+    struct DenseRing {
+        bool on = false;
+        int K = 0;                          // trunk layers resident (il < K); streamed: K <= il < nl
+        std::vector<DenseStreamed> st;      // by il - K
+        uint8_t* slot[2] = {nullptr, nullptr};
+        int slot_il[2] = {-1, -1};          // the layer whose image each slot holds (or is loading)
+        int last = 1;                       // the slot the layer begun last is bound to
+        size_t slot_bytes = 0;              // the size of one slot (the largest streamed layer's image)
+        cudaStream_t cs = nullptr;          // the copy stream (non-blocking)
+        cudaEvent_t ready[2] = {nullptr, nullptr}, freed[2] = {nullptr, nullptr};
+    } dring;
+    std::vector<std::pair<void*, size_t>> dr_blocks;               // the load's device blocks (dalloc's, while dr_cap is set)
+    std::vector<std::pair<void*, size_t>>* dr_cap = nullptr;
+
+    // every device pointer a streamed layer's dense weights are reached through: the one list the pack, the bind and the free
+    // all use. A null field (a layer without the tensor, a head's share not held) is not listed.
+    static std::vector<DenseField> dense_fields(Layer& l) {
+        std::vector<DenseField> v;
+        const auto mat = [&v](x3::Mat& m) {
+            void** ps[4] = {(void**) &m.raw, (void**) &m.trellis, (void**) &m.suh, (void**) &m.svh};
+            for (void** p : ps)
+                if (*p != nullptr) v.push_back({p, 0});
+        };
+        const auto fp = [&v](auto& p, int kind) {
+            if (p != nullptr) v.push_back({(void**) &p, kind});
+        };
+        mat(l.wq_a); mat(l.wq_b); mat(l.wkv); mat(l.wo_b); mat(l.s1); mat(l.s2); mat(l.s3);
+        mat(l.c_wkv); mat(l.c_wgate); mat(l.i_wq_b); mat(l.i_wk); mat(l.eg_wkv);
+        for (x3::Mat& m : l.wo_a) mat(m);
+        fp(l.q_norm, 1); fp(l.kv_norm, 1); fp(l.attn_norm, 1); fp(l.ffn_norm, 1); fp(l.c_norm, 1); fp(l.ik_norm, 1);
+        fp(l.sink, 1); fp(l.hca_fn, 1); fp(l.hca_scale, 1); fp(l.hca_base, 1); fp(l.hcf_fn, 1); fp(l.hcf_scale, 1);
+        fp(l.hcf_base, 1); fp(l.eg_w, 1); fp(l.i_wproj, 1);
+        return v;
+    }
+    // the load's device block that holds p, or -1
+    int dense_block_of(const void* p) const {
+        for (size_t i = 0; i < dr_blocks.size(); ++i) {
+            const uint8_t* b = (const uint8_t*) dr_blocks[i].first;
+            if ((const uint8_t*) p >= b && (const uint8_t*) p < b + dr_blocks[i].second) return (int) i;
+        }
+        return -1;
+    }
+    bool dense_ring_streamed(const Layer& l) const { return dring.on && !l.mtp && l.il >= dring.K && l.il < g.nl; }
+    // one stderr note, the ring off, and the run goes on as it would without the setting
+    bool dense_ring_refuse(const char* why) {
+        std::fprintf(stderr, "ds4: DS4_DENSE_RING=%d refused (%s): the ring is off\n", dring.K, why);
+        dring.on = false;
+        dr_blocks.clear();
+        return true;
+    }
+    // read before the split: which trunk layers stream (K in [1, nl)); the checks that need the load are in the pack
+    void dense_ring_decide() {
+        const char* e = std::getenv("DS4_DENSE_RING");
+        const int K = e != nullptr ? std::atoi(e) : 0;
+        if (K <= 0) return;
+        dring.K = K;
+        const char* why = nullptr;
+#if defined(STRATA_METAL)
+        why = "Metal";
+#else
+        if (devs.size() != 1) why = "more than one device";
+        else if (o.batch > 0) why = "--batch";
+        else if (K >= g.nl) why = "nothing to stream: K is not below the trunk's layers";
+#endif
+        if (why != nullptr) {
+            dense_ring_refuse(why);
+            return;
+        }
+        dring.on = true;
+        dring.st.assign((size_t) (g.nl - dring.K), DenseStreamed{});   // (filled layer by layer while the load runs)
+    }
+    // after the load: each streamed layer's device blocks copied to one pinned blob and freed (its fields null), then the two
+    // slots of the largest image, cudaMalloc'd before the experts' placement takes what is left. Every field is mapped to its
+    // block before anything moves; a field outside the load's blocks refuses the ring.
+    // each streamed layer, AS SOON AS load_dense has loaded it (blk0: the load's blocks before this layer): its device blocks copied to one pinned blob and freed
+    // (its dense fields null), so the load peaks at the resident layers plus one - not at the whole model, which does not fit beside another model on the card.
+    // A failure here is an error of the load (earlier layers are already packed: the ring cannot be refused any more).
+    bool dense_ring_pack_layer(Layer& l, size_t blk0, std::string& err) {
+        if (l.nm != 1) { err = "DS4_DENSE_RING: a layer with nm != 1 (tensor parallel)"; return false; }
+        DenseStreamed& z = dring.st[(size_t) (l.il - dring.K)];
+        z.il = l.il;
+        for (const DenseField& f : dense_fields(l)) {
+            int b = -1;
+            for (size_t i = blk0; i < dr_blocks.size(); ++i) {
+                const uint8_t* q0 = (const uint8_t*) dr_blocks[i].first;
+                if ((const uint8_t*) *f.at >= q0 && (const uint8_t*) *f.at < q0 + dr_blocks[i].second) { b = (int) i; break; }
+            }
+            if (b < 0) { err = "DS4_DENSE_RING: a dense field of layer " + std::to_string(l.il) + " is not in the load's blocks"; return false; }
+            const void* base = dr_blocks[(size_t) b].first;
+            DenseBlock* hit = nullptr;
+            for (DenseBlock& q : z.blocks)
+                if (q.dev == base) hit = &q;
+            if (hit == nullptr) {
+                z.blocks.push_back({dr_blocks[(size_t) b].first, dr_blocks[(size_t) b].second, z.bytes});
+                z.bytes += dr_blocks[(size_t) b].second;
+                hit = &z.blocks.back();
+            }
+            z.refs.push_back({f.at, hit->at + ((const uint8_t*) *f.at - (const uint8_t*) base)});
+        }
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        if (!halloc(z.host, z.bytes, err)) return false;
+        for (const DenseBlock& q : z.blocks) CK(cudaMemcpy(z.host + q.at, q.dev, q.bytes, cudaMemcpyDeviceToHost));
+        for (const DenseBlock& q : z.blocks) {
+            CK(cudaFree(q.dev));
+            const auto it = std::find(d.allocs.begin(), d.allocs.end(), q.dev);
+            if (it != d.allocs.end()) d.allocs.erase(it);
+            d.weights -= q.bytes;
+        }
+        for (const DenseRef& r : z.refs) *r.at = nullptr;
+        dr_blocks.resize(blk0);   // (this layer's other blocks - its window ring, scratch - stay allocated and are not tracked)
+        return true;
+    }
+    // after the load: the two slots of the largest image (cudaMalloc'd before the experts' placement takes what is left), the events and the copy stream
+    bool dense_ring_finish(std::string& err) {
+        dr_cap = nullptr;
+        const int N = g.nl - dring.K;
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        size_t img = 0, blob = 0;
+        for (const DenseStreamed& z : dring.st) { img = std::max(img, z.bytes); blob += z.bytes; }
+        if (img == 0) return dense_ring_refuse("no streamed layer was packed");
+        dr_blocks.clear();
+        dring.slot_bytes = img;   // (the slots, two of the largest image: freed with d.allocs at shutdown)
+        for (int i = 0; i < 2; ++i) {
+            CK(cudaMalloc((void**) &dring.slot[i], img));
+            d.allocs.push_back(dring.slot[i]);
+            d.weights += img;
+            CK(cudaEventCreateWithFlags(&dring.ready[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&dring.freed[i], cudaEventDisableTiming));
+        }
+        CK(cudaStreamCreateWithFlags(&dring.cs, cudaStreamNonBlocking));
+        std::fprintf(stderr,
+                     "ds4: dense ring: %d of %d trunk layers resident, %d streamed (slot %.2f GB x2, host blob %.2f GB pinned), "
+                     "prefetch one layer ahead (each layer packed as it loaded)\n",
+                     dring.K, g.nl, N, img / 1e9, blob / 1e9);
+        return true;
+    }
+    // the image of streamed layer il into slot i, on the copy stream, after the slot's last reader (its free event)
+    bool dense_ring_load(int il, int i, std::string& err) {
+        const DenseStreamed& z = dring.st[(size_t) (il - dring.K)];
+        CK(cudaStreamWaitEvent(dring.cs, dring.freed[i], 0));
+        CK(cudaMemcpyAsync(dring.slot[i], z.host, z.bytes, cudaMemcpyHostToDevice, dring.cs));
+        CK(cudaEventRecord(dring.ready[i], dring.cs));
+        dring.slot_il[i] = il;
+        return true;
+    }
+    // before layer l runs on s: its image is in a slot, the copy waited for on s, and the fields point into the slot (the
+    // kernels take their pointers when they are launched, on the host; no graph holds them). Not prefetched: the other slot.
+    bool dense_ring_before(Layer& l, cudaStream_t s, std::string& err) {
+        if (!dring.on) return true;
+        if (!dense_ring_streamed(l)) return true;
+        CK(cudaSetDevice(devs[0].id));
+        int i = dring.slot_il[0] == l.il ? 0 : dring.slot_il[1] == l.il ? 1 : -1;
+        if (i < 0) {
+            i = 1 - dring.last;
+            if (!dense_ring_load(l.il, i, err)) return false;
+        }
+        dring.last = i;
+        CK(cudaStreamWaitEvent(s, dring.ready[i], 0));
+        for (const DenseRef& r : dring.st[(size_t) (l.il - dring.K)].refs) *r.at = dring.slot[i] + r.off;
+        return true;
+    }
+    // after layer l's kernels on s: the slot is free once they are done (recorded here), and the next streamed layer (the first
+    // again after the last, for the next token) loads into the other slot now, so it is there when its turn comes
+    bool dense_ring_after(Layer& l, cudaStream_t s, std::string& err) {
+        if (!dring.on) return true;
+        if (!dense_ring_streamed(l)) return true;
+        CK(cudaSetDevice(devs[0].id));
+        CK(cudaEventRecord(dring.freed[dring.last], s));
+        const int nx = l.il + 1 < g.nl ? l.il + 1 : dring.K;
+        return dense_ring_load(nx, 1 - dring.last, err);
+    }
+
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
@@ -7948,6 +8170,7 @@ struct Model::Impl {
           for (int mi = 0; mi < l0.nm; ++mi) {
             Layer& l = member(l0, mi);
             if (l.dev != di) continue;
+            const size_t dr_blk0 = dr_blocks.size();   // (DS4_DENSE_RING: this layer's blocks start here)
             // (a group's member: its share of the heads (wq_b columns, the sinks), of wo_a's groups and wo_b's rows,
             // of the shared expert's FFN; the rest whole)
             const int nm = l0.nm, na = g.heads / std::max(1, l.ahn), ha = l.ah0 / std::max(1, l.ahn);
@@ -8027,6 +8250,7 @@ struct Model::Impl {
                     return false;
             }
             if (!dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct)) return false;
+            if (dring.on && dense_ring_streamed(l) && !dense_ring_pack_layer(l, dr_blk0, err)) return false;   // (DS4_DENSE_RING: packed and freed now, not after the whole load)
           }
         if (d.grp == devs[(size_t) head_dev].grp) {   // the head: each member of its group a share of the columns
             const int hn = head_nm();
@@ -9701,8 +9925,16 @@ struct Model::Impl {
         cudaSetDevice(devs[0].id);
         (void) cudaMemcpyAsync(dg_tab, dg_h.data(), dg_h.size(), cudaMemcpyHostToDevice, devs[0].st);
     }
+    // DS4_STANDIN_RAM's own counts (only with the switch on): kept = RAM-store picks left in RAM (=1); cand = RAM-store substitutions (=2)
+    void rs_print(const Standin& h, const char* pre) const {
+        if (dg_ram == 0) return;
+        std::string a;
+        for (int r = 0; r < kPicks; ++r)
+            if (h.rs_kept[r] > 0 || h.rs_cand[r] > 0) a += " " + std::to_string(r) + ": " + std::to_string(h.rs_kept[r]) + " / " + std::to_string(h.rs_cand[r]);
+        std::fprintf(stderr, "%sstand-in RAM (DS4_STANDIN_RAM=%d; rank: RAM-store picks kept / RAM-store substitutions):%s\n", pre, dg_ram, a.c_str());
+    }
     void dg_print(const Standin& h, const char* pre) const {
-        if (!dg_on) return;
+        if (!dg_diag) return;
         std::string a, b;
         for (int r = 0; r < kPicks; ++r) {
             if (h.dg_ssd[r] > 0) a += " " + std::to_string(r) + ": " + std::to_string(h.dg_ssd[r]) + " / " + std::to_string(h.dg_now[r]) + " / " + std::to_string(h.dg_ext[r]);
@@ -13735,6 +13967,7 @@ struct Model::Impl {
                     }
                     std::lock_guard<std::mutex> tk(trace_mu);
                     std::fwrite(rec.data(), 1, rec.size(), trace_f);
+                    if (trace_flush) std::fflush(trace_f);
                 }
                 const bool xc = xs_any && !l.mtp && l.il < g.nl && xs_count.load(std::memory_order_acquire);   // (DS4_CROSS_SWAP / DS4_SLOT_SHARE: count this window's picks)
                 const bool dsk = disk_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
@@ -15744,6 +15977,7 @@ struct Model::Impl {
                     const int16_t v = (int16_t) ri[(size_t) t * kPicks + i];
                     std::fwrite(&v, 2, 1, trace_f);
                 }
+            if (trace_flush) std::fflush(trace_f);
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
@@ -15988,7 +16222,9 @@ struct Model::Impl {
                     }
                 }
                 const bool kvo = run.kv_only(k, il);
-                if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                if (!dense_ring_before(L0, s, err)) return false;   // (DS4_DENSE_RING)
+                const bool rl_ok = run_layer(L0, 0, p0, T, wp, S, err, run, k, il);
+                if (!dense_ring_after(L0, s, err) || !rl_ok) return false;
                 prog_rows.fetch_add(T, std::memory_order_relaxed);
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
@@ -16179,7 +16415,9 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
-                if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (!dense_ring_before(L0, s, err)) return false;   // (DS4_DENSE_RING)
+                const bool rl_ok = run_layer(L0, mi, p0, T, wp, S, err, run, k, il);
+                if (!dense_ring_after(L0, s, err) || !rl_ok) return false;
                 if (mi == 0) prog_rows.fetch_add(T, std::memory_order_relaxed);
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
@@ -17352,7 +17590,10 @@ struct Model::Impl {
     // One layer of a window: its attention half (layer_attn), then its MoE half (layer_ffn).  Split so a batch pass (stage 3) can run the
     // attention of each slot's row by itself and the MoE of all the rows at once; the GPU work and its order are unchanged.
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
-        return layer_attn(L0, mi, p0, T, wp, err) && layer_ffn(L0, mi, p0, T, wp, err);
+        const cudaStream_t s = devs[(size_t) L0.dev].st;   // (DS4_DENSE_RING: the streamed dense weights; the drafter's never stream)
+        if (!dense_ring_before(L0, s, err)) return false;
+        const bool ok = layer_attn(L0, mi, p0, T, wp, err) && layer_ffn(L0, mi, p0, T, wp, err);
+        return dense_ring_after(L0, s, err) && ok;
     }
     bool layer_attn(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err, int bs = -1) {
         const int st_ = bs < 0 ? state_now : bs;   // the state whose buffers this attention reads and writes (its row's state in a window)
@@ -17755,7 +17996,11 @@ struct Model::Impl {
             // DS4_PCIE_BALANCE: this use may take the PCIe lane (decode token, the routed MoE path, the lead member); the staging of its parity must be
             // free (the last use's MoE ended) and the copy queue short - else nothing is marked. need is written by the route either way.
             PcieRoute pr;
-            if (dg_on && T == 1 && !l.mtp && !standin_bypass) pr.dg = dg_tab + (size_t) l.il * (size_t) g.n_exp;   // (DS4_STANDIN_DIAG)
+            if (dg_on && T == 1 && !l.mtp && !standin_bypass) {   // (DS4_STANDIN_DIAG / DS4_STANDIN_RAM: this layer's RAM-store membership)
+                pr.dg = dg_tab + (size_t) l.il * (size_t) g.n_exp;
+                pr.diag = dg_diag ? 1 : 0;
+                pr.ram = (unsigned char) dg_ram;
+            }
             const bool pc_try = pcie_on && T == 1 && moe_token_path && lead && !l.mtp && mi == 0 && nm == 1;
             bool pc_allowed = false;
             const int pc_par = l.il & 1;

@@ -1324,6 +1324,100 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 line = (bimg ? "GENI 1" : "GEN 1") + rest;   // the prompt and the first token as a request of one token, in the slot's state
             }
         }
+        // SAVEKEPT <file.bin> / ADOPT <file.bin> (the relay: a donor model kept current on another model's text):
+        //  APPEND <id,id,...>: tokens read onto the end of the conversation the model holds, in feed-unit pieces through the usual
+        //            prompt path (stand-ins, ring, tiers as for any prompt), nothing sampled - a donor kept current on another model's text
+        //            as it appears (answers APPENDED <state tokens> <ms>); the next prompt that continues the held tokens reads only what is new.
+        if (line.rfind("APPEND ", 0) == 0) {
+            std::vector<int> ids;
+            bool bad = false;
+            for (size_t i = 7; i < line.size() && !bad;) {
+                size_t j = line.find(',', i);
+                if (j == std::string::npos) j = line.size();
+                char* endp = nullptr;
+                const long v = std::strtol(line.c_str() + i, &endp, 10);
+                if (endp == line.c_str() + i || v < 0) bad = true;
+                else ids.push_back((int) v);
+                i = j + 1;
+            }
+            std::string e;
+            if (bad || ids.empty()) e = "expected APPEND <id,id,...>";
+            else if (batched) e = "not with --batch";
+            else if (m.tokens().empty()) e = "the model holds no conversation yet";
+            else if ((long long) (m.tokens().size() + ids.size() + 2) > (long long) m.max_context()) e = "past the context";
+            if (e.empty()) {
+                const double ta = now_ms();
+                m.set_progress({});
+                m.set_cancel([&in] { return in.stop.load(); });
+                const size_t unit = (size_t) m.feed_unit();
+                for (size_t at = 0; at < ids.size() && e.empty(); at += unit) {
+                    const size_t n = std::min(unit, ids.size() - at);
+                    if (!m.feed(ids.data() + at, (int) n, 0, e)) { if (e.empty()) e = "the read failed"; }
+                }
+                if (e.empty()) {
+                    std::printf("APPENDED %zu %.1f\n", m.tokens().size(), now_ms() - ta);
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            std::printf("ERR APPEND: %s\n", e.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        //  SAVEKEPT: the conversation the model holds now is set aside as usual (slot_put) and written to <file.bin> + its .meta
+        //            (answers SAVEDKEPT <tokens>), so a state built here (the head of a prompt) can be a part of another slot;
+        //  ADOPT:    a slot file made outside the engine (its .meta beside it) joins the kept list as a file slot, as if it had been
+        //            found at start (answers ADOPTED <kept count>): the next prompt that continues its tokens takes it back.
+        if (line.rfind("SAVEKEPT ", 0) == 0 || line.rfind("ADOPT ", 0) == 0) {
+            const bool adopt = line[0] == 'A';
+            const std::string file = line.substr(adopt ? 6 : 9);
+            std::error_code aec;
+            bool ok = false;
+            std::string why = "slot keeping is off (STRATA_DS4_SLOT_KEEP=1)";
+            if (slot_max > 0 && file.size() > 4 && file.compare(file.size() - 4, 4, ".bin") == 0) {
+                if (adopt) {
+                    std::vector<int32_t> toks;
+                    std::vector<int64_t> cks;
+                    uint64_t bytes = 0;
+                    const uint64_t have = fs::exists(file, aec) ? (uint64_t) fs::file_size(file, aec) : 0;
+                    if (meta_read(meta_of(file), toks, bytes, cks) && have == bytes && bytes > 0) {
+                        slots.push_back({std::move(toks), file, bytes, ++slot_clock, nullptr, std::move(cks)});
+                        std::printf("ADOPTED %zu\n", slots.size());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    why = "the .meta is missing, not this model's, or does not match the file";
+                } else {
+                    slot_put(" (SAVEKEPT)");
+                    const std::vector<int32_t>& t = m.tokens();
+                    size_t hit = SIZE_MAX;
+                    for (size_t i = slots.size(); i-- > 0;)
+                        if (slots[i].tokens == t) { hit = i; break; }
+                    if (hit != SIZE_MAX) {
+                        if (slots[hit].data) {
+                            std::ofstream f(file, std::ios::binary | std::ios::trunc);
+                            f.write((const char*) slots[hit].data->data(), (std::streamsize) slots[hit].data->size());
+                            f.close();
+                            ok = (bool) f;
+                        } else {
+                            fs::copy_file(slots[hit].path, file, fs::copy_options::overwrite_existing, aec);
+                            ok = !aec;
+                        }
+                        const uint64_t bytes = slots[hit].data ? slots[hit].data->size() : slots[hit].bytes;
+                        ok = ok && meta_write(meta_of(file), slots[hit].tokens, bytes, slots[hit].cks);
+                        if (ok) {
+                            std::printf("SAVEDKEPT %zu\n", t.size());
+                            std::fflush(stdout);
+                            continue;
+                        }
+                        why = "the file could not be written";
+                    } else why = "the model holds no conversation of its own to set aside";
+                }
+            } else if (slot_max > 0) why = "the file must end in .bin";
+            std::printf("ERR %s: %s\n", adopt ? "ADOPT" : "SAVEKEPT", why.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());

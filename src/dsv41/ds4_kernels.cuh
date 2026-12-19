@@ -280,7 +280,9 @@ struct PcieRoute {
     unsigned long long stage = 0;        // device address of this use's staging (pick r at stage + r * blob)
     unsigned blob = 0;
     int* need = nullptr;                 // device: the marks of the token (0 when not allowed)
-    const unsigned char* dg = nullptr;   // DS4_STANDIN_DIAG (measurement only): [n_exp] device, 1 = the expert is in the RAM store (null: off)
+    const unsigned char* dg = nullptr;   // DS4_STANDIN_DIAG / DS4_STANDIN_RAM: [n_exp] device, 1 = the expert is in the RAM store (null: off)
+    unsigned char diag = 0;              // DS4_STANDIN_DIAG (measurement only): dg feeds the diagnostic counters
+    unsigned char ram = 0;               // DS4_STANDIN_RAM (opt-in, 0 = off): 1 a pick in the RAM store is kept (not swapped away); 2 that, and the RAM store's experts are stand-in candidates too
 };
 struct Resp {
     unsigned seq;
@@ -311,6 +313,9 @@ struct Standin {
     // the rule as it is (a card-resident stand-in), and the ones that would be swapped if the RAM store's experts were candidates too (the store's own
     // picks kept exact); and the off-card picks that ARE in the RAM store: offered, and swapped away today
     unsigned long long dg_ssd[kPicks], dg_now[kPicks], dg_ext[kPicks], dg_st_off[kPicks], dg_st_sw[kPicks];
+    // DS4_STANDIN_RAM (opt-in; separate from the stand-in counts above): per rank, rs_kept = off-card picks that are in the RAM store and kept
+    // (variant 1: not swapped); rs_cand = substitutions whose expert is a RAM-store expert (variant 2)
+    unsigned long long rs_kept[kPicks], rs_cand[kPicks];
 };
 /// DS4_MASK=learn (opt-in): one decode token's replaced picks, written by route_publish (the mask's moves and the stand-ins' swaps): one entry
 /// per replaced pick - its layer, the replaced expert, and its risk (weight x gap, the same term the token's risk takes). n counts every
