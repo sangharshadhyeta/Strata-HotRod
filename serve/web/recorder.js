@@ -21,7 +21,7 @@
   root.innerHTML = `
     <div class="rec__head">
       <span class="card-title" data-i18n="ui.throughput">Throughput</span>
-      <span class="rec__key"><i class="rec__sw rec__sw--read"></i><span data-i18n="ui.reading_the_prompt">reading the prompt</span><i class="rec__sw rec__sw--gen"></i><span data-i18n="ui.generating_lower">generating</span><i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden data-i18n="ui.redoing_after_a_rewind">redoing after a rewind</span></span>
+      <span class="rec__key"><i class="rec__sw rec__sw--read"></i><span data-i18n="ui.reading_the_prompt">reading the prompt</span><i class="rec__sw rec__sw--gen"></i><span data-i18n="ui.generating_lower">generating</span><i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden data-i18n="ui.redoing_after_a_rewind">redoing after a rewind</span><i class="rec__sw rec__sw--donor" hidden></i><span class="rec__donor" hidden>donor writing</span></span>
     </div>
     <div class="rec__body">
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute" data-i18n-label="ui.decode_and_prefill_speed_over_the_last_minute"></canvas></div>
@@ -44,7 +44,7 @@
   // the licence plate: the model, in the state bar
   const plate = document.createElement("div");
   plate.className = "plate";
-  plate.innerHTML = '<span class="plate__top">Strata · Hot Rod</span><b class="plate__id">–</b><span class="plate__bot"></span>';
+  plate.innerHTML = '<span class="plate__top">Strata · Hot Rod</span><b class="plate__id">–</b><span class="plate__donor" hidden></span><span class="plate__bot"></span>';
   const plateHost = document.querySelector(".state-card__head");
   const plateMount = document.createElement("div");                         // the plate and its switch (controls.js puts the Model switch here)
   plateMount.className = "plate-mount";
@@ -79,6 +79,9 @@
       S.headT = Math.abs(err) > 2500 ? nowT : S.headT + err * 0.1;
     }
     S.pollT = nowT;
+    const dm = eng && eng.donor;                                            // the donor's writing spans, in the server's clock (with the clock they were read at)
+    S.donor = dm && typeof dm.now === "number" && Array.isArray(dm.donor_spans) ? {now: dm.now, spans: dm.donor_spans} : null;
+    for (const el of root.querySelectorAll(".rec__sw--donor, .rec__donor")) el.hidden = !(S.donor && S.donor.spans.length);
     S.dMax = nice(Math.max(10, peak(S.decode) * 1.15));
     S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15));
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
@@ -95,6 +98,9 @@
     root.dataset.state = live.state;
     if (eng) {
       plate.querySelector(".plate__id").textContent = String(eng.model || "–");
+      const dn = plate.querySelector(".plate__donor");                            // a donor model beside this one: "+ name", lit while it writes
+      dn.hidden = !(eng.donor && eng.donor.model);
+      if (!dn.hidden) { dn.textContent = "+ " + eng.donor.model; dn.dataset.active = eng.donor.active ? "1" : "0"; }
       plate.querySelector(".plate__bot").textContent = eng.max_context ? `${Math.round(eng.max_context / 1024)}K context` : "";
     }
     pens();
@@ -134,7 +140,8 @@
   const colours = () => {
     C = {red: css("--rec-red"), teal: css("--rec-teal"), grid: css("--rec-grid"), grid2: css("--rec-grid2"), text: css("--rec-text"), paper: css("--rec-paper"),
          bandRed: css("--rec-band-red"), bandTeal: css("--rec-band-teal"), ink: css("--rec-ink"),
-         amber: css("--rec-amber"), bandAmber: css("--rec-band-amber"), bandAmber2: css("--rec-band-amber2")};
+         amber: css("--rec-amber"), bandAmber: css("--rec-band-amber"), bandAmber2: css("--rec-band-amber2"),
+         donor: css("--rec-donor"), bandDonor: css("--rec-band-donor")};
   };
   colours();
   new MutationObserver(colours).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
@@ -222,6 +229,19 @@
       }
       i = j + 1;
     }
+    // the donor's pins: each span the donor wrote, on the paper's own clock (a server time maps through the sample clock: the head is the
+    // newest reading, read at the poll's server time dn.now), in the donor's colour over the shading and under the traces; an open span runs to the pen
+    const dn = S.donor;
+    const donorX = (T) => xc - ((pn - (head - (dn.now - T) * 1000)) / 1000) * pps;
+    const pins = [];
+    if (dn) for (const sp of dn.spans) {
+      const x0 = donorX(sp.start), x1 = sp.end == null ? xc : Math.min(donorX(sp.end), xc);
+      if (x1 < plotL || x0 > xc) continue;                                  // (out of the window: nothing to draw)
+      const vis0 = Math.max(x0, plotL);
+      pins.push({vis0, x1, model: String(sp.model || "donor")});
+      ctx.fillStyle = C.bandDonor; ctx.fillRect(vis0, yTop - 12 * sc, x1 - vis0, ph + 24 * sc);
+      if (x0 >= plotL) { ctx.fillStyle = C.donor; ctx.fillRect(x0, yTop - 12 * sc, Math.max(1.5, 1.6 * sc), ph + 24 * sc); }   // the start's rule
+    }
     // the ruling: a line every quarter of the scale (they run on into the dial), one every ten seconds of the wall clock
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) { ctx.strokeStyle = i === 0 ? C.grid : C.grid2; const y = Math.round(yBot - (ph * i) / 4) + .5; ctx.beginPath(); ctx.moveTo(plotL, y); ctx.lineTo(xc, y); ctx.stroke(); }
@@ -244,6 +264,12 @@
       ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
       trace(pts);
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
+    }
+    // the donor's names, after the traces so they read over them: at each pin's visible start, when the pin is wide enough for the name
+    ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.textBaseline = "top"; ctx.textAlign = "left";
+    for (const p of pins) {
+      if (p.x1 - p.vis0 < ctx.measureText(p.model).width + 14) continue;
+      ctx.fillStyle = C.donor; ctx.globalAlpha = .95; ctx.fillText(p.model, p.vis0 + 6, yTop + 8 * sc); ctx.globalAlpha = 1;
     }
     ctx.restore();
     // the clock under the paper (the scales are the pens' ruler's)

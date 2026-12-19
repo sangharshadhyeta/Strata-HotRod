@@ -3951,6 +3951,11 @@ class Service:
         self.request_trace = threading.local()
         self.request_tags = threading.local()            # the tags the harness sent with the request this thread is serving (strata_tags / X-Strata-Tags)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        # a donor model beside this one (display only here): the name plate shows "+ <name>" under the model; donor_active is set while the donor writes
+        self.donor_model = None
+        self.donor_active = False
+        self.donor_spans = collections.deque(maxlen=50)  # {start, end (None while open), model}: the times the donor wrote (the Monitor's donor pins)
+        self.donor_lock = threading.Lock()
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -4821,7 +4826,12 @@ class Service:
                 live["state"] = "generating"
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
+        with self.donor_lock:                                # the donor's writing spans (last 20) and the server's clock they were read at
+            donor_spans = [dict(s) for s in list(self.donor_spans)[-20:]]
+        donor_now = time.time()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
+                  **({"donor": {"model": self.donor_model, "active": bool(self.donor_active),
+                                "donor_spans": donor_spans, "now": donor_now}} if self.donor_model else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -5162,6 +5172,15 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(force, parse_special=True)
+        # "strata_assistant_prefix" (a string): text the assistant has already written, appended to the prompt after the template's generation
+        # prompt, so the model continues it as its own words (with thinking on, the prompt ends inside the thinking block and the prefix
+        # continues it).  Plain text: no control token in it is parsed.  A co-model's window can be written into the thinking this way.
+        prefix = req.get("strata_assistant_prefix") if isinstance(req, dict) else None
+        if prefix is not None:
+            if not isinstance(prefix, str) or len(prefix) > 400_000:
+                raise ValueError("strata_assistant_prefix must be a string of at most 400000 characters")
+            if prefix:
+                ids = ids + self.tok.encode(prefix, parse_special=False)
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
@@ -7057,6 +7076,24 @@ def make_handler(svc: Service):
                         return
                     self._json(200, {"on": on})
                     return
+                if path == "/v1/monitor/donor":              # the Monitor's donor pins: the donor writes now (true) or has stopped (false); server times only
+                    if not svc.donor_model:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "no donor_model is configured"}})
+                        return
+                    if not self._own_page("the donor's writing can be marked"):
+                        return
+                    on = req.get("active")
+                    if not isinstance(on, bool):
+                        raise ValueError("active: true or false")
+                    with svc.donor_lock:
+                        svc.donor_active = on
+                        open_span = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
+                        if on and open_span is None:
+                            svc.donor_spans.append({"start": time.time(), "end": None, "model": svc.donor_model})
+                        elif not on and open_span is not None:
+                            open_span["end"] = time.time()
+                    self._json(200, {"active": on})
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -8700,6 +8737,8 @@ def main() -> int:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
+    svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
