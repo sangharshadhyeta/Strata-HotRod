@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/decode_timeline.hpp"
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -824,69 +825,24 @@ thread_local bool t_decode_guess = false;
 // "demand reads": the RAM tier's and the landed guesses' blobs are not reads)
 thread_local int32_t t_pf_reads = 0;
 
-// ---- the decode timeline (STRATA_TIMELINE_FILE + STRATA_TIMELINE_CTL; the server sets both for the Monitor).  HOST times only:
-// each MoE layer's dispatch (the doorbell, the plan published, the demand reads, the CPU pool) and each file-tier read the I/O
-// threads make are stamped into fixed rings.  The GPU's graph is not touched - its work shows as the time between the host's
-// hand-offs.  On from the start (the server writes "1" to the CTL file; config "timeline": false keeps it off until switched on).
-// Off: one relaxed load per layer and per read.  timeline_tick() reads the CTL file at most every 0.5 s, from the adaptive tier's
-// round (between windows, not on the decode thread), and writes the windows finished since the last write as one chunk (v 2: times
-// in us after g_tl_base, one clock for the whole run).  A chunk also holds the windows of the write before it, so a reader that
-// polls once a second gets every window (it skips the ones it has).  Each ring entry carries a sequence number written last, so a
-// chunk skips an entry a writer is still filling.
-struct TlLayer { std::atomic<uint64_t> seq{0}; int64_t t[7]; int32_t layer, n_tok, misses, jobs; uint32_t win; uint8_t first; };
-struct TlRead { std::atomic<uint64_t> seq{0}; int64_t t0, t1; int32_t layer, worker; uint32_t win; uint8_t demand; };
-constexpr uint64_t kTlWindows = 64;               // a window is one decode step (about 30 ms): the rings hold about 2 s of them
-constexpr uint64_t kTlLayers = 48 * kTlWindows;   // 48 layers a window
-constexpr uint64_t kTlReads = 65536;
-TlLayer g_tl_layers[kTlLayers];
-TlRead g_tl_reads[kTlReads];
-std::atomic<uint64_t> g_tl_layer_next{0}, g_tl_read_next{0};
-std::atomic<bool> g_tl_on{false};
-std::atomic<uint32_t> g_tl_win{0};
-std::atomic<int32_t> g_tl_last_layer{-1};
-std::atomic<int> g_tl_workers{0};
-int64_t tl_ns(std::chrono::steady_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-int64_t tl_ns() { return tl_ns(std::chrono::steady_clock::now()); }
-const int64_t g_tl_base = tl_ns();                // the run's one clock: the chunks' times are us after it
-// the decode thread, at the end of a layer's dispatch
-void tl_layer(int32_t layer, int32_t n_tok, int32_t misses, int32_t jobs, const int64_t* t) {
-    const int32_t last = g_tl_last_layer.exchange(layer, std::memory_order_relaxed);
-    if (layer < last) g_tl_win.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t i = g_tl_layer_next.fetch_add(1, std::memory_order_relaxed);
-    TlLayer& e = g_tl_layers[i % kTlLayers];
-    e.seq.store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    for (int j = 0; j < 7; ++j) e.t[j] = t[j];
-    e.layer = layer;
-    e.n_tok = n_tok;
-    e.misses = misses;
-    e.jobs = jobs;
-    e.win = g_tl_win.load(std::memory_order_relaxed);
-    e.first = last < 0 || layer < last;           // the window's first layer: the rings overwrite oldest first, so this marks a whole window
-    e.seq.store(i + 1, std::memory_order_release);
-}
-// an I/O thread, after a file-tier read (a guess, or a demand read the decode handed it)
-void tl_read(int32_t layer, bool demand, int64_t t0) {
-    static thread_local int worker = -1;
-    if (worker < 0) worker = g_tl_workers.fetch_add(1, std::memory_order_relaxed);
-    const int64_t t1 = tl_ns();
-    const uint64_t i = g_tl_read_next.fetch_add(1, std::memory_order_relaxed);
-    TlRead& e = g_tl_reads[i % kTlReads];
-    e.seq.store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    e.t0 = t0;
-    e.t1 = t1;
-    e.layer = layer;
-    e.worker = worker;
-    e.win = g_tl_win.load(std::memory_order_relaxed);
-    e.demand = demand ? 1 : 0;
-    e.seq.store(i + 1, std::memory_order_release);
-}
 }  // namespace
 
-bool timeline_on() { return g_tl_on.load(std::memory_order_relaxed); }
+// ---- the decode timeline (STRATA_TIMELINE_FILE + STRATA_TIMELINE_CTL; the server sets both for the Monitor).  The rings, the file and
+// the tick are the shared ones in include/strata/core/decode_timeline.hpp (the DeepSeek engine uses the same code); HOST times only.
+// The stamps here: each MoE layer's dispatch (the doorbell, the plan published, the demand reads, the CPU pool) and each file-tier read
+// the I/O threads make.  Off: one relaxed load per layer and per read.  timeline_tick() (below) is the engine's writer call.
+namespace {
+inline int64_t tl_ns(std::chrono::steady_clock::time_point t) { return strata::decode_timeline::ns(t); }
+inline int64_t tl_ns() { return strata::decode_timeline::ns(); }
+// the decode thread, at the end of a layer's dispatch
+inline void tl_layer(int32_t layer, int32_t n_tok, int32_t misses, int32_t jobs, const int64_t* t) {
+    strata::decode_timeline::layer(layer, n_tok, misses, jobs, t);
+}
+// an I/O thread, after a file-tier read (a guess, or a demand read the decode handed it)
+inline void tl_read(int32_t layer, bool demand, int64_t t0) { strata::decode_timeline::read(layer, demand, t0); }
+}  // namespace
+
+bool timeline_on() { return strata::decode_timeline::on(); }
 
 void timeline_tick() {
     static const char* ctl = std::getenv("STRATA_TIMELINE_CTL");
@@ -896,92 +852,7 @@ void timeline_tick() {
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::milliseconds(500)) return;
     last = now;
-    char c = '0';
-    if (FILE* f = std::fopen(ctl, "rb")) {
-        if (std::fread(&c, 1, 1, f) != 1) c = '0';
-        std::fclose(f);
-    }
-    const bool want = c == '1';
-    // the newest whole window of the last write and of the write before it (-1: none); the entries from this switch-on on
-    static int64_t hi_prev = -1, hi_prev2 = -1;
-    static uint64_t from_layer = 0, from_read = 0;
-    if (want != g_tl_on.load(std::memory_order_relaxed)) {
-        g_tl_on.store(want, std::memory_order_relaxed);
-        hi_prev = hi_prev2 = -1;
-        if (want) {
-            from_layer = g_tl_layer_next.load(std::memory_order_acquire);
-            from_read = g_tl_read_next.load(std::memory_order_acquire);
-        } else {
-            std::error_code ec;
-            std::filesystem::remove(out, ec);
-        }
-        return;                              // just switched: nothing to write yet
-    }
-    if (!want) return;
-    // the windows the rings hold whole: the newest one may still be filling and waits for the next write
-    struct L { int64_t t[7]; int32_t layer, n_tok, misses, jobs; uint32_t win; };
-    std::vector<L> ls;
-    uint32_t w0 = UINT32_MAX, wmax = 0;
-    const uint64_t ln = g_tl_layer_next.load(std::memory_order_acquire);
-    for (uint64_t i = std::max(ln > kTlLayers ? ln - kTlLayers : 0, from_layer); i < ln; ++i) {
-        const TlLayer& e = g_tl_layers[i % kTlLayers];
-        if (e.seq.load(std::memory_order_acquire) != i + 1) continue;
-        L x;
-        for (int j = 0; j < 7; ++j) x.t[j] = e.t[j];
-        x.layer = e.layer; x.n_tok = e.n_tok; x.misses = e.misses; x.jobs = e.jobs; x.win = e.win;
-        const bool first = e.first != 0;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (e.seq.load(std::memory_order_relaxed) != i + 1) continue;   // overwritten while copied
-        ls.push_back(x);
-        wmax = std::max(wmax, x.win);
-        if (first) w0 = std::min(w0, x.win);
-    }
-    if (w0 >= wmax) return;                  // no window whole yet (w0 is UINT32_MAX when none holds its first layer)
-    const int64_t hi = (int64_t) wmax - 1;
-    if (hi <= hi_prev) return;               // nothing new since the last write: the file stays as it is
-    const int64_t lost = hi_prev >= 0 && (int64_t) w0 > hi_prev + 1 ? (int64_t) w0 - hi_prev - 1 : 0;   // overwritten before a write
-    const int64_t start = std::max<int64_t>(hi_prev2 + 1, (int64_t) w0);
-    auto us = [&](int64_t t) { return (double) (t - g_tl_base) / 1000.0; };
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "{\"v\":2,\"time\":%lld,\"base_ns\":%lld,\"now_us\":%.1f,\"first\":%lld,\"last\":%lld",
-                  (long long) std::time(nullptr), (long long) g_tl_base, us(tl_ns()), (long long) start, (long long) hi);
-    std::string js = buf;
-    if (lost > 0) js += ",\"gap\":" + std::to_string((long long) lost);
-    js += ",\"layers\":[";
-    bool first = true;
-    for (const L& x : ls) {
-        if ((int64_t) x.win < start || (int64_t) x.win > hi) continue;
-        std::snprintf(buf, sizeof buf, "%s[%u,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]", first ? "" : ",", (unsigned) x.win,
-                      x.layer, x.n_tok, x.misses, x.jobs, us(x.t[0]), us(x.t[1]), us(x.t[2]), us(x.t[3]), us(x.t[4]), us(x.t[5]), us(x.t[6]));
-        js += buf;
-        first = false;
-    }
-    js += "],\"reads\":[";
-    first = true;
-    const uint64_t rn = g_tl_read_next.load(std::memory_order_acquire);
-    for (uint64_t i = std::max(rn > kTlReads ? rn - kTlReads : 0, from_read); i < rn; ++i) {
-        const TlRead& e = g_tl_reads[i % kTlReads];
-        if (e.seq.load(std::memory_order_acquire) != i + 1) continue;
-        const int64_t t0 = e.t0, t1 = e.t1;
-        const int32_t layer = e.layer, worker = e.worker;
-        const uint32_t win = e.win;
-        const uint8_t demand = e.demand;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (e.seq.load(std::memory_order_relaxed) != i + 1 || (int64_t) win < start || (int64_t) win > hi) continue;
-        std::snprintf(buf, sizeof buf, "%s[%d,%d,%d,%.1f,%.1f]", first ? "" : ",", worker, layer, (int) demand, us(t0), us(t1));
-        js += buf;
-        first = false;
-    }
-    js += "]}";
-    const std::string tmp = std::string(out) + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << js;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, out, ec);
-    hi_prev2 = hi_prev;
-    hi_prev = hi;
+    strata::decode_timeline::tick(ctl, out);   // the switch, and the windows finished since the last write
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert) {
