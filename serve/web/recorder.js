@@ -256,7 +256,7 @@
       const rd = sp.phase === "read";                                       // the donor reading (its stand-ins catching up): a paler pin, named "reading"
       pins.push({vis0, x1, rd, model: typeof sp.tok_s === "number" ? sp.tok_s.toFixed(1) + " tok/s" : ""});
       ctx.fillStyle = rd ? C.bandDonorRead : C.bandDonor; ctx.fillRect(vis0, yTop - 12 * sc, x1 - vis0, ph + 24 * sc);
-      if (x0 >= plotL) { ctx.fillStyle = rd ? C.donorRead : C.donor; ctx.fillRect(x0, yTop - 12 * sc, Math.max(1.5, 1.6 * sc), ph + 24 * sc); }   // the start's rule
+      // (no rule at the pin's start: the band and its colour say it)
     }
     // the ruling: a line every quarter of the scale (they run on into the dial), one every ten seconds of the wall clock
     ctx.lineWidth = 1;
