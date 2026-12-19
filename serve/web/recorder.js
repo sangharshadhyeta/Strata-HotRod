@@ -96,7 +96,7 @@
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
     S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
-    const dnOn = !!(S.donor && (S.dnDecode.some((v) => v > 0) || S.dnRead.some((v) => v > 0) || S.donor.spans.length));   // the donor's counters appear once it has done something
+    const dnOn = !!S.donor;   // a donor model is configured: its counters are there, idle or not
     $("rec-dreads").hidden = !dnOn;
     $("rec-dn-read").textContent = S.dnRead.length ? S.dnRead[S.dnRead.length - 1].toFixed(0) : "–";
     $("rec-dn-decode").textContent = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1].toFixed(1) : "–";
@@ -106,7 +106,7 @@
     $("rec-prefill-cap").textContent = cap("ms-prefill");
     const anyRb = S.rb.some((v) => v > 0);                                    // the legend entry shows only once rollback has acted in this window
     for (const el of root.querySelectorAll(".rec__sw--redo, .rec__redo")) el.hidden = !anyRb;
-    for (const el of root.querySelectorAll(".rec__sw--donor, .rec__sw--donor-read, .rec__donor")) el.hidden = !(S.donor && S.donor.spans.length);
+    for (const el of root.querySelectorAll(".rec__sw--donor, .rec__sw--donor-read, .rec__donor")) el.hidden = !S.donor;
     const rbk = live && live.rollback;                                        // what the engine is doing now, in words, under the decode figure
     if (rbk && rbk.rewinds > 0) $("rec-decode-cap").textContent = (rbk.state === 2 ? "rewound" : rbk.state === 1 ? "redoing" : "decoding") + `, ${rbk.rewinds} rewind${rbk.rewinds === 1 ? "" : "s"}`;
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
@@ -267,7 +267,7 @@
     for (const [key, colour, max, arr] of [["prefill", C.teal, S.pMax, S.prefill], ["decode", C.red, S.dMax, S.decode],
                                            ["dnRead", C.donorRead, S.dnRMax, S.dnRead], ["dnDecode", C.donor, S.dnDMax, S.dnDecode]]) {
       const m = arr.length;
-      if (!m || ((key === "dnRead" || key === "dnDecode") && !arr.some((v) => v > 0))) continue;   // (the donor's waveforms appear once it has read or written in the window)
+      if (!m) continue;
       let pts = arr.map((v, i) => [xAt(i, m), yv(v, max)]).filter((p, i, all) => p[0] > plotL - 3 * pps || i === all.length - 1 || all[i + 1][0] > plotL);
       if (pts.length && pts[0][0] > plotL - 2) pts.unshift([plotL - 2, pts[0][1]]);    // the oldest reading runs flat to the reel: the trace never starts short of it
       const penP = [xc, yv(S.pen[key], max)];                  // the last stretch glides up to the pen as it settles
