@@ -824,3 +824,6 @@ body::after {
 .rec__read--blue .fc { --fc-ink: #1f5fa8; }
 .rec__read--purple .fc { --fc-ink: #5b3590; }
 .rec__main { min-width: 0; display: grid; gap: 0; }
+/* the context lines on the light paper: the darker shades of the two models' colours */
+:root:not([data-theme="dark"]) .ctx-line--own { color: var(--candy); }
+:root:not([data-theme="dark"]) .ctx-line--donor { color: #6b3fa0; }
