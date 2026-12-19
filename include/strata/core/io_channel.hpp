@@ -4,10 +4,23 @@
 // lines, and a request_exit() that ends that engine only - never the process.
 #pragma once
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+// printf-style checking where the compiler has it (MSVC has no __attribute__)
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_IO_PRINTF_FMT(a, b) __attribute__((format(printf, a, b)))
+#else
+#define STRATA_IO_PRINTF_FMT(a, b)
+#endif
 
 namespace strata::core {
 
@@ -25,7 +38,7 @@ public:
     virtual void request_exit(int code) = 0;
 
     // printf into the protocol stream / the log
-    void printf(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+    void printf(const char* fmt, ...) STRATA_IO_PRINTF_FMT(2, 3) {
         char stack[1024];
         va_list ap;
         va_start(ap, fmt);
@@ -40,7 +53,7 @@ public:
         va_end(ap2);
         write(big.data(), (size_t) n);
     }
-    void logf(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+    void logf(const char* fmt, ...) STRATA_IO_PRINTF_FMT(2, 3) {
         char stack[1024];
         va_list ap;
         va_start(ap, fmt);
@@ -60,16 +73,34 @@ public:
 // stdin / stdout / stderr and exit(): the single-process behaviour, byte for byte
 class StdioChannel final : public IoChannel {
 public:
+    // read(2) on fd 0, not stdio: a reader blocked in fgetc would hold stdin's lock, and glibc's exit() waits for it
+    // (the reason the engine never used std::cin). Same contract as the engine's former reader: a line without its
+    // '\n'; the last line without one is returned at EOF; false at EOF with nothing pending.
     bool read_line(std::string& out) override {
-        out.clear();
-        int c;
-        bool any = false;
-        while ((c = std::fgetc(stdin)) != EOF) {
-            any = true;
-            if (c == '\n') return true;
-            out.push_back((char) c);
+        // leaked on purpose: the reader thread is detached and may still be inside read_line when main has returned
+        static std::string* buf = new std::string();
+        char chunk[4096];
+        for (;;) {
+            const size_t nlpos = buf->find('\n');
+            if (nlpos != std::string::npos) {
+                out.assign(*buf, 0, nlpos);
+                buf->erase(0, nlpos + 1);
+                return true;
+            }
+#if defined(_WIN32)
+            const int n = _read(0, chunk, (unsigned) sizeof chunk);
+#else
+            const ssize_t n = ::read(0, chunk, sizeof chunk);
+            if (n < 0 && errno == EINTR) continue;
+#endif
+            if (n <= 0) {
+                if (buf->empty()) return false;
+                out.swap(*buf);
+                buf->clear();
+                return true;
+            }
+            buf->append(chunk, (size_t) n);
         }
-        return any;
     }
     void write(const char* s, size_t n) override { std::fwrite(s, 1, n, stdout); }
     void flush() override { std::fflush(stdout); }

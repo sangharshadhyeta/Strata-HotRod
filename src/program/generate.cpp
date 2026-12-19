@@ -1,5 +1,6 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/io_channel.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -3268,7 +3269,7 @@ static double la_cpu_expert_us(const strata::core::ExpertDispatch& d) {
     return jobs > 0.0 ? 1000.0 * ms / jobs : 0.0;
 }
 
-int main(int argc, char** argv) {
+int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -3277,15 +3278,15 @@ int main(int argc, char** argv) {
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("strata %s\n", STRATA_VERSION);
+            io.printf("strata %s\n", STRATA_VERSION);
             return 0;
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
 #if defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
+            io.printf("qwen4exp qwen35moe\n");
 #else
-            std::printf("qwen4exp\n");
+            io.printf("qwen4exp\n");
 #endif
             return 0;
         }
@@ -8821,8 +8822,8 @@ int main(int argc, char** argv) {
             strata::core::lowrank_set_model(*model_fp);
             // the identity as an INFO key (serve/lowrank_maint.py passes it to tools/lowrank_fit.py as --model-fp).  The 0x prefix keeps the
             // server's INFO reader from taking an all-digit value for a number.
-            std::printf("INFO model_identity=0x%016llx\n", (unsigned long long) *model_fp);
-            std::fflush(stdout);
+            io.printf("INFO model_identity=0x%016llx\n", (unsigned long long) *model_fp);
+            io.flush();
         } else
             std::fprintf(stderr, "strata: STRATA_LOWRANK=1: the model identity is unknown: an LRC2 copy file is refused\n");
     }
@@ -9245,15 +9246,15 @@ int main(int argc, char** argv) {
             t_post += post;
         }
         const double tot = t_mix + t_ffn + t_post;
-        std::printf("\nper-stage GPU time on the CAPTURED graph, one token over %lld layers\n",
+        io.printf("\nper-stage GPU time on the CAPTURED graph, one token over %lld layers\n",
                     (long long) g.n_layers);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "mixer (gr_read+attn+gr_write)",
+        io.printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "mixer (gr_read+attn+gr_write)",
                     t_mix / reps, t_mix / reps / (double) g.n_layers, 100.0 * t_mix / tot);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "ffn front + router",
+        io.printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "ffn front + router",
                     t_ffn / reps, t_ffn / reps / (double) g.n_layers, 100.0 * t_ffn / tot);
-        std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "post (moe_finish+gr_write)",
+        io.printf("  %-22s %9.3f ms/token  %8.3f ms/layer  %6.1f%%\n", "post (moe_finish+gr_write)",
                     t_post / reps, t_post / reps / (double) g.n_layers, 100.0 * t_post / tot);
-        std::printf("  %-22s %9.3f ms/token\n", "sum of the three", tot / reps);
+        io.printf("  %-22s %9.3f ms/token\n", "sum of the three", tot / reps);
 
         // ---- AND THE MIXER BY LAYER KIND, because 36 of the 48 are GDN and 12 are QSA and a total cannot
         // separate them.  Round 309's uncaptured table put GDN at 10.88 ms for 36 layers against QSA's 4.56 for
@@ -9281,13 +9282,13 @@ int main(int argc, char** argv) {
                 else { gdn += v; ++ng; }
                 if (v > worst) { worst = v; worst_l = l; }
             }
-            std::printf("\n  the mixer by layer kind, averaged over %d runs\n", reps);
-            std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "GDN layers",
+            io.printf("\n  the mixer by layer kind, averaged over %d runs\n", reps);
+            io.printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "GDN layers",
                         gdn, ng ? gdn / (double) ng : 0.0, (long long) ng);
-            std::printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "QSA layers",
+            io.printf("  %-22s %9.3f ms/token  %8.3f ms/layer  (%lld layers)\n", "QSA layers",
                         qsa, nq ? qsa / (double) nq : 0.0, (long long) nq);
-            std::printf("  %-22s layer %lld at %.3f ms\n", "worst mixer layer", (long long) worst_l, worst);
-            std::printf("  %-22s %9.3f ms/token (must equal the mixer above)\n", "GDN + QSA", gdn + qsa);
+            io.printf("  %-22s layer %lld at %.3f ms\n", "worst mixer layer", (long long) worst_l, worst);
+            io.printf("  %-22s %9.3f ms/token (must equal the mixer above)\n", "GDN + QSA", gdn + qsa);
         }
 
         // ================================ R0.11: THE FIVE STAGES SEPARATELY ================================
@@ -9309,23 +9310,23 @@ int main(int argc, char** argv) {
                                         "3 gr_read (ffn)", "4 moe_route (router)"};
             const char* kind[5] = {"GR", "ATTN", "GR", "GR", "ROUTER"};
             double tot5 = 0, gr_ms = 0;
-            std::printf("\n  the five stages separately, by differencing prefixes\n");
-            std::printf("  %-24s %-8s %10s %10s %8s\n", "stage", "kind", "ms/token", "ms/layer", "share");
+            io.printf("\n  the five stages separately, by differencing prefixes\n");
+            io.printf("  %-24s %-8s %10s %10s %8s\n", "stage", "kind", "ms/token", "ms/layer", "share");
             for (int k = 0; k < 5; ++k) {
                 const double v = acc5[(size_t) k] / reps;
                 tot5 += v;
                 if (k != 1 && k != 4) gr_ms += v;
-                std::printf("  %-24s %-8s %10.3f %10.4f %7.1f%%\n", sn[k], kind[k], v,
+                io.printf("  %-24s %-8s %10.3f %10.4f %7.1f%%\n", sn[k], kind[k], v,
                             v / (double) g.n_layers, 0.0);
             }
             for (int k = 0; k < 5; ++k) {
                 const double v = acc5[(size_t) k] / reps;
                 (void) v;
             }
-            std::printf("  %-24s %-8s %10.3f\n", "sum of the five", "", tot5);
-            std::printf("  %-24s %-8s %10.3f   <- R3.3's target is <= 3 ms for all four passes\n",
+            io.printf("  %-24s %-8s %10.3f\n", "sum of the five", "", tot5);
+            io.printf("  %-24s %-8s %10.3f   <- R3.3's target is <= 3 ms for all four passes\n",
                         "GR passes (0,2,3)", "GR", gr_ms);
-            std::printf("\n  the three-graph total above was %.3f ms/token; the five must account for it.\n",
+            io.printf("\n  the three-graph total above was %.3f ms/token; the five must account for it.\n",
                         tot / reps);
 
             // ================================ R3.5c: THE SAME TABLE, A DIFFERENT WAY ================================
@@ -9348,21 +9349,21 @@ int main(int argc, char** argv) {
                     }
                     sweep[k] = acc / reps;
                 }
-                std::printf("\n  the same five stages, by SWEEPING each prefix back to back (no graph switching)\n");
-                std::printf("  %-24s %10s %10s %12s\n", "stage", "prefix sweep", "difference", "bias");
+                io.printf("\n  the same five stages, by SWEEPING each prefix back to back (no graph switching)\n");
+                io.printf("  %-24s %10s %10s %12s\n", "stage", "prefix sweep", "difference", "bias");
                 static const char* sn2[5] = {"0 gr_read (attn)", "1 attention", "2 gr_write (attn)",
                                              "3 gr_read (ffn)", "4 moe_route (router)"};
                 for (int k = 0; k < 5; ++k) {
                     const double sw = sweep[k + 1] - sweep[k];
                     const double df = acc5[(size_t) k] / reps;
-                    std::printf("  %-24s %10.3f %10.3f %11.1f%%\n", sn2[k], sw, df,
+                    io.printf("  %-24s %10.3f %10.3f %11.1f%%\n", sn2[k], sw, df,
                                 sw != 0.0 ? 100.0 * (df / sw - 1.0) : 0.0);
                 }
-                std::printf("  %-24s %10.3f   (full pre, 48 layers)\n", "prefix 5 total", sweep[5]);
+                io.printf("  %-24s %10.3f   (full pre, 48 layers)\n", "prefix 5 total", sweep[5]);
             }
         }
-        std::printf("\n  compare `--gpu-only-full`, which replays the same work as TWO graphs per layer.  The\n");
-        std::printf("  three sum slightly above it because each launch carries the driver's gap.\n");
+        io.printf("\n  compare `--gpu-only-full`, which replays the same work as TWO graphs per layer.  The\n");
+        io.printf("  three sum slightly above it because each launch carries the driver's gap.\n");
         strata::core::session_graphs_free(gr);
         strata::core::doorbell_free(db);
         cudaFree(d_next);
@@ -9393,9 +9394,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / (double) reps;
-        std::printf("pre graphs only   %8.2f ms per token over %lld layers  ->  %.2f tok/s of GPU work\n", ms,
+        io.printf("pre graphs only   %8.2f ms per token over %lld layers  ->  %.2f tok/s of GPU work\n", ms,
                     (long long) g.n_layers, ms > 0 ? 1000.0 / ms : 0.0);
-        std::printf("                  %8.3f ms per layer\n", ms / (double) g.n_layers);
+        io.printf("                  %8.3f ms per layer\n", ms / (double) g.n_layers);
         return 0;
     }
 
@@ -9443,11 +9444,11 @@ int main(int argc, char** argv) {
         ms_layers /= (double) reps;
         ms_head /= (double) reps;
         const double ms = ms_layers + ms_head;
-        std::printf("GPU floor pre+post+head %7.2f ms per token  ->  %.2f tok/s of GPU work\n", ms,
+        io.printf("GPU floor pre+post+head %7.2f ms per token  ->  %.2f tok/s of GPU work\n", ms,
                     ms > 0 ? 1000.0 / ms : 0.0);
-        std::printf("                  %8.3f ms layers (%lld x pre+post)\n", ms_layers, (long long) g.n_layers);
-        std::printf("                  %8.3f ms per layer\n", ms_layers / (double) g.n_layers);
-        std::printf("                  %8.3f ms LM head\n", ms_head);
+        io.printf("                  %8.3f ms layers (%lld x pre+post)\n", ms_layers, (long long) g.n_layers);
+        io.printf("                  %8.3f ms per layer\n", ms_layers / (double) g.n_layers);
+        io.printf("                  %8.3f ms LM head\n", ms_head);
         return 0;
     }
 
@@ -12188,11 +12189,11 @@ int main(int argc, char** argv) {
             const int64_t done = p0 + T;
             pp_reached = done;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
+            io.printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                         ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
             strata::core::progress_beat();
-            std::fflush(stdout);
+            io.flush();
             // a layer-major run reports its chunks after every layer read every chunk: the session holds the whole run's state
             // then, so a checkpoint here would label it with this chunk's tokens (a later prompt sharing only that prefix would
             // continue from state that already read the rest - wrong tokens).  None then; the run's own cuts still get theirs.
@@ -14078,37 +14079,13 @@ int main(int argc, char** argv) {
         std::condition_variable& in_cv = in_shared->cv;
         std::deque<std::string>& in_lines = in_shared->lines;
         bool& in_eof = in_shared->eof;
-        std::thread([st = in_shared] {
+        std::thread([st = in_shared, &io] {
             strata::aux_cpus::pin_current_thread();
             // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
             // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
             // std::exit) would hang in exit() on Linux, and the server would wait for it forever
-            std::string l, buf;
-            char chunk[4096];
-            auto getline_fd = [&](std::string& out) -> bool {
-                for (;;) {
-                    const size_t nlpos = buf.find('\n');
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        return true;
-                    }
-#if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
-#else
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
-                    if (n < 0 && errno == EINTR) continue;
-#endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
-                }
-            };
-            while (getline_fd(l)) {
+            std::string l;
+            while (io.read_line(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
@@ -14306,7 +14283,7 @@ int main(int argc, char** argv) {
                     slots_all += remote_experts[(size_t) r].resident();
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
-            std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
+            io.printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f pcie_auto=%d "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
@@ -14396,8 +14373,8 @@ int main(int argc, char** argv) {
                     }
                 }).detach();
         }
-        std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
-        std::fflush(stdout);
+        io.printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
+        io.flush();
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -14626,7 +14603,7 @@ int main(int argc, char** argv) {
                          (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
                          (long long) (free_b >> 20), (long long) o.prefill_chunk,
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
-            std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
+            io.printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
                         "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld\n", reserve,
                         (long long) xcache.slots(), (long long) xcache.full_slots(),
                         (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
@@ -14998,7 +14975,7 @@ int main(int argc, char** argv) {
             if (ajob && !in_prompt_read) {
                 const Clock::time_point ta = Clock::now();
                 if (!adapt_tick(false)) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    io.printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 bt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
@@ -15019,7 +14996,7 @@ int main(int argc, char** argv) {
             const Clock::time_point w0 = Clock::now();
             ver.route_budget_window(false);   // STRATA_ROUTE_BUDGET_DYN: the batch windows are not the decode loop (static budget, else b_lo)
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                io.printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
@@ -15046,7 +15023,7 @@ int main(int argc, char** argv) {
                           sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
-                std::printf("ERR %s\n", err.c_str());
+                io.printf("ERR %s\n", err.c_str());
                 return false;
             }
             const Clock::time_point w2 = Clock::now();
@@ -15098,7 +15075,7 @@ int main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    io.printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -15109,14 +15086,14 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
-                    std::printf("BT %d %d\n", b, (int) y);
+                    io.printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                        io.printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         if (eos) len_ewma = len_ewma > 0 ? 0.8 * len_ewma + 0.2 * (double) sl.produced : (double) sl.produced;
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
@@ -15137,19 +15114,19 @@ int main(int argc, char** argv) {
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                         !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                     sl.draft.data(), err)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                        io.printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
                     sl.draft_ready = true;
                 }
             }
-            std::fflush(stdout);
+            io.flush();
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
                 if (!adapt_run.ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    io.printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 ++bt_adapt_rounds;
@@ -15262,7 +15239,7 @@ int main(int argc, char** argv) {
                 if (gi < 0) continue;
                 strata::core::Verifier& vk = stage_verifier(k);
                 const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r < 0) { io.printf("ERR %s\n", err.c_str()); return false; }
                 if (r == 0) continue;
                 stage_group[(size_t) k] = -1;
                 PGroup& G = pg[(size_t) gi];
@@ -15277,7 +15254,7 @@ int main(int argc, char** argv) {
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                        io.printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -15286,7 +15263,7 @@ int main(int argc, char** argv) {
                     }
                     const int32_t y = outb[t];
                     if (slot_draft_keep) slot_draft_log(gi * GS + t, vk.final_R_all(), t, sl.p, y);
-                    std::printf("BT %d %d\n", gi * GS + t, (int) y);
+                    io.printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
@@ -15296,7 +15273,7 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
+                        io.printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
                         if (eos) len_ewma = len_ewma > 0 ? 0.8 * len_ewma + 0.2 * (double) sl.produced : (double) sl.produced;
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
@@ -15308,7 +15285,7 @@ int main(int argc, char** argv) {
                         sl.p += 1;
                     }
                 }
-                std::fflush(stdout);
+                io.flush();
                 if (rows_wait != nullptr) {
                     std::fprintf(stderr, "strata trace: first rows %.1f ms after %s\n",
                                  std::chrono::duration<double, std::milli>(Clock::now() - rows_wait_t).count(), rows_wait);
@@ -15349,7 +15326,7 @@ int main(int argc, char** argv) {
                     // (with the doorbells on their own thread, a failure it set for a window that left this stage is
                     // not cleared unseen)
                     if (conc_serving && drive.d.failed) {
-                        std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
+                        io.printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
                         return false;
                     }
                     drive.d.failed = false;
@@ -15358,7 +15335,7 @@ int main(int argc, char** argv) {
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
                 if (!stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return false;
                 }
                 stage_group[(size_t) k] = pick;
@@ -15370,7 +15347,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
+            if (drive.d.failed) { io.printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
                 const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
                 std::fprintf(stderr, "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = "
@@ -15618,14 +15595,14 @@ int main(int argc, char** argv) {
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
+                if (!verr.empty()) io.printf("ERR %s\n", verr.c_str());
+                io.flush();
                 continue;
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
-                std::printf("ERR an adaptive refill failed\n");
+                io.printf("ERR an adaptive refill failed\n");
                 return 1;
             }
             admit_slot = -1;
@@ -15636,8 +15613,8 @@ int main(int argc, char** argv) {
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
                 if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
-                    std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
-                    std::fflush(stdout);
+                    io.printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+                    io.flush();
                     continue;
                 }
                 admit_slot = (int) b;
@@ -15671,10 +15648,10 @@ int main(int argc, char** argv) {
             }
             if (line.rfind("PLEPATCH ", 0) == 0) {   // a measurement driver: the patch's content replaced from a file, between requests
                 std::string perr;
-                if (!ple_patch) std::printf("ERR PLEPATCH needs the engine to be started with --ple-patch\n");
-                else if (ple_patch->load(line.substr(9), perr)) std::printf("OK %s\n", ple_patch->digest().c_str());
-                else std::printf("ERR %s\n", perr.c_str());
-                std::fflush(stdout);
+                if (!ple_patch) io.printf("ERR PLEPATCH needs the engine to be started with --ple-patch\n");
+                else if (ple_patch->load(line.substr(9), perr)) io.printf("OK %s\n", ple_patch->digest().c_str());
+                else io.printf("ERR %s\n", perr.c_str());
+                io.flush();
                 continue;
             }
             if (sfx_base && line == "QUIT") sfx_absorb_last();   // normally a no-op: the last request was written when it ended
@@ -15910,24 +15887,24 @@ int main(int argc, char** argv) {
                                  why.c_str());
                     std::string one = why;   // one protocol line
                     for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
-                    std::printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
-                    std::fflush(stdout);
+                    io.printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
+                    io.flush();
                     err.clear();
                 };
                 auto moving = [&](uint64_t done, uint64_t total) {
                     strata::core::progress_at(save ? "writing a session file, MiB" : "reading a session file, MiB",
                                               (int64_t) (done >> 20));
                     strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
-                    std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
-                    std::fflush(stdout);
+                    io.printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                    io.flush();
                 };
                 // a step that blocks in one call: its explicit allowance, on both sides, announced before it starts
                 auto blocking = [&](const char* phase, uint64_t bytes) {
                     const int64_t s = strata::core::session_phase_limit_s(bytes);
                     strata::core::progress_at(phase);
                     strata::core::progress_allow(s);
-                    std::printf("SWAIT %s %lld\n", phase, (long long) s);
-                    std::fflush(stdout);
+                    io.printf("SWAIT %s %lld\n", phase, (long long) s);
+                    io.flush();
                 };
                 strata::core::progress_at(save ? "saving a session" : "restoring a session");
                 if (path.empty()) { refuse("missing path"); continue; }
@@ -15936,7 +15913,7 @@ int main(int argc, char** argv) {
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 strata::core::SessionFileIdentity id;
@@ -16074,7 +16051,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
-                    std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    io.printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
@@ -16157,9 +16134,9 @@ int main(int argc, char** argv) {
                         // decode from a partial state; the server starts the engine again
                         std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
                                      err.c_str());
-                        std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
+                        io.printf("FATAL restoring the session file failed after the device state was changed: %s\n",
                                     err.c_str());
-                        std::fflush(stdout);
+                        io.flush();
                         return 1;
                     }
                     live = std::move(image.live.ids);
@@ -16191,14 +16168,14 @@ int main(int argc, char** argv) {
                         }
                     }
                     conv_restored = true;
-                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    io.printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
                 }
-                std::fflush(stdout);
+                io.flush();
                 continue;
             }
             const bool geni = line.rfind("GENI ", 0) == 0;
             if (!geni && line.rfind("GEN ", 0) != 0) {
-                std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
+                io.printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
             char* endp = nullptr;
@@ -16332,7 +16309,7 @@ int main(int argc, char** argv) {
             std::string bias_error;
             if (req_bias_present && (o.batch > 0 ||
                 !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error))) {
-                std::printf("ERR logit_bias: %s\n", o.batch > 0 ? "continuous batching is not supported" : bias_error.c_str());
+                io.printf("ERR logit_bias: %s\n", o.batch > 0 ? "continuous batching is not supported" : bias_error.c_str());
                 continue;
             }
             std::string emb_path;
@@ -16344,13 +16321,13 @@ int main(int argc, char** argv) {
             std::vector<int64_t> ids;
             std::string pe;
             if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
-                std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+                io.printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
-            if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
-            if (geni && kImagePad < 0) { std::printf("ERR this model's GGUF names no image token (ple.image_token_id): no pictures\n"); continue; }
+            if (geni && !o.vision) { io.printf("ERR this engine was started without --vision\n"); continue; }
+            if (geni && kImagePad < 0) { io.printf("ERR this model's GGUF names no image token (ple.image_token_id): no pictures\n"); continue; }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -16440,21 +16417,21 @@ int main(int argc, char** argv) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                     upload_mrope();
                     mrope_identity = true;
-                    std::printf("ERR %s\n", ve.c_str());
-                    std::fflush(stdout);
+                    io.printf("ERR %s\n", ve.c_str());
+                    io.flush();
                     continue;
                 }
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             if (max_new < 0 || max_new > o.max_context - n - 8) {   // (not n + max_new + 8: a huge max_new overflows and passes)
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+                io.printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
-            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+            if (bad) { io.printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -16487,7 +16464,7 @@ int main(int argc, char** argv) {
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
             if (!ver.wait_commit(err)) {
-                std::printf("ERR %s\n", err.c_str());
+                io.printf("ERR %s\n", err.c_str());
                 return 1;
             }
             if (o.prefill_head_alias && native_head.loaded()) {
@@ -16495,7 +16472,7 @@ int main(int argc, char** argv) {
                 native_head.unload();
                 sp.reset();
                 if (init_prompt_paths() != 0) {
-                    std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
+                    io.printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
                     return 1;
                 }
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
@@ -16506,14 +16483,14 @@ int main(int argc, char** argv) {
             // a RAM shortfall refuses this request only (the engine and its state stay as they are): the failure is before
             // the prompt path touches the K/V, and the copies pinned so far stay pinned
             if (!kvh_ensure(n + 256, kv_quiesce)) {
-                std::printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
+                io.printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
                 continue;
             }
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
-                    std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
-                    std::fflush(stdout);
+                    io.printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
+                    io.flush();
                     return 1;
                 }
             }
@@ -16673,31 +16650,31 @@ int main(int argc, char** argv) {
                 else if (o.prompt_cache <= 0 || !live_ok || (int64_t) live.size() < n ||
                          !std::equal(cur.begin(), cur.begin() + n, live.begin())) why = "the session does not hold this conversation";
                 if (why != nullptr) {
-                    std::printf("ERR harm pass refused: %s\n", why);
-                    std::fflush(stdout);
+                    io.printf("ERR harm pass refused: %s\n", why);
+                    io.flush();
                     continue;
                 }
                 harm_draft = use_mtp ? &mtp.kv_state() : nullptr;
                 const strata::core::ConversationView harm_view{live, live_imgs, checks, cvec_cached};
                 size_t harm_est = 0;
                 if (!strata::core::conversation_snapshot_bytes(harm_view, ss, g, harm_draft, harm_est, err)) {
-                    std::printf("ERR harm pass refused: %s\n", err.c_str());
-                    std::fflush(stdout);
+                    io.printf("ERR harm pass refused: %s\n", err.c_str());
+                    io.flush();
                     err.clear();
                     continue;
                 }
                 const auto harm_mem = strata::core::sample_host_memory();
                 if (!strata::core::conversation_memory_admit(harm_mem ? std::optional<uint64_t>(harm_mem->available) : std::nullopt,
                                                              harm_est, (uint64_t) o.conversation_cache_min_free_mib << 20)) {
-                    std::printf("ERR harm pass refused: no RAM for its %zu MiB snapshot\n", harm_est >> 20);
-                    std::fflush(stdout);
+                    io.printf("ERR harm pass refused: no RAM for its %zu MiB snapshot\n", harm_est >> 20);
+                    io.flush();
                     continue;
                 }
                 cudaStreamSynchronize(main_stream);
                 harm_image.emplace();
                 if (!strata::core::conversation_snapshot_save(*harm_image, harm_view, ss, g, harm_draft, err)) {
-                    std::printf("ERR harm pass refused: the snapshot failed: %s\n", err.c_str());
-                    std::fflush(stdout);
+                    io.printf("ERR harm pass refused: the snapshot failed: %s\n", err.c_str());
+                    io.flush();
                     harm_image.reset();
                     continue;
                 }
@@ -16790,7 +16767,7 @@ int main(int argc, char** argv) {
                 const bool blocked = conversations.guard_blocked();
                 conversations.unguard();
                 if (!parked_ok) {
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (blocked) {
@@ -16802,13 +16779,13 @@ int main(int argc, char** argv) {
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
                         incoming.emplace(conversations.take(at));
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        io.printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
-                std::printf("ERR %s\n", err.c_str());
+                io.printf("ERR %s\n", err.c_str());
                 return 1;
             }
             if (slot_source >= 0) {
@@ -16871,18 +16848,18 @@ int main(int argc, char** argv) {
             }
             // the host copy (KV streaming) first: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !kvh_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
-                std::printf("ERR the K/V host copy cannot grow to the parked conversation: no RAM is free\n");
+                io.printf("ERR the K/V host copy cannot grow to the parked conversation: no RAM is free\n");
                 return 1;
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
+                io.printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
             // a borrowed prefix is copied from the donor's K/V: the host copy is pinned to its tokens before that copy (a
             // no-op when the donor was live that far: the pins never shrink)
             if (borrow && !kvh_ensure((int64_t) parked.tokens + 256, kv_quiesce)) {
-                std::printf("ERR the K/V host copy cannot grow to the borrowed conversation: no RAM is free\n");
+                io.printf("ERR the K/V host copy cannot grow to the borrowed conversation: no RAM is free\n");
                 return 1;
             }
             if (borrow) {
@@ -16894,7 +16871,7 @@ int main(int argc, char** argv) {
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
-                    std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+                    io.printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
                     return 1;
                 }
@@ -16921,7 +16898,7 @@ int main(int argc, char** argv) {
                     strata::core::ConversationRestore::restored) {
                     // Already prevalidated above: a failure here is fatal, never
                     // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                    io.printf("ERR restoring parked conversation: %s\n", err.c_str());
                     return 1;
                 }
                 for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
@@ -16929,11 +16906,11 @@ int main(int argc, char** argv) {
                     if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
                             use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
-                        std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
+                        io.printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
                                     err.c_str());
                         return 1;
                     }
-                    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
+                    if (cudaDeviceSynchronize() != cudaSuccess) { io.printf("ERR stage sync\n"); return 1; }
                 }
                 if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
@@ -16941,7 +16918,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
                     if (!strata::core::conversation_kv_verify(draft_kv, mtp.kv_state(), g,
                             int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
-                        std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
+                        io.printf("ERR verifying restored draft KV: %s\n", err.c_str());
                         return 1;
                     }
                     std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
@@ -16998,8 +16975,8 @@ int main(int argc, char** argv) {
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
                 if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
-                    std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
-                    std::fflush(stdout);
+                    io.printf("ERR the K/V could not give its VRAM back to the expert cache\n");
+                    io.flush();
                     return 1;
                 }
             }
@@ -17047,7 +17024,7 @@ int main(int argc, char** argv) {
                                }
                                return false;
                            }()) {
-                    std::printf("ERR restoring a conversation checkpoint failed\n");
+                    io.printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
                 }
                 if (lent && lent_slot == admit_slot) {
@@ -17116,9 +17093,9 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
-            std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+            io.printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
-            std::fflush(stdout);
+            io.flush();
             // A SHORT PART OF THE PROMPT - the new message of a chat that continues from a checkpoint, the assistant
             // header - goes through the verify windows, S tokens at a time, as decode reads them.  The batched path
             // costs ~300 ms per run however few tokens it has (it streams every expert the chunk routes to that is
@@ -17245,10 +17222,10 @@ int main(int argc, char** argv) {
                 pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
+                io.printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
-                std::fflush(stdout);
+                io.flush();
                 return true;
             };
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
@@ -17323,14 +17300,14 @@ int main(int argc, char** argv) {
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!ver.wait_commit(e)) return false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
+                io.printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 if (!batch_on() && ms >= 200.0 && b - pp_from >= 2048) {   // long reads only: a short prompt is dominated by loading experts (~2.7 s whatever its length), not a speed
                     const double rate = (double) (b - pp_from) / ms;
                     pf_tok_per_ms = pf_tok_per_ms > 0 ? 0.7 * pf_tok_per_ms + 0.3 * rate : rate;
                 }
                 strata::core::progress_beat();
-                std::fflush(stdout);
+                io.flush();
                 return true;
             };
             // the batched path's slots are lent just before its first run and given back (refilled) before a window
@@ -17712,11 +17689,11 @@ int main(int argc, char** argv) {
                     // as the chunk reports, so the server's prompt progress moves with the GPU
                     strata::prefill::Prefill::set_on_layer_pass([&](int64_t done, int64_t layer) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                        std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
+                        io.printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                                     ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
                         strata::core::progress_at("reading the prompt (layer-major), done up to token", done);
                         strata::core::progress_beat();
-                        std::fflush(stdout);
+                        io.flush();
                         // THE PREFILL SWAP: this layer's pass over every chunk is done and the read does not come back to it.  The prompt tail's counts of the layer (final now) seed its usage, as the end-of-read
                         // seeding does for all layers, and the swap rounds run as they do in decode (adapt, apply_pending) over the layers passed so far.
                         if (prefill_swap_rounds > 0 && !(o.batch > 0 && batch_on()) && stages.empty() && !multi_gpu && !peer.valid() && !remote_opt && !o.adapt_async &&
@@ -18250,7 +18227,7 @@ int main(int argc, char** argv) {
             };
             apply_pending(true);
             if (!adapt_tick(true)) {   // --adapt-async: the round in flight lands before the prompt lends any slot
-                std::printf("ERR an adaptive refill failed\n");
+                io.printf("ERR an adaptive refill failed\n");
                 return 1;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
@@ -18268,7 +18245,7 @@ int main(int argc, char** argv) {
             req_sp.penalty_present = req_penalty_present;
             req_sp.counter = 0;
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
-                std::printf("ERR %s\n", err.c_str());
+                io.printf("ERR %s\n", err.c_str());
                 return 1;
             }
             ver.set_sampling(req_sp);
@@ -18519,14 +18496,14 @@ int main(int argc, char** argv) {
                         std::string de;
                         if (!mtp.idle(de) || !strata::core::conversation_kv_restore(main_draft_img, mtp.kv_state(), draft_geometry, resume, false, de) ||
                             cudaDeviceSynchronize() != cudaSuccess) {
-                            std::printf("ERR co-prefill: the main drafter's K/V did not come back: %s\n", de.c_str());
+                            io.printf("ERR co-prefill: the main drafter's K/V did not come back: %s\n", de.c_str());
                             return 1;
                         }
                         mtp.set_prompt_len(n);
                     }
                     std::string re;
                     if (!refill(re)) {   // the loan always goes back
-                        std::printf("ERR refilling a lent slot failed: %s\n", re.c_str());
+                        io.printf("ERR refilling a lent slot failed: %s\n", re.c_str());
                         return 1;
                     }
                     if (read_ok) {
@@ -18576,7 +18553,7 @@ int main(int argc, char** argv) {
                     const double cap_ms = (double) o.batch_defer_pct / 100.0 * read_ms;
                     const auto td = Clock::now();
                     while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < cap_ms) {
-                        if (!batch_step()) { std::printf("ERR a batch window failed\n"); std::fflush(stdout); return 1; }
+                        if (!batch_step()) { io.printf("ERR a batch window failed\n"); io.flush(); return 1; }
                     }
                     std::fprintf(stderr, "strata batch: the slots ran %.1f s before the read%s\n", std::chrono::duration<double, std::milli>(Clock::now() - td).count() / 1000.0,
                                  batch_on() ? " (the cap: the read goes now, the slots wait)" : " (they are done)");
@@ -18590,7 +18567,7 @@ int main(int argc, char** argv) {
                 const bool win = windows_ok(at, to);
                 if (win && to == cuts.back()) tail_refill_plan();   // the windows read the prompt's last tokens: the tail's loan is planned
                 if (win && !refill(err)) {
-                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    io.printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -18598,7 +18575,7 @@ int main(int argc, char** argv) {
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {
-                    std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    io.printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
@@ -18614,8 +18591,8 @@ int main(int argc, char** argv) {
                     harm_cut = true;
                     if (strata::core::conversation_snapshot_restore(*harm_image, ss, g, harm_draft, err) !=
                         strata::core::ConversationRestore::restored) {
-                        std::printf("ERR harm pass: restoring the snapshot failed: %s\n", err.c_str());
-                        std::fflush(stdout);
+                        io.printf("ERR harm pass: restoring the snapshot failed: %s\n", err.c_str());
+                        io.flush();
                         return 1;
                     }
                     cudaStreamSynchronize(main_stream);
@@ -18652,18 +18629,18 @@ int main(int argc, char** argv) {
                 }
                 if (sp_ok && merge_at >= 0) {   // the server's progress reaches the prompt's end, as after its last window
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                    std::printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
+                    io.printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
                                 ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
-                    std::fflush(stdout);
+                    io.flush();
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
+                        io.printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                         if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
+                            io.flush();
                             std::fflush(stderr);
                             std::_Exit(1);
                         }
@@ -18674,8 +18651,8 @@ int main(int argc, char** argv) {
                     // than going on to serve on it as a plain cancel
                     if (!err.empty()) std::fprintf(stderr, "strata serve: the prompt read failed with a STOP pending: %s\n", err.c_str());
                     if (cudaPeekAtLastError() != cudaSuccess) {
-                        std::printf("ERR %s\n", err.empty() ? "a CUDA fault while reading the prompt" : err.c_str());
-                        std::fflush(stdout);
+                        io.printf("ERR %s\n", err.empty() ? "a CUDA fault while reading the prompt" : err.c_str());
+                        io.flush();
                         std::fflush(stderr);
                         std::_Exit(1);
                     }
@@ -18685,7 +18662,7 @@ int main(int argc, char** argv) {
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
-                    std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                    io.printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
@@ -18721,7 +18698,7 @@ int main(int argc, char** argv) {
             const bool tail_guard_skip = tail_guard_env() && cancelled && !tail_planned;
             if (!tail_guard_skip) tail_refill_plan();   // (the last read's tail when it was not planned at the windows above)
             if (!refill(err)) {
-                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                io.printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
             // STRATA_PROMPT_TAIL: the decode's adaptive usage starts from this prompt's last chunk's routing.  Per expert, the
@@ -18799,7 +18776,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: conversation preload: the asynchronous tier (--adapt-async 1) is on; no swap round before decode\n");
                         } else {
                             for (int64_t r = 0; r < preload_rounds && pending.empty(); ++r) {
-                                if (!adapt()) { std::printf("ERR the conversation preload's swap round failed\n"); return 1; }
+                                if (!adapt()) { io.printf("ERR the conversation preload's swap round failed\n"); return 1; }
                                 const size_t before = pending.size();
                                 apply_pending(true);   // the copies land and the tables follow
                                 pre_swaps += (int64_t) before;
@@ -18843,13 +18820,13 @@ int main(int argc, char** argv) {
                 sp.reset();
                 const auto head_t0 = Clock::now();
                 if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err)) {
-                    std::printf("ERR restoring the native output head failed: %s\n", err.c_str());
+                    io.printf("ERR restoring the native output head failed: %s\n", err.c_str());
                     return 1;
                 }
                 // the verify windows' captured graphs read the head at the address of their capture
                 if (prefill_head_alias_at == nullptr) prefill_head_alias_at = native_head.weights();
                 if (native_head.weights() != prefill_head_alias_at) {
-                    std::printf("ERR --prefill-head-alias: the output head was reloaded at another address, so the "
+                    io.printf("ERR --prefill-head-alias: the output head was reloaded at another address, so the "
                                 "captured verify graphs would read freed memory\n");
                     return 1;
                 }
@@ -18861,8 +18838,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-            std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
-            std::fflush(stdout);
+            io.printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
+            io.flush();
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
             // tokens from merge_at on, the last one's output its first token)
             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
@@ -18977,7 +18954,7 @@ int main(int argc, char** argv) {
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < max_new) {
                 pl_ran = true;
                 if (!pl_prepare(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 struct PW {
@@ -19054,8 +19031,8 @@ int main(int argc, char** argv) {
                         ajob->wait();
                         a_pl_idle = nullptr;
                     }
-                    std::printf("ERR %s\n", m.c_str());
-                    std::fflush(stdout);
+                    io.printf("ERR %s\n", m.c_str());
+                    io.flush();
                     return 1;
                 };
                 // STRATA_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
@@ -19473,13 +19450,13 @@ int main(int argc, char** argv) {
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
-                        std::printf("T %d\n", (int) outp[(size_t) i]);
+                        io.printf("T %d\n", (int) outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
-                    std::fflush(stdout);
+                    io.flush();
                     const bool stopping = stop_req.load();   // once: a STOP between two loads ended the request as "length"
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
@@ -19587,7 +19564,7 @@ int main(int argc, char** argv) {
                 // the odd windows' counters and GPU profiles into the verifiers that report them
                 for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 1));
                 if (!pl_adapt_ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    io.printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 while (mtp.chain_live() && mtp.chain_poll(err) == 0) {}
@@ -19854,7 +19831,7 @@ int main(int argc, char** argv) {
                     for (const RamSwap& x : swaps) src.replace_resident(x.layer, x.in, x.out);
                 }
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
-                    std::printf("ERR an adaptive refill failed\n");
+                    io.printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 dt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
@@ -19881,7 +19858,7 @@ int main(int argc, char** argv) {
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
-                    std::printf("ERR the K/V cannot grow: no VRAM is left\n");
+                    io.printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
                 tr("window", p, T);
@@ -19950,7 +19927,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    io.printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
                 ver.subfit_probe_collect();   // STRATA_SUBFIT_LOG: a probe window's sample, between windows (no-op otherwise)
@@ -20095,7 +20072,7 @@ int main(int argc, char** argv) {
                 ver.route_budget_after(a + 1);   // STRATA_ROUTE_BUDGET_DYN: the next decode window's budget from the kept rows' gaps
                 if (!ver.commit(a + 1, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (!merged) strata::core::Verifier::route_req_commit(a + 1);   // STRATA_FRAGILE_BRAKE: the request's committed tokens (flips per token)
@@ -20105,7 +20082,7 @@ int main(int argc, char** argv) {
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
-                        std::printf("ERR an adaptive refill failed\n");
+                        io.printf("ERR an adaptive refill failed\n");
                         return 1;
                     }
                     finish = "nonfinite";
@@ -20114,7 +20091,7 @@ int main(int argc, char** argv) {
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
@@ -20130,21 +20107,21 @@ int main(int argc, char** argv) {
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {   // (merged: row T-1 only)
                     if (rb_on) rb_emitted.push_back(outv[(size_t) i]);   // STRATA_ROLLBACK: held, released below
-                    else std::printf("T %d\n", (int) outv[(size_t) i]);
+                    else io.printf("T %d\n", (int) outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (rb_on)   // the Monitor's view: this token exists but may be held back (produced, held)
-                        std::printf("RB T %lld %lld\n", (long long) produced_n, (long long) (produced_n - rb_released));
+                        io.printf("RB T %lld %lld\n", (long long) produced_n, (long long) (produced_n - rb_released));
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 // STRATA_ROLLBACK: the held tokens that are kRbHold positions behind the newest committed one go out (token i when i + kRbHold < produced)
                 while (rb_on && rb_released + kRbHold + 1 <= produced_n) {
-                    std::printf("T %d\n", (int) rb_emitted[(size_t) rb_released]);
+                    io.printf("T %d\n", (int) rb_emitted[(size_t) rb_released]);
                     ++rb_released;
                 }
-                std::fflush(stdout);
+                io.flush();
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -20202,11 +20179,11 @@ int main(int argc, char** argv) {
                     dt_adapt_join += std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                 }
                 if (!adapt_ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    io.printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 if (!drafted) {
-                    std::printf("ERR %s\n", err.c_str());
+                    io.printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (tuner_on && tuner_ok && !eos) {   // every thread of this window is joined: the settings may change now
@@ -20233,12 +20210,12 @@ int main(int argc, char** argv) {
                     } else {
                         const int64_t from = produced_n, to = pick->gen;
                         if (!rb_restore(*pick)) {
-                            std::printf("ERR rollback: the restore point could not be put back\n");
+                            io.printf("ERR rollback: the restore point could not be put back\n");
                             return 1;
                         }
                         ++rb_rewinds;
                         rb_regen += from - to;
-                        std::printf("RB R %lld %lld %lld\n", (long long) (from - to), (long long) to, (long long) rb_rewinds);
+                        io.printf("RB R %lld %lld %lld\n", (long long) (from - to), (long long) to, (long long) rb_rewinds);
                         std::fprintf(stderr, "strata serve: rollback: rewound %lld tokens to position %lld (flips at %lld..%lld), budget %.3f -> %.3f\n",
                                      (long long) (from - to), (long long) to, (long long) rb_first, (long long) rb_last, (double) rb_old, (double) rb_new);
                         continue;
@@ -20251,12 +20228,12 @@ int main(int argc, char** argv) {
                     const int64_t from = produced_n;
                     strata::core::Verifier::route_low_open_redo();
                     if (!rb_restore(rb_origin)) {
-                        std::printf("ERR rollback: the request's start point could not be put back\n");
+                        io.printf("ERR rollback: the request's start point could not be put back\n");
                         return 1;
                     }
                     ++rb_rewinds;
                     rb_regen += from;
-                    std::printf("RB R %lld 0 %lld\n", (long long) from, (long long) rb_rewinds);
+                    io.printf("RB R %lld 0 %lld\n", (long long) from, (long long) rb_rewinds);
                     std::fprintf(stderr, "strata serve: rollback: the request ended after %lld tokens with ranks < lo open: redone from its first "
                                          "decode position with ranks < lo at the learned budget\n", (long long) from);
                     continue;
@@ -20284,10 +20261,10 @@ int main(int argc, char** argv) {
             // STRATA_ROLLBACK: the request's end - every held token goes out (no more rewinds after this)
             if (rb_on) {
                 while (rb_released < produced_n) {
-                    std::printf("T %d\n", (int) rb_emitted[(size_t) rb_released]);
+                    io.printf("T %d\n", (int) rb_emitted[(size_t) rb_released]);
                     ++rb_released;
                 }
-                std::fflush(stdout);
+                io.flush();
                 std::fprintf(stderr, "strata serve: rollback: %lld rewinds, %lld tokens regenerated, hold-back %lld\n",
                              (long long) rb_rewinds, (long long) rb_regen, (long long) kRbHold);
             }
@@ -20295,7 +20272,7 @@ int main(int argc, char** argv) {
             tuner_save(false);   // what the online tuner holds now (only written when it changed)
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!ver.wait_commit(err)) {
-                std::printf("ERR %s\n", err.c_str());
+                io.printf("ERR %s\n", err.c_str());
                 return 1;
             }
             if (dec_timing && dec_windows > 0) {
@@ -20359,7 +20336,7 @@ int main(int argc, char** argv) {
                 // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
                 // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
                 if (cudaDeviceSynchronize() != cudaSuccess) {
-                    std::printf("ERR synchronizing state fingerprint\n");
+                    io.printf("ERR synchronizing state fingerprint\n");
                     return 1;
                 }
                 const int64_t L = (int64_t) live.size();
@@ -20452,7 +20429,7 @@ int main(int argc, char** argv) {
                         if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
                 }
                 if (!hash_ok) {
-                    std::printf("ERR reading state fingerprint\n");
+                    io.printf("ERR reading state fingerprint\n");
                     return 1;
                 }
                 std::fprintf(stderr, "strata serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
@@ -20483,8 +20460,8 @@ int main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
-            if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+            if (yielded_at >= 0) io.printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            io.printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
@@ -20493,7 +20470,7 @@ int main(int argc, char** argv) {
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
-            std::fflush(stdout);
+            io.flush();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -20593,13 +20570,13 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                io.printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
                 }
                 adm_drain_ms = 0.0;
-                std::fflush(stdout);
+                io.flush();
                 admit_slot = -1;
             }
             if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
@@ -21204,7 +21181,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
-        std::fflush(stdout);
+        io.flush();
         std::fflush(stderr);
         std::_Exit(0);
 #endif
@@ -22283,74 +22260,74 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (hashes != nullptr) std::fclose(hashes);
-        std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
+        io.printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && df2.rounds > 0)
-            std::printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
+            io.printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
                         (long long) df2.rounds, (double) df2.vram_bytes() / 1048576.0);
 #endif
         if (!follow.empty())
-            std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
+            io.printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
         if (o.spec_min_p > 0.0) {
-            std::printf("%-24s", "window sizes");
-            for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
-            std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
+            io.printf("%-24s", "window sizes");
+            for (size_t i = 1; i < window_hist.size(); ++i) io.printf(" T%zu:%lld", i, (long long) window_hist[i]);
+            io.printf("  (min draft probability %.2f)\n", o.spec_min_p);
         }
         if (o.suffix_draft > 0)
-            std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
+            io.printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
                         (long long) sfx_ok, (long long) sfx_drafts);
         if (o.lookup_chain > 0)
-            std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
+            io.printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
-        std::printf("%-24s", "accepted per round");
-        for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
-        std::printf("\n");
+        io.printf("%-24s", "accepted per round");
+        for (size_t i = 0; i < accepted_hist.size(); ++i) io.printf(" %zu:%lld", i, (long long) accepted_hist[i]);
+        io.printf("\n");
         if (rounds > 0)
-            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; CPU experts %.2f "
+            io.printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; CPU experts %.2f "
                         "distinct / %.2f routed per layer\n",
                         "verify window", ver.ms_wait / rounds, ver.ms_pool / rounds, ver.ms_host / rounds,
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
         if (rounds > 0)
-            std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
+            io.printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,
                         pool.ms_multi_q / rounds, pool.ms_multi_down / rounds,
                         (double) pool.multi_bytes / 1e6 / std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down),
                         (drive.cpu_ms - pool_ms0) / rounds);
         if (rounds > 0)
-            std::printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
+            io.printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
                         drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
                         drive.d.ms_run / rounds);
         if (rounds > 0 && !drive.d.usage.empty())
-            std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
+            io.printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
         if (vclaim_src != nullptr && rounds > 0 && !drive.d.usage.empty()) {   // STRATA_LOOKAHEAD_PROMOTE_VRAM: the claims' swaps and what kept the rest out (see the serve line)
             using VC = strata::core::FileExpertSource::VramClaim;
             const int64_t outbid = std::max<int64_t>(0, life_la_offered - life_la_swaps);
             life_la_hits = vclaim_src->la_vram_hits();
             life_la_unused = vclaim_src->la_vram_unused();
-            std::printf("%-24s promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld), skipped: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld; "
+            io.printf("%-24s promoted to VRAM: %lld (hits %lld, evicted unused %lld, re-promoted %lld), skipped: not in RAM %lld, did not pay %lld, unmeasured %lld, stand-in rank %lld, outbid %lld; "
                         "copy %.3f ms, host compute %.3f ms per RAM-tier expert\n", "look-ahead claims", (long long) life_la_swaps, (long long) life_la_hits,
                         (long long) life_la_unused, (long long) life_la_repromo,
                         (long long) life_la_why[(int) VC::not_in_ram], (long long) life_la_why[(int) VC::not_paid],
                         (long long) life_la_why[(int) VC::unmeasured], (long long) life_la_why[(int) VC::standin_rank], (long long) outbid, la_copy_ms, la_cpu_expert_us(drive.d) / 1000.0);
         }
         if (res_checking)
-            std::printf("%-24s %lld windows, %lld with mismatches (%lld entries), %lld layer-windows with CPU experts and "
+            io.printf("%-24s %lld windows, %lld with mismatches (%lld entries), %lld layer-windows with CPU experts and "
                         "no activation published\n", "residency check", (long long) res_windows,
                         (long long) res_bad_windows, (long long) res_bad, (long long) drive.d.stale_x);
         if (src.complement_ready())
-            std::printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld blob reads from "
+            io.printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld blob reads from "
                         "the file\n", "resident RAM", (double) src.resident_bytes() / 1073741824.0,
                         (long long) src.exchanges(), (long long) src.file_reads());
         if (srcp == &src) {  // CS-T: the RAM and file tiers (the GPU cache's share is the hit rate above)
             const double fms = src.file_ms() - fms0, fmb = (double) (src.file_blob_bytes() - fbytes0) / 1e6;
-            std::printf("%-24s decode: RAM %lld blobs, files %lld blobs, %.1f MB read from the files (%.2f MB/round, "
+            io.printf("%-24s decode: RAM %lld blobs, files %lld blobs, %.1f MB read from the files (%.2f MB/round, "
                         "%.1f ms/round of reading, %.2f GB/s per reading thread)%s; prompt copies %.1f MB\n",
                         "expert tiers", (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         fmb, rounds > 0 ? fmb / rounds : 0.0, rounds > 0 ? fms / rounds : 0.0,
@@ -22358,7 +22335,7 @@ int main(int argc, char** argv) {
                         (double) (fall0 - fbytes0) / 1e6);
             if (src.io_stats()) {
                 const strata::core::FileExpertSource::IoCounters ic = src.io_counters();
-                std::printf("%-24s file reads: page cache held %.1f MB, not %.1f MB (mincore at the read); io prefetch %s: "
+                io.printf("%-24s file reads: page cache held %.1f MB, not %.1f MB (mincore at the read); io prefetch %s: "
                             "%llu read ahead, %llu used, %llu unused, %llu skipped (cached), %llu dropped; pread %.1f MB in %llu calls "
                             "(%.2f ms each); decode waited %.1f ms/round in the fetches\n", "io path",
                             (double) ic.cached_bytes / 1e6, (double) ic.uncached_bytes / 1e6, src.io_prefetch() ? "on" : "off",
@@ -22369,7 +22346,7 @@ int main(int argc, char** argv) {
                             rounds > 0 ? (double) ic.crit_us / 1e3 / rounds : 0.0);
             }
             if (drive.d.lookahead != nullptr)
-                std::printf("%-24s %lld experts warmed, %lld of the file tier's %lld blob reads had been warmed (%.1f%%); "
+                io.printf("%-24s %lld experts warmed, %lld of the file tier's %lld blob reads had been warmed (%.1f%%); "
                             "predictor %.1f ms/round on its thread, %lld layers skipped (still busy)\n", "routing prefetch",
                             (long long) src.warmed(), (long long) src.warmed_hits(),
                             (long long) (src.file_reads() - files0),
@@ -22377,18 +22354,18 @@ int main(int argc, char** argv) {
                             rounds > 0 ? drive.d.lookahead->busy_ms() / rounds : 0.0, (long long) drive.d.lookahead->skipped());
         }
         if (rounds > 0 && drive.d.pcie_num > 0)
-            std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
+            io.printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
         if (rounds > 0 && ver.pcie_balance_on()) {
             const strata::core::PcieModel& pm = drive.d.pcie_model;
-            std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "
+            io.printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "
                         "PCIe count per layer from these)\n", "pcie model", 1000 * pm.a, 1000 * pm.c, 1000 * pm.d,
                         1000 * pm.g0, 1000 * pm.g);
         }
         (void) pool_ms0;
         if (use_mtp && rounds > 0)
-            std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
+            io.printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                         (double) mtp.vram_bytes() / 1048576.0);
     }
@@ -22400,34 +22377,34 @@ int main(int argc, char** argv) {
     if (layer_dump != nullptr) {
         std::fclose(layer_dump);
         cudaFreeHost(layer_stage);
-        std::printf("%-24s %s (%lld layers + the input x %d streams x %lld per position)\n", "layers dumped",
+        io.printf("%-24s %s (%lld layers + the input x %d streams x %lld per position)\n", "layers dumped",
                     o.dump_layers.c_str(), (long long) g.n_layers, (int) g.hc, (long long) g.n_embd);
     }
     if (half_dump != nullptr) {
         std::fclose(half_dump);
         cudaFreeHost(half_stage);
-        std::printf("%-24s %s (%lld layers x %llu per position)\n", "halves dumped", o.dump_halves.c_str(),
+        io.printf("%-24s %s (%lld layers x %llu per position)\n", "halves dumped", o.dump_halves.c_str(),
                     (long long) g.n_layers, (unsigned long long) half_stride);
     }
     if (routing != nullptr) {
         std::fclose(routing);
         drive.routing = nullptr;
-        std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
+        io.printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
                     o.dump_routing.c_str(), (long long) drive.calls);
     }
     if (o.stage_timing) strata::core::stage_timing_report(g);
 
     const int64_t decoded = (int64_t) produced.size();
-    std::printf("prompt  :");
-    for (int64_t t : o.tokens) std::printf(" %lld", (long long) t);
-    std::printf("\noutput  :");
-    for (int64_t t : produced) std::printf(" %lld", (long long) t);
-    std::printf("\n");
+    io.printf("prompt  :");
+    for (int64_t t : o.tokens) io.printf(" %lld", (long long) t);
+    io.printf("\noutput  :");
+    for (int64_t t : produced) io.printf(" %lld", (long long) t);
+    io.printf("\n");
     const double decode_ms = decoded > 0 ? total_ms / (double) decoded : 0.0;
-    std::printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s\n", "decode", (long long) decoded, total_ms,
+    io.printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s\n", "decode", (long long) decoded, total_ms,
                 decode_ms > 0.0 ? 1000.0 / decode_ms : 0.0);
     if (n_prompt > 1)
-        std::printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s  (time to first token %.1f ms)\n", "prefill",
+        io.printf("%-24s %lld tokens in %.1f ms  ->  %.2f tok/s  (time to first token %.1f ms)\n", "prefill",
                     (long long) (n_prompt - 1), prefill_ms,
                     prefill_ms > 0 ? 1000.0 * (double) (n_prompt - 1) / prefill_ms : 0.0, ttft_ms);
     if (!o.dump_mixed.empty()) {
@@ -22446,7 +22423,7 @@ int main(int argc, char** argv) {
         std::fclose(mf);
         double s2 = 0, mag = 0;
         for (float v : mx) { s2 += (double) v * (double) v; mag += std::fabs((double) v); }
-        std::printf("%-24s %s (n_embd %lld, rms %.5g, mean|.| %.5g)\n", "mixed dumped", o.dump_mixed.c_str(),
+        io.printf("%-24s %s (n_embd %lld, rms %.5g, mean|.| %.5g)\n", "mixed dumped", o.dump_mixed.c_str(),
                     (long long) g.n_embd, std::sqrt(s2 / (double) mx.size()), mag / (double) mx.size());
     }
 
@@ -22472,32 +22449,32 @@ int main(int argc, char** argv) {
             if (!std::isfinite(v)) ++bad;
             else { mag += std::fabs((double) v); mx = std::max(mx, (double) std::fabs((double) v)); }
         }
-        std::printf("%-24s %s (%d x %lld, nonfinite %d, mean|.| %.4g, max|.| %.4g)\n", "residual dumped",
+        io.printf("%-24s %s (%d x %lld, nonfinite %d, mean|.| %.4g, max|.| %.4g)\n", "residual dumped",
                     o.dump_residual.c_str(), (int) g.hc, (long long) g.n_embd, bad, mag / (double) R.size(), mx);
     }
 
     if (o.stats) {
-        std::printf("%-24s %.3f ms/token (WALL CLOCK: embed, layers, head, sample)\n", "  per token", decode_ms);
+        io.printf("%-24s %.3f ms/token (WALL CLOCK: embed, layers, head, sample)\n", "  per token", decode_ms);
         // **THE PER-TOKEN HOST TERM, WHICH `--gpu-only-full` CANNOT SEE.**  That measurement never enters the
         // token loop, so it excludes all six of these.  On the 78-token fixture + 200 generated tokens the six
         // sum to ~9 ms of non-layer work against ~1.5 ms of actual head GPU work - 16% of the token, and it is
         // not the pool.
         if (phase_tokens > 0) {
             const double pt = (double) phase_tokens;
-            std::printf("%-24s PLE %.3f  embed %.3f  LAYERS %.3f  head %.3f  readback %.3f  sample %.3f  "
+            io.printf("%-24s PLE %.3f  embed %.3f  LAYERS %.3f  head %.3f  readback %.3f  sample %.3f  "
                         "(sum %.3f of %.3f ms)\n",
                         "  token host phases", ms_ple / pt, ms_embed / pt, ms_layers / pt, ms_head / pt,
                         ms_readback / pt, ms_sample / pt,
                         (ms_ple + ms_embed + ms_layers + ms_head + ms_readback + ms_sample) / pt, decode_ms);
         }
-        if (const std::string io = ple_table.io_report(); !io.empty()) std::printf("  %s\n", io.c_str());
+        if (const std::string io_rep = ple_table.io_report(); !io_rep.empty()) io.printf("  %s\n", io_rep.c_str());
         // **THE DENOMINATOR IS THE POSITIONS THE POOL ACTUALLY RAN ON, NOT THE DECODED TOKENS (A6).**
         // `drive_pool` is called once per layer per position and PREFILL runs the loop too, so accumulating
         // `cpu_ms` over prefill and then dividing by `decoded` inflates this figure.  `drive.calls / n_layers`
         // is the number of positions - the same correction the ring counters below already received, which is
         // why they print "of 192" rather than "240 of 192".
         const double pool_positions = g.n_layers > 0 ? (double) drive.calls / (double) g.n_layers : 0.0;
-        std::printf("%-24s %.3f ms/token over %lld layers (%.0f positions, %lld dispatches)\n",
+        io.printf("%-24s %.3f ms/token over %lld layers (%.0f positions, %lld dispatches)\n",
                     "  the CPU expert pool", pool_positions > 0.0 ? drive.cpu_ms / pool_positions : 0.0,
                     (long long) g.n_layers, pool_positions, (long long) drive.calls);
         // **AND WHERE INSIDE `run()` IT WENT.**  Three phases per layer and they were one number, which cannot
@@ -22508,12 +22485,12 @@ int main(int argc, char** argv) {
             double wp = 0, dr = 0, rp = 0;
             pool.phase_ms(wp, dr, rp);
             const double per = pool_positions;
-            std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
+            io.printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        io.printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-            std::printf("  CUDA%d experts           %lld routed entries computed\n",
+            io.printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());
         // ---- **R4's DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
@@ -22522,9 +22499,9 @@ int main(int argc, char** argv) {
         if (o.expert_cache > 0) {
             const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t hl = drive.d.hit_ready + drive.d.hit_late;
-            std::printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned\n",
+            io.printf("%-24s %lld of %lld layers the hit work was DONE when the pool returned\n",
                         "  R4 overlap", (long long) drive.d.hit_ready, (long long) hl);
-            std::printf("%-24s %lld of %lld = %.4f      (%lld admitted, %lld refused, cache %.4f%% full)\n",
+            io.printf("%-24s %lld of %lld = %.4f      (%lld admitted, %lld refused, cache %.4f%% full)\n",
                         "  R4 expert-cache hits", (long long) drive.d.cache_hits, (long long) look,
                         look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0,
                         (long long) drive.d.cache_admitted, (long long) drive.d.cache_refused,
@@ -22533,17 +22510,17 @@ int main(int argc, char** argv) {
                                               : 0.0));
         }
         if (kvg.on)
-            std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
+            io.printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
                         "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
         if (strata::core::qsa_kv_host_grow())
-            std::printf("%-24s %.2f of %.2f GiB pinned, %lld growth steps, %.2f GiB given back by the RAM tier\n",
+            io.printf("%-24s %.2f of %.2f GiB pinned, %lld growth steps, %.2f GiB given back by the RAM tier\n",
                         "  host K/V", (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
                         (double) strata::core::qsa_kv_host_reserved_bytes() / 1073741824.0, (long long) kvh_grows,
                         (double) kvh_given / 1073741824.0);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;
-            std::printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",
+            io.printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",
                         "  token graph", tgraph.ms_wait / per, tgraph.ms_pool / per, (long long) tgraph.flushes,
                         (long long) tgraph.calls);
         }
@@ -22553,10 +22530,10 @@ int main(int argc, char** argv) {
             // `n_layers * decoded` printed "240 of 192", which is a reporting bug that looks like a ring
             // firing more often than it should.
             const int64_t positions = gr.calls_total;
-            std::printf("%-24s %lld of %lld over %lld positions\n", "  rings seen MID-GRAPH",
+            io.printf("%-24s %lld of %lld over %lld positions\n", "  rings seen MID-GRAPH",
                         (long long) gr.rings_mid_graph, (long long) (g.n_layers * positions),
                         (long long) positions);
-            std::printf("%-24s %.3f ms of a %.3f ms layer\n", "  ring latency",
+            io.printf("%-24s %.3f ms of a %.3f ms layer\n", "  ring latency",
                         gr.ms_to_ring / (double) (g.n_layers * positions), decode_ms / (double) g.n_layers);
             // **THE ROUND TRIP, SPLIT AT THE RING.**  `ring latency` is the first half and stops when the ring
             // is seen; this is the second half - the driver calls after it, during which the GPU is IDLE
@@ -22566,13 +22543,13 @@ int main(int argc, char** argv) {
             // Same denominator as the pool line above (the positions the loop actually ran on), so the two can
             // be added without one of them being inflated by prefill.
             const double perlap = (double) (g.n_layers * positions);
-            std::printf("%-24s %.3f ms/token over %.0f positions (%.3f ms/layer, after the ring)\n",
+            io.printf("%-24s %.3f ms/token over %.0f positions (%.3f ms/layer, after the ring)\n",
                         "  host after ring", pool_positions > 0.0 ? gr.ms_host / pool_positions : 0.0,
                         pool_positions, gr.ms_host / perlap);
         }
     }
 
-    if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
+    if (dump != nullptr) io.printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
@@ -22583,4 +22560,9 @@ int main(int argc, char** argv) {
     cudaFree(sbuf);
     cudaFree(arena);
     return 0;
+}
+
+int main(int argc, char** argv) {
+    static strata::core::StdioChannel io;
+    return qwen_main(argc, argv, io);
 }

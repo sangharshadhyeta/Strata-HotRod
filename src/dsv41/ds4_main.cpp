@@ -34,6 +34,7 @@
 #include "ds4_rollback.hpp"
 #include "ds4_slotmeta.hpp"
 #include "strata/program/batch_read.hpp"   // --batch's read policy: ReadMode and batch_read_mode (Qwen's, shared header)
+#include "strata/core/io_channel.hpp"
 #include "ds4_io_selftest.hpp"
 #include "ds4_standin_req.hpp"   // S14: a request's own stand-in strictness
 #include "ds4_tune_selftest.hpp"
@@ -121,6 +122,8 @@ void usage() {
 
 // stdin lines on a thread, so a request can see STOP while it decodes
 struct Lines {
+    strata::core::IoChannel& io;   // the protocol channel (stdin lines, the replies)
+    explicit Lines(strata::core::IoChannel& c) : io(c) {}
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> q;
@@ -160,7 +163,7 @@ struct Lines {
     void start() {
         std::thread([this] {
             std::string l;
-            while (std::getline(std::cin, l)) {
+            while (io.read_line(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 std::lock_guard<std::mutex> lk(mu);
                 if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
@@ -396,12 +399,12 @@ bool gpu_fatal_text(const std::string& e) {
         if (e.find(w) != std::string::npos) return true;
     return false;
 }
-[[noreturn]] void die_gpu_fatal(const std::string& e) {
+[[noreturn]] void die_gpu_fatal(const std::string& e, strata::core::IoChannel& io) {
     std::fprintf(stderr, "ds4: fatal GPU error (%s): the GPU context cannot be used again, so the engine ends and the server starts it again\n",
                  e.c_str());
     std::fflush(stderr);
-    std::printf("ERR fatal GPU error: %s\n", e.c_str());
-    std::fflush(stdout);
+    io.printf("ERR fatal GPU error: %s\n", e.c_str());
+    io.flush();
     std::_Exit(3);   // (not a clean unwind: freeing device memory on a dead context can hang, as the Qwen engine's #224 exit knows)
 }
 // DS4_INJECT_FATAL=N (a test hook, off when unset): the Nth GEN request fails with the text of a real fatal error, taking the same path
@@ -533,7 +536,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
+int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack, strata::core::IoChannel& io) {
     std::vector<int> eos = parse_ids(eos_list);
     const bool batched = m.batch_slots() > 0;
     // --batch N: the N slots are states 0 .. N-1 and the main state is N (0 without batch, where nothing below reads a slot)
@@ -546,20 +549,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (s.active) return true;
         return false;
     };
-    for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+    for (const std::string& l : m.info_lines()) io.printf("%s\n", l.c_str());
     if (batched) {   // batch_cells: only where a batch slot is smaller than the main state (the server then runs longer requests
         // solo).  slot_cache=0: a slot's state is not copied back to the main one, so the server leaves a request in its slot
         m.select_slot(0);
         const long long cells = (long long) m.max_context();
         m.select_slot(main_st);
         // batch_max: the most slots the memory free at start takes (Model::load computed it; the server offers values up to it)
-        std::printf("INFO batch_slots=%d slot_cache=0 batch_groups=1 batch_max=%lld%s\n", m.batch_slots(), m.batch_fit_slots(),
+        io.printf("INFO batch_slots=%d slot_cache=0 batch_groups=1 batch_max=%lld%s\n", m.batch_slots(), m.batch_fit_slots(),
                     cells < (long long) m.max_context() ? (" batch_cells=" + std::to_string(cells)).c_str() : "");
     }
-    std::printf("READY %lld stop\n", (long long) m.max_context());
-    std::fflush(stdout);
+    io.printf("READY %lld stop\n", (long long) m.max_context());
+    io.flush();
     std::fprintf(stderr, "maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT\n");
-    Lines in;
+    Lines in(io);
     in.batch_mode = batched;
     in.start();
     std::string line;
@@ -629,8 +632,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const std::string slot_identity = m.slot_identity();
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
-        std::printf("NOTE sessions: %s\n", msg.c_str());
-        std::fflush(stdout);
+        io.printf("NOTE sessions: %s\n", msg.c_str());
+        io.flush();
     };
     const auto gb = [](uint64_t b) {
         char s[32];
@@ -977,9 +980,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto bdone = [&](int b, const char* fin) {
         if (bs[b].rb && std::strcmp(fin, "nonfinite") != 0) {   // (the request's end: every held token goes out, as the solo loop's end does)
             int t = 0;
-            while (bs[b].hold.next_flush(t)) std::printf("BT %d %d\n", b, t);
+            while (bs[b].hold.next_flush(t)) io.printf("BT %d %d\n", b, t);
         }
-        std::printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
+        io.printf("BDONE %d %lld %s %.1f\n", b, bs[b].produced, fin, now_ms() - bs[b].t0);
         if (bs[b].ad_prompt > 0) {   // (the request's real figures: its read as admitted, its decode as this slot ran)
             summary_line(bs[b].ad_prompt, bs[b].ad_reused, bs[b].ad_read_ms, bs[b].produced, now_ms() - bs[b].t0, bs[b].produced >= 2);
             bs[b].ad_prompt = 0;
@@ -996,12 +999,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto slot_emit = [&](int b, int t) {
         BSlot& sl = bs[b];
         if (!sl.rb) {
-            std::printf("BT %d %d\n", b, t);
+            io.printf("BT %d %d\n", b, t);
             return;
         }
         sl.hold.push(t);
         int out = 0;
-        while (sl.hold.next_ready(out)) std::printf("BT %d %d\n", b, out);
+        while (sl.hold.next_ready(out)) io.printf("BT %d %d\n", b, out);
     };
     // a restore point of slot b at its current position: the token it resumes with is x (not fed yet), tag = the tokens before it
     const auto slot_point = [&](int b) {
@@ -1028,7 +1031,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (rr == 0) return false;
         const auto it = std::find_if(sl.rbaux.begin(), sl.rbaux.end(), [&](const BSlot::RbPt& a) { return a.tag == rtag; });
         if (rr < 0 || it == sl.rbaux.end() || !sl.hold.truncate(rtag)) {   // (the state is not usable, or the point's bookkeeping was lost: the slot ends)
-            std::printf("ERR rollback: the restore point of slot %d could not be put back, so the conversation is dropped\n", b);
+            io.printf("ERR rollback: the restore point of slot %d could not be put back, so the conversation is dropped\n", b);
             sl.rb = false;   // (an ERR ends the request: its held output is dropped, as the solo loop drops it)
             bdone(b, "cancel");
             sl.hold.clear();
@@ -1045,7 +1048,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         sl.regen += dropped;
         std::fprintf(stderr, "ds4 batch: slot %d: rollback: rewound %lld tokens to position %lld (positions %lld -> %lld)\n", b,
                      (long long) dropped, (long long) rto, (long long) rfrom, (long long) rto);
-        std::printf("RB R %lld %lld %d\n", (long long) dropped, (long long) rtag, sl.rewinds);
+        io.printf("RB R %lld %lld %d\n", (long long) dropped, (long long) rtag, sl.rewinds);
         ++sl.produced;   // (the point's token goes out again: held, at index rtag)
         sl.hold.push(sl.x);
         return true;
@@ -1085,7 +1088,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const bool ok = round(m, sl.x, room, true, sl.conf, sl.temperature, sl.top_p, sl.top_k, sl.min_p, sl.seed, sl.counter, got, off, acc, e, sl.cum);
         if (so) m.request_standin_end(true);
         if (!ok) {
-            if (gpu_fatal_text(e)) die_gpu_fatal(e);
+            if (gpu_fatal_text(e)) die_gpu_fatal(e, io);
             std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
             bdone(b, "cancel");
             m.reset();
@@ -1124,7 +1127,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const bool ok = m.step_rows(states.data(), toks.data(), n, e);
         if (!ok || m.router_nonfinite()) {   // (the router flag is the engine's: a combined window ends every row in it)
             if (!ok) {
-                if (gpu_fatal_text(e)) die_gpu_fatal(e);
+                if (gpu_fatal_text(e)) die_gpu_fatal(e, io);
                 std::fprintf(stderr, "ds4 batch: combined window: %s\n", e.c_str());
             }
             for (int i = 0; i < n; ++i) {
@@ -1139,7 +1142,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             BSlot& sl = bs[b];
             m.select_slot(b);   // (its position and length for the end test; the logits are the window's row i)
             const int y = pick_for(sl, i);
-            std::printf("BT %d %d\n", b, y);
+            io.printf("BT %d %d\n", b, y);
             ++sl.produced;
             bool eos_hit = false;
             for (int t : eos) eos_hit = eos_hit || y == t;
@@ -1218,7 +1221,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             for (int b : rows) shared = shared && !own_standin(b) && !bs[b].spec;
             if (shared) {
                 combined_window(rows.data(), (int) rows.size());
-                std::fflush(stdout);
+                io.flush();
                 return;
             }
         }
@@ -1247,7 +1250,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool stepped = m.step(sl.x, true, e);
             if (so) m.request_standin_end(true);
             if (!stepped) {
-                if (gpu_fatal_text(e)) die_gpu_fatal(e);
+                if (gpu_fatal_text(e)) die_gpu_fatal(e, io);
                 std::fprintf(stderr, "ds4 batch: slot %d: %s\n", b, e.c_str());
                 bdone(b, "cancel");
                 m.reset();
@@ -1272,7 +1275,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else if (sl.produced >= sl.max_new || m.pos() >= m.max_context()) bdone(b, "length");
             else sl.x = y;
         }
-        std::fflush(stdout);
+        io.flush();
     };
     // a window, timed: its time per decoding row goes to the read policy's measure (beside: a prompt read runs between its pieces)
     const auto active_rows = [&] {   // the slots decoding now
@@ -1316,8 +1319,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::string rest;
                 const std::string as_bgen = bimg ? "BGEN " + line.substr(6) : line;   // (parse_bgen reads the BGEN form)
                 if (!strata::ds4::batch::parse_bgen(as_bgen, nslots, b, admit_max_new, rest) || bs[b].active) {
-                    std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", nslots);
-                    std::fflush(stdout);
+                    io.printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", nslots);
+                    io.flush();
                     continue;
                 }
                 admit = b;
@@ -1359,13 +1362,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 if (app_only) m.set_standin_only(false);
                 if (e.empty()) {
-                    std::printf("APPENDED %zu %.1f\n", m.tokens().size(), now_ms() - ta);
-                    std::fflush(stdout);
+                    io.printf("APPENDED %zu %.1f\n", m.tokens().size(), now_ms() - ta);
+                    io.flush();
                     continue;
                 }
             }
-            std::printf("ERR APPEND: %s\n", e.c_str());
-            std::fflush(stdout);
+            io.printf("ERR APPEND: %s\n", e.c_str());
+            io.flush();
             continue;
         }
         //  SAVEKEPT: the conversation the model holds now is set aside as usual (slot_put) and written to <file.bin> + its .meta
@@ -1396,8 +1399,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             m.reset();
                             held.clear();
                         }
-                        std::printf("ADOPTED %zu\n", slots.size());
-                        std::fflush(stdout);
+                        io.printf("ADOPTED %zu\n", slots.size());
+                        io.flush();
                         continue;
                     }
                     why = "the .meta is missing, not this model's, or does not match the file";
@@ -1420,29 +1423,29 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         const uint64_t bytes = slots[hit].data ? slots[hit].data->size() : slots[hit].bytes;
                         ok = ok && meta_write(meta_of(file), slots[hit].tokens, bytes, slots[hit].cks);
                         if (ok) {
-                            std::printf("SAVEDKEPT %zu\n", t.size());
-                            std::fflush(stdout);
+                            io.printf("SAVEDKEPT %zu\n", t.size());
+                            io.flush();
                             continue;
                         }
                         why = "the file could not be written";
                     } else why = "the model holds no conversation of its own to set aside";
                 }
             } else if (slot_max > 0) why = "the file must end in .bin";
-            std::printf("ERR %s: %s\n", adopt ? "ADOPT" : "SAVEKEPT", why.c_str());
-            std::fflush(stdout);
+            io.printf("ERR %s: %s\n", adopt ? "ADOPT" : "SAVEKEPT", why.c_str());
+            io.flush();
             continue;
         }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
-            std::fflush(stdout);
+            io.printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
+            io.flush();
             continue;
         }
         in.stop.store(batched && in.stop_queued.exchange(false));
         Req r;
         if (!parse_gen(line, r, geni)) {
-            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
-            std::fflush(stdout);
+            io.printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+            io.flush();
             continue;
         }
         unsigned long long counter_after = 0;
@@ -1454,8 +1457,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int set = admit >= 0 ? admit : main_st;   // (a request on the control lines: the main state)
             req_state = set;
             if (why != nullptr) {
-                std::printf("ERR batch: %s\n", why);
-                std::fflush(stdout);
+                io.printf("ERR batch: %s\n", why);
+                io.flush();
                 continue;
             }
             // spec=1 / the engine's default: the slot drafts with the DSpark drafter when it is loaded (spec_turn, batch_window); the drafter
@@ -1499,9 +1502,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     if (q.start < 0 || (size_t) q.start >= r.ids.size() || r.ids[(size_t) q.start] != img_tok)
                         e = "a picture's span does not start at an image token of the prompt";
             if (!e.empty()) {
-                std::printf("ERR %s\n", e.c_str());
+                io.printf("ERR %s\n", e.c_str());
                 // (an ERR ends the request: the server reads no DONE after it, and a stray one would answer the next request)
-                std::fflush(stdout);
+                io.flush();
                 continue;
             }
         }
@@ -1568,9 +1571,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
         // (not prompt + max_new > context: a max_new near LLONG_MAX overflows that sum, goes negative and passes the check)
         if (std::max(0LL, r.max_new) > (long long) m.max_context() - (long long) r.ids.size()) {
-            std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
+            io.printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
                         r.max_new, (long long) m.max_context());
-            std::fflush(stdout);
+            io.flush();
             continue;
         }
         std::string err;
@@ -1618,9 +1621,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         double paused_ms = 0;
         m.set_progress([&](int64_t d) {   // (a run of chunks: each one through every layer)
             const double ms = now_ms() - t0 - paused_ms;
-            std::printf("PP %zu %zu %.1f %.1f %zu\n", done + (size_t) d, r.ids.size(), ms,
+            io.printf("PP %zu %zu %.1f %.1f %zu\n", done + (size_t) d, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (done + (size_t) d - from) / ms : 0.0, from);
-            std::fflush(stdout);
+            io.flush();
         });
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
         static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
@@ -1742,9 +1745,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (ok && pin_at != 0 && done == pin_at) m.checkpoint(3);
             if (ok && (done >= next_pp || done == total)) {
                 const double ms = now_ms() - t0 - paused_ms;
-                std::printf("PP %zu %zu %.1f %.1f %zu\n", done, r.ids.size(), ms,
+                io.printf("PP %zu %zu %.1f %.1f %zu\n", done, r.ids.size(), ms,
                             ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from);
-                std::fflush(stdout);
+                io.flush();
                 next_pp = done + 64;
             }
             // --batch with STRATA_BATCH_DECODE_SHARE=1 (stage 4, docs/BATCH-ds-stage4.md): between two pieces of this read the decoding slots
@@ -1767,15 +1770,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         m.set_cancel(nullptr);
         m.set_images({});
-        if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
-        if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
+        if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered", io);
+        if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err, io);
         if (yielded && ok) {   // the read gave way (stage 4, BYIELD): the part read is the slot's; the server re-admits the rest, then the read goes on
             std::fprintf(stderr, "ds4 serve: batch: the read of %zu tokens gave way at %zu (slot %d keeps the part read%s)\n", total, done,
                          yielded_slot, admit < 0 ? ", a solo read" : "");
-            std::printf("YIELDED %d %zu\n", yielded_slot, done);
-            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, from);
-            if (admit >= 0) std::printf("BADM %d 0\n", admit);   // (a solo read ends at its DONE: the server reads no BADM for it)
-            std::fflush(stdout);
+            io.printf("YIELDED %d %zu\n", yielded_slot, done);
+            io.printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, from);
+            if (admit >= 0) io.printf("BADM %d 0\n", admit);   // (a solo read ends at its DONE: the server reads no BADM for it)
+            io.flush();
             continue;
         }
         if (stopped || (!ok && m.cancelled())) {
@@ -1786,15 +1789,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             std::fprintf(stderr, "ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
-            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, back ? from : (size_t) 0);
-            if (admit >= 0) std::printf("BADM %d 0\n", admit);
-            std::fflush(stdout);
+            io.printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now_ms() - t0, back ? from : (size_t) 0);
+            if (admit >= 0) io.printf("BADM %d 0\n", admit);
+            io.flush();
             continue;
         }
         if (!ok) {
             std::fprintf(stderr, "ds4: %s\n", err.c_str());
-            std::printf("ERR %s\n", err.c_str());
-            std::fflush(stdout);
+            io.printf("ERR %s\n", err.c_str());
+            io.flush();
             m.reset();
             held.clear();
             continue;
@@ -1855,9 +1858,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                           ex > 0 ? 1.0 - cx / ex : 1.0, cx / fed, (double) (s.ram_experts - s_dec.ram_experts) / fed,
                           (double) (s.swaps - s_dec.swaps) / fed, (s.engram_ms - s_dec.engram_ms) / fed);
             out += b;
-            const long long io = io_read_bytes();
-            if (io >= 0 && io_dec >= 0) {
-                std::snprintf(b, sizeof b, " disk_mb=%.3f", (double) (io - io_dec) / 1e6 / fed);
+            const long long io_bytes = io_read_bytes();
+            if (io_bytes >= 0 && io_dec >= 0) {
+                std::snprintf(b, sizeof b, " disk_mb=%.3f", (double) (io_bytes - io_dec) / 1e6 / fed);
                 out += b;
             }
             if (d_off > 0) {
@@ -1868,7 +1871,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::snprintf(b, sizeof b, " skipped=%.3f", (double) (s.skipped - s_dec.skipped) / fed);
                 out += b;
             }
-            std::printf("%s\n", out.c_str());
+            io.printf("%s\n", out.c_str());
         };
         // DS4_ROLLBACK, this request: restore points and the held-back output (a conversation that holds pictures is not rewound: its state
         // is not the text's alone)
@@ -1889,15 +1892,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the token goes out now, or into the hold-back (released kHoldTokens positions behind the newest one)
         auto emit = [&](int t) {
             if (!rb_req) {
-                std::printf("T %d\n", t);
+                io.printf("T %d\n", t);
                 return;
             }
             rb_hold.push(t);
             int out_t = 0;
-            while (rb_hold.next_ready(out_t)) std::printf("T %d\n", out_t);
+            while (rb_hold.next_ready(out_t)) io.printf("T %d\n", out_t);
             // (the Monitor's view: this token exists but may be held back, so the server could not tell reading from decoding, nor the engine's
             //  own speed from the bursts the hold-back makes: produced = tokens in this request now, held = the ones not sent yet)
-            std::printf("RB T %lld %lld\n", (long long) rb_hold.emitted(), (long long) (rb_hold.emitted() - rb_hold.released()));
+            io.printf("RB T %lld %lld\n", (long long) rb_hold.emitted(), (long long) (rb_hold.emitted() - rb_hold.released()));
         };
         for (;;) {
             if (in.stop.load()) {
@@ -1908,8 +1911,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             //  nonsense: said once in the log by the model, here the request ends with an error instead of streaming it.  Polled at
             //  the first token and every 8 - one small copy from the device, not a per-token sync)
             if ((produced == 0 || produced % 8 == 0) && m.router_nonfinite()) {
-                std::printf("ERR the model's numbers went non-finite (NaN reached the router), so the answer would be nonsense: the request is stopped and the conversation dropped\n");
-                std::fflush(stdout);
+                io.printf("ERR the model's numbers went non-finite (NaN reached the router), so the answer would be nonsense: the request is stopped and the conversation dropped\n");
+                io.flush();
                 nan_stop = true;
                 finish = "cancel";
                 break;
@@ -1918,7 +1921,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             ++produced;
             if (pen_on) pen_seq.push_back((int32_t) tok);   // the history: this token is fed by the next round, so it is in that pick's window
             if (produced % 8 == 0) stat_line();
-            std::fflush(stdout);
+            io.flush();
             bool end = false;
             for (int e : eos) end = end || tok == e;
             if (end) {
@@ -1948,7 +1951,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
                            off, acc, err, r.cum, pen_p, &pen_seq)) {
-                    if (gpu_fatal_text(err)) die_gpu_fatal(err);
+                    if (gpu_fatal_text(err)) die_gpu_fatal(err, io);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     finish = "cancel";
                     break;
@@ -1969,8 +1972,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                 for (const RbAux& a : rb_aux)
                                     if (a.tag == rtag) ax = &a;
                                 if (ax == nullptr || !rb_hold.truncate(rtag)) {   // (cannot happen: every point has its aux and was not released)
-                                    std::printf("ERR rollback: the restore point's bookkeeping was lost, so the conversation is dropped\n");
-                                    std::fflush(stdout);
+                                    io.printf("ERR rollback: the restore point's bookkeeping was lost, so the conversation is dropped\n");
+                                    io.flush();
                                     nan_stop = true;
                                     finish = "cancel";
                                     break;
@@ -1990,14 +1993,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                              dropped, (long long) rto, (long long) rfrom, (long long) rto, (long long) bf, (long long) bl,
                                              (double) bo, (double) bn);
                                 // (the Monitor's view: the rewind itself, with how many tokens are redone and the position the request is back at)
-                                std::printf("RB R %lld %lld %d\n", dropped, (long long) rtag, rb_rewinds);
-                                std::fflush(stdout);
+                                io.printf("RB R %lld %lld %d\n", dropped, (long long) rtag, rb_rewinds);
+                                io.flush();
                                 continue;   // (the loop's top sends the point's token again)
                             }
                             if (rr < 0) {
                                 std::fprintf(stderr, "ds4 serve: rollback: %s\n", rerr.c_str());
-                                std::printf("ERR rollback: the restore point could not be put back, so the conversation is dropped\n");
-                                std::fflush(stdout);
+                                io.printf("ERR rollback: the restore point could not be put back, so the conversation is dropped\n");
+                                io.flush();
                                 nan_stop = true;   // (ends the request on its ERR line and drops the conversation, as the NaN stop does)
                                 finish = "cancel";
                                 break;
@@ -2018,8 +2021,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (rb_req) {   // DS4_ROLLBACK: the request's end - every held token goes out (an ended request makes no more rewinds); an ERR drops them
             if (!nan_stop) {
                 int out_t = 0;
-                while (rb_hold.next_flush(out_t)) std::printf("T %d\n", out_t);
-                std::fflush(stdout);
+                while (rb_hold.next_flush(out_t)) io.printf("T %d\n", out_t);
+                io.flush();
             }
             std::fprintf(stderr, "ds4 serve: rollback: %d rewinds, %lld tokens regenerated, hold-back %lld\n", rb_rewinds, rb_regen,
                          (long long) strata::ds4::rb::kHoldTokens);
@@ -2031,9 +2034,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // (a request that ended on an ERR line - the NaN stop above - is over with that line: a DONE after it would be read by the
         //  next request as its own, and every answer after it would arrive one request late)
         if (!nan_stop) {
-            std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", produced, r.ids.size(), t1 - t0, t2 - t1, finish,
+            io.printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", produced, r.ids.size(), t1 - t0, t2 - t1, finish,
                         d_acc, d_off, from);
-            std::fflush(stdout);
+            io.flush();
         }
         const auto& s = m.stats();
         if (admit < 0)   // (a solo request's whole run is this one's; an admitted one prints its line at its end, below or at its BDONE)
@@ -2117,8 +2120,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 sl.ad_reused = from;
                 sl.ad_read_ms = t1 - t0;
             }
-            std::printf("BADM %d %d\n", admit, cont ? 1 : 0);
-            std::fflush(stdout);
+            io.printf("BADM %d %d\n", admit, cont ? 1 : 0);
+            io.flush();
         }
         if (admit >= 0 && !slot_cont)   // (an admitted request that ends here: its own line, with a rate only from two or more tokens)
             summary_line(r.ids.size(), from, t1 - t0, produced, t2 - t1, produced >= 2);
@@ -2509,7 +2512,7 @@ int spec_eval(strata::ds4::Model& m, const std::string& ids_path, int n, int win
 #if defined(STRATA_METAL)
 #include "sampler_stat.inc"
 #endif
-int main(int argc, char** argv) {
+int ds4_main(int argc, char** argv, strata::core::IoChannel& io) {
     strata::ds4::os::fine_timer();
     if (const char* st = std::getenv("DS4_IO_SELFTEST"); st != nullptr && std::atoi(st) != 0) {   // (FILE-READ: the read path, its counters and the DS4_IO_CPUS planner on a scratch file; =2 ends here)
         const bool pass = strata::ds4::io_selftest();
@@ -2627,7 +2630,7 @@ int main(int argc, char** argv) {
             o.verbose = true;
             std::fprintf(stderr, "ds4: build %s (%s)\n", DS4_BUILD_ID, STRATA_VERSION);
         } else if (a == "--version") {
-            std::printf("strata-dsv41 %s build %s\n", STRATA_VERSION, DS4_BUILD_ID);
+            io.printf("strata-dsv41 %s build %s\n", STRATA_VERSION, DS4_BUILD_ID);
             return 0;
         }
         else if (a == "--ids") ids_s = val("--ids");
@@ -2732,7 +2735,7 @@ int main(int argc, char** argv) {
         }
     }
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
+    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack, io);
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);
@@ -2837,8 +2840,8 @@ int main(int argc, char** argv) {
                 tok_ms.push_back(tn - t_prev);
                 t_prev = tn;
             }
-            std::printf("%d,", tok);
-            std::fflush(stdout);
+            io.printf("%d,", tok);
+            io.flush();
             if (ds4_dbg("DS4_PROGRESS") && out.size() % 200 == 0) {   // (sustained-run time series)
                 static double tp = now_ms();
                 static size_t np = 0;
@@ -2865,7 +2868,7 @@ int main(int argc, char** argv) {
             tok = got.back();
             got.pop_back();
         }
-        std::printf("\n");
+        io.printf("\n");
         if (df != nullptr && m.logits(lg)) std::fwrite(lg.data(), 4, lg.size(), df);
     }
     if (spec && rounds > 0) {
@@ -2958,4 +2961,9 @@ int main(int argc, char** argv) {
     if (df != nullptr) std::fclose(df);
     m.save_profile();
     return 0;
+}
+
+int main(int argc, char** argv) {
+    strata::core::StdioChannel io;
+    return ds4_main(argc, argv, io);
 }
