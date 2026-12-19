@@ -882,6 +882,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     $("ctx-donor-line").textContent = `${String(eng.donor.model || "donor").split("-")[0]}: ${kfmt(dctx.tokens)} / ${ctxfmt(dctx.max)} (${Math.round(dfrac * 100)}%)`;
   }
   $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
+  $("ctx-sub").style.display = dctx ? "none" : "";     // with a donor the numbers sit in the two lines below, not over the rings
   // the card's VRAM, whole: expert cache (the engine's figure), what the engine holds besides it, free. The engine does not
   // report its own VRAM total, so "rest" is used minus the cache: it includes any other process on the card. A model split
   // over several cards shows each card in the VRAM card above instead, so no stacked bar there.
