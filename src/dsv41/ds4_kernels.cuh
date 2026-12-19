@@ -280,6 +280,7 @@ struct PcieRoute {
     unsigned long long stage = 0;        // device address of this use's staging (pick r at stage + r * blob)
     unsigned blob = 0;
     int* need = nullptr;                 // device: the marks of the token (0 when not allowed)
+    const unsigned char* dg = nullptr;   // DS4_STANDIN_DIAG (measurement only): [n_exp] device, 1 = the expert is in the RAM store (null: off)
 };
 struct Resp {
     unsigned seq;
@@ -306,6 +307,10 @@ struct Standin {
     float wmax;   // STRATA_ROUTE_WMAX (Q7, opt-in; 0 = off): a missed pick whose router weight is at or above it stays exact (no stand-in)
     int maxrank;  // STRATA_ROUTE_MAXRANK (Q7, opt-in; 0 = off): a stand-in must sit within this many places of the router's ranking of all experts
     unsigned long long refused[2];   // (Q7) cumulative: [0] picks kept exact by the weight floor, [1] stand-ins refused by the rank gate
+    // DS4_STANDIN_DIAG (measurement only, no effect on any pick): per rank, off-card picks that are NOT in the RAM store (SSD picks): offered, swapped by
+    // the rule as it is (a card-resident stand-in), and the ones that would be swapped if the RAM store's experts were candidates too (the store's own
+    // picks kept exact); and the off-card picks that ARE in the RAM store: offered, and swapped away today
+    unsigned long long dg_ssd[kPicks], dg_now[kPicks], dg_ext[kPicks], dg_st_off[kPicks], dg_st_sw[kPicks];
 };
 /// DS4_MASK=learn (opt-in): one decode token's replaced picks, written by route_publish (the mask's moves and the stand-ins' swaps): one entry
 /// per replaced pick - its layer, the replaced expert, and its risk (weight x gap, the same term the token's risk takes). n counts every

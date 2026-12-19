@@ -1634,6 +1634,11 @@ struct Model::Impl {
     // Its block is device memory on the trunk's GPU (null: off, the router as it was); a single-GPU trunk only (the members of a
     // tensor-parallel layer must make the same plan).
     Standin* d_standin = nullptr;
+    // DS4_STANDIN_DIAG=1 (measurement only): [layer][n_exp] device flags, 1 = in the RAM store, rewritten at each window boundary (dg_sync); route_publish
+    // then counts what the stand-in rule would do if the store's experts were candidates too (Standin::dg_*), printed beside the stand-in counts
+    unsigned char* dg_tab = nullptr;
+    std::vector<unsigned char> dg_h;
+    bool dg_on = false;
     // STRATA_PREFILL_STANDIN=1 (opt-in; unset or 0: nothing of it runs), with the decode stand-ins on (Strata-HotRod's prompt
     // stand-ins and their agree rule): every layer chunk's picks take the stand-in rule with the settings' floor, edge and budget (not
     // the tuner's live budget), then route_standin_agree.  The counts (profile, heat, CPU-lane hits, trace, the path model) keep the
@@ -2600,6 +2605,7 @@ struct Model::Impl {
                 for (int r = 0; r < kPicks; ++r)
                     if (h.offered[r] > 0) line += " " + std::to_string(r) + ": " + std::to_string(h.taken[r]) + " / " + std::to_string(h.offered[r]);
                 std::fprintf(stderr, "%s\n", line.c_str());
+                dg_print(h, "ds4: request: ");
                 if (req_loose) {   // S14: this request's own counts (the line above is cumulative)
                     std::string rl = "ds4: request: stand-ins at this request's strictness (floor " + std::to_string(req_applied.floor) + ", budget x" +
                                      std::to_string(req_applied.mult) + "; rank: taken / offered, this request only):";
@@ -2681,6 +2687,7 @@ struct Model::Impl {
                 for (int r = 0; r < kPicks; ++r)
                     if (h.offered[r] > 0) line += " " + std::to_string(r) + ": " + std::to_string(h.taken[r]) + " / " + std::to_string(h.offered[r]);
                 std::fprintf(stderr, "%s\n", line.c_str());
+                dg_print(h, "");
             }
             if (fr_on)
                 std::fprintf(stderr, "stand-ins: %lld decode tokens took them, %lld re-checked exactly, %lld of those changed the top token\n",
@@ -5529,6 +5536,13 @@ struct Model::Impl {
         standin_floor = h.floor;
         standin_edge = h.edge;
         standin_budget = h.budget;
+        if (const char* dgv = std::getenv("DS4_STANDIN_DIAG"); dgv != nullptr && std::atoi(dgv) != 0 &&
+            cudaMalloc((void**) &dg_tab, L.size() * (size_t) g.n_exp) == cudaSuccess) {
+            (void) cudaMemset(dg_tab, 0, L.size() * (size_t) g.n_exp);
+            dg_h.assign(L.size() * (size_t) g.n_exp, 0);
+            dg_on = true;
+            std::fprintf(stderr, "ds4: stand-ins: DS4_STANDIN_DIAG on (counters only: SSD picks that a RAM-store candidate would serve; slower, for a measurement run)\n");
+        } else (void) cudaGetLastError();
         const char* fr = std::getenv("STRATA_FRAGILE_RECHECK");
         if (fr == nullptr || std::atoi(fr) != 0) {
             cudaSetDevice(devs[(size_t) head_dev].id);
@@ -9676,6 +9690,27 @@ struct Model::Impl {
                          (double) got * (double) L[0].blob / 1e9, (now_ms() - tb) / 1000.0);
         });
     }
+    // DS4_STANDIN_DIAG: the store's membership for the diagnostic counters (a window boundary, the host thread; the device reads it up to one window old)
+    void dg_sync() {
+        if (!dg_on || !store) return;
+        const size_t n = (size_t) g.n_exp;
+        for (size_t il = 0; il < L.size(); ++il) {
+            if (L[il].mtp) continue;
+            for (size_t e = 0; e < n && e < (size_t) L[il].n_exp; ++e) dg_h[il * n + e] = store->find((int) il, (int) e) >= 0 ? 1 : 0;
+        }
+        cudaSetDevice(devs[0].id);
+        (void) cudaMemcpyAsync(dg_tab, dg_h.data(), dg_h.size(), cudaMemcpyHostToDevice, devs[0].st);
+    }
+    void dg_print(const Standin& h, const char* pre) const {
+        if (!dg_on) return;
+        std::string a, b;
+        for (int r = 0; r < kPicks; ++r) {
+            if (h.dg_ssd[r] > 0) a += " " + std::to_string(r) + ": " + std::to_string(h.dg_ssd[r]) + " / " + std::to_string(h.dg_now[r]) + " / " + std::to_string(h.dg_ext[r]);
+            if (h.dg_st_off[r] > 0) b += " " + std::to_string(r) + ": " + std::to_string(h.dg_st_off[r]) + " / " + std::to_string(h.dg_st_sw[r]);
+        }
+        std::fprintf(stderr, "%sstand-in diagnostic, SSD picks (rank: offered / swapped now / would swap with RAM-store candidates):%s\n", pre, a.c_str());
+        std::fprintf(stderr, "%sstand-in diagnostic, RAM-store picks (rank: offered / swapped away now):%s\n", pre, b.c_str());
+    }
     // at a window boundary: the store's ready slots become the device's (zero-copy) experts, taken back when it needs the room;
     // each touched layer's whole table is written again (VRAM slots, the store's, 0), in stream order before the next window
     void store_sync() {
@@ -11537,6 +11572,7 @@ struct Model::Impl {
     void cache_tick(int T) {
         cache_tick_swaps(T);
         store_sync();
+        dg_sync();
         store_watch();
         tail_adapt();   // (STRATA_LA_TAIL_READ=3: the read threshold from the store's queue; host thread)
         if (pcie_on) pcie_window();   // (DS4_PCIE_BALANCE: the uses ended, the fits, the store's residency)
@@ -17719,6 +17755,7 @@ struct Model::Impl {
             // DS4_PCIE_BALANCE: this use may take the PCIe lane (decode token, the routed MoE path, the lead member); the staging of its parity must be
             // free (the last use's MoE ended) and the copy queue short - else nothing is marked. need is written by the route either way.
             PcieRoute pr;
+            if (dg_on && T == 1 && !l.mtp && !standin_bypass) pr.dg = dg_tab + (size_t) l.il * (size_t) g.n_exp;   // (DS4_STANDIN_DIAG)
             const bool pc_try = pcie_on && T == 1 && moe_token_path && lead && !l.mtp && mi == 0 && nm == 1;
             bool pc_allowed = false;
             const int pc_par = l.il & 1;

@@ -1969,6 +1969,46 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 took = 1;
                 risk += wk[r] * xr;
             }
+            if (pc.dg != nullptr) {   // DS4_STANDIN_DIAG: what the same rule would do for the SSD picks if the RAM store's experts were candidates too (counters only)
+                int sh[kPicks];
+                int nsh = 0, need = 0;
+                for (int r = r0; r < k; ++r) need += vram[orig[r]] == 0ull && pc.dg[orig[r]] == 0;
+                for (int c2 = 0; c2 < need && nsh < kPicks; ++c2) {
+                    float bsv = -FLT_MAX;
+                    int bi2 = -1;
+                    for (int i = 0; i < n; ++i) {
+                        if (vram[i] == 0ull && pc.dg[i] == 0) continue;
+                        bool pk = false;
+                        for (int r = 0; r < k; ++r) pk = pk || orig[r] == i;
+                        for (int q = 0; q < nsh; ++q) pk = pk || sh[q] == i;
+                        if (pk) continue;
+                        const float v = sc[i] + bias[i];
+                        if (v > bsv || (v == bsv && i < bi2)) bsv = v, bi2 = i;
+                    }
+                    if (bi2 < 0) break;
+                    sh[nsh++] = bi2;
+                }
+                int cs = 0;
+                for (int r = r0; r < k; ++r) {
+                    if (vram[orig[r]] != 0ull) continue;
+                    if (pc.dg[orig[r]] != 0) {   // a store pick: offered; swapped away by the rule as it is?
+                        atomicAdd(&sti->dg_st_off[r], 1ull);
+                        if (pick[r] != orig[r]) atomicAdd(&sti->dg_st_sw[r], 1ull);
+                        continue;
+                    }
+                    atomicAdd(&sti->dg_ssd[r], 1ull);
+                    if (pick[r] != orig[r]) atomicAdd(&sti->dg_now[r], 1ull);
+                    if (cs >= nsh) continue;
+                    if (sti->wmax > 0.0f && wk[r] >= sti->wmax) continue;
+                    const float gap2 = fmaxf(0.0f, logits[orig[r]] - logits[sh[cs]]);
+                    const float pe2 = pair_err != nullptr ? pair_err[(size_t) orig[r] * n + sh[cs]] : -1.0f;
+                    const float xr2 = pe2 >= 0.0f ? gap2 * pe2 : gap2;
+                    const bool ok2 = r < sti->floor ? gap2 <= sti->edge : wk[r] * xr2 <= sti->budget * budget_mult;
+                    if (!ok2) continue;
+                    atomicAdd(&sti->dg_ext[r], 1ull);
+                    ++cs;
+                }
+            }
             // DS4_MASK: a pick the mask moved is a substitution too - its w x gap joins the token's risk, so the flip re-check also
             // catches the close calls the mask makes (6 Nov review: mask moves were invisible to it)
             for (int r = 0; r < k; ++r)
