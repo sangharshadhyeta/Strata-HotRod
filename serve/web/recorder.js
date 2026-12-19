@@ -89,9 +89,10 @@
     S.name = eng && eng.model ? String(eng.model).split("-")[0].toUpperCase() : "";   // this model's short name, shown on its bands when a donor is beside it
     const dm = eng && eng.donor;                                            // the donor's writing spans, in the server's clock (with the clock they were read at)
     S.donor = dm && typeof dm.now === "number" && Array.isArray(dm.donor_spans) ? {now: dm.now, spans: dm.donor_spans} : null;
-    S.dMax = nice(Math.max(10, peak(S.decode) * 1.15));
-    S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15));
-    S.dnDMax = nice(Math.max(10, peak(S.dnDecode) * 1.15)); S.dnRMax = nice(Math.max(100, peak(S.dnRead) * 1.15));
+    // one tokens-per-second scale for the decode traces of both models, one for the prefill / reading traces: a number on the paper means the same for each
+    S.dMax = nice(Math.max(10, peak(S.decode) * 1.15, peak(S.dnDecode) * 1.15));
+    S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15, peak(S.dnRead) * 1.15));
+    S.dnDMax = S.dMax; S.dnRMax = S.pMax;
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
     S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
