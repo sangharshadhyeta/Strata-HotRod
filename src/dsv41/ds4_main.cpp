@@ -1381,7 +1381,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     uint64_t bytes = 0;
                     const uint64_t have = fs::exists(file, aec) ? (uint64_t) fs::file_size(file, aec) : 0;
                     if (meta_read(meta_of(file), toks, bytes, cks) && have == bytes && bytes > 0) {
+                        // the adopted conversation goes further than the one the model holds, which is its start: the held one is set aside
+                        // and the model emptied, so the next prompt takes the adopted slot back (a prompt that continues the held state would
+                        // otherwise read on from there and never use the slot)
+                        const std::vector<int32_t>& cur = m.tokens();
+                        const bool extends = !cur.empty() && cur.size() < toks.size() && std::equal(cur.begin(), cur.end(), toks.begin());
                         slots.push_back({std::move(toks), file, bytes, ++slot_clock, nullptr, std::move(cks)});
+                        if (extends) {
+                            slot_put(" (ADOPT: the held conversation set aside)");
+                            m.reset();
+                            held.clear();
+                        }
                         std::printf("ADOPTED %zu\n", slots.size());
                         std::fflush(stdout);
                         continue;
