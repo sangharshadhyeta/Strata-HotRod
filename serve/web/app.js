@@ -870,6 +870,17 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("ctx-fill").setAttribute("stroke-dasharray", `${(235.6 * frac).toFixed(1)} 314.2`);
   $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
   $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
+  // with a donor model beside this one: its own fill as it holds it now (its tokens, its window), an inner ring and a line - the two models count in their own tokens
+  const dctx = eng.donor && eng.donor.ctx && eng.donor.ctx.max ? eng.donor.ctx : null;
+  const dfrac = dctx ? Math.min(1, dctx.tokens / dctx.max) : 0;
+  for (const id of ["ctx-donor-track", "ctx-donor-fill"]) { if (dctx) $(id).removeAttribute("hidden"); else $(id).setAttribute("hidden", ""); }   // (SVG elements have no .hidden property)
+  $("ctx-donor-fill").setAttribute("stroke-dasharray", `${(179.1 * dfrac).toFixed(1)} 238.8`);
+  $("ctx-donor-fill").style.opacity = 179.1 * dfrac >= 3 ? "1" : "0";
+  $("ctx-lines").hidden = !dctx;     // two lines in the two models' colours, each in its own tokens
+  if (dctx) {
+    $("ctx-own-line").textContent = `${String(eng.model || "model").split("-")[0]}: ${kfmt(used)} / ${ctxfmt(ctx)} (${Math.round(frac * 100)}%)`;
+    $("ctx-donor-line").textContent = `${String(eng.donor.model || "donor").split("-")[0]}: ${kfmt(dctx.tokens)} / ${ctxfmt(dctx.max)} (${Math.round(dfrac * 100)}%)`;
+  }
   $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
   // the card's VRAM, whole: expert cache (the engine's figure), what the engine holds besides it, free. The engine does not
   // report its own VRAM total, so "rest" is used minus the cache: it includes any other process on the card. A model split

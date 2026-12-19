@@ -153,9 +153,14 @@
                       stroke-dasharray="235.6 314.2" transform="rotate(135 60 60)"/>
               <circle class="st-gauge__fill" id="ctx-fill" cx="60" cy="60" r="50" fill="none" stroke-width="10"
                       stroke-linecap="round" stroke-dasharray="0 314.2" transform="rotate(135 60 60)"/>
+              <circle class="st-gauge__track ctx-donor-ring" id="ctx-donor-track" cx="60" cy="60" r="38" fill="none" stroke-width="6" stroke-linecap="round"
+                      stroke-dasharray="179.1 238.8" transform="rotate(135 60 60)" hidden/>
+              <circle class="ctx-donor-fill" id="ctx-donor-fill" cx="60" cy="60" r="38" fill="none" stroke-width="6" stroke-linecap="round"
+                      stroke-dasharray="0 238.8" transform="rotate(135 60 60)" hidden/>
             </svg>
             <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
           </div>
+          <div class="ctx-lines" id="ctx-lines" hidden><div class="ctx-line ctx-line--own" id="ctx-own-line"></div><div class="ctx-line ctx-line--donor" id="ctx-donor-line"></div></div>
           <div class="bar-row"><span>VRAM</span><span class="muted" id="vram-text">&ndash;</span></div>
           <div class="vram-stack" id="vram-stack" role="img" aria-label="VRAM by use">
             <div class="vram-stack__seg vram-stack__seg--cache" id="vram-seg-cache" style="width:0%"></div>

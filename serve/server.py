@@ -3883,6 +3883,13 @@ class Service:
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         # the API conversations the web page lists as chats (serve/apichat.py): on unless "api_chat_view": false
         self.api_chats = ApiChats()
+        # a donor model beside this one (display only here): the name plate shows "+ <name>" under the model; donor_active is set while the donor writes
+        self.donor_model = None
+        self.donor_ctx = {}                          # the donor's held tokens and window as last posted (the context gauge's second reading)
+        self.donor_rates = {}                        # the donor's decode and read speeds as last posted, with the time (the Monitor's third and fourth waveforms)
+        self.donor_active = False
+        self.donor_spans = collections.deque(maxlen=50)  # {start, end (None while open), model}: the times the donor wrote (the Monitor's donor pins)
+        self.donor_lock = threading.Lock()
         self.request_trace = threading.local()
         self.request_tags = threading.local()            # the tags the harness sent with the request this thread is serving (strata_tags / X-Strata-Tags)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -4478,7 +4485,8 @@ class Service:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._sample_tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._sample_prefill(self._prefill_tok_s_mean()),
-                                                    "prefill_tok_s_now": self._sample_prefill(self._prefill_tok_s_now()), "rb": self._rb_state()},
+                                                    "prefill_tok_s_now": self._sample_prefill(self._prefill_tok_s_now()), "rb": self._rb_state(),
+                                                    **({"donor_tok_s": self._donor_rate("decode"), "donor_read_tok_s": self._donor_rate("read")} if self.donor_model else {})},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -4546,6 +4554,12 @@ class Service:
         if d is None or time.monotonic() - d["at"] > self.RECENT_DONE_S:
             return None
         return d[key]
+
+    def _donor_rate(self, kind):
+        """The donor's speed as its caller last posted it (POST /v1/monitor/donor {"rates": {"decode": x, "read": y}}): the number while it is fresh (3 s), else 0."""
+        with self.donor_lock:
+            r = self.donor_rates
+            return float(r.get(kind, 0.0)) if time.time() - r.get("t", 0.0) < 3.0 else 0.0
 
     def _sample_tok_s(self):
         """The one-second decode sample: the live rate while a request runs; else the decode speed of a request that just ended."""
@@ -4739,7 +4753,12 @@ class Service:
                 live["state"] = "generating"
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
+        with self.donor_lock:                                # the donor's writing spans (last 20) and the server's clock they were read at
+            donor_spans = [{k: v for k, v in s.items() if not k.startswith("_")} for s in list(self.donor_spans)[-20:]]
+        donor_now = time.time()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
+                  **({"donor": {"model": self.donor_model, "active": bool(self.donor_active),
+                                "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx)}} if self.donor_model else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -5081,6 +5100,15 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(force, parse_special=True)
+        # "strata_assistant_prefix" (a string): text the assistant has already written, appended to the prompt after the template's generation
+        # prompt, so the model continues it as its own words (with thinking on, the prompt ends inside the thinking block and the prefix
+        # continues it).  Plain text: no control token in it is parsed.  A co-model's window can be written into the thinking this way.
+        prefix = req.get("strata_assistant_prefix") if isinstance(req, dict) else None
+        if prefix is not None:
+            if not isinstance(prefix, str) or len(prefix) > 400_000:
+                raise ValueError("strata_assistant_prefix must be a string of at most 400000 characters")
+            if prefix:
+                ids = ids + self.tok.encode(prefix, parse_special=False)
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
@@ -6980,6 +7008,55 @@ def make_handler(svc: Service):
                         return
                     self._json(200, {"on": on})
                     return
+                if path == "/v1/monitor/donor":              # the Monitor's donor pins: the donor writes now (true) or has stopped (false); server times only
+                    if not svc.donor_model:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "no donor_model is configured"}})
+                        return
+                    if not self._own_page("the donor's writing can be marked"):
+                        return
+                    cx = req.get("ctx")
+                    if cx is not None:                         # the donor's own context fill: tokens it holds now, and its window
+                        if not isinstance(cx, dict) or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in cx.values()):
+                            raise ValueError("ctx: {tokens, max} whole numbers (0 or more)")
+                        with svc.donor_lock:
+                            svc.donor_ctx = {"tokens": int(cx.get("tokens", 0)), "max": int(cx.get("max", 0)), "t": time.time()}
+                        if "rates" not in req and "active" not in req:
+                            self._json(200, {"ctx": True})
+                            return
+                    rt = req.get("rates")
+                    if rt is not None:                         # the donor's speeds now: the paper's third and fourth traces (tokens per second)
+                        if not isinstance(rt, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in rt.values()):
+                            raise ValueError("rates: {decode, read} in tokens per second (0 or more)")
+                        with svc.donor_lock:
+                            svc.donor_rates = {"decode": float(rt.get("decode", 0.0)), "read": float(rt.get("read", 0.0)), "t": time.time()}
+                            sp = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
+                            if sp is not None:                  # the open pin's own speed so far: the mean of its phase's posted rates above zero
+                                v = svc.donor_rates["read" if sp.get("phase") == "read" else "decode"]
+                                if v > 0:
+                                    sp["_n"] = sp.get("_n", 0) + 1; sp["_sum"] = sp.get("_sum", 0.0) + v; sp["tok_s"] = round(sp["_sum"] / sp["_n"], 1)
+                        if "active" not in req:
+                            self._json(200, {"rates": True})
+                            return
+                    on = req.get("active")
+                    if not isinstance(on, bool):
+                        raise ValueError("active: true or false")
+                    with svc.donor_lock:
+                        svc.donor_active = on
+                        open_span = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
+                        phase = req.get("phase", "write")
+                        if phase not in ("read", "write"):
+                            raise ValueError("phase: read (the donor is reading, its stand-ins catching up) or write (it is generating)")
+                        ts = req.get("tok_s")
+                        if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts < 0):
+                            raise ValueError("tok_s: the donor's writing speed, tokens per second (0 or more)")
+                        if open_span is not None and (not on or open_span.get("phase", "write") != phase):
+                            if ts is not None: open_span["tok_s"] = float(ts)       # (the speed of the span just closed: the pin names it)
+                            open_span["end"] = time.time()           # (a change of phase closes the pin and opens the next)
+                            open_span = None
+                        if on and open_span is None:
+                            svc.donor_spans.append({"start": time.time(), "end": None, "model": svc.donor_model, "phase": phase})
+                    self._json(200, {"active": on, "phase": phase})
+                    return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
@@ -8669,6 +8746,8 @@ def main() -> int:
     if isinstance(chat_size, bool) or not isinstance(chat_size, int) or chat_size < 1:
         raise SystemExit("[strata] config \"api_chat_view_size\" must be a whole number of 1 or more")
     svc.api_chats = ApiChats(enabled=cfg.get("api_chat_view") is not False, size=chat_size)
+    dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
+    svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

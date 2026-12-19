@@ -157,6 +157,9 @@ body { background: var(--st-bg); }
 .plate__top, .plate__bot { font: 400 11.5px/1 var(--st-font-display); letter-spacing: .22em; text-transform: uppercase; color: var(--candy-deep); }
 .plate__id { font: 400 28px/1 var(--st-font-display); letter-spacing: .09em; text-transform: uppercase; text-shadow: 1px 1px 0 rgba(255, 255, 255, .7), -1px -1px 0 rgba(0, 0, 0, .12); white-space: nowrap; }
 .plate__bot { color: var(--paper-ink); opacity: .75; }
+.plate__donor { display: block; font: 400 12.5px/1.1 var(--st-font-display); letter-spacing: .14em; text-transform: uppercase; color: var(--paper-ink); opacity: .6; margin-top: 3px; }
+.plate__donor[hidden] { display: none; }
+.plate__donor[data-active="1"] { opacity: 1; color: var(--candy-deep); }   /* the donor is writing now */
 
 /* ------------------------------------------------------------ the recorder: a gauge in a chrome bezel, a chart paper, a bank of switches */
 .rec {
@@ -164,6 +167,7 @@ body { background: var(--st-bg); }
   --rec-paper: #f5eed6; --rec-grid: #a89870; --rec-grid2: #e0d4b2; --rec-text: #6a5f45; --rec-flag: rgba(252, 247, 232, .96);
   --rec-band-red: rgba(168, 18, 26, .10); --rec-band-teal: rgba(11, 122, 116, .14);
   --rec-amber: #b4690e; --rec-band-amber: rgba(180, 105, 14, .17); --rec-band-amber2: rgba(180, 105, 14, .32);
+  --rec-donor: #6b3fa0; --rec-donor-read: #2f7dd1; --rec-band-donor-read: rgba(47, 125, 209, .16); --rec-band-donor: rgba(107, 63, 160, .16);
   padding: var(--st-s-4) var(--st-s-5) 34px; display: flex; flex-direction: column; gap: var(--st-s-3); overflow: hidden;
 }
 .rec > * { position: relative; z-index: 1; }
@@ -174,7 +178,9 @@ body { background: var(--st-bg); }
 .rec__sw--read { background: var(--rec-band-teal); box-shadow: inset 0 0 0 1px var(--rec-teal); }
 .rec__sw--gen { background: var(--rec-band-red); box-shadow: inset 0 0 0 1px var(--rec-red); }
 .rec__sw--redo { background: var(--rec-band-amber); box-shadow: inset 0 0 0 1px var(--rec-amber); }
-.rec__sw[hidden], .rec__redo[hidden] { display: none; }   /* (the display above would otherwise win over the hidden attribute) */
+.rec__sw--donor-read { background: var(--rec-band-donor-read); box-shadow: inset 0 0 0 1px var(--rec-donor-read); }
+.rec__sw--donor { background: var(--rec-band-donor); box-shadow: inset 0 0 0 1px var(--rec-donor); }
+.rec__sw--donor-read[hidden], .rec__sw[hidden], .rec__redo[hidden], .rec__donor[hidden] { display: none; }   /* (the display above would otherwise win over the hidden attribute) */
 .rec { --rec-h: clamp(176px, 15vw, 236px); }
 .rec__body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(170px, 210px); gap: var(--st-s-5); align-items: center; }
 .rec__paper { position: relative; height: var(--rec-h); overflow: visible; background: transparent; }
@@ -802,3 +808,22 @@ body::after {
 /* the display's number field has no up/down arrows: the fader below it does that job */
 .eng-read .eng-num__in[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .eng-read .eng-num__in::-webkit-inner-spin-button, .eng-read .eng-num__in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
+/* the donor's own context fill: an inner ring in the donor's colour and a line beneath the gauge */
+.ctx-donor-fill { stroke: var(--rec-donor, #6b3fa0); transition: stroke-dasharray 400ms var(--st-ease); }
+.ctx-donor-ring[hidden], .ctx-donor-fill[hidden] { display: none; }
+.ctx-lines { display: grid; gap: 2px; margin: 0 0 var(--st-s-2); text-align: center; font-size: 12px; }
+.ctx-lines[hidden] { display: none; }
+.ctx-line--own { color: var(--candy-hi); }
+.ctx-line--donor { color: var(--rec-donor-text, #a77fd6); }
+
+/* the donor's two counters under the paper: reading (blue) and decode (purple), as the model's own two beside it */
+.rec__dreads { display: flex; gap: var(--st-s-6, 32px); margin-top: var(--st-s-3); }
+.rec__dreads[hidden] { display: none; }
+.rec__dread { display: grid; grid-template-columns: auto 1fr; column-gap: 7px; align-items: baseline; }
+.rec__dread > span { grid-column: 1 / -1; font: 400 14px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-bottom: 2px; }
+.rec__dread b { font: 400 34px/.95 var(--st-font-display); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+.rec__dread small { font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); }
+.rec__dread--read b, .rec__dread--read > span { color: var(--rec-donor-read); }
+.rec__dread--write b, .rec__dread--write > span { color: var(--rec-donor); }
+.rec__main { min-width: 0; display: grid; gap: 0; }

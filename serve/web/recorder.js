@@ -21,10 +21,16 @@
   root.innerHTML = `
     <div class="rec__head">
       <span class="card-title">Throughput</span>
-      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span></span>
+      <span class="rec__key"><i class="rec__sw rec__sw--read"></i>reading the prompt<i class="rec__sw rec__sw--gen"></i>generating<i class="rec__sw rec__sw--redo" hidden></i><span class="rec__redo" hidden>redoing after a rewind</span><i class="rec__sw rec__sw--donor-read" hidden></i><span class="rec__donor" hidden>donor reading</span><i class="rec__sw rec__sw--donor" hidden></i><span class="rec__donor" hidden>donor writing</span></span>
     </div>
     <div class="rec__body">
+      <div class="rec__main">
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
+        <div class="rec__dreads" id="rec-dreads" hidden>
+          <div class="rec__dread rec__dread--read"><span>Donor reading</span><b id="rec-dn-read">–</b><small>tok/s</small></div>
+          <div class="rec__dread rec__dread--write"><span>Donor decode</span><b id="rec-dn-decode">–</b><small>tok/s</small></div>
+        </div>
+      </div>
       <div class="rec__reads">
         <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
@@ -35,7 +41,7 @@
   let ctx = canvas.getContext("2d");                                      // (swapped for an offscreen one while a cached layer is painted)
 
   // ------------------------------------------------------------------ the data: the poll's histories
-  const S = {decode: [], prefill: [], rb: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0}, v: {decode: 0, prefill: 0}};
+  const S = {decode: [], prefill: [], rb: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0, dnDecode: 0, dnRead: 0}, v: {decode: 0, prefill: 0, dnDecode: 0, dnRead: 0}, dnDecode: [], dnRead: [], dnDMax: 10, dnRMax: 100};
   const peak = (a) => a.reduce((m, x) => (x > m ? x : m), 0);
   const num = (a) => (a || []).map((x) => (x == null || !isFinite(x) ? 0 : x));
   const lead = (id) => { const e = $(id); return e && e.firstChild && e.firstChild.nodeValue ? e.firstChild.nodeValue : "–"; };
@@ -44,7 +50,7 @@
   // the licence plate: the model, in the state bar
   const plate = document.createElement("div");
   plate.className = "plate";
-  plate.innerHTML = '<span class="plate__top">Strata · Hot Rod</span><b class="plate__id">–</b><span class="plate__bot"></span>';
+  plate.innerHTML = '<span class="plate__top">Strata · Hot Rod</span><b class="plate__id">–</b><span class="plate__donor" hidden></span><span class="plate__bot"></span>';
   const plateHost = document.querySelector(".state-card__head");
   const plateMount = document.createElement("div");                         // the plate and its switch (controls.js puts the Model switch here)
   plateMount.className = "plate-mount";
@@ -70,6 +76,7 @@
     const prevD = S.decode, nowT = performance.now();
     S.decode = num(h && h.tok_s);
     S.prefill = num(h && (h.prefill_tok_s_now != null ? h.prefill_tok_s_now : h.prefill_tok_s_mean));   // the speed now, not the request's mean
+    S.dnDecode = num(h && h.donor_tok_s); S.dnRead = num(h && h.donor_read_tok_s);          // the donor's two waveforms (empty without a donor)
     S.rb = num(h && h.rb);                                                   // DS4_ROLLBACK: 0 nothing, 1 redoing, 2 the rewind
     const k = arrived(prevD, S.decode, Math.round((nowT - S.pollT) / 1000));
     if (S.headT == null || k < 0) S.headT = nowT;                          // the clock of the newest sample
@@ -79,22 +86,35 @@
       S.headT = Math.abs(err) > 2500 ? nowT : S.headT + err * 0.1;
     }
     S.pollT = nowT;
+    S.name = eng && eng.model ? String(eng.model).split("-")[0].toUpperCase() : "";   // this model's short name, shown on its bands when a donor is beside it
+    const dm = eng && eng.donor;                                            // the donor's writing spans, in the server's clock (with the clock they were read at)
+    S.donor = dm && typeof dm.now === "number" && Array.isArray(dm.donor_spans) ? {now: dm.now, spans: dm.donor_spans} : null;
     S.dMax = nice(Math.max(10, peak(S.decode) * 1.15));
     S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15));
+    S.dnDMax = nice(Math.max(10, peak(S.dnDecode) * 1.15)); S.dnRMax = nice(Math.max(100, peak(S.dnRead) * 1.15));
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
+    S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
+    const dnOn = !!(S.donor && (S.dnDecode.some((v) => v > 0) || S.dnRead.some((v) => v > 0) || S.donor.spans.length));   // the donor's counters appear once it has done something
+    $("rec-dreads").hidden = !dnOn;
+    $("rec-dn-read").textContent = S.dnRead.length ? S.dnRead[S.dnRead.length - 1].toFixed(0) : "–";
+    $("rec-dn-decode").textContent = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1].toFixed(1) : "–";
     $("rec-decode").textContent = lead("mv-speed");
     $("rec-prefill").textContent = lead("mv-prefill");
     $("rec-decode-cap").textContent = cap("ms-speed");
     $("rec-prefill-cap").textContent = cap("ms-prefill");
     const anyRb = S.rb.some((v) => v > 0);                                    // the legend entry shows only once rollback has acted in this window
     for (const el of root.querySelectorAll(".rec__sw--redo, .rec__redo")) el.hidden = !anyRb;
+    for (const el of root.querySelectorAll(".rec__sw--donor, .rec__sw--donor-read, .rec__donor")) el.hidden = !(S.donor && S.donor.spans.length);
     const rbk = live && live.rollback;                                        // what the engine is doing now, in words, under the decode figure
     if (rbk && rbk.rewinds > 0) $("rec-decode-cap").textContent = (rbk.state === 2 ? "rewound" : rbk.state === 1 ? "redoing" : "decoding") + `, ${rbk.rewinds} rewind${rbk.rewinds === 1 ? "" : "s"}`;
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
     root.dataset.state = live.state;
     if (eng) {
       plate.querySelector(".plate__id").textContent = String(eng.model || "–");
+      const dn = plate.querySelector(".plate__donor");                            // a donor model beside this one: "+ name", lit while it writes
+      dn.hidden = !(eng.donor && eng.donor.model);
+      if (!dn.hidden) { dn.textContent = "+ " + eng.donor.model; dn.dataset.active = eng.donor.active ? "1" : "0"; }
       plate.querySelector(".plate__bot").textContent = eng.max_context ? `${Math.round(eng.max_context / 1024)}K context` : "";
     }
     pens();
@@ -134,7 +154,8 @@
   const colours = () => {
     C = {red: css("--rec-red"), teal: css("--rec-teal"), grid: css("--rec-grid"), grid2: css("--rec-grid2"), text: css("--rec-text"), paper: css("--rec-paper"),
          bandRed: css("--rec-band-red"), bandTeal: css("--rec-band-teal"), ink: css("--rec-ink"),
-         amber: css("--rec-amber"), bandAmber: css("--rec-band-amber"), bandAmber2: css("--rec-band-amber2")};
+         amber: css("--rec-amber"), bandAmber: css("--rec-band-amber"), bandAmber2: css("--rec-band-amber2"),
+         donor: css("--rec-donor"), donorRead: css("--rec-donor-read"), bandDonorRead: css("--rec-band-donor-read"), bandDonor: css("--rec-band-donor")};
   };
   colours();
   new MutationObserver(colours).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
@@ -222,15 +243,30 @@
       }
       i = j + 1;
     }
+    // the donor's pins: each span the donor wrote, on the paper's own clock (a server time maps through the sample clock: the head is the
+    // newest reading, read at the poll's server time dn.now), in the donor's colour over the shading and under the traces; an open span runs to the pen
+    const dn = S.donor;
+    const donorX = (T) => xc - ((pn - (head - (dn.now - T) * 1000)) / 1000) * pps;
+    const pins = [];
+    if (dn) for (const sp of dn.spans) {
+      const x0 = donorX(sp.start), x1 = sp.end == null ? xc : Math.min(donorX(sp.end), xc);
+      if (x1 < plotL || x0 > xc) continue;                                  // (out of the window: nothing to draw)
+      const vis0 = Math.max(x0, plotL);
+      const rd = sp.phase === "read";                                       // the donor reading (its stand-ins catching up): a paler pin, named "reading"
+      pins.push({vis0, x1, rd, model: typeof sp.tok_s === "number" ? sp.tok_s.toFixed(1) + " tok/s" : ""});
+      ctx.fillStyle = rd ? C.bandDonorRead : C.bandDonor; ctx.fillRect(vis0, yTop - 12 * sc, x1 - vis0, ph + 24 * sc);
+      if (x0 >= plotL) { ctx.fillStyle = rd ? C.donorRead : C.donor; ctx.fillRect(x0, yTop - 12 * sc, Math.max(1.5, 1.6 * sc), ph + 24 * sc); }   // the start's rule
+    }
     // the ruling: a line every quarter of the scale (they run on into the dial), one every ten seconds of the wall clock
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) { ctx.strokeStyle = i === 0 ? C.grid : C.grid2; const y = Math.round(yBot - (ph * i) / 4) + .5; ctx.beginPath(); ctx.moveTo(plotL, y); ctx.lineTo(xc, y); ctx.stroke(); }
     const t10 = (now / 1000) % 10;
     for (let k = 0; k <= 6; k++) { const x = Math.round(xc - (t10 + k * 10) * pps) + .5; if (x < plotL) continue; ctx.strokeStyle = C.grid2; ctx.beginPath(); ctx.moveTo(x, yTop); ctx.lineTo(x, yBot); ctx.stroke(); }
     // ---- the traces: what the pens wrote
-    for (const [key, colour, max, arr] of [["prefill", C.teal, S.pMax, S.prefill], ["decode", C.red, S.dMax, S.decode]]) {
+    for (const [key, colour, max, arr] of [["prefill", C.teal, S.pMax, S.prefill], ["decode", C.red, S.dMax, S.decode],
+                                           ["dnRead", C.donorRead, S.dnRMax, S.dnRead], ["dnDecode", C.donor, S.dnDMax, S.dnDecode]]) {
       const m = arr.length;
-      if (!m) continue;
+      if (!m || ((key === "dnRead" || key === "dnDecode") && !arr.some((v) => v > 0))) continue;   // (the donor's waveforms appear once it has read or written in the window)
       let pts = arr.map((v, i) => [xAt(i, m), yv(v, max)]).filter((p, i, all) => p[0] > plotL - 3 * pps || i === all.length - 1 || all[i + 1][0] > plotL);
       if (pts.length && pts[0][0] > plotL - 2) pts.unshift([plotL - 2, pts[0][1]]);    // the oldest reading runs flat to the reel: the trace never starts short of it
       const penP = [xc, yv(S.pen[key], max)];                  // the last stretch glides up to the pen as it settles
@@ -244,6 +280,12 @@
       ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
       trace(pts);
       ctx.lineJoin = "round"; ctx.lineWidth = 2 * sc; ctx.strokeStyle = colour; ctx.stroke();
+    }
+    // the donor's names, after the traces so they read over them: at each pin's visible start, when the pin is wide enough for the name
+    ctx.font = `400 ${13 * sc}px ${DISPLAY}`; ctx.textBaseline = "top"; ctx.textAlign = "left";
+    for (const p of pins) {
+      if (!p.model || p.x1 - p.vis0 < ctx.measureText(p.model).width + 14) continue;   // (the colour says which model and phase; the pin carries only its speed)
+      ctx.fillStyle = p.rd ? C.donorRead : C.donor; ctx.globalAlpha = .95; ctx.fillText(p.model, p.vis0 + 6, yTop + 8 * sc); ctx.globalAlpha = 1;
     }
     ctx.restore();
     // the clock under the paper (the scales are the pens' ruler's)
@@ -440,6 +482,7 @@
     if (silent()) S.v.decode = S.v.prefill = 0;              // the server is gone or restarting: the needles fall
     S.pen.decode += (S.v.decode - S.pen.decode) * f;
     S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
+    S.pen.dnDecode += (S.v.dnDecode - S.pen.dnDecode) * f; S.pen.dnRead += (S.v.dnRead - S.pen.dnRead) * f;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));
     timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(frame); }, Math.max(0, wait() - 8));
   }
