@@ -1,6 +1,7 @@
 // src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
+#include "strata/core/engine_scope.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
@@ -432,7 +433,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 (void) sink;
             };
             std::vector<std::thread> pool;
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+            for (unsigned t = 0; t < threads; ++t) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, touch));
             for (auto& t : pool) t.join();
         }
         if (mlock((const void*) a0, a1 - a0) == 0) {

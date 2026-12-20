@@ -22,6 +22,7 @@
 // samples (see the start line); the fit's own scratch is a few times the rank's (D + I) x (rank + oversample) floats.
 #pragma once
 
+#include "strata/core/engine_scope.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -497,7 +498,7 @@ public:
         stop_ = false;
         builder_on_.store(true);
         try {
-            builder_ = std::thread([this] { builder_main(); });
+            builder_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { builder_main(); });
         } catch (const std::exception& e) {
             builder_on_.store(false);
             std::fprintf(stderr, "ds4: low-rank copies: the builder thread could not start (%s)\n", e.what());

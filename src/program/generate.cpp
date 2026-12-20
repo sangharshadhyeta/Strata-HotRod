@@ -2,6 +2,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/io_channel.hpp"
 #include "strata/core/engine_fatal.hpp"
+#include "strata/core/engine_scope.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -2399,7 +2400,7 @@ int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
 /// it over, `idle` says whether it has finished; the owner never posts while a job runs.
 class JobThread {
 public:
-    JobThread() : th_([this] { loop(); }) {}
+    JobThread() : th_(strata::core::spawn_in_engine(strata::core::t_engine, [this] { loop(); })) {}
     ~JobThread() {
         { std::lock_guard<std::mutex> lk(mu_); quit_ = true; }
         cv_.notify_one();
@@ -2587,7 +2588,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             while (threads_.size() + 1 < n) {
                 const size_t k = threads_.size() + 1;
-                threads_.emplace_back([this, k] { loop(k); });
+                threads_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this, k] { loop(k); }));
             }
             job_ = &job;
             n_ = n;
@@ -8294,7 +8295,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
-                if (i + 64 < want) ahead = std::async(std::launch::async, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }, i + 64);
+                if (i + 64 < want) ahead = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, [&read_batch](int64_t b) { strata::aux_cpus::pin_current_thread(); read_batch(b); }), i + 64);
             }
             if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
             const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
@@ -8348,7 +8349,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 }
             };
             std::vector<std::thread> hth;
-            for (int t = 1; t < 8; ++t) hth.emplace_back(hash_work);
+            for (int t = 1; t < 8; ++t) hth.push_back(strata::core::spawn_in_engine(strata::core::t_engine, hash_work));
             hash_work();
             for (auto& t : hth) t.join();
             uint64_t h = strata::core::fnv1a64(nullptr, 0);
@@ -15015,7 +15016,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 ~AdaptRun() { if (th.joinable()) th.join(); }   // an error return below still joins it
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
-                adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+                adapt_run.th = strata::core::spawn_in_engine(strata::core::t_engine, [&] { adapt_run.ok = adapt(); });
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
@@ -17939,7 +17940,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         std::lock_guard<std::mutex> lk(bell_mu);
                         bell_cv.notify_one();
                     };
-                    bells.th = std::thread([&] {
+                    bells.th = strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                         conc_thread_cpus();
                         auto any_busy = [&] {
                             for (int k = 0; k < n_pipe; ++k)
@@ -17995,7 +17996,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         const bool df2_taps = use_df2 && stages.empty();   // this read's prompt taps (set here, noted after the join)
                         if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
 #endif
-                        std::thread reader([&] {
+                        std::thread reader = strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
                                 if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
@@ -19164,7 +19165,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (rounds % o.adapt_every) == 0 && pending.empty() &&
                         !exch_wait) {
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&] { strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(); pl_adapt_done = true; });
+                        pl_adapt_thr = strata::core::spawn_in_engine(strata::core::t_engine, [&] { strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(); pl_adapt_done = true; });
                     }
                     return true;
                 };
@@ -20071,7 +20072,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % o.adapt_every) == 0)
-                    adapt_thr = std::thread([&] { strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+                    adapt_thr = strata::core::spawn_in_engine(strata::core::t_engine, [&] { strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
                 ver.route_budget_after(a + 1);   // STRATA_ROUTE_BUDGET_DYN: the next decode window's budget from the kept rows' gaps
                 if (!ver.commit(a + 1, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -22199,7 +22200,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                adapt_thr = std::thread([&] { strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+                adapt_thr = strata::core::spawn_in_engine(strata::core::t_engine, [&] { strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());

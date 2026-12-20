@@ -13,6 +13,7 @@
 // The CPU side is a READ LOOP over the same pinned arena rather than the real VNNI kernel, and that is
 // deliberate: the question is whether the two paths contend for DRAM BANDWIDTH, and a read loop is a pure
 // measurement of that demand, with no compute that could mask it.
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/s_gemv.hpp"
 
@@ -152,7 +153,7 @@ int main(int argc, char** argv) {
         std::vector<std::thread> cpu;
         check(cudaStreamSynchronize(0), "pre");
         const auto t0 = std::chrono::steady_clock::now();
-        if (do_cpu) for (int t = 0; t < cpu_threads; ++t) cpu.emplace_back(cpu_work, std::ref(stop), std::ref(bytes));
+        if (do_cpu) for (int t = 0; t < cpu_threads; ++t) cpu.push_back(strata::core::spawn_in_engine(strata::core::t_engine, cpu_work, std::ref(stop), std::ref(bytes)));
         if (do_gpu) {
             gpu_work(gpu_roles);
         } else {

@@ -1,4 +1,5 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -565,7 +566,7 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     for (uint8_t*& b : slot_ld_->buf) {
         if (cudaHostAlloc((void**) &b, blob, cudaHostAllocDefault) != cudaSuccess) { err = "mtp: the loader's buffers"; return false; }
     }
-    slot_ld_->th = std::thread(slot_loader_main, slot_ld_);
+    slot_ld_->th = strata::core::spawn_in_engine(strata::core::t_engine, slot_loader_main, slot_ld_);
     std::fprintf(stderr, "strata mtp: STRATA_MTP_SLOTS=%d: %d of %d drafter experts on the GPU (%.0f MiB, %.0f MiB freed), a rank 0-1 miss loads its expert, other misses take a stand-in\n",
                  n, n, (int) ne_, (double) n * (double) blob / 1048576.0, (double) (ne_ - n) * (double) blob / 1048576.0);
     return true;

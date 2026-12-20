@@ -1,4 +1,5 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -716,7 +717,7 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
         CloseHandle(h);
     };
     std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
     worker();
     for (auto& t : pool) t.join();
     st.layers = layer_off.size();
@@ -904,7 +905,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     };
 
     std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
     worker();
     for (auto& t : pool) t.join();
 

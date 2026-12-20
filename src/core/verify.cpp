@@ -1,4 +1,5 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/kernels/proj_lora.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -8231,7 +8232,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     } nl;
     if (chain) {
         nl.next = next_;
-        nl.th = std::thread([&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
+        nl.th = strata::core::spawn_in_engine(strata::core::t_engine, [&nl, T, tokens, pos0] { nl.ok = nl.next->prelaunch(T, tokens, pos0, nl.err); });
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;

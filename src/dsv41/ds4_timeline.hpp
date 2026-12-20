@@ -6,6 +6,7 @@
 #pragma once
 
 #include "strata/core/decode_timeline.hpp"
+#include "strata/core/engine_scope.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -38,7 +39,7 @@ public:
         if (ctl == nullptr || out == nullptr || ctl[0] == '\0' || out[0] == '\0' || th_.joinable()) return;
         ctl_ = ctl;
         out_ = out;
-        th_ = std::thread([this] {
+        th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
             std::unique_lock<std::mutex> lk(mu_);
             while (!quit_) {
                 lk.unlock();

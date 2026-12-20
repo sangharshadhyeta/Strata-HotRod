@@ -29,6 +29,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "strata/core/engine_scope.hpp"
+#include "strata/core/engine_fatal.hpp"
 #include "ds4_standin_tune.hpp"
 #include "ds4_rollback.hpp"
 #include "ds4_layer_rule.hpp"
@@ -16181,7 +16182,7 @@ struct Model::Impl {
         };
         size_t eg_u = 0;
         std::future<void> eg_next;
-        if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
+        if (!egu.empty()) eg_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, read_eg), (size_t) 0);
         for (size_t li = 0; li < c.fl_layers.size(); ++li) {
             const int il = c.fl_layers[li];
             Layer& L0 = L[(size_t) il];
@@ -16203,7 +16204,7 @@ struct Model::Impl {
                     eg_next.get();
                     st.engram_ms += now_ms() - te;
                     wp.eg_slot = (int) (eg_u % 2);
-                    if (++eg_u < egu.size()) eg_next = std::async(std::launch::async, read_eg, eg_u);
+                    if (++eg_u < egu.size()) eg_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, read_eg), eg_u);
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -16348,7 +16349,7 @@ struct Model::Impl {
                 engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[k % 2] + (size_t) li * c.C * eg_per);
         };
         std::future<void> eg_next;
-        if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        if (!egs.empty()) eg_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, read_eg), 0);
         for (int k = 0; k < nk; ++k) {
             if (!chunk_go(k)) return halt_end(di, err);   // (a Stop: the chunks every device reaches are done)
             const int64_t p0 = run.p0[(size_t) k];
@@ -16358,7 +16359,7 @@ struct Model::Impl {
                 const double te = now_ms();
                 eg_next.get();
                 if (d.mi == 0) st.engram_ms += now_ms() - te;
-                if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
+                if (k + 1 < nk) eg_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, read_eg), k + 1);
             }
             WinPlan wp;
             wp.par = true;

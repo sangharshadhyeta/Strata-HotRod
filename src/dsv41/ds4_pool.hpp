@@ -24,6 +24,7 @@
 
 #include "ds4_os.hpp"
 #include "ds4_timeline.hpp"
+#include "strata/core/engine_scope.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -42,7 +43,7 @@ class Pool {
 public:
     explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
         for (int i = 0; i < n; ++i) {
-            th_.emplace_back([this] { loop(); });
+            th_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { loop(); }));
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
         }
     }
@@ -200,7 +201,7 @@ public:
         } else {
             low_max_ = std::max(0, std::atoi(v));
         }
-        for (int i = 0; i < n; ++i) th_.emplace_back([this] { loop(); });
+        for (int i = 0; i < n; ++i) th_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { loop(); }));
     }
     /// the guess cap now (0: none) - for the request line
     int guess_cap() {

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "ds4_os.hpp"
+#include "strata/core/engine_scope.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -134,7 +135,7 @@ public:
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
         paths_ = paths;
         direct_ = std::move(direct);
-        for (int i = 0; i < threads; ++i) th_.emplace_back([this] { loop(); });
+        for (int i = 0; i < threads; ++i) th_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { loop(); }));
     }
     void stop() {
         {

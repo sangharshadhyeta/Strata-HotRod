@@ -1,4 +1,5 @@
 // src/qdh/donor_tier.cpp - QDH phase 2, donor pool (v3): the host RAM tier and its reader thread (see include/strata/qdh/donor_tier.hpp).
+#include "strata/core/engine_scope.hpp"
 #include "strata/qdh/donor_tier.hpp"
 
 #include "strata/qdh/row.hpp"
@@ -9,7 +10,7 @@
 namespace strata::qdh {
 
 DonorTier::DonorTier(uint64_t budget_bytes, int n_rows) : budget_(budget_bytes), stats_((size_t) (n_rows > 0 ? n_rows : 1)) {
-    thread_ = std::thread([this] { reader(); });
+    thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { reader(); });
 }
 
 DonorTier::~DonorTier() {

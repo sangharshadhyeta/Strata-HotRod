@@ -3709,7 +3709,7 @@ void FileExpertSource::start_pagecache_warm(const std::vector<std::pair<int32_t,
         std::lock_guard<std::mutex> lk(w->mu);
         w->quit = false;
     }
-    warm_thread_ = std::thread([w, paths, ranges, experts, bytes, run_no]() {
+    warm_thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [w, paths, ranges, experts, bytes, run_no]() {
         sched_param none{};
         (void) sched_setscheduler(0, SCHED_IDLE, &none);   // this thread only (pid 0): runs when nothing else wants the CPU
         std::vector<int> fds;
@@ -4514,7 +4514,7 @@ bool FileExpertSource::pin_cache_complement(
     {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+        for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
         worker();
         for (auto& t : pool) t.join();
     }
@@ -4542,7 +4542,7 @@ bool FileExpertSource::pin_cache_complement(
                 ph[i] = fnv1a64(host + (size_t) (i * kPiece), std::min<uint64_t>(kPiece, bytes - i * kPiece));
         };
         std::vector<std::thread> hth;
-        for (int t = 1; t < 8; ++t) hth.emplace_back(hash_work);
+        for (int t = 1; t < 8; ++t) hth.push_back(strata::core::spawn_in_engine(strata::core::t_engine, hash_work));
         hash_work();
         for (auto& t : hth) t.join();
         uint64_t h = fnv1a64((const uint8_t*) offsets.data(), (uint64_t) (offsets.size() * sizeof(uint64_t)));
@@ -5143,7 +5143,7 @@ void FileExpertSource::conv_fill(std::vector<std::pair<int64_t, int64_t>> list) 
     conv_fill_queued_.store((int64_t) list.size());
     conv_fill_done_.store(0);
     if (list.empty() || !promo_on_.load(std::memory_order_acquire)) return;
-    conv_th_ = std::thread([this, list = std::move(list)]() { conv_fill_run(list); });
+    conv_th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this, list = std::move(list)]() { conv_fill_run(list); });
 }
 
 void FileExpertSource::conv_fill_run(std::vector<std::pair<int64_t, int64_t>> list) {
@@ -5495,7 +5495,7 @@ void FileExpertSource::restore_ram_tier(uint64_t bytes, const std::vector<float>
     // its device alias), which must run on the serve thread that holds the engine's device, not on the restore thread
     const uint64_t unparked = unpark_ram(bytes);
     conv_stop_.store(false, std::memory_order_release);
-    conv_th_ = std::thread([this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
+    conv_th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
 }
 
 void FileExpertSource::restore_run(uint64_t bytes, uint64_t unparked, std::vector<float> usage, std::vector<char> busy) {
@@ -8837,7 +8837,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             if (buf != nullptr) VirtualFree(buf, 0, MEM_RELEASE);
         };
         std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+        for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
         worker();
         for (auto& t : pool) t.join();
         if (bad) {
@@ -8899,7 +8899,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         }
     };
     std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
     worker();
     for (auto& t : pool) t.join();
     if (bad) {
@@ -9136,7 +9136,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     if (deferred) {
         int dev = 0;
         cudaGetDevice(&dev);
-        reg = std::thread([a, &ready, dev] {
+        reg = strata::core::spawn_in_engine(strata::core::t_engine, [a, &ready, dev] {
             cudaSetDevice(dev);
             a->register_slices(ready);
         });

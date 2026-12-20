@@ -1,3 +1,4 @@
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/native_dense.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
@@ -141,7 +142,7 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     };
     const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
     std::vector<std::thread> pool;
-    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    for (unsigned i = 0; i < nt; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, work, nb * i / nt, nb * (i + 1) / nt));
     for (auto& th : pool) th.join();
     return out;
 }

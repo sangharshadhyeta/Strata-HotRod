@@ -35,6 +35,7 @@
 #include "ds4_slotmeta.hpp"
 #include "strata/program/batch_read.hpp"   // --batch's read policy: ReadMode and batch_read_mode (Qwen's, shared header)
 #include "strata/core/io_channel.hpp"
+#include "strata/core/engine_fatal.hpp"
 #include "ds4_io_selftest.hpp"
 #include "ds4_standin_req.hpp"   // S14: a request's own stand-in strictness
 #include "ds4_tune_selftest.hpp"

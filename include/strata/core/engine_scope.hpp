@@ -52,6 +52,16 @@ std::thread spawn_in_engine(EngineId id, F&& fn, A&&... args) {
     });
 }
 
+// the callable fn wrapped so that it runs with t_engine == id: for std::async, whose thread cannot be started by
+// spawn_in_engine: std::async(std::launch::async, in_engine(t_engine, fn), args...); the id is read at the call site
+template <class F>
+auto in_engine(EngineId id, F&& fn) {
+    return [id, f = std::forward<F>(fn)](auto&&... args) mutable -> decltype(auto) {
+        EngineScope scope(id);
+        return f(std::forward<decltype(args)>(args)...);
+    };
+}
+
 // one T per engine id.  Storage is a fixed array of atomic pointers: the fast path is a lock-free load; creation takes a
 // mutex that is itself never destroyed (so the object is valid at any point of process exit).
 template <class T>

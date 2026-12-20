@@ -1,4 +1,5 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+#include "strata/core/engine_scope.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"   // df2_tap_rows: the DFlash2 prompt taps (set_prompt_taps)
@@ -424,7 +425,7 @@ struct HandWorker {
     bool stop = false;
     std::thread th;
     HandWorker() {
-        th = std::thread([this] {
+        th = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
             strata::aux_cpus::pin_current_thread();
             for (;;) {
                 std::packaged_task<bool()> job;
@@ -857,7 +858,7 @@ struct Stager {
         }
         cudaGetDevice(&device);
         for (int t = 0; t < nthreads; ++t)
-            threads.emplace_back([this] {
+            threads.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read).
                 // With --aux-cpus off they take the process's start CPUs minus the host's and the workers' (a new thread
@@ -867,7 +868,7 @@ struct Stager {
                 else if (strata::aux_cpus::enabled()) strata::aux_cpus::pin_current_thread();
                 else strata::aux_cpus::place_copy_thread();
                 work();
-            });
+            }));
         return true;
     }
     ~Stager() {
@@ -4137,10 +4138,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
         if (ple_pending && !ple_next.valid())
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
+            ple_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
                 return ple_gather(c0, b, ple_next_err);
-            });
+            }));
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
             if (!ple_pending) return true;
@@ -4165,10 +4166,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
-                });
+                }));
             }
             ple_buf ^= 1;
             stats_.ms_ple += ms_since(tp);
@@ -4388,7 +4389,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on;
         if (threaded_issue) {
-            issuer = std::thread([&] {
+            issuer = strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                 strata::aux_cpus::pin_current_thread();
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
@@ -5822,7 +5823,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, N, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, N, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -5857,7 +5858,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                                 return true;
-                            });
+                            }));
                         }
                         const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 2 * FF, Kin) : 0;
                         const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, Nout, FF) : 0;
@@ -7086,10 +7087,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return r;
                 }));
             } else
-            next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
+            next_run_ = std::async(std::launch::async, strata::core::in_engine(strata::core::t_engine, [this, tokens, c0, T, p0] {
                 strata::aux_cpus::pin_current_thread();
                 return next_->run_impl(tokens + c0, T, p0, next_err_);
-            });
+            }));
             hand_buf_ ^= 1;
             return true;   // the last stage reports the chunk (on_chunk)
         }
@@ -7937,10 +7938,10 @@ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::st
     try {
         th.reserve((size_t) S - 1);
         for (int s = 1; s < S; ++s)
-            th.emplace_back([&stage_loop, s] {
+            th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&stage_loop, s] {
                 strata::aux_cpus::pin_current_thread();
                 stage_loop(s);
-            });
+            }));
     } catch (const std::exception& ex) {
         fail(std::string("prefill: the cyclic layer split could not start its stage threads: ") + ex.what());
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/engine_scope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <functional>
@@ -19,7 +20,7 @@ public:
         : stream_(stream), release_waits_(std::move(release_waits)) {
         if (threaded) {
             pending_.store(true);
-            worker_ = std::thread([this, graph, device] {
+            worker_ = strata::core::spawn_in_engine(strata::core::t_engine, [this, graph, device] {
                 auto error = cudaSetDevice(device);
                 if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
                 error_ = error;
