@@ -37,3 +37,10 @@ inside the process (no engine start/stop). Reports behind this note: `docs/port-
 3. Per-engine globals (g_layout / g_spec, timeline, learner group, store_gb, diagnostics), a test that loads the same engine twice in one process.
 4. Both loaded at once with a GpuBudget (fixed split), then hand-over by swapping the active model (still fixed split).
 5. The common slot arena: grant / revoke pages between the models, floors, prefetch ahead of a hand-over.
+
+## Update 20 Dec: learner globals (group 2) not needed for a Qwen + DeepSeek pair
+The ~71 file-scope learner variables in src/core/expert_source.cpp (5975-7583) belong to the Qwen engine only. Checked: nothing in src/dsv41
+calls or names them (ds4_layer_rule.hpp, ds4_lowrank.hpp and ds4_os.hpp mention expert_source.cpp in comments only; DeepSeek has its own
+copies). With one Qwen and one DeepSeek in the process they are already per-engine, so converting them to a struct is only needed for a
+second Qwen-shaped engine. Left as is. The shared code that BOTH engines call (expert layout, hadamard spec, decode timeline, store_gb,
+engine threads, fatal handling) is converted (milestone 3).

@@ -4391,7 +4391,7 @@ struct Model::Impl {
                 int fmt;
                 if (tw == nullptr) {
                     std::fprintf(stderr, "ds4: Engram layer %s: engram.embed.weight is missing from the pack\n", id.c_str());
-                    std::exit(2);
+                    if (strata::core::engine_fatal(2)) { err = "engram.embed.weight is missing from the pack"; return false; }   // ENGINE mode: load fails, the process goes on
                 } else if (tw->dtype == "MXFP8") {
                     fmt = 0;
                 } else if (tw->dtype == "Q6_K") {
@@ -4407,7 +4407,7 @@ struct Model::Impl {
                                  "ds4: Engram layer %s: engram.embed.weight type %s is not one the Engram reader handles "
                                  "(MXFP8, Q6_K, Q3_K, IQ4_NL)\n",
                                  id.c_str(), tw->dtype.c_str());
-                    std::exit(2);
+                    if (strata::core::engine_fatal(2)) { err = "engram.embed.weight type " + tw->dtype + " is not supported"; return false; }   // ENGINE mode: load fails
                 }
                 if (fmt == 1 && pk.eg_hd % 256 != 0) {
                     err = "Engram layer " + id + ": Q6_K rows of " + std::to_string(pk.eg_hd) +

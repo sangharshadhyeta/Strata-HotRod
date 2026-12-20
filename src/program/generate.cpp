@@ -1,6 +1,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/io_channel.hpp"
+#include "strata/core/engine_fatal.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -3147,6 +3148,8 @@ static bool start_fallback_restart(const std::string& what, int64_t reserve_mib,
     (void) what; (void) reserve_mib; (void) smaller_chunk; (void) batch_context; (void) loop_cap;
     return false;
 #else
+    // ENGINE mode (strata-duo): the execv would replace the whole process, the other engine included; the engine reports instead
+    if (strata::core::engine_fatal_mode() == strata::core::FatalMode::Engine) return false;
     const int attempt = start_fallback_attempt();
     if (attempt >= kStartFallbackMax || g_start_argv.empty()) return false;
     std::vector<std::string> av;
@@ -14326,7 +14329,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             const char* wio = std::getenv("STRATA_WATCHDOG_IO_S");
             const int io_limit = wio ? std::atoi(wio) : limit * 10;
             if (limit > 0)
-                std::thread([limit, io_limit] {
+                strata::core::spawn_in_engine(strata::core::t_engine, [limit, io_limit] {   // the watchdog belongs to this engine (ENGINE mode)
                     strata::aux_cpus::pin_current_thread();
                     strata::core::Progress& p = strata::core::progress();
                     uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
@@ -14369,7 +14372,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         stall_report(stderr, p.ticks.load() - ticks_at);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);
-                        std::abort();
+                        if (strata::core::engine_fatal(6, strata::core::FatalCall::Abort)) return;   // (6: SIGABRT's number; abort() in PROCESS mode)
                     }
                 }).detach();
         }
@@ -18642,7 +18645,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         if (cudaPeekAtLastError() != cudaSuccess) {
                             io.flush();
                             std::fflush(stderr);
-                            std::_Exit(1);
+                            if (strata::core::engine_fatal(1, strata::core::FatalCall::QuickExit)) strata::core::engine_park();   // #224: no unwind on a dead context
                         }
                         return 1;
                     }
@@ -18654,7 +18657,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         io.printf("ERR %s\n", err.empty() ? "a CUDA fault while reading the prompt" : err.c_str());
                         io.flush();
                         std::fflush(stderr);
-                        std::_Exit(1);
+                        if (strata::core::engine_fatal(1, strata::core::FatalCall::QuickExit)) strata::core::engine_park();   // #224
                     }
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;

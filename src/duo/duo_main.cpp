@@ -3,6 +3,7 @@
 // The chosen engine runs exactly as its own executable would (stdin / stdout through a StdioChannel).  Later milestones start both in
 // one process with a channel each, a front end that routes commands, and a shared slot pool.
 #include "strata/core/engine_entry.hpp"
+#include "strata/core/engine_fatal.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -36,6 +37,8 @@ int main(int argc, char** argv) {
     std::vector<char*> av;
     for (std::string& s : keep) av.push_back(s.data());
     av.push_back(nullptr);
+    // a fatal error of an engine ends that engine only (engine_fatal.hpp); no handler is registered yet, so it still ends the process
+    strata::core::set_engine_fatal_mode(strata::core::FatalMode::Engine);
     static strata::core::StdioChannel io;
     return which == "qwen" ? qwen_main((int) keep.size(), av.data(), io) : ds4_main((int) keep.size(), av.data(), io);
 }

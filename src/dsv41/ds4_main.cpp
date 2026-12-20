@@ -405,7 +405,8 @@ bool gpu_fatal_text(const std::string& e) {
     std::fflush(stderr);
     io.printf("ERR fatal GPU error: %s\n", e.c_str());
     io.flush();
-    std::_Exit(3);   // (not a clean unwind: freeing device memory on a dead context can hang, as the Qwen engine's #224 exit knows)
+    // (not a clean unwind: freeing device memory on a dead context can hang, as the Qwen engine's #224 exit knows)
+    if (strata::core::engine_fatal(3, strata::core::FatalCall::QuickExit)) strata::core::engine_park();
 }
 // DS4_INJECT_FATAL=N (a test hook, off when unset): the Nth GEN request fails with the text of a real fatal error, taking the same path
 bool inject_fatal_now() {

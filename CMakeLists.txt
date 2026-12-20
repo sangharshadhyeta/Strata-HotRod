@@ -266,6 +266,11 @@ if(STRATA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(engine_scope_test PRIVATE Threads::Threads)
   add_test(NAME engine_scope_test COMMAND engine_scope_test)
+  # milestone 3: the ENGINE-mode fatal hook (engine_fatal, per-engine handlers), CPU only
+  add_executable(engine_fatal_test tests/core/engine_fatal_test.cpp)
+  target_include_directories(engine_fatal_test PRIVATE include)
+  target_link_libraries(engine_fatal_test PRIVATE Threads::Threads)
+  add_test(NAME engine_fatal_test COMMAND engine_fatal_test)
   # SPEC-substitute-fit stage 1a: the sample file's format (bf16, both record tags, header check, cap, env switches), CPU only
   add_executable(subfit_samples_test tests/core/subfit_samples_test.cpp src/core/subfit_samples.cpp)
   target_include_directories(subfit_samples_test PRIVATE include)
