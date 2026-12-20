@@ -98,7 +98,7 @@ void act_quant_any(const float* x, int n, ActQ& a);
 void q2_rows_any_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                         int r0, int r1);
 
-/// The process-wide layout (canonical Q2_0 until `expert_layout_load` finds a native pack).
+/// The calling thread's engine's layout (canonical Q2_0 until `expert_layout_load` finds a native pack); one per engine id.
 const ExpertLayout& expert_layout();
 /// The model's residual width and expert FFN width for the kernels that take a geometry argument: the loaded layout's
 /// model_embd / model_ff, or the Qwen3.8 values (cpu::H, cpu::FF) before any load.

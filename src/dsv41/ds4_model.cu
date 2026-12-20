@@ -28,6 +28,7 @@
 #include "ds4_pool.hpp"
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
+#include "strata/core/engine_scope.hpp"
 #include "ds4_standin_tune.hpp"
 #include "ds4_rollback.hpp"
 #include "ds4_layer_rule.hpp"
@@ -1157,7 +1158,7 @@ struct Worker {
     std::function<void()> job;
     bool busy = false, quit = false;
     void start() {
-        th = std::thread([this] {
+        th = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
             for (;;) {
                 std::function<void()> j;
                 {
@@ -4238,10 +4239,10 @@ struct Model::Impl {
             std::vector<std::string> errs(devs.size());
             std::vector<std::thread> th;
             for (size_t di = 0; di < devs.size(); ++di)
-                th.emplace_back([this, di, &errs] {
+                th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this, di, &errs] {
                     std::string e;
                     if (!load_dense((int) di, e)) errs[di] = e;
-                });
+                }));
             for (auto& t : th) t.join();
             for (auto& e : errs)
                 if (!e.empty()) {
@@ -4658,11 +4659,11 @@ struct Model::Impl {
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
-            service = std::thread([this, core] {
+            service = strata::core::spawn_in_engine(strata::core::t_engine, [this, core] {
                 if (core >= 0) pin_self(core);
                 serve_lane();
             });
-            if (ahead_mode > 0) pf_th = std::thread([this] { prefetch_loop(); });
+            if (ahead_mode > 0) pf_th = strata::core::spawn_in_engine(strata::core::t_engine, [this] { prefetch_loop(); });
             tl_writer.start();
         }
         if (o.expert_cache) {
@@ -4679,7 +4680,7 @@ struct Model::Impl {
                     B.st.push_back(cs);
                 }
             }
-            for (SwapBufs& B : sw_bufs) cache_ths.emplace_back([this, &B] { cache_loop(B); });
+            for (SwapBufs& B : sw_bufs) cache_ths.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this, &B] { cache_loop(B); }));
         }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
@@ -6087,7 +6088,7 @@ struct Model::Impl {
         if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, devs[0].id) == cudaSuccess && khz > 0) pc_khz = khz;
         pcie_upload_mt();
         pc_maxcyc = (long long) (0.05 * (double) pc_khz * 1000.0);   // 50 ms of SM cycles
-        pc_th = std::thread([this] { pc_loop(); });
+        pc_th = strata::core::spawn_in_engine(strata::core::t_engine, [this] { pc_loop(); });
         pcie_on = true;
         std::fprintf(stderr, "ds4: DS4_PCIE_BALANCE: on (the misses the store holds may take a PCIe copy; staging %.2f GB)\n",
                      2.0 * kPicks * (double) blob / 1e9);
@@ -6940,7 +6941,7 @@ struct Model::Impl {
             if (lend_on) lend_request();   // (DS4_LEND: no warm-up to wait for: the first fill now)
             return;
         }
-        warm_bg = std::thread([this] {
+        warm_bg = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
             std::lock_guard<std::mutex> lk(warm_mu);
             if (flow_used.load() || quit.load()) return;
             const double tw = now_ms();
@@ -8925,7 +8926,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         std::vector<std::thread> th;
         for (int t = 0; t < 12; ++t)
-            th.emplace_back([&] {
+            th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                 uint8_t *stage = nullptr, *stage2 = nullptr;
                 cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
                 cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
@@ -8955,7 +8956,7 @@ struct Model::Impl {
                 }
                 if (stage) cudaFreeHost(stage);
                 if (stage2) cudaFreeHost(stage2);
-            });
+            }));
         for (auto& t : th) t.join();
         if (failed.load()) {
             err = ferr;
@@ -9015,7 +9016,7 @@ struct Model::Impl {
             std::atomic<bool> rfail{false};
             std::vector<std::thread> rt;
             for (int t = 0; t < 12 && ram_held > 0; ++t)
-                rt.emplace_back([&] {
+                rt.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                     for (size_t i; (i = ri.fetch_add(1)) < (size_t) ram_held;) {
                         const Layer& l = L[(size_t) warm[i].layer];
                         if (!read_mx_file(l, warm[i].e, ram_slots[i])) rfail.store(true);
@@ -9023,7 +9024,7 @@ struct Model::Impl {
                             os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) warm[i].e * l.mx_stride[r],
                                        mx_part_bytes(l, r), false);
                     }
-                });
+                }));
             for (auto& t : rt) t.join();
             if (rfail.load()) {
                 err = "reading the RAM tier's experts from the model's files failed";
@@ -9031,7 +9032,7 @@ struct Model::Impl {
             }
             for (int i = 0; i < ram_held; ++i) L[(size_t) warm[(size_t) i].layer].ram[(size_t) warm[(size_t) i].e] = i;
             if (ram_held > 0) ram_free.push_back(ram_held);
-            if (o.expert_cache && ram_held > 0) ram_th = std::thread([this] { ram_loop(); });
+            if (o.expert_cache && ram_held > 0) ram_th = strata::core::spawn_in_engine(strata::core::t_engine, [this] { ram_loop(); });
             if (o.verbose)
                 std::fprintf(stderr, "ds4: RAM tier: %d experts (%.1f GB of RAM), the hottest after VRAM's; the other %zu "
                                      "read from the model's files (%.1f s)\n",
@@ -9045,10 +9046,10 @@ struct Model::Impl {
         std::atomic<size_t> wi{0};
         std::vector<std::thread> wt;
         for (int t = 0; t < 12 && nw > 0; ++t)
-            wt.emplace_back([&] {
+            wt.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                 std::vector<uint8_t> buf(maxb);
                 for (size_t i; (i = wi.fetch_add(1)) < nw;) read_mx(L[(size_t) warm[i].layer], warm[i].e, buf.data());
-            });
+            }));
         for (auto& t : wt) t.join();
         if (o.verbose && nw > 0)
             std::fprintf(stderr, "ds4: %zu CPU-lane experts read ahead (%.1f GB) in %.1f s\n", nw,
@@ -9206,7 +9207,7 @@ struct Model::Impl {
         std::atomic<int64_t> done_b{0};
         std::vector<std::thread> th;
         for (int t = 0; t < 12 && !jobs.empty(); ++t)
-            th.emplace_back([&] {
+            th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                 for (size_t i; (i = ji.fetch_add(1)) < jobs.size() && !bad.load();) {
                     const Job& j = jobs[i];
                     const Layer& l = L[(size_t) j.layer];
@@ -9222,7 +9223,7 @@ struct Model::Impl {
                         std::fprintf(stderr, "ds4: copying experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
                                      db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
-            });
+            }));
         for (auto& t : th) t.join();
         if (bad.load()) {
             err = "copying the CPU lane's experts from the model's files failed";
@@ -9320,7 +9321,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         std::vector<std::thread> th;
         for (int t = 0; t < nth; ++t)
-            th.emplace_back([&] {
+            th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [&] {
                 std::vector<uint8_t> region(maxr);
                 uint8_t *stage = nullptr, *stage2 = nullptr;
                 cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
@@ -9371,7 +9372,7 @@ struct Model::Impl {
                 }
                 if (stage) cudaFreeHost(stage);
                 if (stage2) cudaFreeHost(stage2);
-            });
+            }));
         for (auto& t : th) t.join();
         if (failed.load()) {
             err = ferr;
@@ -9657,8 +9658,10 @@ struct Model::Impl {
         store_rr_margin_saved_ = store_rr_margin_seen_;
     }
     double store_gb() const {
-        static double cached = -2.0;   // (decided once: the layout of the blobs depends on it)
-        if (cached > -1.5) return cached;
+        struct Cache { double v = -2.0; };   // (decided once per engine: the layout of the blobs depends on it)
+        static strata::core::PerEngine<Cache> per_engine;
+        Cache& cached = per_engine.get();
+        if (cached.v > -1.5) return cached.v;
         double gb = o.ssd_cache_gb;
         if (const char* v = std::getenv("DS4_STORE_GB")) gb = std::atof(v);
         if (!pk.gguf) gb = 0.0;
@@ -9672,7 +9675,8 @@ struct Model::Impl {
             const double room = avail == ~uint64_t{0} ? 0.0 : (double) avail / 1e9 - store_rr_gb_;
             gb = room >= 4.0 ? std::min(store_cap_gb(), room) : 0.0;
         }
-        return cached = gb;
+        cached.v = gb;
+        return gb;
     }
     // The auto size is decided again here, after the weights are on the GPU: on a unified-memory machine (Strix Halo) the GPU's
     // allocations come out of the same RAM the store would use, and the first estimate (made at the layout, before any upload)
@@ -9904,7 +9908,7 @@ struct Model::Impl {
                      (double) n * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0,
                      tail.empty() ? "" : "; the rest is read in the background");
         if (tail.empty()) return;
-        store_bg = std::thread([this, tail, leave] {
+        store_bg = strata::core::spawn_in_engine(strata::core::t_engine, [this, tail, leave] {
             const double tb = now_ms();
             size_t got = 0;
             std::vector<std::pair<int, int>> piece;
@@ -11089,7 +11093,7 @@ struct Model::Impl {
         LaPool() {
             const int nth = std::getenv("DS4_LA_THREADS") ? std::atoi(std::getenv("DS4_LA_THREADS")) : 3;
             for (int i = 0; i < nth; ++i)
-                std::thread([this] {
+                strata::core::spawn_in_engine(strata::core::t_engine, [this] {
                     for (;;) {
                         std::pair<const void*, size_t> r;
                         {
@@ -12846,7 +12850,7 @@ struct Model::Impl {
         if (const char* v = std::getenv("DS4_RING_COST")) ring_cost = std::atoi(v) != 0;
         if (const char* v = std::getenv("DS4_RING_COST_EXTRA")) ring_cost_extra = std::max(0.0, std::atof(v));
         ring_on = true;
-        ring_th = std::thread([this] { ring_loop(); });
+        ring_th = strata::core::spawn_in_engine(strata::core::t_engine, [this] { ring_loop(); });
         pcie_init();   // (DS4_PCIE_BALANCE: the copies run on the ring thread, so after it)
         std::fprintf(stderr,
                      "ds4: ring: %d VRAM slots (%.2f GB) filled ahead from the RAM store (guesses 1-2 layers ahead), %s; a pick uses its slot only if the copy landed before its layer\n",
@@ -13561,7 +13565,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: DS4_LEND: off (the fill's staging or stream would not allocate)\n");
             return;
         }
-        lend_th = std::thread([this] { lend_loop(); });
+        lend_th = strata::core::spawn_in_engine(strata::core::t_engine, [this] { lend_loop(); });
     }
     // the fill thread: each planned expert's blob is built from its host parts (parts_to_blob, the cache's own layout) into the staging
     // buffer and copied into the arena on lend_st. Between two copies it looks at lend_stop; lend_reclaim waits for lend_busy to fall.
@@ -16321,7 +16325,7 @@ struct Model::Impl {
         }
         std::atomic<bool> ra_stop{false};
         std::thread ra;
-        if (file_experts && !S.b.empty()) ra = std::thread([this, &S, di, &ra_stop] { read_ahead(S, di, ra_stop); });
+        if (file_experts && !S.b.empty()) ra = strata::core::spawn_in_engine(strata::core::t_engine, [this, &S, di, &ra_stop] { read_ahead(S, di, ra_stop); });
         struct Join {   // (every way out of the run: the read-ahead ends before S does)
             std::atomic<bool>& stop;
             std::thread& th;

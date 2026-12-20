@@ -260,6 +260,12 @@ target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
+  # milestone 3 of the single-engine process: the per-engine scope (EngineScope, spawn_in_engine, PerEngine), CPU only
+  add_executable(engine_scope_test tests/core/engine_scope_test.cpp)
+  target_include_directories(engine_scope_test PRIVATE include)
+  find_package(Threads REQUIRED)
+  target_link_libraries(engine_scope_test PRIVATE Threads::Threads)
+  add_test(NAME engine_scope_test COMMAND engine_scope_test)
   # SPEC-substitute-fit stage 1a: the sample file's format (bf16, both record tags, header check, cap, env switches), CPU only
   add_executable(subfit_samples_test tests/core/subfit_samples_test.cpp src/core/subfit_samples.cpp)
   target_include_directories(subfit_samples_test PRIVATE include)

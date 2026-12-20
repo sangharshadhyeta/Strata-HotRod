@@ -1,5 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/core/engine_scope.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 
 #include <atomic>
@@ -18,10 +19,11 @@
 
 namespace strata::kernels::cpu {
 namespace {
-ExpertLayout g_layout;
+// one layout per engine (engine 0 is the single engine's): a second native pack load in another engine no longer overwrites it
+strata::core::PerEngine<ExpertLayout> g_layout;
 }
 
-const ExpertLayout& expert_layout() { return g_layout; }
+const ExpertLayout& expert_layout() { return g_layout.get(); }
 
 int cpu_isa_cap() {
     // STRATA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
@@ -449,7 +451,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         L.total = (uint64_t) n_layers * (uint64_t) n_expert * (uint64_t) BLOB;
         hadamard_set({});
-        g_layout = L;
+        g_layout.get() = L;
         return true;
     }
 #if !defined(STRATA_NATIVE_EXPERTS)
@@ -670,7 +672,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
         }
     }
-    g_layout = L;
+    g_layout.get() = L;
     return true;
 #endif
 }

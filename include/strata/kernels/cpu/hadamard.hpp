@@ -37,10 +37,10 @@ struct HadamardSpec {
 /// Parses `path` (hadamard.txt) for a model of `n_layers` layers.  False with a reason when it is malformed.
 bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, std::string& err);
 
-/// The process-wide spec (set by expert_layout_load from the pack; empty for every other pack).
+/// The calling thread's engine's spec (set by expert_layout_load from the pack; empty for every other pack).
 const HadamardSpec& hadamard_spec();
 void hadamard_set(HadamardSpec h);
-/// The sign vector of `width` in the process-wide spec, or nullptr (identity signs).  The pointer stays valid
+/// The sign vector of `width` in the calling engine's spec, or nullptr (identity signs).  The pointer stays valid
 /// until the next hadamard_set.
 const float* hadamard_signs(int width);
 

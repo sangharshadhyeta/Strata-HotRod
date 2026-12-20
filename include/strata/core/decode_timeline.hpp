@@ -30,6 +30,8 @@
 #include <system_error>
 #include <vector>
 
+#include "strata/core/engine_scope.hpp"
+
 namespace strata::decode_timeline {
 
 struct Layer { std::atomic<uint64_t> seq{0}; int64_t t[7]; int32_t layer, n_tok, misses, jobs; uint32_t win; uint8_t first; };
@@ -46,20 +48,25 @@ struct State {
     std::atomic<uint32_t> win{0};
     std::atomic<int32_t> last_layer{-1};
     std::atomic<int> workers{0};
+    // the writer's cursors (tick only; one writer thread per engine): the newest whole window of the last write and of the
+    // write before it (-1: none), and the first entries from the last switch-on
+    int64_t hi_prev = -1, hi_prev2 = -1;
+    uint64_t from_layer = 0, from_read = 0;
 };
-// (static storage: the atomics are trivially destructible, so an I/O thread may still stamp while the process ends)
-inline State g_state;
+// one ring per engine (strata::core::PerEngine: the calling thread's engine picks it; engine 0 is the single-engine ring).
+// Objects are leaked on purpose: an I/O thread may still stamp while the process ends.
+inline strata::core::PerEngine<State> g_state;
 
 inline int64_t ns(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
 }
 inline int64_t ns() { return ns(std::chrono::steady_clock::now()); }
 inline const int64_t g_base = ns();               // the run's one clock: the chunks' times are us after it
-inline bool on() { return g_state.on.load(std::memory_order_relaxed); }
+inline bool on() { return g_state.get().on.load(std::memory_order_relaxed); }
 
 // the CPU lane, when a layer's answer is posted (t: the seven stamps above)
 inline void layer(int32_t li, int32_t n_tok, int32_t misses, int32_t jobs, const int64_t* t) {
-    State& s = g_state;
+    State& s = g_state.get();
     const int32_t last = s.last_layer.exchange(li, std::memory_order_relaxed);
     if (li < last) s.win.fetch_add(1, std::memory_order_relaxed);
     const uint64_t i = s.layer_next.fetch_add(1, std::memory_order_relaxed);
@@ -77,7 +84,7 @@ inline void layer(int32_t li, int32_t n_tok, int32_t misses, int32_t jobs, const
 }
 // an I/O thread, after a read (a demand read the CPU lane waits for, or a guess)
 inline void read(int32_t li, bool demand, int64_t t0) {
-    State& s = g_state;
+    State& s = g_state.get();
     static thread_local int worker = -1;
     if (worker < 0) worker = s.workers.fetch_add(1, std::memory_order_relaxed);
     const int64_t t1 = ns();
@@ -96,7 +103,7 @@ inline void read(int32_t li, bool demand, int64_t t0) {
 
 // one round of the writer: the CTL file read, the windows finished since the last write written as a chunk
 inline void tick(const char* ctl, const char* out) {
-    State& s = g_state;
+    State& s = g_state.get();
     char c = '0';
     if (FILE* f = std::fopen(ctl, "rb")) {
         if (std::fread(&c, 1, 1, f) != 1) c = '0';
@@ -104,8 +111,11 @@ inline void tick(const char* ctl, const char* out) {
     }
     const bool want = c == '1';
     // the newest whole window of the last write and of the write before it (-1: none); the entries from this switch-on on
-    static int64_t hi_prev = -1, hi_prev2 = -1;
-    static uint64_t from_layer = 0, from_read = 0;
+    // (the writer's own cursors live in the engine's State: one writer per engine, as the rings)
+    int64_t& hi_prev = s.hi_prev;
+    int64_t& hi_prev2 = s.hi_prev2;
+    uint64_t& from_layer = s.from_layer;
+    uint64_t& from_read = s.from_read;
     if (want != s.on.load(std::memory_order_relaxed)) {
         s.on.store(want, std::memory_order_relaxed);
         hi_prev = hi_prev2 = -1;

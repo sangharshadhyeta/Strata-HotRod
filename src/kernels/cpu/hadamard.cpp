@@ -1,6 +1,8 @@
 // src/kernels/cpu/hadamard.cpp - see include/strata/kernels/cpu/hadamard.hpp.
 #include "strata/kernels/cpu/hadamard.hpp"
 
+#include "strata/core/engine_scope.hpp"
+
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -8,15 +10,17 @@
 
 namespace strata::kernels::cpu {
 namespace {
-HadamardSpec g_spec;
+// one spec per engine (engine 0 is the single engine's)
+strata::core::PerEngine<HadamardSpec> g_spec;
 }
 
-const HadamardSpec& hadamard_spec() { return g_spec; }
-void hadamard_set(HadamardSpec h) { g_spec = std::move(h); }
+const HadamardSpec& hadamard_spec() { return g_spec.get(); }
+void hadamard_set(HadamardSpec h) { g_spec.get() = std::move(h); }
 
 const float* hadamard_signs(int width) {
-    const auto it = g_spec.signs.find(width);
-    return it == g_spec.signs.end() ? nullptr : it->second.data();
+    const HadamardSpec& spec = g_spec.get();
+    const auto it = spec.signs.find(width);
+    return it == spec.signs.end() ? nullptr : it->second.data();
 }
 
 bool hadamard_parse(const std::string& path, int64_t n_layers, HadamardSpec& h, std::string& err) {

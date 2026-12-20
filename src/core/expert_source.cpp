@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/decode_timeline.hpp"
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -778,7 +779,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     // the prefetch's own residency checks (copy_from_files) run on io_pf_ and do not need it
     if (const char* sv = std::getenv("STRATA_IO_STATS")) io_stats_ = std::atoi(sv) != 0;
     io_quit_ = false;
-    for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
+    for (int i = 0; i < io_threads_; ++i) io_workers_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { io_worker(); }));
 #else
     (void) on; (void) threads;
 #endif
@@ -2035,7 +2036,7 @@ void FileExpertSource::run_fill(size_t nt, const std::function<void()>& work) {
     if (!fill_pool_on_) {
         std::vector<std::thread> th;
         const auto tc = tnow();
-        for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
+        for (size_t t = 1; t < nt; ++t) th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, work));
         t_pf_thread_us_.fetch_add(us_since(tc), std::memory_order_relaxed);
         work();
         const auto tj = tnow();
@@ -2049,7 +2050,7 @@ void FileExpertSource::run_fill(size_t nt, const std::function<void()>& work) {
         std::lock_guard<std::mutex> lk(fill_mu_);
         if (fill_th_.empty()) {   // the persistent helpers: fetch_threads_ - 1 of them, made by the first pooled call
             const size_t n = (size_t) std::max(1, fetch_threads_ - 1);
-            for (size_t i = 0; i < n; ++i) fill_th_.emplace_back([this] { fill_worker(); });
+            for (size_t i = 0; i < n; ++i) fill_th_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { fill_worker(); }));
         }
         job.want = std::min(nt - 1, fill_th_.size());
         if (job.want > 0) fill_q_.push_back(&job);
@@ -3121,7 +3122,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
         model_w_.clear();
         model_b_.clear();
     }
-    thread_ = std::thread([this] {
+    thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
         strata::aux_cpus::pin_current_thread();
         run();
     });
@@ -9417,10 +9418,10 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
         }
     }
     if (ring) {   // STRATA_RING: the filler threads read the file tier themselves (one card: checked by foresight_swap_from_env)
-        for (int t = 0; t < ring_threads; ++t) ring_fillers_.emplace_back([this, t] { ring_fill_loop(t); });
+        for (int t = 0; t < ring_threads; ++t) ring_fillers_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this, t] { ring_fill_loop(t); }));
         return true;
     }
-    filler_ = std::thread([this] { fill_loop(); });
+    filler_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { fill_loop(); });
     return true;
 }
 
