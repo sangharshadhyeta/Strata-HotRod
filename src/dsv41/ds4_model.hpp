@@ -47,7 +47,7 @@ struct Options {
     // STRATA_KV_GROW=1; --no-kv-grow or STRATA_KV_GROW=0). On by default, as on Qwen (generate.cpp:715).
     // kv_grow_floor: the fewest expert slots a grow may leave on the card.
     bool kv_grow = true;
-    int64_t kv_grow_init = 4096, kv_grow_step = 8192, kv_grow_floor = 128;
+    int64_t kv_grow_init = 4096, kv_grow_step = 8192, kv_grow_floor = 0;   // floor 0: computed (Impl::arena_floor: each layer's experts-per-word picks + its spare slot)
     std::string profile;              // expert hit counts (read to place the hottest experts in VRAM, written back)
     // --profile-readonly: read the profile to place the experts, never write it back.  Without this the run's routing
     // counts go into the file, so the next run places experts differently and greedy output / KL move between runs.

@@ -6722,8 +6722,8 @@ struct Model::Impl {
             kept += cap;
             if (cap < l.n_slots) cuts.emplace_back(&l, cap);
         }
-        if (kept < o.kv_grow_floor) {
-            err = "kv-grow: the experts would drop to " + std::to_string(kept) + " slots, below the floor " + std::to_string(o.kv_grow_floor) + "; nothing changed";
+        if (kept < arena_floor()) {
+            err = "kv-grow: the experts would drop to " + std::to_string(kept) + " slots, below the floor " + std::to_string(arena_floor()) + "; nothing changed";
             return false;
         }
         for (auto& cc : cuts) {
@@ -6858,7 +6858,7 @@ struct Model::Impl {
         if (fr0 < want) {
             const int64_t need = (want - fr0 + gl - 1) / gl;
             A2 = std::max<int64_t>(1, A - need);
-            while (A2 < A && kvg_kept_at(A2) < o.kv_grow_floor) ++A2;
+            while (A2 < A && kvg_kept_at(A2) < arena_floor()) ++A2;
             if (A2 > std::max<int64_t>(1, A - need)) note = " (the experts' floor: the arena keeps more than the reserve asks)";
         } else if (A < full) {
             A2 = std::min<int64_t>(full, A + (fr0 - want) / gl);
@@ -6907,6 +6907,16 @@ struct Model::Impl {
         return true;
     }
 
+    // the fewest expert slots the arena keeps resident.  Each layer needs as many different resident experts as the model activates per token
+    // (a stand-in for each pick, never all picks on one expert; the hottest ones by the profile, which kvg_cut keeps by heat) plus the layer's spare slot for the swaps; STRATA_KV_GROW_FLOOR / the
+    // option overrides.  The layers are the routed trunk layers that have experts on the card's side (not the CPU-only ones, not the drafter's).
+    int64_t arena_floor() const {
+        if (o.kv_grow_floor > 0) return o.kv_grow_floor;
+        int64_t n = 0;
+        for (const Layer& l : L)
+            if (!l.mtp && !l.cpu_only && l.n_exp > 0) n += std::min<int64_t>(l.n_exp, (int64_t) g.k_exp + 1);   // (the MODEL's k - 6 - not the faster mode's 5: a read must not degrade)
+        return std::max<int64_t>(n, 1);
+    }
     // the K/V to `target` cells. With kvg_on the arena gives its top chunks (a grow: the experts in them leave, the hotter ones
     // move into kept slots first) or takes them back (a trim: the K/V gives its rows' chunks, then the experts refill the slots).
     bool kvg_resize(int64_t target, std::string& err) {
@@ -7056,7 +7066,7 @@ struct Model::Impl {
                              "(step %lld, floor %lld) holds %.1f MB and returns %.1f MB = %lld expert slots of %.1f MB "
                              "(the start line below says what is mapped)\n",
                      (long long) p.max_context, (double) p.whole / 1e6, ss.size(), (long long) p.start,
-                     (long long) o.kv_grow_step, (long long) o.kv_grow_floor, (double) p.at_start / 1e6, (double) p.back / 1e6,
+                     (long long) o.kv_grow_step, (long long) arena_floor(), (double) p.at_start / 1e6, (double) p.back / 1e6,
                      (long long) p.slots_back, (double) p.slot_bytes / 1e6);
     }
 
@@ -8826,7 +8836,7 @@ struct Model::Impl {
                 double mxu = 0.0;
                 for (const Layer& l : L)
                     if (l.grp == (int) gi && l.n_exp > 0) mxu = std::max(mxu, (double) unit(l));
-                budget = std::max(budget, (double) o.kv_grow_floor * mxu);
+                budget = std::max(budget, (double) arena_floor() * mxu);
             }
             if (charged && room < 1e300) {   // (each member's slots charged: the group's share of the room)
                 double all = 0;
@@ -17262,7 +17272,7 @@ struct Model::Impl {
                 }
             }
             if (all) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(pf_only ? 1 : 50));   // (an APPENDS read polls for its workers every millisecond: no 50 ms steps in a read that is GPU-bound)
         }
         for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
             if (!e.empty() && e != kHalted) {
@@ -17401,7 +17411,7 @@ struct Model::Impl {
         }
         std::vector<std::pair<int, int>> cold;   // (STRATA_PROMPT_TAIL: after the tick's decay, before the settle's swap rounds)
         if (tail_k >= 0) tail_seed(T_last, cold);
-        cache_settle();
+        if (!pf_only) cache_settle();   // (an APPENDS read - the donor reading while the other model decodes - never waits for the swaps: they go on rotating, and the next tick takes the landed ones in)
         for (const auto& x : cold) tail_vram += L[(size_t) x.first].slot[(size_t) x.second] >= 0;
         const int nr = std::min(T_last, tap_cap);
         if (!seed_drafter(conv.pos - nr, nr, 0, err)) return false;
