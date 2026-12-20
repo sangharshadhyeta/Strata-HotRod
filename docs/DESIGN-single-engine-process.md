@@ -44,3 +44,17 @@ calls or names them (ds4_layer_rule.hpp, ds4_lowrank.hpp and ds4_os.hpp mention 
 copies). With one Qwen and one DeepSeek in the process they are already per-engine, so converting them to a struct is only needed for a
 second Qwen-shaped engine. Left as is. The shared code that BOTH engines call (expert layout, hadamard spec, decode timeline, store_gb,
 engine threads, fatal handling) is converted (milestone 3).
+
+## Update 20 Dec (evening): hand-over must not pause prefill or decode
+Requirement (user): during a hand-over neither the incoming nor the running engine stops reading prompts or decoding.
+What exists (commit "DeepSeek VRAM <reserve_mib>", and Qwen's --vram-elastic VRAM command) does NOT meet it: both run between requests, drain
+what is in flight first (kvg_quiesce / adapt_quiesce), and Qwen's calls cudaDeviceSynchronize, which would stall the other engine on the card.
+Measured (duo, RTX 3060): Qwen VRAM shrink 2702 -> 1362 slots in 5 ms, regrow in 67 ms; the cost is small but it is a stop.
+Design that meets it:
+1. The incoming engine starts at once with the slots it has; slots arrive in small steps (one VMM chunk / one 512 MiB segment per step) applied
+   at the engine's own window boundary (the place its decode loop already runs quiet-point work), never a drain of the whole engine.
+2. New slots are filled by the existing background paths (adaptive promotion / look-ahead), so the engine keeps decoding while they fill.
+3. The outgoing engine is idle by definition; its shrink runs in the same small steps, with per-engine stream syncs (never cudaDeviceSynchronize).
+4. Both engines reserve address space for a MAXIMUM arena (--arena-max-mib DeepSeek, --cache-max-mib Qwen) and map only the current grant:
+   one behaviour for both engines (user: where they differ, pick one). The hand-over moves mapped chunks, not allocations.
+5. Prefetch ahead of the hand-over: the incoming engine's hottest experts are mapped/filled before the outgoing one stops.
