@@ -15495,6 +15495,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         uint64_t ram_last_given = 0;
         // G6: the bytes the last pass unparked (the places madvised back); a refill of them is the tier's own RAM
         uint64_t ram_unparked = 0;
+        // RAM hold (the RAM command): set when `RAM <reserve>` gave places back to other programs.  While it is set the guard and the
+        // between-requests restore never unpark or read back places (only the give-back runs); cleared by `RAM <reserve>` in the grow
+        // direction and by `RAM release`.  ram_held_last: the last request ran under the hold, so its drop is not measured or learned.
+        bool ram_hold = false;
+        bool ram_held_last = false;
         const std::string ram_rkey = ram_reserve_key(o);
         {
             const auto learned = vram_reserve_read(ram_reserve_path(o));
@@ -15698,15 +15703,31 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             }
             // RAM [reserve_mib]: between requests, not a request.  The RAM counterpart of VRAM: the RAM tier gives its places back (the guard's own
             // give_back_ram: madvise, the places parked) until reserve_mib of RAM is available to other programs - the donor model taking the
-            // machine's RAM while this one is idle - or, when more than that is available, takes parked places back (unpark_ram).  The next
-            // request's guard restores the rest by its own rules, so nothing needs a hold.  Bare RAM: the conversation cache's floor.
+            // machine's RAM while this one is idle - or, when more than that is available, takes parked places back (unpark_ram).  The hold
+            // below keeps the guard and the restore from taking the given-back places back.  Bare RAM: the conversation cache's floor.
+            // RAM release: unparks every parked place and clears the hold (the RAM tier is whole again for the next request).
+            // A shrink that gave places back sets the hold (ram_hold): the guard and the restore do not take them back until a grow.
             if (line.rfind("RAM", 0) == 0 && (line.size() == 3 || line[3] == ' ')) {
                 std::string rerr;
                 char* rend = nullptr;
-                const bool rbare = line.find_first_not_of(' ', 3) == std::string::npos;
+                const size_t rarg = line.find_first_not_of(' ', 3);
+                const bool rrelease = rarg != std::string::npos && line.substr(rarg, line.find_last_not_of(' ') - rarg + 1) == "release";
+                const bool rbare = rarg == std::string::npos;
                 const long long rreserve = rbare ? (long long) o.conversation_cache_min_free_mib : std::strtoll(line.c_str() + 3, &rend, 10);
-                if (!rbare && (rend == line.c_str() + 3 || rreserve < 0)) rerr = "RAM: expected RAM [reserve_mib]";
+                if (!rrelease && !rbare && (rend == line.c_str() + 3 || rreserve < 0)) rerr = "RAM: expected RAM [reserve_mib] or RAM release";
                 else if (batch_on()) rerr = "RAM: not while batch slots are decoding";
+                else if (rrelease) {
+                    adapt_quiesce();   // staged swaps keep the tier from releasing places: they land first
+                    const uint64_t parked_before = src.parked_ram_bytes();
+                    const uint64_t got = parked_before > 0 ? src.unpark_ram(parked_before) : 0;
+                    if (ram_hold) std::fprintf(stderr, "strata serve: RAM hold cleared (RAM release: %.2f GiB of parked RAM tier places back)\n", got / 1073741824.0);
+                    ram_hold = false;
+                    // the guard's drop reference: what this command changed is not a request's drop
+                    const auto rrel = strata::core::sample_host_memory();
+                    if (rrel) ram_prev_after = rrel->available;
+                    ram_prev_free = src.free_place_bytes();
+                    io.printf("RAM released unparked_mib=%lld parked_mib=%lld\n", (long long) (got >> 20), (long long) (src.parked_ram_bytes() >> 20));
+                }
                 else if (!src.can_give_back()) rerr = "RAM: this RAM tier has no private pages to give back (it is pinned, file-backed or absent)";
                 else if (auto rmem = strata::core::sample_host_memory(); !rmem) rerr = "RAM: the available memory cannot be read here";
                 else {
@@ -15717,11 +15738,23 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if (shrink) moved = src.give_back_ram(want_avail - rmem->available, drive.d.usage);
                     else if (src.parked_ram_bytes() > 0) moved = src.unpark_ram(rmem->available - want_avail);
                     const auto rafter = strata::core::sample_host_memory();
+                    if (shrink && moved > 0 && !ram_hold) {
+                        ram_hold = true;
+                        std::fprintf(stderr, "strata serve: RAM hold set: the RAM tier stays given back (%.2f GiB parked) until RAM <reserve> in the grow direction or RAM release; requests run with the smaller tier\n",
+                                     src.parked_ram_bytes() / 1073741824.0);
+                    } else if (!shrink && ram_hold) {
+                        ram_hold = false;
+                        std::fprintf(stderr, "strata serve: RAM hold cleared (RAM %lld MiB: %.2f GiB of parked RAM tier places back)\n", rreserve, moved / 1073741824.0);
+                    }
+                    // the guard's drop reference: the places this command gave back or took back are not a request's drop
+                    if (rafter) ram_prev_after = rafter->available;
+                    ram_prev_free = src.free_place_bytes();
                     std::fprintf(stderr, "strata serve: RAM %lld MiB kept available: the RAM tier %s %.2f GiB (%.2f GiB parked now, %.2f GiB available)\n",
                                  rreserve, shrink ? "gave back" : "took back", moved / 1073741824.0, src.parked_ram_bytes() / 1073741824.0,
                                  rafter ? rafter->available / 1073741824.0 : 0.0);
-                    io.printf("RAM reserve_mib=%lld %s_mib=%lld parked_mib=%lld ram_available_mib=%lld\n", rreserve, shrink ? "gave" : "took",
-                              (long long) (moved >> 20), (long long) (src.parked_ram_bytes() >> 20), (long long) (rafter ? rafter->available >> 20 : 0));
+                    io.printf("RAM reserve_mib=%lld %s_mib=%lld parked_mib=%lld ram_available_mib=%lld hold=%d\n", rreserve, shrink ? "gave" : "took",
+                              (long long) (moved >> 20), (long long) (src.parked_ram_bytes() >> 20), (long long) (rafter ? rafter->available >> 20 : 0),
+                              ram_hold ? 1 : 0);
                 }
                 if (!rerr.empty()) io.printf("ERR %s\n", rerr.c_str());
                 io.flush();
@@ -15812,7 +15845,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             if (ram_guard_on && src.can_give_back()) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 auto mem = strata::core::sample_host_memory();
-                if (mem && ram_first) {
+                // (not while held: a given-back tier has more RAM free than a sized one, so the gap would be learned wrong)
+                if (mem && ram_first && !ram_hold && !ram_held_last) {
                     // the first request: how far the available RAM was from floor + margin when it started.  Short by
                     // `over` means the gap grows by that; room to spare means it comes down (never below 0)
                     ram_first = false;
@@ -15837,7 +15871,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 // G6: the unparked bytes of the last pass (ram_unparked, set by its unpark below); this pass starts from 0
                 const uint64_t ram_unparked_prev = ram_unparked;
                 ram_unparked = 0;
-                if (mem && ram_prev_after > 0) {   // every request after the first is a measurement (a rise is a drop of 0)
+                // no measurement while held, nor of a drop over a request that ran held (a given-back tier is not this start's RAM use):
+                // nothing it would learn (ram_learn, the margin, the read bpt) is written from them
+                if (mem && ram_prev_after > 0 && !ram_hold && !ram_held_last) {   // every request after the first is a measurement (a rise is a drop of 0)
                     // growth over one request (another program, the prompt's state, the server's own allocations): the
                     // largest such drop becomes the margin.  Free places taken over the request are the tier refilling
                     // itself (unparked places, promotions): RAM it gives back on demand, not growth the margin must cover;
@@ -15862,7 +15898,6 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                          (long long) ram_read_bpt_seen, (long long) ram_read_tok_seen);
                         }
                     }
-                    ram_last_read_tokens = 0;
                     // G7: automatic, both ways.  The learned margin (last start's) stands only until this start has two
                     // measurements; from then on the margin is this start's own second-largest drop, which can go DOWN as
                     // well as up - a wrong learned value corrects itself within two requests, no file to edit.  The file
@@ -15904,7 +15939,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                  got / 1073741824.0, whole / 1073741824.0,
                                  after ? after->available / 1073741824.0 : 0.0,
                                  after ? strata::core::memory_source_name(after->source) : "?");
-                } else if (mem && mem->available > floor + ram_margin + band && src.parked_ram_bytes() > 0) {
+                } else if (mem && !ram_hold && mem->available > floor + ram_margin + band && src.parked_ram_bytes() > 0) {
                     // RAM is back (a long prompt's state freed, another program ended): the parked places return to the
                     // tier, leaving the floor plus the margin plus the band free (the give-back above starts only below
                     // floor + margin, so the tier does not oscillate); promotions and evictions refill them from there
@@ -15915,7 +15950,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                          "parked RAM tier places back to the tier (%.2f GiB still parked)\n",
                                  mem->available / 1073741824.0, got / 1073741824.0,
                                  src.parked_ram_bytes() / 1073741824.0);
-                } else if (mem && g_ram_read_borrowed.load() > 0 && src.parked_ram_bytes() > 0 && mem->available > floor + ram_margin) {
+                } else if (mem && !ram_hold && g_ram_read_borrowed.load() > 0 && src.parked_ram_bytes() > 0 && mem->available > floor + ram_margin) {
                     // 21 Nov, the safe part of the take-back: what the prompt path took from the tier for a read's working state is temporary, so it goes back first - but only as far as available RAM
                     // stays above floor + margin (no band): the margin is kept, so the next request's give-back above does not take it again and the floor is never approached
                     const uint64_t room = mem->available - (floor + ram_margin);
@@ -15932,6 +15967,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 // the reference for the next request's drop: the available RAM after this guard's adjustment
                 if (const auto now = strata::core::sample_host_memory(); now) ram_prev_after = now->available;
                 ram_prev_free = src.free_place_bytes();
+                ram_last_read_tokens = 0;   // the read's length is attributed once (skipped measurements included)
+                ram_held_last = ram_hold;   // this request ran under the hold (or not): the next guard's measurement reads it
             }
             // STRATA_RAM_TRACE=1: the host's memory counters at the start of this iteration (the RAM trace line follows the request's prompt line)
             RamSnap ram_a;
@@ -20770,7 +20807,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // request), as far as available RAM stays above the floor plus the margin plus the band: the guard's own thresholds,
             // so the next request keeps the RAM the guard keeps.  Off the decode path: nothing here runs while a request does.
             static const bool ram_restore_on = [] { const char* v = std::getenv("STRATA_RAM_RESTORE"); return !(v != nullptr && std::string(v) == "0"); }();
-            if (ram_restore_on && src.given_back_bytes() > 0) {
+            // (not while the RAM command's hold is set: the places it gave back stay given back until a grow or RAM release)
+            if (ram_restore_on && !ram_hold && src.given_back_bytes() > 0) {
                 const uint64_t floor_r = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 const uint64_t band_r = (ram_measured >= 2 || ram_margin > 0) ? ram_margin : ram_last_given;
                 const uint64_t keep_r = floor_r + ram_margin + band_r;

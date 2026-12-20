@@ -10023,6 +10023,7 @@ struct Model::Impl {
         cfg.floor_bytes = (size_t) (std::getenv("DS4_STORE_FLOOR_GB") ? std::atof(std::getenv("DS4_STORE_FLOOR_GB")) : 8.0) << 30;
         cfg.policy = (ExpertStore::Policy) (std::getenv("DS4_STORE_POLICY") ? std::atoi(std::getenv("DS4_STORE_POLICY")) : o.ssd_policy);
         cfg.ram_avail = [] { return ram_avail(); };
+        cfg.grow_cap_bytes = store_grow_on() ? (size_t) (std::max(gb, store_cap_gb()) * 1e9) : 0;   // (DS4_STORE_GROW: the reservation for a larger maximum)
         cfg.reserve = (size_t) (std::getenv("DS4_STORE_RESERVE") ? std::atoi(std::getenv("DS4_STORE_RESERVE")) : 192);
         cfg.vis_percent = std::getenv("DS4_STORE_ZC_FRAC") ? std::atoi(std::getenv("DS4_STORE_ZC_FRAC")) : 50;
         // (the GPU computing the store's experts over PCIe is opt-in, DS4_STORE_ZC=1: measured slower than the CPU lane alone on a
@@ -10094,6 +10095,7 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: S13 read-ahead: order %s (DS4_RA_ORDER), yield %s (DS4_RA_YIELD)\n", store->ra_order_on() ? "next layer first" : "queue order",
                      store->ra_yield_on() ? "on" : "off");
         mask_low_push();   // (DS4_MASK_FIRST: the masked set, now that the store exists; a no-op otherwise)
+        store_base_avail_ = ram_avail();   // (DS4_STORE_GROW: the RAM free once the store has its start size; the maximum grows only beyond this)
         if (store_watch_on()) {   // (the marks the watcher uses from here on, once)
             const uint64_t low = store_low_bytes();
             std::fprintf(stderr, "ds4: RAM store: gives back below %.1f GB available, takes back above %.1f GB\n", low / 1e9,
@@ -12178,6 +12180,31 @@ struct Model::Impl {
         if (!store) return;
         const uint64_t avail = ram_avail();
         if (avail == ~uint64_t{0}) return;
+        store_floor_step(avail);
+        store_max_step(avail);
+    }
+    // (DS4_STORE_GROW) the maximum follows the RAM free beyond the floor and margin (store_low_bytes) and beyond the start's reading
+    // (store_base_avail_: a machine with no more RAM than at start changes nothing). Chunks it adds are committed by the store here
+    // (host thread). A give-back (store_floor_step) lowers the usable count by itself; the committed chunks stay in the maximum.
+    uint64_t store_base_avail_ = 0;   // the RAM available once the store had its start size (0: unknown)
+    static bool store_grow_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("DS4_STORE_GROW");
+            return store_watch_on() && (v == nullptr || *v == '\0' || std::atoi(v) != 0);
+        }();
+        return on;
+    }
+    void store_max_step(uint64_t avail) {
+        if (!store || store_base_avail_ == 0 || !store_grow_on()) return;
+        const uint64_t low = store_low_bytes();
+        const uint64_t free_beyond = avail > low ? avail - low : 0;
+        const uint64_t above_start = avail > store_base_avail_ ? avail - store_base_avail_ : 0;
+        size_t before = 0;
+        if (store->set_growth(std::min(free_beyond, above_start), &before))
+            std::fprintf(stderr, "ds4: RAM store: maximum %zu -> %zu slots (%.1f GB available)\n", before, store->slots_max(), (double) avail / 1e9);
+    }
+    // below the floor: the give-back; above the floor plus band with chunks given back: the take-back
+    void store_floor_step(uint64_t avail) {
         const uint64_t low = store_low_bytes(), band = store_band_bytes(), chunk = std::max<uint64_t>(store->chunk_bytes(), 1ull << 20);
         if (avail < low) {
             const uint64_t deficit = low - avail;

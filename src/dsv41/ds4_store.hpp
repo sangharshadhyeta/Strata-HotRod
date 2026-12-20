@@ -76,6 +76,9 @@ public:
         // (DS4_RING_PIN) the whole arena grown at construction, and no chunk after it: a registration (pin_chunk) is a CUDA call, and the
         // CPU lane's thread must make none
         bool force_pregrow = false;
+        // (DS4_STORE_GROW) the arena reserved for a larger maximum than the budget: address space only (PROT_NONE / MAP_NORESERVE), a chunk
+        // costs RAM when it is committed; 0: the budget is the reservation (the maximum never grows)
+        size_t grow_cap_bytes = 0;
     };
 
     bool init(const Cfg& c, const std::vector<LayerGeo>& layers, const std::vector<os::fd_t>& dfds, const std::vector<os::fd_t>& pfds) {
@@ -88,11 +91,14 @@ public:
         slot_bytes_ = (blob + 2 * kSlack + os::kDirectAlign - 1) & ~(size_t) (os::kDirectAlign - 1);
         if (blob == 0 || c.budget_bytes < slot_bytes_) return false;
         nmax_ = c.budget_bytes / slot_bytes_;
-        // one reserved range for the whole arena (chunks committed as they are needed), 64 KB aligned chunks
-        arena_bytes_ = ((nmax_ + kChunk - 1) / kChunk) * kChunk * slot_bytes_;
+        nstart_ = nmax_;
+        cap_slots_ = std::max(nmax_, c.grow_cap_bytes / slot_bytes_);
+        // one reserved range for the whole arena (chunks committed as they are needed), 64 KB aligned chunks; the reservation is the cap
+        // (set_growth moves the maximum inside it, so the arena's addresses never change)
+        arena_bytes_ = ((cap_slots_ + kChunk - 1) / kChunk) * kChunk * slot_bytes_;
         arena_ = (uint8_t*) os::range_reserve(arena_bytes_);
         if (arena_ == nullptr) return false;
-        slots_.reset(new Slot[nmax_]);
+        slots_.reset(new Slot[cap_slots_]);
         where_.resize(geo_.size());
         heat_.resize(geo_.size());
         miss_n_.resize(geo_.size());
@@ -572,6 +578,22 @@ public:
         }
         return done;
     }
+    /// (DS4_STORE_GROW) the maximum becomes max(start + extra_bytes / slot, the slots committed), at most the reservation. The
+    /// committed chunks it adds are registered here (host thread only, as regrow_chunks: the CUDA calls). A give-back still
+    /// lowers the usable count (slots_max = max - gone) and the committed chunks never leave the maximum. Frozen stores keep theirs.
+    /// *before: the slots_max before the call. Returns whether the maximum changed.
+    bool set_growth(uint64_t extra_bytes, size_t* before = nullptr) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (before != nullptr) *before = nmax_ - gone_slots_;
+        if (frozen_) return false;
+        const size_t extra = (size_t) (extra_bytes / slot_bytes_);
+        const size_t want = std::min(cap_slots_, std::max(nstart_ + extra, nalloc_));
+        if (want == nmax_) return false;
+        nmax_ = want;
+        while (nalloc_ < nmax_ && grow(false)) {
+        }
+        return true;
+    }
     size_t regrown() const { return regrown_; }
     size_t shrunk() const { return shrunk_; }
     /// An expert VRAM took over: no longer a visible slot
@@ -718,12 +740,13 @@ private:
         gone_slots_ += last - first;
         free_hint_ = std::min(free_hint_, first);
     }
-    bool grow() {
+    // (floor_check: the store's own 8 GB floor; set_growth commits without it, its extra is already the RAM beyond the floor and margin)
+    bool grow(bool floor_check = true) {
         if (nalloc_ >= nmax_ || frozen_) return false;
         const size_t n = std::min(kChunk, nmax_ - nalloc_);
         const size_t bytes = n * slot_bytes_;
         const uint64_t avail = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
-        if (avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
+        if (floor_check && avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
         void* p = arena_ + nalloc_ * slot_bytes_;
         if (!os::range_commit(p, bytes)) return false;
         chunks_.push_back({p, bytes});
@@ -787,6 +810,7 @@ private:
     std::vector<LayerGeo> geo_;
     std::vector<os::fd_t> dfds_, pfds_;
     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, free_hint_ = 0, arena_bytes_ = 0;
+    size_t nstart_ = 0, cap_slots_ = 0;   // the maximum at the start; the slots the reservation holds (>= nmax_)
     bool frozen_ = false;   // no chunk after the construction's (Cfg::force_pregrow)
     uint8_t* arena_ = nullptr;
     size_t shrunk_ = 0;
