@@ -5143,6 +5143,9 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        lane_of = getattr(self.engine, "lane_of", None)      # a duo (serve/duo_engine.py): the request's engine
+        if lane_of is not None:
+            kwargs["_strata_lane"] = lane_of(req)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -6487,6 +6490,51 @@ class BadBody(Exception):
         self.status = status
 
 
+def donor_mark(svc, req: dict) -> dict:
+    """The donor's pins on the Monitor (POST /v1/monitor/donor, and serve/duo_engine.py at each hand-over): its own context
+    fill, its speeds, and whether it writes now (active, with phase read or write).  ValueError for a bad field."""
+    cx = req.get("ctx")
+    if cx is not None:                         # the donor's own context fill: tokens it holds now, and its window
+        if not isinstance(cx, dict) or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in cx.values()):
+            raise ValueError("ctx: {tokens, max} whole numbers (0 or more)")
+        with svc.donor_lock:
+            svc.donor_ctx = {"tokens": int(cx.get("tokens", 0)), "max": int(cx.get("max", 0)), "t": time.time()}
+        if "rates" not in req and "active" not in req:
+            return {"ctx": True}
+    rt = req.get("rates")
+    if rt is not None:                         # the donor's speeds now: the paper's third and fourth traces (tokens per second)
+        if not isinstance(rt, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in rt.values()):
+            raise ValueError("rates: {decode, read} in tokens per second (0 or more)")
+        with svc.donor_lock:
+            svc.donor_rates = {"decode": float(rt.get("decode", 0.0)), "read": float(rt.get("read", 0.0)), "t": time.time()}
+            sp = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
+            if sp is not None:                  # the open pin's own speed so far: the mean of its phase's posted rates above zero
+                v = svc.donor_rates["read" if sp.get("phase") == "read" else "decode"]
+                if v > 0:
+                    sp["_n"] = sp.get("_n", 0) + 1; sp["_sum"] = sp.get("_sum", 0.0) + v; sp["tok_s"] = round(sp["_sum"] / sp["_n"], 1)
+        if "active" not in req:
+            return {"rates": True}
+    on = req.get("active")
+    if not isinstance(on, bool):
+        raise ValueError("active: true or false")
+    with svc.donor_lock:
+        svc.donor_active = on
+        open_span = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
+        phase = req.get("phase", "write")
+        if phase not in ("read", "write"):
+            raise ValueError("phase: read (the donor is reading, its stand-ins catching up) or write (it is generating)")
+        ts = req.get("tok_s")
+        if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts < 0):
+            raise ValueError("tok_s: the donor's writing speed, tokens per second (0 or more)")
+        if open_span is not None and (not on or open_span.get("phase", "write") != phase):
+            if ts is not None: open_span["tok_s"] = float(ts)       # (the speed of the span just closed: the pin names it)
+            open_span["end"] = time.time()           # (a change of phase closes the pin and opens the next)
+            open_span = None
+        if on and open_span is None:
+            svc.donor_spans.append({"start": time.time(), "end": None, "model": svc.donor_model, "phase": phase})
+    return {"active": on, "phase": phase}
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -7060,48 +7108,7 @@ def make_handler(svc: Service):
                         return
                     if not self._own_page("the donor's writing can be marked"):
                         return
-                    cx = req.get("ctx")
-                    if cx is not None:                         # the donor's own context fill: tokens it holds now, and its window
-                        if not isinstance(cx, dict) or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in cx.values()):
-                            raise ValueError("ctx: {tokens, max} whole numbers (0 or more)")
-                        with svc.donor_lock:
-                            svc.donor_ctx = {"tokens": int(cx.get("tokens", 0)), "max": int(cx.get("max", 0)), "t": time.time()}
-                        if "rates" not in req and "active" not in req:
-                            self._json(200, {"ctx": True})
-                            return
-                    rt = req.get("rates")
-                    if rt is not None:                         # the donor's speeds now: the paper's third and fourth traces (tokens per second)
-                        if not isinstance(rt, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in rt.values()):
-                            raise ValueError("rates: {decode, read} in tokens per second (0 or more)")
-                        with svc.donor_lock:
-                            svc.donor_rates = {"decode": float(rt.get("decode", 0.0)), "read": float(rt.get("read", 0.0)), "t": time.time()}
-                            sp = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
-                            if sp is not None:                  # the open pin's own speed so far: the mean of its phase's posted rates above zero
-                                v = svc.donor_rates["read" if sp.get("phase") == "read" else "decode"]
-                                if v > 0:
-                                    sp["_n"] = sp.get("_n", 0) + 1; sp["_sum"] = sp.get("_sum", 0.0) + v; sp["tok_s"] = round(sp["_sum"] / sp["_n"], 1)
-                        if "active" not in req:
-                            self._json(200, {"rates": True})
-                            return
-                    on = req.get("active")
-                    if not isinstance(on, bool):
-                        raise ValueError("active: true or false")
-                    with svc.donor_lock:
-                        svc.donor_active = on
-                        open_span = svc.donor_spans[-1] if svc.donor_spans and svc.donor_spans[-1]["end"] is None else None
-                        phase = req.get("phase", "write")
-                        if phase not in ("read", "write"):
-                            raise ValueError("phase: read (the donor is reading, its stand-ins catching up) or write (it is generating)")
-                        ts = req.get("tok_s")
-                        if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts < 0):
-                            raise ValueError("tok_s: the donor's writing speed, tokens per second (0 or more)")
-                        if open_span is not None and (not on or open_span.get("phase", "write") != phase):
-                            if ts is not None: open_span["tok_s"] = float(ts)       # (the speed of the span just closed: the pin names it)
-                            open_span["end"] = time.time()           # (a change of phase closes the pin and opens the next)
-                            open_span = None
-                        if on and open_span is None:
-                            svc.donor_spans.append({"start": time.time(), "end": None, "model": svc.donor_model, "phase": phase})
-                    self._json(200, {"active": on, "phase": phase})
+                    self._json(200, donor_mark(svc, req))
                     return
                 if path == "/v1/ram":                        # the RAM counterpart of /v1/vram: the RAM tier's places back to other programs, or taken back
                     if not self._own_page("the RAM reserve can be changed"):
@@ -8436,6 +8443,21 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     return out
 
 
+def start_duo(cfg: dict, duo, exe: str, env, lazy: bool):
+    """"duo": {"args": [...], "exe": optional}: one strata-duo process (--both) that owns the host and the donor
+    (serve/duo_engine.py).  "exe" defaults to the config's engine."""
+    from serve import duo_engine
+    if not isinstance(duo, dict) or not isinstance(duo.get("args"), list) or \
+            not all(isinstance(x, str) for x in duo["args"]):
+        raise SystemExit("[strata] config \"duo\" must be {\"args\": [strings]} (strata-duo --both ...)")
+    dexe = duo.get("exe", exe)
+    if not isinstance(dexe, str):
+        raise SystemExit("[strata] config \"duo\".\"exe\" must be a path")
+    dexe = dexe if os.path.isabs(dexe) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", dexe))
+    print(f"[strata] duo: one process for the host and the donor: {dexe} {' '.join(duo['args'])}", flush=True)
+    return duo_engine.DuoEngine(dexe, duo["args"], log=cfg.get("log"), env=env, cwd=cfg.get("cwd"), lazy=lazy)
+
+
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
@@ -8717,8 +8739,13 @@ def main() -> int:
             groups = rp.gpu_groups(cfg)
         except rp.ReplicaConfigError as e:
             raise SystemExit(f"[strata] config {e}")
+        duo = cfg.get("duo")
+        if duo is not None and groups:
+            raise SystemExit("[strata] config: \"duo\" and the replicas (gpu groups) cannot be used together")
         if groups:
             engine = start_replicas(cfg, groups, exe, effort_end or [], lazy)
+        elif duo is not None:
+            engine = start_duo(cfg, duo, exe, env, lazy)
         else:
             engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
                                   env=env, lazy=lazy)
@@ -8811,6 +8838,9 @@ def main() -> int:
     dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
     svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
     svc.donor_standin_only = cfg.get("donor_standin_only") is not False
+    if a.engine == "strata" and cfg.get("duo") is not None:   # serve/duo_engine.py: the donor's pins follow its hand-overs
+        engine.donor_model = svc.donor_model
+        engine.on_donor = lambda req: donor_mark(svc, req)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
