@@ -266,6 +266,12 @@ if(STRATA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(engine_scope_test PRIVATE Threads::Threads)
   add_test(NAME engine_scope_test COMMAND engine_scope_test)
+  # milestone 4: the fixed per-engine VRAM byte budget (GpuBudget), CPU only
+  add_executable(gpu_budget_test tests/core/gpu_budget_test.cpp)
+  target_include_directories(gpu_budget_test PRIVATE include)
+  find_package(Threads REQUIRED)
+  target_link_libraries(gpu_budget_test PRIVATE Threads::Threads)
+  add_test(NAME gpu_budget_test COMMAND gpu_budget_test)
   # milestone 3: the ENGINE-mode fatal hook (engine_fatal, per-engine handlers), CPU only
   add_executable(engine_fatal_test tests/core/engine_fatal_test.cpp)
   target_include_directories(engine_fatal_test PRIVATE include)

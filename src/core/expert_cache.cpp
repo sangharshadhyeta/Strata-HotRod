@@ -1,5 +1,6 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/gpu_budget.hpp"   // milestone 4: the engine's VRAM grant caps the free figure below
 #include "strata/core/dma_batch.hpp"   // h2d_split: a blob at a STRATA_PIN_SEGS segment's edge
 #include "strata/core/learned_identity.hpp"
 
@@ -622,6 +623,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        // milestone 4: capped by this engine's GpuBudget grant (no grant: unchanged)
+        free_b = (size_t) gpu_budget().avail(t_engine, (int64_t) free_b);
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,

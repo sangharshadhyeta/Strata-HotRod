@@ -3,6 +3,7 @@
 #include "strata/core/io_channel.hpp"
 #include "strata/core/engine_fatal.hpp"
 #include "strata/core/engine_scope.hpp"
+#include "strata/core/gpu_budget.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -884,6 +885,9 @@ struct Options {
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
+    /// milestone 4 (opt-in): this engine's fixed share of the card in MiB (--vram-budget-mib).  The VRAM sizing reads the
+    /// engine's GpuBudget grant instead of the device-wide free figure.  0 = off: sizing is unchanged.
+    int vram_budget_mib = 0;
     /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
@@ -1751,6 +1755,12 @@ static std::string g_model_key;
 /// this run saves), `{ "<key>": reserve_mib, ... }`.  A missing file is nothing learned; a file error is said once and
 /// never fails the engine.  The auto cache reads it at its sizing; the serve path writes it when a start ends low.
 constexpr int64_t kVramReserveFloorMib = 700;   ///< the default --vram-reserve-mib: a learned value never goes below it
+
+/// The free VRAM this engine may size from (milestone 4): the device-wide free figure capped by this engine's GpuBudget grant.
+/// No grant: returns device_free_bytes() unchanged, so a single-engine run sizes exactly as before.
+inline size_t vram_free_for_sizing() {
+    return (size_t) strata::core::gpu_budget().avail(strata::core::t_engine, (int64_t) strata::core::device_free_bytes());
+}
 static void vram_reserve_note_once(const char* what, const std::string& path) {
     static bool said = false;
     if (said) return;
@@ -3538,6 +3548,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-budget-mib") o.vram_budget_mib = std::max(0, std::atoi(next("--vram-budget-mib")));
         else if (a == "--vram-safe-mib") g_vram_safe_mib = std::max<int64_t>(0, std::atoll(next("--vram-safe-mib")));
         else if (a == "--vram-reserve-later-mib")
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
@@ -3792,6 +3803,12 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             return 2;
         }
         }
+    }
+    // milestone 4: --vram-budget-mib N gives this engine a fixed share of the card (the duo may set a grant for it instead).
+    // Without either, nothing is set and every sizing below reads the device-wide free figure as before.
+    if (o.vram_budget_mib > 0) {
+        strata::core::gpu_budget().set_free_fn([] { return (int64_t) strata::core::device_free_bytes(); });
+        strata::core::gpu_budget().set_grant(strata::core::t_engine, (int64_t) o.vram_budget_mib << 20);
     }
     if (const char* st = std::getenv("STRATA_LORA_SELFTEST"); st != nullptr && st[0] == '1') {   // GPU-free, then exit
         std::string why;
@@ -5142,6 +5159,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         std::fprintf(stderr, "strata generate: K/V streaming: the draft head's window is the %lld resident cells (--mtp-window overrides)\n", (long long) o.kv_resident);
         o.mtp_window = o.kv_resident;
     }
+    // milestone 4: this engine's load starts here (its usage = the device free at this point minus the free now); only
+    // with a grant (--vram-budget-mib or the duo's), so a single-engine run makes no extra call
+    if (strata::core::gpu_budget().granted(strata::core::t_engine) > 0) strata::core::gpu_budget().begin_load(strata::core::t_engine);
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -7607,7 +7627,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
 #endif
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
                             : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
-                        const int64_t room = (int64_t) strata::core::device_free_bytes() -
+                        const int64_t room = (int64_t) vram_free_for_sizing() -
                                              ((((int64_t) o.vram_reserve_mib + pf_mib) << 20) + mtp_b + pipe_b);
                         cap_bytes = room > 0 ? (uint64_t) room : 0;
                     }
@@ -7777,7 +7797,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         const auto& lay_l = strata::kernels::cpu::expert_layout();
         std::string le;
         if (!g_lat_tab.load(o.pack, (int64_t) g.n_layers, (int64_t) g.n_embd, lay_l.expert_embd, (int64_t) lay_l.n_expert,
-                            (uint64_t) strata::core::device_free_bytes(), le)) {
+                            (uint64_t) vram_free_for_sizing(), le)) {
             std::fprintf(stderr, "strata generate: %s\n", le.c_str());
             return 1;
         }
@@ -7786,10 +7806,10 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     }
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        free_b = vram_free_for_sizing(); (void) total_b;
         if (free_b == 0 && o.prefill_head_alias) {
             (void) cudaGetLastError();
-            free_b = strata::core::device_free_bytes();
+            free_b = vram_free_for_sizing();
         }
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
@@ -8021,7 +8041,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        free_b = vram_free_for_sizing(); (void) total_b;
         const int64_t prefill_mib = owned_prefill_mib();
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob, 0);
@@ -8043,7 +8063,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
-        const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
+        const size_t free_b = vram_free_for_sizing();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * lay.max_blob;

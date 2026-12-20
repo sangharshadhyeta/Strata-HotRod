@@ -29,6 +29,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "strata/core/engine_scope.hpp"
+#include "strata/core/gpu_budget.hpp"
 #include "strata/core/engine_fatal.hpp"
 #include "ds4_standin_tune.hpp"
 #include "ds4_rollback.hpp"
@@ -3609,6 +3610,17 @@ struct Model::Impl {
             err = "--batch: one GPU only (several are untested with " + strata::ds4::batch::words(o.batch) + " slots); name one with --gpus";
             return false;
         }
+        // milestone 4: this engine's fixed VRAM share (--vram-budget-mib, or the duo's grant) and the start of its load, before
+        // any allocation below.  Only with a grant: a single-engine run (no grant) makes no extra call and sizes as before.
+        if (o.vram_budget_mib > 0) {
+            strata::core::gpu_budget().set_free_fn([] {
+                size_t f = 0, t = 0;
+                cudaMemGetInfo(&f, &t);
+                return (int64_t) f;
+            });
+            strata::core::gpu_budget().set_grant(strata::core::t_engine, o.vram_budget_mib << 20);
+        }
+        if (strata::core::gpu_budget().granted(strata::core::t_engine) > 0) strata::core::gpu_budget().begin_load(strata::core::t_engine);
         devs.resize(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
@@ -3623,6 +3635,8 @@ struct Model::Impl {
             }
             CK(cudaMemGetInfo(&d.free0, &d.total));
             d.free0 = uma_free(d.id, d.free0);
+            // milestone 4: capped by this engine's GpuBudget grant (no grant: unchanged)
+            d.free0 = (size_t) strata::core::gpu_budget().avail(strata::core::t_engine, (int64_t) d.free0);
         }
         vram_reserve_apply();   // (before anything is sized from o.reserve_mib)
         // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
@@ -4513,6 +4527,7 @@ struct Model::Impl {
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
                 fr = uma_free(d.id, fr);
+                fr = (size_t) strata::core::gpu_budget().avail(strata::core::t_engine, (int64_t) fr);   // milestone 4 (no grant: unchanged)
                 room += std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
             }
             for (const Layer& l : L) all += (double) l.blob * l.n_exp;
@@ -8639,6 +8654,7 @@ struct Model::Impl {
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
                 fr = uma_free(devs[(size_t) m].id, fr);
+                fr = (size_t) strata::core::gpu_budget().avail(strata::core::t_engine, (int64_t) fr);   // milestone 4 (no grant: unchanged)
                 // (an integrated GPU, Windows: its memory is the system's.  What it allocates after the experts - the long
                 // prompt's buffers, the GEMM workspaces - spills into RAM when the experts took every byte of the GPU's
                 // address space, and on a 32K prompt that ran the machine out of RAM.  So the experts leave room for them,

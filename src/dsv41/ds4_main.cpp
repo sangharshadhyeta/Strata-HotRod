@@ -2587,6 +2587,7 @@ int ds4_main(int argc, char** argv, strata::core::IoChannel& io) {
             o.reserve_set = true;
         }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
+        else if (a == "--vram-budget-mib") o.vram_budget_mib = std::max<int64_t>(0, std::atoll(val("--vram-budget-mib").c_str()));
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)
