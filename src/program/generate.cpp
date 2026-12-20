@@ -15554,13 +15554,27 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             cudaMemGetInfo(&free_b, &total_b);
             std::string pe;
             if (park) {
+                // one stderr line per PARK stage: the card's MiB freed and the ms the stage took
+                size_t stage_free = free_b;
+                auto stage_t = Clock::now();
+                const auto stage_log = [&](const char* name) {
+                    size_t fb = 0, tb = 0;
+                    cudaMemGetInfo(&fb, &tb);
+                    std::fprintf(stderr, "strata serve: PARK %s: %.1f MiB freed on the card, %.1f ms\n", name,
+                                 ((double) fb - (double) stage_free) / 1048576.0,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - stage_t).count());
+                    stage_free = fb;
+                    stage_t = Clock::now();
+                };
                 if (!o.mtp.empty()) {   // the drafter refuses slot, look-ahead, shared and other modes it cannot park in, before it frees anything
                     if (!mtp_park(true, pe, nullptr, nullptr)) { e = "PARK: " + pe; return false; }
                     park_drafter = true;
+                    stage_log("drafter");
                 }
                 if (native_dense.vmm_layout()) {
                     if (!native_dense.park(pe)) { restore_failed = true; park_undo(); e = "PARK: " + pe; return false; }
                     park_dense = true;
+                    stage_log("dense");
                 } else {
                     std::fprintf(stderr, "strata serve: PARK: the dense weights are not parkable (STRATA_DENSE_VMM was not 1 at load)\n");
                 }
@@ -15569,8 +15583,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 std::string ce;
                 if (xcache.mapped_bytes() > floor_b && !cache_shrink(floor_b, ce)) { restore_failed = true; park_undo(); e = "PARK: " + ce; return false; }
                 relend();
+                stage_log("cache");
                 uint64_t ram_moved = 0;
                 if (src.can_give_back()) ram_moved = src.give_back_ram(src.resident_bytes(), drive.d.usage);
+                std::fprintf(stderr, "strata serve: PARK ram: %.1f MiB given back, %.1f ms\n", (double) ram_moved / 1048576.0,
+                             std::chrono::duration<double, std::milli>(Clock::now() - stage_t).count());
                 if (ram_moved > 0) ram_hold = true;   // the RAM command's hold: the places stay given back until UNPARK
                 if (auto rafter = strata::core::sample_host_memory(); rafter) ram_prev_after = rafter->available;
                 ram_prev_free = src.free_place_bytes();

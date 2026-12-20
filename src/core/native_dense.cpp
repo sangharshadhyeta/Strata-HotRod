@@ -624,6 +624,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bytes_ = total + hc_q8_bytes;
         if (vmm_) allocated += (uint64_t) range_.mapped_count() * vmm_granularity();   // the range's mapped chunks
         allocated_ = allocated;
+        if (vmm_)
+            std::fprintf(stderr, "native dense: STRATA_DENSE_VMM=1: the dense weights are in the VMM range: %zu matrices, %.1f MiB mapped, range %.1f MiB\n",
+                         pending.size(), (double) range_.mapped_count() * vmm_granularity() / 1048576.0,
+                         (double) range_.chunks() * vmm_granularity() / 1048576.0);
+        else
+            std::fprintf(stderr, "native dense: the dense weights are in cudaMalloc blocks (STRATA_DENSE_VMM unset): %zu matrices, %.1f MiB\n",
+                         pending.size(), (double) bytes_ / 1048576.0);
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
