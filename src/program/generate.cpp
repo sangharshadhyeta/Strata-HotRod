@@ -7225,6 +7225,14 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             }
         }
     }
+    // The solo draft layer's park / unpark (MtpDrafter::park, opt-in, between requests only; no serve verb calls it yet).
+    // Refused while batch slot drafters exist: they borrow the solo drafter's weights and head.  Nothing else in this
+    // file keeps a drafter pointer across requests: stream(), kv_state() and the tensor accessors are read per use.
+    [[maybe_unused]] auto mtp_park = [&](bool park, std::string& e, double* mib, double* ms) -> bool {
+        if (!slot_mtp.empty()) { e = "the draft layer parks only without --batch-mtp slot drafters"; return false; }
+        const strata::core::OnDevice on_mtp(mtp.device());
+        return park ? mtp.park(e, mib, ms) : mtp.unpark(e, mib, ms);
+    };
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
     // it and ate most of the 700 MiB: 128K IQ3_S ended with 30 MiB free, the driver paged, and a request stalled for

@@ -101,6 +101,22 @@ public:
     bool reserve_prefill(int64_t n, std::string& err);
     cudaStream_t stream() const { return cs_; }
 
+    /// PARK / UNPARK (opt-in; between requests only, never while a round, a prefill or a chain is in flight).  park() frees
+    /// every device allocation the drafter made at load/bind/prepare (the dense blob, the routed experts, the K/V state,
+    /// the buffers, the draft head, the sampler's buffers), destroys its graphs, streams and events, and frees its mapped
+    /// staging; unpark() replays the same calls (load, bind, reserve_prefill, prepare_chain), so the drafter is then as after
+    /// a fresh load: its graphs are captured lazily again by the first draft(), and its K/V state is zero.
+    /// The owner must re-read stream(), kv_state(), and the tensor accessors after unpark (none is cached by this class).
+    /// Refused (with a reason in err): a shared drafter, a slot drafter (STRATA_MTP_SLOTS / ZC), the look-ahead learner,
+    /// STRATA_MTP_ISOLATE, STRATA_MTP_TALLY, and a chain in flight.  freed_mib / restored_mib: the device free memory
+    /// change as cudaMemGetInfo reports it; ms: the wall time of the call.
+    bool park(std::string& err, double* freed_mib = nullptr, double* ms = nullptr);
+    bool unpark(std::string& err, double* restored_mib = nullptr, double* ms = nullptr);
+    bool parked() const { return parked_; }
+    /// set_park_pinned(true) (opt-in, before park): park() keeps a pinned host copy of the routed experts (RAM = their size)
+    /// and unpark() copies it up instead of re-reading experts.bin.  Off (default): unpark re-reads the pack.
+    void set_park_pinned(bool on) { park_pin_ = on; }
+
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
@@ -280,6 +296,13 @@ private:
     cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
+
+    // park / unpark state (see park()): what unpark() replays, and the optional pinned copy of the experts
+    void release_device_();
+    bool park_pin_ = false, parked_ = false, bound_ = false, chain_prep_ = false;
+    int64_t window_arg_ = 0;          ///< load's window (unpark replays it)
+    int64_t reserve_n_ = 0;           ///< reserve_prefill's n (unpark replays it; 0 = never reserved)
+    uint8_t* host_experts_ = nullptr; ///< park_pin_: a pinned copy of the routed experts (experts_ at park time)
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

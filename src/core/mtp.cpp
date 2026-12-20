@@ -382,6 +382,7 @@ void print_slot_stats(const unsigned long long* st, uint64_t rounds, uint64_t lo
 MtpDrafter::~MtpDrafter() {
     g_tally.dump();
     if (cs_) cudaStreamSynchronize(cs_);
+    if (host_experts_) cudaFreeHost(host_experts_);   // park_pin_: the pinned copy (null unless parked with it)
     slot_stop();   // the loader thread ends before anything it uses is freed
     if (zc_h_) cudaFreeHost(zc_h_);   // STRATA_MTP_ZC: the pinned RAM copy and its pointer tables
     if (h_ptr_) cudaFreeHost(h_ptr_);
@@ -422,6 +423,135 @@ MtpDrafter::~MtpDrafter() {
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
+}
+
+// PARK / UNPARK (mtp.hpp).  Between requests only: nothing here runs on a draft, prefill or verify path, and draft() has
+// no new check (its graphs are captured by capture_round/capture_step when their exec is null, as on a fresh load).
+bool MtpDrafter::park(std::string& err, double* freed_mib, double* ms) {
+    if (parked_) { err = "mtp: already parked"; return false; }
+    if (!owns_weights_ || !owns_draft_head_) { err = "mtp: a shared drafter cannot park (it borrows its weights and head)"; return false; }
+    if (slots_n_ > 0 || zc_on_) { err = "mtp: a drafter with STRATA_MTP_SLOTS or STRATA_MTP_ZC cannot park"; return false; }
+    if (la_mtp_on_) { err = "mtp: the look-ahead learner (STRATA_MTP_LA) cannot park"; return false; }
+    if (isolate_) { err = "mtp: STRATA_MTP_ISOLATE cannot park"; return false; }
+    if (g_tally.path != nullptr) { err = "mtp: STRATA_MTP_TALLY cannot park"; return false; }
+    if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    const OnDevice on_device(device_);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!idle(err)) return false;
+    size_t free_before = 0, total = 0;
+    cudaMemGetInfo(&free_before, &total);
+    if (park_pin_ && experts_ != nullptr && host_experts_ == nullptr) {   // the pinned copy the unpark copies up
+        const uint64_t bytes = (uint64_t) ne_ * blob_;
+        if (cudaMallocHost((void**) &host_experts_, bytes) != cudaSuccess ||
+            cudaMemcpy(host_experts_, experts_, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (host_experts_) cudaFreeHost(host_experts_);
+            host_experts_ = nullptr;
+            (void) cudaGetLastError();
+            err = "mtp: the pinned copy of the drafter's experts does not fit in RAM (park without set_park_pinned)";
+            return false;
+        }
+    }
+    chain_prep_ = ev_chain_ != nullptr;   // unpark() runs prepare_chain again when it had run
+    release_device_();
+    parked_ = true;
+    cudaDeviceSynchronize();
+    size_t free_after = 0;
+    cudaMemGetInfo(&free_after, &total);
+    if (freed_mib != nullptr) *freed_mib = (double) ((long long) free_after - (long long) free_before) / 1048576.0;
+    if (ms != nullptr) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "strata mtp: parked (%s)\n", park_pin_ ? "experts pinned in RAM" : "experts re-read on unpark");
+    return true;
+}
+
+bool MtpDrafter::unpark(std::string& err, double* restored_mib, double* ms) {
+    if (!parked_) { err = "mtp: not parked"; return false; }
+    const OnDevice on_device(device_);
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t free_before = 0, total = 0;
+    cudaMemGetInfo(&free_before, &total);
+    // the same calls a fresh drafter gets: load, then bind (its head, weights and window), then the prepared graphs
+    // on failure the partial allocations are released again, so the drafter stays parked and a retry starts clean
+    const bool ok = load(rt_dir_, *g_, *ss_, max_t_, err, window_arg_, nullptr) &&
+                    (!bound_ || bind(*wt_, head_, trunk_R_, err)) &&
+                    (reserve_n_ <= 0 || reserve_prefill(reserve_n_, err)) &&
+                    (!chain_prep_ || prepare_chain(err));
+    if (!ok) { release_device_(); cudaDeviceSynchronize(); return false; }
+    if (host_experts_ != nullptr) { cudaFreeHost(host_experts_); host_experts_ = nullptr; }   // the copy went up: RAM only while parked
+    parked_ = false;
+    cudaDeviceSynchronize();
+    size_t free_after = 0;
+    cudaMemGetInfo(&free_after, &total);
+    if (restored_mib != nullptr) *restored_mib = (double) ((long long) free_before - (long long) free_after) / 1048576.0;
+    if (ms != nullptr) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+// Frees everything load/bind/prepare allocated on the device (and the mapped staging), in the destructor's order, and resets
+// the members those calls set, so that load() after it starts as on a fresh object.  tensors_ and the configuration stay.
+void MtpDrafter::release_device_() {
+    for (auto& e : round_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : step_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : round_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : step_exec_c_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : prefill_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : prefill_dev_exec_) if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (cs_) { cudaStreamDestroy(cs_); cs_ = nullptr; }
+    if (side_) { cudaStreamDestroy(side_); side_ = nullptr; }
+    if (sh_fork_) { cudaEventDestroy(sh_fork_); sh_fork_ = nullptr; }
+    if (sh_join_) { cudaEventDestroy(sh_join_); sh_join_ = nullptr; }
+    if (ev_chain_) { cudaEventDestroy(ev_chain_); ev_chain_ = nullptr; }
+    for (auto& e : ev_step_) if (e) { cudaEventDestroy(e); e = nullptr; }
+    if (pf_dev_) { cudaFree(pf_dev_); pf_dev_ = nullptr; }
+    pf_cap_ = 0;
+    pf_ring_.release();
+    if (dense4_) { cudaFree(dense4_); dense4_ = nullptr; }
+    q4_off_.clear();
+    if (cparams_) { cudaFree(cparams_); cparams_ = nullptr; }
+    if (cring_) { cudaFree(cring_); cring_ = nullptr; }
+    if (dinv_) { cudaFree(dinv_); dinv_ = nullptr; }
+    if (cscratch_) { cudaFree(cscratch_); cscratch_ = nullptr; }
+    if (h_cparams_) { cudaFreeHost(h_cparams_); h_cparams_ = nullptr; m_cparams_ = nullptr; }
+    if (h_chist_) { cudaFreeHost(h_chist_); h_chist_ = nullptr; m_chist_ = nullptr; }
+    if (h_q_) { cudaFreeHost(h_q_); h_q_ = nullptr; m_q_ = nullptr; }
+    coupled_ok_ = coupled_active_ = coupled_rec_ = false;
+    coupled_j_ = 0;
+    if (dhead_) { strata::kernels::native_q6_k_unpack(dhead_); cudaFree(dhead_); dhead_ = nullptr; }
+    if (dvocab_) { cudaFree(dvocab_); dvocab_ = nullptr; }
+    dvocab_host_.clear();
+    n_dvocab_ = 0;
+    dhead_type_ = -1;
+    if (head_logits_) { cudaFree(head_logits_); head_logits_ = nullptr; }
+    if (state_arena_) { cudaFree(state_arena_); state_arena_ = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }   // the buffers carved from it (load carves them again)
+    if (dense_) { cudaFree(dense_); dense_ = nullptr; }
+    if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+    void** hosts[] = {(void**) &h_tok_, (void**) &h_step_, (void**) &h_pos_, (void**) &h_row_, (void**) &h_out_,
+                      (void**) &h_prob_, (void**) &h_force_};
+    void** mapped_d[] = {(void**) &m_tok_, (void**) &m_step_, (void**) &m_pos_, (void**) &m_row_, (void**) &m_out_,
+                         (void**) &m_prob_, (void**) &m_force_};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        if (*hosts[i]) cudaFreeHost(*hosts[i]);
+        *hosts[i] = nullptr;
+        *mapped_d[i] = nullptr;
+    }
+    st_ = QsaState{};
+    tensors_.clear();
+    top2_.clear();
+    window_R_ = nullptr;
+    window_ = 0;
+    cap_ = 0;
+    max_blocks_ = 0;
+    indexer_ = false;
+    idx_round_ = false;
+    idx_end_ = 0;
+    idx_raw_ = qidx_ = iscores_ = idx_snap_ = nullptr;
+    sel_ = nullptr;
+    own_gr_ = strata::kernels::GrWorkspace{};
+    chain_live_ = false;
+    steps_seen_ = chain_n_ = chain_early_ = 0;
+    staged_ = false;
+    n_vocab_ = 0;
+    vram_ = 0;
 }
 
 // STRATA_MTP_SLOTS: the experts as n slots (the drafter's own; a shared drafter cannot borrow them)
@@ -875,6 +1005,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     rt_dir_ = rt_dir;
+    window_arg_ = window;   // unpark() replays this load with the same window
     if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
     // the drafter's routed experts: their count and blob size come from its dir, the width and FFN width from the target (g)
     ExpertIndex ix;
@@ -985,12 +1116,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
         std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
+        // park_pin_ (park() kept a pinned copy): the loop below is skipped and the copy goes up in one transfer
+        for (uint64_t off = 0; off < bytes && host_experts_ == nullptr;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
             if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
             off += n;
         }
+        if (host_experts_ != nullptr) cudaMemcpy(experts_, host_experts_, bytes, cudaMemcpyHostToDevice);
         vram_ += bytes;
     }
     // (the tally's arrays are the drafter's experts by its k ranks: only the compiled route shapes, native_router_topk_supported)
@@ -1472,6 +1605,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    bound_ = true;   // unpark() replays this bind with the same weights, head and window
     return true;
 }
 
@@ -2205,6 +2339,7 @@ static bool prefill_per_group_sync() {
 }
 
 bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+    reserve_n_ = std::max(reserve_n_, n);   // unpark() replays the reservation
     const OnDevice on_device(device_);
     if (prefill_per_group_sync()) {
         for (int T = 1; T <= max_t_; ++T)
