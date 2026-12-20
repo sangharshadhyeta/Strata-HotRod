@@ -67,7 +67,11 @@ int fake_engine(int argc, char** argv, IoChannel& io) {
     while (io.read_line(line)) {
         const std::string w = word(line);
         if (line == "QUIT") return 0;
-        if (w == "GEN") {
+        if (w == "VRAM") {
+            note("vram " + name + " [" + after(line) + "]");
+            io.printf("VRAM reserve_mib=%s\n", after(line).c_str());
+        } else if (w == "GEN") {
+            note("gen " + name);
             io.printf("TOKEN %s\n", after(line).c_str());
         } else if (w == "SPAM") {
             // 300 lines, each sent in three writes: the channel must keep each line whole
@@ -123,10 +127,11 @@ struct Result {
     std::vector<std::string> out;
 };
 
-Result run_script(DuoEngine a, DuoEngine b, std::vector<Step> script, DuoFrontend::GrantSetter grant = nullptr) {
+Result run_script(DuoEngine a, DuoEngine b, std::vector<Step> script, DuoFrontend::GrantSetter grant = nullptr, bool handover = false) {
     Result r;
     std::size_t next = 0;
     DuoFrontend fe(std::move(grant));
+    if (handover) fe.enable_handover([] { return (int64_t) 1000; });
     auto source = [&script, &next](std::string& s) {
         if (next >= script.size()) return false;   // EOF
         const Step& st = script[next++];
@@ -324,6 +329,25 @@ int main() {
         CHECK(got.size() == 1 && got[0].first == 1 && got[0].second == (int64_t) 16 << 20);
         Result r2 = run_script(make_engine("qwen", 1, {}, 16), make_engine("ds4", 2), {{"QUIT", ""}});
         CHECK(has(r2.out, "duo: qwen grant ignored: no GPU budget in this build"));
+    }
+
+    {
+        // hand-over: a request for the other engine first shrinks the active one (the whole card as the reserve), then grows the new one
+        g_log.clear();
+        Result r = run_script(make_engine("qwen", 1), make_engine("ds4", 2),
+                              {{"qwen GEN a", ""}, {"ds4 GEN b", ""}, {"ds4 GEN c", ""}, {"qwen GEN d", ""}, {"QUIT", ""}},
+                              nullptr, true);
+        CHECK(r.rc == 0);
+        const int q1 = noted_index("vram qwen []");               // the first request: nothing active, qwen grows
+        const int s1 = noted_index("vram qwen [1000]");          // then ds4's request: qwen to its floor ...
+        const int d1 = noted_index("vram ds4 []");                // ... ds4 takes the rest
+        CHECK(q1 >= 0 && s1 > q1 && d1 > s1);
+        CHECK(noted_index("gen ds4") > d1);                       // the request goes on only after both answered
+        CHECK(has(r.out, "duo: hand-over qwen -> ds4"));
+        CHECK(has(r.out, "duo: hand-over ds4 -> qwen"));
+        int n = 0;
+        for (const std::string& e : g_log) n += e == "vram ds4 []";
+        CHECK(n == 1);                                            // the second ds4 request does not hand over again
     }
 
     if (failures == 0) std::printf("duo_frontend_test: all checks passed\n");

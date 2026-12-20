@@ -14665,29 +14665,23 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     host_res[(size_t) pick] = slot;
                 }
                 vram_evicted.swap(keep_out);
-                // #m5c: slots past the opened size were never filled (the vram_evicted record has nothing for them): the
-                // profile's fill, the most-routed missing experts first, each through admit() so no slot is handed out
-                // twice; a slot that is already another expert's is skipped (and that expert forgotten, so it is a miss)
+                // #m5c: slots past the opened size were never filled (the vram_evicted record has nothing for them).  They get what the first
+                // fill gave: slot i is the profile's i-th pair, and the cache was sized for exactly that pair (open_sized: slot i is as large as
+                // that pair's blob).  An expert is placed only when admit() hands out that very slot and the blob fits it; otherwise it is not
+                // admitted (it stays a miss, as any expert outside the cache).
                 if (xcache.max_bytes() > 0 && live > live_before_grow) {
-                    const int64_t nfull = xcache.full_slots();
-                    std::vector<int32_t> owner((size_t) nfull, -1);
-                    for (size_t j = 0; j < host_res.size(); ++j)
-                        if (host_res[j] >= 0 && (int64_t) host_res[j] < nfull) owner[(size_t) host_res[j]] = (int32_t) j;
-                    std::vector<int64_t> order;
-                    for (size_t j = 0; j < host_res.size(); ++j) if (host_res[j] < 0) order.push_back((int64_t) j);
-                    auto usage_of = [&](int64_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j]; };
-                    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return usage_of(a) > usage_of(b); });
-                    for (const int64_t j : order) {
-                        const int64_t layer = j / g.n_expert, ex = j % g.n_expert;
+                    for (int64_t i = live_before_grow; i < live && i < (int64_t) profile.size(); ++i) {
+                        const int64_t layer = (int64_t) profile[(size_t) i].first, ex = (int64_t) profile[(size_t) i].second;
+                        const size_t j = (size_t) (layer * g.n_expert + ex);
+                        if (host_res[j] >= 0) continue;   // already in the cache (the adaptive tier brought it)
                         const int32_t slot = xcache.admit(layer, ex);
-                        if (slot == strata::core::kNotResident) continue;   // full (or this layer's quota is)
-                        if (slot < 0 || slot >= live || owner[(size_t) slot] >= 0) { xcache.forget(layer, ex); continue; }
-                        const uint8_t* b = srcp->blob_stable(layer, ex);
+                        if (slot == strata::core::kNotResident) continue;
                         const int64_t bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                        if (slot != (int32_t) i || bytes > xcache.slot_capacity(slot)) { xcache.forget(layer, ex); continue; }
+                        const uint8_t* b = srcp->blob_stable(layer, ex);
                         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr, bytes)) { e = "VRAM: filling the new cache slots failed: " + ferr; return false; }
                         srcp->note_async_read(b, nullptr);
-                        host_res[(size_t) j] = slot;
-                        owner[(size_t) slot] = (int32_t) j;
+                        host_res[j] = slot;
                     }
                 }
                 if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }

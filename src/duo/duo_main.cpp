@@ -10,6 +10,7 @@
 #include "strata/core/engine_fatal.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/gpu_budget.hpp"
+#include <cuda_runtime.h>
 #include "strata/core/io_channel.hpp"
 
 #include <cerrno>
@@ -72,6 +73,12 @@ static int run_both(const char* prog, int argc, char** argv, int first, int64_t 
     // the grants become GpuBudget grants; the free figure is the device's (an engine's usage during its load = free at begin_load - free now)
     strata::core::gpu_budget().set_free_fn([] { return (int64_t) strata::core::device_free_bytes(); });
     DuoFrontend front([](strata::core::EngineId id, int64_t bytes) { strata::core::gpu_budget().set_grant(id, bytes); });
+    // the hand-over: the card's size is the engines' own device query; every amount after it is theirs (floor, reserve)
+    front.enable_handover([] {
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        return (int64_t) (t >> 20);
+    });
     StdioChannel io;   // the front end's own stdin reader (read(2) line reader)
     auto next = [&io](std::string& s) { return io.read_line(s); };
     auto out = [](const std::string& line) {

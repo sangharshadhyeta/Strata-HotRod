@@ -72,6 +72,17 @@ public:
         }
         return ready_;
     }
+    // the engine's answers to a `VRAM` command (its `VRAM ...` line, or `ERR VRAM: ...`): how many so far, and wait for the next one
+    uint64_t vram_replies() const {
+        std::lock_guard<std::mutex> lk(st_m_);
+        return vram_replies_;
+    }
+    bool wait_vram_reply(uint64_t seen, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(st_m_);
+        // (a system-clock deadline: libtsan of this GCC does not intercept the steady-clock wait_for and reports a false double lock)
+        st_cv_.wait_until(lk, std::chrono::system_clock::now() + timeout, [&] { return vram_replies_ > seen || ended_; });
+        return vram_replies_ > seen;
+    }
     // the code of request_exit (0 when the engine has not asked to stop)
     int exit_code() const {
         std::lock_guard<std::mutex> lk(st_m_);
@@ -126,6 +137,16 @@ private:
             }
             st_cv_.notify_all();
         }
+        if (!is_log) {
+            const std::string t = first_token(line);
+            if (t == "VRAM" || (t == "ERR" && line.compare(0, 9, "ERR VRAM:") == 0)) {
+                {
+                    std::lock_guard<std::mutex> lk(st_m_);
+                    ++vram_replies_;
+                }
+                st_cv_.notify_all();
+            }
+        }
         if (sink_) sink_(line, is_log);
     }
     void add_bytes(std::string& buf, const char* s, size_t n, bool is_log) {
@@ -157,6 +178,7 @@ private:
     bool ready_ = false;
     bool ended_ = false;
     int exit_code_ = 0;
+    uint64_t vram_replies_ = 0;
 };
 
 // one engine of the process: its tag (the first token that routes a line to it), its engine id, its entry and its arguments
@@ -176,6 +198,12 @@ public:
 
     // grant: where a DuoEngine's grant goes (GpuBudget::set_grant in the executable); none given: the grant is reported and ignored
     explicit DuoFrontend(GrantSetter grant = nullptr) : grant_(std::move(grant)) {}
+
+    // The hand-over (off unless the executable gives the card's size): a request for the engine that is not the active one first takes the
+    // active engine down to its floor (`VRAM <the whole card>`: it keeps the most it can give back, never less than its own minimum) and
+    // lets the requested engine take everything that is free (a bare `VRAM`: the engine's own reserve stays free), then goes on to the
+    // engine.  No number is chosen here: the floor, the reserve and the amounts are the engines' own.
+    void enable_handover(std::function<int64_t()> device_total_mib) { total_mib_ = std::move(device_total_mib); }
 
     // Starts a, waits for its READY, starts b, waits for its READY, then routes lines until QUIT or EOF.  Returns 0 after both
     // engines ended; if one ends before its READY, returns that engine's code.
@@ -272,6 +300,30 @@ public:
         auto send = [&emit](Slot* s, const std::string& cmd) {
             if (!s->ch->push_command(cmd)) emit("ERR duo: " + s->eng.tag + " is not running");
         };
+        // a VRAM command to one engine and the wait for its answer (an engine without the command answers ERR VRAM, which also ends the wait)
+        auto vram = [&](Slot* s, const std::string& arg) {
+            const uint64_t seen = s->ch->vram_replies();
+            if (!s->ch->push_command("VRAM" + arg)) return false;
+            return s->ch->wait_vram_reply(seen, std::chrono::seconds(120));
+        };
+        Slot* active = nullptr;
+        auto is_request = [](const std::string& cmd) {
+            const std::string t = first_token(cmd);
+            return t == "GEN" || t == "GENI" || t == "BGEN" || t == "BGENI";
+        };
+        auto handover_to = [&](Slot* to, Slot* from) {
+            if (!total_mib_) { active = to; return; }
+            const int64_t total = total_mib_();
+            const std::string t0 = std::to_string(total);
+            // the engine that steps back keeps its floor (the command stops there); its cap follows it down.  The engine that takes over may
+            // use the whole card: its cap goes up first, so its own sizing sees the memory the other one gave back
+            if (from != nullptr && !vram(from, " " + t0)) emit("duo: " + from->eng.tag + " did not answer the VRAM command");
+            if (from != nullptr && grant_) grant_(from->eng.id, (int64_t) 1 << 20);
+            if (grant_) grant_(to->eng.id, total << 20);
+            if (!vram(to, "")) emit("duo: " + to->eng.tag + " did not answer the VRAM command");
+            emit("duo: hand-over " + (from != nullptr ? from->eng.tag : std::string("-")) + " -> " + to->eng.tag);
+            active = to;
+        };
         std::string line, rest;
         while (next_line(line)) {
             if (line == "QUIT") break;
@@ -281,6 +333,10 @@ public:
             if (!to_a && !to_b) {
                 emit("ERR duo: start the line with " + A->eng.tag + ", " + B->eng.tag + " or all");
                 continue;
+            }
+            if (is_request(rest) && to_a != to_b) {
+                Slot* want = to_a ? A : B;
+                if (want != active) handover_to(want, active);
             }
             if (to_a) send(A, rest);
             if (to_b) send(B, rest);
@@ -308,6 +364,7 @@ private:
     }
 
     GrantSetter grant_;
+    std::function<int64_t()> total_mib_;
 };
 
 }  // namespace strata::core
