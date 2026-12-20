@@ -8799,6 +8799,7 @@ struct Model::Impl {
         // bytes (--arena-max-mib: the maximum the arena is laid out for).  The same code both ways, so the counts follow the same rules.
         auto distribute = [&](size_t gi, double fixed_budget) -> bool {   // (false: a CK() failed - the loop body's `return false`, now the lambda's)
             double budget = fixed_budget >= 0.0 ? fixed_budget : 1e300;
+            double hard = 1e300;   // what the card can give the experts at the engine's own minimum reserve (the floor may use it)
             bool charged = false;
             const std::vector<int> no_members;   // (a fixed budget reads no member's free memory)
             for (int m : fixed_budget >= 0.0 ? no_members : groups[gi].mem) {
@@ -8806,6 +8807,7 @@ struct Model::Impl {
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
                 fr = uma_free(devs[(size_t) m].id, fr);
+                const size_t fr_raw = fr;   // (the card's own free figure: a grant caps the sizing, not what the floor may take)
                 fr = (size_t) strata::core::gpu_budget().avail(strata::core::t_engine, (int64_t) fr);   // milestone 4 (no grant: unchanged)
                 // (an integrated GPU, Windows: its memory is the system's.  What it allocates after the experts - the long
                 // prompt's buffers, the GEMM workspaces - spills into RAM when the experts took every byte of the GPU's
@@ -8818,6 +8820,7 @@ struct Model::Impl {
                 }
                 budget = std::min(budget, std::max(0.0, ((double) fr - (double) ((size_t) o.reserve_mib << 20) - uma_extra)) *
                                               o.vram_experts);
+                hard = std::min(hard, std::max(0.0, (double) fr_raw - (double) ((size_t) kReserveFloor << 20) - uma_extra));
 #if defined(STRATA_METAL)
                 if (o.vram_experts_auto && std::getenv("DS4_NO_AUTO_VX") == nullptr) {
                     const double cap = metal_expert_cap();
@@ -8830,13 +8833,22 @@ struct Model::Impl {
 #endif
                 charged = charged || commit_charged(devs[(size_t) m]);
             }
-            // the floor (kv_grow_floor expert slots, the engine's own number) is resident whatever the grant leaves: inside a duo the other
-            // engine's share must never take the experts this one needs to see what is happening (and to give its stand-ins a target)
-            if (fixed_budget < 0.0 && strata::core::gpu_budget().granted(strata::core::t_engine) > 0) {
+            // the floor is resident whatever the grant or the reserve leaves: every layer keeps as many different experts on the card as the model
+            // activates per token (+ its spare slot), so a stand-ins-only read always has an expert to stand in and never falls to the CPU lane.
+            // When the card is too tight for all of it, the floor takes what the engine's own minimum reserve (kReserveFloor) leaves.
+            if (fixed_budget < 0.0) {
                 double mxu = 0.0;
                 for (const Layer& l : L)
                     if (l.grp == (int) gi && l.n_exp > 0) mxu = std::max(mxu, (double) unit(l));
-                budget = std::max(budget, (double) arena_floor() * mxu);
+                const double floor_b = (double) arena_floor() * mxu;
+                if (budget < floor_b) {
+                    const double got = std::min(floor_b, hard);
+                    if (got > budget) {
+                        std::fprintf(stderr, "ds4: expert floor: %.2f GB of VRAM experts instead of %.2f GB (%lld slots wanted: every layer keeps %d + 1 of its experts on the card; the reserve gives way down to %lld MiB)\n",
+                                     got / 1e9, budget / 1e9, (long long) arena_floor(), (int) g.k_exp, (long long) kReserveFloor);
+                        budget = got;
+                    }
+                }
             }
             if (charged && room < 1e300) {   // (each member's slots charged: the group's share of the room)
                 double all = 0;

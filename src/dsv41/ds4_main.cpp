@@ -1387,6 +1387,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 if (app_only) m.set_standin_only(false);
                 if (e.empty()) {
+                    const double app_ms = now_ms() - ta;
+                    std::fprintf(stderr, "ds4: %s: %zu tokens in %.0f ms (%.1f tok/s)\n", app_only ? "APPENDS (stand-ins only)" : "APPEND (system settings)",
+                                 ids.size(), app_ms, app_ms > 0 ? 1000.0 * (double) ids.size() / app_ms : 0.0);
                     io.printf("APPENDED %zu %.1f\n", m.tokens().size(), now_ms() - ta);
                     io.flush();
                     continue;
