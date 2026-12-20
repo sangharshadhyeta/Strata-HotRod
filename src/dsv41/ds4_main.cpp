@@ -1329,6 +1329,29 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 line = (bimg ? "GENI 1" : "GEN 1") + rest;   // the prompt and the first token as a request of one token, in the slot's state
             }
         }
+        // VRAM <reserve_mib> (as Qwen's, docs/KV-GROW-ds.md): between requests, not a request.  The expert arena gives its top chunks
+        // to the driver until reserve_mib is free for other programs, or takes them back when more is free (Model::resize_arena).
+        // Refused while a batch slot decodes; a bare VRAM is refused too (the reserve is the operator's number).
+        if (line.rfind("VRAM", 0) == 0) {
+            std::string verr;
+            const char* vp = line.c_str() + 4;
+            char* vend = nullptr;
+            const long long reserve = std::strtoll(vp, &vend, 10);
+            if (batched && any_active(bs)) verr = "not while batch slots are decoding";
+            else if (vend == vp || reserve < 0) verr = "expected VRAM <reserve_mib>";
+            else {
+                std::string reply;
+                if (m.resize_arena((int64_t) reserve, reply)) {
+                    io.printf("%s\n", reply.c_str());
+                    io.flush();
+                    continue;
+                }
+                verr = reply;
+            }
+            io.printf("ERR VRAM: %s\n", verr.c_str());
+            io.flush();
+            continue;
+        }
         // SAVEKEPT <file.bin> / ADOPT <file.bin> (the relay: a donor model kept current on another model's text):
         //  APPEND <id,id,...>: tokens read onto the end of the conversation the model holds, in feed-unit pieces through the usual
         //            prompt path (stand-ins, ring, tiers as for any prompt), nothing sampled - a donor kept current on another model's text

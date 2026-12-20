@@ -6705,6 +6705,206 @@ struct Model::Impl {
         }
     }
 
+    // the arena's top chunks [A2, arena chunks) leave the arena: the experts in their slots move into the kept slots or leave the
+    // card (kvg_evict / kvg_move; the floor is checked before anything moves), then the chunks are unmapped into kvg_pool.  The caller
+    // gives them to the K/V (a grow) or frees them (the serve command VRAM).  Needs the quiet point (kvg_quiesce) from the caller.
+    bool kvg_cut(int64_t A2, std::string& err) {
+        const uint64_t gran = kvg_gran();
+        const int64_t A = kvg_arena_chunks;
+        // the cut moves down: the layers' slots above it leave (their experts move or go to the CPU lane) while the chunks are mapped
+        const uint64_t cut = (uint64_t) A2 * gran;
+        std::vector<std::pair<Layer*, int>> cuts;
+        int64_t kept = 0;
+        for (Layer& l : L) {
+            if (l.n_slots_full <= 0 || !l.in_arena) continue;
+            const int cap = std::min(kvg_cap(l, cut), l.n_slots);
+            kept += cap;
+            if (cap < l.n_slots) cuts.emplace_back(&l, cap);
+        }
+        if (kept < o.kv_grow_floor) {
+            err = "kv-grow: the experts would drop to " + std::to_string(kept) + " slots, below the floor " + std::to_string(o.kv_grow_floor) + "; nothing changed";
+            return false;
+        }
+        for (auto& cc : cuts) {
+            Layer& l = *cc.first;
+            std::vector<int64_t> occ((size_t) l.n_slots, -1);
+            std::vector<float> heat((size_t) l.n_slots, 0.0f);
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int s = l.slot[(size_t) e];
+                if (s >= 0 && s < l.n_slots) {
+                    occ[(size_t) s] = e;
+                    heat[(size_t) s] = l.heat[(size_t) e];
+                }
+            }
+            const strata::ds4::kvgrow::CutPlan p = strata::ds4::kvgrow::plan_cut(l.n_slots, cc.second, occ, heat, kvg_want_spare(l, cc.second));
+            for (const auto& ev : p.evict)
+                if (!kvg_evict(l, ev.expert, ev.slot, err)) return false;
+            for (const auto& mv : p.moves)
+                if (!kvg_move(l, mv.expert, mv.from, mv.to, err)) return false;
+            l.n_slots = p.cap;
+            l.spare_vram = p.spare;
+            l.n_vram = p.cap - (p.spare >= 0 ? 1 : 0);
+        }
+        // the top chunks leave the arena for the K/V
+        for (int64_t i = A - 1; i >= A2; --i) {
+            const strata::core::VmmChunk h = devs[0].xvmm->unmap(i);
+            if (h == 0) {
+                err = "kv-grow: unmapping arena chunk " + std::to_string(i) + " failed (the K/V did not grow)";
+                return false;
+            }
+            kvg_pool.push_back(h);
+        }
+        kvg_arena_chunks = A2;
+        return true;
+    }
+
+    // the arena's slots above the cut A2 (its chunks now mapped): the layers' empty slots take the hottest candidates (kvg_fill).
+    // The trim's refills, and the serve command's grow back.
+    bool kvg_refill(int64_t A2, std::string& err) {
+        const uint64_t gran = kvg_gran();
+        const uint64_t cut = (uint64_t) A2 * gran;
+        for (Layer& l : L) {
+            if (l.n_slots_full <= 0 || !l.in_arena) continue;
+            const int cap = kvg_cap(l, cut);
+            if (cap <= l.n_slots) continue;
+            const std::vector<int64_t> cand = kvg_candidates(l);
+            std::vector<int64_t> occ((size_t) cap, -1);
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < cap) occ[(size_t) l.slot[(size_t) e]] = e;
+            std::vector<int64_t> ids;
+            for (int64_t e : cand) ids.push_back(e);
+            const int old_spare = l.spare_vram;
+            const strata::ds4::kvgrow::ExpandPlan p = strata::ds4::kvgrow::plan_expand(cap, occ, old_spare, kvg_want_spare(l, cap), ids);
+            for (const auto& f : p.fills)
+                if (!kvg_fill(l, f.expert, f.to, err)) return false;
+            l.n_slots = cap;
+            l.spare_vram = p.spare;
+            l.n_vram = cap - (p.spare >= 0 ? 1 : 0);
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ VRAM <reserve_mib> (the serve command; Model::resize_arena)
+    // Between requests only.  The expert arena gives its top chunks to the driver (not to the K/V) until reserve_mib is free for other
+    // programs, or maps them again toward its full size when more than that is free.  The cut and the refill are the K/V's own
+    // (kvg_cut, kvg_refill).  A shrink stops at the experts' floor (kv_grow_floor slots).  A grow back never takes the chunks the K/V
+    // holds beyond its start: those came out of the arena and go back to it at a request's end (kvg_trim_end), as before.
+    // The free figure is the device's, read through this engine's grant when it has one (gpu_budget().avail).
+    int64_t kvg_start_chunks() const {
+        const uint64_t gran = kvg_gran();
+        const int64_t start = strata::ds4::kvgrow::start_cells(o.kv_grow_init, o.max_context);
+        int64_t n = 0;
+        for (const auto& k : kvg_rng)
+            n += strata::ds4::kvgrow::chunks_for((uint64_t) strata::ds4::kvgrow::source_rows(start, k->ratio) * k->row, gran);
+        return n;
+    }
+    // the arena's full size in chunks: its range, less the chunks the K/V holds beyond its start
+    int64_t kvg_arena_full() const {
+        int64_t have = 0;
+        for (const auto& k : kvg_rng) have += k->r.mapped_count();
+        return devs[0].xvmm->chunks() - std::max<int64_t>(0, have - kvg_start_chunks());
+    }
+    // the expert slots the layers keep at a cut of A2 arena chunks (the count kvg_cut makes)
+    int64_t kvg_kept_at(int64_t A2) const {
+        const uint64_t cut = (uint64_t) A2 * kvg_gran();
+        int64_t kept = 0;
+        for (const Layer& l : L) {
+            if (l.n_slots_full <= 0 || !l.in_arena) continue;
+            kept += std::min(kvg_cap(l, cut), l.n_slots);
+        }
+        return kept;
+    }
+    // the expert slots of all layers: the current ones, or the full ones
+    int64_t kvg_slots_of(bool full) const {
+        int64_t n = 0;
+        for (const Layer& l : L)
+            if (l.n_slots_full > 0) n += full ? l.n_slots_full : l.n_slots;
+        return n;
+    }
+    // the free bytes the arena may use: the device's, through this engine's grant when it has one (no grant: the device's, as today)
+    int64_t kvg_free_now() {
+        cudaSetDevice(devs[0].id);
+        size_t f = 0, t = 0;
+        cudaMemGetInfo(&f, &t);
+        int64_t fr = (int64_t) f;
+        if (strata::core::gpu_budget().granted(strata::core::t_engine) > 0) fr = strata::core::gpu_budget().avail(strata::core::t_engine, fr);
+        return fr;
+    }
+    // the serve command: true with the reply line, false with the reason (the server answers "ERR VRAM: <reason>")
+    bool arena_vram(int64_t reserve_mib, std::string& reply) {
+        if (devs.size() != 1) {
+            reply = "one GPU only (this engine has " + std::to_string(devs.size()) + ")";
+            return false;
+        }
+        if (kvg_rng.empty()) {
+            if (!o.kv_grow) reply = "needs the expert arena (--kv-grow, the default; STRATA_KV_GROW=1)";
+            else reply = "the K/V is whole (" + kvg_kv_why() + "), so the expert arena is not elastic";
+            return false;
+        }
+        if (!kvg_on || !devs[0].xvmm || kvg_gran() == 0) {
+            reply = "the expert arena is not elastic here (the expert cache is off, or a GGUF's in-place experts have more than one member)";
+            return false;
+        }
+        const int64_t gl = (int64_t) kvg_gran();
+        const int64_t A = kvg_arena_chunks, full = kvg_arena_full();
+        const int64_t want = reserve_mib << 20;
+        const double t0 = now_ms();
+        const int64_t fr0 = kvg_free_now();
+        const int64_t slots0 = kvg_slots_of(false);
+        int64_t A2 = A;
+        std::string note;
+        if (fr0 < want) {
+            const int64_t need = (want - fr0 + gl - 1) / gl;
+            A2 = std::max<int64_t>(1, A - need);
+            while (A2 < A && kvg_kept_at(A2) < o.kv_grow_floor) ++A2;
+            if (A2 > std::max<int64_t>(1, A - need)) note = " (the experts' floor: the arena keeps more than the reserve asks)";
+        } else if (A < full) {
+            A2 = std::min<int64_t>(full, A + (fr0 - want) / gl);
+        }
+        std::string err;
+        if (A2 != A) {
+            if (!kvg_quiesce(err)) {
+                reply = err;
+                return false;
+            }
+            if (A2 < A) {
+                if (!kvg_cut(A2, err)) {
+                    reply = err;
+                    return false;
+                }
+                for (strata::core::VmmChunk h : kvg_pool) strata::core::vmm_chunk_free(h);   // (not the K/V's: freed to the driver)
+                kvg_pool.clear();
+            } else {
+                const bool mapped = devs[0].xvmm->map_range(A, A2, [this] { return kvg_take(); });   // (the pool is empty: new memory)
+                int64_t now = A;
+                while (now < A2 && devs[0].xvmm->mapped(now)) ++now;
+                kvg_arena_chunks = now;
+                const bool refilled = kvg_refill(now, err);
+                if (!mapped || !refilled) {
+                    if (refilled) err = "out of memory mapping the expert arena's chunks (the arena stays at " + std::to_string(now) + " of " + std::to_string(A2) + ")";
+                    reply = err;
+                    return false;
+                }
+            }
+        }
+        kvg_check_tables("vram");
+        const int64_t fr1 = kvg_free_now();
+        const int64_t slots1 = kvg_slots_of(false);
+        std::fprintf(stderr, "ds4: VRAM %lld MiB kept free: the expert arena %lld -> %lld of %lld chunks (experts %lld -> %lld slots of %lld), "
+                             "freed %lld MiB, %lld MiB free now, in %.0f ms%s\n",
+                     (long long) reserve_mib, (long long) A, (long long) kvg_arena_chunks, (long long) full, (long long) slots0,
+                     (long long) slots1, (long long) kvg_slots_of(true), (long long) ((fr0 - fr1) >> 20), (long long) (fr1 >> 20),
+                     now_ms() - t0, note.c_str());
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld expert_cache_full_mib=%lld "
+                      "vram_free_mib=%lld",
+                      (long long) reserve_mib, (long long) slots1, (long long) kvg_slots_of(true),
+                      (long long) ((kvg_arena_chunks * gl) >> 20), (long long) ((full * gl) >> 20), (long long) (fr1 >> 20));
+        reply = buf;
+        return true;
+    }
+
     // the K/V to `target` cells. With kvg_on the arena gives its top chunks (a grow: the experts in them leave, the hotter ones
     // move into kept slots first) or takes them back (a trim: the K/V gives its rows' chunks, then the experts refill the slots).
     bool kvg_resize(int64_t target, std::string& err) {
@@ -6740,50 +6940,7 @@ struct Model::Impl {
         if (!kvg_quiesce(err)) return false;   // (the plan below reads the slots as they are now)
 
         if (kvg_on && grow > 0) {
-            // the cut moves down: the layers' slots above it leave (their experts move or go to the CPU lane) while the chunks are mapped
-            const uint64_t cut = (uint64_t) A2 * gran;
-            std::vector<std::pair<Layer*, int>> cuts;
-            int64_t kept = 0;
-            for (Layer& l : L) {
-                if (l.n_slots_full <= 0 || !l.in_arena) continue;
-                const int cap = std::min(kvg_cap(l, cut), l.n_slots);
-                kept += cap;
-                if (cap < l.n_slots) cuts.emplace_back(&l, cap);
-            }
-            if (kept < o.kv_grow_floor) {
-                err = "kv-grow: the experts would drop to " + std::to_string(kept) + " slots, below the floor " + std::to_string(o.kv_grow_floor) + "; nothing changed";
-                return false;
-            }
-            for (auto& cc : cuts) {
-                Layer& l = *cc.first;
-                std::vector<int64_t> occ((size_t) l.n_slots, -1);
-                std::vector<float> heat((size_t) l.n_slots, 0.0f);
-                for (int e = 0; e < l.n_exp; ++e) {
-                    const int s = l.slot[(size_t) e];
-                    if (s >= 0 && s < l.n_slots) {
-                        occ[(size_t) s] = e;
-                        heat[(size_t) s] = l.heat[(size_t) e];
-                    }
-                }
-                const strata::ds4::kvgrow::CutPlan p = strata::ds4::kvgrow::plan_cut(l.n_slots, cc.second, occ, heat, kvg_want_spare(l, cc.second));
-                for (const auto& ev : p.evict)
-                    if (!kvg_evict(l, ev.expert, ev.slot, err)) return false;
-                for (const auto& mv : p.moves)
-                    if (!kvg_move(l, mv.expert, mv.from, mv.to, err)) return false;
-                l.n_slots = p.cap;
-                l.spare_vram = p.spare;
-                l.n_vram = p.cap - (p.spare >= 0 ? 1 : 0);
-            }
-            // the top chunks leave the arena for the K/V
-            for (int64_t i = A - 1; i >= A2; --i) {
-                const strata::core::VmmChunk h = devs[0].xvmm->unmap(i);
-                if (h == 0) {
-                    err = "kv-grow: unmapping arena chunk " + std::to_string(i) + " failed (the K/V did not grow)";
-                    return false;
-                }
-                kvg_pool.push_back(h);
-            }
-            kvg_arena_chunks = A2;
+            if (!kvg_cut(A2, err)) return false;   // the cut: the experts in the top chunks leave; the chunks go to kvg_pool
         } else if (kvg_on && back > 0) {
             // the K/V gives its rows' chunks back to the pool first (a trim), then the arena takes them
             for (size_t i = 0; i < nr; ++i) {
@@ -6828,27 +6985,7 @@ struct Model::Impl {
             kvg_check_failed = true;
             return false;
         }
-        if (kvg_on && back > 0) {   // the trim's refills: the arena's slots above the old cut, the hottest candidates first
-            const uint64_t cut = (uint64_t) A2 * gran;
-            for (Layer& l : L) {
-                if (l.n_slots_full <= 0 || !l.in_arena) continue;
-                const int cap = kvg_cap(l, cut);
-                if (cap <= l.n_slots) continue;
-                const std::vector<int64_t> cand = kvg_candidates(l);
-                std::vector<int64_t> occ((size_t) cap, -1);
-                for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < cap) occ[(size_t) l.slot[(size_t) e]] = e;
-                std::vector<int64_t> ids;
-                for (int64_t e : cand) ids.push_back(e);
-                const int old_spare = l.spare_vram;
-                const strata::ds4::kvgrow::ExpandPlan p = strata::ds4::kvgrow::plan_expand(cap, occ, old_spare, kvg_want_spare(l, cap), ids);
-                for (const auto& f : p.fills)
-                    if (!kvg_fill(l, f.expert, f.to, err)) return false;
-                l.n_slots = cap;
-                l.spare_vram = p.spare;
-                l.n_vram = cap - (p.spare >= 0 ? 1 : 0);
-            }
-        }
+        if (kvg_on && back > 0 && !kvg_refill(A2, err)) return false;   // the trim's refills: the arena's slots above the old cut
         kvg_cells = target;
         if (grow > 0) ++kvg_grows;
         if (back > 0) ++kvg_trims;
@@ -18797,6 +18934,7 @@ void Model::request_end(int64_t generated) {
 void Model::request_begin() { p_->request_begin(); }
 bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
 void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }
+bool Model::resize_arena(int64_t reserve_mib, std::string& reply) { return p_->arena_vram(reserve_mib, reply); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)

@@ -271,6 +271,10 @@ public:
     bool request_standin_begin(int floor_asked, float mult_asked, bool quiet = false);
     /// S14: puts the engine's own stand-in setting back (a no-op when request_standin_begin changed nothing).
     void request_standin_end(bool quiet = false);
+    /// VRAM <reserve_mib> (the serve command, between requests; needs the expert arena, --kv-grow): the expert arena gives its top
+    /// chunks to the driver until reserve_mib is free for other programs, or maps them again toward its full size when more is free.
+    /// true: `reply` is the VRAM line; false: `reply` is the reason (the server answers "ERR VRAM: <reason>"). Nothing else changes.
+    bool resize_arena(int64_t reserve_mib, std::string& reply);
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
