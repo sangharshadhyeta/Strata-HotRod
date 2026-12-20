@@ -1297,6 +1297,33 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    def ram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+        """`RAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine's RAM tier gives places back until that much RAM is
+        available to other programs (the donor model taking the machine's RAM), or takes parked places back when more is available; None: the floor.
+        -> the engine's figures (gave_mib or took_mib, parked_mib, ram_available_mib, ...); ValueError with the engine's reason; EngineDied when it ended."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        self._write_line("RAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"))
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the RAM command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the RAM command")
+            if line.startswith("RAM "):
+                out = {}
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.lstrip("-").isdigit() else v
+                return out
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the RAM command")
+
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
         keys = ""
@@ -4275,6 +4302,22 @@ class Service:
                 ctl.release()
             self.fifo.release()
 
+    def ram(self, reserve_mib: int | None) -> dict:
+        """POST /v1/ram: keep `reserve_mib` of RAM available to other programs (None: the conversation cache's floor), applied between requests like
+        POST /v1/vram.  -> {"status": ..., and the engine's figures}."""
+        if not hasattr(self.engine, "ram"):
+            raise ValueError("this engine cannot give its RAM back")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            if not self.loaded():
+                return {"status": "not loaded", "reserve_mib": reserve_mib}
+            out = self.engine.ram(reserve_mib)
+            print(f"[strata] RAM: {out}", flush=True)
+            return {"status": "ok", **out}
+        finally:
+            self.fifo.release()
+
     def _say_died(self, e: Exception) -> None:
         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -7058,6 +7101,17 @@ def make_handler(svc: Service):
                         if on and open_span is None:
                             svc.donor_spans.append({"start": time.time(), "end": None, "model": svc.donor_model, "phase": phase})
                     self._json(200, {"active": on, "phase": phase})
+                    return
+                if path == "/v1/ram":                        # the RAM counterpart of /v1/vram: the RAM tier's places back to other programs, or taken back
+                    if not self._own_page("the RAM reserve can be changed"):
+                        return
+                    r = req.get("reserve_mib")
+                    if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
+                        raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the floor")
+                    try:
+                        self._json(200, svc.ram(r))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
