@@ -77,6 +77,8 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
 from serve.mcp import McpCancelled, McpHub, MemoryTool, hub_from_config, settings_from  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import sequential  # noqa: E402
+from serve.sequential import HandoffFailed  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1324,6 +1326,35 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the RAM command")
+
+    def park(self, unpark: bool = False, timeout: float = 300.0) -> dict:
+        """PARK / UNPARK between requests (the caller holds the service's FIFO; serve/sequential.py): PARK frees the card's share
+        of this engine (the expert cache to its floor, the dense weights, the drafter); UNPARK takes it back and verifies it.
+        -> the engine's figures (freed_mib / restored_mib, ms, verify for UNPARK); ValueError with the engine's reason;
+        EngineDied when it ended."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        verb = "UNPARK" if unpark else "PARK"
+        self._write_line(verb)
+        deadline = time.time() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied(f"the engine did not answer the {verb} command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or f"the engine refused the {verb} command")
+            if line.startswith(verb + " ok"):
+                out = {}
+                for kv in line.split()[2:]:
+                    k, _, v = kv.partition("=")
+                    out[k] = int(v) if v.lstrip("-").isdigit() else v
+                return out
+            if time.time() > deadline:
+                raise EngineDied(f"the engine did not answer the {verb} command")
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
@@ -4271,6 +4302,30 @@ class Service:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
+    sequential = None                                    # serve/sequential.py: the donor mode (config "sequential"); None when off
+
+    def park(self, unpark: bool = False) -> dict:
+        """POST /v1/park and /v1/unpark: the engine's PARK / UNPARK between requests (the FIFO is held, as for /v1/vram).
+        -> {"status": "ok", and the engine's figures}."""
+        if not hasattr(self.engine, "park"):
+            raise ValueError("this engine cannot park")
+        if not self.fifo.acquire(timeout=self.vram_wait_s):
+            raise ModelBusy("a request is still running; try again when it has finished")
+        try:
+            if not self.loaded():
+                raise ValueError("the model is not loaded")
+            out = self.engine.park(unpark)
+            print(f"[strata] {'UNPARK' if unpark else 'PARK'}: {out}", flush=True)
+            return {"status": "ok", **out}
+        finally:
+            self.fifo.release()
+
+    def prompt_ids(self, req: dict):
+        """The request's prompt ids (no generation; no prompt-cache entry kept), None when they cannot be made."""
+        try:
+            return self.encode_prompt(req.get("messages"), req.get("tools"), {}, store=False)
+        except Exception:
+            return None
 
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -6781,6 +6836,23 @@ def make_handler(svc: Service):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _donor(self, req):
+            """Sequential donor mode: the hand-off (HandoffFailed before any byte: a 502), then the donor's own answer streamed."""
+            ctype, lines = svc.sequential.serve_donor(req)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.answer_started = True
+            try:
+                for line in lines:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            except (HandoffFailed, OSError) as e:           # the donor ended mid-answer: the stream says so, as any error after its start
+                err = json.dumps({"error": {"type": "server_error", "message": str(e)}})
+                self.wfile.write(f"data: {err}\n\n".encode())
+                self.wfile.flush()
+
         def _json(self, code, obj, headers=None):
             if self.chat_entry is not None and code >= 400 and isinstance(obj, dict) and isinstance(obj.get("error"), dict):
                 svc.api_chats.fail(self.chat_entry, obj["error"].get("message") or f"HTTP {code}")   # the chat view's reply
@@ -7110,6 +7182,14 @@ def make_handler(svc: Service):
                         return
                     self._json(200, donor_mark(svc, req))
                     return
+                if path in ("/v1/park", "/v1/unpark"):       # PARK / UNPARK: the card's share of this model freed, or taken back (serve/sequential.py)
+                    if not self._own_page("the model can be parked or unparked"):
+                        return
+                    try:
+                        self._json(200, svc.park(path == "/v1/unpark"))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
                 if path == "/v1/ram":                        # the RAM counterpart of /v1/vram: the RAM tier's places back to other programs, or taken back
                     if not self._own_page("the RAM reserve can be changed"):
                         return
@@ -7210,7 +7290,12 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
-                    self._openai(req)
+                    if svc.sequential is not None and svc.sequential.is_donor(req):
+                        self._donor(req)
+                    else:
+                        if svc.sequential is not None:
+                            svc.sequential.before_host_request(req)
+                        self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
@@ -7223,6 +7308,9 @@ def make_handler(svc: Service):
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
+            except HandoffFailed as e:                       # sequential donor mode: the hand-off or hand-back refused (the model did not run)
+                print(f"[strata] 502: {e}", flush=True)
+                self._json(502, {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
                 print(f"[strata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
@@ -8838,6 +8926,15 @@ def main() -> int:
     dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
     svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
     svc.donor_standin_only = cfg.get("donor_standin_only") is not False
+    if cfg.get("sequential") is not None:                    # serve/sequential.py: the donor takes the card in turn (one engine of this server)
+        if a.engine != "strata" or cfg.get("duo") is not None or not hasattr(engine, "park"):
+            raise SystemExit('[strata] config "sequential" needs the strata engine (not "duo") with its own donor server')
+        try:
+            svc.sequential = sequential.from_config(cfg["sequential"], sequential.ServiceHost(
+                engine, svc.fifo, svc.vram_wait_s, svc.prompt_ids, lambda d: donor_mark(svc, d)))
+        except ValueError as e:
+            raise SystemExit(f"[strata] {e}")
+        print(f"[strata] sequential donor: {svc.sequential.cfg.model!r} on {svc.sequential.cfg.donor_url}", flush=True)
     if a.engine == "strata" and cfg.get("duo") is not None:   # serve/duo_engine.py: the donor's pins follow its hand-overs
         engine.donor_model = svc.donor_model
         engine.on_donor = lambda req: donor_mark(svc, req)
