@@ -204,12 +204,42 @@ bool pieces_of(const strata::GgufFile& gguf, const strata::TensorInfo& tensor, s
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
+// VMM layout (STRATA_DENSE_VMM=1): each matrix starts on a 256-byte boundary, the alignment cudaMalloc guarantees a block,
+// so it keeps the per-matrix layout's alignment class. The kernels need 4 bytes (validate_pointer, native_mmvq.cu) and
+// the packed planes are read as ints and fp16; no weight load is a 16-byte vector load, so nothing asks for more.
+constexpr uint64_t kDensePackAlign = 256;
+// The VA bound of the VMM range: every tensor's bytes twice (the matrix and a packed copy) plus one alignment step each.
+// It is an upper bound by construction; reserving address space costs no memory until a chunk is mapped.
+bool vmm_va_bound(const std::vector<std::string>& shards, uint64_t& out, std::string& err) {
+    out = 0;
+    for (const auto& path : shards) {
+        const strata::GgufFile gguf(path);
+        for (const auto& tensor : gguf.tensors()) {
+            int block_elements = 0, block_bytes = 0;
+            if (!strata::block_geometry(tensor.type, block_elements, block_bytes) || block_elements <= 0) {
+                err = "native dense: invalid block geometry " + tensor.name; return false;
+            }
+            uint64_t elements = 1;
+            for (uint64_t dimension : tensor.shape) {
+                if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
+                    err = "native dense: invalid tensor extent " + tensor.name; return false;
+                }
+                elements *= dimension;
+            }
+            const uint64_t bytes = elements / (uint64_t) block_elements * (uint64_t) block_bytes;
+            out += 2 * bytes + kDensePackAlign;
+        }
+    }
+    return true;
+}
 struct Pending {
     WeightRef* ref;
     int type;
     uint64_t bytes;
-    DevicePtr data;
-    DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+    void* data_ptr;     // the matrix: a cudaMalloc block, or a place in the VMM range
+    DevicePtr data;     // owns data_ptr in the cudaMalloc layout only
+    void* packed_ptr;   // STRATA_Q8_PACKED=1 copy, or null
+    DevicePtr packed;   // owns packed_ptr in the cudaMalloc layout only
 };
 }
 
@@ -318,7 +348,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
+    // STRATA_DENSE_VMM=1: the matrices go into one VMM range (park / unpark); unset or any other value = the cudaMalloc layout
+    const char* vmm_env = std::getenv("STRATA_DENSE_VMM");
+    vmm_ = vmm_env != nullptr && vmm_env[0] == '1' && vmm_env[1] == '\0';
     try {
+        if (vmm_) {
+            uint64_t bound = 0;
+            if (!vmm_available()) { err = "native dense: STRATA_DENSE_VMM=1 but the device has no virtual memory"; return false; }
+            if (!vmm_va_bound(shards, bound, err)) return false;
+            if (bound == 0 || !range_.reserve(bound)) { err = "native dense: VMM address reserve failed"; return false; }
+        }
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
@@ -416,35 +455,60 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                         tensor.type, (int) ref.ne0, (int) ref.ne1);
                     void* allocation = nullptr;
-                    auto status = cudaMalloc(&allocation, bytes);
-                    DevicePtr data(allocation);
+                    uint64_t off = 0;
+                    cudaError_t status = cudaSuccess;
+                    if (vmm_) {
+                        if (!place_in_range(bytes, off, err)) return false;
+                        allocation = range_.base() + off;
+                    } else {
+                        status = cudaMalloc(&allocation, bytes);
+                    }
+                    DevicePtr data(vmm_ ? nullptr : allocation);
                     if (status == cudaSuccess)
-                        status = cudaMemcpy(data.get(), src, bytes, cudaMemcpyHostToDevice);
+                        status = cudaMemcpy(allocation, src, bytes, cudaMemcpyHostToDevice);
                     if (status != cudaSuccess) {
                         err = "native dense upload " + piece.name + ": " + cudaGetErrorString(status); return false;
                     }
                     max_in = (std::max)(max_in, (int) ref.ne0);
                     total += bytes;
-                    allocated += alloc_bytes(bytes);
+                    if (vmm_) {
+                        placed_.push_back(Placed{off, bytes, 0, piece.byte_offset, (int) tensor.type, (int64_t) ref.ne0,
+                                                 (int64_t) ref.ne1, false, path, tensor.name});
+                        ++ranged_;
+                    } else {
+                        allocated += alloc_bytes(bytes);
+                    }
                     // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                     // copy stays: the prompt path's GEMMs read it).
                     DevicePtr packed;
+                    void* packed_ptr = nullptr;
                     if (tensor.type == 8 && piece.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                         strata::kernels::native_q8_0_packed_enabled() &&
                         strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                         std::vector<uint8_t> host(bytes);
                         strata::kernels::native_q8_0_pack_host(src, host.data(), (int) ref.ne0, (int) ref.ne1);
-                        void* packed_allocation = nullptr;
-                        auto packed_status = cudaMalloc(&packed_allocation, bytes);
-                        packed.reset(packed_allocation);
+                        cudaError_t packed_status = cudaSuccess;
+                        if (vmm_) {
+                            uint64_t packed_off = 0;
+                            if (!place_in_range(bytes, packed_off, err)) return false;
+                            packed_ptr = range_.base() + packed_off;
+                            placed_.push_back(Placed{packed_off, bytes, 0, piece.byte_offset, (int) tensor.type,
+                                                     (int64_t) ref.ne0, (int64_t) ref.ne1, true, path, tensor.name});
+                        } else {
+                            void* packed_allocation = nullptr;
+                            packed_status = cudaMalloc(&packed_allocation, bytes);
+                            packed.reset(packed_allocation);
+                            packed_ptr = packed_allocation;
+                        }
                         if (packed_status == cudaSuccess)
-                            packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                            packed_status = cudaMemcpy(packed_ptr, host.data(), bytes, cudaMemcpyHostToDevice);
                         if (packed_status != cudaSuccess) {
                             err = "native dense packed upload " + piece.name + ": " + cudaGetErrorString(packed_status);
                             return false;
                         }
                     }
-                    pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
+                    pending.push_back(Pending{&ref, (int) tensor.type, bytes, allocation, std::move(data), packed_ptr,
+                                              std::move(packed)});
                 }
             }
             if (hc_q8_env())
@@ -540,24 +604,25 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
         for (auto& item : pending) {
-            item.ref->native_data = item.data.get();
+            item.ref->native_data = item.data_ptr;
             item.ref->native_type = item.type;
             item.ref->native_q8_1 = scratch.get();
-            if (item.packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
+            if (item.packed_ptr) {
+                strata::kernels::native_q8_0_packed_register(item.data_ptr, item.packed_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
+                packed_keys_.push_back(item.data_ptr);
                 packed_bytes += item.bytes;
                 ++packed_count;
-                weights_.push_back(item.packed.release());
+                if (!vmm_) weights_.push_back(item.packed.release());
             }
-            weights_.push_back(item.data.release());
+            if (!vmm_) weights_.push_back(item.data.release());   // the range is released by its own destructor
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
+        if (vmm_) allocated += (uint64_t) range_.mapped_count() * vmm_granularity();   // the range's mapped chunks
         allocated_ = allocated;
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
@@ -568,6 +633,113 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         return false;
     }
 }
+// VMM layout: the next place for `bytes` in the range (256-byte aligned), its chunks mapped (fresh memory) on demand.
+bool NativeDense::place_in_range(uint64_t bytes, uint64_t& off, std::string& err) {
+    const uint64_t g = vmm_granularity();
+    off = (cursor_ + kDensePackAlign - 1) / kDensePackAlign * kDensePackAlign;
+    if (g == 0 || bytes == 0 || off + bytes > (uint64_t) range_.chunks() * g) {
+        err = "native dense: VMM range smaller than its bound";   // a bug guard: the bound covers every placement
+        return false;
+    }
+    const int64_t lo = (int64_t) (off / g), hi = (int64_t) ((off + bytes + g - 1) / g);
+    if (!range_.map_range(lo, hi, [] { return (VmmChunk) 0; })) { err = "native dense: out of device memory (VMM map)"; return false; }
+    cursor_ = off + bytes;
+    return true;
+}
+
+uint64_t NativeDense::checksum(const void* data, uint64_t bytes) {
+    // FNV-1a (offset basis and prime) over 64-bit words, the tail bytes one by one: deterministic, and fast enough for the
+    // hand-over (a word per step, not a byte)
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ull, i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 1099511628211ull;
+    }
+    for (; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+bool NativeDense::park(std::string& err) {
+    if (!vmm_ || placed_.empty()) { err = "native dense park: the VMM layout is not in use"; return false; }
+    if (parked_) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "native dense park: device sync failed"; return false; }
+    // the checksums come from the device's bytes now, one matrix at a time (the host copy is a staging buffer)
+    std::vector<uint8_t> host;
+    for (Placed& p : placed_) {
+        host.resize(p.bytes);
+        if (cudaMemcpy(host.data(), range_.base() + p.off, p.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "native dense park: download " + p.tensor; return false;
+        }
+        p.sum = checksum(host.data(), p.bytes);
+    }
+    have_sums_ = true;
+    // unmap and free the chunks; the addresses stay reserved, so every stored pointer names the same place again
+    for (int64_t i = 0; i < range_.chunks(); ++i) {
+        if (!range_.mapped(i)) continue;
+        const VmmChunk h = range_.unmap(i);
+        if (h == 0) { err = "native dense park: unmap failed"; return false; }
+        vmm_chunk_free(h);
+    }
+    parked_ = true;
+    return true;
+}
+
+bool NativeDense::unpark(std::string& err) {
+    if (!vmm_ || placed_.empty()) { err = "native dense unpark: the VMM layout is not in use"; return false; }
+    if (!parked_) return true;
+    try {
+        const uint64_t g = vmm_granularity();
+        const int64_t used = (int64_t) ((cursor_ + g - 1) / g);
+        if (!range_.map_range(0, used, [] { return (VmmChunk) 0; })) { err = "native dense unpark: out of device memory (VMM map)"; return false; }
+        // the bytes come back from the GGUF shards (opened again here; nothing is kept pinned in host RAM between parks)
+        std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
+        std::vector<uint8_t> host;
+        for (const Placed& p : placed_) {
+            auto& file = files[p.shard];
+            if (!file) file = std::make_unique<strata::GgufFile>(p.shard);
+            const strata::TensorInfo* tensor = file->find(p.tensor);
+            if (tensor == nullptr) { err = "native dense unpark: tensor missing from " + p.shard + ": " + p.tensor; return false; }
+            const uint8_t* src = file->tensor_data(*tensor) + p.byte_offset;
+            if (p.packed) {   // the same host repack `load` made (lossless, the same bytes)
+                host.resize(p.bytes);
+                strata::kernels::native_q8_0_pack_host(src, host.data(), (int) p.ne0, (int) p.ne1);
+                src = host.data();
+            }
+            if (cudaMemcpy(range_.base() + p.off, src, p.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "native dense unpark: upload " + p.tensor; return false;
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "native dense unpark: device sync failed"; return false; }
+    } catch (const std::exception& error) {
+        err = std::string("native dense unpark: ") + error.what();
+        return false;
+    }
+    parked_ = false;
+    return true;
+}
+
+bool NativeDense::verify(std::string& err) const {
+    if (!vmm_ || parked_ || !have_sums_) {
+        err = "native dense verify: nothing to verify (not the VMM layout, parked, or never parked)";
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "native dense verify: device sync failed"; return false; }
+    std::vector<uint8_t> host;
+    for (const Placed& p : placed_) {
+        host.resize(p.bytes);
+        if (cudaMemcpy(host.data(), range_.base() + p.off, p.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "native dense verify: download " + p.tensor; return false;
+        }
+        if (checksum(host.data(), p.bytes) != p.sum) {
+            err = "native dense verify: checksum mismatch " + p.tensor + (p.packed ? " (packed copy)" : "");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
     try {
         for (const auto& path : shards) {

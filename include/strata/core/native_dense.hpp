@@ -1,6 +1,9 @@
 #pragma once
 
+#include "strata/core/vmm.hpp"
+
 #include <cstdint>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -61,13 +64,48 @@ public:
     uint64_t weight_bytes() const { return bytes_; }
     /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    size_t tensor_count() const {
+        return vmm_ ? weights_.size() + ranged_ : weights_.size() - packed_keys_.size();
+    }
+
+    // ---- opt-in VMM layout (STRATA_DENSE_VMM=1, read by `load`; default off = the per-matrix cudaMalloc above) ----
+    // All matrices (and their STRATA_Q8_PACKED copies) sit in ONE VmmRange: each at a 256-byte offset, its 2 MiB chunks
+    // mapped on demand. `native_data` is a plain pointer into the range, so the readers, the registries and any captured
+    // graph see the same addresses as before. park/unpark are called only at a hand-over (never per token): the caller
+    // quiesces the device first (no request, no look-ahead job, no captured graph in flight).
+    /// Unmaps and frees every chunk of the range; the addresses stay reserved. Keeps a host checksum of each matrix taken
+    /// from the device bytes at this moment. Refused (false, nothing unmapped) unless the layout is in use.
+    bool park(std::string& err);
+    /// Maps chunks at the SAME addresses and refills the bytes from the GGUF shards (re-opened: no pinned host copy is
+    /// kept). Does not verify: call `verify` after it.
+    bool unpark(std::string& err);
+    /// Downloads every matrix and compares its checksum with the one taken at `park`. False on any mismatch, or when
+    /// there is no checksum yet (never parked) or the range is still parked.
+    bool verify(std::string& err) const;
+    bool parked() const { return parked_; }
+    bool vmm_layout() const { return vmm_; }
+    /// FNV-1a over 64-bit words (the tail bytes one by one) of a host buffer.
+    static uint64_t checksum(const void* data, uint64_t bytes);
 
 private:
+    struct Placed {   // one matrix (or its packed copy) inside the range: where it lives and how to refill it
+        uint64_t off = 0, bytes = 0, sum = 0;
+        uint64_t byte_offset = 0;   // the piece's first byte in the tensor payload (fused GDN: the attn_gate rows)
+        int type = 0;
+        int64_t ne0 = 0, ne1 = 0;
+        bool packed = false;
+        std::string shard, tensor;
+    };
+    bool place_in_range(uint64_t bytes, uint64_t& off, std::string& err);
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
+    bool vmm_ = false, parked_ = false, have_sums_ = false;
+    VmmRange range_;
+    uint64_t cursor_ = 0;        // next free byte of the range (before 256-byte rounding)
+    size_t ranged_ = 0;          // range matrices that are not packed copies
+    std::vector<Placed> placed_;
 };
 } // namespace strata::core
