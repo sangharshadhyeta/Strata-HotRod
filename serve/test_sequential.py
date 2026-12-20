@@ -282,7 +282,7 @@ class HandOff(Base):
         self.assertEqual(pins[1], 'pin {"active": true, "phase": "write"}')
         self.assertEqual(pins[-1], 'pin {"active": false}')
         host = [c for c in self.calls if c.startswith("host")]
-        self.assertEqual(host[:3], ["host SAVE", "host PARK", "host RAM 65536"])
+        self.assertEqual(host[:3], ["host SAVE", "host RAM 65536", "host PARK"])   # RAM give-back before PARK (a parked engine refuses RAM)
         self.assertTrue(self.seq.held is not None)
 
     def test_stop_before_save_when_a_request_runs(self):

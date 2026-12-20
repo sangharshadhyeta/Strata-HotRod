@@ -312,10 +312,10 @@ class Sequential:
             self.host.save(qs)
             _log(f"host session saved: {qs}")
             self.held = {"qs": qs}
+            self.host.ram(self.cfg.ram_mib, release=False)     # before PARK: the engine refuses every line but PARK/UNPARK/QUIT while parked
             self.host.park(False)
             parked = True
             _log("host PARK done")
-            self.host.ram(self.cfg.ram_mib, release=False)
             self.host.monitor({"active": True, "phase": "read"})
             head_name = f"head_{tag}.bin"
             self.held["head"] = os.path.join(self.cfg.donor_slot_dir, head_name)
