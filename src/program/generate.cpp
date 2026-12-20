@@ -14607,9 +14607,21 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
             const int64_t before = xcache.slots();
             // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
+            // Qwen's own computation of the resident floor: the cache is one pool in profile order, so a layer keeps its experts per token (the
+            // model's n_expert_used, +1 for the layer's spare slot) when the pool keeps the shortest prefix of the profile in which EVERY layer has that many: a shrink never leaves a
+            // layer with fewer residents than a token activates
+            int64_t floor_profile = 0;
+            {
+                std::vector<int32_t> per_layer((size_t) g.n_layers, 0);
+                int64_t full_layers = 0;
+                for (size_t pi = 0; pi < profile.size() && full_layers < g.n_layers; ++pi) {
+                    const int64_t ly = (int64_t) profile[pi].first;
+                    if (ly >= 0 && ly < g.n_layers && ++per_layer[(size_t) ly] == (int32_t) g.n_expert_used + 1) { ++full_layers; floor_profile = (int64_t) pi + 1; }
+                }
+            }
             const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-                128 +
-                (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+                std::max<int64_t>(floor_profile, 128 +
+                (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256))));
             std::string note;
             if ((int64_t) free_b < want_free) {
                 const int64_t floor_b = xcache.bytes_of(floor_slots);
