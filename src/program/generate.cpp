@@ -14582,6 +14582,101 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             p.first = (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
             p.first_now = -1;   // laid out again at the next loan
         };
+        // The expert cache's resident floor (VRAM and PARK).  What stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave.
+        // Qwen's own computation of the resident floor: the cache is one pool in profile order, so a layer keeps its experts per token (the
+        // model's n_expert_used, +1 for the layer's spare slot) when the pool keeps the shortest prefix of the profile in which EVERY layer has that many: a shrink never leaves a
+        // layer with fewer residents than a token activates
+        auto cache_floor_slots = [&]() -> int64_t {
+            int64_t floor_profile = 0;
+            {
+                std::vector<int32_t> per_layer((size_t) g.n_layers, 0);
+                int64_t full_layers = 0;
+                for (size_t pi = 0; pi < profile.size() && full_layers < g.n_layers; ++pi) {
+                    const int64_t ly = (int64_t) profile[pi].first;
+                    if (ly >= 0 && ly < g.n_layers && ++per_layer[(size_t) ly] == (int32_t) g.n_expert_used + 1) { ++full_layers; floor_profile = (int64_t) pi + 1; }
+                }
+            }
+            return std::min<int64_t>(xcache.full_slots(),
+                std::max<int64_t>(floor_profile, 128 +
+                (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256))));
+        };
+        // Keeps `keep` bytes of the cache mapped: the experts in the slots it gives back are CPU misses from then on (the VRAM / PARK shrink).
+        auto cache_shrink = [&](int64_t keep, std::string& e) -> bool {
+            if (!xcache.shrink(keep, e)) return false;
+            const int64_t live = xcache.slots();
+            for (size_t i = 0; i < host_res.size(); ++i)
+                // F-01: a double whose neighbour slot is now past the end has its spill unmapped: it goes too, and its spill flag is cleared
+                if (host_res[i] >= live || (xcache.spills(host_res[i]) && (int64_t) host_res[i] + 1 >= live)) {
+                    if (xcache.spills(host_res[i])) xcache.set_spill(host_res[i], false);
+                    vram_evicted.emplace_back((int32_t) i, host_res[i]);
+                    host_res[i] = strata::core::kNotResident;
+                }
+            res_upload();
+            return true;
+        };
+        // Maps the cache up to `target` bytes and refills the slots the shrinks took (a failed map is a note: the cache stays smaller).
+        // `who` names the command in its errors.
+        auto cache_grow = [&](int64_t target, const char* who, std::string& e, std::string& note) -> bool {
+            std::string gerr;
+            const int64_t live_before_grow = xcache.slots();   // #m5c
+            if (!xcache.grow(target, gerr)) note = " (" + gerr + ")";
+            const int64_t live = xcache.slots();
+            std::string ferr;
+            std::vector<std::pair<int32_t, int32_t>> keep_out;
+            // F-01: a slot the shrink freed may have been given to another expert while the cache was small: such a slot is not refilled
+            std::vector<char> slot_taken((size_t) xcache.full_slots(), 0);
+            for (const int32_t r : host_res)
+                if (r >= 0 && (int64_t) r < (int64_t) slot_taken.size()) slot_taken[(size_t) r] = 1;
+            for (const auto& [i, slot] : vram_evicted) {
+                if (slot >= live || slot_taken[(size_t) slot]) { keep_out.emplace_back(i, slot); continue; }
+                const int64_t layer = i / g.n_expert;
+                int64_t pick = i;
+                if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+                    pick = -1;
+                    float best = -1.0f;
+                    for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                        const size_t j = (size_t) (layer * g.n_expert + ex);
+                        if (host_res[j] >= 0) continue;
+                        const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
+                        if (u > best) { best = u; pick = (int64_t) j; }
+                    }
+                }
+                if (pick < 0) continue;
+                // F-01: an expert bigger than one slot (a double) is not refilled into one slot: its neighbour is not reserved for it any more
+                if ((int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer) > xcache.slot_capacity(slot)) { keep_out.emplace_back(i, slot); continue; }
+                const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
+                if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
+                        (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                    e = std::string(who) + ": refilling the cache failed: " + ferr;
+                    return false;
+                }
+                srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
+                host_res[(size_t) pick] = slot;
+            }
+            vram_evicted.swap(keep_out);
+            // #m5c: slots past the opened size were never filled (the vram_evicted record has nothing for them).  They get what the first
+            // fill gave: slot i is the profile's i-th pair, and the cache was sized for exactly that pair (open_sized: slot i is as large as
+            // that pair's blob).  An expert is placed only when admit() hands out that very slot and the blob fits it; otherwise it is not
+            // admitted (it stays a miss, as any expert outside the cache).
+            if (xcache.max_bytes() > 0 && live > live_before_grow) {
+                for (int64_t i = live_before_grow; i < live && i < (int64_t) profile.size(); ++i) {
+                    const int64_t layer = (int64_t) profile[(size_t) i].first, ex = (int64_t) profile[(size_t) i].second;
+                    const size_t j = (size_t) (layer * g.n_expert + ex);
+                    if (host_res[j] >= 0) continue;   // already in the cache (the adaptive tier brought it)
+                    const int32_t slot = xcache.admit(layer, ex);
+                    if (slot == strata::core::kNotResident) continue;
+                    const int64_t bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                    if (slot != (int32_t) i || bytes > xcache.slot_capacity(slot)) { xcache.forget(layer, ex); continue; }
+                    const uint8_t* b = srcp->blob_stable(layer, ex);
+                    if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr, bytes)) { e = std::string(who) + ": filling the new cache slots failed: " + ferr; return false; }
+                    srcp->note_async_read(b, nullptr);
+                    host_res[j] = slot;
+                }
+            }
+            if (!xcache.sync_queued(ferr)) { e = std::string(who) + ": " + ferr; return false; }
+            res_upload();
+            return true;
+        };
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
             // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
             char* end = nullptr;
@@ -14614,22 +14709,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             cudaMemGetInfo(&free_b, &total_b);
             const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
             const int64_t before = xcache.slots();
-            // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
-            // Qwen's own computation of the resident floor: the cache is one pool in profile order, so a layer keeps its experts per token (the
-            // model's n_expert_used, +1 for the layer's spare slot) when the pool keeps the shortest prefix of the profile in which EVERY layer has that many: a shrink never leaves a
-            // layer with fewer residents than a token activates
-            int64_t floor_profile = 0;
-            {
-                std::vector<int32_t> per_layer((size_t) g.n_layers, 0);
-                int64_t full_layers = 0;
-                for (size_t pi = 0; pi < profile.size() && full_layers < g.n_layers; ++pi) {
-                    const int64_t ly = (int64_t) profile[pi].first;
-                    if (ly >= 0 && ly < g.n_layers && ++per_layer[(size_t) ly] == (int32_t) g.n_expert_used + 1) { ++full_layers; floor_profile = (int64_t) pi + 1; }
-                }
-            }
-            const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-                std::max<int64_t>(floor_profile, 128 +
-                (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256))));
+            const int64_t floor_slots = cache_floor_slots();
             std::string note;
             if ((int64_t) free_b < want_free) {
                 const int64_t floor_b = xcache.bytes_of(floor_slots);
@@ -14638,75 +14718,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     keep = floor_b;
                     note = " (the cache keeps its smallest size: the prompt path's buffers)";
                 }
-                if (!xcache.shrink(keep, e)) return false;
-                const int64_t live = xcache.slots();
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    // F-01: a double whose neighbour slot is now past the end has its spill unmapped: it goes too, and its spill flag is cleared
-                    if (host_res[i] >= live || (xcache.spills(host_res[i]) && (int64_t) host_res[i] + 1 >= live)) {
-                        if (xcache.spills(host_res[i])) xcache.set_spill(host_res[i], false);
-                        vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                        host_res[i] = strata::core::kNotResident;
-                    }
-                res_upload();
+                if (!cache_shrink(keep, e)) return false;
             } else if (mapped < xcache.full_bytes()) {
-                std::string gerr;
-                const int64_t live_before_grow = xcache.slots();   // #m5c
-                if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
-                const int64_t live = xcache.slots();
-                std::string ferr;
-                std::vector<std::pair<int32_t, int32_t>> keep_out;
-                // F-01: a slot the shrink freed may have been given to another expert while the cache was small: such a slot is not refilled
-                std::vector<char> slot_taken((size_t) xcache.full_slots(), 0);
-                for (const int32_t r : host_res)
-                    if (r >= 0 && (int64_t) r < (int64_t) slot_taken.size()) slot_taken[(size_t) r] = 1;
-                for (const auto& [i, slot] : vram_evicted) {
-                    if (slot >= live || slot_taken[(size_t) slot]) { keep_out.emplace_back(i, slot); continue; }
-                    const int64_t layer = i / g.n_expert;
-                    int64_t pick = i;
-                    if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
-                        pick = -1;
-                        float best = -1.0f;
-                        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                            const size_t j = (size_t) (layer * g.n_expert + ex);
-                            if (host_res[j] >= 0) continue;
-                            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                            if (u > best) { best = u; pick = (int64_t) j; }
-                        }
-                    }
-                    if (pick < 0) continue;
-                    // F-01: an expert bigger than one slot (a double) is not refilled into one slot: its neighbour is not reserved for it any more
-                    if ((int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer) > xcache.slot_capacity(slot)) { keep_out.emplace_back(i, slot); continue; }
-                    const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                    if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                            (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                        e = "VRAM: refilling the cache failed: " + ferr;
-                        return false;
-                    }
-                    srcp->note_async_read(b, nullptr);   // #1237: the queued copy reads a stage buffer; it is not recycled under it
-                    host_res[(size_t) pick] = slot;
-                }
-                vram_evicted.swap(keep_out);
-                // #m5c: slots past the opened size were never filled (the vram_evicted record has nothing for them).  They get what the first
-                // fill gave: slot i is the profile's i-th pair, and the cache was sized for exactly that pair (open_sized: slot i is as large as
-                // that pair's blob).  An expert is placed only when admit() hands out that very slot and the blob fits it; otherwise it is not
-                // admitted (it stays a miss, as any expert outside the cache).
-                if (xcache.max_bytes() > 0 && live > live_before_grow) {
-                    for (int64_t i = live_before_grow; i < live && i < (int64_t) profile.size(); ++i) {
-                        const int64_t layer = (int64_t) profile[(size_t) i].first, ex = (int64_t) profile[(size_t) i].second;
-                        const size_t j = (size_t) (layer * g.n_expert + ex);
-                        if (host_res[j] >= 0) continue;   // already in the cache (the adaptive tier brought it)
-                        const int32_t slot = xcache.admit(layer, ex);
-                        if (slot == strata::core::kNotResident) continue;
-                        const int64_t bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
-                        if (slot != (int32_t) i || bytes > xcache.slot_capacity(slot)) { xcache.forget(layer, ex); continue; }
-                        const uint8_t* b = srcp->blob_stable(layer, ex);
-                        if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr, bytes)) { e = "VRAM: filling the new cache slots failed: " + ferr; return false; }
-                        srcp->note_async_read(b, nullptr);
-                        host_res[j] = slot;
-                    }
-                }
-                if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
-                res_upload();
+                if (!cache_grow(mapped + ((int64_t) free_b - want_free), "VRAM", e, note)) return false;
             }
             relend();
             cudaMemGetInfo(&free_b, &total_b);
@@ -15508,6 +15522,99 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         // direction and by `RAM release`.  ram_held_last: the last request ran under the hold, so its drop is not measured or learned.
         bool ram_hold = false;
         bool ram_held_last = false;
+        // PARK / UNPARK (between requests, see park_command): PARK frees what another program can use, UNPARK gives it back in reverse order.
+        // A failed restore refuses requests until the engine is reloaded (restore_failed); parked refuses them until UNPARK.
+        bool parked_state = false, restore_failed = false;
+        bool park_drafter = false, park_dense = false, park_verified = true;   // what PARK took (UNPARK gives back exactly that)
+        int64_t park_mapped = 0;   // the expert cache mapped bytes before PARK
+        auto park_undo = [&]() {   // a PARK that failed after taking some: the drafter and dense weights come back as they were
+            std::string ue;
+            if (park_dense) native_dense.unpark(ue);
+            if (park_drafter) mtp_park(false, ue, nullptr, nullptr);
+            park_dense = park_drafter = false;
+        };
+        auto park_command = [&](bool park, std::string& e) -> bool {
+            const std::string verb = park ? "PARK" : "UNPARK";
+            if (restore_failed) { e = verb + ": a restore failed, reload the engine"; return false; }
+            if (park == parked_state) { e = verb + (park ? ": already parked" : ": not parked"); return false; }
+            if (!xcache.segmented()) { e = verb + ": needs an engine started with --vram-elastic"; return false; }
+            if (park) {
+                if (batch_on()) { e = "PARK: not while batch slots are decoding"; return false; }
+                if (multi_gpu || peer.valid()) { e = "PARK: not with more than one GPU"; return false; }
+                if (src.complement_ready()) { e = "PARK: not with the resident low-RAM mode (the cache holds experts RAM does not)"; return false; }
+                for (const PfPart& p : pf_parts)
+                    if (!p.lent.empty()) { e = "PARK: a prompt's loan is still out"; return false; }
+            }
+            std::string werr;
+            if (!ver.wait_commit(werr)) { e = verb + ": " + werr; return false; }
+            adapt_quiesce();   // the adaptive tier's swaps in flight land first (and the look-ahead job is joined)
+            if (cudaDeviceSynchronize() != cudaSuccess) { e = verb + ": " + cudaGetErrorString(cudaGetLastError()); return false; }
+            const auto t0 = Clock::now();
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            std::string pe;
+            if (park) {
+                if (!o.mtp.empty()) {   // the drafter refuses slot, look-ahead, shared and other modes it cannot park in, before it frees anything
+                    if (!mtp_park(true, pe, nullptr, nullptr)) { e = "PARK: " + pe; return false; }
+                    park_drafter = true;
+                }
+                if (native_dense.vmm_layout()) {
+                    if (!native_dense.park(pe)) { restore_failed = true; park_undo(); e = "PARK: " + pe; return false; }
+                    park_dense = true;
+                } else {
+                    std::fprintf(stderr, "strata serve: PARK: the dense weights are not parkable (STRATA_DENSE_VMM was not 1 at load)\n");
+                }
+                park_mapped = xcache.mapped_bytes();
+                const int64_t floor_b = xcache.bytes_of(cache_floor_slots());
+                std::string ce;
+                if (xcache.mapped_bytes() > floor_b && !cache_shrink(floor_b, ce)) { restore_failed = true; park_undo(); e = "PARK: " + ce; return false; }
+                relend();
+                uint64_t ram_moved = 0;
+                if (src.can_give_back()) ram_moved = src.give_back_ram(src.resident_bytes(), drive.d.usage);
+                if (ram_moved > 0) ram_hold = true;   // the RAM command's hold: the places stay given back until UNPARK
+                if (auto rafter = strata::core::sample_host_memory(); rafter) ram_prev_after = rafter->available;
+                ram_prev_free = src.free_place_bytes();
+                parked_state = true;
+            } else {
+                // reverse order of PARK: the RAM tier takes its places back, the expert cache grows to its size before PARK, the dense bytes
+                // come back and are checked (verify), the drafter is loaded again
+                const uint64_t parked_before = src.parked_ram_bytes();
+                if (parked_before > 0) src.unpark_ram(parked_before);
+                ram_hold = false;
+                if (auto rafter = strata::core::sample_host_memory(); rafter) ram_prev_after = rafter->available;
+                ram_prev_free = src.free_place_bytes();
+                std::string ge, gnote;
+                if (park_mapped > xcache.mapped_bytes() && !cache_grow(park_mapped, "UNPARK", ge, gnote)) { restore_failed = true; e = "UNPARK: " + ge; return false; }
+                relend();
+                park_verified = true;
+                if (park_dense) {
+                    if (!native_dense.unpark(pe)) { restore_failed = true; e = "UNPARK: " + pe; return false; }
+                    park_dense = false;
+                    std::string ve;
+                    park_verified = native_dense.verify(ve);
+                    if (!park_verified) std::fprintf(stderr, "strata serve: UNPARK verify FAILED: %s\n", ve.c_str());
+                }
+                if (park_drafter) {
+                    if (!mtp_park(false, pe, nullptr, nullptr)) { restore_failed = true; e = "UNPARK: " + pe; return false; }
+                    park_drafter = false;
+                }
+                parked_state = false;
+                if (!park_verified) restore_failed = true;   // no silent wrong logits: requests are refused until a reload
+            }
+            size_t free_a = 0;
+            cudaMemGetInfo(&free_a, &total_b);
+            const long long delta_mib = ((long long) free_a - (long long) free_b) / (1LL << 20);   // > 0: the device has more free now
+            const long long ms = (long long) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (park) {
+                std::fprintf(stderr, "strata serve: PARK: %lld MiB freed (drafter %d, dense %d, expert cache %lld -> %lld slots), %lld MiB free, %lld ms\n",
+                             delta_mib, park_drafter ? 1 : 0, park_dense ? 1 : 0, (long long) xcache.slots(), (long long) xcache.full_slots(), (long long) (free_a >> 20), ms);
+                io.printf("PARK ok freed_mib=%lld free_mib=%lld ms=%lld\n", delta_mib, (long long) (free_a >> 20), ms);
+            } else {
+                std::fprintf(stderr, "strata serve: UNPARK: %lld MiB restored in %lld ms, dense verify %s\n", -delta_mib, ms, park_verified ? "ok" : "FAIL");
+                io.printf("UNPARK ok restored_mib=%lld ms=%lld verify=%s\n", -delta_mib, ms, park_verified ? "ok" : "FAIL");
+            }
+            return true;
+        };
         const std::string ram_rkey = ram_reserve_key(o);
         {
             const auto learned = vram_reserve_read(ram_reserve_path(o));
@@ -15709,6 +15816,16 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
+            // PARK / UNPARK: between requests, not a request (park_command).  While parked, or after a failed restore, every other line is refused
+            // (QUIT still ends the loop), so no drafter or dense weight runs on parked or unverified memory.
+            if (line == "PARK" || line == "UNPARK") {
+                std::string perr;
+                if (!park_command(line == "PARK", perr)) io.printf("ERR %s\n", perr.c_str());
+                io.flush();
+                continue;
+            }
+            if (line != "QUIT" && restore_failed) { io.printf("ERR restore failed, reload the engine\n"); io.flush(); continue; }
+            if (line != "QUIT" && parked_state) { io.printf("ERR parked\n"); io.flush(); continue; }
             // RAM [reserve_mib]: between requests, not a request.  The RAM counterpart of VRAM: the RAM tier gives its places back (the guard's own
             // give_back_ram: madvise, the places parked) until reserve_mib of RAM is available to other programs - the donor model taking the
             // machine's RAM while this one is idle - or, when more than that is available, takes parked places back (unpark_ram).  The hold
