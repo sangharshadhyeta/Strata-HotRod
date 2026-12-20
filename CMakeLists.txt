@@ -1031,6 +1031,30 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
 
+  # strata-duo: both engines in ONE executable (docs/DESIGN-single-engine-process.md, milestone 2).  OFF by default; needs STRATA_BUILD_DSV41.
+  # It compiles generate.cpp and the DeepSeek sources a second time with STRATA_NO_MAIN (their wrapper main()s are left out) and links what
+  # `strata` and `strata-dsv41` link.
+  option(STRATA_BUILD_DUO "Build strata-duo, the Qwen and DeepSeek engines in one executable" OFF)
+  if(STRATA_BUILD_DUO AND STRATA_BUILD_DSV41 AND NOT STRATA_HIP_GFX906)
+    add_executable(strata-duo src/duo/duo_main.cpp src/program/generate.cpp
+                   src/dsv41/ds4_main.cpp src/dsv41/ds4_model.cu src/dsv41/ds4_kernels.cu src/dsv41/ds4_vision.cu
+                   src/dsv41/ds4_gguf.cu src/dsv41/ds4_gguf_cpu.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp
+                   src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp src/dsv41/ds4_gg_cpu.cpp src/dsv41/ds4_packinfo.cpp
+                   src/dsv41/ds4_lalearn.cu)
+    if(NOT (WIN32 AND STRATA_ENABLE_HIP))
+      target_sources(strata-duo PRIVATE src/core/vmm.cpp)
+    endif()
+    target_compile_definitions(strata-duo PRIVATE STRATA_NO_MAIN STRATA_HAVE_QWEN35=1)
+    target_include_directories(strata-duo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories}
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    target_link_libraries(strata-duo PRIVATE strata_engine strata_prefill strata_spec strata_qwen35 strata_dsv41_kernels
+                          ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
+    if(STRATA_NATIVE_EXPERTS)
+      target_link_libraries(strata-duo PRIVATE strata_kernels_cpu)
+      target_compile_definitions(strata-duo PRIVATE STRATA_DSV41_TQ_CPU=1)
+    endif()
+  endif()
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)

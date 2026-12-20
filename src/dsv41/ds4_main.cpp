@@ -2963,7 +2963,9 @@ int ds4_main(int argc, char** argv, strata::core::IoChannel& io) {
     return 0;
 }
 
+#ifndef STRATA_NO_MAIN   // (strata-duo links this file and calls the entry itself)
 int main(int argc, char** argv) {
     strata::core::StdioChannel io;
     return ds4_main(argc, argv, io);
 }
+#endif

@@ -22562,7 +22562,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     return 0;
 }
 
+#ifndef STRATA_NO_MAIN   // (strata-duo links this file and calls the entry itself)
 int main(int argc, char** argv) {
     static strata::core::StdioChannel io;
     return qwen_main(argc, argv, io);
 }
+#endif
