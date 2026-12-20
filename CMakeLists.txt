@@ -272,6 +272,11 @@ if(STRATA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(gpu_budget_test PRIVATE Threads::Threads)
   add_test(NAME gpu_budget_test COMMAND gpu_budget_test)
+  # milestone 4: the strata-duo front end (QueueChannel, DuoFrontend) with two fake engines, CPU only
+  add_executable(duo_frontend_test tests/core/duo_frontend_test.cpp)
+  target_include_directories(duo_frontend_test PRIVATE include)
+  target_link_libraries(duo_frontend_test PRIVATE Threads::Threads)
+  add_test(NAME duo_frontend_test COMMAND duo_frontend_test)
   # milestone 3: the ENGINE-mode fatal hook (engine_fatal, per-engine handlers), CPU only
   add_executable(engine_fatal_test tests/core/engine_fatal_test.cpp)
   target_include_directories(engine_fatal_test PRIVATE include)
