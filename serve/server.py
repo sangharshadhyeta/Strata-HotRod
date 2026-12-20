@@ -3885,6 +3885,7 @@ class Service:
         self.api_chats = ApiChats()
         # a donor model beside this one (display only here): the name plate shows "+ <name>" under the model; donor_active is set while the donor writes
         self.donor_model = None
+        self.donor_standin_only = True                # the config's "donor_standin_only" (About page): the donor reads with the stand-ins only (True) or by the system's stand-in settings
         self.donor_ctx = {}                          # the donor's held tokens and window as last posted (the context gauge's second reading)
         self.donor_rates = {}                        # the donor's decode and read speeds as last posted, with the time (the Monitor's third and fourth waveforms)
         self.donor_active = False
@@ -4758,7 +4759,8 @@ class Service:
         donor_now = time.time()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **({"donor": {"model": self.donor_model, "active": bool(self.donor_active),
-                                "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx)}} if self.donor_model else {}),
+                                "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
+                                "standin_only": bool(self.donor_standin_only)}} if self.donor_model else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -8748,6 +8750,7 @@ def main() -> int:
     svc.api_chats = ApiChats(enabled=cfg.get("api_chat_view") is not False, size=chat_size)
     dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
     svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
+    svc.donor_standin_only = cfg.get("donor_standin_only") is not False
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),

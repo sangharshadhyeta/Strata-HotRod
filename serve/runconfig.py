@@ -58,6 +58,7 @@ PICTURES_DEFAULT = "on"   # src/dsv41/ds4_model.hpp:78 (vision = true; ds4_main.
 # serve/server.py engine_args -> strata_control/drafting.py apply (MODES, DRAFTERS).
 WORDS = {
     "kv_grow": [(True, "On"), (False, "Off")],
+    "donor_standin_only": [(True, "Stand-ins only"), (False, "System settings")],
     "dspark": [("on", "On"), ("off", "Off")],
     "pictures": [("on", "On"), ("off", "Off")],
 }
@@ -78,6 +79,10 @@ SWITCHES = {
                "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
     "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
                  "help": "Reads pictures with the engine's own tower; off refuses them."},
+    "donor_standin_only": {"kind": "toggle", "restart": "reload", "default": True,
+                           "help": "How the donor model reads the other model's text while that model is in charge. Stand-ins only: every pick "
+                                   "takes an expert already on the card (no ranks forced exact), and nothing is read from the files or computed "
+                                   "on the CPU. System settings: the stand-in rules set above (ranks, edge, weight limit) apply as for any prompt."},
     "client_dead_s": {"kind": "number", "restart": "reload", "default": CLIENT_DEAD_S, "min": 0.0, "min_open": False, "off": True,
                       "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
     "client_timeout_s": {"kind": "number", "restart": "reload", "default": CLIENT_TIMEOUT_S, "min": 0.0, "min_open": True, "off": False,
@@ -88,7 +93,7 @@ SWITCHES = {
 RELOAD_KEYS = {"vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
 for _key, _topic in (("kv_grow", "memory"), ("parallel", "serving"), ("dspark", "drafting"), ("pictures", "serving"),
-                    ("client_dead_s", "serving"), ("client_timeout_s", "serving")):
+                    ("client_dead_s", "serving"), ("client_timeout_s", "serving"), ("donor_standin_only", "serving")):
     if _key in SWITCHES:
         SWITCHES[_key]["group"] = _topic
 SWITCHES.update(engine_switches.switches())            # the engine's own settings (env and flags): rows of data
