@@ -2,16 +2,16 @@
 // no GPU in it.
 //
 // Why: the arena of ds4_model.cu holds one contiguous array per layer, so a mapped prefix of the arena maps the early layers
-// first. A later layer whose array starts past the prefix gets no slots at all, so the floor (k+1 experts per layer) is not
-// mapped for it. Here the arena is two bands in one VMM range:
+// first. A later layer whose array starts past the prefix gets no slots at all, so its floor (k+1 experts) is not mapped.
+// Here the arena is two bands in one VMM range:
 //   floor band   [0, floor_bytes): every layer's floor slots, back to back, always mapped (whole chunks);
-//   growth band  rounds: round r holds slot (floor_l + r) of every layer that has one, layers in demand order (hottest first).
-// Mapping the first P bytes of the band therefore adds one slot to every layer per whole round: growth is even across layers,
-// and a partial round goes to the hottest layers first. Slot indices stay 0 .. n-1 per layer, so the cache's slot numbering and the
-// cut rule (keep slots [0, cap)) are unchanged; only the byte offset of a slot changes (slot_offset).
+//   growth band  one contiguous array per layer for its slots floor_l .. full_l - 1, the arrays in demand order (hottest first).
+// A budget maps the floor band and then a prefix of the growth band: the hottest layers' arrays fill first. Inside a layer every slot
+// is unit bytes after the one before it, in both bands, so a batch of consecutive slots is one base and one stride (run_set)
+// except at the floor/growth edge. Slot indices stay 0 .. n-1 per layer, so the cache's slot numbering and the cut rule (keep slots
+// [0, cap)) are unchanged; only the byte offset of a slot changes (slot_offset).
 //
-// Pure: tests/dsv41/arena_bands_test.cpp checks the arithmetic on a CPU. The engine wiring is a separate step (see the design note
-// in the commit message and /root/.claude/jobs/743230e4/tmp/duo/34_dsgrow_gpu_plan.md).
+// Pure: tests/dsv41/arena_bands_test.cpp checks the arithmetic on a CPU.
 #pragma once
 
 #include <algorithm>
@@ -22,12 +22,12 @@
 namespace strata::ds4::arena_bands {
 
 constexpr uint64_t kNone = ~(uint64_t) 0;   ///< no offset: the slot is not in the layout
-constexpr uint64_t kAlign = 256;            ///< the alignment every array and every growth slot starts on (as cudaMalloc gives)
+constexpr uint64_t kAlign = 256;            ///< the alignment of every growth array (as cudaMalloc gives)
 
 inline uint64_t round_up(uint64_t x, uint64_t a) { return a == 0 ? x : (x + a - 1) / a * a; }
 
 /// One layer of the arena: its floor (slots kept always), its full array (slots at the maximum, >= floor), its slot bytes, and its
-/// static demand (the profile heat); the demand orders the layers inside a partial growth round.
+/// static demand (the profile heat); the demand orders the growth arrays, so a partial budget fills the hottest layers first.
 struct LayerIn {
     int64_t floor = 0;
     int64_t full = 0;
@@ -38,11 +38,10 @@ struct LayerIn {
 struct Layout {
     uint64_t gran = 0;                  ///< chunk size of the VMM range (0: bytes, no chunks)
     uint64_t floor_bytes = 0;           ///< the floor band: [0, floor_bytes), whole chunks, always mapped
-    uint64_t total = 0;                 ///< the arena's bytes (floor band + every growth slot)
-    int64_t rounds = 0;                 ///< the largest growth count of any layer (full - floor)
+    uint64_t total = 0;                 ///< the arena's bytes (floor band + every growth array)
     std::vector<LayerIn> in;
     std::vector<uint64_t> floor_off;    ///< per layer: slot s < floor sits at floor_off + s * unit
-    std::vector<uint64_t> ext_off;      ///< [l * rounds + r]: slot floor_l + r of layer l; kNone where the layer has no such slot
+    std::vector<uint64_t> growth_off;   ///< per layer: slot s >= floor sits at growth_off + (s - floor) * unit; kNone if no growth
 };
 
 /// Builds the layout. Layers with full < floor are clamped to full = floor (the floor never exceeds the array).
@@ -63,17 +62,14 @@ inline Layout make(const std::vector<LayerIn>& in_, uint64_t gran) {
     }
     L.floor_bytes = round_up(at, gran);
     at = L.floor_bytes;
-    for (const LayerIn& l : L.in) L.rounds = std::max<int64_t>(L.rounds, l.full - l.floor);
-    L.ext_off.assign(n * (size_t) L.rounds, kNone);
-    for (int64_t r = 0; r < L.rounds; ++r) {
-        std::vector<size_t> order;
-        for (size_t i = 0; i < n; ++i)
-            if (L.in[i].full - L.in[i].floor > r) order.push_back(i);
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return L.in[a].demand > L.in[b].demand; });
-        for (size_t i : order) {
-            L.ext_off[i * (size_t) L.rounds + (size_t) r] = at;
-            at += round_up(L.in[i].unit, kAlign);
-        }
+    L.growth_off.assign(n, kNone);
+    std::vector<size_t> order;
+    for (size_t i = 0; i < n; ++i)
+        if (L.in[i].full > L.in[i].floor) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return L.in[a].demand > L.in[b].demand; });
+    for (size_t i : order) {
+        L.growth_off[i] = at;
+        at += round_up((uint64_t) (L.in[i].full - L.in[i].floor) * L.in[i].unit, kAlign);
     }
     L.total = at;
     return L;
@@ -83,8 +79,14 @@ inline Layout make(const std::vector<LayerIn>& in_, uint64_t gran) {
 inline uint64_t slot_offset(const Layout& L, size_t l, int64_t s) {
     if (l >= L.in.size() || s < 0 || s >= L.in[l].full) return kNone;
     if (s < L.in[l].floor) return L.floor_off[l] + (uint64_t) s * L.in[l].unit;
-    const int64_t r = s - L.in[l].floor;
-    return L.ext_off[l * (size_t) L.rounds + (size_t) r];
+    return L.growth_off[l] + (uint64_t) (s - L.in[l].floor) * L.in[l].unit;
+}
+
+/// The end (exclusive, at most hi) of the run of slots starting at s that are one base and one stride: a run stops at the floor/growth
+/// edge of its layer. Slots s .. end-1 of layer l are then at slot_offset(s) + k * unit.
+inline int64_t run_end(const Layout& L, size_t l, int64_t s, int64_t hi) {
+    const int64_t edge = s < L.in[l].floor ? L.in[l].floor : L.in[l].full;
+    return std::max(s + 1, std::min(hi, edge));
 }
 
 /// The bytes of the arena a budget of `budget_bytes` maps: the whole chunks it covers, never below the floor band and never above the
