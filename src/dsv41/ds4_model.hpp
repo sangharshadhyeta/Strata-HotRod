@@ -31,6 +31,9 @@ struct Options {
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool reserve_set = false;         // --reserve-mib was given (else the learned one, <pack>/vram-reserve.txt, may replace 600)
     int64_t vram_budget_mib = 0;      // milestone 4 (opt-in): this engine's fixed VRAM share in MiB (--vram-budget-mib); 0 = off, sizing unchanged
+    // --arena-max-mib N (opt-in, needs --kv-grow and VMM): the expert arena's arrays are laid out for N MiB of experts and only the
+    // current budget's chunks are mapped; VRAM <reserve_mib> maps the rest when more is free.  0 = off, byte-identical to today
+    int64_t arena_max_mib = 0;
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
     int cpu_threads = 0;              // 0: the physical cores

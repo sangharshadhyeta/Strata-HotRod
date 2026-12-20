@@ -426,7 +426,7 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
 }  // namespace
 #endif
 
-bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
+bool ExpertCache::open_segmented(uint64_t want, uint64_t full, std::string& err) {
 #if defined(STRATA_EC_NO_VMM)
     (void) want;
     err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
@@ -449,7 +449,8 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     const uint64_t g = (uint64_t) gran;
-    const uint64_t total = (want + g - 1) / g * g;
+    const uint64_t total = (full + g - 1) / g * g;   // #m5c: the reserved range (the maximum; = want without --cache-max-mib)
+    const uint64_t mapped_end = (want + g - 1) / g * g;   // #m5c: the segments mapped now: today's rule, every one covering `want`
     seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
     CUdeviceptr va = 0;
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
@@ -463,6 +464,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
     }
     for (size_t i = 0; i < segs_.size(); ++i) {
+        if ((uint64_t) i * (uint64_t) seg_ >= mapped_end) break;   // #m5c: the rest of a larger reserved range is grow's
         if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
                          segs_[i])) {
             char buf[200];
@@ -543,6 +545,9 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         mapped_segs_ = i;
     }
     live_slots_ = slots_within(mapped_bytes());
+    if (max_req_ > 0)   // #m5c: a residency pointing past the mapped slots would read unmapped memory: drop it
+        for (auto& r : residency_)
+            if (r != kNotResident && r >= live_slots_) r = kNotResident;
     return true;
 #endif
 }
@@ -613,7 +618,19 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
 
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
+    // #m5c: --cache-max-mib (with the segmented arena only): the reserved range is the maximum, in whole slots
+    uint64_t full = want;
+    if (seg_req_ > 0 && max_req_ > (int64_t) want) full = (uint64_t) (max_req_ / blob_bytes) * (uint64_t) blob_bytes;
+    if (!open_arena(want, full, n_slots, (int64_t) (full / (uint64_t) blob_bytes), n_layers, n_expert, blob_bytes, err))
+        return false;
+    // #m5c: the usable slots are the ones inside the segments actually mapped (fewer than asked only when a segment
+    // boundary falls inside the last slot the grant allows)
+    if (full > want && segmented()) live_slots_ = std::min<int64_t>(n_slots, slots_within(mapped_bytes()));
+    return true;
+}
 
+bool ExpertCache::open_arena(uint64_t want, uint64_t full, int64_t slots_live, int64_t slots_full,
+                              int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err) {
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
     // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
@@ -623,14 +640,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
-        // milestone 4: capped by this engine's GpuBudget grant (no grant: unchanged)
-        free_b = (size_t) gpu_budget().avail(t_engine, (int64_t) free_b);
+        // (the grant caps how many slots the engine ASKS for, in its sizing; this check is whether what it asked for fits on the card)
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
+                          (long long) slots_live, (long long) blob_bytes, (double) want / 1073741824.0,
                           (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
                           (double) total_b / 1073741824.0);
             err = buf;
@@ -639,7 +655,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
 
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
-        if (!open_segmented(want, err)) return false;
+        if (!open_segmented(want, full, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
@@ -662,15 +678,17 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    // #m5c: with a larger maximum only the mapped segments are zeroed (the rest of the range has no memory yet)
+    const int64_t zero_bytes = seg_req_ > 0 && full > want ? mapped_bytes() : (int64_t) want;
+    if (cudaMemset(base_, 0, (size_t) zero_bytes) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
     }
 
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
-    slots_ = n_slots;
-    live_slots_ = n_slots;
+    slots_ = slots_full;     // #m5c: the arena's slots (the maximum when --cache-max-mib maps less than it reserves)
+    live_slots_ = slots_live;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
@@ -697,6 +715,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
+    if (n_layers <= 0 || n_expert <= 0) { err = "ExpertCache: n_layers and n_expert must be positive"; return false; }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
@@ -705,12 +724,23 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i], guard_req_);
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
-    if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
-    slots_ = (int64_t) slot_bytes.size();
-    live_slots_ = slots_;
+    // #m5c: the mapped slots are the first `m` of the list; with --cache-max-mib (segmented, `open_req_` set) the
+    // arena is the first `f` slots, the most that fit in the maximum.  Without it: m = f = all of them, as before.
+    size_t m = slot_bytes.size(), f = slot_bytes.size();
+    if (seg_req_ > 0 && max_req_ > 0 && open_req_ > 0 && (size_t) open_req_ < slot_bytes.size()) {
+        m = (size_t) open_req_;
+        f = (size_t) (std::upper_bound(off.begin() + 1, off.end(), (uint64_t) max_req_) - (off.begin() + 1));
+        if (f < m) f = m;   // a maximum below the mapped size: nothing extra to reserve
+    }
+    // one allocation of the arena's size: the mapped prefix is mapped now, the rest of the reserved range is not
+    close();
+    if (!open_arena(off[m], off[f], (int64_t) m, (int64_t) f, n_layers, n_expert, 1, err)) return false;
+    slots_ = (int64_t) f;
+    live_slots_ = (int64_t) m;
     blob_ = mx;
+    off.resize(f + 1);
     off_ = std::move(off);
+    if (f > m && segmented()) live_slots_ = std::min<int64_t>((int64_t) m, slots_within(mapped_bytes()));   // #m5c: see open()
     guard_ = guard_req_;
 #if defined(STRATA_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {
@@ -718,8 +748,8 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         return false;
     }
 #endif
-    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
-    // "slots", so its seeds are not slot indices
+    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open_arena() above ran on
+    // byte-sized "slots", so its seeds are not slot indices
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -770,6 +800,11 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
 }
 
+void ExpertCache::forget(int64_t layer, int64_t expert) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    residency_[(size_t) (layer * n_expert_ + expert)] = kNotResident;
+}
+
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     return residency_[(size_t) (layer * n_expert_ + expert)];
@@ -785,12 +820,12 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if (std::min(hi, usable_slots()) <= (int64_t) layer_next_[(size_t) layer]) return kNotResident;   // this layer's quota is full (#m5c: and the mapped slots)
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= usable_slots()) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }

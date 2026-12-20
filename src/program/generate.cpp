@@ -892,6 +892,9 @@ struct Options {
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
     int64_t vram_segment_mib = 512;
+    /// #m5c (opt-in): `--cache-max-mib N`: the segmented expert cache RESERVES room for N MiB of slots and maps what the
+    /// grant-limited sizing allows; `VRAM <reserve_mib>` grows it up to N.  Needs --vram-elastic.  0: off.
+    int cache_max_mib = 0;
     /// `--vram-reserve-later-mib N`: the reserve on a layer split's later cards (default: the same as the first).
     /// A card that drives no display needs less than the one the monitors are on.
     int vram_reserve_later_mib = -1;
@@ -3585,6 +3588,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--vram-elastic") o.vram_elastic = true;
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
+        else if (a == "--cache-max-mib") o.cache_max_mib = std::max(0, std::atoi(next("--cache-max-mib")));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
@@ -7979,6 +7983,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         constexpr int kSmallReserveMib = 300;
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
+        // inside a duo (a GpuBudget grant) the cache is never below its own minimum, whatever the grant leaves: the engine keeps experts
+        // resident to see what is happening; the hand-over only moves what lies above this floor
+        if (strata::core::gpu_budget().granted(strata::core::t_engine) > 0 && o.expert_cache < min_slots) {
+            std::fprintf(stderr, "strata generate: expert cache auto: the grant leaves %d slots, the floor is %lld: the floor stays resident\n",
+                         o.expert_cache, (long long) min_slots);
+            o.expert_cache = (int) min_slots;
+        }
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
             const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
@@ -8116,6 +8127,16 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
+    // inside a duo (the process gave this engine a GpuBudget grant) the cache must be resizable and may grow to the whole card: both are the
+    // engine's own choice then, no flag and no number (the maximum is address space only; only the current grant is mapped)
+    if (strata::core::gpu_budget().granted(strata::core::t_engine) > 0) {
+        o.vram_elastic = true;
+        if (o.cache_max_mib <= 0) {
+            size_t fr_ = 0, tot_ = 0;
+            cudaMemGetInfo(&fr_, &tot_);
+            o.cache_max_mib = (int) (tot_ >> 20);
+        }
+    }
     if (o.vram_elastic) {
         const char* why = !o.serve ? "it works between requests of --serve"
                         : multi_gpu ? "a layer split has a cache per GPU"
@@ -8132,6 +8153,12 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
     }
+    // #m5c: --cache-max-mib needs the segmented cache (--vram-elastic, checked above): otherwise said once and off
+    if (o.cache_max_mib > 0 && !o.vram_elastic) {
+        std::fprintf(stderr, "strata generate: --cache-max-mib is ignored: it needs --vram-elastic\n");
+        o.cache_max_mib = 0;
+    }
+    if (o.cache_max_mib > 0) xcache.set_max_bytes((int64_t) o.cache_max_mib << 20);
     // STRATA_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
     xcache.set_slot_guard(slot_guard);
     if (slot_guard > 0 && o.expert_cache > 0) {
@@ -8194,9 +8221,18 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 --fake_fails;
                 err = "ExpertCache: cudaMalloc failed: out of memory (STRATA_TEST_CACHE_FAIL)";
             } else {
+                if (!sized_slots.empty() && xcache.max_bytes() > 0 && per_layer_bytes == 0) {
+                    // #m5c: the profile's pairs past the mapped ones are the reserved candidates (mapped by a VRAM grow)
+                    std::vector<int64_t> reserve_list = sized_slots;
+                    for (size_t i = sized_slots.size(); i < profile.size(); ++i)
+                        reserve_list.push_back((int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[i].first));
+                    xcache.set_open_slots((int64_t) sized_slots.size());
+                    ok = xcache.open_sized(reserve_list, g.n_layers, g.n_expert, err);
+                } else {
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+                }
             }
             if (!ok) {
                 // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
@@ -8241,6 +8277,17 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
+        }
+        if (xcache.max_bytes() > 0) {   // #m5c: said once, when the cache opened
+            if (xcache.full_slots() > xcache.slots())
+                std::fprintf(stderr, "strata generate: --cache-max-mib %lld: the expert cache maps %.2f GiB (%lld slots) and "
+                                     "reserves up to %.2f GiB (%lld slots) for the VRAM command to grow into\n",
+                             (long long) o.cache_max_mib, (double) xcache.mapped_bytes() / 1073741824.0, (long long) xcache.slots(),
+                             (double) xcache.full_bytes() / 1073741824.0, (long long) xcache.full_slots());
+            else
+                std::fprintf(stderr, "strata generate: --cache-max-mib %d ignored: the cache opened at %.2f GiB, no smaller "
+                                     "than the maximum (or the per-layer slots, which do not grow)\n", o.cache_max_mib,
+                             (double) xcache.mapped_bytes() / 1073741824.0);
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
@@ -13212,10 +13259,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                             for (int64_t l = 0; l < NL; ++l)
                                 for (int64_t e = 0; e < NE; ++e) { const int32_t sl = host_res[(size_t) (l * NE + e)]; if (sl >= 0 && (int64_t) sl < full_slots) owner[(size_t) sl] = (int32_t) (l * NE + e); }
                             if ((int64_t) cross_consumed.size() != full_slots) cross_consumed.assign((size_t) full_slots, 0);
+                            const int64_t usable_n = xcache.usable_slots();   // #m5c: the slots a swap may move into (mapped; = full_slots without --cache-max-mib)
                             // a slot's capacity counts its neighbour only while that neighbour holds no expert (so a stale flag can never let an expert run over a live one)
                             auto eff_cap = [&](int32_t slot) -> int64_t {
                                 int64_t cp = xcache.slot_capacity(slot);
-                                if (xcache.spills(slot) && (int64_t) slot + 1 < full_slots && owner[(size_t) slot + 1] < 0) cp += xcache.slot_stride_bytes(slot + 1);
+                                if (xcache.spills(slot) && (int64_t) slot + 1 < usable_n && owner[(size_t) slot + 1] < 0) cp += xcache.slot_stride_bytes(slot + 1);
                                 return cp;
                             };
                             std::vector<const CV*> unplaced;   // candidates that no single slot fits
@@ -13231,7 +13279,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                     if ((double) cnt[(size_t) v.layer] <= target[(size_t) v.layer]) continue;   // that layer has given what it should
                                     if (c.v < 0.8f * v.v) { ++cross_rej[2]; break; }   // a victim much hotter than the candidate: not worth the move (the list only gets hotter)
                                     const int32_t slot = host_res[(size_t) (v.layer * NE + v.e)];
-                                    if (slot < 0 || (int64_t) slot >= xcache.full_slots()) { ++cross_rej[0]; continue; }   // not a slot of this cache: never a victim
+                                    if (slot < 0 || (int64_t) slot >= xcache.usable_slots()) { ++cross_rej[0]; continue; }   // not a slot of this cache: never a victim
                                     const int64_t cap = eff_cap(slot);
                                     if (cap < need) { ++cross_rej[1]; continue; }   // the expert does not fit this slot
                                     const int64_t waste = cap - need;
@@ -13261,7 +13309,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                     const int64_t need = blobs[(size_t) c.layer];
                                     int64_t best_s = -1;
                                     float best_cost = 1e30f;
-                                    for (int64_t sl = 0; sl + 1 < full_slots; ++sl) {
+                                    for (int64_t sl = 0; sl + 1 < usable_n; ++sl) {
                                         const int32_t i1 = owner[(size_t) sl], i2 = owner[(size_t) sl + 1];
                                         if (i1 < 0 || i2 < 0 || usedx[(size_t) i1] || usedx[(size_t) i2]) continue;
                                         if (xcache.spills((int32_t) sl) || xcache.spills((int32_t) sl + 1) || cross_consumed[(size_t) sl] || cross_consumed[(size_t) sl + 1]) continue;
@@ -14581,6 +14629,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 res_upload();
             } else if (mapped < xcache.full_bytes()) {
                 std::string gerr;
+                const int64_t live_before_grow = xcache.slots();   // #m5c
                 if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
                 const int64_t live = xcache.slots();
                 std::string ferr;
@@ -14616,6 +14665,31 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     host_res[(size_t) pick] = slot;
                 }
                 vram_evicted.swap(keep_out);
+                // #m5c: slots past the opened size were never filled (the vram_evicted record has nothing for them): the
+                // profile's fill, the most-routed missing experts first, each through admit() so no slot is handed out
+                // twice; a slot that is already another expert's is skipped (and that expert forgotten, so it is a miss)
+                if (xcache.max_bytes() > 0 && live > live_before_grow) {
+                    const int64_t nfull = xcache.full_slots();
+                    std::vector<int32_t> owner((size_t) nfull, -1);
+                    for (size_t j = 0; j < host_res.size(); ++j)
+                        if (host_res[j] >= 0 && (int64_t) host_res[j] < nfull) owner[(size_t) host_res[j]] = (int32_t) j;
+                    std::vector<int64_t> order;
+                    for (size_t j = 0; j < host_res.size(); ++j) if (host_res[j] < 0) order.push_back((int64_t) j);
+                    auto usage_of = [&](int64_t j) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j]; };
+                    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return usage_of(a) > usage_of(b); });
+                    for (const int64_t j : order) {
+                        const int64_t layer = j / g.n_expert, ex = j % g.n_expert;
+                        const int32_t slot = xcache.admit(layer, ex);
+                        if (slot == strata::core::kNotResident) continue;   // full (or this layer's quota is)
+                        if (slot < 0 || slot >= live || owner[(size_t) slot] >= 0) { xcache.forget(layer, ex); continue; }
+                        const uint8_t* b = srcp->blob_stable(layer, ex);
+                        const int64_t bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
+                        if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr, bytes)) { e = "VRAM: filling the new cache slots failed: " + ferr; return false; }
+                        srcp->note_async_read(b, nullptr);
+                        host_res[(size_t) j] = slot;
+                        owner[(size_t) slot] = (int32_t) j;
+                    }
+                }
                 if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
                 res_upload();
             }

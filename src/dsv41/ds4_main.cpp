@@ -1331,17 +1331,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         // VRAM <reserve_mib> (as Qwen's, docs/KV-GROW-ds.md): between requests, not a request.  The expert arena gives its top chunks
         // to the driver until reserve_mib is free for other programs, or takes them back when more is free (Model::resize_arena).
-        // Refused while a batch slot decodes; a bare VRAM is refused too (the reserve is the operator's number).
+        // Refused while a batch slot decodes; a bare VRAM keeps the engine's own reserve free (as Qwen's).
         if (line.rfind("VRAM", 0) == 0) {
             std::string verr;
             const char* vp = line.c_str() + 4;
             char* vend = nullptr;
             const long long reserve = std::strtoll(vp, &vend, 10);
             if (batched && any_active(bs)) verr = "not while batch slots are decoding";
-            else if (vend == vp || reserve < 0) verr = "expected VRAM <reserve_mib>";
+            else if (reserve < 0 && vend != vp) verr = "expected VRAM [reserve_mib]";
             else {
                 std::string reply;
-                if (m.resize_arena((int64_t) reserve, reply)) {
+                if (m.resize_arena(vend == vp ? (int64_t) -1 : (int64_t) reserve, reply)) {   // bare VRAM: the engine's own reserve
                     io.printf("%s\n", reply.c_str());
                     io.flush();
                     continue;
@@ -2611,6 +2611,7 @@ int ds4_main(int argc, char** argv, strata::core::IoChannel& io) {
         }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
         else if (a == "--vram-budget-mib") o.vram_budget_mib = std::max<int64_t>(0, std::atoll(val("--vram-budget-mib").c_str()));
+        else if (a == "--arena-max-mib") o.arena_max_mib = std::max<int64_t>(0, std::atoll(val("--arena-max-mib").c_str()));
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)

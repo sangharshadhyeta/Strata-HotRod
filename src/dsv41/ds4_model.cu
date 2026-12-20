@@ -1824,6 +1824,7 @@ struct Model::Impl {
     bool kvg_on = false;
     int64_t kvg_cells = 0;         // the cells the K/V maps now
     int64_t kvg_arena_chunks = 0;  // the arena chunks mapped (always a prefix)
+    int64_t kvg_arena_init = -1;   // (--arena-max-mib: the chunks mapped at placement; -1: all of the arena's chunks)
     uint64_t kvg_arena_bytes = 0;
     int64_t kvg_grows = 0, kvg_trims = 0, kvg_evicted = 0, kvg_moved = 0, kvg_refilled = 0;
     bool kvg_check = false, kvg_check_failed = false;
@@ -6385,7 +6386,7 @@ struct Model::Impl {
                 }
         if (why.empty()) {
             kvg_on = true;
-            kvg_arena_chunks = devs[0].xvmm->chunks();
+            kvg_arena_chunks = kvg_arena_init >= 0 ? kvg_arena_init : devs[0].xvmm->chunks();
         }
         // what the first chunk of each K/V range holds: the cell past it is unmapped until a grow maps the next chunk
         std::string holds;
@@ -6847,6 +6848,7 @@ struct Model::Impl {
         }
         const int64_t gl = (int64_t) kvg_gran();
         const int64_t A = kvg_arena_chunks, full = kvg_arena_full();
+        if (reserve_mib < 0) reserve_mib = o.reserve_mib;   // a bare VRAM: this engine's own reserve (learned or --reserve-mib), as Qwen's
         const int64_t want = reserve_mib << 20;
         const double t0 = now_ms();
         const int64_t fr0 = kvg_free_now();
@@ -8783,10 +8785,13 @@ struct Model::Impl {
                          used / 1e9, budget_t / 1e9);
             return true;
         };
-        for (size_t gi = 0; gi < groups.size(); ++gi) {
-            double budget = 1e300;
+        // one group's split of its VRAM experts.  fixed_budget < 0: the budget from the free memory (the normal placement); else that many
+        // bytes (--arena-max-mib: the maximum the arena is laid out for).  The same code both ways, so the counts follow the same rules.
+        auto distribute = [&](size_t gi, double fixed_budget) -> bool {   // (false: a CK() failed - the loop body's `return false`, now the lambda's)
+            double budget = fixed_budget >= 0.0 ? fixed_budget : 1e300;
             bool charged = false;
-            for (int m : groups[gi].mem) {
+            const std::vector<int> no_members;   // (a fixed budget reads no member's free memory)
+            for (int m : fixed_budget >= 0.0 ? no_members : groups[gi].mem) {
                 cudaSetDevice(devs[(size_t) m].id);
                 size_t fr = 0, tot = 0;
                 CK(cudaMemGetInfo(&fr, &tot));
@@ -8814,6 +8819,14 @@ struct Model::Impl {
                 }
 #endif
                 charged = charged || commit_charged(devs[(size_t) m]);
+            }
+            // the floor (kv_grow_floor expert slots, the engine's own number) is resident whatever the grant leaves: inside a duo the other
+            // engine's share must never take the experts this one needs to see what is happening (and to give its stand-ins a target)
+            if (fixed_budget < 0.0 && strata::core::gpu_budget().granted(strata::core::t_engine) > 0) {
+                double mxu = 0.0;
+                for (const Layer& l : L)
+                    if (l.grp == (int) gi && l.n_exp > 0) mxu = std::max(mxu, (double) unit(l));
+                budget = std::max(budget, (double) o.kv_grow_floor * mxu);
             }
             if (charged && room < 1e300) {   // (each member's slots charged: the group's share of the room)
                 double all = 0;
@@ -8870,8 +8883,12 @@ struct Model::Impl {
                     }
                 }
             }
-            xs_layout_apply((int) gi, ucount);   // (DS4_SLOT_SHARE / DS4_CROSS_SWAP with a saved layout file: the same total, shared by the layers' miss shares)
-        }
+            if (fixed_budget < 0.0)   // (the maximum layout of --arena-max-mib / a duo grant is another total: the saved layout is for the normal one)
+                xs_layout_apply((int) gi, ucount);   // (DS4_SLOT_SHARE / DS4_CROSS_SWAP with a saved layout file: the same total, shared by the layers' miss shares)
+            return true;
+        };
+        for (size_t gi = 0; gi < groups.size(); ++gi)
+            if (!distribute(gi, -1.0)) return false;
         if (kept > 0) {   // the commit kept experts off the GPU: say so, and the page file that keeps them on it
             const os::Commit c = os::commit();
             const double gib = (double) (1ull << 30);
@@ -8891,28 +8908,117 @@ struct Model::Impl {
         // --kv-grow step 1 (docs/KV-GROW-ds.md): device 0's expert arrays in one VMM range (the arena), when the flag is on and the
         // card has VMM. The sizes are taken here in the loop's own order (a layer's members on device 0, each n_slots = min(n_vram,
         // n_exp) slots); the loop below gives each array its offset, so every pointer stays an absolute address. Off: one cudaMalloc each.
-        std::vector<uint64_t> arena_sz, arena_off;
+        // --arena-max-mib N (opt-in): the arena's arrays are laid out for the maximum the distribution gives at budget N MiB (nfull_of,
+        // per layer: the array's slots), and only the chunks of the current budget (the normal counts' bytes) are mapped (arena_map_k).
+        // Each layer's mapped slots (cap_map) are the slots that lie wholly in the mapped prefix; the cut from the top works as for
+        // --kv-grow.  Off, or refused (why printed): the normal placement, as always.
+        std::vector<int> norm_vram(L.size()), nfull_of(L.size(), 0), cap_map(L.size(), 0);
+        for (size_t i = 0; i < L.size(); ++i) norm_vram[i] = L[i].n_vram;
+        // the maximum arena is the engine's own choice when nobody asked for a number: under a duo grant (GpuBudget) it is the whole card
+        // (address space only: nothing is mapped beyond the current budget), so the hand-over has room to grow into
+        int64_t arena_max_eff = o.arena_max_mib;
+        if (arena_max_eff <= 0 && !devs.empty() && strata::core::gpu_budget().granted(strata::core::t_engine) > 0) {
+            size_t fr_ = 0, tot_ = 0;
+            cudaSetDevice(devs[0].id);
+            cudaMemGetInfo(&fr_, &tot_);
+            arena_max_eff = (int64_t) (tot_ >> 20);
+        }
+        bool arena_max_on = false;
+        int64_t arena_map_k = -1;
+        uint64_t norm_bytes = 0;   // the current budget: the arena's bytes at the normal counts
+        if (arena_max_eff > 0) {
+            std::string why;
+            for (size_t i = 0; i < L.size(); ++i)
+                for (int m = 0; m < L[i].nm; ++m) norm_bytes += (uint64_t) std::min(norm_vram[i], L[i].n_exp) * unit(member(L[i], m));
+            if (!o.kv_grow) why = "--kv-grow is off";
+            else if (!strata::core::vmm_available()) why = "no VMM on this card";
+            else if (devs.size() != 1) why = "one GPU only (this engine has " + std::to_string(devs.size()) + ")";
+            else if (kvg_rng.empty()) why = "the K/V is whole (" + kvg_kv_why() + ")";
+            else if (!o.expert_cache) why = "the expert cache is off";
+            else if (commit_charged(devs[0])) why = "Windows charges the GPU's memory to the commit";
+            else if (norm_bytes == 0) why = "the current budget holds no expert slot";
+            else if ((uint64_t) (arena_max_eff << 20) < norm_bytes)
+                why = "below the current budget of " + std::to_string(norm_bytes >> 20) + " MiB, so the arena is as before";
+            if (why.empty()) {
+                for (size_t gi = 0; gi < groups.size(); ++gi)
+                    if (!distribute(gi, (double) (arena_max_eff << 20))) return false;
+                for (size_t i = 0; i < L.size(); ++i) {
+                    nfull_of[i] = std::min(L[i].n_vram, L[i].n_exp);
+                    L[i].n_vram = norm_vram[i];
+                }
+                for (size_t i = 0; i < L.size(); ++i)
+                    if (nfull_of[i] > 0 && L[i].lay.fmt == gg::kFmtMXFP4 && L[i].nm != 1) why = "GGUF in-place experts with more than one member";
+            }
+            if (why.empty()) {
+                arena_max_on = true;
+            } else {
+                std::fprintf(stderr, "ds4: --arena-max-mib %lld ignored: %s\n", (long long) arena_max_eff, why.c_str());
+            }
+            if (arena_max_on) {   // (the layers' counts at the maximum were set above; the arrays use nfull_of below)
+                for (size_t i = 0; i < L.size(); ++i) cap_map[i] = nfull_of[i];
+            }
+        }
+        std::vector<uint64_t> arena_sz, arena_off, arena_unit;
+        std::vector<size_t> arena_owner;   // (the layer of each arena array)
         uint8_t* arena_base = nullptr;
         size_t arena_k = 0;
         if (o.kv_grow && !devs.empty()) {
-            for (Layer& l : L) {
-                const int ns = std::min(l.n_vram, l.n_exp);
+            for (size_t i = 0; i < L.size(); ++i) {
+                Layer& l = L[i];
+                const int ns = arena_max_on ? nfull_of[i] : std::min(l.n_vram, l.n_exp);
                 for (int m = 0; m < l.nm && ns > 0; ++m) {
                     const Layer& x = member(l, m);
-                    if (x.dev == 0) arena_sz.push_back((uint64_t) ns * unit(x));
+                    if (x.dev == 0) {
+                        arena_sz.push_back((uint64_t) ns * unit(x));
+                        arena_unit.push_back(unit(x));
+                        arena_owner.push_back(i);
+                    }
                 }
             }
             if (!arena_sz.empty()) {
                 const uint64_t arena_bytes = strata::ds4::kvgrow::arena_layout(arena_sz, arena_off);
                 kvg_arena_bytes = arena_bytes;
+                const uint64_t gran = strata::core::vmm_granularity();
                 cudaSetDevice(devs[0].id);   // (the VMM calls act on the current device: device 0's)
                 if (strata::core::vmm_available()) {
                     devs[0].xvmm = std::make_unique<strata::core::VmmRange>();
-                    if (devs[0].xvmm->reserve(arena_bytes) &&
-                        devs[0].xvmm->map_range(0, devs[0].xvmm->chunks(), [] { return strata::core::VmmChunk{0}; }))
-                        arena_base = devs[0].xvmm->base();
-                    else
+                    if (devs[0].xvmm->reserve(arena_bytes)) {
+                        // the chunks mapped now: all of them, or (arena_max) the current budget's, in whole chunks
+                        arena_map_k = arena_max_on
+                                          ? std::min<int64_t>(devs[0].xvmm->chunks(),
+                                                              std::max<int64_t>(1, strata::ds4::kvgrow::chunks_for(norm_bytes, gran)))
+                                          : devs[0].xvmm->chunks();
+                        if (devs[0].xvmm->map_range(0, arena_map_k, [] { return strata::core::VmmChunk{0}; }))
+                            arena_base = devs[0].xvmm->base();
+                        else
+                            devs[0].xvmm.reset();
+                    } else {
                         devs[0].xvmm.reset();
+                    }
+                }
+                if (arena_base == nullptr && arena_max_on) {   // (the reserve or the map failed: the arena as before, the counts as before)
+                    std::fprintf(stderr, "ds4: --arena-max-mib: the expert arena's %.2f GB range did not map; the arena as before\n",
+                                 arena_bytes / 1e9);
+                    arena_max_on = false;
+                    for (size_t i = 0; i < L.size(); ++i) L[i].n_vram = norm_vram[i];
+                    arena_map_k = -1;
+                }
+                if (arena_base != nullptr && arena_max_on) {
+                    for (size_t a = 0; a < arena_sz.size(); ++a)
+                        cap_map[arena_owner[a]] = std::min(cap_map[arena_owner[a]],
+                                                           (int) strata::ds4::kvgrow::slots_below((uint64_t) arena_map_k * gran, arena_off[a],
+                                                                                                  arena_unit[a], nfull_of[arena_owner[a]]));
+                    long long slots_max = 0, slots_mapped = 0;
+                    for (size_t i = 0; i < L.size(); ++i) {
+                        slots_max += nfull_of[i];
+                        slots_mapped += cap_map[i];
+                    }
+                    std::fprintf(stderr,
+                                 "ds4: --arena-max-mib %lld: the expert arena's arrays for %lld MiB (%.2f GB, %lld chunks of %.0f MiB); "
+                                 "%lld of the chunks mapped (the current budget, %.2f GB): experts %lld slots mapped of %lld\n",
+                                 (long long) arena_max_eff, (long long) arena_max_eff, arena_bytes / 1e9,
+                                 (long long) devs[0].xvmm->chunks(), (double) gran / (1 << 20), (long long) arena_map_k,
+                                 (double) arena_map_k * gran / 1e9, slots_mapped, slots_max);
                 }
                 if (arena_base != nullptr) {
                     std::fprintf(stderr,
@@ -8925,7 +9031,8 @@ struct Model::Impl {
                 }
             }
         }
-        for (Layer& l : L) {
+        for (size_t li = 0; li < L.size(); ++li) {
+            Layer& l = L[li];
             // the hottest experts of the profile first, then by index
             std::vector<int> order((size_t) l.n_exp);
             std::iota(order.begin(), order.end(), 0);
@@ -8935,6 +9042,7 @@ struct Model::Impl {
             l.host.assign((size_t) l.n_exp, nullptr);
             // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
             l.n_slots = std::min(l.n_vram, l.n_exp);
+            if (arena_max_on) l.n_slots = cap_map[li];   // (--arena-max-mib: the slots in the mapped part of the arena)
             if (o.expert_cache && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
                 l.n_vram = l.n_slots - 1;
                 l.spare_vram = l.n_slots - 1;
@@ -8942,15 +9050,16 @@ struct Model::Impl {
                 l.n_vram = l.n_slots;
                 l.spare_vram = -1;
             }
-            l.n_slots_full = l.n_slots;   // (--kv-grow: the arena array's slots; a grow lowers n_slots below it)
+            l.n_slots_full = arena_max_on ? nfull_of[li] : l.n_slots;   // (--kv-grow: the arena array's slots; a grow lowers n_slots below it)
             for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) i]] = i;
-            for (int m = 0; m < l.nm && l.n_slots > 0; ++m) {
+            // (an arena array whose mapped part is empty still gets its address: a grow maps its slots later)
+            for (int m = 0; m < l.nm && (l.n_slots > 0 || l.n_slots_full > 0); ++m) {
                 Layer& x = member(l, m);
                 Dev& d = devs[(size_t) x.dev];
                 cudaSetDevice(d.id);
                 void* v = nullptr;
                 if (arena_base != nullptr && x.dev == 0) {   // --kv-grow: this array's place in the arena (same order as the sizes above)
-                    if (arena_k >= arena_sz.size() || arena_sz[arena_k] != (uint64_t) l.n_slots * unit(x)) {
+                    if (arena_k >= arena_sz.size() || arena_sz[arena_k] != (uint64_t) l.n_slots_full * unit(x)) {
                         err = "internal: the expert arena's layout does not match layer " + std::to_string(l.il);
                         return false;
                     }
@@ -9050,6 +9159,7 @@ struct Model::Impl {
                                  "the rest computed from RAM like the trunk's misses; %.2f GB more for the trunk's experts\n",
                          dsp_f, m0.n_vram, m0.n_exp, (double) m0.n_vram * ucount(m0) / 1e9, saved / 1e9);
         }
+        kvg_arena_init = arena_max_on ? arena_map_k : -1;
         kvg_setup(arena_base);   // (--kv-grow step 2: the gate, the start line; the K/V was mapped for its start cells before this)
         return true;
     }
