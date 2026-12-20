@@ -31,6 +31,7 @@ DEFAULT_MAP_TIMEOUT_S = 600.0      # the converter (handoff_duo.hpp kHandoffMapT
 DEFAULT_DONOR_TIMEOUT_S = 900.0    # one donor request (its head read and its answer)
 DEFAULT_TAIL = 256                 # tokens the donor reads natively after the hybrid (relay_live.py's tail)
 MAP_DEVICES = ("auto", "cpu", "cuda", "none")
+OS_HEADROOM_FRACTION = 0.08        # RAM kept free for the OS while the map runs (the share safe_build.sh keeps back too)
 
 
 class HandoffFailed(ValueError):
@@ -101,10 +102,14 @@ class Config:
         self.map_device = cfg.get("map_device", "auto")
         if self.map_device not in MAP_DEVICES:
             raise ValueError('"sequential".map_device must be one of ' + ", ".join(MAP_DEVICES))
-        wrapper = cfg.get("map_wrapper", [])                       # e.g. a systemd-run scope that caps the converter's memory
-        if not isinstance(wrapper, list) or not all(isinstance(x, str) for x in wrapper):
-            raise ValueError('"sequential".map_wrapper must be a list of strings')
-        self.map_wrapper = list(wrapper)
+        wrapper = cfg.get("map_wrapper")                           # null: the computed memory cap (map_wrapper_for); a list overrides it
+        if wrapper is not None and (not isinstance(wrapper, list) or not all(isinstance(x, str) for x in wrapper)):
+            raise ValueError('"sequential".map_wrapper must be null or a list of strings')
+        self.map_wrapper = None if wrapper is None else list(wrapper)
+        mem = cfg.get("map_mem_mib")                               # null: the cap is computed from the machine's free RAM
+        if mem is not None and (isinstance(mem, bool) or not isinstance(mem, int) or mem <= 0):
+            raise ValueError('"sequential".map_mem_mib must be null or a whole number of MiB above 0')
+        self.map_mem_mib = mem
         self.map_timeout_s = number("map_timeout_s", DEFAULT_MAP_TIMEOUT_S)
         self.donor_timeout_s = number("donor_timeout_s", DEFAULT_DONOR_TIMEOUT_S)
         self.tail = int(number("tail", DEFAULT_TAIL))
@@ -149,14 +154,50 @@ def head_body(req: dict) -> dict:
     return b
 
 
-def map_argv(cfg: Config, qwen_slot: str, head: str, head_len: int, ids_file: str, out: str) -> list:
-    return list(cfg.map_wrapper) + [cfg.map_python, cfg.map_cmd, "--qwen-slot", qwen_slot, "--ds-head", head,
-                                    "--head-len", str(head_len), "--prefix-ids", ids_file, "--out", out,
-                                    "--device", cfg.map_device, "--tail", str(cfg.tail)]
+def meminfo_mib() -> dict:
+    """MemTotal and MemAvailable of this machine in MiB (empty when /proc/meminfo cannot be read)."""
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    out[key] = int(rest.split()[0]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
 
 
-def ids_argv(cfg: Config, qwen_slot: str, ids_out: str) -> list:
-    return list(cfg.map_wrapper) + [cfg.map_python, cfg.map_cmd, "--print-ids", "--qwen-slot", qwen_slot, "--ids-out", ids_out]
+def map_cap_mib(cfg: Config) -> int:
+    """The converter's memory cap in MiB: the config's map_mem_mib, else what is free now (the host gave its RAM back just before
+    the map) less the OS headroom.  The map's inputs are the host session file and the donor head; its work is bounded by RAM."""
+    if cfg.map_mem_mib is not None:
+        return cfg.map_mem_mib
+    m = meminfo_mib()
+    if "MemAvailable" not in m or "MemTotal" not in m:
+        raise HandoffFailed("the machine's free RAM is unknown: set sequential.map_mem_mib")
+    return int(m["MemAvailable"] - m["MemTotal"] * OS_HEADROOM_FRACTION)
+
+
+def map_wrapper_for(cfg: Config) -> list:
+    """The command prefix that runs the converter: the config's map_wrapper, else a systemd scope with MemoryMax = map_cap_mib
+    (no swap), so an overgrown converter is stopped by its own cap instead of taking the host down."""
+    if cfg.map_wrapper is not None:
+        return list(cfg.map_wrapper)
+    cap = map_cap_mib(cfg)
+    if cap <= 0:
+        raise HandoffFailed(f"no RAM left for the map ({cap} MiB free after the OS headroom)")
+    return ["systemd-run", "--scope", "-q", "-p", f"MemoryMax={cap}M", "-p", "MemorySwapMax=0"]
+
+
+def map_argv(cfg: Config, wrapper: list, qwen_slot: str, head: str, head_len: int, ids_file: str, out: str) -> list:
+    return list(wrapper) + [cfg.map_python, cfg.map_cmd, "--qwen-slot", qwen_slot, "--ds-head", head,
+                            "--head-len", str(head_len), "--prefix-ids", ids_file, "--out", out,
+                            "--device", cfg.map_device, "--tail", str(cfg.tail)]
+
+
+def ids_argv(cfg: Config, wrapper: list, qwen_slot: str, ids_out: str) -> list:
+    return list(wrapper) + [cfg.map_python, cfg.map_cmd, "--print-ids", "--qwen-slot", qwen_slot, "--ids-out", ids_out]
 
 
 def donor_post(cfg: Config, path: str, body: dict) -> dict:
@@ -225,7 +266,8 @@ class Sequential:
         """The host session's token ids (the converter's --print-ids), None when they cannot be read (a plain read follows)."""
         ids_file = qs[:-4] + ".ids"
         try:
-            subprocess.run(ids_argv(self.cfg, qs, ids_file), capture_output=True, timeout=self.cfg.map_timeout_s, check=True)
+            subprocess.run(ids_argv(self.cfg, map_wrapper_for(self.cfg), qs, ids_file), capture_output=True,
+                           timeout=self.cfg.map_timeout_s, check=True)
             with open(ids_file, encoding="ascii") as f:
                 return [int(x) for x in f.read().replace("\n", "").split(",") if x != ""]
         except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -303,11 +345,14 @@ class Sequential:
         head_len = head_token_count(self.held["head"][:-4] + ".meta")
         t0 = time.perf_counter()
         try:
-            p = subprocess.run(map_argv(self.cfg, self.held["qs"], self.held["head"], head_len, ids_file, hyb),
+            wrapper = map_wrapper_for(self.cfg)
+            p = subprocess.run(map_argv(self.cfg, wrapper, self.held["qs"], self.held["head"], head_len, ids_file, hyb),
                                capture_output=True, text=True, timeout=self.cfg.map_timeout_s)
         except subprocess.TimeoutExpired:
             raise HandoffFailed(f"the map timed out after {self.cfg.map_timeout_s:.0f} s") from None
         if p.returncode != 0:
+            if p.returncode in (137, -9):   # SIGKILL: the memory cap's OOM stop (systemd scope) or an outside kill
+                raise HandoffFailed("the map was killed (exit 137: its memory cap or the OOM killer)")
             last = (p.stderr or p.stdout or "").strip().splitlines()[-1:] or ["no message"]
             raise HandoffFailed(f"the map failed (exit {p.returncode}): {last[0][:300]}")
         _log(f"map done in {time.perf_counter() - t0:.1f} s: {p.stdout.strip()[:300]}")

@@ -237,11 +237,26 @@ class Pure(unittest.TestCase):
     def test_map_argv_uses_device_and_head_len(self):
         c = S.Config({"model": "d", "donor_url": "http://x", "donor_slot_dir": "/a", "host_slot_dir": "/a", "map_cmd": "/m/cli.py",
                       "map_python": "/py", "map_wrapper": ["systemd-run", "--scope"]})
-        a = S.map_argv(c, "/q.bin", "/h.bin", 258, "/p.ids", "/o.bin")
+        a = S.map_argv(c, S.map_wrapper_for(c), "/q.bin", "/h.bin", 258, "/p.ids", "/o.bin")
         self.assertEqual(a[:3], ["systemd-run", "--scope", "/py"])
         self.assertEqual(a[a.index("--device") + 1], "auto")
         self.assertEqual(a[a.index("--head-len") + 1], "258")
         self.assertEqual(a[a.index("--tail") + 1], "256")
+
+    def test_map_cap_is_computed_from_free_ram(self):
+        c = S.Config({"model": "d", "donor_url": "http://x", "donor_slot_dir": "/a", "host_slot_dir": "/a", "map_cmd": "/m/cli.py"})
+        cap = S.map_cap_mib(c)
+        m = S.meminfo_mib()
+        self.assertEqual(cap, int(m["MemAvailable"] - m["MemTotal"] * S.OS_HEADROOM_FRACTION))
+        w = S.map_wrapper_for(c)
+        self.assertEqual(w[:2], ["systemd-run", "--scope"])
+        self.assertIn(f"MemoryMax={cap}M", w)
+        c2 = S.Config({"model": "d", "donor_url": "http://x", "donor_slot_dir": "/a", "host_slot_dir": "/a", "map_cmd": "/m/cli.py",
+                       "map_mem_mib": 4096})
+        self.assertIn("MemoryMax=4096M", S.map_wrapper_for(c2))
+        with self.assertRaises(ValueError):
+            S.Config({"model": "d", "donor_url": "http://x", "donor_slot_dir": "/a", "host_slot_dir": "/a", "map_cmd": "/m/cli.py",
+                      "map_mem_mib": 0})
 
     def test_prefix_rule(self):
         self.assertTrue(S.prefix_of([1, 2], [1, 2, 3]))
