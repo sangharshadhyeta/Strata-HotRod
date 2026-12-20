@@ -5,8 +5,10 @@ names the donor model moves the card to the donor; the host's next request moves
 Hand-off (a donor request), in order:
   1. STOP the host's running request (if one runs), SAVE the host's session (engine SAVE, through the FIFO).
   2. PARK the host (engine PARK: its expert cache, dense weights and drafter leave the card), then RAM give-back.
-  3. Donor head: a warm read of the request without its assistant prefix, SAVEKEPT -> head file.
-  4. Map (subprocess: handoff_map_cli.py, device from config) of the host session + the prefix ids -> hybrid file; donor ADOPT.
+  3. A session within the donor's native tail (cfg.tail, the relay's tail): nothing more, the donor reads the whole chat itself.
+     A longer session: donor head read (the request without its assistant prefix) + SAVEKEPT -> head file.
+  4. Longer session with an assistant prefix: map (subprocess: handoff_map_cli.py, device from config) of the host session
+     beyond the native tail + the prefix ids -> hybrid file; donor ADOPT.
   5. Donor VRAM: its expert arena grows to the reserve asked (its own floor stops it).
   6. The donor's own answer is streamed to the client.
 Hand-back (the host's next request): donor VRAM shrinks to the whole card (its floor), host UNPARK (verify must be ok),
@@ -325,8 +327,11 @@ class Sequential:
             if self.host.busy():
                 self.host.stop()
                 _log("STOP: the host's running request is stopped for the donor")
-            self.host.save(qs)
-            _log(f"host session saved: {qs}")
+            saved = self.host.save(qs)
+            n_saved = saved.get("tokens") if isinstance(saved, dict) else None
+            if not isinstance(n_saved, int) or isinstance(n_saved, bool):
+                raise HandoffFailed("the host's SAVE gave no token count")
+            _log(f"host session saved: {qs} ({n_saved} tokens)")
             self.held = {"qs": qs}
             if self.cfg.ram_mib is not None:                   # before PARK: the engine refuses every line but PARK/UNPARK/QUIT while parked
                 self.host.ram(self.cfg.ram_mib, release=False)
@@ -334,13 +339,10 @@ class Sequential:
             parked = True
             _log("host PARK done")
             self.host.monitor({"active": True, "phase": "read"})
-            head_name = f"head_{tag}.bin"
-            self.held["head"] = os.path.join(self.cfg.donor_slot_dir, head_name)
-            self._donor_call("/v1/chat/completions", head_body(req), "the donor's head read")
-            self._donor_call("/v1/strata/save_kept", {"file": head_name}, "the donor's SAVEKEPT")
-            prefix = req.get("strata_assistant_prefix")
-            if isinstance(prefix, str) and prefix:
-                self._map_and_adopt(tag, prefix)
+            if n_saved <= self.cfg.tail:                       # within the donor's native tail: no map, no ADOPT
+                _log(f"the session ({n_saved} tokens) is within the native tail ({self.cfg.tail}): the donor reads the chat natively")
+            else:
+                self._head_map_adopt(req, tag)
             self._donor_call("/v1/vram", {"reserve_mib": self.cfg.donor_reserve_mib}, "the donor's VRAM grow")
             _log("donor holds the card")
         except HandoffFailed:
@@ -349,6 +351,17 @@ class Sequential:
         except Exception as e:
             self._abort_hand_off(parked)
             raise HandoffFailed(f"hand-off failed: {type(e).__name__}: {e}") from None
+
+    def _head_map_adopt(self, req: dict, tag: str) -> None:
+        """The donor's head read and SAVEKEPT; with an assistant prefix, the map of the host session beyond the native tail and
+        ADOPT of the hybrid."""
+        head_name = f"head_{tag}.bin"
+        self.held["head"] = os.path.join(self.cfg.donor_slot_dir, head_name)
+        self._donor_call("/v1/chat/completions", head_body(req), "the donor's head read")
+        self._donor_call("/v1/strata/save_kept", {"file": head_name}, "the donor's SAVEKEPT")
+        prefix = req.get("strata_assistant_prefix")
+        if isinstance(prefix, str) and prefix:
+            self._map_and_adopt(tag, prefix)
 
     def _map_and_adopt(self, tag: str, prefix: str) -> None:
         ids = self._donor_call("/v1/strata/encode", {"text": prefix}, "the donor's encode").get("ids")

@@ -133,6 +133,7 @@ class FakeHost:
     def __init__(self, calls: list, busy: bool = False, saved=None):
         self.calls, self._busy, self.park_fail, self.unpark_verify = calls, busy, None, "ok"
         self.saved = saved
+        self.saved_tokens = 1000          # a session beyond the native tail (the map path); tests set it per case
         self.pins = []
 
     def busy(self):
@@ -143,7 +144,7 @@ class FakeHost:
 
     def save(self, path):
         self.calls.append("host SAVE")
-        return {"tokens": 4}
+        return {"tokens": self.saved_tokens}
 
     def restore(self, path):
         self.calls.append("host RESTORE")
@@ -351,6 +352,40 @@ class HandOff(Base):
         with self.assertRaises(S.HandoffFailed):
             seq.serve_donor(self.req())
         self.assertIn("host UNPARK", self.calls)
+
+
+class NativeTail(Base):
+    """A session within the donor's native tail (cfg.tail) skips the map, ADOPT and the head read: the donor reads the chat."""
+
+    def test_short_session_reads_natively_without_the_converter(self):
+        self.host.saved_tokens = self.seq.cfg.tail
+        os.environ["FAKE_MAP_FAIL"] = "1"               # a converter run would fail the hand-off: none may run
+        try:
+            ctype, body = self.answer(self.req())
+        finally:
+            os.environ.pop("FAKE_MAP_FAIL", None)
+        self.assertIn(b"[DONE]", body)
+        self.assertEqual(self.donor.calls, ["/v1/vram", "/v1/chat/completions"])
+        self.assertFalse(any(f.startswith(("hyb_", "pre_", "head_")) for f in os.listdir(self.tmp)))
+        self.assertIsNotNone(self.seq.held)             # the host stays parked while the donor holds the card
+
+    def test_boundary_is_the_tail_itself(self):
+        self.host.saved_tokens = self.seq.cfg.tail + 1
+        self.answer(self.req())
+        self.assertIn("/v1/strata/adopt", self.donor.calls)
+
+    def test_long_session_maps_with_the_saved_ids(self):
+        self.answer(self.req())
+        self.assertEqual(self.donor.calls[:3], ["/v1/chat/completions", "/v1/strata/save_kept", "/v1/strata/encode"])
+        self.assertTrue(any(f.startswith("pre_") and f.endswith(".ids") for f in os.listdir(self.tmp)))
+
+    def test_save_without_a_token_count_is_a_failure(self):
+        self.host.save = lambda path: {}
+        with self.assertRaises(S.HandoffFailed) as cm:
+            self.seq.serve_donor(self.req())
+        self.assertIn("no token count", str(cm.exception))
+        self.assertEqual(self.donor.calls, [])
+        self.assertIsNone(self.seq.held)
 
 
 class HandBack(Base):
