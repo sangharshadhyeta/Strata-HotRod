@@ -1070,7 +1070,7 @@ async function loadConfig() {
 let engSwitches = [];
 const ENG_PLATE = {kv_grow: "Elastic K/V", parallel: "Requests at once", drafting: "Drafter (Qwen)",
                     dspark: "Drafter (DeepSeek)", pictures: "Pictures", client_dead_s: "Give up on a silent client",
-                    client_timeout_s: "Client timeout"};
+                    client_timeout_s: "Client timeout", donor_standin_only: "Donor read"};
 function sameValue(a, b) { return (a ?? null) === (b ?? null); }
 const capital = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 // a toggle is on when its effective value (the saved one, or the default) is its first option
