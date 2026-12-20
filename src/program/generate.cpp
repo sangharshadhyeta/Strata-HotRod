@@ -15684,6 +15684,37 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
+            // RAM [reserve_mib]: between requests, not a request.  The RAM counterpart of VRAM: the RAM tier gives its places back (the guard's own
+            // give_back_ram: madvise, the places parked) until reserve_mib of RAM is available to other programs - the donor model taking the
+            // machine's RAM while this one is idle - or, when more than that is available, takes parked places back (unpark_ram).  The next
+            // request's guard restores the rest by its own rules, so nothing needs a hold.  Bare RAM: the conversation cache's floor.
+            if (line.rfind("RAM", 0) == 0 && (line.size() == 3 || line[3] == ' ')) {
+                std::string rerr;
+                char* rend = nullptr;
+                const bool rbare = line.find_first_not_of(' ', 3) == std::string::npos;
+                const long long rreserve = rbare ? (long long) o.conversation_cache_min_free_mib : std::strtoll(line.c_str() + 3, &rend, 10);
+                if (!rbare && (rend == line.c_str() + 3 || rreserve < 0)) rerr = "RAM: expected RAM [reserve_mib]";
+                else if (batch_on()) rerr = "RAM: not while batch slots are decoding";
+                else if (!src.can_give_back()) rerr = "RAM: this RAM tier has no private pages to give back (it is pinned, file-backed or absent)";
+                else if (auto rmem = strata::core::sample_host_memory(); !rmem) rerr = "RAM: the available memory cannot be read here";
+                else {
+                    adapt_quiesce();   // staged swaps keep the tier from releasing places: they land first
+                    const uint64_t want_avail = (uint64_t) rreserve << 20;
+                    uint64_t moved = 0;
+                    const bool shrink = rmem->available < want_avail;
+                    if (shrink) moved = src.give_back_ram(want_avail - rmem->available, drive.d.usage);
+                    else if (src.parked_ram_bytes() > 0) moved = src.unpark_ram(rmem->available - want_avail);
+                    const auto rafter = strata::core::sample_host_memory();
+                    std::fprintf(stderr, "strata serve: RAM %lld MiB kept available: the RAM tier %s %.2f GiB (%.2f GiB parked now, %.2f GiB available)\n",
+                                 rreserve, shrink ? "gave back" : "took back", moved / 1073741824.0, src.parked_ram_bytes() / 1073741824.0,
+                                 rafter ? rafter->available / 1073741824.0 : 0.0);
+                    io.printf("RAM reserve_mib=%lld %s_mib=%lld parked_mib=%lld ram_available_mib=%lld\n", rreserve, shrink ? "gave" : "took",
+                              (long long) (moved >> 20), (long long) (src.parked_ram_bytes() >> 20), (long long) (rafter ? rafter->available >> 20 : 0));
+                }
+                if (!rerr.empty()) io.printf("ERR %s\n", rerr.c_str());
+                io.flush();
+                continue;
+            }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
