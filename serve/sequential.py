@@ -118,7 +118,10 @@ class Config:
             raise ValueError('"sequential".donor_reserve_mib must be a whole number of MiB (0 or more) or null')
         self.donor_reserve_mib = reserve
         self.card_mib = cfg.get("card_mib") or card_total_mib()    # hand-back: the donor gives the whole card back
-        self.ram_mib = cfg.get("ram_mib") or ram_total_mib()       # the host's RAM give-back (RAM <total>, as far as it goes)
+        ram = cfg.get("ram_mib")                                   # opt-in: the host's RAM give-back (RAM <mib>); null = no RAM step
+        if ram is not None and (isinstance(ram, bool) or not isinstance(ram, int) or ram <= 0):
+            raise ValueError('"sequential".ram_mib must be null or a whole number of MiB above 0')
+        self.ram_mib = ram
 
 
 def from_config(cfg: dict, host) -> "Sequential":
@@ -255,7 +258,8 @@ class Sequential:
                 _log(f"hand-back: RESTORE of the saved session ({len(saved)} tokens; the prompt starts with it)")
             else:
                 _log("hand-back: plain read (the prompt does not start with the saved session)")
-            self.host.ram(None, release=True)
+            if self.cfg.ram_mib is not None:
+                self.host.ram(None, release=True)
             self.held = None
         except Exception as e:
             self._abort_host(parked)
@@ -281,10 +285,11 @@ class Sequential:
                 self.host.park(True)
             except Exception as e:
                 _log(f"UNPARK after the failure was refused: {e}")
-        try:
-            self.host.ram(None, release=True)
-        except Exception as e:
-            _log(f"RAM release after the failure was refused: {e}")
+        if self.cfg.ram_mib is not None:
+            try:
+                self.host.ram(None, release=True)
+            except Exception as e:
+                _log(f"RAM release after the failure was refused: {e}")
         self._pins_off()
 
     def _pins_off(self) -> None:
@@ -312,7 +317,8 @@ class Sequential:
             self.host.save(qs)
             _log(f"host session saved: {qs}")
             self.held = {"qs": qs}
-            self.host.ram(self.cfg.ram_mib, release=False)     # before PARK: the engine refuses every line but PARK/UNPARK/QUIT while parked
+            if self.cfg.ram_mib is not None:                   # before PARK: the engine refuses every line but PARK/UNPARK/QUIT while parked
+                self.host.ram(self.cfg.ram_mib, release=False)
             self.host.park(False)
             parked = True
             _log("host PARK done")
