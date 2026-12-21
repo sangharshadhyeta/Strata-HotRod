@@ -34,6 +34,7 @@ class Servers:
     def __init__(self, trace_path: str, log: list):
         self.host_bodies, self.donor_bodies, self.host_headers = [], [], []
         self.trace_path, self.log, self.trace_on = trace_path, log, True
+        self.host_tool_call = False
         me = self
 
         class Host(BaseHTTPRequestHandler):
@@ -51,6 +52,8 @@ class Servers:
                 try:
                     cont = bool(body.get("strata_assistant_prefix"))
                     n, groups = (12, 1) if cont else (HOST_EVENTS, 5)
+                    if me.host_tool_call and not cont:       # a tool-using agent: the host reasons a little, then calls a tool
+                        n, groups = 3, 1
                     for i in range(n):
                         d = {"reasoning_content": "and so it ended. " if cont else "the cat sat on the mat "}
                         ev = {"choices": [{"index": 0, "delta": d, "finish_reason": None}]}
@@ -58,7 +61,11 @@ class Servers:
                         self.wfile.flush()
                         if (i + 1) % groups == 0:
                             time.sleep(0.01)                 # a burst of `groups` tokens, then a gap (the verify burst)
-                    fin = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    if me.host_tool_call and not cont:
+                        tc = {"choices": [{"index": 0, "finish_reason": None, "delta": {"tool_calls": [
+                            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\":\".\"}"}}]}}]}
+                        self.wfile.write(b"data: " + json.dumps(tc).encode() + b"\n\n")
+                    fin = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if (me.host_tool_call and not cont) else "stop"}]}
                     self.wfile.write(b"data: " + json.dumps(fin).encode() + b"\n\n")
                     self.wfile.write(b"data: [DONE]\n\n")
                 except OSError:
@@ -266,6 +273,20 @@ class StepModeEvict(unittest.TestCase):
         self.assertEqual(self.record()["error"], "the donor did not answer")
         self.assertTrue(self.record()["reloaded"])
         self.assertEqual(self.record()["cleanup_reload"]["reply"], "loaded")
+
+    def test_a_host_tool_call_passes_through_and_ends_the_step_without_a_donor(self):
+        self.srv.host_tool_call = True
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        req = self.request()
+        req["tools"] = [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object"}}}]
+        out = b"".join(self.run_step(sm, req)).decode()
+        self.assertIn('"tool_calls"', out)
+        self.assertIn("call_1", out)
+        self.assertIn('"finish_reason": "tool_calls"', out)
+        self.assertNotIn("UNLOAD", self.log)             # no hand-off: the host was never unloaded
+        self.assertNotIn("START", self.log)              # and the donor never started
+        self.assertEqual(self.record()["outcome"], "tool_call")
 
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)

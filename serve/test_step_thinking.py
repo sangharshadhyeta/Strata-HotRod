@@ -81,14 +81,18 @@ class RoutingTest(unittest.TestCase):
         def is_donor(self, req):
             return req.get("model") == "donor"
 
-    def test_plain_chat_steps_when_every_request_steps(self):
-        self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "q", "messages": []}, None))
+    def test_a_streaming_chat_steps_when_every_request_steps(self):
+        self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "q", "stream": True, "messages": []}, None))
 
-    def test_a_request_with_tools_goes_straight_to_the_host(self):
-        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q", "tools": [{"type": "function"}]}, None))
+    def test_a_non_streaming_request_goes_straight_to_the_host(self):
+        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q", "messages": []}, None))
+        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q", "stream": False}, None))
+
+    def test_a_streaming_agent_request_with_tools_steps(self):
+        self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "q", "stream": True, "tools": [{"type": "function"}]}, None))
 
     def test_the_hosts_own_loopback_part_does_not_step_again(self):
-        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q"}, "tok"))
+        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q", "stream": True}, "tok"))
 
     def test_a_request_naming_the_donor_steps(self):
         self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "donor", "tools": [1]}, None))
@@ -96,7 +100,7 @@ class RoutingTest(unittest.TestCase):
     def test_off_when_not_every_request(self):
         s = self.Seq()
         s.steps_every_request = False
-        self.assertFalse(SM.routes_to_step(s, {"model": "q"}, None))
+        self.assertFalse(SM.routes_to_step(s, {"model": "q", "stream": True}, None))
 
 
 class ContextTest(unittest.TestCase):

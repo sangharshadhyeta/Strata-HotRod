@@ -34,11 +34,11 @@ from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_te
 
 def routes_to_step(seq, req: dict, step_header) -> bool:
     """Does this chat request go through the step flow?  A request naming the donor does; with all_requests every client request does
-    except the host's own loopback part (its X-Strata-Step token) and a request that carries tools: a tool-using agent (Pi, Claude Code,
-    ...) goes straight to the host, because the step streams text only and would drop the tool calls."""
+    except the host's own loopback part (its X-Strata-Step token) and a request that does not stream (the step answers as an event
+    stream). A tool-using agent (Pi, Claude Code, ...) steps too: the host's tool calls pass through to it and end the step."""
     if seq.is_donor(req):
         return True
-    return bool(getattr(seq, "steps_every_request", False) and not req.get("tools")
+    return bool(getattr(seq, "steps_every_request", False) and req.get("stream") is True
                 and step_header != getattr(seq, "loop_token", None))
 
 
@@ -270,6 +270,9 @@ class StepMode:
                 except ValueError:
                     continue
                 d = ch.get("delta") or {}
+                if d.get("tool_calls"):                     # a tool call is not text: it passes through to the client unchanged
+                    yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), "tool_calls", json.dumps(d["tool_calls"])
+                    continue
                 field = next((f for f in TEXT_FIELDS if d.get(f)), None)
                 text = d.get(field) if field else ""
                 yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
@@ -403,18 +406,29 @@ class StepMode:
         p1 = rec["host_part1"]
         p1["first_event_s"] = None
         gen = self._host_stream(self._host_body(req, None))
+        tool_called = False
         for t, fin, field, text in gen:
             finish = fin or finish
             if not text:
+                continue
+            if field == "tool_calls":                       # the host calls a tool: forward it; no trigger, no donor
+                tool_called = True
+                yield _sse(_tool_delta(req, text))
                 continue
             if p1["first_event_s"] is None:
                 p1["first_event_s"] = t
             parts.append((field, text))
             yield _sse(_delta(req, field, text))
-            if trig.add(t, text):
+            if not tool_called and trig.add(t, text):
                 fired = trig.fired
                 break
         gen.close()
+        if tool_called:
+            rec["outcome"] = "tool_call"
+            _log("the host called a tool: its stream ends with the tool call (no donor)")
+            yield _sse(_finish_chunk(req, finish if finish and finish != "stop" else "tool_calls"))
+            yield b"data: [DONE]\n\n"
+            return
         if fired is None and trig.final():
             fired = trig.fired
         qwen_text = "".join(x[1] for x in parts)
@@ -504,9 +518,14 @@ class StepMode:
         t = time.perf_counter()
         p2["first_event_s"] = None
         tail, fin2 = [], None
+        tool_called2 = False
         for tt, fin, f2, text in self._host_stream(self._host_body(req, prefix2)):
             fin2 = fin or fin2
             if not text:
+                continue
+            if f2 == "tool_calls":                          # the continuation calls a tool: forwarded, and the reply ends with it
+                tool_called2 = True
+                yield _sse(_tool_delta(req, text))
                 continue
             if p2["first_event_s"] is None:
                 p2["first_event_s"] = round(time.perf_counter() - t, 4)
@@ -517,8 +536,13 @@ class StepMode:
         rec["reloaded"] = True
         rec["total_s"] = round(time.perf_counter() - t_start, 3)
         rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
-        yield _sse(_finish_chunk(req, "stop"))
+        yield _sse(_finish_chunk(req, "tool_calls" if tool_called2 else "stop"))
         yield b"data: [DONE]\n\n"
+
+
+def _tool_delta(req: dict, calls_json: str) -> dict:
+    return {"object": "chat.completion.chunk", "model": req.get("model"),
+            "choices": [{"index": 0, "delta": {"tool_calls": json.loads(calls_json)}, "finish_reason": None}]}
 
 
 def _delta(req: dict, field: str, text: str) -> dict:
