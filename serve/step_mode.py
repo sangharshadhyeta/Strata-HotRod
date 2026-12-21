@@ -146,6 +146,13 @@ class StepConfig:
         self.max_handoffs = int(step.get("max_handoffs", 5))
         if self.max_handoffs < 1:
             raise ValueError('"sequential".step.max_handoffs must be at least 1')
+        # a repeated loop gets the donor more room: from the 2nd hand-off on its part is later_cap_factor times the step cap, and from
+        # hand-off number donor_completes_from on the donor completes the reply to its own end (no hand-back); 0 = never complete.
+        # Both are the user's own choice (21 Dec), not measured values; adjustable in the DeepSeek Model settings
+        self.later_cap_factor = float(step.get("later_cap_factor", 2))
+        self.donor_completes_from = int(step.get("donor_completes_from", 3))
+        if self.later_cap_factor < 1 or self.donor_completes_from < 0:
+            raise ValueError('"sequential".step: later_cap_factor must be at least 1 and donor_completes_from at least 0')
         self.donor_timeout_s = float(cfg.get("donor_timeout_s", DEFAULT_TIMEOUT_S))
         self.donor_sampling = dict(DEFAULT_DONOR_SAMPLING)
         block = cfg.get("donor_sampling") or {}
@@ -285,10 +292,10 @@ class StepMode:
                 yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
 
     # ---- the donor ----------------------------------------------------------------------------------------------------------
-    def _donor_stream(self, req: dict, prefix: str, rec: dict, inside_think: bool = True):
+    def _donor_stream(self, req: dict, prefix: str, rec: dict, inside_think: bool = True, cap: int | None = None):
         """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
         events = []
-        gen = self._donor_events(req, prefix, rec, inside_think)
+        gen = self._donor_events(req, prefix, rec, inside_think, cap)
         try:
             while True:
                 events.append(next(gen))
@@ -296,11 +303,11 @@ class StepMode:
             finish, t_first = e.value
         return events, finish, t_first
 
-    def _donor_events(self, req: dict, prefix: str, rec: dict, inside_think: bool = True):
+    def _donor_events(self, req: dict, prefix: str, rec: dict, inside_think: bool = True, cap: int | None = None):
         """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
         last = last_user_text(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
-                "strata_assistant_prefix": prefix, "max_tokens": self.cfg.cap, "stream": True}
+                "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True}
         if not (self.cfg.think_on_handoff and inside_think):   # the donor's part is the answer, not more thinking
             body = thinking_off(body)
             body["thinking"] = {"type": "disabled"}           # the DeepSeek server's own spelling
@@ -490,6 +497,7 @@ class StepMode:
             if r not in ("unloaded", "not loaded"):
                 raise HandoffFailed(f"the host did not unload ({r}): the donor did not start; the host is unchanged")
             rec["unloaded"] = True
+            rec["reloaded"] = False              # every unload needs its own reload (a later round must not inherit an earlier round's)
             rec["mem"]["after_unload_gpu_mib"] = gpu_used_mib()
             self.host.monitor({"active": True, "phase": "read"})
             self.view.start()
@@ -516,7 +524,14 @@ class StepMode:
             events, dfin, t_first = [], None, None
             # inside the thinking block while every piece so far is thinking: then the donor and the continuation carry on in it
             inside_think = bool(parts) and all(f in THINK for f, _ in parts) and not inside_closed
-            dgen = self._donor_events(req, qwen_text, rec, inside_think)
+            complete = self.cfg.donor_completes_from > 0 and round_i + 1 >= self.cfg.donor_completes_from
+            if complete:                                       # the donor completes the reply: its budget is the rest of the window
+                cap_r = int(self._host_context() or 131072)
+            else:
+                cap_r = int(cfg.cap * (cfg.later_cap_factor if round_i >= 1 else 1))
+            rec.setdefault("donor_budgets", []).append({"round": round_i + 1, "cap": cap_r, "completes": complete})
+            tool_called2 = False
+            dgen = self._donor_events(req, qwen_text, rec, inside_think, cap_r)
             try:
                 while True:
                     ev = next(dgen)
@@ -556,6 +571,11 @@ class StepMode:
             field = parts[0][0] if parts else "content"
             if cut_text and not live:
                 yield _sse(_delta(req, field, cut_text))
+            if complete:                                       # the donor wrote the rest: no hand-back; the cleanup loads the host again
+                rec["outcome"] = "donor_completed"
+                rec["texts"] = {"qwen_part1": qwen_full, "prefix_used": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": ""}
+                _log(f"hand-off {round_i + 1}: the donor completes the reply ({len(donor_text)} chars, finish {dfin})")
+                break
             # the host reloads on this request (the server starts an unloaded engine) and continues from its prefix + the donor's cut text
             prefix2 = qwen_text + cut_text
             p2 = rec["host_part2"]

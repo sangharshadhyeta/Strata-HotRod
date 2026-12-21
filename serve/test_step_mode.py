@@ -339,6 +339,36 @@ class StepModeEvict(unittest.TestCase):
         self.assertIn("[DONE]", out)                      # the stream is closed cleanly
         self.assertGreaterEqual(self.log.count("STOP"), 2)   # the host was stopped, not left to run to its limit
 
+    def test_the_second_hand_off_gives_the_donor_a_larger_part(self):
+        self.srv.cont_loops_left = 1
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 5
+        sm.cfg.donor_completes_from = 0                   # never complete: only the growth is tested
+        sm.cfg.later_cap_factor = 3
+        self.run_step(sm, self.request())
+        caps = [b["max_tokens"] for b in self.srv.donor_bodies]
+        self.assertEqual(caps[0], DONOR_EVENTS)
+        self.assertEqual(caps[1], DONOR_EVENTS * 3)
+
+    def test_from_the_third_hand_off_the_donor_completes_the_reply(self):
+        self.srv.cont_loops_left = 9                      # every continuation loops
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 5
+        sm.cfg.donor_completes_from = 3
+        sm._host_context = lambda: 4096
+        out = b"".join(self.run_step(sm, self.request())).decode()
+        self.assertEqual(self.log.count("START"), 3)      # three donor starts
+        self.assertEqual(self.srv.donor_bodies[2]["max_tokens"], 4096)   # the third: the rest of the window
+        rec = self.record()
+        self.assertEqual(rec["outcome"], "donor_completed")
+        self.assertEqual(len([b for b in self.srv.host_bodies if b.get("strata_assistant_prefix")]), 2)   # no host part after the third donor
+        self.assertIn("[DONE]", out)
+        self.assertEqual(self.log.count("LOAD"), 1)       # the host is loaded again by the cleanup, not left unloaded
+
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         self.assertEqual(self.make(host, launch).cfg.max_handoffs, 5)
