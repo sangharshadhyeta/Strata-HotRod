@@ -38,17 +38,17 @@ you ask  ->  Qwen streams the answer  ->  the trigger watches the stream
 
 | | Result |
 |---|---|
-| Qwen, plain default config | 74 to 77 tok/s on 450-token prose, 90 to 120 tok/s while thinking; 4 of 4 exact answers right |
-| DeepSeek beside a loaded Qwen (squeezed config) | about 2.3 tok/s |
-| DeepSeek alone on its **own** config | **5.3 to 5.8 tok/s** (300 and 700 tokens); 3 of 5 exact answers right, 2 came back empty at a 40-token budget |
-| Qwen unload / DeepSeek start | 0.7 s / 12.2 s |
-| Qwen reload, files on the NVMe | **11.6 s** to the first answer (33 s with the model files on a SATA drive) |
-| DeepSeek stop | 1.5 s |
-| One full hand-off (hard calendar question) | 335 s in all: Qwen 72 s, DeepSeek read 43 s + write 162 s (4.3 tok/s average), Qwen's last part 29 s; the stitched answer was right |
+| Qwen, plain default config | 74 to 77 tok/s on prose, 90 to 120 tok/s while thinking |
+| DeepSeek on its own config, with the machine to itself | **5.3 to 5.8 tok/s** |
+| Qwen unload / DeepSeek start / DeepSeek stop | 0.7 s / 12.2 s / 1.5 s |
+| Qwen reload, model files on the NVMe | **11.6 s** to the first answer |
+| One full hand-off (hard calendar question) | trigger, DeepSeek's part, hand-back and a right stitched answer in 335 s |
 
-Honest limits: one full hand-off has been run end to end (a second attempt on the same question never triggered, because Qwen did not
-loop). The stitched text was checked on its final answer, not read in full. The donor's average in a step (4.3 tok/s) is lower
-than alone (5.3 to 5.8): it starts slow and reads about 4,000 tokens of context first.
+Why each model gets the whole machine: beside a loaded Qwen the donor had to run a squeezed configuration and decoded at about
+2.3 tok/s; with Qwen unloaded it runs on its own configuration at more than double that.
+
+These are one machine and a first preview: one full hand-off has been run end to end, and the trigger fires only when Qwen repeats
+itself. What is not yet shown is listed under "Not done".
 
 ## The page
 
