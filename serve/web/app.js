@@ -1200,11 +1200,20 @@ function renderDonorAbout(eng) {
     ? tr("about.dsDown", "Down: it answers its health again at the next hand-off. Its profile is below.")
     : tr("about.dsUp", "Up: it answers its health and is reading or writing its part.");
   const r = d.residency || null;
+  // the donor's own engine facts (its /metrics "engine", posted by the watch while it is up): the same rows as Qwen's engine card
+  const I = d.info || {};
+  const kvD = {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit"}[I.kv] || I.kv;
   facts($("facts-ds"), [
     ["Model", d.reported_model || d.model],
     ["State", d.up === false ? tr("about.dsStartsNext", "starts at the next hand-off") : "up"],
-    ["Context", d.ctx && d.ctx.max ? `${fmt(d.ctx.max)} tokens` : null],
-    ["Experts in VRAM", r && r.resident != null ? `${fmt(r.resident)} experts${r.total ? ` of ${fmt(r.total)}` : ""}` : null],
+    ["Engine", I.version ? `v${I.version}` : (I.model ? "built from source" : null)],
+    ["Context", I.max_context ? `${fmt(I.max_context)} tokens` : (d.ctx && d.ctx.max ? `${fmt(d.ctx.max)} tokens` : null)],
+    ["KV cache", kvD ? `${kvD}${I.kv_resident ? `, streamed: ${fmt(I.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
+    ["Experts in VRAM", I.expert_slots ? `${fmt(I.expert_slots)} experts (${gb((I.expert_cache_mib || 0) * 1048576)} GB)`
+      : (r && r.resident != null ? `${fmt(r.resident)} experts${r.total ? ` of ${fmt(r.total)}` : ""}` : null)],
+    ["Speculation", I.spec ? `MTP drafts up to ${Math.max(0, (I.mtp_max || I.spec) - 1)} tokens${I.lookup ? ", prompt lookup on" : ""}` : null],
+    ["Images", I.images != null ? (I.images ? "on" : "off") : null],
+    ["Experimental speed projection", I.cvec ? projectionText(I.cvec) : null],
     ["Map", d.map_note || null],
   ]);
   // the environment rows: each variable once (WMAX has its own row), a path shown as its file name (the donor's tmp and store folders are not the user's)

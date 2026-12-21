@@ -85,6 +85,11 @@ def donor_reading(m: dict):
     return phase, float(decode), float(read), int(held), int(window)
 
 
+# the donor engine's own About facts (its /metrics "engine"): the DeepSeek section's Model and engine rows
+DONOR_INFO_KEYS = ("model", "version", "max_context", "kv", "kv_resident", "expert_slots", "expert_cache_mib", "spec", "mtp_max",
+                   "lookup", "images", "cvec")
+
+
 class DonorWatch:
     """The donor's pins and speeds on the Monitor at all times, not only during a step (serve/step_mode.py, serve/sequential.py):
     a thread polls the donor's /metrics once per sample period (serve/telemetry.py SAMPLE_S), the same cadence and timeout as
@@ -121,9 +126,24 @@ class DonorWatch:
 
     def check(self) -> None:
         try:
-            self.poll(fetch_metrics(self.url, self.key, self.interval_s))
+            m = fetch_metrics(self.url, self.key, self.interval_s)
         except Exception:  # noqa: BLE001 - a donor that does not answer, or answers oddly, is skipped this period
+            return
+        try:
+            self.post_info(m)
+            self.poll(m)
+        except Exception:  # noqa: BLE001 - the pins are best effort: a bad payload never stops the watch
             pass
+
+    def post_info(self, m: dict) -> None:
+        """The donor's own engine facts (its About items: version, K/V, experts in VRAM, drafting), posted when they change."""
+        e = m.get("engine") if isinstance(m, dict) else None
+        if not isinstance(e, dict):
+            return
+        info = {k: e[k] for k in DONOR_INFO_KEYS if e.get(k) is not None}
+        if info and info != getattr(self, "_info", None):
+            self._info = info
+            self.monitor({"info": info})
 
     def poll(self, m: dict) -> None:
         if self.busy():                           # a step's DonorView is posting: it owns the pins now

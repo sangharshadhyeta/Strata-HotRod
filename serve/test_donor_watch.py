@@ -92,7 +92,7 @@ class DonorWatchRoute(unittest.TestCase):
         self.watch.start()
         self.donor.payload = IDLE
         time.sleep(0.3)
-        self.assertEqual(self.posts, [])           # idle and nothing changed: no post
+        self.assertEqual([p for p in self.posts if "info" not in p], [])   # idle and nothing changed: no post (the engine facts post once)
         self.assertEqual(self.metrics()["engine"]["donor"]["donor_spans"], [])
 
         self.donor.payload = READING
@@ -143,6 +143,20 @@ class DonorWatchRoute(unittest.TestCase):
         h = m["history"]["donor_read_tok_s"]
         self.assertTrue(all(x is not None for x in h))                        # idle and up: 0, not null
         self.assertIn(250.0, h)                                              # the read speed reached the history
+
+    def test_the_donors_own_engine_facts_reach_the_about_page(self):
+        """The DeepSeek section's Model and engine rows: the donor's own /metrics engine facts, posted by the watch and shown in
+        engine.donor.info; nothing of the host's engine is in them."""
+        self.donor.payload = {"engine": {"max_context": 65536, "kv": "q4_0", "expert_slots": 297, "expert_cache_mib": 600,
+                                         "version": "0.3.1", "spec": 3, "images": False, "model": "deepseek-v4.1-flash"},
+                              "live": {"state": "idle"}, "hardware": {}}
+        self.watch.check()
+        m = self.metrics()
+        info = m["engine"]["donor"]["info"]
+        self.assertEqual(info["expert_slots"], 297)
+        self.assertEqual(info["max_context"], 65536)
+        self.assertEqual(info["version"], "0.3.1")
+        self.assertNotIn("donor_tok_s", info)
 
     def test_a_step_view_and_the_watch_do_not_double_post(self):
         self.donor.payload = GENERATING
