@@ -278,6 +278,13 @@ public:
     /// chunks to the driver until reserve_mib is free for other programs, or maps them again toward its full size when more is free.
     /// true: `reply` is the VRAM line; false: `reply` is the reason (the server answers "ERR VRAM: <reason>"). Nothing else changes.
     bool resize_arena(int64_t reserve_mib, std::string& reply);
+    /// PARK / UNPARK (serve command, between requests; docs: 36_donor_park.md): PARK frees the expert arena's mapped chunks and the
+    /// dense ring's two slots; UNPARK restores them (same addresses for the arena; the experts are read again from their files).
+    /// true: `reply` is the PARK / UNPARK line; false: `reply` is the reason (the server answers "ERR PARK: <reason>").
+    /// While parked, every request refuses ("ERR parked"). A failed UNPARK leaves the engine refusing everything until reload.
+    bool park_vram(std::string& reply);
+    bool unpark_vram(std::string& reply);
+    bool parked() const;
     // RAMSTORE grow|shrink (serve command): the RAM store takes back / gives back the RAM the host's RAM give-back and release move. Returns the reply line.
     std::string store_ram(bool grow);
     const Stats& stats() const;
