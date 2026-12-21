@@ -436,18 +436,22 @@ class StepMode:
         d.update({"chars": len(donor_text), "events": len(events), "finish": dfin, "prefix_chars": len(qwen_text)})
         trace = self._trace_from(trace_off)
         cut_text = donor_text
-        try:
-            if trace is None:
-                raise ValueError("the donor trace is not readable")
-            end = ST.donor_step_end(
-                [x[2] for x in events], trace, cap=cfg.cap, win=cfg.win)
-            rec["step_rule"] = end
-            cut_text = donor_text[:end["cut_char"]]
+        if not self.cfg.donor_trace:                 # no trace file configured: the step rule has nothing to read, so it is not run
+            rec["step_rule"] = {"substitution": "no donor trace configured: the donor's own end"}
             d["cut_chars"] = len(cut_text)
-            _log(f"donor step closed ({end['why']}) at token {end['cut_tok']}: {len(cut_text)} of {len(donor_text)} chars")
-        except ValueError as e:
-            rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
-            _log(f"step rule substitution: {e}")
+        else:
+            try:
+                if trace is None:
+                    raise ValueError("the donor trace is not readable")
+                end = ST.donor_step_end(
+                    [x[2] for x in events], trace, cap=cfg.cap, win=cfg.win)
+                rec["step_rule"] = end
+                cut_text = donor_text[:end["cut_char"]]
+                d["cut_chars"] = len(cut_text)
+                _log(f"donor step closed ({end['why']}) at token {end['cut_tok']}: {len(cut_text)} of {len(donor_text)} chars")
+            except ValueError as e:
+                rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
+                _log(f"step rule substitution: {e}")
         # the donor stops by its exact PIDs BEFORE the host's continuation reloads the host
         t = time.perf_counter()
         rec["donor_stop"] = [self.launch.stop()]
