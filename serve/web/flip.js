@@ -13,7 +13,7 @@
   function card(ch, was) {
     const c = document.createElement("span");
     c.className = "fc";
-    const flips = !still && was != null && was !== ch;
+    const flips = false;   // one clean digit per card at all times: no old and new digit drawn over each other during a change
     const e = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
     // the static top shows the new character; the static bottom the old one until the flap lands; the two flaps are the old top, the new bottom
     c.innerHTML = '<span class="fc__face">' + half("fc__t", e(ch)) + half("fc__b", e(flips ? was : ch)) +
