@@ -1,0 +1,27 @@
+{
+  "provenance": "Measured on the RTX 3060 12 GB / 31 GB RAM box, 21 Dec 2026 (evict_exp/exp.sh and the step runs of the handoff branch). Values are MiB unless named _s (seconds) or _tok_s.",
+  "headroom_fraction": 0.08,
+  "headroom_provenance": "8% of MemTotal kept free for the OS: evict_exp/exp.sh (AV - 0.08 TOT) and OS_HEADROOM_FRACTION in serve/sequential.py",
+  "qwen": {
+    "rss_mib": 15667,
+    "vram_mib_loaded_min": 7300,
+    "vram_mib_loaded_max": 11000,
+    "provenance": "Qwen host resident RSS 15.3 GB; VRAM 7.3-11 GB while loaded (measured today)"
+  },
+  "donor": {
+    "rss_mib": 10752,
+    "shared_mib": 7300,
+    "other_mib": 3700,
+    "store_mib_measured": 4506,
+    "provenance": "DeepSeek donor RSS 10.5 GB, shared 7.08 GB and other 3.6 GB (evict_exp/exp.sh constants 7300 and 3700); store 4.4 GB at the measured start"
+  },
+  "measured": {
+    "qwen_unload_s": 8,
+    "qwen_reload_s": 40,
+    "donor_start_s": 13,
+    "donor_min_tok_s": 0.8,
+    "provenance": "unload ~8 s and Qwen reload ~40 s (evict experiment); donor start 10-13 s; donor 0.8-2.3 tok/s beside a resident Qwen"
+  },
+  "timeout_factor": 3,
+  "timeout_factor_provenance": "a wait is three times its measured time (the margin of evict_exp/exp.sh)"
+}

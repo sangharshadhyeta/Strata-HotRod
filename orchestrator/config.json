@@ -1,0 +1,39 @@
+{
+  "front": {"host": "0.0.0.0", "port": 8095},
+  "qwen": {
+    "url": "http://127.0.0.1:8096",
+    "info_file": "/root/.claude/jobs/743230e4/tmp/lan_server.info",
+    "host_model": "q"
+  },
+  "donor": {
+    "model": "DeepSeek-V4.1-Flash",
+    "url": "http://127.0.0.1:8102",
+    "info_file": "/root/.claude/jobs/743230e4/tmp/seq_real/donor_server.info",
+    "health_model": "deepseek-v4.1-flash",
+    "launch": {
+      "python": "/home/Projects/hotrod/Strata/.venv/bin/python",
+      "launcher": "/root/.claude/jobs/743230e4/tmp/duo/donor_launch.py",
+      "log": "/root/.claude/jobs/743230e4/tmp/orch_run/donor_launch.log",
+      "env": {
+        "SROOT": "/home/Projects/hotrod/Strata-ds",
+        "CFG": "/root/.claude/jobs/743230e4/tmp/ds1214_serve_cfg.json",
+        "EXE": "/root/.claude/jobs/743230e4/tmp/seq_real/strata_dsv41_seq",
+        "MAX_CONTEXT": "65536",
+        "CFG_EXTRA": "{\"slot_save_path\": \"/mnt/nvme/strata-data/transfer/seq_real_slots/d\", \"kv_grow\": true}",
+        "EXTRA_ARGS": "--reserve-mib 700 --vram-experts 0.5",
+        "EXTRA_ENV": "STRATA_ROUTE_WMAX=0.2,DS4_RING=0,DS4_LEND=0,DS4_DENSE_RING=5,DS4_TRACE=/root/.claude/jobs/743230e4/tmp/seq_real/donor_trace.txt,DS4_TRACE_FLUSH=1,STRATA_PREFILL_STANDIN=1,STRATA_ROUTE_RESIDENT_RANKS=0,STRATA_ROUTE_RESIDENT_EDGE=100,STRATA_ROUTE_BUDGET=1000,STRATA_DS4_SLOT_MIN=1,STRATA_DS4_SLOT_KEEP=1,STRATA_DS4_SLOT_DIR=/mnt/nvme/strata-data/transfer/seq_real_slots/d,DS4_ARENA_BANDS=1"
+      }
+    }
+  },
+  "step": {
+    "cap": 700,
+    "win": 32,
+    "host_max_tokens": 8000,
+    "nomic_url": "http://127.0.0.1:8791/v1/embeddings",
+    "trigger_thresholds": "orchestrator/trigger_th.json"
+  },
+  "donor_sampling": {"temperature": 1.0, "top_p": 0.95, "min_p": 0.05},
+  "record_dir": "/root/.claude/jobs/743230e4/tmp/orch_run/records",
+  "footprints": "orchestrator/footprints.json",
+  "web_dir": "orchestrator/web"
+}
