@@ -39,6 +39,7 @@
 #include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_kvgrow.hpp"     // --kv-grow: the K/V's sizing arithmetic and the expert arena's layout, docs/KV-GROW-ds.md
+#include "ds4_arena_bands.hpp"   // DS4_ARENA_BANDS: the two-band expert arena layout (no GPU)
 #include "ds4_kvgrow_move.hpp"   // --kv-grow step 2: which expert slots stay, move or leave when the arena gives chunks to the K/V
 #include "strata/core/vmm.hpp"   // --kv-grow step 1: device 0's expert arrays in one VMM range (CUDA; src/core/vmm.cpp)
 #include <memory>
@@ -1097,6 +1098,10 @@ struct Layer {
     // slot count at placement (the arena array's slots); a grow lowers n_slots, a trim raises it back (docs/KV-GROW-ds.md)
     bool in_arena = false;
     uint64_t arena_off = 0;
+    // DS4_ARENA_BANDS: this member's array is the layout's array ab_idx in the arena at ab_base (null: the arena as before, arena_off)
+    const strata::ds4::arena_bands::Layout* ab = nullptr;
+    int ab_idx = -1;
+    uint8_t* ab_base = nullptr;
     int n_slots_full = 0;
     // DS4_CROSS_SWAP (S6): slots that live in ANOTHER layer's arena.  A slot index s >= n_slots names xptr[s - n_slots], a device address
     // inside some layer's vram_base arena (nullptr: that entry is free).  Sized once, never resized (empty: the feature is off).
@@ -1826,6 +1831,7 @@ struct Model::Impl {
     int64_t kvg_arena_chunks = 0;  // the arena chunks mapped (always a prefix)
     int64_t kvg_arena_init = -1;   // (--arena-max-mib: the chunks mapped at placement; -1: all of the arena's chunks)
     uint64_t kvg_arena_bytes = 0;
+    std::unique_ptr<strata::ds4::arena_bands::Layout> ab_layout;   // DS4_ARENA_BANDS: the arena's layout (members' ab point here)
     int64_t kvg_grows = 0, kvg_trims = 0, kvg_evicted = 0, kvg_moved = 0, kvg_refilled = 0;
     bool kvg_check = false, kvg_check_failed = false;
     bool kvg_hold = false;         // STRATA_KV_GROW_HOLD=1: keep the K/V at the request's end (default: trim to the position)
@@ -2870,7 +2876,45 @@ struct Model::Impl {
     // past n_slots (DS4_CROSS_SWAP) a slot that lives in another layer's arena.  The ONE place that turns a slot index into an address.
     static uint8_t* slot_addr(const Layer& l, const Layer& x, int s, size_t u) {
         if (s >= l.n_slots && s - l.n_slots < (int) l.xptr.size()) return l.xptr[(size_t) (s - l.n_slots)];
-        return x.vram_base + (size_t) s * u;
+        return slot_ptr(x, s, u);
+    }
+    // DS4_ARENA_BANDS (off: the arithmetic as before). slot_ptr: the device address of slot s of member x's array; slot_rel: its byte
+    // offset from the arena base (banded) or from the array's start (not banded). Every slot address goes through these two.
+    static uint8_t* slot_ptr(const Layer& x, int s, size_t u) {
+        if (!x.ab) return x.vram_base + (size_t) s * u;
+        const uint64_t off = strata::ds4::arena_bands::slot_offset(*x.ab, (size_t) x.ab_idx, s);
+        return off == strata::ds4::arena_bands::kNone ? nullptr : x.ab_base + off;
+    }
+    static uint64_t slot_rel(const Layer& x, int s, size_t u) {
+        if (!x.ab) return x.arena_off + (uint64_t) s * u;
+        return strata::ds4::arena_bands::slot_offset(*x.ab, (size_t) x.ab_idx, s);
+    }
+    // the mapped slots of banded member x below `mapped` arena bytes (the count kvg_cap takes)
+    static int64_t ab_mapped_slots(const Layer& x, uint64_t mapped) {
+        int64_t n = 0;
+        for (int64_t s = 0; s < x.ab->in[(size_t) x.ab_idx].full; ++s) {
+            const uint64_t off = strata::ds4::arena_bands::slot_offset(*x.ab, (size_t) x.ab_idx, s);
+            if (off == strata::ds4::arena_bands::kNone || off + x.ab->in[(size_t) x.ab_idx].unit > mapped) break;
+            ++n;
+        }
+        return n;
+    }
+    static bool ab_wanted() {
+        const char* e = std::getenv("DS4_ARENA_BANDS");
+        return e != nullptr && std::string(e) == "1";
+    }
+    // min and max slots of the arena's layers (the VRAM command's per-layer figures)
+    std::pair<int64_t, int64_t> ab_minmax() const {
+        int64_t lo = 0, hi = 0;
+        bool any = false;
+        for (const Layer& l : L) {
+            if (l.n_slots_full <= 0 || !l.in_arena) continue;
+            if (!any) lo = hi = l.n_slots;
+            any = true;
+            lo = std::min<int64_t>(lo, l.n_slots);
+            hi = std::max<int64_t>(hi, l.n_slots);
+        }
+        return {lo, hi};
     }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
     // heads and 8 groups: 9 -> 8, 7 or 6 -> 4, 5 -> 4, 3 -> 2); the first members the rest, only their FFN share
@@ -6515,7 +6559,7 @@ struct Model::Impl {
                 const size_t u = unit(x);
                 std::vector<uint8_t> half(u);
                 cudaSetDevice(devs[(size_t) x.dev].id);
-                if (cudaMemcpy(half.data(), x.vram_base + (size_t) s * u, u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                if (cudaMemcpy(half.data(), slot_ptr(x, s, u), u, cudaMemcpyDeviceToHost) != cudaSuccess) {
                     err = "kv-grow: copying expert " + std::to_string(e) + " out of layer " + std::to_string(l.il) + " failed";
                     return false;
                 }
@@ -6545,11 +6589,11 @@ struct Model::Impl {
             Layer& x = member(l, m);
             const size_t u = unit(x);
             cudaSetDevice(devs[(size_t) x.dev].id);
-            if (cudaMemcpy(x.vram_base + (size_t) to * u, x.vram_base + (size_t) from * u, u, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            if (cudaMemcpy(slot_ptr(x, to, u), slot_ptr(x, from, u), u, cudaMemcpyDeviceToDevice) != cudaSuccess) {
                 err = "kv-grow: moving expert " + std::to_string(e) + " in layer " + std::to_string(l.il) + " failed";
                 return false;
             }
-            if (!kvg_put(l, m, e, (unsigned long long) (x.vram_base + (size_t) to * u), err)) return false;
+            if (!kvg_put(l, m, e, (unsigned long long) (slot_ptr(x, to, u)), err)) return false;
         }
         l.slot[(size_t) e] = to;
         if (l.nm == 1) set_vm(l, (int) e, to);
@@ -6574,11 +6618,11 @@ struct Model::Impl {
             }
             cudaSetDevice(devs[(size_t) l.dev].id);
             const size_t u = unit(l);
-            if (cudaMemcpy(l.vram_base + (size_t) s * u, blob.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (cudaMemcpy(slot_ptr(l, s, u), blob.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "kv-grow: copying expert " + std::to_string(e) + " into layer " + std::to_string(l.il) + " failed";
                 return false;
             }
-            if (!kvg_put(l, 0, e, (unsigned long long) (l.vram_base + (size_t) s * u), err)) return false;
+            if (!kvg_put(l, 0, e, (unsigned long long) (slot_ptr(l, s, u)), err)) return false;
             l.host[(size_t) ei] = nullptr;
             l.slot[(size_t) ei] = s;
             set_vm(l, ei, s);
@@ -6595,11 +6639,11 @@ struct Model::Impl {
             if (l.nm == 1) std::memcpy(half.data(), stage.data(), u);
             else blob_to_half(l, stage.data(), m, half.data());
             cudaSetDevice(devs[(size_t) x.dev].id);
-            if (cudaMemcpy(x.vram_base + (size_t) s * u, half.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (cudaMemcpy(slot_ptr(x, s, u), half.data(), u, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "kv-grow: copying expert " + std::to_string(e) + " into layer " + std::to_string(l.il) + " failed";
                 return false;
             }
-            if (!kvg_put(l, m, e, (unsigned long long) (x.vram_base + (size_t) s * u), err)) return false;
+            if (!kvg_put(l, m, e, (unsigned long long) (slot_ptr(x, s, u)), err)) return false;
         }
         if (!file_experts) {
             kvg_free_areas.push_back(l.hh[(size_t) ei]);
@@ -6618,7 +6662,8 @@ struct Model::Impl {
         int64_t cap = l.n_slots_full;
         for (int m = 0; m < l.nm; ++m) {
             const Layer& x = member(l, m);
-            cap = std::min<int64_t>(cap, x.in_arena ? strata::ds4::kvgrow::slots_below(cut, x.arena_off, unit(x), l.n_slots_full) : 0);
+            cap = std::min<int64_t>(cap, !x.in_arena ? 0 : x.ab ? ab_mapped_slots(x, cut)
+                                                              : strata::ds4::kvgrow::slots_below(cut, x.arena_off, unit(x), l.n_slots_full));
         }
         return (int) cap;
     }
@@ -6673,9 +6718,9 @@ struct Model::Impl {
                         const int64_t c0 = (int64_t) (off / gran), c1 = (int64_t) ((off + u - 1) / gran);
                         if (c0 >= kvg_arena_chunks || c1 >= kvg_arena_chunks || !devs[0].xvmm->mapped(c0) || !devs[0].xvmm->mapped(c1))
                             say("points into an unmapped arena chunk", l, e, v);
-                        else if (m == 0 && (s < 0 || s >= l.n_slots || off != x.arena_off + (uint64_t) s * u))
+                        else if (m == 0 && (s < 0 || s >= l.n_slots || off != slot_rel(x, s, u)))
                             say("an arena entry that is not its slot", l, e, v);
-                    } else if (m == 0 && s >= 0 && s < l.n_slots && v != (uint64_t) (uintptr_t) (x.vram_base + (size_t) s * u)) {
+                    } else if (m == 0 && s >= 0 && s < l.n_slots && v != (uint64_t) (uintptr_t) slot_ptr(x, s, u)) {
                         say("a resident expert without its slot's address", l, e, v);
                     }
                 }
@@ -6690,7 +6735,7 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) {
                 const int s = l.slot[(size_t) e];
                 if (s < 0 || s >= l.n_slots) continue;
-                bool same = cudaMemcpy(got.data(), l.vram_base + (size_t) s * u, u, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                bool same = cudaMemcpy(got.data(), slot_ptr(l, s, u), u, cudaMemcpyDeviceToHost) == cudaSuccess &&
                             read_mx_file(l, e, want.data());
                 for (int r = 0; same && r < 3; ++r)
                     same = std::memcmp(got.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], mx_part_bytes(l, r)) == 0;
@@ -6714,6 +6759,10 @@ struct Model::Impl {
         const int64_t A = kvg_arena_chunks;
         // the cut moves down: the layers' slots above it leave (their experts move or go to the CPU lane) while the chunks are mapped
         const uint64_t cut = (uint64_t) A2 * gran;
+        if (ab_layout && cut < ab_layout->floor_bytes) {
+            err = "kv-grow: the cut is below the arena's floor band (nothing changed)";
+            return false;
+        }
         std::vector<std::pair<Layer*, int>> cuts;
         int64_t kept = 0;
         for (Layer& l : L) {
@@ -6853,6 +6902,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         const int64_t fr0 = kvg_free_now();
         const int64_t slots0 = kvg_slots_of(false);
+        const auto mm0 = ab_minmax();
         int64_t A2 = A;
         std::string note;
         if (fr0 < want) {
@@ -6892,6 +6942,15 @@ struct Model::Impl {
         kvg_check_tables("vram");
         const int64_t fr1 = kvg_free_now();
         const int64_t slots1 = kvg_slots_of(false);
+        char band[256] = "";
+        if (ab_layout) {
+            const auto mm1 = ab_minmax();
+            std::snprintf(band, sizeof band,
+                          "ds4: arena bands: slots %lld -> %lld, per-layer min/max %lld/%lld -> %lld/%lld, arena %lld -> %lld MiB",
+                          (long long) slots0, (long long) slots1, (long long) mm0.first, (long long) mm0.second, (long long) mm1.first,
+                          (long long) mm1.second, (long long) ((A * gl) >> 20), (long long) ((kvg_arena_chunks * gl) >> 20));
+            std::fprintf(stderr, "%s\n", band);
+        }
         std::fprintf(stderr, "ds4: VRAM %lld MiB kept free: the expert arena %lld -> %lld of %lld chunks (experts %lld -> %lld slots of %lld), "
                              "freed %lld MiB, %lld MiB free now, in %.0f ms%s\n",
                      (long long) reserve_mib, (long long) A, (long long) kvg_arena_chunks, (long long) full, (long long) slots0,
@@ -7990,7 +8049,6 @@ struct Model::Impl {
     // ones in shares between them (the device works while the reads run)
     bool flow_layer(Dev& d, Chunk& c, Layer& L0, int mi, int k, int T, const std::vector<int>& b, std::string& err) {
         cudaStream_t s = d.st;
-        const uint8_t* vbase = member(L0, mi).vram_base;   // (a member's: its part of each VRAM expert, L0's slots)
         if (c.spec_k != k || c.spec_il != L0.il) {
             err = "the prompt path's expert stream is out of step (layer " + std::to_string(L0.il) + ")";
             return false;
@@ -8036,10 +8094,10 @@ struct Model::Impl {
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
             const int v_to = (int) ((int64_t) L0.n_slots * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
-            if (!run_set(d, c, L0, vbase, 0, unit(L0), c.bounds, b.data(), v_done, v_to, T, err)) return false;
+            if (!run_vram(d, c, L0, member(L0, mi), c.bounds, b.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
         }
-        if (!run_set(d, c, L0, vbase, 0, unit(L0), c.bounds, b.data(), v_done, L0.n_slots, T, err)) return false;
+        if (!run_vram(d, c, L0, member(L0, mi), c.bounds, b.data(), v_done, L0.n_slots, T, err)) return false;
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             c.items.pop_front();
             ++c.base;
@@ -8047,6 +8105,18 @@ struct Model::Impl {
         return true;
     }
 
+    // the VRAM experts [i0, i1) of member x (its array, L's slots): one run_set per run of slots that are one base and one stride (a
+    // banded array splits at its floor/growth edge; an array as before is one run)
+    bool run_vram(Dev& d, Chunk& c, const Layer& l, const Layer& x, const int* d_bounds, const int* b, int i0, int i1, int T,
+                  std::string& err) {
+        const size_t u = unit(l);
+        for (int s = i0; s < i1;) {
+            const int e = x.ab ? (int) strata::ds4::arena_bands::run_end(*x.ab, (size_t) x.ab_idx, s, i1) : i1;
+            if (!run_set(d, c, l, slot_ptr(x, s, u), s, u, d_bounds, b, s, e, T, err)) return false;
+            s = e;
+        }
+        return true;
+    }
     // the experts [i0, i1) of a sorted set (blobs at wbase + i * stride; bounds b on the host, d_bounds on the device)
     // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
@@ -8981,6 +9051,12 @@ struct Model::Impl {
             }
         }
         std::vector<uint64_t> arena_sz, arena_off, arena_unit;
+        std::vector<strata::ds4::arena_bands::LayerIn> ab_in;   // DS4_ARENA_BANDS: the same arrays, with floor and demand
+        auto ab_demand = [&](size_t i) {
+            double d = 0.0;
+            for (int e = 0; e < L[i].n_exp; ++e) d += (double) prof[(size_t) L[i].il * g.n_exp + (size_t) e];
+            return d;
+        };
         std::vector<size_t> arena_owner;   // (the layer of each arena array)
         uint8_t* arena_base = nullptr;
         size_t arena_k = 0;
@@ -8994,11 +9070,20 @@ struct Model::Impl {
                         arena_sz.push_back((uint64_t) ns * unit(x));
                         arena_unit.push_back(unit(x));
                         arena_owner.push_back(i);
+                        ab_in.push_back(strata::ds4::arena_bands::LayerIn{
+                            (!l.mtp && !l.cpu_only && l.n_exp > 0) ? std::min<int64_t>(ns, std::min<int64_t>(l.n_exp, (int64_t) g.k_exp + 1)) : 0,
+                            (int64_t) ns, unit(x), ab_demand(i)});
                     }
                 }
             }
             if (!arena_sz.empty()) {
-                const uint64_t arena_bytes = strata::ds4::kvgrow::arena_layout(arena_sz, arena_off);
+                uint64_t arena_bytes = strata::ds4::kvgrow::arena_layout(arena_sz, arena_off);
+                if (arena_max_on && ab_wanted()) {   // DS4_ARENA_BANDS: the floor band, then one contiguous growth array per layer
+                    ab_layout = std::make_unique<strata::ds4::arena_bands::Layout>(
+                        strata::ds4::arena_bands::make(ab_in, strata::core::vmm_granularity()));
+                    arena_bytes = ab_layout->total;
+                    for (size_t a = 0; a < arena_sz.size(); ++a) arena_off[a] = strata::ds4::arena_bands::slot_offset(*ab_layout, a, 0);
+                }
                 kvg_arena_bytes = arena_bytes;
                 const uint64_t gran = strata::core::vmm_granularity();
                 cudaSetDevice(devs[0].id);   // (the VMM calls act on the current device: device 0's)
@@ -9010,6 +9095,8 @@ struct Model::Impl {
                                           ? std::min<int64_t>(devs[0].xvmm->chunks(),
                                                               std::max<int64_t>(1, strata::ds4::kvgrow::chunks_for(norm_bytes, gran)))
                                           : devs[0].xvmm->chunks();
+                        if (ab_layout)   // (the floor band is always mapped)
+                            arena_map_k = std::min<int64_t>(devs[0].xvmm->chunks(), std::max<int64_t>(arena_map_k, (int64_t) (ab_layout->floor_bytes / gran)));
                         if (devs[0].xvmm->map_range(0, arena_map_k, [] { return strata::core::VmmChunk{0}; }))
                             arena_base = devs[0].xvmm->base();
                         else
@@ -9026,10 +9113,13 @@ struct Model::Impl {
                     arena_map_k = -1;
                 }
                 if (arena_base != nullptr && arena_max_on) {
+                    const std::vector<int64_t> ab_cnt = ab_layout ? strata::ds4::arena_bands::slots_mapped(*ab_layout, (uint64_t) arena_map_k * gran)
+                                                                  : std::vector<int64_t>();
                     for (size_t a = 0; a < arena_sz.size(); ++a)
                         cap_map[arena_owner[a]] = std::min(cap_map[arena_owner[a]],
-                                                           (int) strata::ds4::kvgrow::slots_below((uint64_t) arena_map_k * gran, arena_off[a],
-                                                                                                  arena_unit[a], nfull_of[arena_owner[a]]));
+                                                           ab_layout ? (int) ab_cnt[a]
+                                                                     : (int) strata::ds4::kvgrow::slots_below((uint64_t) arena_map_k * gran, arena_off[a],
+                                                                                                             arena_unit[a], nfull_of[arena_owner[a]]));
                     long long slots_max = 0, slots_mapped = 0;
                     for (size_t i = 0; i < L.size(); ++i) {
                         slots_max += nfull_of[i];
@@ -9042,6 +9132,7 @@ struct Model::Impl {
                                  (long long) devs[0].xvmm->chunks(), (double) gran / (1 << 20), (long long) arena_map_k,
                                  (double) arena_map_k * gran / 1e9, slots_mapped, slots_max);
                 }
+                if (arena_base == nullptr) ab_layout.reset();   // (no range: no banded arena)
                 if (arena_base != nullptr) {
                     std::fprintf(stderr,
                                  "ds4: kv-grow: device 0's %zu expert arrays in one VMM range (%.2f GB, %lld chunks of %.0f MiB); "
@@ -9087,6 +9178,11 @@ struct Model::Impl {
                     }
                     x.in_arena = true;
                     x.arena_off = arena_off[arena_k];
+                    if (ab_layout) {
+                        x.ab = ab_layout.get();
+                        x.ab_idx = (int) arena_k;
+                        x.ab_base = arena_base;
+                    }
                     v = arena_base + arena_off[arena_k++];   // (not in d.allocs: the arena is freed through d.xvmm)
                 } else {
                     if (cudaMalloc(&v, (size_t) l.n_slots * unit(x)) != cudaSuccess) {
@@ -9167,7 +9263,7 @@ struct Model::Impl {
                 std::vector<unsigned long long> tab((size_t) l.n_exp, 0ull);
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] >= 0)
-                        tab[(size_t) e] = (unsigned long long) (x.vram_base + (size_t) l.slot[(size_t) e] * unit(x));
+                        tab[(size_t) e] = (unsigned long long) (slot_ptr(x, l.slot[(size_t) e], unit(x)));
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
             }
@@ -9226,7 +9322,7 @@ struct Model::Impl {
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(x.vram_base + (size_t) l.slot[(size_t) e] * unit(l), l.nm > 1 ? stage2 : stage,
+                        ok = cudaMemcpy(slot_ptr(x, l.slot[(size_t) e], unit(l)), l.nm > 1 ? stage2 : stage,
                                         unit(l), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     if (!ok) {
@@ -11836,7 +11932,7 @@ struct Model::Impl {
                     cudaSetDevice(devs[(size_t) x.dev].id);
                     cudaStream_t cs = B.st[(size_t) x.dev];
                     blob_to_half(l, B.a, m, B.h);
-                    const bool c_in = cudaMemcpyAsync(x.vram_base + (size_t) l.spare_vram * x.hblob, B.h, x.hblob,
+                    const bool c_in = cudaMemcpyAsync(slot_ptr(x, l.spare_vram, x.hblob), B.h, x.hblob,
                                                       cudaMemcpyHostToDevice, cs) == cudaSuccess;
                     const bool s_in = cudaStreamSynchronize(cs) == cudaSuccess;
                     if (!(c_in && s_in)) {
@@ -11844,7 +11940,7 @@ struct Model::Impl {
                         break;
                     }
                     if (file_experts) continue;
-                    const bool c_out = cudaMemcpyAsync(B.h, x.vram_base + (size_t) l.slot[(size_t) sw.out] * x.hblob, x.hblob,
+                    const bool c_out = cudaMemcpyAsync(B.h, slot_ptr(x, l.slot[(size_t) sw.out], x.hblob), x.hblob,
                                                        cudaMemcpyDeviceToHost, cs) == cudaSuccess;
                     const bool s_out = cudaStreamSynchronize(cs) == cudaSuccess;
                     if (!(c_out && s_out)) {
@@ -11880,7 +11976,7 @@ struct Model::Impl {
                             for (int m = 0; m < l.nm; ++m) {   // (the members' parts, put together again)
                                 std::vector<uint8_t> h(member(l, m).hblob);
                                 cudaSetDevice(devs[(size_t) member(l, m).dev].id);
-                                cudaMemcpy(h.data(), member(l, m).vram_base + (size_t) l.spare_vram * member(l, m).hblob, member(l, m).hblob,
+                                cudaMemcpy(h.data(), slot_ptr(member(l, m), l.spare_vram, member(l, m).hblob), member(l, m).hblob,
                                            cudaMemcpyDeviceToHost);
                                 half_to_blob(l, h.data(), m, dev.data());
                             }
@@ -16379,10 +16475,10 @@ struct Model::Impl {
             ++S.kp;
             if (!copy_ahead(d, c, S, di, err)) return false;
             const int v_to = (int) ((int64_t) L0.n_slots * (bi + 1) / nb);
-            if (!run_set(d, c, l, l.vram_base, 0, unit(l), c.bounds, b.data(), v_done, v_to, T, err)) return false;
+            if (!run_vram(d, c, l, l, c.bounds, b.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
         }
-        if (!run_set(d, c, l, l.vram_base, 0, unit(l), c.bounds, b.data(), v_done, L0.n_slots, T, err)) return false;
+        if (!run_vram(d, c, l, l, c.bounds, b.data(), v_done, L0.n_slots, T, err)) return false;
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
