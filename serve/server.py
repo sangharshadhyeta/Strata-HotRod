@@ -79,6 +79,7 @@ from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import sequential  # noqa: E402
 from serve import step_mode  # noqa: E402
+from serve import hot_list  # noqa: E402
 from serve import donor_view  # noqa: E402
 from serve import donor_map  # noqa: E402
 from serve.sequential import HandoffFailed  # noqa: E402
@@ -1193,7 +1194,13 @@ class StrataEngine:
             return None
 
     def unload(self):
-        """Release GPU/RAM between requests, retaining the spawn config for automatic reloading."""
+        """Release GPU/RAM between requests, retaining the spawn config for automatic reloading.  The GPU expert set
+        of this run goes to reload-hot.json first (serve/hot_list.py), so the next start reads only that set before
+        it answers."""
+        try:
+            hot_list.save_at_unload(self.spawn[1], self.spawn[3])
+        except OSError as e:                        # the hot list is an aid: a failed write never blocks the unload
+            print(f"[strata] reload hot list not written: {e}", flush=True)
         self.close()
         self.unloaded = True
 
@@ -3120,6 +3127,7 @@ def engine_args(cfg: dict) -> list[str]:
               "--vision to write them)", flush=True)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
+    args = hot_list.start_args(cfg, args)            # the reload budget: the GPU expert set of the last run (serve/hot_list.py)
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
     if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
         args.append("--split-skip-if-fits")
