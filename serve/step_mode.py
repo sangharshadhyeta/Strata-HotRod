@@ -156,10 +156,11 @@ class StepConfig:
         # after the donor's part the host's continuation may think only until the server's own thinking budget closes it (reasoning_budget_tokens:
         # a short wrap-up and the end-of-thinking tag) and then writes the answer: a loop in the thinking cannot start again (21 Dec: the user's choice)
         self.answer_after_handoff = bool(step.get("answer_after_handoff", True))
-        self.fast_level = float(step.get("fast_level", 0.5))
+        self.fast_level = float(step.get("fast_level", 0.9))
+        self.cut_level = float(step.get("cut_level", 0.5))
         self.fast_chunks = int(step.get("fast_chunks", 3))
-        if not (0 < self.fast_level <= 1) or self.fast_chunks < 1:
-            raise ValueError('"sequential".step: fast_level must be in (0, 1] and fast_chunks at least 1')
+        if not (0 < self.fast_level <= 1) or self.fast_chunks < 1 or not (0 < self.cut_level <= 1):
+            raise ValueError('"sequential".step: fast_level and cut_level must be in (0, 1] and fast_chunks at least 1')
         self.end_on_second_loop = bool(step.get("end_on_second_loop", False))
         # compacting did not stop it (22 Dec: Pi compacted and both models looped again), and the user wants neither a compact nor a stop: both are
         # opt-in.  The default is that the thinking is closed after the donor's part (answer_after_handoff), the loop is taken out of the history
@@ -198,7 +199,7 @@ class StepMode:
         # the fast repeat path's own level and run length for this server: a much higher share than the reference streams' highest value and
         # more than two chunks in a row (22 Dec: the user's choice after a hand-off fired on structured text; Pi's own long replies: real loops
         # sit at 0.5-0.85 for several chunks, isolated spikes of 0.25-0.5 were ordinary text)
-        self.th = {**th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks}
+        self.th = {**th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_CUT": cfg.cut_level}
         self.cond = threading.Condition()
         self.writing = False
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now
@@ -608,7 +609,7 @@ class StepMode:
         # been sent the whole text; only the models' view is trimmed)
         qwen_full = qwen_text
         full_len = len(qwen_text)
-        qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_REPEAT"), qwen_text))
+        qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_CUT"), qwen_text))
         qwen_text = ST.cut_open_call(qwen_text, CALL_START, CALL_END)
         rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
         self._remember_removed(parts, len(qwen_text), rec)
@@ -693,7 +694,7 @@ class StepMode:
             trace = self._trace_from(trace_off)
             cut_text = donor_text
             if donor_loop:                               # the donor repeats itself: its text ends at the last line before the repetition
-                pos = ST.loop_start(trigd.rows, trigd.fired, self.th.get("S_REPEAT"), donor_text)
+                pos = ST.loop_start(trigd.rows, trigd.fired, self.th.get("S_CUT"), donor_text)
                 cut_text = ST.trim_to_boundary(donor_text, pos)
                 rec["step_rule"] = {"substitution": "the donor repeats itself (chunk %s): its text ends before the repetition" % trigd.fired}
                 d["cut_chars"] = len(cut_text)
@@ -782,7 +783,7 @@ class StepMode:
                                                  "ended_on_loop": loop_ended})
             if again or loop_ended:                           # the continuation's own loop: its text from before the repetition stays
                 tail_text0 = "".join(tail)
-                keep0 = ST.cut_open_call(ST.trim_to_boundary(tail_text0, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_REPEAT"), tail_text0)),
+                keep0 = ST.cut_open_call(ST.trim_to_boundary(tail_text0, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text0)),
                                          CALL_START, CALL_END)
                 self._remember_removed(tailf, len(keep0), rec)
             compact = second_loop and cfg.compact_on_second_loop and bool(req.get("tools"))
@@ -796,7 +797,7 @@ class StepMode:
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 tail_text = "".join(tail)
-                qwen_text = prefix2 + ST.trim_to_boundary(tail_text, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_REPEAT"), tail_text))
+                qwen_text = prefix2 + ST.trim_to_boundary(tail_text, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text))
                 qwen_text = prefix2 + ST.cut_open_call(qwen_text[len(prefix2):], CALL_START, CALL_END)
                 inside_closed = inside_closed or answer_started
                 round_i += 1

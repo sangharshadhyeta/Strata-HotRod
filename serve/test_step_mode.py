@@ -500,9 +500,11 @@ class StepModeEvict(unittest.TestCase):
     def test_the_fast_path_defaults_are_a_high_share_in_three_chunks(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        self.assertEqual(sm.cfg.fast_level, 0.5)
+        self.assertEqual(sm.cfg.fast_level, 0.9)
+        self.assertEqual(sm.cfg.cut_level, 0.5)
+        self.assertEqual(sm.th["S_CUT"], 0.5)
         self.assertEqual(sm.cfg.fast_chunks, 3)
-        self.assertEqual(sm.th["S_REPEAT"], 0.5)
+        self.assertEqual(sm.th["S_REPEAT"], 0.9)
         self.assertEqual(sm.th["S_REPEAT_CHUNKS"], 3)
 
     def test_the_default_limit_is_five(self):
