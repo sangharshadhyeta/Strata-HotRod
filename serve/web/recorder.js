@@ -431,7 +431,12 @@
     // the pen arms: from the hub to the contact line - each tip is the pen, writing on the paper
     ctx.save();
     win(Rw); ctx.closePath(); ctx.clip();
-    for (const [key, colour, max] of [["prefill", C.teal, S.needleMax.prefill], ["decode", C.red, S.needleMax.decode]]) {
+    // Qwen's two arms (decode red, prefill teal) always; the donor's two (decode purple, reading blue) each with its own pin on the donor's
+    // own scale, drawn whenever the donor has a waveform: they are the donor's pens, they do not borrow Qwen's
+    const arms = [["prefill", C.teal, S.pMax], ["decode", C.red, S.dMax]];
+    if (S.dnRead.length) arms.unshift(["dnRead", C.donorRead, S.dnRMax]);
+    if (S.dnDecode.length) arms.push(["dnDecode", C.donor, S.dnDMax]);
+    for (const [key, colour, max] of arms) {
       const y = yv(S.pen[key], max);
       ctx.save();
       ctx.lineCap = "round"; ctx.shadowColor = "rgba(0,0,0,.4)"; ctx.shadowBlur = 3 * sc; ctx.shadowOffsetX = 1; ctx.shadowOffsetY = 2;
@@ -490,17 +495,13 @@
     const f = 1 - Math.exp(-dt / 0.32);
     if (silent()) S.v.decode = S.v.prefill = 0;              // the server is gone or restarting: the needles fall
     S.pen.dnDecode += (S.v.dnDecode - S.pen.dnDecode) * f; S.pen.dnRead += (S.v.dnRead - S.pen.dnRead) * f;
-    // the needles follow the model working now: Qwen's rate on Qwen's scale, else the donor's on the donor's scale (decode and the
-    // prefill / read pair alike).  A change of source jumps the needle (no easing across two scales); the canvas says what it shows.
-    const srcD = S.v.decode > 0 || S.v.dnDecode <= 0 ? "qwen" : "donor";
-    const srcP = S.v.prefill > 0 || S.v.dnRead <= 0 ? "qwen" : "donor";
-    const tgtD = srcD === "donor" ? S.v.dnDecode : S.v.decode, tgtP = srcP === "donor" ? S.v.dnRead : S.v.prefill;
-    if (srcD !== S.srcD) { S.srcD = srcD; S.pen.decode = tgtD; }
-    if (srcP !== S.srcP) { S.srcP = srcP; S.pen.prefill = tgtP; }
-    S.needleMax = {decode: srcD === "donor" ? S.dnDMax : S.dMax, prefill: srcP === "donor" ? S.dnRMax : S.pMax};
-    S.pen.decode += (tgtD - S.pen.decode) * f; S.pen.prefill += (tgtP - S.pen.prefill) * f;
-    canvas.dataset.needleDecode = S.pen.decode.toFixed(2); canvas.dataset.needleDecodeSrc = srcD; canvas.dataset.needleDecodeMax = S.needleMax.decode;
-    canvas.dataset.needlePrefill = S.pen.prefill.toFixed(2); canvas.dataset.needlePrefillSrc = srcP; canvas.dataset.needlePrefillMax = S.needleMax.prefill;
+    // two pairs of pens: Qwen's (decode red, prefill teal) follow Qwen's rates, the donor's (decode purple, reading blue) follow the donor's
+    // on its own scales; each pair eases on its own, and the canvas exposes every pen's value for checking
+    S.pen.decode += (S.v.decode - S.pen.decode) * f; S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
+    canvas.dataset.needleDecode = S.pen.decode.toFixed(2); canvas.dataset.needleDecodeMax = S.dMax;
+    canvas.dataset.needlePrefill = S.pen.prefill.toFixed(2); canvas.dataset.needlePrefillMax = S.pMax;
+    canvas.dataset.needleDnDecode = S.pen.dnDecode.toFixed(2); canvas.dataset.needleDnDecodeMax = S.dnDMax;
+    canvas.dataset.needleDnRead = S.pen.dnRead.toFixed(2); canvas.dataset.needleDnReadMax = S.dnRMax;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));
     timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(frame); }, Math.max(0, wait() - 8));
   }
