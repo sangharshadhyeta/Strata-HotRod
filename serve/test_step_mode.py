@@ -288,6 +288,19 @@ class StepModeEvict(unittest.TestCase):
         self.assertNotIn("START", self.log)              # and the donor never started
         self.assertEqual(self.record()["outcome"], "tool_call")
 
+    def test_without_a_donor_trace_the_donor_text_streams_as_it_is_written(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None                         # nothing will cut the donor's text: it reaches the client piece by piece
+        out = b"".join(self.run_step(sm, self.request())).decode()
+        chunks = [json.loads(x[5:]) for x in out.split("\n\n") if x.startswith("data: {")]
+        texts = [(c["choices"][0]["delta"].get("reasoning_content") or c["choices"][0]["delta"].get("content") or "") for c in chunks]
+        donor_idx = [i for i, t in enumerate(texts) if t and "cat sat on the mat" not in t and "and so it ended" not in t]
+        self.assertGreater(len(donor_idx), 5)             # many separate pieces, not one block at the end
+        first_tail = next(i for i, t in enumerate(texts) if "and so it ended" in t)
+        self.assertLess(max(donor_idx), first_tail)       # all of them before the host's continuation
+        self.assertEqual(self.record()["step_rule"]["substitution"].startswith("no donor trace configured"), True)
+
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)
         sm = self.make(host, launch)

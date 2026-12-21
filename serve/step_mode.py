@@ -280,6 +280,17 @@ class StepMode:
     # ---- the donor ----------------------------------------------------------------------------------------------------------
     def _donor_stream(self, req: dict, prefix: str, rec: dict):
         """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
+        events = []
+        gen = self._donor_events(req, prefix, rec)
+        try:
+            while True:
+                events.append(next(gen))
+        except StopIteration as e:
+            finish, t_first = e.value
+        return events, finish, t_first
+
+    def _donor_events(self, req: dict, prefix: str, rec: dict):
+        """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
         last = last_user_text(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": self.cfg.cap, "stream": True}
@@ -299,7 +310,7 @@ class StepMode:
             raise HandoffFailed(f"the donor refused the request: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}") from None
         except OSError as e:
             raise HandoffFailed(f"the donor did not answer the request ({type(e).__name__}: {e})") from None
-        events, finish, t_first, seen_done = [], None, None, False
+        finish, t_first, seen_done = None, None, False
         with resp:
             for line in resp:
                 if b"[DONE]" in line:
@@ -319,10 +330,10 @@ class StepMode:
                         t_first = round(time.perf_counter() - t0, 4)
                         rec["donor"]["first_event_s"] = t_first
                         rec["donor"]["mid_gpu_mib"] = gpu_used_mib()
-                    events.append((round(time.perf_counter() - t0, 4), field, d[field]))
+                    yield round(time.perf_counter() - t0, 4), field, d[field]
         if not seen_done:
             raise HandoffFailed("the donor ended the answer before its end (no [DONE])")
-        return events, finish, t_first
+        return finish, t_first
 
     def _trace_size(self) -> int:
         try:
@@ -480,7 +491,20 @@ class StepMode:
         rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
         _log(f"donor up: {rec['donor_start']}")
         trace_off = self._trace_size()
-        events, dfin, t_first = self._donor_stream(req, qwen_text, rec)
+        # the donor's pieces reach the client as the donor writes them when no step rule will cut them (no donor trace configured: the
+        # cut text is the whole text); with a trace they are held until the rule has said where the step ends
+        live = not self.cfg.donor_trace
+        live_field = parts[0][0] if parts else "content"
+        events, dfin, t_first = [], None, None
+        dgen = self._donor_events(req, qwen_text, rec)
+        try:
+            while True:
+                ev = next(dgen)
+                events.append(ev)
+                if live and ev[2]:
+                    yield _sse(_delta(req, live_field, ev[2]))
+        except StopIteration as e:
+            dfin, t_first = e.value
         rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
         self.view.stop()
         donor_text = "".join(x[2] for x in events)
@@ -510,7 +534,7 @@ class StepMode:
         rec["donor_stop"][0]["ms"] = round((time.perf_counter() - t) * 1000)
         self.host.monitor({"active": False})
         field = parts[0][0] if parts else "content"
-        if cut_text:
+        if cut_text and not live:
             yield _sse(_delta(req, field, cut_text))
         # the host reloads on this request (the server starts an unloaded engine) and continues from its prefix + the donor's cut text
         prefix2 = qwen_text + cut_text
