@@ -214,8 +214,23 @@ Each item states what was tried and why it stopped.
 - The HTTP donor route (streaming, 502 shape) was import-checked only; no server-level test.
 - Each hand-off writes a Qwen session file (about 196 MB at 4.9k tokens); nothing deletes old ones.
 - The first Qwen request after a hand-back took 21 s (0.19 tok/s) in one run; cause unknown.
-- Donor view (`serve/donor_view.py`, branch `handoff/donor-view`): in progress; the file is not on that branch yet.
-  The page's donor panel depends on it.
+- Donor view (`serve/donor_view.py`, branch `handoff/donor-view`): the branch exists, but the donor's rates and context are not yet
+  posted to the page; the page's donor counters stay at 0 until they are.
+
+## Next (decided 21 Dec, not built)
+
+The wins above stay as they are. The next piece is a **step hand-off**: Qwen starts answering the last request, the donor
+reads only that request plus Qwen's text so far (as an assistant prefix, no chat history, no map, no SAVEKEPT, no ADOPT),
+writes the next part, and Qwen finishes from request + Qwen text + donor text. One client response, three parts.
+
+- Trigger for the donor to take over: the relay's three-signal rule (`transfer/pipeline/trigger.py`: draft acceptance,
+  nomic similarity to an earlier chunk, repeated 6-word phrases; each high above the pooled 75th percentile of the
+  calibration streams; the first chunk from the 8th on where all three are high for two chunks) and, for the donor's step
+  end, the DeepSeek router-trace rule (`relay_live.py`, `ds_trace.py`). Needs the nomic embedding server and recalculated
+  thresholds; the thresholds are a hand-chosen calibration, not stored constants.
+- PARK stays in the flow (Qwen parked while the donor writes, UNPARK before the hand-back); the donor still cannot use the
+  freed VRAM on this pack (arena fixed at its start layout), so the freed memory stays idle until the DeepSeek engine can grow it.
+- Not started. No code for it exists on any branch.
 
 ## Where the code lives
 
