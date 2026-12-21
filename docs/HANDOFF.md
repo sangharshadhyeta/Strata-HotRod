@@ -247,3 +247,18 @@ writes the next part, and Qwen finishes from request + Qwen text + donor text. O
 | `living-ds` (local, not pushed) | PARK / UNPARK chain: commits `da34eafe9`, `f37f188a4`, `e23b9ba13`, `449b0bf6b` |
 
 Nothing above is pushed. Each branch is local.
+
+## Status of this branch on the remote (21 Dec 2026)
+
+This tip was pushed to `living-model` so the work that existed only on one machine is kept. It is a fast-forward of the earlier
+`living-model`: nothing was rewritten.
+
+| Part | State |
+|---|---|
+| `living-ds` commits (PARK / UNPARK, RAM give-back and release, the expert floor, arena maxima, the donor read that never waits for swaps, the duo hand-over in the front end, README and this file) | built and run on this PC before; the step hand-off it describes was replaced by the evict flow |
+| The `merge-handoff` merges (arena bands, RAM store, donor park, `tools/handoff`, the relay patch from `handoff/unverified`, `tools/handoff/run/` scripts) | **merged, not built and not tested as a whole**; one include conflict in `ds4_model.cu` was resolved by keeping both headers; only the CPU `arena_bands_test` passed |
+| `orchestrator/` (a front process on 8095 that proxied to an unmodified Qwen server and a DeepSeek server, with the step flow, a policy and a kind choice) | **work in progress, stopped, never verified end to end**; replaced by the evict flow in `hotrod-duo` |
+
+The working system is on the branch **`hotrod-duo`**: Qwen answers, the trigger hands a repeating answer to DeepSeek on its own
+solo configuration (Qwen unloaded first), and Qwen reloads and continues. Its README has the measured numbers. Its host and donor
+launchers are in `tools/duo/`. Anything here that says "step hand-off" or "PARK" describes the earlier approach.
