@@ -259,9 +259,11 @@ class StepModeEvict(unittest.TestCase):
         self.assertEqual(text, t["qwen_part1"] + t["donor_cut"] + t["qwen_part2"])
         db = self.srv.donor_bodies[0]
         self.assertEqual(db["messages"], [{"role": "user", "content": "How many people in a room of 12?"}])
-        self.assertEqual(db["strata_assistant_prefix"], t["qwen_part1"])
+        self.assertEqual(db["strata_assistant_prefix"], t["prefix_used"])          # the models are handed the text before the repetition
+        self.assertTrue(t["qwen_part1"].startswith(t["prefix_used"]))
+        self.assertLess(len(t["prefix_used"]), len(t["qwen_part1"]))
         self.assertEqual(db["max_tokens"], DONOR_EVENTS)
-        self.assertEqual(self.srv.host_bodies[-1]["strata_assistant_prefix"], t["qwen_part1"] + t["donor_cut"])
+        self.assertEqual(self.srv.host_bodies[-1]["strata_assistant_prefix"], t["prefix_used"] + t["donor_cut"])
         self.assertEqual(rec["step_rule"]["cut_tok"], 32)
         self.assertEqual(len(t["donor_cut"]), 32)
         self.assertEqual(rec["evict"]["unload"]["reply"], "unloaded")

@@ -187,6 +187,57 @@ def repeat_trigger(rows: list, s_repeat) -> int | None:
     return None
 
 
+def _word_positions(text: str) -> list:
+    """[(char position, word)] of the whitespace-separated words (no pattern matching: a scan)."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        j = i
+        while j < n and not text[j].isspace():
+            j += 1
+        if j > i:
+            out.append((i, text[i:j]))
+        i = j
+    return out
+
+
+def first_repeat_before(text: str, start: int) -> int:
+    """The repetition began a little before the flagged chunk's start (the chunk that held its first copy was not flagged yet): the char
+    position of the first word, in the chunk before `start`, whose 6-word shingle occurs again later in that chunk and the flagged one.
+    `start` itself when there is none."""
+    lo = max(0, start - C)
+    words = [(p, w) for p, w in _word_positions(text[lo:start + C])]
+    shingles = [" ".join(w for _, w in words[k:k + 6]) for k in range(max(0, len(words) - 5))]
+    for k, sh in enumerate(shingles):
+        if lo + words[k][0] >= start:
+            break
+        if sh in shingles[k + 1:]:
+            return lo + words[k][0]
+    return start
+
+
+def loop_start(rows: list, fired: int, s_repeat, text: str | None = None) -> int:
+    """The character position where the repetition that fired the trigger began: the first of the run of flagged chunks that ends at
+    chunk `fired` (the last flagged one is rows[fired - 1]; the pair rule flags two chunks, the fast path one). A chunk is flagged when
+    two of the three signals are above their th, or its S is above S_REPEAT. The text before it is what the models are handed."""
+    if not rows or not fired:
+        return 0
+    flagged = lambda r: bool(r.get("two3")) or (s_repeat is not None and r.get("S") is not None and r["S"] > round(s_repeat, 4))
+    j = min(fired, len(rows)) - 1
+    while j - 1 >= 0 and flagged(rows[j - 1]):
+        j -= 1
+    start = int(rows[j]["start"])
+    return first_repeat_before(text, start) if text else start
+
+
+def trim_to_boundary(text: str, pos: int) -> str:
+    """text[:pos], cut back to the last line or sentence end in it, so the text the models continue does not end mid-sentence."""
+    head = text[:max(0, pos)]
+    cut = max(head.rfind("\n"), head.rfind(". "), head.rfind("? "), head.rfind("! "))
+    return head[:cut + 1] if cut >= 0 else head
+
+
 class Trigger:
     """The trigger evaluated while the host streams. add(t, s) per SSE event; True when the pair rule fires."""
 

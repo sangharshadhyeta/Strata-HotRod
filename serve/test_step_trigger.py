@@ -209,3 +209,42 @@ class DonorStepEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrimBeforeTheLoop(unittest.TestCase):
+    """The models are handed the text before the repetition, cut at a sentence end."""
+
+    def test_the_loop_start_is_the_first_chunk_of_the_flagged_run(self):
+        th = T.load_thresholds()
+        rows = [{"S": None, "start": 0, "end": 500, "two3": False}, {"S": 0.05, "start": 500, "end": 1000, "two3": False},
+                {"S": 0.9, "start": 1000, "end": 1500, "two3": False}, {"S": 0.95, "start": 1500, "end": 2000, "two3": False}]
+        self.assertEqual(T.loop_start(rows, 4, th["S_REPEAT"]), 1000)        # chunks 2 and 3 repeat: the loop began at 1000
+        self.assertEqual(T.loop_start(rows, 3, th["S_REPEAT"]), 1000)        # the fast path flags one chunk
+        self.assertEqual(T.loop_start(rows, 2, th["S_REPEAT"]), 500)         # no flagged run before chunk 1: its own start
+
+    def test_the_pair_rule_flags_two_chunks(self):
+        rows = [{"S": 0.1, "start": 0, "end": 500, "two3": False}, {"S": 0.1, "start": 500, "end": 1000, "two3": True},
+                {"S": 0.1, "start": 1000, "end": 1500, "two3": True}]
+        self.assertEqual(T.loop_start(rows, 3, None), 500)
+
+    def test_the_text_is_cut_at_a_sentence_or_line_end(self):
+        text = "First we factor. Then we reduce the exponent. Let me compu"
+        self.assertEqual(T.trim_to_boundary(text, len(text)), "First we factor. Then we reduce the exponent.")
+        self.assertEqual(T.trim_to_boundary("a line\nanother li", 17), "a line\n")
+        self.assertEqual(T.trim_to_boundary("no boundary at all", 8), "no bound")
+        self.assertEqual(T.trim_to_boundary("abc", 0), "")
+
+    def test_a_verbatim_loop_is_trimmed_to_before_the_loop(self):
+        th = T.load_thresholds()
+        intro = " ".join(f"Step {i}: consider the residue of 3^{i} modulo {1000 + i}; it equals {i * i + 7} here." for i in range(40))
+        loop = "Let me compute. We need 3^(10^18) mod 10000006. Reply with the final answer only, on the last line, in the form: ANSWER: without using tools. "
+        text = intro + " " + loop * 40                                     # about 3,000 characters of distinct reasoning, then the loop
+        tr = T.Trigger(th, emb=RepeatFastPath.fake_embed)
+        for t, s in RepeatFastPath().events(text):
+            if tr.add(t, s):
+                break
+        self.assertIsNotNone(tr.fired)
+        kept = T.trim_to_boundary(text, T.loop_start(tr.rows, tr.fired, th["S_REPEAT"], text))
+        self.assertLess(len(kept), len(text))
+        self.assertEqual(kept.count("Let me compute"), 0)                   # none of the repetition is kept
+        self.assertGreater(len(kept), len(intro) // 2)                      # the real reasoning before it is kept

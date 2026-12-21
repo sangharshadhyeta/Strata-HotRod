@@ -463,7 +463,13 @@ class StepMode:
             yield _sse(_finish_chunk(req, "stop"))
             yield b"data: [DONE]\n\n"
             return
-        _log(f"trigger fired at chunk {fired}: prefix {len(qwen_text)} chars")
+        # the models are handed the text BEFORE the repetition: a prefix that ends in a loop is continued as a loop (the client has already
+        # been sent the whole text; only the models' view is trimmed)
+        qwen_full = qwen_text
+        full_len = len(qwen_text)
+        qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_REPEAT"), qwen_text))
+        rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
+        _log(f"trigger fired at chunk {fired}: prefix {full_len} chars, {len(qwen_text)} before the repetition")
         rec["outcome"] = "stepped"
         round_i = 0
         inside_closed = False              # becomes true once a continuation has written answer text
@@ -585,12 +591,13 @@ class StepMode:
                        "total_s": round(time.perf_counter() - t, 3)})
             rec["reloaded"] = True
             rec["total_s"] = round(time.perf_counter() - t_start, 3)
-            rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
+            rec["texts"] = {"qwen_part1": qwen_full, "prefix_used": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
             rec.setdefault("rounds", []).append({"round": round_i + 1, "donor_chars": len(cut_text), "continuation_chars": sum(len(x) for x in tail),
                                                  "handed_off_again": again, "trigger_chunk": trig2.fired if again else None})
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
-                qwen_text = prefix2 + "".join(tail)
+                tail_text = "".join(tail)
+                qwen_text = prefix2 + ST.trim_to_boundary(tail_text, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_REPEAT"), tail_text))
                 inside_closed = inside_closed or answer_started
                 round_i += 1
                 continue
