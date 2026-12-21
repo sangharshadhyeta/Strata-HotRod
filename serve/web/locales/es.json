@@ -14,7 +14,7 @@
   "chat.deleted": "Chat eliminado",
   "chat.empty": "Pregunta lo que quieras",
   "chat.emptyModel": "{model} se ejecuta en este PC. Nada sale de él.",
-  "chat.emptyModels": "{model} y {donor} se ejecutan en este PC. Nada sale de él.",
+  "chat.emptyBoth": "Ambos se ejecutan en este PC. Nada sale de él.",
   "chat.image": "imagen",
   "chat.interrupted": "Interrumpida",
   "chat.interruptedLower": "interrumpida",

@@ -14,7 +14,7 @@
   "chat.deleted": "チャットを削除しました",
   "chat.empty": "なんでも聞いてください",
   "chat.emptyModel": "{model} はこの PC で動いています。外部には何も送られません。",
-  "chat.emptyModels": "{model} と {donor} はこの PC で動いています。外部には何も送られません。",
+  "chat.emptyBoth": "どちらもこの PC で動いています。外部には何も送られません。",
   "chat.image": "画像",
   "chat.interrupted": "中断しました",
   "chat.interruptedLower": "中断",

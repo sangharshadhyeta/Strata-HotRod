@@ -109,13 +109,33 @@ $("api-key").onchange = () => saveApiKey(true);
 
 let health = {model: "strata", images: false, max_context: 0};
 let donorName = "";   // the donor beside this model (sequential mode), from /metrics engine.donor; "" when none is configured
+let donorUp = true;     // whether that donor answers (engine.donor.up)
+// a model id as a short name: ids with capitals (DeepSeek-V4.1-Flash) stay as they are; a lower-case id (qwen4-35b-a3b-gsq-rco-iq3-xxs)
+// keeps its first three parts, upper-cased after the first (Qwen4 35B A3B)
+function shortModelName(id) {
+  const s = String(id || "");
+  if (s !== s.toLowerCase()) return s;
+  const parts = s.split("-").slice(0, 3);
+  return parts.map((w, i) => (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w.toUpperCase())).join(" ");
+}
 // the texts that depend on what this server offers: the empty chat's line and the attach button's hint
 function renderEmptyChat() {
   $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
                                         : tr("composer.attach", "Attach a text file (or drop it here)");
-  $("chat-empty-sub").textContent = donorName
-    ? tr("chat.emptyModels", "{model} and {donor} run on this PC. Nothing leaves it.", {model: health.model, donor: donorName})
-    : tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
+  const sub = $("chat-empty-sub");
+  if (!donorName) { sub.textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model}); return; }
+  // two models: one chip each (the header pill's look, a state dot) and one short sentence after them
+  sub.textContent = "";
+  const chip = (id, state) => {
+    const el = document.createElement("span"); el.className = "st-pill chat-empty__chip"; el.dataset.state = state; el.title = id;
+    const dot = document.createElement("span"); dot.className = "st-pill__dot";
+    const tx = document.createElement("span"); tx.textContent = shortModelName(id);
+    el.append(dot, tx); return el;
+  };
+  const chips = document.createElement("div"); chips.className = "chat-empty__chips";
+  chips.append(chip(health.model, "idle"), chip(donorName, donorUp ? "idle" : "queued"));
+  const line = document.createElement("div"); line.textContent = tr("chat.emptyBoth", "Both run on this PC. Nothing leaves it.");
+  sub.append(chips, line);
 }
 async function loadHealth() {
   try {
@@ -405,8 +425,9 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   combinePill(live, eng);
-  const dn = (eng && eng.donor && (eng.donor.model || eng.donor.reported_model)) || "";   // the empty chat's line names both models
-  if (dn !== donorName) { donorName = dn; renderEmptyChat(); }
+  const dn = (eng && eng.donor && (eng.donor.model || eng.donor.reported_model)) || "";   // the empty chat names both models
+  const du = !(eng && eng.donor && eng.donor.up === false);
+  if (dn !== donorName || du !== donorUp) { donorName = dn; donorUp = du; renderEmptyChat(); }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderResidency(m.residency);

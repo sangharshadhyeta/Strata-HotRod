@@ -840,3 +840,8 @@ body::after {
 /* the context lines on the light paper: the darker shades of the two models' colours */
 :root:not([data-theme="dark"]) .ctx-line--own { color: var(--candy); }
 :root:not([data-theme="dark"]) .ctx-line--donor { color: #6b3fa0; }
+
+/* the empty chat with a donor: one chip per model (the header pill's look) and a short sentence */
+.chat-empty__chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 12px; }
+.chat-empty__chip { height: 34px; font-size: 15px; letter-spacing: .06em; cursor: default; }
+.chat-empty__chip[data-state="queued"] { border-color: var(--st-warn); }

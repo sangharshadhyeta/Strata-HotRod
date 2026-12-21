@@ -14,7 +14,7 @@
   "chat.deleted": "聊天已删除",
   "chat.empty": "想问什么都可以",
   "chat.emptyModel": "{model} 运行在这台电脑上，不会向外发送任何内容。",
-  "chat.emptyModels": "{model} 和 {donor} 运行在这台电脑上，不会向外发送任何内容。",
+  "chat.emptyBoth": "两者都运行在这台电脑上，不会向外发送任何内容。",
   "chat.image": "图片",
   "chat.interrupted": "已打断",
   "chat.interruptedLower": "已打断",

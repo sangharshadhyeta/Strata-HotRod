@@ -14,7 +14,7 @@
   "chat.deleted": "Conversation supprimée",
   "chat.empty": "Posez n’importe quelle question",
   "chat.emptyModel": "{model} tourne sur ce PC. Rien n’en sort.",
-  "chat.emptyModels": "{model} et {donor} tournent sur ce PC. Rien n’en sort.",
+  "chat.emptyBoth": "Les deux tournent sur ce PC. Rien n’en sort.",
   "chat.image": "image",
   "chat.interrupted": "Interrompue",
   "chat.interruptedLower": "interrompue",

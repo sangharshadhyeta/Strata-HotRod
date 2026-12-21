@@ -14,7 +14,7 @@
   "chat.deleted": "Chat excluído",
   "chat.empty": "Pergunte o que quiser",
   "chat.emptyModel": "{model} roda neste PC. Nada sai dele.",
-  "chat.emptyModels": "{model} e {donor} rodam neste PC. Nada sai dele.",
+  "chat.emptyBoth": "Ambos rodam neste PC. Nada sai dele.",
   "chat.image": "imagem",
   "chat.interrupted": "Interrompida",
   "chat.interruptedLower": "interrompida",

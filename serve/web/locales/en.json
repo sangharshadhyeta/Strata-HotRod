@@ -14,7 +14,7 @@
   "chat.deleted": "Chat deleted",
   "chat.empty": "Ask anything",
   "chat.emptyModel": "{model} runs on this PC. Nothing leaves it.",
-  "chat.emptyModels": "{model} and {donor} run on this PC. Nothing leaves it.",
+  "chat.emptyBoth": "Both run on this PC. Nothing leaves it.",
   "chat.image": "image",
   "chat.interrupted": "Interrupted",
   "chat.interruptedLower": "interrupted",
