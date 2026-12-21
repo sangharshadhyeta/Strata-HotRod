@@ -174,16 +174,22 @@ def pair_trigger(rows: list) -> int | None:
 
 
 def repeat_trigger(rows: list, s_repeat) -> int | None:
-    """The fast path for verbatim repetition: the first COMPLETE chunk (after the first) whose S, the share of its 6-word shingles seen
-    earlier, is above S_REPEAT (the most any reference stream reached). Returns i+1 like pair_trigger. No MIN_CHUNK, no pair: a model
-    repeating a sentence hands over at the first chunk that shows it."""
+    """The fast path for verbatim repetition: the first two COMPLETE chunks in a row (after the first) whose S, the share of a chunk's 6-word
+    shingles seen earlier, is above S_REPEAT (the most any reference stream reached). Returns the second one's index + 1 (like pair_trigger,
+    the chunk whose end is the trigger point). No MIN_CHUNK, no pair rule: a model repeating a sentence hands over within two chunks.
+    One chunk over the level is not enough (22 Dec): structured text - bullet lists, file names, identifiers - repeats 6-word runs
+    legitimately now and then (a hand-off fired on such an analysis), a loop repeats in every chunk after it starts."""
     if s_repeat is None:
         return None
     s_repeat = round(s_repeat, 4)                      # the rows carry S rounded to 4 decimals (chunk_rows)
-    for i in range(1, len(rows)):
+
+    def over(i):
         v = rows[i].get("S")
-        if v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= C:
-            return i + 1
+        return v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= C
+
+    for i in range(1, len(rows) - 1):
+        if over(i) and over(i + 1):
+            return i + 2
     return None
 
 

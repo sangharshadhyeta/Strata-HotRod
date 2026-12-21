@@ -146,13 +146,19 @@ class RepeatFastPath(unittest.TestCase):
 
     def test_it_needs_a_complete_chunk(self):
         th = T.load_thresholds()
-        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.9, "start": 500, "end": 540}]
+        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.9, "start": 500, "end": 1000}, {"S": 0.9, "start": 1000, "end": 1040}]
         self.assertIsNone(T.repeat_trigger(rows, th["S_REPEAT"]))
-        rows[1]["end"] = 1000
-        self.assertEqual(T.repeat_trigger(rows, th["S_REPEAT"]), 2)
+        rows[2]["end"] = 1500
+        self.assertEqual(T.repeat_trigger(rows, th["S_REPEAT"]), 3)
+
+    def test_one_chunk_over_the_level_is_not_a_loop(self):
+        th = T.load_thresholds()
+        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.9, "start": 500, "end": 1000}, {"S": 0.01, "start": 1000, "end": 1500},
+                {"S": 0.9, "start": 1500, "end": 2000}, {"S": 0.0, "start": 2000, "end": 2500}]
+        self.assertIsNone(T.repeat_trigger(rows, th["S_REPEAT"]))
 
     def test_without_the_level_the_fast_path_is_off(self):
-        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.99, "start": 500, "end": 1000}]
+        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.99, "start": 500, "end": 1000}, {"S": 0.99, "start": 1000, "end": 1500}]
         self.assertIsNone(T.repeat_trigger(rows, None))
 
 
