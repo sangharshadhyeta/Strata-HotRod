@@ -78,6 +78,7 @@ from serve.mcp import McpCancelled, McpHub, MemoryTool, hub_from_config, setting
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import sequential  # noqa: E402
+from serve import step_mode  # noqa: E402
 from serve.sequential import HandoffFailed  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -7293,7 +7294,9 @@ def make_handler(svc: Service):
                     if svc.sequential is not None and svc.sequential.is_donor(req):
                         self._donor(req)
                     else:
-                        if svc.sequential is not None:
+                        if svc.sequential is not None and not (
+                                getattr(svc.sequential, "loop_token", None)
+                                and self.headers.get("X-Strata-Step") == svc.sequential.loop_token):   # a step's own host part: no wait
                             svc.sequential.before_host_request(req)
                         self._openai(req)
                 elif path == "/v1/messages":
@@ -8930,8 +8933,11 @@ def main() -> int:
         if a.engine != "strata" or cfg.get("duo") is not None or not hasattr(engine, "park"):
             raise SystemExit('[strata] config "sequential" needs the strata engine (not "duo") with its own donor server')
         try:
-            svc.sequential = sequential.from_config(cfg["sequential"], sequential.ServiceHost(
-                engine, svc.fifo, svc.vram_wait_s, svc.prompt_ids, lambda d: donor_mark(svc, d)))
+            host_side = sequential.ServiceHost(engine, svc.fifo, svc.vram_wait_s, svc.prompt_ids, lambda d: donor_mark(svc, d))
+            if isinstance(cfg["sequential"], dict) and cfg["sequential"].get("mode") == "step":   # serve/step_mode.py
+                svc.sequential = step_mode.from_config(cfg["sequential"], host_side)
+            else:
+                svc.sequential = sequential.from_config(cfg["sequential"], host_side)
         except ValueError as e:
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] sequential donor: {svc.sequential.cfg.model!r} on {svc.sequential.cfg.donor_url}", flush=True)

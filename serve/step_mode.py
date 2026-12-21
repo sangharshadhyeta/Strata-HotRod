@@ -1,0 +1,436 @@
+"""Step mode of the sequential donor (config "sequential": {"mode": "step", ...}; serve/sequential.py holds the other modes).
+
+One response, three parts, the card in turn:
+  1. the host (this server's Qwen engine) streams its answer to the request's last user turn, the live trigger (serve/step_trigger.py)
+     is evaluated on its stream;
+  2. when the trigger fires the host's decode is STOPped and its text so far is the prefix;
+  3. the host is PARKed (its card share freed); the donor gets ONLY the last user turn and the prefix as its assistant prefix
+     (field strata_assistant_prefix); the donor's VRAM grow is asked after PARK and recorded (a refusal does not fail the step);
+  4. the donor's text is cut by the donor step rule (serve/step_trigger.donor_step_end; the donor's own end when its trace is not
+     readable, recorded as a substitution); the donor's VRAM shrinks back to the card;
+  5. the host is UNPARKed (verify must be ok; otherwise the client gets an error and the host needs a reload);
+  6. the host continues from its prefix + the donor's cut text and decodes to the end.
+A failure in any part: the client gets what was streamed and an error event; the host is UNPARKed if it was parked; the pins go off.
+Each step is written as a JSON record in config "record_dir" (the times, the signals at the trigger, the card's memory).
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from serve import step_trigger as ST
+from serve.donor_view import DonorView
+from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, card_total_mib
+
+DEFAULT_HOST_MAX_TOKENS = 8000     # the host's stream budget per part (the calibration streams: 8000 tokens)
+DEFAULT_TIMEOUT_S = 3600.0
+TEXT_FIELDS = ("reasoning_content", "reasoning", "content")
+
+
+def _log(msg: str) -> None:
+    print(f"[strata] step: {msg}", flush=True)
+
+
+def gpu_used_mib() -> int | None:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout.split()
+        return int(out[0]) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _sse(obj) -> bytes:
+    return b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n"
+
+
+class StepConfig:
+    """The "sequential" object of a step-mode config, checked."""
+
+    def __init__(self, cfg: dict):
+        if not isinstance(cfg, dict):
+            raise ValueError('"sequential" must be an object')
+
+        def text(key: str, default=None):
+            v = cfg.get(key, default)
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f'"sequential".{key} must be a non-empty string')
+            return v.strip()
+
+        def absolute(key: str):
+            v = cfg.get(key)
+            if v is None:
+                return None
+            v = text(key)
+            if not os.path.isabs(v):
+                raise ValueError(f'"sequential".{key} must be an absolute path')
+            return v
+
+        self.model = text("model")                               # the request's "model" that names the donor
+        self.donor_url = text("donor_url").rstrip("/")
+        if not self.donor_url.startswith(("http://", "https://")):
+            raise ValueError('"sequential".donor_url must start with http:// or https://')
+        self.donor_key = cfg.get("donor_key") or None
+        self.host_url = (cfg.get("host_url") or "http://127.0.0.1:8095").rstrip("/")
+        self.host_key = cfg.get("host_key") or None              # the loopback request of the host's part
+        self.host_model = text("host_model", "q")
+        self.host_max_tokens = int(cfg.get("host_max_tokens", DEFAULT_HOST_MAX_TOKENS))
+        self.donor_trace = absolute("donor_trace")               # the donor's DS4_TRACE file (read at the donor's end)
+        self.record_dir = absolute("record_dir")
+        self.card_mib = cfg.get("card_mib") or card_total_mib()  # the donor gives the whole card back before UNPARK
+        reserve = cfg.get("donor_reserve_mib", 0)
+        if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0:
+            raise ValueError('"sequential".donor_reserve_mib must be a whole number of MiB (0 or more)')
+        self.donor_reserve_mib = reserve
+        step = cfg.get("step") or {}
+        if not isinstance(step, dict):
+            raise ValueError('"sequential".step must be an object')
+        self.trigger_thresholds = absolute_or(step.get("trigger_thresholds"), ST.TH_FILE)
+        self.cap = int(step.get("cap", ST.CAP))                  # the donor's answer budget (relay CAP)
+        self.win = int(step.get("win", ST.WIN))                  # the donor rule's window (relay WIN)
+        self.nomic_url = (step.get("nomic_url") or ST.NOMIC_URL)
+        self.donor_timeout_s = float(cfg.get("donor_timeout_s", DEFAULT_TIMEOUT_S))
+        self.donor_sampling = dict(DEFAULT_DONOR_SAMPLING)
+        block = cfg.get("donor_sampling") or {}
+        if not isinstance(block, dict):
+            raise ValueError('"sequential".donor_sampling must be an object')
+        self.donor_sampling.update({k: v for k, v in block.items() if v is not None})
+
+
+def absolute_or(v, default):
+    if v is None:
+        return default
+    if not isinstance(v, str) or not os.path.isabs(v):
+        raise ValueError('"sequential".step.trigger_thresholds must be an absolute path')
+    return v
+
+
+class StepMode:
+    """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, park, monitor, busy)."""
+
+    def __init__(self, cfg: StepConfig, host, th: dict):
+        self.cfg, self.host, self.th = cfg, host, th
+        self.cond = threading.Condition()
+        self.writing = False
+        self.seq = 0
+        self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
+        self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
+
+    # ---- the server's hooks (the same names as serve/sequential.Sequential) ------------------------------------------------
+    def is_donor(self, req: dict) -> bool:
+        return req.get("model") == self.cfg.model
+
+    def before_host_request(self, req: dict) -> None:
+        with self.cond:
+            if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
+                raise HandoffFailed("the donor is still writing; try again when it has finished")
+
+    def serve_donor(self, req: dict):
+        """A request that names the donor: returns (content type, iterator of SSE bytes). Refusals before the answer raise HandoffFailed."""
+        if "strata_assistant_prefix" in req:
+            raise HandoffFailed('the donor request carries "strata_assistant_prefix": refused (the step builds the prefix itself)')
+        last_user_text(req)
+        with self.cond:
+            if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
+                raise HandoffFailed("the donor is still writing; try again when it has finished")
+            self.writing = True
+        return "text/event-stream", self._run(req)
+
+    # ---- the loopback host stream ------------------------------------------------------------------------------------------
+    def _host_body(self, req: dict, prefix: str | None) -> dict:
+        b = dict(req)
+        b["model"] = self.cfg.host_model
+        b["stream"] = True
+        b.setdefault("max_tokens", self.cfg.host_max_tokens)
+        b.setdefault("strata_memory", False)
+        b.setdefault("strata_mcp", False)
+        b.pop("strata_assistant_prefix", None)
+        if prefix:
+            b["strata_assistant_prefix"] = prefix
+        return b
+
+    def _host_stream(self, body: dict):
+        """Yields (t, finish_reason, field, text) per SSE event of the host's loopback request; t from the request start."""
+        headers = {"Content-Type": "application/json", "X-Strata-Step": self.loop_token}
+        if self.cfg.host_key:
+            headers["Authorization"] = "Bearer " + str(self.cfg.host_key)
+        req = urllib.request.Request(self.cfg.host_url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
+        t0 = time.perf_counter()
+        try:
+            resp = urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT_S)
+        except urllib.error.HTTPError as e:
+            raise HandoffFailed(f"the host refused the request: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}") from None
+        except OSError as e:
+            raise HandoffFailed(f"the host did not answer ({type(e).__name__}: {e})") from None
+        with resp:
+            for line in resp:
+                if not line.startswith(b"data:") or b"[DONE]" in line:
+                    continue
+                try:
+                    ch = (json.loads(line[5:]).get("choices") or [{}])[0]
+                except ValueError:
+                    continue
+                d = ch.get("delta") or {}
+                field = next((f for f in TEXT_FIELDS if d.get(f)), None)
+                text = d.get(field) if field else ""
+                yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
+
+    # ---- the donor ----------------------------------------------------------------------------------------------------------
+    def _donor_post(self, path: str, body: dict) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.donor_key:
+            headers["Authorization"] = "Bearer " + str(self.cfg.donor_key)
+        req = urllib.request.Request(self.cfg.donor_url + path, data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.cfg.donor_timeout_s) as resp:
+                return {"ok": True, "reply": json.load(resp)}
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "error": f"HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}"}
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def _donor_stream(self, req: dict, prefix: str, rec: dict):
+        """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
+        last = last_user_text(req)
+        body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
+                "strata_assistant_prefix": prefix, "max_tokens": self.cfg.cap, "stream": True}
+        for k, v in self.cfg.donor_sampling.items():
+            if body.get(k) is None:
+                body[k] = v
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.donor_key:
+            headers["Authorization"] = "Bearer " + str(self.cfg.donor_key)
+        r = urllib.request.Request(self.cfg.donor_url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
+        t0 = time.perf_counter()
+        try:
+            resp = urllib.request.urlopen(r, timeout=self.cfg.donor_timeout_s)
+        except urllib.error.HTTPError as e:
+            raise HandoffFailed(f"the donor refused the request: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}") from None
+        except OSError as e:
+            raise HandoffFailed(f"the donor did not answer the request ({type(e).__name__}: {e})") from None
+        events, finish, t_first, seen_done = [], None, None, False
+        with resp:
+            for line in resp:
+                if b"[DONE]" in line:
+                    seen_done = True
+                    continue
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    ch = (json.loads(line[5:]).get("choices") or [{}])[0]
+                except ValueError:
+                    continue
+                finish = ch.get("finish_reason") or finish
+                d = ch.get("delta") or {}
+                field = next((f for f in TEXT_FIELDS if d.get(f)), None)
+                if field:
+                    if t_first is None:
+                        t_first = round(time.perf_counter() - t0, 4)
+                        rec["donor"]["first_event_s"] = t_first
+                        rec["donor"]["mid_gpu_mib"] = gpu_used_mib()
+                    events.append((round(time.perf_counter() - t0, 4), field, d[field]))
+        if not seen_done:
+            raise HandoffFailed("the donor ended the answer before its end (no [DONE])")
+        return events, finish, t_first
+
+    def _trace_size(self) -> int:
+        try:
+            return os.path.getsize(self.cfg.donor_trace) if self.cfg.donor_trace else 0
+        except OSError:
+            return 0
+
+    def _trace_from(self, off: int) -> bytes | None:
+        if not self.cfg.donor_trace:
+            return None
+        try:
+            with open(self.cfg.donor_trace, "rb") as f:
+                f.seek(off)
+                return f.read()
+        except OSError:
+            return None
+
+    # ---- one step -------------------------------------------------------------------------------------------------------------
+    def _run(self, req: dict):
+        self.seq += 1
+        rec = {"seq": self.seq, "started": time.time(), "donor": {}, "host_part1": {}, "host_part2": {}, "park": None,
+               "unpark": None, "step_rule": None, "error": None, "mem": {}, "parked": False, "outcome": None}
+        field = "content"
+        try:
+            for piece in self._run_inner(req, rec):
+                yield piece
+        except HandoffFailed as e:
+            rec["error"] = str(e)
+            _log(f"failed: {e}")
+            yield _sse({"error": {"type": "server_error", "message": str(e)}})
+        except Exception as e:                                # a bug or an unexpected exit: the same clean failure
+            rec["error"] = f"{type(e).__name__}: {e}"
+            _log(f"failed: {rec['error']}")
+            yield _sse({"error": {"type": "server_error", "message": rec["error"]}})
+        finally:
+            self._cleanup(rec)
+            with self.cond:
+                self.writing = False
+                self.cond.notify_all()
+            self._write_record(rec)
+
+    def _cleanup(self, rec: dict) -> None:
+        self.view.stop()
+        if rec.get("parked"):
+            try:
+                r = self.host.park(True)
+                rec["parked"] = False
+                _log(f"cleanup UNPARK: {r}")
+            except Exception as e:
+                rec["error"] = (rec.get("error") or "") + f"; UNPARK after the failure was refused: {e}"
+                _log(rec["error"])
+        try:
+            self.host.monitor({"active": False})
+        except Exception as e:
+            _log(f"donor pins not cleared: {e}")
+
+    def _write_record(self, rec: dict) -> None:
+        if not self.cfg.record_dir:
+            return
+        try:
+            os.makedirs(self.cfg.record_dir, exist_ok=True)
+            with open(os.path.join(self.cfg.record_dir, f"step_{rec['seq']:03d}.json"), "w", encoding="utf-8") as f:
+                json.dump(rec, f, ensure_ascii=False, indent=1)
+        except OSError as e:
+            _log(f"record not written: {e}")
+
+    def _run_inner(self, req: dict, rec: dict):
+        cfg = self.cfg
+        t_start = time.perf_counter()
+        rec["mem"]["start_gpu_mib"] = gpu_used_mib()
+        trig = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+        parts, finish, fired = [], None, None
+        p1 = rec["host_part1"]
+        p1["first_event_s"] = None
+        gen = self._host_stream(self._host_body(req, None))
+        for t, fin, field, text in gen:
+            finish = fin or finish
+            if not text:
+                continue
+            if p1["first_event_s"] is None:
+                p1["first_event_s"] = t
+            parts.append((field, text))
+            yield _sse(_delta(req, field, text))
+            if trig.add(t, text):
+                fired = trig.fired
+                break
+        gen.close()
+        if fired is None and trig.final():
+            fired = trig.fired
+        qwen_text = "".join(x[1] for x in parts)
+        p1.update({"tokens": len(parts), "chars": len(qwen_text), "finish": finish, "total_s": round(time.perf_counter() - t_start, 3)})
+        rec["trigger"] = {"fired": fired, "rows": trig.rows[max(0, (fired or 1) - 1):(fired or 0) + 1] if fired else None,
+                          "pair_th": self.th}
+        if fired is None:
+            if finish != "stop":
+                _log("the host's stream ended without the trigger and without a stop")
+            rec["outcome"] = "host_only"
+            _log(f"trigger did not fire: host only ({len(parts)} parts, finish {finish})")
+            yield _sse(_finish_chunk(req, "stop"))
+            yield b"data: [DONE]\n\n"
+            return
+        _log(f"trigger fired at chunk {fired}: prefix {len(qwen_text)} chars")
+        rec["outcome"] = "stepped"
+        # STOP the host's decode, take its text so far
+        self.host.stop()
+        t_wait = time.perf_counter()
+        while self.host.busy():
+            if time.perf_counter() - t_wait > 120:
+                raise HandoffFailed("the host's decode did not end after STOP")
+            time.sleep(0.05)
+        rec["stop_wait_s"] = round(time.perf_counter() - t_wait, 3)
+        # PARK the host
+        rec["mem"]["before_park_gpu_mib"] = gpu_used_mib()
+        t = time.perf_counter()
+        r = self.host.park(False)
+        rec["parked"] = True
+        rec["park"] = {"ms": round((time.perf_counter() - t) * 1000), "reply": r}
+        rec["mem"]["after_park_gpu_mib"] = gpu_used_mib()
+        _log(f"host PARK: {r}")
+        self.host.monitor({"active": True, "phase": "read"})
+        self.view.start()
+        # the donor's VRAM grow after PARK: recorded, not required
+        grow = self._donor_post("/v1/vram", {"reserve_mib": cfg.donor_reserve_mib})
+        rec["donor"]["vram_grow"] = grow
+        trace_off = self._trace_size()
+        events, dfin, t_first = self._donor_stream(req, qwen_text, rec)
+        rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
+        self.view.stop()
+        donor_text = "".join(x[2] for x in events)
+        d = rec["donor"]
+        d.update({"chars": len(donor_text), "events": len(events), "finish": dfin, "prefix_chars": len(qwen_text)})
+        trace = self._trace_from(trace_off)
+        cut_text = donor_text
+        try:
+            if trace is None:
+                raise ValueError("the donor trace is not readable")
+            end = ST.donor_step_end(
+                [x[2] for x in events], trace, cap=cfg.cap, win=cfg.win)
+            rec["step_rule"] = end
+            cut_text = donor_text[:end["cut_char"]]
+            d["cut_chars"] = len(cut_text)
+            _log(f"donor step closed ({end['why']}) at token {end['cut_tok']}: {len(cut_text)} of {len(donor_text)} chars")
+        except ValueError as e:
+            rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
+            _log(f"step rule substitution: {e}")
+        # the donor gives the card back, then the host UNPARKs (verify must be ok)
+        d["vram_shrink"] = self._donor_post("/v1/vram", {"reserve_mib": cfg.card_mib})
+        field = parts[0][0] if parts else "content"
+        if cut_text:
+            yield _sse(_delta(req, field, cut_text))
+        t = time.perf_counter()
+        r = self.host.park(True)
+        rec["parked"] = False
+        rec["unpark"] = {"ms": round((time.perf_counter() - t) * 1000), "reply": r}
+        rec["mem"]["after_unpark_gpu_mib"] = gpu_used_mib()
+        _log(f"host UNPARK: {r}")
+        if r.get("verify") != "ok":
+            raise HandoffFailed(f"UNPARK verify {r.get('verify')}: the host's weights did not come back exactly; the host needs a reload")
+        self.view.stop()
+        self.host.monitor({"active": False})
+        # the host continues from its prefix + the donor's cut text
+        prefix2 = qwen_text + cut_text
+        p2 = rec["host_part2"]
+        t = time.perf_counter()
+        p2["first_event_s"] = None
+        tail, fin2 = [], None
+        for tt, fin, f2, text in self._host_stream(self._host_body(req, prefix2)):
+            fin2 = fin or fin2
+            if not text:
+                continue
+            if p2["first_event_s"] is None:
+                p2["first_event_s"] = round(time.perf_counter() - t, 4)
+            tail.append(text)
+            yield _sse(_delta(req, f2, text))
+        p2.update({"tokens": len(tail), "chars": sum(len(x) for x in tail), "finish": fin2,
+                   "total_s": round(time.perf_counter() - t, 3)})
+        rec["total_s"] = round(time.perf_counter() - t_start, 3)
+        rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
+        yield _sse(_finish_chunk(req, "stop"))
+        yield b"data: [DONE]\n\n"
+
+
+def _delta(req: dict, field: str, text: str) -> dict:
+    return {"object": "chat.completion.chunk", "model": req.get("model"),
+            "choices": [{"index": 0, "delta": {field: text}, "finish_reason": None}]}
+
+
+def _finish_chunk(req: dict, reason: str) -> dict:
+    return {"object": "chat.completion.chunk", "model": req.get("model"),
+            "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+def from_config(seq_cfg: dict, host) -> StepMode:
+    cfg = StepConfig(seq_cfg)
+    th = ST.load_thresholds(cfg.trigger_thresholds)
+    return StepMode(cfg, host, th)

@@ -1,0 +1,158 @@
+"""Unit tests for serve/step_trigger.py against the decided rule's recorded values (handoff_test.py, 21 Dec, see step_trigger_th.json).
+
+The fixture streams are copies of the calibration streams (serve/fixtures/step_trigger). The stored N values were computed by
+nomic (live) in handoff_test.py; the offline tests use them, and the live test recomputes N through the nomic server when it is up.
+"""
+import json
+import os
+import struct
+import unittest
+import urllib.request
+
+import numpy as np
+
+from serve import step_trigger as T
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIX = os.path.join(HERE, "fixtures", "step_trigger")
+with open(os.path.join(HERE, "step_trigger_th.json"), encoding="utf-8") as f:
+    REC = json.load(f)
+
+
+def arr(v):
+    return [float("nan") if x is None else x for x in v]
+
+
+def stream(name):
+    with open(os.path.join(FIX, f"stream_{name}_8000.json"), encoding="utf-8") as f:
+        d = json.load(f)
+    return list(zip([e[0] for e in d["events"]], d["texts"]))
+
+
+def nomic_up():
+    try:
+        T.embed(["ping"])
+        return True
+    except Exception:
+        return False
+
+
+class StepTriggerRecorded(unittest.TestCase):
+    def test_thresholds_load_and_match_recorded(self):
+        th = T.load_thresholds()
+        for k in "ANS":
+            self.assertAlmostEqual(th[k], REC["th"][k], places=12)
+
+    def test_thresholds_pool_equals_handoff_test(self):
+        streams = [T.signals(stream(n), N=arr(REC["per_stream"][n]["N"])) for n in ("d103", "d083", "d082", "d089", "d110")]
+        th, counts = T.thresholds(streams)
+        self.assertEqual(counts, REC["counts"])
+        for k in "ANS":
+            self.assertAlmostEqual(th[k], REC["th"][k], places=12)
+
+    def test_signals_A_S_equal_recorded_pipeline_values_and_pairs(self):
+        th = T.load_thresholds()
+        for n, rec in REC["per_stream"].items():
+            r = T.signals(stream(n), N=arr(rec["N"]))
+            np.testing.assert_allclose(np.array(r["A"], float), np.array(arr(rec["A"]), float), equal_nan=True, atol=1e-9)
+            np.testing.assert_allclose(np.array(r["S"], float), np.array(arr(rec["S"]), float), equal_nan=True, atol=1e-9)
+            self.assertEqual(len(r["rng"]), rec["chunks"], n)
+            rows = T.chunk_rows(r, th)
+            self.assertEqual(T.pair_trigger(rows), rec["pair_trigger"], n)
+
+    def test_pair_rule_needs_two_consecutive_two_of_three_chunks_from_chunk_8(self):
+        rows = [{"two3": False} for _ in range(20)]
+        rows[7]["two3"] = rows[8]["two3"] = True           # i = 7 is before MIN_CHUNK
+        self.assertIsNone(T.pair_trigger(rows))
+        rows[8]["two3"] = False
+        rows[9]["two3"] = rows[10]["two3"] = True           # fires at i+1 = 10
+        self.assertEqual(T.pair_trigger(rows), 10)
+
+    def test_q_linear_matches_numpy(self):
+        v = [0.3, 1.2, 4.0, 2.5, 0.0, 9.1]
+        for q in (0.0, 0.25, 0.75, 1.0):
+            self.assertAlmostEqual(T.q_linear(v, q), float(np.quantile(v, q)), places=12)
+
+    def test_burst_grouping_by_gap(self):
+        ev = [(0.0, "ab"), (0.001, "c"), (0.002, "d"), (0.5, "efg")]
+        self.assertEqual(T.burst_list(ev), [(0, 3), (4, 1)])
+
+
+class StepTriggerLive(unittest.TestCase):
+    @unittest.skipUnless(nomic_up(), "nomic server 127.0.0.1:8791 is not up")
+    def test_live_nomic_signal_equals_recorded_and_pair(self):
+        th = T.load_thresholds()
+        ev = stream("d103")
+        r = T.signals(ev, emb=T.embed)
+        np.testing.assert_allclose(np.array(r["N"], float), np.array(arr(REC["per_stream"]["d103"]["N"]), float),
+                                   equal_nan=True, atol=1e-3)
+        self.assertEqual(T.pair_trigger(T.chunk_rows(r, th)), REC["per_stream"]["d103"]["pair_trigger"])
+
+    @unittest.skipUnless(nomic_up(), "nomic server 127.0.0.1:8791 is not up")
+    def test_live_trigger_replay_fires_at_recorded_chunk(self):
+        th = T.load_thresholds()
+        for n in ("d103", "d083"):
+            tr = T.Trigger(th, emb=T.embed)
+            fired = None
+            for t, s in stream(n):
+                if tr.add(t, s):
+                    fired = tr.fired
+                    break
+            if fired is None and tr.final():
+                fired = tr.fired
+            self.assertEqual(fired, REC["per_stream"][n]["pair_trigger"], n)
+
+
+def encode_trace(layers_rows: dict, prefill_rows: int = 0) -> bytes:
+    """A DS4_TRACE request: one prefill chunk (layer 0) then decode records (layer, T, ids...)."""
+    out = bytearray()
+    if prefill_rows:
+        out += bytes([0x80]) + struct.pack("<H", prefill_rows) + np.zeros(prefill_rows * 5, "<i2").tobytes()
+    n = len(next(iter(layers_rows.values())))
+    for t in range(n):
+        for l, rows in layers_rows.items():
+            out += bytes([l, 1]) + np.asarray(rows[t], "<i2").tobytes()
+    return bytes(out)
+
+
+class DonorStepEnd(unittest.TestCase):
+    def test_trace_reader_splits_one_request_with_decode_rows(self):
+        rows = {0: [[1, 2, 3, 4, 5]] * 4, 1: [[6, 7, 8, 9, 10]] * 4}
+        reqs = T.read_trace_bytes(encode_trace(rows, prefill_rows=3))
+        dec = [q for q in reqs if q["decode"]]
+        self.assertEqual(len(dec), 1)
+        self.assertEqual(dec[0]["prefill_rows"], 3)
+        self.assertEqual(len(dec[0]["decode"][0]), 4)
+
+    def test_rule_flags_a_drop_after_a_steady_run(self):
+        curve = [None, 0.95, 0.96, 0.95, 0.94, 0.80]
+        table = T.rule_table(curve, eligible={1, 2, 3, 4, 5})
+        flagged = [x["window"] for x in table if x["flag"]]
+        self.assertEqual(flagged, [5])                      # steady = median(0.95, 0.94, 0.96) -> limit 0.83 > 0.80
+
+    def test_rule_needs_steady_above_threshold(self):
+        curve = [None, 0.5, 0.5, 0.5, 0.5, 0.1]
+        self.assertEqual([x["flag"] for x in T.rule_table(curve, eligible={5})], [False, False, False, False, False])
+
+    def test_donor_step_end_cuts_at_the_flagged_window(self):
+        W = 4
+        steady = [[1, 2, 3, 4, 5]] * (W * 4)
+        drift = [[11, 12, 13, 14, 15]] * W                 # a new expert set: the window cosine drops
+        rows = {0: steady + drift, 1: steady + drift}
+        trace = encode_trace(rows, prefill_rows=2)
+        texts = ["x"] * (W * 5)
+        r = T.donor_step_end(texts, trace, cap=W * 5, win=W)
+        self.assertEqual(r["decode_tokens"], W * 5)
+        self.assertEqual(r["fired"]["window"], 4)            # the drift starts at window 4 (tokens 16..19)
+        self.assertEqual(r["why"], "drop")
+        self.assertEqual(r["cut_tok"], W * 4)
+        self.assertEqual(r["cut_char"], W * 4)               # one char per synthetic text
+
+    def test_donor_step_end_refuses_a_trace_that_does_not_match(self):
+        trace = encode_trace({0: [[1, 2, 3, 4, 5]] * 3}, prefill_rows=1)
+        with self.assertRaises(ValueError):
+            T.donor_step_end(["a"] * 40, trace, cap=40, win=4)
+
+
+if __name__ == "__main__":
+    unittest.main()
