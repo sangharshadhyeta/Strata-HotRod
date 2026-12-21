@@ -312,5 +312,11 @@
   "donor.cancel": "Annuler",
   "donor.loaded": "DeepSeek chargé",
   "donor.unloaded": "DeepSeek déchargé",
-  "donor.failed": "Le donneur n'a pas pu être {op}"
+  "donor.failed": "Le donneur n'a pas pu être {op}",
+  "about.dsSettings": "Réglages du modèle",
+  "about.dsSettingsNote": "Les réglages propres au donneur, enregistrés dans la configuration d'exécution. Le donneur lit sa configuration et ses arguments de démarrage au lancement ; l'échantillonnage et le plafond de pas s'appliquent au prochain passage. Un champ vide est la valeur par défaut du donneur.",
+  "about.dsSave": "Enregistrer",
+  "about.dsLauncherOn": "configuré",
+  "about.dsLauncherOff": "non configuré : le donneur ne peut pas démarrer depuis cette page",
+  "about.dsStartsNow": "au prochain passage : stockage de {store} Go, plafond de {cap} Mio, calculés maintenant à partir de la mémoire libre de ce PC"
 }

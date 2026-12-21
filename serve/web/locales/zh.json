@@ -307,5 +307,11 @@
   "donor.cancel": "取消",
   "donor.loaded": "DeepSeek 已加载",
   "donor.unloaded": "DeepSeek 已卸载",
-  "donor.failed": "无法{op}供体"
+  "donor.failed": "无法{op}供体",
+  "about.dsSettings": "模型设置",
+  "about.dsSettingsNote": "供体自身的设置，保存在运行配置中。供体在启动时读取其配置和启动参数；步骤的采样和上限从下次交接起生效。留空即供体的默认值。",
+  "about.dsSave": "保存",
+  "about.dsLauncherOn": "已配置",
+  "about.dsLauncherOff": "未配置：此页面无法启动供体",
+  "about.dsStartsNow": "下次交接时：存储 {store} GB，上限 {cap} MiB（按本机当前空闲内存计算）"
 }

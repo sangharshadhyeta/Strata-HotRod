@@ -312,5 +312,11 @@
   "donor.cancel": "Cancelar",
   "donor.loaded": "DeepSeek carregado",
   "donor.unloaded": "DeepSeek descarregado",
-  "donor.failed": "O doador não pôde {op}"
+  "donor.failed": "O doador não pôde {op}",
+  "about.dsSettings": "Configurações do modelo",
+  "about.dsSettingsNote": "As configurações próprias do doador, guardadas na configuração de execução. O doador lê a sua configuração e os argumentos ao iniciar; a amostragem e o limite do passo valem na próxima passagem. Um campo vazio é o padrão do doador.",
+  "about.dsSave": "Guardar",
+  "about.dsLauncherOn": "configurado",
+  "about.dsLauncherOff": "não configurado: o doador não pode iniciar a partir desta página",
+  "about.dsStartsNow": "na próxima passagem: armazenamento de {store} GB, limite de {cap} MiB, calculados agora com a memória livre deste PC"
 }

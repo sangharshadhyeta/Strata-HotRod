@@ -312,5 +312,11 @@
   "donor.cancel": "Cancelar",
   "donor.loaded": "DeepSeek cargado",
   "donor.unloaded": "DeepSeek descargado",
-  "donor.failed": "El donante no pudo {op}"
+  "donor.failed": "El donante no pudo {op}",
+  "about.dsSettings": "Ajustes del modelo",
+  "about.dsSettingsNote": "Los ajustes propios del donante, guardados en la configuración de ejecución. El donante lee su configuración y sus argumentos al arrancar; el muestreo y el tope del paso se aplican en el próximo traspaso. Un campo vacío es el valor por defecto del donante.",
+  "about.dsSave": "Guardar",
+  "about.dsLauncherOn": "configurado",
+  "about.dsLauncherOff": "no configurado: el donante no puede arrancar desde esta página",
+  "about.dsStartsNow": "en el próximo traspaso: almacenamiento de {store} GB, tope de {cap} MiB, calculado ahora con la memoria libre de este PC"
 }

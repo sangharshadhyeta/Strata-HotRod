@@ -1160,24 +1160,44 @@ async function loadConfig() {
   renderSwitches(c.file || "", c.switches || []);   // both models' switches: each lands in its own section
   setReloadNeeded(c.reload_needed);
   $("cfg-file").textContent = c.file || "";
-  $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
-    const id = `cfg-${i}`, v = k.value;
-    let input;
-    if (k.kind === "bool" || k.kind === "enum") {
-      const opts = k.kind === "bool" ? [["true", "on"], ["false", "off"]] : k.choices.map((x) => [x, x]);
-      const cur = v == null ? "" : String(v);
-      input = `<select class="st-input" id="${id}"><option value=""${cur === "" ? " selected" : ""}>default</option>` +
-        opts.map(([val, text]) => `<option value="${esc(val)}"${cur === val ? " selected" : ""}>${esc(text)}</option>`).join("") + `</select>`;
-    } else {
-      const text = v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v);
-      input = `<input class="st-input" id="${id}" ${k.kind === "number" ? 'type="number" step="any" min="0"' : 'type="text"'} ` +
-        `value="${esc(text)}" placeholder="default" autocomplete="off">`;
-    }
-    const full = k.restart === "full" ? ' <em class="cfg-full">needs a full restart</em>' : "";
-    return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}${full}<code>${esc(k.key)}</code></label>${input}`;
-  }).join("");
+  $("cfg-form").innerHTML = cfgKeys.map((k, i) => cfgField(k, `cfg-${i}`)).join("");
   $("cfg-card").hidden = false;
 }
+
+// the DeepSeek section's Model settings (POST /donor/settings): the donor's own keys, its start arguments and the step's knobs
+let dsSettingRows = [];
+function renderDonorSettings(rows) {
+  const card = $("ds-cfg-card");
+  if (!rows || !rows.length) { card.hidden = true; return; }
+  card.hidden = false;
+  // a row whose value is the same as drawn is not sent again: only what the user changed goes to the server
+  if (JSON.stringify(rows.map((r) => r.key)) !== JSON.stringify(dsSettingRows.map((r) => r.key))) {
+    dsSettingRows = rows;
+    $("ds-cfg-form").innerHTML = rows.map((k, i) => cfgField(k, `dscfg-${i}`)).join("");
+  }
+}
+$("ds-cfg-save").addEventListener("click", async () => {
+  const set = {};
+  dsSettingRows.forEach((k, i) => {
+    const el = $(`dscfg-${i}`);
+    if (!el) return;
+    const v = configValue(k, el);
+    const old = Array.isArray(k.value) ? k.value.join(", ") : k.value;
+    if (JSON.stringify(v) !== JSON.stringify(old ?? null)) set[k.key] = v;
+  });
+  if (!Object.keys(set).length) { $("ds-cfg-msg").textContent = "Nothing changed."; return; }
+  try {
+    const r = await fetch("donor/settings", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
+    const b = await r.json();
+    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    $("ds-cfg-msg").textContent = b.changed.length ? `Saved (${b.changed.join(", ")}). It applies at the donor's next start.` : "Nothing changed.";
+    dsSettingRows = [];                          // redraw from the saved values on the next poll
+    if (lastMetrics) render(lastMetrics);
+  } catch (e) {
+    $("ds-cfg-msg").textContent = "";
+    toast("error", "Not saved", String(e.message || e), 6000);
+  }
+});
 
 // ------------------------------------------------------------------ The donor's section (the About page, DeepSeek)
 // The donor's own model and engine, its profile and settings (read-only: /metrics engine.donor, engine.donor.profile), and its own
@@ -1231,6 +1251,7 @@ function renderDonorAbout(eng) {
   if (!d) return;
   lastDonor = d;
   drawDonorButton(d);
+  renderDonorSettings(d.settings || []);
   const p = d.profile || {};
   const id = d.reported_model || d.model || "";
   $("about-ds-name").textContent = "DeepSeek";        // the section's name (the model's name is in its facts)
@@ -1259,8 +1280,11 @@ function renderDonorAbout(eng) {
   const env = Object.entries(p.env || {}).filter(([k]) => k !== "STRATA_ROUTE_WMAX").map(([k, v]) => [k, String(v).includes("/") ? base(v) : v]);
   const sm = p.sampling || {};
   facts($("facts-ds-profile"), [
-    ["Profile", p.name ? `${p.name}${p.launch ? "" : " (no launcher configured)"}` : null],
-    ["Starts", tr("about.dsStartsAt", "at the next hand-off, with the store and cap computed from this PC's free memory")],
+    ["Profile", p.name ? p.name : null],
+    ["Launcher", p.launch ? tr("about.dsLauncherOn", "configured") : tr("about.dsLauncherOff", "not configured: the donor cannot start from this page")],
+    ["Starts", p.launch ? (p.store_gb != null
+      ? tr("about.dsStartsNow", "at the next hand-off: {store} GB store, {cap} MiB cap, computed from this PC's free memory now", {store: fmt(p.store_gb), cap: fmt(p.cap_mib)})
+      : tr("about.dsStartsAt", "at the next hand-off, with the store and cap computed from this PC's free memory")) : null],
     ["Arguments", (p.args || []).map((x) => (String(x).includes("/") ? base(x) : x)).join(" ") || null],
     ["Sampling", sm.temperature != null ? `temperature ${sm.temperature}, top_p ${sm.top_p}, min_p ${sm.min_p}` : null],
     ["Step", p.cap != null ? `${fmt(p.cap)} tokens, window ${p.win}` : null],
@@ -1530,7 +1554,9 @@ function renderSwitches(file, unordered) {
   const host = all.filter((x) => !isDonorSwitch(x)), donorAll = all.filter(isDonorSwitch);
   // the DeepSeek list: its hand-off controls (donor mode, sampling, step cap and window, donor read) in their own small group, then its
   // own engine switches (the donor_<topic> groups, the same five topics and colours as the host's)
-  const handoff = donorAll.filter((x) => x.group === "donor"), donor = donorAll.filter((x) => x.group !== "donor");
+  // the step's sampling and cap / window are the DeepSeek section's Model settings knobs (one place), not tiles
+  const knobOnly = (x) => String(x.key).startsWith("sequential.donor_sampling.") || String(x.key).startsWith("sequential.step.");
+  const handoff = donorAll.filter((x) => x.group === "donor" && !knobOnly(x)), donor = donorAll.filter((x) => x.group !== "donor");
   engSwitches = [...host, ...handoff, ...donor];   // one index space: the host's tiles first, then the DeepSeek's (data-s is global)
   engHostN = host.length;
   $("eng-file").textContent = file;
@@ -1713,6 +1739,23 @@ $("eng-reload").addEventListener("click", async () => {
   }
 });
 
+// one Model settings row (Qwen's run config and the DeepSeek section's settings): the same label, help and input for both
+function cfgField(k, id) {
+  const v = k.value;
+  let input;
+  if (k.kind === "bool" || k.kind === "enum") {
+    const opts = k.kind === "bool" ? [["true", "on"], ["false", "off"]] : k.choices.map((x) => [x, x]);
+    const cur = v == null ? "" : String(v);
+    input = `<select class="st-input" id="${id}"><option value=""${cur === "" ? " selected" : ""}>default</option>` +
+      opts.map(([val, text]) => `<option value="${esc(val)}"${cur === val ? " selected" : ""}>${esc(text)}</option>`).join("") + `</select>`;
+  } else {
+    const text = v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v);
+    input = `<input class="st-input" id="${id}" ${k.kind === "number" ? 'type="number" step="any" min="0"' : 'type="text"'} ` +
+      `value="${esc(text)}" placeholder="default" autocomplete="off">`;
+  }
+  const full = k.restart === "full" ? ' <em class="cfg-full">needs a full restart</em>' : "";
+  return `<label for="${id}" title="${esc(k.help)}">${esc(k.help)}${full}<code>${esc(k.key)}</code></label>${input}`;
+}
 function configValue(k, el) {
   const s = el.value.trim();
   if (s === "") return null;

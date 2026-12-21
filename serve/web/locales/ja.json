@@ -307,5 +307,11 @@
   "donor.cancel": "キャンセル",
   "donor.loaded": "DeepSeek を読み込みました",
   "donor.unloaded": "DeepSeek を取り出しました",
-  "donor.failed": "ドナーを{op}できませんでした"
+  "donor.failed": "ドナーを{op}できませんでした",
+  "about.dsSettings": "モデル設定",
+  "about.dsSettingsNote": "ドナー自身の設定。実行設定に保存されます。ドナーは起動時に自分の設定と起動引数を読みます。ステップのサンプリングと上限は次の受け渡しから適用されます。空欄はドナーの既定値です。",
+  "about.dsSave": "保存",
+  "about.dsLauncherOn": "設定済み",
+  "about.dsLauncherOff": "未設定：このページからドナーを起動できません",
+  "about.dsStartsNow": "次の受け渡し時：ストア {store} GB、上限 {cap} MiB（このPCの空きメモリから今計算）"
 }

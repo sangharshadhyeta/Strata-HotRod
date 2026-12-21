@@ -307,5 +307,11 @@
   "donor.cancel": "취소",
   "donor.loaded": "DeepSeek을 불러왔습니다",
   "donor.unloaded": "DeepSeek을 내렸습니다",
-  "donor.failed": "도너가 {op}하지 못했습니다"
+  "donor.failed": "도너가 {op}하지 못했습니다",
+  "about.dsSettings": "모델 설정",
+  "about.dsSettingsNote": "도너 자체 설정으로, 실행 설정에 저장됩니다. 도너는 시작할 때 자신의 설정과 시작 인자를 읽습니다. 단계의 샘플링과 상한은 다음 인계부터 적용됩니다. 빈 칸은 도너의 기본값입니다.",
+  "about.dsSave": "저장",
+  "about.dsLauncherOn": "설정됨",
+  "about.dsLauncherOff": "설정되지 않음: 이 페이지에서는 도너를 시작할 수 없습니다",
+  "about.dsStartsNow": "다음 인계 시: 스토어 {store} GB, 상한 {cap} MiB (이 PC의 현재 빈 메모리로 계산)"
 }

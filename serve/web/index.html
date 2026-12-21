@@ -357,6 +357,13 @@
             <p class="muted small" data-i18n="about.dsProfileNote">Read-only: the donor's profile from the host's run config (config "sequential"). It applies at the next hand-off.</p>
             <dl class="facts" id="facts-ds-profile"></dl>
           </div>
+      <div class="st-card cfg-card" id="ds-cfg-card" hidden>
+        <div class="req-head"><span class="card-title" data-i18n="about.dsSettings">Model settings</span><span class="muted small" id="ds-cfg-file"></span></div>
+        <p class="muted small" data-i18n="about.dsSettingsNote">The donor's own settings, saved in the run config. The donor reads its config and its start arguments when it starts; the step's sampling and cap apply at the next hand-off. An empty field is the donor's default.</p>
+        <form class="cfg-form" id="ds-cfg-form"></form>
+        <div class="cfg-actions"><button class="st-btn st-btn--primary" id="ds-cfg-save" type="button" data-i18n="about.dsSave">Save</button>
+          <span class="muted small" id="ds-cfg-msg" role="status"></span></div>
+      </div>
       <div class="st-card eng-card" id="ds-eng-card" hidden>
         <div class="req-head"><span class="card-title" data-i18n="about.dsSwitches">Engine switches</span><span class="muted small" id="ds-eng-file"></span></div>
         <p class="muted small" data-i18n="about.dsSwitchesNote">The donor's own switches, saved in the run config. The donor reads them when it starts, so each one applies at the next hand-off.</p>

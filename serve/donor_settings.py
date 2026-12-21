@@ -112,16 +112,45 @@ def view(cfg: dict) -> list[dict]:
     saved = seq.get(STORE) if isinstance(seq.get(STORE), dict) else {}
     rows = []
     for name, kind, _p, opts in DONOR_CONFIG:
-        rows.append({"key": name, "kind": kind, "value": saved.get(name), "where": "config", **_choices(opts)})
+        rows.append({"key": name, "kind": PAGE_KIND.get(kind, kind), "value": saved.get(name), "where": "config", "help": HELP[name], **_choices(opts)})
     for name, kind, flag, opts in DONOR_ARGS:
-        rows.append({"key": name, "kind": "bool" if kind == "flag" else "number", "value": saved.get(name), "where": "args",
+        rows.append({"key": name, "kind": PAGE_KIND.get(kind, kind), "value": saved.get(name), "where": "args", "help": HELP[name],
                      "flag": flag, **_choices(opts)})
     for name, kind, path, opts in HOST:
         cur = seq
         for part in path:
             cur = cur.get(part) if isinstance(cur, dict) else None
-        rows.append({"key": name, "kind": kind, "value": cur, "where": "host", **_choices(opts)})
+        rows.append({"key": name, "kind": PAGE_KIND.get(kind, kind), "value": cur, "where": "host", "help": HELP[name], **_choices(opts)})
     return rows
+
+
+# the help line of each row (DeepSeek's own table's wording where it has one; the step's own rows say what they do)
+HELP = {
+    "sampling.temperature": "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)",
+    "sampling.top_p": "Default top_p for requests that send none",
+    "sampling.top_k": "Default top_k for requests that send none (1-64)",
+    "sampling.min_p": "Default min_p for requests that send none",
+    "reasoning_budget_tokens": "Cap the thinking of every request at this many tokens (0 or empty: no cap)",
+    "fit_max_tokens": "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp",
+    "anthropic_thinking": "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)",
+    "effort_position": "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)",
+    "aliases": "Other model names the donor lists and answers to (comma-separated)",
+    "idle_unload_s": "Unload the donor after this many seconds without requests (0 or empty: never)",
+    "mtp": "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); empty or on: as installed",
+    "lazy_load": "Start without loading the model; the first request loads it (text only)",
+    "engine_silence_s": "End a request when the engine says nothing for this long (default 300 s, 0 = wait)",
+    "api_monitor": "Keep the last 100 requests' prompts and answers in memory for /api-monitor",
+    "open_browser": "Open the chat page in the browser when the model is ready",
+    "vram_reserve_mib": "VRAM in MiB the donor leaves free for other programs (the donor's default 700)",
+    "max_context": "The donor's context window in tokens (its start argument --max-context)",
+    "no_expert_cache": "Keep every expert on the card: no moves between card and CPU memory (its start argument --no-expert-cache)",
+    "donor_sampling.temperature": "The donor's sampling temperature for a request that sends none (0 = greedy); applies at the next hand-off",
+    "donor_sampling.top_p": "The donor's nucleus sampling top_p for a request that sends none (above 0, at most 1); applies at the next hand-off",
+    "donor_sampling.min_p": "The donor's min_p for a request that sends none (0 to 1); applies at the next hand-off",
+    "step.cap": "Step mode: the donor's answer budget per step, in tokens (the relay's CAP); applies at the next hand-off",
+    "step.win": "Step mode: the donor's step rule window, in tokens (the relay's WIN); applies at the next hand-off",
+}
+PAGE_KIND = {"num": "number", "int": "number", "flag": "bool"}   # the kinds the page's Model settings rows draw (app.js cfgField)
 
 
 def _choices(opts: dict) -> dict:

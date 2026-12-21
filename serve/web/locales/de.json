@@ -312,5 +312,11 @@
   "donor.cancel": "Abbrechen",
   "donor.loaded": "DeepSeek geladen",
   "donor.unloaded": "DeepSeek entladen",
-  "donor.failed": "Der Donor konnte nicht {op} werden"
+  "donor.failed": "Der Donor konnte nicht {op} werden",
+  "about.dsSettings": "Modelleinstellungen",
+  "about.dsSettingsNote": "Die eigenen Einstellungen des Donors, in der Laufzeitkonfiguration gespeichert. Der Donor liest seine Konfiguration und seine Startargumente beim Start; Sampling und Schritt-Obergrenze gelten ab der nächsten Übergabe. Ein leeres Feld ist der Standard des Donors.",
+  "about.dsSave": "Speichern",
+  "about.dsLauncherOn": "eingerichtet",
+  "about.dsLauncherOff": "nicht eingerichtet: der Donor kann von dieser Seite aus nicht starten",
+  "about.dsStartsNow": "bei der nächsten Übergabe: {store} GB Speicher, {cap} MiB Obergrenze, jetzt aus dem freien Speicher dieses PCs berechnet"
 }

@@ -312,5 +312,11 @@
   "donor.cancel": "Cancel",
   "donor.loaded": "DeepSeek loaded",
   "donor.unloaded": "DeepSeek unloaded",
-  "donor.failed": "The donor did not {op}"
+  "donor.failed": "The donor did not {op}",
+  "about.dsSettings": "Model settings",
+  "about.dsSettingsNote": "The donor's own settings, saved in the run config. The donor reads its config and its start arguments when it starts; the step's sampling and cap apply at the next hand-off. An empty field is the donor's default.",
+  "about.dsSave": "Save",
+  "about.dsLauncherOn": "configured",
+  "about.dsLauncherOff": "not configured: the donor cannot start from this page",
+  "about.dsStartsNow": "at the next hand-off: {store} GB store, {cap} MiB cap, computed from this PC's free memory now"
 }
