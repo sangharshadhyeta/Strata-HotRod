@@ -102,13 +102,13 @@ DONOR_KEYS = ["donor.load", "donor.unload", "donor.loading", "donor.unloading", 
 
 
 class DonorLoadPage(unittest.TestCase):
-    def test_the_button_and_confirm_line_exist_and_every_locale_has_their_strings(self):
+    def test_the_reload_key_exists_and_every_locale_has_the_donor_strings(self):
         import json
         from pathlib import Path
         web = Path(__file__).resolve().parent / "web"
         html = (web / "index.html").read_text(encoding="utf-8")
-        for el in ("ds-load-btn", "ds-load-confirm", "ds-load-go", "ds-load-cancel"):
-            self.assertIn(f'id="{el}"', html)
+        self.assertIn('id="ds-reload"', html)                              # the About page's Reload key (the Load button is gone)
+        self.assertNotIn('id="ds-load-btn"', html)
         for f in sorted((web / "locales").glob("*.json")):
             d = json.loads(f.read_text(encoding="utf-8"))
             for k in DONOR_KEYS:

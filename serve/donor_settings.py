@@ -162,7 +162,7 @@ HELP = {
     "step.later_cap_factor": "Step mode: from the 2nd hand-off on the donor's part is this many times the step cap (default 2): a loop that came back gets the donor more room before the hand-back; applies at the next hand-off",
     "step.donor_completes_from": "Step mode: from this hand-off on (default 3) the donor completes the reply to its own end and there is no hand-back; 0 = never; applies at the next hand-off",
     "step.fast_level": "Step mode: the fast repeat path fires when the share of a chunk's 6-word runs seen earlier is above this (default 0.9, near-exact copies; the reference streams never went above 0.23)",
-    "step.fast_chunks": "Step mode: ... in this many complete chunks in a row (default 3)",
+    "step.fast_chunks": "Step mode: the fast repeat path fires after this many complete chunks in a row above step.fast_level (default 3)",
     "step.cut_level": "Step mode: once the trigger fired, the repetition is cut back over every chunk whose share is above this (default 0.5)",
     "step.answer_after_handoff": "Step mode: after the donor's part the host does not think on: its thinking is closed (the server's own thinking budget) and it writes the answer (default on, so a loop in the thinking cannot start again); off = it continues the thinking",
     "step.compact_on_second_loop": "Step mode: when that ends a reply for a client with tools, ask it to compact its conversation (default off: compacting did not stop a loop that both models were in)",

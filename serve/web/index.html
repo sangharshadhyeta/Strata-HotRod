@@ -339,13 +339,7 @@
       </div>
       <div class="about-model about-model--ds" id="about-ds" hidden>
         <div class="about-band"><span class="about-band__name" id="about-ds-name">DeepSeek</span>
-          <span class="about-band__note" data-i18n="about.dsBand">the donor: its own engine, settings and switches. It starts for its turn and stops after it</span>
-          <button class="st-btn st-btn--secondary donor-load" id="ds-load-btn" type="button" disabled>…</button></div>
-        <div class="donor-load-confirm" id="ds-load-confirm" hidden>
-          <p class="muted small" data-i18n="donor.loadConfirm">Loading DeepSeek unloads Qwen first (both do not fit in memory).</p>
-          <button class="st-btn" id="ds-load-go" type="button" data-i18n="donor.loadGo">Load DeepSeek</button>
-          <button class="st-btn st-btn--secondary" id="ds-load-cancel" type="button" data-i18n="donor.cancel">Cancel</button>
-        </div>
+          <span class="about-band__note" data-i18n="about.dsBand">the donor: its own engine, settings and switches. It starts for its turn and stops after it</span></div>
         <div class="about-cards">
           <div class="st-card">
             <span class="card-title" data-i18n="about.dsEngine">Model and engine</span>
@@ -368,6 +362,9 @@
         <div class="req-head"><span class="card-title" data-i18n="about.dsSwitches">Engine switches</span><span class="muted small" id="ds-eng-file"></span></div>
         <p class="muted small" data-i18n="about.dsSwitchesNote">The donor's own switches, saved in the run config. The donor reads them when it starts, so each one applies at the next hand-off.</p>
         <div class="eng-form" id="ds-eng-list"></div>
+        <div hidden><button class="eng-key eng-key--one eng-key--reload eng-sidekey" id="ds-reload" type="button" aria-pressed="false" aria-disabled="true"
+          aria-label="Reload DeepSeek with the saved settings"><span class="eng-key__face"><span class="eng-key__word">Reload</span></span></button></div>
+        <span class="muted small" id="ds-reload-msg" role="status"></span>
       </div>
         </div>
       </div>

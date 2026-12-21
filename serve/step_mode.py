@@ -194,12 +194,22 @@ def absolute_or(v, default):
 class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
+    def _thresholds(self, cfg: StepConfig) -> dict:
+        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_CUT": cfg.cut_level}
+
+    def reconfigure(self, seq_cfg: dict) -> None:
+        """The saved step and sampling settings, taken up by the running server (POST /donor/settings): checked as at start, used
+        from the next read of each."""
+        cfg = StepConfig(seq_cfg)
+        self.cfg, self.th = cfg, self._thresholds(cfg)
+
     def __init__(self, cfg: StepConfig, host, th: dict):
         self.cfg, self.host = cfg, host
         # the fast repeat path's own level and run length for this server: a much higher share than the reference streams' highest value and
         # more than two chunks in a row (22 Dec: the user's choice after a hand-off fired on structured text; Pi's own long replies: real loops
         # sit at 0.5-0.85 for several chunks, isolated spikes of 0.25-0.5 were ordinary text)
-        self.th = {**th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_CUT": cfg.cut_level}
+        self._base_th = th
+        self.th = self._thresholds(cfg)
         self.cond = threading.Condition()
         self.writing = False
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now

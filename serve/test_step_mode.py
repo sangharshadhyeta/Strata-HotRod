@@ -507,6 +507,16 @@ class StepModeEvict(unittest.TestCase):
         self.assertEqual(sm.th["S_REPEAT"], 0.9)
         self.assertEqual(sm.th["S_REPEAT_CHUNKS"], 3)
 
+    def test_saved_step_settings_are_taken_up_without_a_restart(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        seq = {"model": "D", "donor_url": "http://127.0.0.1:1", "step": {"fast_level": 0.7, "fast_chunks": 2, "cut_level": 0.4}}
+        sm.reconfigure(seq)
+        self.assertEqual((sm.th["S_REPEAT"], sm.th["S_REPEAT_CHUNKS"], sm.th["S_CUT"]), (0.7, 2, 0.4))
+        with self.assertRaises(ValueError):
+            sm.reconfigure({**seq, "step": {"fast_level": 2}})
+        self.assertEqual(sm.th["S_REPEAT"], 0.7)                            # a refused value changes nothing
+
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         self.assertEqual(self.make(host, launch).cfg.max_handoffs, 5)

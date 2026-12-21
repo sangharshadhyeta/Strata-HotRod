@@ -1198,7 +1198,10 @@ $("ds-cfg-save").addEventListener("click", async () => {
     const r = await fetch("donor/settings", {method: "POST", headers: headers(true), body: JSON.stringify({set})});
     const b = await r.json();
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    $("ds-cfg-msg").textContent = b.changed.length ? `Saved (${b.changed.join(", ")}). It applies at the donor's next start.` : "Nothing changed.";
+    const later = b.changed.filter((n) => !n.startsWith("step.") && !n.startsWith("donor_sampling."));
+    if (later.length) markDonorStale();
+    $("ds-cfg-msg").textContent = !b.changed.length ? "Nothing changed." : `Saved (${b.changed.join(", ")}). ` +
+      (later.length ? "It applies at the donor's next start." : "It applies now.");
     dsSettingRows = [];                          // redraw from the saved values on the next poll
     if (lastMetrics) render(lastMetrics);
   } catch (e) {
@@ -1217,48 +1220,53 @@ const isDonorSwitch = (s) => String(s.group || "").startsWith("donor") || String
 const DONOR_TILE_TOPIC = {donor: "serving", donor_speed: "speed", donor_memory: "memory", donor_learning: "learning", donor_quality: "quality", donor_serving: "serving"};
 const tileTopic = (s) => DONOR_TILE_TOPIC[s.group] || ENG_TOPICS[engTopic(s)] || "other";
 const engRoots = () => [$("eng-list"), $("ds-eng-list")];
-// the donor's Load / Unload (POST /donor/load, /donor/unload): the same states as Qwen's header button; a Load asks first
-// (Qwen unloads: both do not fit in memory).  dsOp is the request in flight; lastDonor the state the page last drew.
-let dsOp = null, lastDonor = null;
-function setDonorButton(text, title, disabled) {
-  const b = $("ds-load-btn");
-  b.textContent = text; b.title = title; b.disabled = disabled;
+// the donor's Reload key, beside its readout like the host's: a loaded DeepSeek stops and starts again with the saved settings
+// (POST /donor/unload, /donor/load).  It is lit only when something was saved while it was loaded; an unloaded donor reads the
+// saved settings at its next start anyway.
+let lastDonor = null, dsStale = false, dsReloading = false;
+function markDonorStale() { if (lastDonor && lastDonor.up === true) dsStale = true; syncDonorReload(); }
+function syncDonorReload() {
+  const btn = $("ds-reload");
+  if (!btn) return;
+  const up = !!lastDonor && lastDonor.up === true;
+  if (!up && !dsReloading) dsStale = false;
+  const state = dsReloading ? "working" : dsStale ? "needed" : "idle";
+  btn.dataset.state = state;
+  btn.setAttribute("aria-disabled", state === "needed" ? "false" : "true");
+  btn.title = state === "working" ? "Restarting DeepSeek" : state === "needed" ? "Restart DeepSeek with the saved settings"
+    : up ? "Nothing to reload" : "DeepSeek is not loaded: it reads the saved settings when it starts";
 }
-function drawDonorButton(d) {
-  if (!d) return;
-  if (dsOp === "load") return setDonorButton(tr("donor.loading", "Loading…"), tr("donor.loadingTitle", "DeepSeek is loading"), true);
-  if (dsOp === "unload") return setDonorButton(tr("donor.unloading", "Unloading…"), tr("donor.unloadingTitle", "DeepSeek is unloading"), true);
-  if (d.up === true) return setDonorButton(tr("donor.unload", "Unload"), tr("donor.readyTitle", "DeepSeek is loaded and ready. Unload it to give the card back to Qwen."), false);
-  return setDonorButton(tr("donor.load", "Load"), tr("donor.loadTitle", "Load DeepSeek. Qwen unloads first."), false);
-}
-function showDonorConfirm(on) { $("ds-load-confirm").hidden = !on; }
-async function donorRequest(op) {
-  dsOp = op; drawDonorButton(lastDonor); showDonorConfirm(false);
+$("ds-reload").addEventListener("click", async () => {
+  const btn = $("ds-reload"), msg = $("ds-reload-msg");
+  if (dsReloading) return;
+  if (btn.getAttribute("aria-disabled") === "true") { msg.textContent = btn.title + "."; return; }
+  dsReloading = true;
+  btn.setAttribute("aria-pressed", "true");
+  syncDonorReload();
+  msg.textContent = "Restarting DeepSeek with the saved settings (some minutes) ...";
   try {
-    const r = await fetch(op === "load" ? "donor/load" : "donor/unload", {method: "POST", headers: headers(true), body: "{}"});
-    let body = {};
-    try { body = await r.json(); } catch (e) { /* the connection dropped */ }
-    if (r.ok) toast("success", op === "load" ? tr("donor.loaded", "DeepSeek loaded") : tr("donor.unloaded", "DeepSeek unloaded"), "");
-    else toast("error", tr("donor.failed", "The donor did not {op}", {op}), (body.error && body.error.message) || `HTTP ${r.status}`);
+    for (const path of ["donor/unload", "donor/load"]) {
+      const r = await fetch(path, {method: "POST", headers: headers(true), body: "{}"});
+      const b = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    }
+    dsStale = false;
+    msg.textContent = "DeepSeek restarted with the saved settings.";
   } catch (e) {
-    toast("error", tr("donor.failed", "The donor did not {op}", {op}), String(e.message || e));
+    msg.textContent = "";
+    toast("error", "Not reloaded", String(e.message || e), 8000);
   } finally {
-    dsOp = null;
-    drawDonorButton(lastDonor);
+    dsReloading = false;
+    btn.setAttribute("aria-pressed", "false");
+    syncDonorReload();
   }
-}
-$("ds-load-btn").onclick = () => {
-  if (dsOp || !lastDonor) return;
-  if (lastDonor.up === true) donorRequest("unload"); else showDonorConfirm(true);
-};
-$("ds-load-go").onclick = () => donorRequest("load");
-$("ds-load-cancel").onclick = () => showDonorConfirm(false);
+});
 function renderDonorAbout(eng) {
   const d = eng && eng.donor;
   $("about-ds").hidden = !d;
   if (!d) return;
   lastDonor = d;
-  drawDonorButton(d);
+  syncDonorReload();
   renderDonorSettings(d.settings || []);
   const p = d.profile || {};
   const id = d.reported_model || d.model || "";
@@ -1587,6 +1595,7 @@ function renderSwitches(file, unordered) {
     const dials = idx.filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
     return {groups, dials};
   };
+  const dsReloadKey = $("ds-reload");   // the DeepSeek's: the same node every redraw, like the host's
   const reloadKey = $("eng-reload"), reloadRow = $("eng-msg").closest(".eng-reload-row");   // kept: the same nodes, listener and state
   const H = build(host, 0), HO = build(handoff, host.length), D = build(donor, host.length + handoff.length);
   const hostPanels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
@@ -1603,6 +1612,7 @@ function renderSwitches(file, unordered) {
   $("ds-eng-list").innerHTML = `<div class="eng-panels"><div class="eng-block eng-block--ds">${dsHead}${handPanel}` +
     `<p class="eng-sub muted small">Engine switches: the DeepSeek engine's own settings</p><div class="eng-panel">${D.groups}</div></div></div>` +
     `<div class="cfg-form eng-dials">${[...HO.dials, ...D.dials].map(([s, si]) => engDial(s, si)).join("")}</div>`;
+  $("eng-side-ds").appendChild(dsReloadKey);
   engPack();
   engSwitches.forEach((s, si) => { if (!(isPushKey(s) || (isFree(s) && !s.off))) mountRotary(si, s); });
   engSwitches.forEach((s, si) => { if (engShown[engPanelOf(si)] === s.key) engShow(si); });
@@ -1640,7 +1650,7 @@ async function chooseSwitch(si, value, label) {
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     const shown = value == null ? "the default" : isFree(s) ? `${value}${s.title ? "" : " s"}` : label;
     engMsg(s.restart === "full" ? `${s.key} is now ${shown}; it takes effect when Strata starts again.`
-         : s.restart === "donor" ? `${s.key} is now ${shown}; the donor reads it when it starts again.`
+         : s.restart === "donor" ? (markDonorStale(), `${s.key} is now ${shown}; the donor reads it when it starts again.`)
                                 : `${s.key} is now ${shown}. Press Reload to use it.`);
     loadConfig();
   } catch (e) {

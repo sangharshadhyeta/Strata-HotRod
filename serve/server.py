@@ -7667,6 +7667,9 @@ def make_handler(svc: Service):
                     cfg = runconfig.load(svc.config_path)
                     new, changed = donor_settings.apply_host(cfg, changes)
                     bak = runconfig.save(svc.config_path, new) if changed else None
+                    # the step's own knobs and sampling are read by the running server: take them up now, not at the next start
+                    if any(n.startswith(("step.", "donor_sampling.")) for n in changed) and hasattr(svc.sequential, "reconfigure"):
+                        svc.sequential.reconfigure(new["sequential"])
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -7675,7 +7678,7 @@ def make_handler(svc: Service):
                 return
             if changed:
                 print(f"[strata] the DeepSeek settings changed {', '.join(changed)} in {Path(svc.config_path).name} "
-                      f"(the earlier file: {bak.name}); used from the donor's next start", flush=True)
+                      f"(the earlier file: {bak.name}); step and sampling apply now, the rest at the donor's next start", flush=True)
             self._json(200, {"settings": donor_settings.view(new), "changed": changed})
 
         def _config_post(self):
