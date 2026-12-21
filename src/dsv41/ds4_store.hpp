@@ -79,6 +79,9 @@ public:
         // (DS4_STORE_GROW) the arena reserved for a larger maximum than the budget: address space only (PROT_NONE / MAP_NORESERVE), a chunk
         // costs RAM when it is committed; 0: the budget is the reservation (the maximum never grows)
         size_t grow_cap_bytes = 0;
+        // (DS4_STORE_ELASTIC) the store exists even when the RAM at start holds none of it: one slot, grown later by RAMSTORE grow
+        // (set_growth / regrow_chunks). The budget is raised to one slot here; the layout of the blobs then reserves the store's slack.
+        bool elastic = false;
     };
 
     bool init(const Cfg& c, const std::vector<LayerGeo>& layers, const std::vector<os::fd_t>& dfds, const std::vector<os::fd_t>& pfds) {
@@ -89,8 +92,10 @@ public:
         size_t blob = 0;
         for (const LayerGeo& g : geo_) blob = std::max<size_t>(blob, g.blob);
         slot_bytes_ = (blob + 2 * kSlack + os::kDirectAlign - 1) & ~(size_t) (os::kDirectAlign - 1);
-        if (blob == 0 || c.budget_bytes < slot_bytes_) return false;
-        nmax_ = c.budget_bytes / slot_bytes_;
+        if (blob == 0) return false;
+        const size_t budget = c.elastic ? std::max<size_t>(c.budget_bytes, slot_bytes_) : c.budget_bytes;
+        if (budget < slot_bytes_) return false;
+        nmax_ = budget / slot_bytes_;
         nstart_ = nmax_;
         cap_slots_ = std::max(nmax_, c.grow_cap_bytes / slot_bytes_);
         // one reserved range for the whole arena (chunks committed as they are needed), 64 KB aligned chunks; the reservation is the cap
@@ -585,17 +590,32 @@ public:
     bool set_growth(uint64_t extra_bytes, size_t* before = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         if (before != nullptr) *before = nmax_ - gone_slots_;
-        if (frozen_) return false;
         const size_t extra = (size_t) (extra_bytes / slot_bytes_);
         const size_t want = std::min(cap_slots_, std::max(nstart_ + extra, nalloc_));
         if (want == nmax_) return false;
         nmax_ = want;
+        // (a frozen store, DS4_RING_PIN: the chunks are registered here on the host thread, as regrow_chunks does; the lane's
+        // take_slot still never grows a frozen store)
+        growing_host_ = true;
         while (nalloc_ < nmax_ && grow(false)) {
         }
+        growing_host_ = false;
         return true;
     }
     size_t regrown() const { return regrown_; }
     size_t shrunk() const { return shrunk_; }
+    bool frozen() const { return frozen_; }
+    /// (RAMSTORE shrink) gives back the idle whole chunks beyond the store's start size (nstart_): the RAM a release frees. Returns the
+    /// chunks given back (fewer when chunks are busy). Host thread only (the decommit and unpin are CUDA calls).
+    size_t shrink_to_start() {
+        size_t want = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t have = nalloc_ - gone_slots_;
+            if (have > nstart_) want = (have - nstart_) / kChunk;
+        }
+        return want ? shrink_chunks(want) : 0;
+    }
     /// An expert VRAM took over: no longer a visible slot
     void unmark(int layer, int e) {
         if (layer < 0 || layer >= (int) where_.size()) return;
@@ -742,7 +762,7 @@ private:
     }
     // (floor_check: the store's own 8 GB floor; set_growth commits without it, its extra is already the RAM beyond the floor and margin)
     bool grow(bool floor_check = true) {
-        if (nalloc_ >= nmax_ || frozen_) return false;
+        if (nalloc_ >= nmax_ || (frozen_ && !growing_host_)) return false;
         const size_t n = std::min(kChunk, nmax_ - nalloc_);
         const size_t bytes = n * slot_bytes_;
         const uint64_t avail = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
@@ -811,7 +831,8 @@ private:
     std::vector<os::fd_t> dfds_, pfds_;
     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, free_hint_ = 0, arena_bytes_ = 0;
     size_t nstart_ = 0, cap_slots_ = 0;   // the maximum at the start; the slots the reservation holds (>= nmax_)
-    bool frozen_ = false;   // no chunk after the construction's (Cfg::force_pregrow)
+    bool frozen_ = false;   // no chunk after the construction's (Cfg::force_pregrow): only set_growth (host thread) may add one
+    bool growing_host_ = false;   // set_growth is adding chunks (mu_ held)
     uint8_t* arena_ = nullptr;
     size_t shrunk_ = 0;
     std::unique_ptr<Slot[]> slots_;

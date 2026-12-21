@@ -278,6 +278,8 @@ public:
     /// chunks to the driver until reserve_mib is free for other programs, or maps them again toward its full size when more is free.
     /// true: `reply` is the VRAM line; false: `reply` is the reason (the server answers "ERR VRAM: <reason>"). Nothing else changes.
     bool resize_arena(int64_t reserve_mib, std::string& reply);
+    // RAMSTORE grow|shrink (serve command): the RAM store takes back / gives back the RAM the host's RAM give-back and release move. Returns the reply line.
+    std::string store_ram(bool grow);
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
