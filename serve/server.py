@@ -4913,7 +4913,7 @@ class Service:
                     dg = dict(self.donor_gen)
                 if dg.get("max_tokens"):
                     state = live["state"] = "generating"
-                    live["generated"], live["max_tokens"], live["tok_s"] = dg["generated"], dg["max_tokens"], round(dg["tok_s"], 1)
+                    live["generated"], live["max_tokens"] = dg["generated"], dg["max_tokens"]   # the bar only: the speed cards stay the host's (the donor has its own pens)
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
