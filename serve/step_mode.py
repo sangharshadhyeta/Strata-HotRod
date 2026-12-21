@@ -257,6 +257,11 @@ class StepMode:
         b.pop("strata_assistant_prefix", None)
         if prefix:
             b["strata_assistant_prefix"] = prefix
+            # The continuation has no token budget of its own: the client's max_tokens was sized for a fresh reply, and with the whole chat
+            # plus the written text as the prompt it can exceed the context (the server then refuses with 400: "prompt 233088 + max tokens
+            # 32000 exceeds the context").  Without one the server gives the continuation the room that is left.
+            b.pop("max_tokens", None)
+            b.pop("max_completion_tokens", None)
             if not (self.cfg.think_on_handoff and inside_think):   # forced off, or the text so far is already the answer
                 b = thinking_off(b)
         return b

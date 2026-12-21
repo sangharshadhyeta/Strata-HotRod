@@ -42,9 +42,14 @@ class ThinkingOffTest(unittest.TestCase):
         self.assertIs(b["chat_template_kwargs"]["enable_thinking"], False)
         self.assertNotIn("max_tokens", b)
 
-    def test_client_max_tokens_is_kept(self):
-        b = Mode()._host_body({"messages": [], "max_tokens": 123}, "p")
+    def test_client_max_tokens_is_kept_for_the_first_part_only(self):
+        b = Mode()._host_body({"messages": [], "max_tokens": 123}, None)
         self.assertEqual(b["max_tokens"], 123)
+
+    def test_the_continuation_carries_no_token_budget(self):
+        b = Mode()._host_body({"messages": [], "max_tokens": 32000, "max_completion_tokens": 32000}, "p")
+        self.assertNotIn("max_tokens", b)
+        self.assertNotIn("max_completion_tokens", b)
 
     def test_the_answer_already_started_means_off_even_when_the_switch_is_on(self):
         m = Mode()
