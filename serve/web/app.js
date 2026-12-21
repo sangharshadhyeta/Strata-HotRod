@@ -133,7 +133,9 @@ function renderEmptyChat() {
     el.append(dot, tx); return el;
   };
   const chips = document.createElement("div"); chips.className = "chat-empty__chips";
-  chips.append(chip(health.model, "idle"), chip(donorName, donorUp ? "idle" : "queued"));
+  // a donor that is down is the normal state between hand-offs (it starts for its turn), so it gets the neutral unloaded dot, not the
+  // gold warning of "queued"; this model's chip follows whether it is loaded
+  chips.append(chip(health.model, health.loaded === false ? "unloaded" : "idle"), chip(donorName, donorUp ? "idle" : "unloaded"));
   const line = document.createElement("div"); line.textContent = tr("chat.emptyBoth", "Both run on this PC. Nothing leaves it.");
   sub.append(chips, line);
 }
