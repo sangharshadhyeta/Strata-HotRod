@@ -282,5 +282,19 @@
   "memory.facts": "Facts in the n-gram index",
   "memory.factsNote": "the engine drafts from the memory's current facts, and can add a bias toward a stored value (Engine switches: Facts bias)",
   "memory.factsMin": "A fact must come up in this many conversations",
-  "memory.factsMinNote": "notes added by hand always count"
+  "memory.factsMinNote": "notes added by hand always count",
+  "about.qwenBand": "the host: this server's model, its own engine, settings and switches",
+  "about.dsBand": "the donor: its own engine, settings and switches. It starts for its turn and stops after it",
+  "about.dsEngine": "Model and engine",
+  "about.dsProfile": "Profile and settings",
+  "about.dsProfileNote": "Read-only: the donor's profile from the host's run config (config \"sequential\"). It applies at the next hand-off.",
+  "about.dsSwitches": "Engine switches",
+  "about.dsSwitchesNote": "The donor's own switches, saved in the run config. The donor reads them when it starts, so each one applies at the next hand-off.",
+  "about.dsDown": "Down: it answers its health again at the next hand-off. Its profile is below.",
+  "about.dsUp": "Up: it answers its health and is reading or writing its part.",
+  "about.dsStartsNext": "starts at the next hand-off",
+  "about.dsStartsAt": "at the next hand-off, with the store and cap computed from this PC's free memory",
+  "about.dsDefault": "default",
+  "about.dsApplies": "applies at the next hand-off",
+  "about.dsNoSwitches": "No donor is configured: its switches appear with its profile."
 }

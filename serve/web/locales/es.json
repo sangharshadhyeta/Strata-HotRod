@@ -267,5 +267,19 @@
   "memory.facts": "Hechos en el índice de n-gramas",
   "memory.factsNote": "el motor redacta borradores desde los hechos actuales de la memoria y puede sesgar hacia un valor guardado (Interruptores del motor: Facts bias)",
   "memory.factsMin": "Un hecho debe aparecer en esta cantidad de conversaciones",
-  "memory.factsMinNote": "las notas añadidas a mano siempre cuentan"
+  "memory.factsMinNote": "las notas añadidas a mano siempre cuentan",
+  "about.qwenBand": "el anfitrión: el modelo de este servidor, su propio motor, ajustes e interruptores",
+  "about.dsBand": "el donante: su propio motor, ajustes e interruptores. Arranca en su turno y se detiene después",
+  "about.dsEngine": "Modelo y motor",
+  "about.dsProfile": "Perfil y ajustes",
+  "about.dsProfileNote": "Solo lectura: el perfil del donante desde la configuración de ejecución del anfitrión (configuración \"sequential\"). Se aplica en el próximo traspaso.",
+  "about.dsSwitches": "Interruptores del motor",
+  "about.dsSwitchesNote": "Los interruptores propios del donante, guardados en la configuración de ejecución. El donante los lee al arrancar, así que cada uno se aplica en el próximo traspaso.",
+  "about.dsDown": "Apagado: volverá a responder su estado en el próximo traspaso. Su perfil está abajo.",
+  "about.dsUp": "Activo: responde a su estado y está leyendo o escribiendo su parte.",
+  "about.dsStartsNext": "arranca en el próximo traspaso",
+  "about.dsStartsAt": "en el próximo traspaso, con el almacén y el límite calculados desde la memoria libre de este PC",
+  "about.dsDefault": "por defecto",
+  "about.dsApplies": "se aplica en el próximo traspaso",
+  "about.dsNoSwitches": "No hay donante configurado: sus interruptores aparecen con su perfil."
 }

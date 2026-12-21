@@ -267,5 +267,19 @@
   "memory.facts": "Fatos no índice de n-gramas",
   "memory.factsNote": "o motor rascunha a partir dos fatos atuais da memória e pode favorecer um valor guardado (Interruptores do motor: Facts bias)",
   "memory.factsMin": "Um fato precisa aparecer neste número de conversas",
-  "memory.factsMinNote": "notas adicionadas à mão sempre contam"
+  "memory.factsMinNote": "notas adicionadas à mão sempre contam",
+  "about.qwenBand": "o anfitrião: o modelo deste servidor, o seu próprio motor, definições e interruptores",
+  "about.dsBand": "o doador: o seu próprio motor, definições e interruptores. Arranca na sua vez e para depois",
+  "about.dsEngine": "Modelo e motor",
+  "about.dsProfile": "Perfil e definições",
+  "about.dsProfileNote": "Só leitura: o perfil do doador a partir da configuração de execução do anfitrião (configuração \"sequential\"). Aplica-se na próxima passagem.",
+  "about.dsSwitches": "Interruptores do motor",
+  "about.dsSwitchesNote": "Os interruptores próprios do doador, guardados na configuração de execução. O doador lê-os ao arrancar, por isso cada um se aplica na próxima passagem.",
+  "about.dsDown": "Parado: volta a responder ao seu estado na próxima passagem. O perfil está abaixo.",
+  "about.dsUp": "Ativo: responde ao seu estado e está a ler ou a escrever a sua parte.",
+  "about.dsStartsNext": "arranca na próxima passagem",
+  "about.dsStartsAt": "na próxima passagem, com o armazenamento e o limite calculados a partir da memória livre deste PC",
+  "about.dsDefault": "predefinido",
+  "about.dsApplies": "aplica-se na próxima passagem",
+  "about.dsNoSwitches": "Nenhum doador configurado: os seus interruptores aparecem com o seu perfil."
 }

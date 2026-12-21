@@ -448,6 +448,15 @@ def _finish_chunk(req: dict, reason: str) -> dict:
             "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
 
 
+def profile_view(cfg: StepConfig) -> dict:
+    """The donor's configured profile for the About page (read-only): its name, arguments, environment, sampling and step rule.
+    The donor key and the launcher's command are not part of it."""
+    p = cfg.profiles.get(cfg.profile, {}) if cfg.launch_cfg is not None else {}
+    env = dict(p.get("env") or {})
+    return {"name": cfg.profile, "launch": cfg.launch_cfg is not None, "args": list(p.get("args") or []), "env": env,
+            "sampling": dict(cfg.donor_sampling), "cap": cfg.cap, "win": cfg.win, "wmax": env.get("STRATA_ROUTE_WMAX")}
+
+
 def from_config(seq_cfg: dict, host) -> StepMode:
     cfg = StepConfig(seq_cfg)
     th = ST.load_thresholds(cfg.trigger_thresholds)

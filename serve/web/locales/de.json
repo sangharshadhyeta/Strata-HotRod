@@ -267,5 +267,19 @@
   "memory.facts": "Fakten im N-Gramm-Index",
   "memory.factsNote": "die Engine entwirft aus den aktuellen Fakten des Gedächtnisses und kann einen gespeicherten Wert bevorzugen (Engine-Schalter: Facts bias)",
   "memory.factsMin": "Ein Fakt muss in so vielen Gesprächen vorkommen",
-  "memory.factsMinNote": "von Hand hinzugefügte Notizen zählen immer"
+  "memory.factsMinNote": "von Hand hinzugefügte Notizen zählen immer",
+  "about.qwenBand": "der Host: das Modell dieses Servers, seine eigene Engine, Einstellungen und Schalter",
+  "about.dsBand": "der Donor: eigene Engine, Einstellungen und Schalter. Er startet für seinen Zug und hält danach an",
+  "about.dsEngine": "Modell und Engine",
+  "about.dsProfile": "Profil und Einstellungen",
+  "about.dsProfileNote": "Nur lesbar: das Profil des Donors aus der Laufzeitkonfiguration des Hosts (Konfiguration \"sequential\"). Es gilt ab der nächsten Übergabe.",
+  "about.dsSwitches": "Engine-Schalter",
+  "about.dsSwitchesNote": "Die eigenen Schalter des Donors, in der Laufzeitkonfiguration gespeichert. Der Donor liest sie beim Start, daher gilt jeder ab der nächsten Übergabe.",
+  "about.dsDown": "Aus: er antwortet beim Health-Check erst bei der nächsten Übergabe wieder. Sein Profil steht unten.",
+  "about.dsUp": "An: er antwortet auf seinen Health-Check und liest oder schreibt gerade seinen Teil.",
+  "about.dsStartsNext": "startet bei der nächsten Übergabe",
+  "about.dsStartsAt": "bei der nächsten Übergabe, mit Speicher und Obergrenze aus dem freien Speicher dieses PCs",
+  "about.dsDefault": "Standard",
+  "about.dsApplies": "gilt ab der nächsten Übergabe",
+  "about.dsNoSwitches": "Kein Donor konfiguriert: seine Schalter erscheinen mit seinem Profil."
 }

@@ -1097,6 +1097,8 @@ function renderAbout(eng, hw, st) {
     ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
     ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
+  $("about-qwen-name").textContent = shortModelName(eng.model);
+  renderDonorAbout(eng);
   const base = location.origin;
   facts($("facts-api"), [
     ["OpenAI base URL", `${base}/v1`, true],
@@ -1155,7 +1157,8 @@ async function loadConfig() {
   if (!r.ok) { $("cfg-card").hidden = true; $("eng-card").hidden = true; return; }   // no run config, an older server, or no key yet
   const c = await r.json();
   cfgKeys = c.keys || [];
-  renderSwitches(c.file || "", c.switches || []);
+  renderSwitches(c.file || "", (c.switches || []).filter((x) => !isDonorSwitch(x)));   // the host's switches
+  renderDonorSwitches(c.switches || []);                                              // the donor's own (its section)
   setReloadNeeded(c.reload_needed);
   $("cfg-file").textContent = c.file || "";
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
@@ -1176,6 +1179,79 @@ async function loadConfig() {
   }).join("");
   $("cfg-card").hidden = false;
 }
+
+// ------------------------------------------------------------------ The donor's section (the About page, DeepSeek)
+// The donor's own model and engine, its profile and settings (read-only: /metrics engine.donor, engine.donor.profile), and its own
+// switches (the run config's donor.<ENV> rows, serve/donor_switches.py).  Its section has its own band and palette, a DeepSeek badge on
+// every row, and never shares a control with the host's engine switches.
+const isDonorSwitch = (s) => String(s.key || "").startsWith("donor.");
+function renderDonorAbout(eng) {
+  const d = eng && eng.donor;
+  $("about-ds").hidden = !d;
+  if (!d) return;
+  const p = d.profile || {};
+  const id = d.reported_model || d.model || "";
+  $("about-ds-name").textContent = shortModelName(id);
+  $("ds-state").textContent = d.up === false
+    ? tr("about.dsDown", "Down: it answers its health again at the next hand-off. Its profile is below.")
+    : tr("about.dsUp", "Up: it answers its health and is reading or writing its part.");
+  const r = d.residency || null;
+  facts($("facts-ds"), [
+    ["Model", d.reported_model || d.model],
+    ["State", d.up === false ? tr("about.dsStartsNext", "starts at the next hand-off") : "up"],
+    ["Context", d.ctx && d.ctx.max ? `${fmt(d.ctx.max)} tokens` : null],
+    ["Experts in VRAM", r && r.resident != null ? `${fmt(r.resident)}${r.total ? ` of ${fmt(r.total)}` : ""}` : null],
+    ["Map", d.map_note || null],
+  ]);
+  const env = Object.entries(p.env || {}).map(([k, v]) => [k, v]);
+  const sm = p.sampling || {};
+  facts($("facts-ds-profile"), [
+    ["Profile", p.name ? `${p.name}${p.launch ? "" : " (no launcher configured)"}` : null],
+    ["Starts", tr("about.dsStartsAt", "at the next hand-off, with the store and cap computed from this PC's free memory")],
+    ["Arguments", (p.args || []).join(" ") || null],
+    ["Sampling", sm.temperature != null ? `temperature ${sm.temperature}, top_p ${sm.top_p}, min_p ${sm.min_p}` : null],
+    ["Step", p.cap != null ? `${fmt(p.cap)} tokens, window ${p.win}` : null],
+    ["STRATA_ROUTE_WMAX", p.wmax ?? null],
+    ...env.map(([k, v]) => [k, v]),
+  ]);
+}
+// one of the donor's switches: its name, the help line, a plain control (the default is the empty choice); saved at once
+function dsSwitchRow(s, i) {
+  const cur = s.value == null ? "" : String(s.value);
+  let ctl;
+  if (Array.isArray(s.options) && s.options.length) {
+    ctl = `<select class="st-input ds-ctl" id="ds-sw-${i}" data-i="${i}"><option value=""${cur === "" ? " selected" : ""}>${esc(tr("about.dsDefault", "default"))}</option>` +
+      s.options.map(([v, l]) => `<option value="${esc(v)}"${cur === String(v) ? " selected" : ""}>${esc(l)}</option>`).join("") + `</select>`;
+  } else {
+    ctl = `<input class="st-input ds-ctl" id="ds-sw-${i}" data-i="${i}" type="${s.kind === "number" || s.kind === "count" ? "number" : "text"}" step="any" value="${esc(cur)}" placeholder="default" autocomplete="off">`;
+  }
+  return `<div class="ds-row"><div class="ds-row__text"><span class="ds-badge">DeepSeek</span> <label class="ds-name" for="ds-sw-${i}">${esc(engName(s))}</label>` +
+    `<p class="muted small">${esc(s.help || "")} <span class="ds-tag">${esc(tr("about.dsApplies", "applies at the next hand-off"))}</span><code>${esc(s.key)}</code></p></div>${ctl}</div>`;
+}
+let dsSwitches = [];
+function renderDonorSwitches(all) {
+  dsSwitches = all.filter(isDonorSwitch);
+  $("ds-switches").innerHTML = dsSwitches.map((s, i) => dsSwitchRow(s, i)).join("") ||
+    `<p class="muted small">${esc(tr("about.dsNoSwitches", "No donor is configured: its switches appear with its profile."))}</p>`;
+}
+$("ds-switches").addEventListener("change", async (ev) => {
+  const el = ev.target.closest && ev.target.closest(".ds-ctl");
+  if (!el) return;
+  const s = dsSwitches[Number(el.dataset.i)];
+  if (!s) return;
+  let value = el.value === "" ? null : el.value;
+  if (value !== null && Array.isArray(s.options)) value = (s.options.find(([v]) => String(v) === el.value) || [el.value])[0];
+  if (value !== null && (s.kind === "number" || s.kind === "count")) value = Number(el.value);
+  try {
+    const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
+    const b = await r.json();
+    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
+    $("ds-msg").textContent = `${s.key} is now ${value == null ? "the default" : el.value}; the donor reads it when it starts (the next hand-off).`;
+    loadConfig();
+  } catch (e) {
+    toast("error", "Not saved", String(e.message || e), 6000);
+  }
+});
 
 // ------------------------------------------------------------------ Engine switches (the About page)
 // The kinds the server sends (serve/runconfig.py).  "toggle": a pure on/off, one push key: lit (red, pressed in) when the setting is

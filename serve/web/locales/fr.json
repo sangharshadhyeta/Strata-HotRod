@@ -282,5 +282,19 @@
   "memory.facts": "Faits dans l'index de n-grammes",
   "memory.factsNote": "le moteur rédige des brouillons à partir des faits actuels de la mémoire et peut favoriser une valeur enregistrée (Interrupteurs du moteur : Facts bias)",
   "memory.factsMin": "Un fait doit apparaître dans ce nombre de conversations",
-  "memory.factsMinNote": "les notes ajoutées à la main comptent toujours"
+  "memory.factsMinNote": "les notes ajoutées à la main comptent toujours",
+  "about.qwenBand": "l'hôte : le modèle de ce serveur, son propre moteur, réglages et interrupteurs",
+  "about.dsBand": "le donneur : son propre moteur, réglages et interrupteurs. Il démarre pour son tour et s'arrête ensuite",
+  "about.dsEngine": "Modèle et moteur",
+  "about.dsProfile": "Profil et réglages",
+  "about.dsProfileNote": "Lecture seule : le profil du donneur depuis la configuration d'exécution de l'hôte (configuration « sequential »). Il s'applique à la prochaine passation.",
+  "about.dsSwitches": "Interrupteurs du moteur",
+  "about.dsSwitchesNote": "Les interrupteurs propres au donneur, enregistrés dans la configuration d'exécution. Le donneur les lit au démarrage : chacun s'applique à la prochaine passation.",
+  "about.dsDown": "Arrêté : il répondra à nouveau à son contrôle à la prochaine passation. Son profil est ci-dessous.",
+  "about.dsUp": "Actif : il répond à son contrôle et lit ou écrit sa part.",
+  "about.dsStartsNext": "démarre à la prochaine passation",
+  "about.dsStartsAt": "à la prochaine passation, avec le stockage et la limite calculés d'après la mémoire libre de ce PC",
+  "about.dsDefault": "par défaut",
+  "about.dsApplies": "s'applique à la prochaine passation",
+  "about.dsNoSwitches": "Aucun donneur configuré : ses interrupteurs apparaissent avec son profil."
 }

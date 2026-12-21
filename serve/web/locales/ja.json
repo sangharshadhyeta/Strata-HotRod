@@ -267,5 +267,19 @@
   "memory.facts": "n-gram インデックスのファクト",
   "memory.factsNote": "エンジンはメモリの現在のファクトからドラフトし、保存された値へ偏らせることもできます（エンジンスイッチ: Facts bias）",
   "memory.factsMin": "ファクトとして扱うために必要な会話の数",
-  "memory.factsMinNote": "手動で追加したメモは常に対象です"
+  "memory.factsMinNote": "手動で追加したメモは常に対象です",
+  "about.qwenBand": "ホスト: このサーバーのモデル。独自のエンジン、設定、スイッチ",
+  "about.dsBand": "ドナー: 独自のエンジン、設定、スイッチ。自分の番に起動し、終わると停止します",
+  "about.dsEngine": "モデルとエンジン",
+  "about.dsProfile": "プロファイルと設定",
+  "about.dsProfileNote": "読み取り専用: ホストの実行設定（\"sequential\"）にあるドナーのプロファイルです。次の引き継ぎで適用されます。",
+  "about.dsSwitches": "エンジンのスイッチ",
+  "about.dsSwitchesNote": "ドナー自身のスイッチで、実行設定に保存されます。ドナーは起動時に読むため、それぞれ次の引き継ぎで適用されます。",
+  "about.dsDown": "停止中: 次の引き継ぎでヘルスに再び応答します。プロファイルは下にあります。",
+  "about.dsUp": "稼働中: ヘルスに応答し、自分の部分を読み書きしています。",
+  "about.dsStartsNext": "次の引き継ぎで起動",
+  "about.dsStartsAt": "次の引き継ぎで。ストアと上限は、このPCの空きメモリから計算されます",
+  "about.dsDefault": "既定",
+  "about.dsApplies": "次の引き継ぎで適用",
+  "about.dsNoSwitches": "ドナーが設定されていません。そのスイッチはプロファイルと一緒に表示されます。"
 }

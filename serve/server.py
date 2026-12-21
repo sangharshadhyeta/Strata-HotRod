@@ -4868,6 +4868,8 @@ class Service:
                   "standin_only": bool(self.donor_standin_only)} if self.donor_model or probe is not None else None)
         if donor is not None and probe is not None:
             donor.update(probe.view(), phase=open_phase if self.donor_active else None)
+            if hasattr(getattr(self.sequential, "cfg", None), "profiles"):   # the step mode's profile (config "donor_profiles"): shown when the donor is down too
+                donor["profile"] = step_mode.profile_view(self.sequential.cfg)
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **({"donor": donor} if donor is not None else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}

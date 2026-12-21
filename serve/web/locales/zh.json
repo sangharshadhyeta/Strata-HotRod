@@ -267,5 +267,19 @@
   "memory.facts": "N 元组索引中的事实",
   "memory.factsNote": "引擎根据记忆中当前的事实起草，并可偏向已存储的值（引擎开关：Facts bias）",
   "memory.factsMin": "一个事实必须出现在这么多次对话中",
-  "memory.factsMinNote": "手动添加的笔记始终算数"
+  "memory.factsMinNote": "手动添加的笔记始终算数",
+  "about.qwenBand": "主机：本服务器的模型，其自有引擎、设置和开关",
+  "about.dsBand": "捐助方：其自有引擎、设置和开关。轮到它时启动，结束后停止",
+  "about.dsEngine": "模型与引擎",
+  "about.dsProfile": "配置与设置",
+  "about.dsProfileNote": "只读：来自主机运行配置（\"sequential\"）的捐助方配置。在下一次交接时生效。",
+  "about.dsSwitches": "引擎开关",
+  "about.dsSwitchesNote": "捐助方自己的开关，保存在运行配置中。捐助方在启动时读取，因此每项都在下一次交接时生效。",
+  "about.dsDown": "未运行：下一次交接时将再次响应健康检查。配置见下方。",
+  "about.dsUp": "运行中：响应健康检查，正在读取或写入它的部分。",
+  "about.dsStartsNext": "在下一次交接时启动",
+  "about.dsStartsAt": "在下一次交接时，存储和上限按本机当前可用内存计算",
+  "about.dsDefault": "默认",
+  "about.dsApplies": "在下一次交接时生效",
+  "about.dsNoSwitches": "未配置捐助方：其开关会随其配置一起出现。"
 }

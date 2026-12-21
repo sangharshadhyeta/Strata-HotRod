@@ -267,5 +267,19 @@
   "memory.facts": "n-gram 인덱스의 사실",
   "memory.factsNote": "엔진이 메모리의 현재 사실로 초안을 만들고 저장된 값 쪽으로 편향할 수 있습니다 (엔진 스위치: Facts bias)",
   "memory.factsMin": "사실로 인정되려면 나와야 하는 대화 수",
-  "memory.factsMinNote": "직접 추가한 메모는 항상 포함됩니다"
+  "memory.factsMinNote": "직접 추가한 메모는 항상 포함됩니다",
+  "about.qwenBand": "호스트: 이 서버의 모델, 자체 엔진, 설정과 스위치",
+  "about.dsBand": "도너: 자체 엔진, 설정과 스위치. 자기 차례에 시작하고 끝나면 멈춥니다",
+  "about.dsEngine": "모델과 엔진",
+  "about.dsProfile": "프로필과 설정",
+  "about.dsProfileNote": "읽기 전용: 호스트의 실행 설정(\"sequential\")에 있는 도너의 프로필입니다. 다음 인계부터 적용됩니다.",
+  "about.dsSwitches": "엔진 스위치",
+  "about.dsSwitchesNote": "도너 자체의 스위치로 실행 설정에 저장됩니다. 도너는 시작할 때 읽으므로 각 항목은 다음 인계부터 적용됩니다.",
+  "about.dsDown": "꺼짐: 다음 인계 때 상태 확인에 다시 응답합니다. 프로필은 아래에 있습니다.",
+  "about.dsUp": "켜짐: 상태 확인에 응답하며 자기 부분을 읽거나 쓰는 중입니다.",
+  "about.dsStartsNext": "다음 인계 때 시작",
+  "about.dsStartsAt": "다음 인계 때, 이 PC의 여유 메모리로 계산한 저장소와 한도로",
+  "about.dsDefault": "기본값",
+  "about.dsApplies": "다음 인계부터 적용",
+  "about.dsNoSwitches": "구성된 도너가 없습니다. 스위치는 프로필과 함께 나타납니다."
 }
