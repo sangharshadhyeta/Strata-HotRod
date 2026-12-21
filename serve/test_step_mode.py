@@ -159,20 +159,23 @@ class FakeLaunch:
     def __init__(self, log: list, fail=None):
         self.log, self.fail = log, fail
         self.starts, self.stops = [], 0
+        self.up = False
 
     def running(self):
-        return False
+        return self.up                                  # like the real launcher: true from its start until its stop
 
     def start(self, args, env, store_gb, cap_mib, settings=None, context=None):
         self.log.append("START")
         self.starts.append({"args": args, "env": env, "store_gb": store_gb, "cap_mib": cap_mib, "context": context})
         if self.fail:
             raise HandoffFailed(self.fail)
+        self.up = True
         return {"launcher_pid": 1, "server_pid": 2, "engine_pids": [], "store_gb": store_gb, "cap_mib": cap_mib}
 
     def stop(self):
         self.log.append("DONOR_STOP")
         self.stops += 1
+        self.up = False
         return {"pids": [2], "killed": []}
 
 
@@ -328,6 +331,25 @@ class StepModeEvict(unittest.TestCase):
         sm.cfg.max_handoffs = 1
         self.run_step(sm, self.request())
         self.assertEqual(self.log.count("UNLOAD"), 1)
+
+    def test_a_client_that_goes_away_during_the_donor_part_stops_the_donor_and_reloads_the_host(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None                         # live: each donor piece is a write the closed client would refuse
+        ctype, gen = sm.serve_donor(self.request())
+        seen_donor = 0
+        for chunk in gen:
+            c = json.loads(chunk[5:]) if chunk.startswith(b"data: {") else None
+            t = ((c or {}).get("choices") or [{}])[0].get("delta", {}).get("reasoning_content") if c else None
+            if t == "x":                                  # a donor piece (the fake donor writes "x")
+                seen_donor += 1
+                if seen_donor == 3:
+                    break                                 # Ctrl+C in the client: the server stops reading and closes the stream
+        gen.close()
+        self.assertEqual(seen_donor, 3)
+        self.assertIn("DONOR_STOP", self.log)             # the donor was stopped at once, not left to finish its part
+        self.assertIn("LOAD", self.log)                   # and the host was loaded again
+        self.assertFalse(sm.writing)                      # the step released the machine
 
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)
