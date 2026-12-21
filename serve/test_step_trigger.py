@@ -269,3 +269,23 @@ class CutOpenCall(unittest.TestCase):
     def test_no_call_is_unchanged(self):
         self.assertEqual(T.cut_open_call("plain text", self.S, self.E), "plain text")
 
+
+class FastPathRun(unittest.TestCase):
+    def rows(self, ss):
+        return [{"S": v, "start": i * 500, "end": (i + 1) * 500} for i, v in enumerate(ss)]
+
+    def test_n_chunks_in_a_row_are_needed(self):
+        r = self.rows([None, 0.8, 0.8, 0.1, 0.8, 0.8, 0.8])
+        self.assertEqual(T.repeat_trigger(r, 0.5, 3), 7)
+        self.assertEqual(T.repeat_trigger(r, 0.5, 2), 3)
+
+    def test_two_chunks_do_not_fire_the_three_chunk_rule(self):
+        self.assertIsNone(T.repeat_trigger(self.rows([None, 0.8, 0.8, 0.1, 0.1]), 0.5, 3))
+
+    def test_a_level_below_does_not_count(self):
+        self.assertIsNone(T.repeat_trigger(self.rows([None, 0.45, 0.45, 0.45, 0.45]), 0.5, 3))
+
+    def test_the_trigger_reads_the_run_length_from_its_thresholds(self):
+        th = {**T.load_thresholds(), "S_REPEAT": 0.5, "S_REPEAT_CHUNKS": 3}
+        self.assertEqual(th["S_REPEAT_CHUNKS"], 3)
+

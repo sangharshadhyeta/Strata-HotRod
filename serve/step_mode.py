@@ -156,6 +156,10 @@ class StepConfig:
         # after the donor's part the host's continuation may think only until the server's own thinking budget closes it (reasoning_budget_tokens:
         # a short wrap-up and the end-of-thinking tag) and then writes the answer: a loop in the thinking cannot start again (21 Dec: the user's choice)
         self.answer_after_handoff = bool(step.get("answer_after_handoff", True))
+        self.fast_level = float(step.get("fast_level", 0.5))
+        self.fast_chunks = int(step.get("fast_chunks", 3))
+        if not (0 < self.fast_level <= 1) or self.fast_chunks < 1:
+            raise ValueError('"sequential".step: fast_level must be in (0, 1] and fast_chunks at least 1')
         self.end_on_second_loop = bool(step.get("end_on_second_loop", False))
         # compacting did not stop it (22 Dec: Pi compacted and both models looped again), and the user wants neither a compact nor a stop: both are
         # opt-in.  The default is that the thinking is closed after the donor's part (answer_after_handoff), the loop is taken out of the history
@@ -190,7 +194,11 @@ class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
     def __init__(self, cfg: StepConfig, host, th: dict):
-        self.cfg, self.host, self.th = cfg, host, th
+        self.cfg, self.host = cfg, host
+        # the fast repeat path's own level and run length for this server: a much higher share than the reference streams' highest value and
+        # more than two chunks in a row (22 Dec: the user's choice after a hand-off fired on structured text; Pi's own long replies: real loops
+        # sit at 0.5-0.85 for several chunks, isolated spikes of 0.25-0.5 were ordinary text)
+        self.th = {**th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks}
         self.cond = threading.Condition()
         self.writing = False
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now

@@ -173,8 +173,8 @@ def pair_trigger(rows: list) -> int | None:
     return None
 
 
-def repeat_trigger(rows: list, s_repeat) -> int | None:
-    """The fast path for verbatim repetition: the first two COMPLETE chunks in a row (after the first) whose S, the share of a chunk's 6-word
+def repeat_trigger(rows: list, s_repeat, n: int = 2) -> int | None:
+    """The fast path for verbatim repetition: the first n (default 2) COMPLETE chunks in a row (after the first) whose S, the share of a chunk's 6-word
     shingles seen earlier, is above S_REPEAT (the most any reference stream reached). Returns the second one's index + 1 (like pair_trigger,
     the chunk whose end is the trigger point). No MIN_CHUNK, no pair rule: a model repeating a sentence hands over within two chunks.
     One chunk over the level is not enough (22 Dec): structured text - bullet lists, file names, identifiers - repeats 6-word runs
@@ -187,9 +187,10 @@ def repeat_trigger(rows: list, s_repeat) -> int | None:
         v = rows[i].get("S")
         return v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= C
 
-    for i in range(1, len(rows) - 1):
-        if over(i) and over(i + 1):
-            return i + 2
+    n = max(1, int(n))
+    for i in range(1, len(rows) - n + 1):
+        if all(over(i + k) for k in range(n)):
+            return i + n
     return None
 
 
@@ -299,7 +300,7 @@ class Trigger:
         r = signals(self.ev, emb=self._vectors)
         self.rows = chunk_rows(r, self.th)[:n]
         j = pair_trigger(self.rows)
-        k = repeat_trigger(self.rows, self.th.get("S_REPEAT"))
+        k = repeat_trigger(self.rows, self.th.get("S_REPEAT"), self.th.get("S_REPEAT_CHUNKS", 2))
         j = k if (k is not None and (j is None or k < j)) else j      # whichever rule fires first
         if j is not None:
             self.fired = j
