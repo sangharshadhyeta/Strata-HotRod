@@ -20,7 +20,8 @@ you ask  ->  Qwen streams the answer  ->  the trigger watches the stream
              DeepSeek is stopped by its exact PIDs  ->  Qwen reloads and continues from its text + DeepSeek's
 ```
 
-- **Auto, nothing to pick.** A request that Qwen can answer alone never starts the donor. The trigger fires only on repetition.
+- **Auto, nothing to pick.** With `"all_requests": true` (the example block sets it) every chat request starts on Qwen, and a request that Qwen can answer alone never starts the donor: the trigger fires only on repetition. Without it only a request that names the donor model steps.
+- **Thinking is off at the hand-off and the hand-back** (the donor's part and Qwen's continuation answer from the text so far, both through `/v1/chat/completions` with an assistant prefix). It is a donor setting, `step.think_on_handoff` (off by default), in the DeepSeek Model settings. The continuation has no token budget of its own; Qwen's first part has 8000.
 - **The trigger** (`serve/step_trigger.py`, thresholds in `serve/step_trigger_th.json`) reads the stream in 500-character chunks and
   fires when two of three signals agree on two chunks in a row, from chunk 8 on: A (draft acceptance), N (cosine similarity to an
   earlier chunk, from an embedding server, default `http://127.0.0.1:8791/v1/embeddings`, `step.nomic_url`), S (seen 6-word shingles).
@@ -84,8 +85,10 @@ goes to `DUO_STATE` (default `.duo-state/`).
 | Key | Meaning |
 |---|---|
 | `mode: "step"` | the hand-off described above |
+| `all_requests` | `true`: every client request starts on Qwen and the trigger decides |
 | `model`, `donor_port` | the donor's name and port (a request naming the donor model also reaches this flow) |
 | `step.cap`, `step.win` | tokens the donor writes per step (700) and the window of the step rule (32) |
+| `step.think_on_handoff` | `false` (default): no thinking pass at the hand-off and hand-back; `true`: the client's own setting |
 | `donor_launch` | `command`, `env`, `info` (pid file), `health_url`, `health_model`, `ready_timeout_s`, `stop_wait_s`, `log` |
 | `donor_profiles.solo` | the donor's own config on top of its server config: `args`, `env` (`STRATA_ROUTE_WMAX=0.2` keeps its answers clean; without it the donor looped in a sweep) |
 | `donor_profiles.beside` | the old squeezed profile (no ring, no lend arena), kept only as a fallback; the evict flow never uses it |
@@ -116,6 +119,7 @@ PYTHONPATH=. python3 -m unittest serve.test_apichat serve.test_monitor serve.tes
 
 - Needles on the Qwen side are checked by reading the code and on a fake donor only; the DeepSeek needle was checked on a fake donor.
 - The donor's two exact answers that came back empty (capital of Australia, r in strawberry) need a larger token budget and a re-run.
+- Thinking-off at the hand-off is unit-tested; whether both models finish with an answer that way on a very hard question has not been shown yet (a 10^18-exponent modular question ended without an answer after the hand-off, with thinking on).
 - Hand-off with the failure paths (donor fails to start, donor dies) is covered by unit tests, not forced on the real engines.
 - The DeepSeek branch's 17 editable config keys are written by `/donor/settings` (16 shown as knobs plus the two start flags); whether
   every one changes the donor's behaviour has not been checked one by one.
