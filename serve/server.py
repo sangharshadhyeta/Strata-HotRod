@@ -3963,6 +3963,7 @@ class Service:
         # a donor model beside this one (display only here): the name plate shows "+ <name>" under the model; donor_active is set while the donor writes
         self.donor_model = None
         self.donor_standin_only = True                # the config's "donor_standin_only" (About page): the donor reads with the stand-ins only (True) or by the system's stand-in settings
+        self.donor_gen = {"generated": 0, "max_tokens": 0, "tok_s": 0.0}   # the donor's decode progress while it generates (the state bar's fill)
         self.donor_prompt = {"read": 0, "total": 0}      # the donor's prompt progress while it reads (the state bar's fill)
         self.donor_ctx = {}                          # the donor's held tokens and window as last posted (the context gauge's second reading)
         self.donor_rates = {}                        # the donor's decode and read speeds as last posted, with the time (the Monitor's third and fourth waveforms)
@@ -4907,6 +4908,12 @@ class Service:
             if reading and dp.get("total"):
                 state = live["state"] = "reading"
                 live["prompt_read"], live["prompt_total"] = dp["read"], dp["total"]
+            if bool(last and last["end"] is None and last.get("phase") == "write"):   # the donor decodes while the host is out: the same bar, its numbers
+                with self.donor_lock:
+                    dg = dict(self.donor_gen)
+                if dg.get("max_tokens"):
+                    state = live["state"] = "generating"
+                    live["generated"], live["max_tokens"], live["tok_s"] = dg["generated"], dg["max_tokens"], round(dg["tok_s"], 1)
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -6642,6 +6649,14 @@ def donor_mark(svc, req: dict) -> dict:
             svc.donor_prompt = {"read": int(pr.get("read", 0)), "total": int(pr.get("total", 0))}
         if "rates" not in req and "active" not in req and "ctx" not in req and "info" not in req:
             return {"prompt": True}
+    gn = req.get("gen")
+    if gn is not None:                         # the donor's decode progress while it generates: tokens written, the request's limit, tokens per second
+        if not isinstance(gn, dict) or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 for v in gn.values()):
+            raise ValueError("gen: {generated, max_tokens, tok_s} numbers (0 or more)")
+        with svc.donor_lock:
+            svc.donor_gen = {"generated": int(gn.get("generated", 0)), "max_tokens": int(gn.get("max_tokens", 0)), "tok_s": float(gn.get("tok_s", 0.0))}
+        if "rates" not in req and "active" not in req and "ctx" not in req and "info" not in req and "prompt" not in req:
+            return {"gen": True}
     inf = req.get("info")
     if inf is not None:                        # the donor's own engine facts (serve/donor_view.py DONOR_INFO_KEYS), for its About rows
         if not isinstance(inf, dict) or len(inf) > 40:

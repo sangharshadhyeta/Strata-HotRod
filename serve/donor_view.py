@@ -57,7 +57,7 @@ class DonorView:
             self.monitor({"active": True, "phase": phase})
             self.phase = phase
         self.monitor({"rates": {"decode": float(decode), "read": float(read)}, "ctx": {"tokens": int(held), "max": int(window)},
-                      "prompt": donor_prompt(m)})
+                      "prompt": donor_prompt(m), "gen": donor_gen(m)})
 
 
 def fetch_metrics(url: str, key, timeout: float) -> dict:
@@ -74,6 +74,14 @@ def donor_prompt(m: dict) -> dict:
     if live.get("state") != "reading":
         return {"read": 0, "total": 0}
     return {"read": int(live.get("prompt_read") or 0), "total": int(live.get("prompt_total") or 0)}
+
+
+def donor_gen(m: dict) -> dict:
+    """The donor's decode progress from its /metrics live while it generates: tokens written, the request's token limit, tokens per second."""
+    live = m.get("live") or {}
+    if live.get("state") != "generating":
+        return {"generated": 0, "max_tokens": 0, "tok_s": 0.0}
+    return {"generated": int(live.get("generated") or 0), "max_tokens": int(live.get("max_tokens") or 0), "tok_s": float(live.get("tok_s") or 0.0)}
 
 
 def donor_reading(m: dict):
@@ -167,7 +175,7 @@ class DonorWatch:
         if phase != self.phase:
             self.monitor({"active": True, "phase": phase})
             self.phase = phase
-        self.monitor({"rates": {"decode": decode, "read": read}, "ctx": {"tokens": held, "max": window}, "prompt": donor_prompt(m)})
+        self.monitor({"rates": {"decode": decode, "read": read}, "ctx": {"tokens": held, "max": window}, "prompt": donor_prompt(m), "gen": donor_gen(m)})
 
 
 class DonorProbe:

@@ -166,3 +166,15 @@ class DonorPromptProgress(unittest.TestCase):
         from serve.donor_view import donor_prompt
         self.assertEqual(donor_prompt({"live": {"state": "generating", "prompt_read": 4000, "prompt_total": 4000}}), {"read": 0, "total": 0})
         self.assertEqual(donor_prompt({}), {"read": 0, "total": 0})
+
+
+class DonorDecodeProgress(unittest.TestCase):
+    def test_generating_gives_written_limit_and_speed(self):
+        from serve.donor_view import donor_gen
+        self.assertEqual(donor_gen({"live": {"state": "generating", "generated": 300, "max_tokens": 1400, "tok_s": 5.2}}),
+                         {"generated": 300, "max_tokens": 1400, "tok_s": 5.2})
+
+    def test_other_states_give_zeros(self):
+        from serve.donor_view import donor_gen
+        self.assertEqual(donor_gen({"live": {"state": "reading", "generated": None}}), {"generated": 0, "max_tokens": 0, "tok_s": 0.0})
+        self.assertEqual(donor_gen({}), {"generated": 0, "max_tokens": 0, "tok_s": 0.0})
