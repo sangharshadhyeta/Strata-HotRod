@@ -35,6 +35,7 @@ class Servers:
         self.host_bodies, self.donor_bodies, self.host_headers = [], [], []
         self.trace_path, self.log, self.trace_on = trace_path, log, True
         self.host_tool_call = False
+        self.cont_loops_left = 0
         me = self
 
         class Host(BaseHTTPRequestHandler):
@@ -54,8 +55,12 @@ class Servers:
                     n, groups = (12, 1) if cont else (HOST_EVENTS, 5)
                     if me.host_tool_call and not cont:       # a tool-using agent: the host reasons a little, then calls a tool
                         n, groups = 3, 1
+                    loop_text = None
+                    if cont and me.cont_loops_left > 0:      # the continuation goes round in circles again
+                        me.cont_loops_left -= 1
+                        n, groups, loop_text = 120, 1, "Let me compute. We need 3 to the power 10 modulo 7. Reply with the final answer only. "
                     for i in range(n):
-                        d = {"reasoning_content": "and so it ended. " if cont else "the cat sat on the mat "}
+                        d = {"reasoning_content": loop_text or ("and so it ended. " if cont else "the cat sat on the mat ")}
                         ev = {"choices": [{"index": 0, "delta": d, "finish_reason": None}]}
                         self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                         self.wfile.flush()
@@ -300,6 +305,29 @@ class StepModeEvict(unittest.TestCase):
         first_tail = next(i for i, t in enumerate(texts) if "and so it ended" in t)
         self.assertLess(max(donor_idx), first_tail)       # all of them before the host's continuation
         self.assertEqual(self.record()["step_rule"]["substitution"].startswith("no donor trace configured"), True)
+
+    def test_a_continuation_that_repeats_itself_hands_over_again_up_to_the_limit(self):
+        self.srv.cont_loops_left = 1                      # the first continuation loops, the second one does not
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 3
+        self.run_step(sm, self.request())
+        self.assertEqual(self.log.count("UNLOAD"), 2)     # the host was unloaded twice: two hand-offs in one reply
+        self.assertEqual(self.log.count("START"), 2)
+        rounds = self.record()["rounds"]
+        self.assertEqual(len(rounds), 2)
+        self.assertTrue(rounds[0]["handed_off_again"])
+        self.assertFalse(rounds[1]["handed_off_again"])
+
+    def test_the_limit_of_one_keeps_the_single_hand_off(self):
+        self.srv.cont_loops_left = 5
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 1
+        self.run_step(sm, self.request())
+        self.assertEqual(self.log.count("UNLOAD"), 1)
 
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)

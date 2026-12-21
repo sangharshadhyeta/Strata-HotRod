@@ -139,6 +139,11 @@ class StepConfig:
         # thinking at the hand-off and the hand-back: OFF by default (the donor's part and the host's continuation answer from the
         # prefix, which already holds the reasoning so far, and finish; "think_on_handoff": true keeps the client's own setting)
         self.think_on_handoff = bool(step.get("think_on_handoff", False))
+        # the most hand-offs in one reply: the first part's trigger and then each continuation's (a continuation that repeats itself
+        # again hands over again); 1 = the earlier behaviour (one hand-off, the continuation runs to its own end)
+        self.max_handoffs = int(step.get("max_handoffs", 3))
+        if self.max_handoffs < 1:
+            raise ValueError('"sequential".step.max_handoffs must be at least 1')
         self.donor_timeout_s = float(cfg.get("donor_timeout_s", DEFAULT_TIMEOUT_S))
         self.donor_sampling = dict(DEFAULT_DONOR_SAMPLING)
         block = cfg.get("donor_sampling") or {}
@@ -456,110 +461,129 @@ class StepMode:
             return
         _log(f"trigger fired at chunk {fired}: prefix {len(qwen_text)} chars")
         rec["outcome"] = "stepped"
-        # STOP the host's decode, take its text so far
-        self.host.stop()
-        t_wait = time.perf_counter()
-        while self.host.busy():
-            if time.perf_counter() - t_wait > 120:
-                raise HandoffFailed("the host's decode did not end after STOP")
-            time.sleep(0.05)
-        rec["stop_wait_s"] = round(time.perf_counter() - t_wait, 3)
-        # EVICT: the host (Qwen) goes through its own unload: its RAM and its card share go back to the machine
-        t = time.perf_counter()
-        r = self.host.unload()
-        rec["evict"] = {"unload": {"ms": round((time.perf_counter() - t) * 1000), "reply": r}}
-        _log(f"host UNLOAD: {r}")
-        if r not in ("unloaded", "not loaded"):
-            raise HandoffFailed(f"the host did not unload ({r}): the donor did not start; the host is unchanged")
-        rec["unloaded"] = True
-        rec["mem"]["after_unload_gpu_mib"] = gpu_used_mib()
-        self.host.monitor({"active": True, "phase": "read"})
-        self.view.start()
-        # the donor starts on demand with the store and cap computed from the free machine at this moment
-        if self.launch is None:
-            raise HandoffFailed('the donor has no "donor_launch": it cannot start on demand')
-        mem = meminfo_mib()
-        if "MemAvailable" not in mem or "MemTotal" not in mem:
-            raise HandoffFailed("/proc/meminfo cannot be read: the donor store cannot be sized")
-        store, cap = DS.solo_store_cap(mem)
-        prof = self.cfg.profiles[self.cfg.profile]
-        rec["evict"]["meminfo_mib"] = mem
-        rec["evict"]["store_gb"], rec["evict"]["cap_mib"], rec["evict"]["profile"] = store, cap, self.cfg.profile
-        t = time.perf_counter()
-        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings(), context=self._host_context())
-        rec["donor_start"]["wall_s"] = round(time.perf_counter() - t, 2)
-        rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
-        _log(f"donor up: {rec['donor_start']}")
-        trace_off = self._trace_size()
-        # the donor's pieces reach the client as the donor writes them when no step rule will cut them (no donor trace configured: the
-        # cut text is the whole text); with a trace they are held until the rule has said where the step ends
-        live = not self.cfg.donor_trace
-        live_field = parts[0][0] if parts else "content"
-        events, dfin, t_first = [], None, None
-        dgen = self._donor_events(req, qwen_text, rec)
-        try:
-            while True:
-                ev = next(dgen)
-                events.append(ev)
-                if live and ev[2]:
-                    yield _sse(_delta(req, live_field, ev[2]))
-        except StopIteration as e:
-            dfin, t_first = e.value
-        rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
-        self.view.stop()
-        donor_text = "".join(x[2] for x in events)
-        d = rec["donor"]
-        d.update({"chars": len(donor_text), "events": len(events), "finish": dfin, "prefix_chars": len(qwen_text)})
-        trace = self._trace_from(trace_off)
-        cut_text = donor_text
-        if not self.cfg.donor_trace:                 # no trace file configured: the step rule has nothing to read, so it is not run
-            rec["step_rule"] = {"substitution": "no donor trace configured: the donor's own end"}
-            d["cut_chars"] = len(cut_text)
-        else:
+        round_i = 0
+        while True:
+            # STOP the host's decode, take its text so far
+            self.host.stop()
+            t_wait = time.perf_counter()
+            while self.host.busy():
+                if time.perf_counter() - t_wait > 120:
+                    raise HandoffFailed("the host's decode did not end after STOP")
+                time.sleep(0.05)
+            rec["stop_wait_s"] = round(time.perf_counter() - t_wait, 3)
+            # EVICT: the host (Qwen) goes through its own unload: its RAM and its card share go back to the machine
+            t = time.perf_counter()
+            r = self.host.unload()
+            rec["evict"] = {"unload": {"ms": round((time.perf_counter() - t) * 1000), "reply": r}}
+            _log(f"host UNLOAD: {r}")
+            if r not in ("unloaded", "not loaded"):
+                raise HandoffFailed(f"the host did not unload ({r}): the donor did not start; the host is unchanged")
+            rec["unloaded"] = True
+            rec["mem"]["after_unload_gpu_mib"] = gpu_used_mib()
+            self.host.monitor({"active": True, "phase": "read"})
+            self.view.start()
+            # the donor starts on demand with the store and cap computed from the free machine at this moment
+            if self.launch is None:
+                raise HandoffFailed('the donor has no "donor_launch": it cannot start on demand')
+            mem = meminfo_mib()
+            if "MemAvailable" not in mem or "MemTotal" not in mem:
+                raise HandoffFailed("/proc/meminfo cannot be read: the donor store cannot be sized")
+            store, cap = DS.solo_store_cap(mem)
+            prof = self.cfg.profiles[self.cfg.profile]
+            rec["evict"]["meminfo_mib"] = mem
+            rec["evict"]["store_gb"], rec["evict"]["cap_mib"], rec["evict"]["profile"] = store, cap, self.cfg.profile
+            t = time.perf_counter()
+            rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings(), context=self._host_context())
+            rec["donor_start"]["wall_s"] = round(time.perf_counter() - t, 2)
+            rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
+            _log(f"donor up: {rec['donor_start']}")
+            trace_off = self._trace_size()
+            # the donor's pieces reach the client as the donor writes them when no step rule will cut them (no donor trace configured: the
+            # cut text is the whole text); with a trace they are held until the rule has said where the step ends
+            live = not self.cfg.donor_trace
+            live_field = parts[0][0] if parts else "content"
+            events, dfin, t_first = [], None, None
+            dgen = self._donor_events(req, qwen_text, rec)
             try:
-                if trace is None:
-                    raise ValueError("the donor trace is not readable")
-                end = ST.donor_step_end(
-                    [x[2] for x in events], trace, cap=cfg.cap, win=cfg.win)
-                rec["step_rule"] = end
-                cut_text = donor_text[:end["cut_char"]]
+                while True:
+                    ev = next(dgen)
+                    events.append(ev)
+                    if live and ev[2]:
+                        yield _sse(_delta(req, live_field, ev[2]))
+            except StopIteration as e:
+                dfin, t_first = e.value
+            rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
+            self.view.stop()
+            donor_text = "".join(x[2] for x in events)
+            d = rec["donor"]
+            d.update({"chars": len(donor_text), "events": len(events), "finish": dfin, "prefix_chars": len(qwen_text)})
+            trace = self._trace_from(trace_off)
+            cut_text = donor_text
+            if not self.cfg.donor_trace:                 # no trace file configured: the step rule has nothing to read, so it is not run
+                rec["step_rule"] = {"substitution": "no donor trace configured: the donor's own end"}
                 d["cut_chars"] = len(cut_text)
-                _log(f"donor step closed ({end['why']}) at token {end['cut_tok']}: {len(cut_text)} of {len(donor_text)} chars")
-            except ValueError as e:
-                rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
-                _log(f"step rule substitution: {e}")
-        # the donor stops by its exact PIDs BEFORE the host's continuation reloads the host
-        t = time.perf_counter()
-        rec["donor_stop"] = [self.launch.stop()]
-        rec["donor_stop"][0]["ms"] = round((time.perf_counter() - t) * 1000)
-        self.host.monitor({"active": False})
-        field = parts[0][0] if parts else "content"
-        if cut_text and not live:
-            yield _sse(_delta(req, field, cut_text))
-        # the host reloads on this request (the server starts an unloaded engine) and continues from its prefix + the donor's cut text
-        prefix2 = qwen_text + cut_text
-        p2 = rec["host_part2"]
-        t = time.perf_counter()
-        p2["first_event_s"] = None
-        tail, fin2 = [], None
-        tool_called2 = False
-        for tt, fin, f2, text in self._host_stream(self._host_body(req, prefix2)):
-            fin2 = fin or fin2
-            if not text:
+            else:
+                try:
+                    if trace is None:
+                        raise ValueError("the donor trace is not readable")
+                    end = ST.donor_step_end(
+                        [x[2] for x in events], trace, cap=cfg.cap, win=cfg.win)
+                    rec["step_rule"] = end
+                    cut_text = donor_text[:end["cut_char"]]
+                    d["cut_chars"] = len(cut_text)
+                    _log(f"donor step closed ({end['why']}) at token {end['cut_tok']}: {len(cut_text)} of {len(donor_text)} chars")
+                except ValueError as e:
+                    rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
+                    _log(f"step rule substitution: {e}")
+            # the donor stops by its exact PIDs BEFORE the host's continuation reloads the host
+            t = time.perf_counter()
+            rec["donor_stop"] = [self.launch.stop()]
+            rec["donor_stop"][0]["ms"] = round((time.perf_counter() - t) * 1000)
+            self.host.monitor({"active": False})
+            field = parts[0][0] if parts else "content"
+            if cut_text and not live:
+                yield _sse(_delta(req, field, cut_text))
+            # the host reloads on this request (the server starts an unloaded engine) and continues from its prefix + the donor's cut text
+            prefix2 = qwen_text + cut_text
+            p2 = rec["host_part2"]
+            t = time.perf_counter()
+            p2["first_event_s"] = None
+            tail, fin2 = [], None
+            tool_called2 = False
+            # the continuation is watched by its own trigger: a model that goes round in circles again after the hand-back hands over again
+            # (at most step.max_handoffs hand-offs in one reply), from the text so far
+            trig2 = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+            again = False
+            gen2 = self._host_stream(self._host_body(req, prefix2))
+            for tt, fin, f2, text in gen2:
+                fin2 = fin or fin2
+                if not text:
+                    continue
+                if f2 == "tool_calls":                          # the continuation calls a tool: forwarded, and the reply ends with it
+                    tool_called2 = True
+                    yield _sse(_tool_delta(req, text))
+                    continue
+                if p2["first_event_s"] is None:
+                    p2["first_event_s"] = round(time.perf_counter() - t, 4)
+                tail.append(text)
+                yield _sse(_delta(req, f2, text))
+                if not tool_called2 and round_i + 1 < cfg.max_handoffs and trig2.add(tt, text):
+                    again = True
+                    break
+            gen2.close()
+            p2.update({"tokens": len(tail), "chars": sum(len(x) for x in tail), "finish": fin2,
+                       "total_s": round(time.perf_counter() - t, 3)})
+            rec["reloaded"] = True
+            rec["total_s"] = round(time.perf_counter() - t_start, 3)
+            rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
+            rec.setdefault("rounds", []).append({"round": round_i + 1, "donor_chars": len(cut_text), "continuation_chars": sum(len(x) for x in tail),
+                                                 "handed_off_again": again, "trigger_chunk": trig2.fired if again else None})
+            if again:
+                _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
+                qwen_text = prefix2 + "".join(tail)
+                round_i += 1
                 continue
-            if f2 == "tool_calls":                          # the continuation calls a tool: forwarded, and the reply ends with it
-                tool_called2 = True
-                yield _sse(_tool_delta(req, text))
-                continue
-            if p2["first_event_s"] is None:
-                p2["first_event_s"] = round(time.perf_counter() - t, 4)
-            tail.append(text)
-            yield _sse(_delta(req, f2, text))
-        p2.update({"tokens": len(tail), "chars": sum(len(x) for x in tail), "finish": fin2,
-                   "total_s": round(time.perf_counter() - t, 3)})
-        rec["reloaded"] = True
-        rec["total_s"] = round(time.perf_counter() - t_start, 3)
-        rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
+            break
         yield _sse(_finish_chunk(req, "tool_calls" if tool_called2 else "stop"))
         yield b"data: [DONE]\n\n"
 
