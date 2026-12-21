@@ -223,6 +223,30 @@ function setPill(state, text) {
   if (text !== lastPillText) { lastPillText = text; fitHeader(); }
 }
 let lastPillText = null;
+// The donor beside this model (sequential mode, the server probes its /health): {name, state} with state "writing",
+// "reading", "up" or "down"; null when no donor is probed, so the pill and the badges stay as they were.
+function donorLine(eng) {
+  const d = eng && eng.donor;
+  if (!d || typeof d.up !== "boolean") return null;
+  const name = String(d.model || d.reported_model || "donor").split("-")[0].toUpperCase();
+  const state = !d.up ? "down" : d.active && d.phase === "write" ? "writing" : d.active && d.phase === "read" ? "reading" : "up";
+  return {name, state};
+}
+// The header pill and the Monitor badges show both models: a donor that writes or reads takes the pill with its name,
+// a donor that is down keeps this model's state and says so in the text; the tooltip lists both.
+function combinePill(live, eng) {
+  const dl = donorLine(eng);
+  if (!dl) return;
+  const hostName = String(eng.model || "model").split("-")[0].toUpperCase();
+  const hostState = (live && live.state) || "idle";
+  $("pill").title = `${hostName}: ${hostState}, ${dl.name}: ${dl.state}`;
+  if (dl.state === "writing" || dl.state === "reading") {
+    setPill(dl.state === "writing" ? "generating" : "reading",
+            `${dl.state === "writing" ? tr("donor.writing", "Generating") : tr("donor.reading", "Reading")} · ${dl.name}`);
+  } else if (dl.state === "down") {
+    setPill("queued", `${$("pill-text").textContent} · ${dl.name} ${tr("donor.down", "down")}`);
+  }
+}
 // The pill's sentence is the first thing the header row can spare when it runs out of room.
 function fitHeader() {
   const header = document.querySelector(".st-header");
@@ -377,6 +401,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
+  combinePill(live, eng);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderResidency(m.residency);
@@ -768,9 +793,15 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow || (busy != null && live.state === "unloaded");
   const on = !modelOp && live.queued > 0 ? "queued" : live.state;
+  // with a donor probed: the badge follows the combined state, and the lit badge names the model it is about
+  const dl = donorLine(eng);
+  const dOn = dl && (dl.state === "writing" ? "generating" : dl.state === "reading" ? "reading" : null);
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
-    const lit = (b.dataset.s === on || b.dataset.s === live.state) && !(starting && b.dataset.s === "unloaded");
+    const lit = (b.dataset.s === (dOn || on) || (!dOn && b.dataset.s === live.state)) && !(starting && b.dataset.s === "unloaded");
     b.classList.toggle("on", lit);
+    const base = b.dataset.base || (b.dataset.base = b.textContent);
+    const suffix = !dl || !lit ? "" : dOn ? ` · ${dl.name}` : dl.state === "down" ? ` · ${dl.name} ${tr("donor.down", "down")}` : "";
+    b.textContent = base + suffix;
   }
   const prog = $("state-progress");
   let label = "Waiting for a request", detail = "", pct = 0;

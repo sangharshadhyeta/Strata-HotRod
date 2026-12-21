@@ -79,6 +79,7 @@ from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import sequential  # noqa: E402
 from serve import step_mode  # noqa: E402
+from serve import donor_view  # noqa: E402
 from serve.sequential import HandoffFailed  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -4304,6 +4305,7 @@ class Service:
 
     vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
     sequential = None                                    # serve/sequential.py: the donor mode (config "sequential"); None when off
+    donor_probe = None                                   # serve/donor_view.py DonorProbe: the donor answers (sequential mode only)
 
     def park(self, unpark: bool = False) -> dict:
         """POST /v1/park and /v1/unpark: the engine's PARK / UNPARK between requests (the FIFO is held, as for /v1/vram).
@@ -4856,11 +4858,16 @@ class Service:
             live["replicas"] = self.engine.replica_view()
         with self.donor_lock:                                # the donor's writing spans (last 20) and the server's clock they were read at
             donor_spans = [{k: v for k, v in s.items() if not k.startswith("_")} for s in list(self.donor_spans)[-20:]]
+            open_phase = next((s.get("phase") for s in reversed(self.donor_spans) if s["end"] is None), None)
         donor_now = time.time()
+        probe = self.donor_probe                             # sequential mode: whether the donor answers (serve/donor_view.py)
+        donor = ({"model": self.donor_model, "active": bool(self.donor_active),
+                  "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
+                  "standin_only": bool(self.donor_standin_only)} if self.donor_model or probe is not None else None)
+        if donor is not None and probe is not None:
+            donor.update(probe.view(), phase=open_phase if self.donor_active else None)
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
-                  **({"donor": {"model": self.donor_model, "active": bool(self.donor_active),
-                                "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
-                                "standin_only": bool(self.donor_standin_only)}} if self.donor_model else {}),
+                  **({"donor": donor} if donor is not None else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
@@ -8960,6 +8967,8 @@ def main() -> int:
                 svc.sequential = sequential.from_config(cfg["sequential"], host_side)
         except ValueError as e:
             raise SystemExit(f"[strata] {e}")
+        svc.donor_probe = donor_view.DonorProbe(svc.sequential.cfg.donor_url)   # the header pill: is the donor up (health, once a sample period)
+        svc.donor_probe.start()
         print(f"[strata] sequential donor: {svc.sequential.cfg.model!r} on {svc.sequential.cfg.donor_url}", flush=True)
     if a.engine == "strata" and cfg.get("duo") is not None:   # serve/duo_engine.py: the donor's pins follow its hand-overs
         engine.donor_model = svc.donor_model

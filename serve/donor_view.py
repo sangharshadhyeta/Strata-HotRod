@@ -69,3 +69,46 @@ class DonorView:
             held = (live.get("prompt_tokens") or 0) + (live.get("generated") or 0)
         window = (m.get("engine") or {}).get("max_context") or 0
         self.monitor({"rates": {"decode": float(decode), "read": float(read)}, "ctx": {"tokens": int(held), "max": int(window)}})
+
+
+class DonorProbe:
+    """Whether the donor answers at all (sequential mode, config "sequential".donor_url): GET <donor_url>/health once per
+    sample period (serve/telemetry.py SAMPLE_S), with a timeout of the same period; the result is cached for the Monitor's
+    header pill (engine.donor.up, engine.donor.reported_model).  It never blocks a request and never raises: an answer that
+    fails in any way is "down"."""
+
+    def __init__(self, donor_url: str, interval_s: float = SAMPLE_S):
+        self.url = donor_url.rstrip("/")
+        self.interval_s = interval_s
+        self.up = False
+        self.reported_model = None      # the model name the donor's last /health answer carried (kept while it is down)
+        self.stopping = threading.Event()
+        self.thread = None
+
+    def start(self) -> None:
+        if self.thread is not None:
+            return
+        self.thread = threading.Thread(target=self._run, name="donor-probe", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stopping.set()
+
+    def _run(self) -> None:
+        while not self.stopping.is_set():
+            self.check()
+            self.stopping.wait(self.interval_s)
+
+    def check(self) -> None:
+        try:
+            with urllib.request.urlopen(self.url + "/health", timeout=self.interval_s) as resp:
+                body = json.load(resp)
+            model = body.get("model") if isinstance(body, dict) else None
+            self.up = True
+            if isinstance(model, str) and model:
+                self.reported_model = model[:80]
+        except Exception:  # noqa: BLE001 - a donor that does not answer is simply down
+            self.up = False
+
+    def view(self) -> dict:
+        return {"up": bool(self.up), "reported_model": self.reported_model}
