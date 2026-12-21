@@ -298,5 +298,19 @@
   "about.dsApplies": "s'applique à la prochaine passation",
   "about.dsNoSwitches": "Aucun donneur configuré : ses interrupteurs apparaissent avec son profil.",
   "about.common": "Commun",
-  "about.commonBand": "cette page et ce PC : partagés par les deux modèles"
+  "about.commonBand": "cette page et ce PC : partagés par les deux modèles",
+  "donor.load": "Charger",
+  "donor.unload": "Décharger",
+  "donor.loading": "Chargement…",
+  "donor.unloading": "Déchargement…",
+  "donor.loadTitle": "Charger DeepSeek. Qwen est déchargé d'abord.",
+  "donor.readyTitle": "DeepSeek est chargé et prêt. Déchargez-le pour rendre la carte à Qwen.",
+  "donor.loadingTitle": "DeepSeek se charge",
+  "donor.unloadingTitle": "DeepSeek se décharge",
+  "donor.loadConfirm": "Charger DeepSeek décharge d'abord Qwen (les deux ne tiennent pas en mémoire).",
+  "donor.loadGo": "Charger DeepSeek",
+  "donor.cancel": "Annuler",
+  "donor.loaded": "DeepSeek chargé",
+  "donor.unloaded": "DeepSeek déchargé",
+  "donor.failed": "Le donneur n'a pas pu être {op}"
 }

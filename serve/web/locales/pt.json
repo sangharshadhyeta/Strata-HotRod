@@ -26,7 +26,10 @@
   "chat.stopped": "Parada",
   "chat.stoppedLower": "parada",
   "chat.tokens": "{n} tokens",
-  "chat.toolCalls": {"one": "{n} chamada de ferramenta", "other": "{n} chamadas de ferramenta"},
+  "chat.toolCalls": {
+    "one": "{n} chamada de ferramenta",
+    "other": "{n} chamadas de ferramenta"
+  },
   "chat.toolLimit": "parada no limite de {n} rodadas de ferramentas (mcp.max_rounds)",
   "chat.untitled": "Novo chat",
   "chat.you": "Você",
@@ -114,15 +117,24 @@
   "hist.editAnswerTitle": "Corrija o texto da resposta. Nenhuma solicitação é enviada.",
   "hist.editLabel": "Editar a resposta",
   "hist.editNote": "O raciocínio e as chamadas de ferramenta anteriores da resposta são removidos. Nenhuma solicitação é enviada.",
-  "hist.editRemoves": {"one": "Ao salvar, a {n} mensagem seguinte fica oculta. ", "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "},
+  "hist.editRemoves": {
+    "one": "Ao salvar, a {n} mensagem seguinte fica oculta. ",
+    "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "
+  },
   "hist.edited": "Editada",
-  "hist.editedHidden": {"one": "Resposta editada, {n} mensagem oculta", "other": "Resposta editada, {n} mensagens ocultas"},
+  "hist.editedHidden": {
+    "one": "Resposta editada, {n} mensagem oculta",
+    "other": "Resposta editada, {n} mensagens ocultas"
+  },
   "hist.editedOnly": "Resposta editada",
   "hist.empty": "A resposta está vazia",
   "hist.emptyText": "Escreva algo antes de salvar.",
   "hist.finishFirst": "Termine primeiro o que está aberto",
   "hist.finishFirstText": "Salve ou pressione Cancelar.",
-  "hist.hidden": {"one": "{n} mensagem oculta", "other": "{n} mensagens ocultas"},
+  "hist.hidden": {
+    "one": "{n} mensagem oculta",
+    "other": "{n} mensagens ocultas"
+  },
   "hist.lostText": "Este navegador guardou os nomes, não o conteúdo. Comece um novo chat e anexe-os de novo.",
   "hist.lostText2": "Este navegador guardou os nomes, não o conteúdo. Anexe-os de novo.",
   "hist.lostTitle": "É preciso anexar os arquivos de novo",
@@ -207,7 +219,10 @@
   "sidebar.delete": "Excluir este chat",
   "sidebar.deleteShort": "Excluir",
   "sidebar.expand": "Abrir a lista de chats",
-  "sidebar.foot": {"one": "{n} chat · guardado neste navegador", "other": "{n} chats · guardados neste navegador"},
+  "sidebar.foot": {
+    "one": "{n} chat · guardado neste navegador",
+    "other": "{n} chats · guardados neste navegador"
+  },
   "sidebar.nameFor": "Nome deste chat",
   "sidebar.noMatch": "Nenhum chat corresponde",
   "sidebar.none": "Ainda não há chats",
@@ -283,5 +298,19 @@
   "about.dsApplies": "aplica-se na próxima passagem",
   "about.dsNoSwitches": "Nenhum doador configurado: os seus interruptores aparecem com o seu perfil.",
   "about.common": "Comum",
-  "about.commonBand": "esta página e este PC: partilhados pelos dois modelos"
+  "about.commonBand": "esta página e este PC: partilhados pelos dois modelos",
+  "donor.load": "Carregar",
+  "donor.unload": "Descarregar",
+  "donor.loading": "Carregando…",
+  "donor.unloading": "Descarregando…",
+  "donor.loadTitle": "Carregar DeepSeek. O Qwen é descarregado primeiro.",
+  "donor.readyTitle": "DeepSeek está carregado e pronto. Descarregue-o para devolver a placa ao Qwen.",
+  "donor.loadingTitle": "DeepSeek está carregando",
+  "donor.unloadingTitle": "DeepSeek está descarregando",
+  "donor.loadConfirm": "Carregar DeepSeek descarrega o Qwen primeiro (os dois não cabem na memória).",
+  "donor.loadGo": "Carregar DeepSeek",
+  "donor.cancel": "Cancelar",
+  "donor.loaded": "DeepSeek carregado",
+  "donor.unloaded": "DeepSeek descarregado",
+  "donor.failed": "O doador não pôde {op}"
 }

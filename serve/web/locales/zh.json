@@ -26,7 +26,9 @@
   "chat.stopped": "已停止",
   "chat.stoppedLower": "已停止",
   "chat.tokens": "{n} 个 token",
-  "chat.toolCalls": {"other": "{n} 次工具调用"},
+  "chat.toolCalls": {
+    "other": "{n} 次工具调用"
+  },
   "chat.toolLimit": "已在 {n} 轮工具调用的上限处停止 (mcp.max_rounds)",
   "chat.untitled": "新聊天",
   "chat.you": "你",
@@ -114,15 +116,21 @@
   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
   "hist.editLabel": "编辑回答",
   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
-  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
+  "hist.editRemoves": {
+    "other": "保存会隐藏其后的 {n} 条消息。"
+  },
   "hist.edited": "已编辑",
-  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
+  "hist.editedHidden": {
+    "other": "回答已编辑，隐藏了 {n} 条消息"
+  },
   "hist.editedOnly": "回答已编辑",
   "hist.empty": "回答是空的",
   "hist.emptyText": "保存前请先写点内容。",
   "hist.finishFirst": "请先完成打开着的内容",
   "hist.finishFirstText": "保存它，或点击取消。",
-  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
+  "hist.hidden": {
+    "other": "已隐藏 {n} 条消息"
+  },
   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
   "hist.lostTitle": "需要重新添加附件",
@@ -207,7 +215,9 @@
   "sidebar.delete": "删除此聊天",
   "sidebar.deleteShort": "删除",
   "sidebar.expand": "展开聊天列表",
-  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
+  "sidebar.foot": {
+    "other": "{n} 个聊天 · 保存在此浏览器中"
+  },
   "sidebar.nameFor": "此聊天的名称",
   "sidebar.noMatch": "没有匹配的聊天",
   "sidebar.none": "还没有聊天",
@@ -283,5 +293,19 @@
   "about.dsApplies": "在下一次交接时生效",
   "about.dsNoSwitches": "未配置捐助方：其开关会随其配置一起出现。",
   "about.common": "通用",
-  "about.commonBand": "本页面和本机：两个模型共用"
+  "about.commonBand": "本页面和本机：两个模型共用",
+  "donor.load": "加载",
+  "donor.unload": "卸载",
+  "donor.loading": "加载中…",
+  "donor.unloading": "卸载中…",
+  "donor.loadTitle": "加载 DeepSeek。会先卸载 Qwen。",
+  "donor.readyTitle": "DeepSeek 已加载并就绪。卸载后显卡交还给 Qwen。",
+  "donor.loadingTitle": "DeepSeek 正在加载",
+  "donor.unloadingTitle": "DeepSeek 正在卸载",
+  "donor.loadConfirm": "加载 DeepSeek 会先卸载 Qwen（两者无法同时放进内存）。",
+  "donor.loadGo": "加载 DeepSeek",
+  "donor.cancel": "取消",
+  "donor.loaded": "DeepSeek 已加载",
+  "donor.unloaded": "DeepSeek 已卸载",
+  "donor.failed": "无法{op}供体"
 }

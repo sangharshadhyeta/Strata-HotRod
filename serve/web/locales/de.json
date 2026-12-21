@@ -26,7 +26,10 @@
   "chat.stopped": "Gestoppt",
   "chat.stoppedLower": "gestoppt",
   "chat.tokens": "{n} Tokens",
-  "chat.toolCalls": {"one": "{n} Werkzeugaufruf", "other": "{n} Werkzeugaufrufe"},
+  "chat.toolCalls": {
+    "one": "{n} Werkzeugaufruf",
+    "other": "{n} Werkzeugaufrufe"
+  },
   "chat.toolLimit": "bei der Grenze von {n} Werkzeugrunden gestoppt (mcp.max_rounds)",
   "chat.untitled": "Neuer Chat",
   "chat.you": "Sie",
@@ -114,15 +117,24 @@
   "hist.editAnswerTitle": "Den Text der Antwort korrigieren. Es wird keine Anfrage gesendet.",
   "hist.editLabel": "Antwort bearbeiten",
   "hist.editNote": "Das bisherige Denken und die Werkzeugaufrufe der Antwort werden entfernt. Es wird keine Anfrage gesendet.",
-  "hist.editRemoves": {"one": "Speichern blendet die {n} Nachricht danach aus. ", "other": "Speichern blendet die {n} Nachrichten danach aus. "},
+  "hist.editRemoves": {
+    "one": "Speichern blendet die {n} Nachricht danach aus. ",
+    "other": "Speichern blendet die {n} Nachrichten danach aus. "
+  },
   "hist.edited": "Bearbeitet",
-  "hist.editedHidden": {"one": "Antwort bearbeitet, {n} Nachricht ausgeblendet", "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"},
+  "hist.editedHidden": {
+    "one": "Antwort bearbeitet, {n} Nachricht ausgeblendet",
+    "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"
+  },
   "hist.editedOnly": "Antwort bearbeitet",
   "hist.empty": "Die Antwort ist leer",
   "hist.emptyText": "Schreiben Sie etwas, bevor Sie speichern.",
   "hist.finishFirst": "Schließen Sie zuerst ab, was offen ist",
   "hist.finishFirstText": "Speichern Sie es oder drücken Sie Abbrechen.",
-  "hist.hidden": {"one": "{n} Nachricht ausgeblendet", "other": "{n} Nachrichten ausgeblendet"},
+  "hist.hidden": {
+    "one": "{n} Nachricht ausgeblendet",
+    "other": "{n} Nachrichten ausgeblendet"
+  },
   "hist.lostText": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Starten Sie einen neuen Chat und hängen Sie sie erneut an.",
   "hist.lostText2": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Hängen Sie sie erneut an.",
   "hist.lostTitle": "Anhänge müssen erneut hinzugefügt werden",
@@ -207,7 +219,10 @@
   "sidebar.delete": "Diesen Chat löschen",
   "sidebar.deleteShort": "Löschen",
   "sidebar.expand": "Die Chatliste öffnen",
-  "sidebar.foot": {"one": "{n} Chat · in diesem Browser gespeichert", "other": "{n} Chats · in diesem Browser gespeichert"},
+  "sidebar.foot": {
+    "one": "{n} Chat · in diesem Browser gespeichert",
+    "other": "{n} Chats · in diesem Browser gespeichert"
+  },
   "sidebar.nameFor": "Name für diesen Chat",
   "sidebar.noMatch": "Kein Chat passt",
   "sidebar.none": "Noch keine Chats",
@@ -283,5 +298,19 @@
   "about.dsApplies": "gilt ab der nächsten Übergabe",
   "about.dsNoSwitches": "Kein Donor konfiguriert: seine Schalter erscheinen mit seinem Profil.",
   "about.common": "Allgemein",
-  "about.commonBand": "diese Seite und dieser PC: für beide Modelle gemeinsam"
+  "about.commonBand": "diese Seite und dieser PC: für beide Modelle gemeinsam",
+  "donor.load": "Laden",
+  "donor.unload": "Entladen",
+  "donor.loading": "Lädt…",
+  "donor.unloading": "Entlädt…",
+  "donor.loadTitle": "DeepSeek laden. Qwen wird vorher entladen.",
+  "donor.readyTitle": "DeepSeek ist geladen und bereit. Zum Entladen, damit die Karte wieder Qwen gehört.",
+  "donor.loadingTitle": "DeepSeek wird geladen",
+  "donor.unloadingTitle": "DeepSeek wird entladen",
+  "donor.loadConfirm": "Das Laden von DeepSeek entlädt zuerst Qwen (beide passen nicht gleichzeitig in den Speicher).",
+  "donor.loadGo": "DeepSeek laden",
+  "donor.cancel": "Abbrechen",
+  "donor.loaded": "DeepSeek geladen",
+  "donor.unloaded": "DeepSeek entladen",
+  "donor.failed": "Der Donor konnte nicht {op} werden"
 }

@@ -7146,6 +7146,21 @@ def make_handler(svc: Service):
                     return
                 self._json(409 if r == "busy" else 200, {"status": r})
                 return
+            if path in ("/donor/load", "/donor/unload") and not self._control_body():
+                return
+            if path in ("/donor/load", "/donor/unload") and not self._own_page("the donor can be loaded or unloaded"):
+                return
+            if path in ("/donor/load", "/donor/unload"):    # the Monitor's and About page's donor Load / Unload (step mode's donor)
+                mode = getattr(svc, "sequential", None)
+                if mode is None or not hasattr(mode, "load_donor"):
+                    self._json(404, {"error": {"type": "invalid_request_error", "message": "no donor in step mode is configured"}})
+                    return
+                try:
+                    rec = mode.load_donor() if path == "/donor/load" else mode.unload_donor()
+                    self._json(200, {"status": "loaded" if path == "/donor/load" else "unloaded", "donor": rec})
+                except HandoffFailed as e:
+                    self._json(409, {"error": {"type": "server_error", "message": str(e)}})
+                return
             if path == "/load":                              # load now, e.g. ahead of a request
                 try:
                     svc.load()

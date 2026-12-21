@@ -1189,10 +1189,48 @@ const isDonorSwitch = (s) => String(s.group || "").startsWith("donor") || String
 const DONOR_TILE_TOPIC = {donor: "serving", donor_speed: "speed", donor_memory: "memory", donor_learning: "learning", donor_quality: "quality", donor_serving: "serving"};
 const tileTopic = (s) => DONOR_TILE_TOPIC[s.group] || ENG_TOPICS[engTopic(s)] || "other";
 const engRoots = () => [$("eng-list"), $("ds-eng-list")];
+// the donor's Load / Unload (POST /donor/load, /donor/unload): the same states as Qwen's header button; a Load asks first
+// (Qwen unloads: both do not fit in memory).  dsOp is the request in flight; lastDonor the state the page last drew.
+let dsOp = null, lastDonor = null;
+function setDonorButton(text, title, disabled) {
+  const b = $("ds-load-btn");
+  b.textContent = text; b.title = title; b.disabled = disabled;
+}
+function drawDonorButton(d) {
+  if (!d) return;
+  if (dsOp === "load") return setDonorButton(tr("donor.loading", "Loading…"), tr("donor.loadingTitle", "DeepSeek is loading"), true);
+  if (dsOp === "unload") return setDonorButton(tr("donor.unloading", "Unloading…"), tr("donor.unloadingTitle", "DeepSeek is unloading"), true);
+  if (d.up === true) return setDonorButton(tr("donor.unload", "Unload"), tr("donor.readyTitle", "DeepSeek is loaded and ready. Unload it to give the card back to Qwen."), false);
+  return setDonorButton(tr("donor.load", "Load"), tr("donor.loadTitle", "Load DeepSeek. Qwen unloads first."), false);
+}
+function showDonorConfirm(on) { $("ds-load-confirm").hidden = !on; }
+async function donorRequest(op) {
+  dsOp = op; drawDonorButton(lastDonor); showDonorConfirm(false);
+  try {
+    const r = await fetch(op === "load" ? "donor/load" : "donor/unload", {method: "POST", headers: headers(true), body: "{}"});
+    let body = {};
+    try { body = await r.json(); } catch (e) { /* the connection dropped */ }
+    if (r.ok) toast("success", op === "load" ? tr("donor.loaded", "DeepSeek loaded") : tr("donor.unloaded", "DeepSeek unloaded"), "");
+    else toast("error", tr("donor.failed", "The donor did not {op}", {op}), (body.error && body.error.message) || `HTTP ${r.status}`);
+  } catch (e) {
+    toast("error", tr("donor.failed", "The donor did not {op}", {op}), String(e.message || e));
+  } finally {
+    dsOp = null;
+    drawDonorButton(lastDonor);
+  }
+}
+$("ds-load-btn").onclick = () => {
+  if (dsOp || !lastDonor) return;
+  if (lastDonor.up === true) donorRequest("unload"); else showDonorConfirm(true);
+};
+$("ds-load-go").onclick = () => donorRequest("load");
+$("ds-load-cancel").onclick = () => showDonorConfirm(false);
 function renderDonorAbout(eng) {
   const d = eng && eng.donor;
   $("about-ds").hidden = !d;
   if (!d) return;
+  lastDonor = d;
+  drawDonorButton(d);
   const p = d.profile || {};
   const id = d.reported_model || d.model || "";
   $("about-ds-name").textContent = "DeepSeek";        // the section's name (the model's name is in its facts)

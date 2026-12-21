@@ -26,7 +26,9 @@
   "chat.stopped": "중지됨",
   "chat.stoppedLower": "중지됨",
   "chat.tokens": "토큰 {n}개",
-  "chat.toolCalls": {"other": "도구 호출 {n}회"},
+  "chat.toolCalls": {
+    "other": "도구 호출 {n}회"
+  },
   "chat.toolLimit": "도구 라운드 한도 {n}회에서 중지됨 (mcp.max_rounds)",
   "chat.untitled": "새 채팅",
   "chat.you": "나",
@@ -114,15 +116,21 @@
   "hist.editAnswerTitle": "답변의 텍스트를 고칩니다. 요청은 전송되지 않습니다.",
   "hist.editLabel": "답변 편집",
   "hist.editNote": "답변의 이전 추론과 도구 호출이 제거됩니다. 요청은 전송되지 않습니다.",
-  "hist.editRemoves": {"other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "},
+  "hist.editRemoves": {
+    "other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "
+  },
   "hist.edited": "편집됨",
-  "hist.editedHidden": {"other": "답변을 편집했습니다. 메시지 {n}개 숨김"},
+  "hist.editedHidden": {
+    "other": "답변을 편집했습니다. 메시지 {n}개 숨김"
+  },
   "hist.editedOnly": "답변을 편집했습니다",
   "hist.empty": "답변이 비어 있습니다",
   "hist.emptyText": "저장하기 전에 내용을 입력하세요.",
   "hist.finishFirst": "먼저 열려 있는 것을 마무리하세요",
   "hist.finishFirstText": "저장하거나 취소를 누르세요.",
-  "hist.hidden": {"other": "메시지 {n}개 숨김"},
+  "hist.hidden": {
+    "other": "메시지 {n}개 숨김"
+  },
   "hist.lostText": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 새 채팅을 시작해 다시 첨부하세요.",
   "hist.lostText2": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 다시 첨부하세요.",
   "hist.lostTitle": "첨부 파일을 다시 추가해야 합니다",
@@ -207,7 +215,9 @@
   "sidebar.delete": "이 채팅 삭제",
   "sidebar.deleteShort": "삭제",
   "sidebar.expand": "채팅 목록 열기",
-  "sidebar.foot": {"other": "채팅 {n}개 · 이 브라우저에 저장됨"},
+  "sidebar.foot": {
+    "other": "채팅 {n}개 · 이 브라우저에 저장됨"
+  },
   "sidebar.nameFor": "이 채팅의 이름",
   "sidebar.noMatch": "일치하는 채팅이 없습니다",
   "sidebar.none": "아직 채팅이 없습니다",
@@ -283,5 +293,19 @@
   "about.dsApplies": "다음 인계부터 적용",
   "about.dsNoSwitches": "구성된 도너가 없습니다. 스위치는 프로필과 함께 나타납니다.",
   "about.common": "공통",
-  "about.commonBand": "이 페이지와 이 PC: 두 모델이 함께 씀"
+  "about.commonBand": "이 페이지와 이 PC: 두 모델이 함께 씀",
+  "donor.load": "불러오기",
+  "donor.unload": "내리기",
+  "donor.loading": "불러오는 중…",
+  "donor.unloading": "내리는 중…",
+  "donor.loadTitle": "DeepSeek 불러오기. Qwen을 먼저 내립니다.",
+  "donor.readyTitle": "DeepSeek이 불러와져 준비되었습니다. 내리면 카드를 Qwen에 돌려줍니다.",
+  "donor.loadingTitle": "DeepSeek을 불러오는 중",
+  "donor.unloadingTitle": "DeepSeek을 내리는 중",
+  "donor.loadConfirm": "DeepSeek을 불러오면 Qwen을 먼저 내립니다(둘은 메모리에 함께 들어가지 않습니다).",
+  "donor.loadGo": "DeepSeek 불러오기",
+  "donor.cancel": "취소",
+  "donor.loaded": "DeepSeek을 불러왔습니다",
+  "donor.unloaded": "DeepSeek을 내렸습니다",
+  "donor.failed": "도너가 {op}하지 못했습니다"
 }

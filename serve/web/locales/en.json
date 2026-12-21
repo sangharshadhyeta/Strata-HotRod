@@ -298,5 +298,19 @@
   "about.dsApplies": "applies at the next hand-off",
   "about.dsNoSwitches": "No donor is configured: its switches appear with its profile.",
   "about.common": "Common",
-  "about.commonBand": "this page and this PC: shared by both models"
+  "about.commonBand": "this page and this PC: shared by both models",
+  "donor.load": "Load",
+  "donor.unload": "Unload",
+  "donor.loading": "Loading…",
+  "donor.unloading": "Unloading…",
+  "donor.loadTitle": "Load DeepSeek. Qwen unloads first.",
+  "donor.readyTitle": "DeepSeek is loaded and ready. Unload it to give the card back to Qwen.",
+  "donor.loadingTitle": "DeepSeek is loading",
+  "donor.unloadingTitle": "DeepSeek is unloading",
+  "donor.loadConfirm": "Loading DeepSeek unloads Qwen first (both do not fit in memory).",
+  "donor.loadGo": "Load DeepSeek",
+  "donor.cancel": "Cancel",
+  "donor.loaded": "DeepSeek loaded",
+  "donor.unloaded": "DeepSeek unloaded",
+  "donor.failed": "The donor did not {op}"
 }

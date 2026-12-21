@@ -404,3 +404,8 @@ main { flex: 1; min-height: 0; display: flex; }
 /* a message may use the room a wide window gives the chat column (#3176 widened the column; the kit's 720px kept the messages narrow in it) */
 .st-msg { max-width: min(100%, 900px); }
 .st-toast .st-btn { white-space: nowrap; }
+
+/* the DeepSeek band's Load / Unload button (right of the band) and the confirm line under the band */
+.donor-load { margin-left: auto; }
+.donor-load-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: var(--st-s-3); padding: var(--st-s-3) var(--st-s-5); }
+.donor-load-confirm p { margin: 0; flex: 1 1 260px; }

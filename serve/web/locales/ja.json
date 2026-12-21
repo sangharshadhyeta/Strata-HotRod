@@ -26,7 +26,9 @@
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
   "chat.tokens": "{n} トークン",
-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
+  "chat.toolCalls": {
+    "other": "ツール呼び出し {n} 回"
+  },
   "chat.toolLimit": "ツールのラウンド上限 {n} 回で停止 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -114,15 +116,21 @@
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
+  "hist.editRemoves": {
+    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
+  },
   "hist.edited": "編集済み",
-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
+  "hist.editedHidden": {
+    "other": "回答を編集しました。{n} 件のメッセージを非表示"
+  },
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
+  "hist.hidden": {
+    "other": "{n} 件のメッセージを非表示"
+  },
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -207,7 +215,9 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
+  "sidebar.foot": {
+    "other": "{n} 件のチャット · このブラウザーに保存"
+  },
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",
@@ -283,5 +293,19 @@
   "about.dsApplies": "次の引き継ぎで適用",
   "about.dsNoSwitches": "ドナーが設定されていません。そのスイッチはプロファイルと一緒に表示されます。",
   "about.common": "共通",
-  "about.commonBand": "このページとこのPC: 両方のモデルで共有"
+  "about.commonBand": "このページとこのPC: 両方のモデルで共有",
+  "donor.load": "読み込む",
+  "donor.unload": "取り出す",
+  "donor.loading": "読み込み中…",
+  "donor.unloading": "取り出し中…",
+  "donor.loadTitle": "DeepSeek を読み込みます。先に Qwen を取り出します。",
+  "donor.readyTitle": "DeepSeek は読み込まれて使えます。取り出すとカードを Qwen に返します。",
+  "donor.loadingTitle": "DeepSeek を読み込み中",
+  "donor.unloadingTitle": "DeepSeek を取り出し中",
+  "donor.loadConfirm": "DeepSeek を読み込むと先に Qwen が取り出されます（両方はメモリに収まりません）。",
+  "donor.loadGo": "DeepSeek を読み込む",
+  "donor.cancel": "キャンセル",
+  "donor.loaded": "DeepSeek を読み込みました",
+  "donor.unloaded": "DeepSeek を取り出しました",
+  "donor.failed": "ドナーを{op}できませんでした"
 }

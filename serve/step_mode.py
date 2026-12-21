@@ -147,6 +147,36 @@ class StepMode:
     def is_donor(self, req: dict) -> bool:
         return req.get("model") == self.cfg.model
 
+    def _between_turns(self) -> None:
+        """The Monitor's Load / Unload of the donor: refused while a turn is in flight (the host decodes or the donor writes)."""
+        if self.view.thread is not None or self.host.busy():
+            raise HandoffFailed("a turn is in flight: the donor loads or unloads between turns")
+
+    def load_donor(self) -> dict:
+        """POST /donor/load: Qwen unloads first (its own unload, waited for), then the donor starts on its solo profile with the store and
+        cap computed from this PC's free memory.  Returns the start record (the donor's health answered its model name)."""
+        if self.launch is None:
+            raise HandoffFailed('the donor has no "donor_launch": it cannot start on demand')
+        self._between_turns()
+        r = self.host.unload()
+        if r not in ("unloaded", "not loaded"):
+            raise HandoffFailed(f"the host did not unload ({r}): the donor did not start; the host is unchanged")
+        mem = meminfo_mib()
+        if "MemAvailable" not in mem or "MemTotal" not in mem:
+            raise HandoffFailed("/proc/meminfo cannot be read: the donor store cannot be sized")
+        store, cap = DS.solo_store_cap(mem)
+        prof = self.cfg.profiles[self.cfg.profile]
+        _log(f"donor LOAD (by the Monitor): host unloaded, starting the {self.cfg.profile!r} profile")
+        return self.launch.start(prof["args"], prof["env"], store, cap)
+
+    def unload_donor(self) -> dict:
+        """POST /donor/unload: the donor stops by its exact PIDs.  Qwen reloads at the next chat request, as it does today."""
+        if self.launch is None:
+            raise HandoffFailed('the donor has no "donor_launch": nothing was started by this host')
+        self._between_turns()
+        _log("donor UNLOAD (by the Monitor)")
+        return self.launch.stop()
+
     def before_host_request(self, req: dict) -> None:
         with self.cond:
             if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
