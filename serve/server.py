@@ -6938,6 +6938,23 @@ def make_handler(svc: Service):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.answer_started = True
+            done = threading.Event()
+            sock = self.connection
+
+            def watch():                       # Esc / Ctrl+C / a closed tab: the step has nothing to write while a prompt is read, so ask the socket
+                while not done.wait(0.5):
+                    try:
+                        readable, _, _ = select.select([sock], [], [], 0)
+                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                    except (ConnectionError, TimeoutError):
+                        gone = True
+                    except (OSError, ValueError):
+                        return
+                    if gone:
+                        svc.sequential.client_gone()
+                        return
+
+            threading.Thread(target=watch, name="step-client-watch", daemon=True).start()
             try:
                 for line in lines:
                     self.wfile.write(line)
@@ -6950,6 +6967,12 @@ def make_handler(svc: Service):
                 self.wfile.flush()
                 if self.chat_entry is not None:
                     svc.api_chats.fail(self.chat_entry, str(e))
+            finally:
+                done.set()
+                try:
+                    lines.close()                  # a hang-up ends the step through its cleanup now
+                except Exception:
+                    pass
 
         def _absorb_sse(self, line):
             """One SSE event of the donor path, copied to the API chat view as the normal stream copies its items.  A line that

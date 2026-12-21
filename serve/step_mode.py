@@ -18,9 +18,11 @@ unloaded (the host never stays unloaded after a failed step). Each step is writt
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -177,6 +179,8 @@ class StepMode:
         self.cfg, self.host, self.th = cfg, host, th
         self.cond = threading.Condition()
         self.writing = False
+        self._open = []                    # the loopback requests (the host's, the donor's) that are being read now
+        self._open_lock = threading.Lock()
         self.seq = 0
         self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
         self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
@@ -267,6 +271,35 @@ class StepMode:
                 b = thinking_off(b)
         return b
 
+    @contextlib.contextmanager
+    def _tracked(self, resp):
+        with self._open_lock:
+            self._open.append(resp)
+        try:
+            yield resp
+        finally:
+            with self._open_lock:
+                if resp in self._open:
+                    self._open.remove(resp)
+
+    def client_gone(self) -> None:
+        """The client hung up (Esc, Ctrl+C, a closed tab): the requests this step has open are closed now - the host's prompt read and the
+        donor's are cancelled by their own server when their connection drops - and the step ends through its cleanup (the donor is
+        stopped, the host loaded again).  Without it a step blocked on a prompt read saw the hang-up only at its next write."""
+        with self._open_lock:
+            open_now = list(self._open)
+        for resp in open_now:
+            try:
+                resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)    # wakes a read blocked on it
+            except (AttributeError, OSError):
+                pass
+            try:
+                resp.close()
+            except OSError:
+                pass
+        if open_now:
+            _log(f"the client hung up: {len(open_now)} open request(s) closed")
+
     def _host_stream(self, body: dict):
         """Yields (t, finish_reason, field, text) per SSE event of the host's loopback request; t from the request start."""
         # X-Strata-Page: the host's part is part of the one client request, so the API chat view does not list it again
@@ -281,7 +314,7 @@ class StepMode:
             raise HandoffFailed(f"the host refused the request: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}") from None
         except OSError as e:
             raise HandoffFailed(f"the host did not answer ({type(e).__name__}: {e})") from None
-        with resp:
+        with resp, self._tracked(resp):
             for line in resp:
                 if not line.startswith(b"data:") or b"[DONE]" in line:
                     continue
@@ -333,7 +366,7 @@ class StepMode:
         except OSError as e:
             raise HandoffFailed(f"the donor did not answer the request ({type(e).__name__}: {e})") from None
         finish, t_first, seen_done = None, None, False
-        with resp:
+        with resp, self._tracked(resp):
             for line in resp:
                 if b"[DONE]" in line:
                     seen_done = True

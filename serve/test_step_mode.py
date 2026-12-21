@@ -36,6 +36,7 @@ class Servers:
         self.trace_path, self.log, self.trace_on = trace_path, log, True
         self.host_tool_call = False
         self.cont_loops_left = 0
+        self.host_stall = 0                              # seconds the host's first part reads its prompt (nothing written)
         self.donor_loops = False                         # the donor goes round in circles (the same text again and again)
         me = self
 
@@ -53,6 +54,8 @@ class Servers:
                 self.end_headers()
                 try:
                     cont = bool(body.get("strata_assistant_prefix"))
+                    if me.host_stall and not cont:
+                        time.sleep(me.host_stall)
                     n, groups = (12, 1) if cont else (HOST_EVENTS, 5)
                     if me.host_tool_call and not cont:       # a tool-using agent: the host reasons a little, then calls a tool
                         n, groups = 3, 1
@@ -386,6 +389,21 @@ class StepModeEvict(unittest.TestCase):
         self.assertLess(rec["donor"]["cut_chars"], rec["donor"]["chars"])      # the repetition is not in the text the models keep
         self.assertLess(rec["donor"]["chars"], 400 * 90)                        # stopped well before the donor's whole stream
         self.assertIn("[DONE]", out)
+
+    def test_a_client_that_hangs_up_during_the_prompt_read_ends_the_step_at_once(self):
+        self.srv.host_stall = 20
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        result = []
+        t = threading.Thread(target=lambda: result.append(self.run_step(sm, self.request())), daemon=True)
+        t0 = time.perf_counter()
+        t.start()
+        time.sleep(0.6)
+        sm.client_gone()                                  # Esc in the client: the step is blocked on the host's prompt read
+        t.join(8)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.perf_counter() - t0, 8)      # not the 20 s the host would have taken
+        self.assertEqual(self.log.count("UNLOAD"), 0)     # the host was never unloaded (no hand-off yet)
 
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
