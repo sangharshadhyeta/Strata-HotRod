@@ -147,6 +147,11 @@ class StepConfig:
         # the most hand-offs in one reply: the first part's trigger and then each continuation's (a continuation that repeats itself
         # again hands over again); 1 = the earlier behaviour (one hand-off, the continuation runs to its own end)
         self.max_handoffs = int(step.get("max_handoffs", 5))
+        # a continuation that repeats itself again after a hand-off (the second loop) ends the reply instead of handing over once more: a client
+        # with tools (a harness such as Pi) is asked to compact its conversation (the error says "reduce the length of the messages", which it
+        # reads as a context overflow: it compacts and retries), any other client just gets the reply ended there.  False = hand over again
+        # (up to max_handoffs), the earlier behaviour (21 Dec: the user's choice)
+        self.compact_on_second_loop = bool(step.get("compact_on_second_loop", True))
         if self.max_handoffs < 1:
             raise ValueError('"sequential".step.max_handoffs must be at least 1')
         # a repeated loop gets the donor more room: from the 2nd hand-off on its part is later_cap_factor times the step cap, and from
@@ -646,7 +651,7 @@ class StepMode:
             again = False
             gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
             answer_started = False
-            loop_ended = False
+            loop_ended = second_loop = False
             for tt, fin, f2, text in gen2:
                 fin2 = fin or fin2
                 if not text:
@@ -662,7 +667,9 @@ class StepMode:
                     answer_started = True
                 yield _sse(_delta(req, f2, text))
                 if not tool_called2 and trig2.add(tt, text):
-                    if round_i + 1 < cfg.max_handoffs:
+                    if cfg.compact_on_second_loop:
+                        loop_ended = second_loop = True
+                    elif round_i + 1 < cfg.max_handoffs:
                         again = True
                     else:                                       # the last hand-off is used: the reply ends here, it does not loop to the limit
                         loop_ended = True
@@ -681,9 +688,14 @@ class StepMode:
             rec.setdefault("rounds", []).append({"round": round_i + 1, "donor_chars": len(cut_text), "continuation_chars": sum(len(x) for x in tail),
                                                  "handed_off_again": again, "trigger_chunk": trig2.fired if (again or loop_ended) else None,
                                                  "ended_on_loop": loop_ended})
+            compact = second_loop and bool(req.get("tools"))
             if loop_ended:
-                rec["outcome"] = "ended_on_loop"
-                _log(f"the continuation repeats itself (chunk {trig2.fired}) after the last hand-off ({cfg.max_handoffs}): the reply ends here")
+                rec["outcome"] = "second_loop_compact" if compact else ("second_loop_pause" if second_loop else "ended_on_loop")
+                if second_loop:
+                    _log(f"the continuation repeats itself (chunk {trig2.fired}) after a hand-off: "
+                         + ("the client is asked to compact its conversation" if compact else "the reply ends here (paused)"))
+                else:
+                    _log(f"the continuation repeats itself (chunk {trig2.fired}) after the last hand-off ({cfg.max_handoffs}): the reply ends here")
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 tail_text = "".join(tail)
@@ -693,8 +705,17 @@ class StepMode:
                 round_i += 1
                 continue
             break
+        if rec.get("outcome") == "second_loop_compact":
+            yield _sse({"error": {"type": "invalid_request_error", "message": COMPACT_MESSAGE}})
+            yield b"data: [DONE]\n\n"
+            return
         yield _sse(_finish_chunk(req, "tool_calls" if tool_called2 else "stop"))
         yield b"data: [DONE]\n\n"
+
+
+# a harness reads this as a context overflow ("reduce the length of the messages"), compacts its conversation and retries
+COMPACT_MESSAGE = ("the reply keeps repeating itself after a hand-off to the second model: reduce the length of the messages "
+                   "(compact the conversation) and try again")
 
 
 def _tool_delta(req: dict, calls_json: str) -> dict:

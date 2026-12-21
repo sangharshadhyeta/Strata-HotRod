@@ -50,6 +50,7 @@ HOST = [
     ("step.cap", "num", ("step", "cap"), {"min": 1, "whole": True}),
     ("step.win", "num", ("step", "win"), {"min": 1, "whole": True}),
     ("step.think_on_handoff", "bool", ("step", "think_on_handoff"), {}),
+    ("step.compact_on_second_loop", "bool", ("step", "compact_on_second_loop"), {}),
     ("step.max_handoffs", "num", ("step", "max_handoffs"), {"min": 1, "whole": True}),
     ("step.later_cap_factor", "num", ("step", "later_cap_factor"), {"min": 1}),
     ("step.donor_completes_from", "num", ("step", "donor_completes_from"), {"min": 0, "whole": True}),
@@ -155,6 +156,7 @@ HELP = {
     "step.win": "Step mode: the donor's step rule window, in tokens (the relay's WIN); applies at the next hand-off",
     "step.later_cap_factor": "Step mode: from the 2nd hand-off on the donor's part is this many times the step cap (default 2): a loop that came back gets the donor more room before the hand-back; applies at the next hand-off",
     "step.donor_completes_from": "Step mode: from this hand-off on (default 3) the donor completes the reply to its own end and there is no hand-back; 0 = never; applies at the next hand-off",
+    "step.compact_on_second_loop": "Step mode: a continuation that repeats itself again after a hand-off ends the reply (default on): a client with tools is asked to compact its conversation, any other client just stops there; off = hand over again, up to the most hand-offs",
     "step.max_handoffs": "Step mode: the most hand-offs in one reply (the first part's trigger, then each continuation's: a continuation that repeats itself again hands over again); 1 = one hand-off (default 5); after the last one a reply that repeats itself again ends there instead of running to the limit; applies at the next hand-off",
     "step.think_on_handoff": "Step mode: the donor and the host's continuation keep the thinking state of the first part (default: when the text so far is the host's thinking, the donor completes the thinking and the host carries on from where the donor left it). Off forces thinking off for both: the text then sits in the answer position; applies at the next hand-off",
 }

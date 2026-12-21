@@ -320,6 +320,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 1                      # the first continuation loops, the second one does not
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
+        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 3
         self.run_step(sm, self.request())
@@ -334,6 +335,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 9                      # every continuation loops
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
+        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 2
         out = b"".join(self.run_step(sm, self.request())).decode()
@@ -348,6 +350,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 1
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
+        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 5
         sm.cfg.donor_completes_from = 0                   # never complete: only the growth is tested
@@ -361,6 +364,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 9                      # every continuation loops
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
+        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 5
         sm.cfg.donor_completes_from = 3
@@ -404,6 +408,31 @@ class StepModeEvict(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertLess(time.perf_counter() - t0, 8)      # not the 20 s the host would have taken
         self.assertEqual(self.log.count("UNLOAD"), 0)     # the host was never unloaded (no hand-off yet)
+
+    def test_a_second_loop_after_a_hand_off_asks_a_harness_to_compact(self):
+        self.srv.cont_loops_left = 9
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        req = self.request()
+        req["tools"] = [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object", "properties": {}}}}]
+        out = b"".join(self.run_step(sm, req)).decode()
+        self.assertEqual(self.log.count("UNLOAD"), 1)     # one hand-off, no second one
+        self.assertEqual(self.record()["outcome"], "second_loop_compact")
+        self.assertIn("reduce the length of the messages", out)
+        self.assertIn("[DONE]", out)
+        self.assertGreaterEqual(self.log.count("STOP"), 1)
+
+    def test_a_second_loop_for_a_plain_client_pauses_the_reply(self):
+        self.srv.cont_loops_left = 9
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        out = b"".join(self.run_step(sm, self.request())).decode()
+        self.assertEqual(self.log.count("UNLOAD"), 1)
+        self.assertEqual(self.record()["outcome"], "second_loop_pause")
+        self.assertNotIn("reduce the length of the messages", out)
+        self.assertIn("[DONE]", out)
 
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
