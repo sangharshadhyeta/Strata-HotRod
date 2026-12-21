@@ -325,6 +325,24 @@ class StepModeEvict(unittest.TestCase):
         self.assertTrue(rounds[0]["handed_off_again"])
         self.assertFalse(rounds[1]["handed_off_again"])
 
+    def test_after_the_last_hand_off_a_looping_reply_ends_instead_of_running_on(self):
+        self.srv.cont_loops_left = 9                      # every continuation loops
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 2
+        out = b"".join(self.run_step(sm, self.request())).decode()
+        self.assertEqual(self.log.count("UNLOAD"), 2)     # two hand-offs, then no third
+        rec = self.record()
+        self.assertEqual(rec["outcome"], "ended_on_loop")
+        self.assertTrue(rec["rounds"][-1]["ended_on_loop"])
+        self.assertIn("[DONE]", out)                      # the stream is closed cleanly
+        self.assertGreaterEqual(self.log.count("STOP"), 2)   # the host was stopped, not left to run to its limit
+
+    def test_the_default_limit_is_five(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        self.assertEqual(self.make(host, launch).cfg.max_handoffs, 5)
+
     def test_the_limit_of_one_keeps_the_single_hand_off(self):
         self.srv.cont_loops_left = 5
         host, launch = FakeHost(self.log), FakeLaunch(self.log)

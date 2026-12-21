@@ -143,7 +143,7 @@ class StepConfig:
         self.think_on_handoff = bool(step.get("think_on_handoff", True))
         # the most hand-offs in one reply: the first part's trigger and then each continuation's (a continuation that repeats itself
         # again hands over again); 1 = the earlier behaviour (one hand-off, the continuation runs to its own end)
-        self.max_handoffs = int(step.get("max_handoffs", 3))
+        self.max_handoffs = int(step.get("max_handoffs", 5))
         if self.max_handoffs < 1:
             raise ValueError('"sequential".step.max_handoffs must be at least 1')
         self.donor_timeout_s = float(cfg.get("donor_timeout_s", DEFAULT_TIMEOUT_S))
@@ -569,6 +569,7 @@ class StepMode:
             again = False
             gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
             answer_started = False
+            loop_ended = False
             for tt, fin, f2, text in gen2:
                 fin2 = fin or fin2
                 if not text:
@@ -583,17 +584,29 @@ class StepMode:
                 if f2 not in THINK:
                     answer_started = True
                 yield _sse(_delta(req, f2, text))
-                if not tool_called2 and round_i + 1 < cfg.max_handoffs and trig2.add(tt, text):
-                    again = True
+                if not tool_called2 and trig2.add(tt, text):
+                    if round_i + 1 < cfg.max_handoffs:
+                        again = True
+                    else:                                       # the last hand-off is used: the reply ends here, it does not loop to the limit
+                        loop_ended = True
                     break
             gen2.close()
+            if loop_ended:
+                self.host.stop()
+                t_wait = time.perf_counter()
+                while self.host.busy() and time.perf_counter() - t_wait < 60:
+                    time.sleep(0.05)
             p2.update({"tokens": len(tail), "chars": sum(len(x) for x in tail), "finish": fin2,
                        "total_s": round(time.perf_counter() - t, 3)})
             rec["reloaded"] = True
             rec["total_s"] = round(time.perf_counter() - t_start, 3)
             rec["texts"] = {"qwen_part1": qwen_full, "prefix_used": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
             rec.setdefault("rounds", []).append({"round": round_i + 1, "donor_chars": len(cut_text), "continuation_chars": sum(len(x) for x in tail),
-                                                 "handed_off_again": again, "trigger_chunk": trig2.fired if again else None})
+                                                 "handed_off_again": again, "trigger_chunk": trig2.fired if (again or loop_ended) else None,
+                                                 "ended_on_loop": loop_ended})
+            if loop_ended:
+                rec["outcome"] = "ended_on_loop"
+                _log(f"the continuation repeats itself (chunk {trig2.fired}) after the last hand-off ({cfg.max_handoffs}): the reply ends here")
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 tail_text = "".join(tail)
