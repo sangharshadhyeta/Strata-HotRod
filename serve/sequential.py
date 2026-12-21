@@ -6,9 +6,11 @@ Hand-off (a donor request), in order:
   1. STOP the host's running request (if one runs), SAVE the host's session (engine SAVE, through the FIFO).
   2. PARK the host (engine PARK: its expert cache, dense weights and drafter leave the card), then RAM give-back.
   3. A session within the donor's native tail (cfg.tail, the relay's tail): nothing more, the donor reads the whole chat itself.
-     A longer session: donor head read (the request without its assistant prefix) + SAVEKEPT -> head file.
-  4. Longer session with an assistant prefix: map (subprocess: handoff_map_cli.py, device from config) of the host session
-     beyond the native tail + the prefix ids -> hybrid file; donor ADOPT.
+     A longer session: donor head read (an empty chat: the template's start only) + SAVEKEPT -> head file.
+  4. Longer session: the host session's own text (handoff_map_cli --print-text) is encoded by the donor; the map (subprocess:
+     handoff_map_cli.py, device from config) maps those ids -> hybrid file; donor ADOPT; the hybrid's remaining session ids
+     (the native tail) and the new question's ids are APPENDed, so the donor reads them natively.  No caller-chosen text is mapped:
+     a request carrying "strata_assistant_prefix" is refused.
   5. Donor VRAM: its expert arena grows to the reserve asked (its own floor stops it).
   6. The donor's own answer is streamed to the client.
 Hand-back (the host's next request): donor VRAM shrinks to the whole card (its floor), host UNPARK (verify must be ok),
@@ -161,9 +163,10 @@ def donor_body(cfg: "Config", req: dict) -> dict:
 
 
 def head_body(req: dict) -> dict:
-    """The donor's head read: the request without its assistant prefix, one token, prefill only (the engine keeps the read)."""
+    """The donor's head read: an empty chat (the template's start only; the history is mapped and the question is APPENDed),
+    one token, prefill only (the engine keeps the read)."""
     b = dict(req)
-    b.pop("strata_assistant_prefix", None)
+    b["messages"] = []
     b["max_tokens"] = 1
     b["stream"] = False
     b["strata_prefill"] = True
@@ -208,12 +211,31 @@ def map_wrapper_for(cfg: Config) -> list:
 
 def map_argv(cfg: Config, wrapper: list, qwen_slot: str, head: str, head_len: int, ids_file: str, out: str) -> list:
     return list(wrapper) + [cfg.map_python, cfg.map_cmd, "--qwen-slot", qwen_slot, "--ds-head", head,
-                            "--head-len", str(head_len), "--prefix-ids", ids_file, "--out", out,
+                            "--head-len", str(head_len), "--session-ids", ids_file, "--out", out,
                             "--device", cfg.map_device, "--tail", str(cfg.tail)]
 
 
 def ids_argv(cfg: Config, wrapper: list, qwen_slot: str, ids_out: str) -> list:
     return list(wrapper) + [cfg.map_python, cfg.map_cmd, "--print-ids", "--qwen-slot", qwen_slot, "--ids-out", ids_out]
+
+
+def text_argv(cfg: Config, wrapper: list, qwen_slot: str, text_out: str) -> list:
+    return list(wrapper) + [cfg.map_python, cfg.map_cmd, "--print-text", "--qwen-slot", qwen_slot, "--text-out", text_out]
+
+
+def last_user_text(req: dict) -> str:
+    """The text of the request's last user turn: the question the donor reads natively after the hybrid."""
+    for m in reversed(req.get("messages") or []):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            parts = [p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text"]
+            return "\n".join(parts)
+        break
+    raise HandoffFailed("the donor request has no user turn to answer")
 
 
 def donor_post(cfg: Config, path: str, body: dict) -> dict:
@@ -344,6 +366,11 @@ class Sequential:
             else:
                 self._head_map_adopt(req, tag)
             self._donor_call("/v1/vram", {"reserve_mib": self.cfg.donor_reserve_mib}, "the donor's VRAM grow")
+            if self.held.get("rest") is not None:              # the native tail and the question, read after ADOPT
+                q_ids = self._donor_call("/v1/strata/encode", {"text": last_user_text(req)}, "the donor's encode of the question")
+                ids = self.held["rest"] + [int(x) for x in q_ids.get("ids") or []]
+                self._donor_call("/v1/strata/append", {"ids": ids}, "the donor's APPEND of the tail and the question")
+                _log(f"donor APPEND: {len(ids)} ids (the native tail and the question)")
             _log("donor holds the card")
         except HandoffFailed:
             self._abort_hand_off(parked)
@@ -353,23 +380,37 @@ class Sequential:
             raise HandoffFailed(f"hand-off failed: {type(e).__name__}: {e}") from None
 
     def _head_map_adopt(self, req: dict, tag: str) -> None:
-        """The donor's head read and SAVEKEPT; with an assistant prefix, the map of the host session beyond the native tail and
-        ADOPT of the hybrid."""
+        """The donor's head read and SAVEKEPT; the map of the host session's own text beyond the native tail, ADOPT of the hybrid.
+        The remaining session ids and the question's ids are APPENDed after the donor's VRAM grow (serve_donor's order)."""
         head_name = f"head_{tag}.bin"
         self.held["head"] = os.path.join(self.cfg.donor_slot_dir, head_name)
         self._donor_call("/v1/chat/completions", head_body(req), "the donor's head read")
         self._donor_call("/v1/strata/save_kept", {"file": head_name}, "the donor's SAVEKEPT")
-        prefix = req.get("strata_assistant_prefix")
-        if isinstance(prefix, str) and prefix:
-            self._map_and_adopt(tag, prefix)
+        self._map_and_adopt(tag)
 
-    def _map_and_adopt(self, tag: str, prefix: str) -> None:
-        ids = self._donor_call("/v1/strata/encode", {"text": prefix}, "the donor's encode").get("ids")
+    def _session_ids(self, tag: str) -> list:
+        """The host session's own text (handoff_map_cli --print-text) encoded by the donor: the ids the map converts."""
+        text_file = os.path.join(self.cfg.host_slot_dir, f"text_{tag}.txt")
+        wrapper = map_wrapper_for(self.cfg)
+        try:
+            subprocess.run(text_argv(self.cfg, wrapper, self.held["qs"], text_file), capture_output=True,
+                           timeout=self.cfg.map_timeout_s, check=True)
+            with open(text_file, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, subprocess.SubprocessError) as e:
+            raise HandoffFailed(f"the host session's text could not be read ({type(e).__name__})") from None
+        if not text:
+            raise HandoffFailed("the host session has no text to map")
+        ids = self._donor_call("/v1/strata/encode", {"text": text}, "the donor's encode of the session").get("ids")
         if not isinstance(ids, list) or not ids:
             raise HandoffFailed("the donor's encode gave no ids")
-        ids_file = os.path.join(self.cfg.donor_slot_dir, f"pre_{tag}.ids")
+        return [int(x) for x in ids]
+
+    def _map_and_adopt(self, tag: str) -> None:
+        ses = self._session_ids(tag)
+        ids_file = os.path.join(self.cfg.donor_slot_dir, f"ses_{tag}.ids")
         with open(ids_file, "w", encoding="ascii") as f:
-            f.write(",".join(str(int(x)) for x in ids) + "\n")
+            f.write(",".join(str(x) for x in ses) + "\n")
         hyb_name = f"hyb_{tag}.bin"
         hyb = os.path.join(self.cfg.donor_slot_dir, hyb_name)
         head_len = head_token_count(self.held["head"][:-4] + ".meta")
@@ -385,8 +426,15 @@ class Sequential:
                 raise HandoffFailed("the map was killed (exit 137: its memory cap or the OOM killer)")
             last = (p.stderr or p.stdout or "").strip().splitlines()[-1:] or ["no message"]
             raise HandoffFailed(f"the map failed (exit {p.returncode}): {last[0][:300]}")
+        try:
+            p0 = int(json.loads(p.stdout.strip().splitlines()[-1])["P0"])
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise HandoffFailed("the map gave no P0 (its answer line is not the conversion's stats)") from None
+        if p0 < head_len:
+            raise HandoffFailed(f"the map's P0 {p0} is inside the head ({head_len} tokens)")
         _log(f"map done in {time.perf_counter() - t0:.1f} s: {p.stdout.strip()[:300]}")
         self._donor_call("/v1/strata/adopt", {"file": hyb_name}, "the donor's ADOPT")
+        self.held["rest"] = ses[p0 - head_len:]            # the session ids the hybrid does not hold: the donor reads them natively
 
     def _abort_hand_off(self, parked: bool) -> None:
         self._abort_host(parked)
@@ -395,6 +443,10 @@ class Sequential:
     def serve_donor(self, req: dict):
         """A donor request: hand the card over, then the donor's answer.  Returns (content type, iterator of byte lines).
         HandoffFailed before the answer starts (the server answers 502)."""
+        if "strata_assistant_prefix" in req:       # refused before any step: the hand-off never maps caller-chosen text
+            raise HandoffFailed('the donor request carries "strata_assistant_prefix": refused (the hand-off maps the saved '
+                                "session itself; send the question as the last user turn)")
+        last_user_text(req)                        # no user turn: refused before any step
         with self.cond:
             if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
                 raise HandoffFailed("the donor is still writing; try again when it has finished")

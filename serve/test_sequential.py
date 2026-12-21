@@ -23,16 +23,21 @@ from serve.server import EngineDied, StrataEngine
 # the fake map converter: writes the output (and its .meta) unless FAKE_MAP_FAIL is set; prints one JSON line like the real one
 FAKE_MAP = r'''
 import json, os, sys
-if os.environ.get("FAKE_MAP_FAIL"):
-    print("handoff_map_cli: ValueError: the prefix text was not found", file=sys.stderr); sys.exit(1)
 if "--print-ids" in sys.argv:
     out = sys.argv[sys.argv.index("--ids-out") + 1]
     open(out, "w").write(os.environ.get("FAKE_SAVED_IDS", "1,2,3") + "\n"); sys.exit(0)
+if "--print-text" in sys.argv:
+    out = sys.argv[sys.argv.index("--text-out") + 1]
+    open(out, "w", encoding="utf-8").write("the host session text\n"); sys.exit(0)
+if os.environ.get("FAKE_MAP_FAIL"):
+    print("handoff_map_cli: ValueError: the session text was not found", file=sys.stderr); sys.exit(1)
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
+open(out + ".argv", "w").write(json.dumps(args))          # the test reads the converter's argv
 open(out, "wb").write(b"hyb")
 open(out[:-4] + ".meta", "wb").write(b"meta")
-print(json.dumps({"P": 10, "P0": 8, "head": int(args[args.index("--head-len") + 1]), "device": args[args.index("--device") + 1]}))
+head = int(args[args.index("--head-len") + 1])
+print(json.dumps({"P": head + 3, "P0": head, "head": head, "device": args[args.index("--device") + 1]}))
 '''
 
 # the fake Qwen engine process: READY, then one reply per control line (FAKE_PARK_REFUSE / FAKE_VERIFY_FAIL change the answers)
@@ -75,6 +80,9 @@ class FakeDonor:
 
     def __init__(self, tmp: str):
         self.calls, self.fail, self.die_midstream, self.tmp = [], {}, False, tmp
+        self.bodies = {}                  # route -> the last JSON body the route received
+        self.encodes = []                 # every /v1/strata/encode body, in order
+        self.all = []                     # (route, body) of every call, in order
         donor = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -86,6 +94,10 @@ class FakeDonor:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 donor.calls.append(self.path)
+                donor.bodies[self.path] = body
+                donor.all.append((self.path, body))
+                if self.path == "/v1/strata/encode":
+                    donor.encodes.append(body)
                 if self.path in donor.fail:
                     self.send_response(donor.fail[self.path]); self.send_header("Content-Type", "application/json"); self.end_headers()
                     self.wfile.write(b'{"error": {"message": "refused by the test"}}')
@@ -109,6 +121,8 @@ class FakeDonor:
                     return self._json({"status": "ok", "answer": "SAVEDKEPT"})
                 if self.path == "/v1/strata/adopt":
                     return self._json({"status": "ok", "answer": "ADOPTED"})
+                if self.path == "/v1/strata/append":
+                    return self._json({"status": "ok", "answer": "APPENDED 0 0"})
                 if self.path == "/v1/vram":
                     return self._json({"status": "ok", "vram_free_mib": 1000})
                 self.send_response(404); self.end_headers()
@@ -193,10 +207,10 @@ class Base(unittest.TestCase):
         c.update(over)
         return c
 
-    def req(self, stream=True, prefix="hello"):
+    def req(self, stream=True, prefix=None):
         r = {"model": "deepseek-donor", "messages": [{"role": "user", "content": "q"}], "stream": stream}
         if prefix is not None:
-            r["strata_assistant_prefix"] = prefix
+            r["strata_assistant_prefix"] = prefix      # refused by the hand-off (see test_prefix_field_is_refused)
         return r
 
     def answer(self, r):
@@ -232,10 +246,17 @@ class Pure(unittest.TestCase):
         self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": 0})["temperature"], 0)   # the client's own value wins
         self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": None})["temperature"], 0.6)
 
-    def test_head_body_strips_prefix_and_prefills(self):
-        b = S.head_body({"model": "d", "messages": [], "strata_assistant_prefix": "x", "stream": True, "max_tokens": 900})
-        self.assertNotIn("strata_assistant_prefix", b)
+    def test_head_body_is_an_empty_chat_that_prefills(self):
+        b = S.head_body({"model": "d", "messages": [{"role": "user", "content": "q"}], "stream": True, "max_tokens": 900})
+        self.assertEqual(b["messages"], [])
         self.assertEqual((b["max_tokens"], b["stream"], b["strata_prefill"]), (1, False, True))
+
+    def test_last_user_turn_is_the_question(self):
+        self.assertEqual(S.last_user_text({"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                                                        {"role": "user", "content": "c"}]}), "c")
+        self.assertEqual(S.last_user_text({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]}), "x")
+        with self.assertRaises(S.HandoffFailed):
+            S.last_user_text({"messages": [{"role": "assistant", "content": "b"}]})
 
     def test_head_token_count_reads_the_meta(self):
         p = os.path.join(tempfile.mkdtemp(), "h.meta")
@@ -284,7 +305,8 @@ class HandOff(Base):
         self.assertIn(b'"content":"b"', body)
         self.assertIn(b"[DONE]", body)
         self.assertEqual(self.donor.calls, ["/v1/chat/completions", "/v1/strata/save_kept", "/v1/strata/encode",
-                                            "/v1/strata/adopt", "/v1/vram", "/v1/chat/completions"])
+                                            "/v1/strata/adopt", "/v1/vram", "/v1/strata/encode", "/v1/strata/append",
+                                            "/v1/chat/completions"])
         pins = [c for c in self.calls if c.startswith("pin")]
         self.assertEqual(pins[0], 'pin {"active": true, "phase": "read"}')
         self.assertEqual(pins[1], 'pin {"active": true, "phase": "write"}')
@@ -295,9 +317,8 @@ class HandOff(Base):
 
     def test_stop_before_save_when_a_request_runs(self):
         self.host._busy = True
-        self.answer(self.req(prefix=None))
+        self.answer(self.req())
         self.assertEqual(self.calls[:2], ["host STOP", "host SAVE"])
-        self.assertNotIn("/v1/strata/adopt", self.donor.calls)          # no prefix: no map, no ADOPT
 
     def test_map_gets_device_auto_and_adopt_follows(self):
         self.answer(self.req())
@@ -374,10 +395,34 @@ class NativeTail(Base):
         self.answer(self.req())
         self.assertIn("/v1/strata/adopt", self.donor.calls)
 
-    def test_long_session_maps_with_the_saved_ids(self):
+    def test_prefix_field_is_refused(self):
+        """(c) a request carrying strata_assistant_prefix is refused before any step: no SAVE, no PARK, no donor call."""
+        with self.assertRaises(S.HandoffFailed) as cm:
+            self.seq.serve_donor(self.req(prefix="The three facts you asked me to remember are:"))
+        self.assertIn("strata_assistant_prefix", str(cm.exception))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.donor.calls, [])
+        self.assertIsNone(self.seq.held)
+
+    def test_long_session_maps_its_own_text_then_reads_the_question_natively(self):
+        """(a) a session of 290 tokens: the converter gets the session's own ids (the donor's encode of the session text), no
+        caller text and no prefix flag; after ADOPT the question is APPENDed (natively), then the donor answers."""
+        self.host.saved_tokens = 290
         self.answer(self.req())
-        self.assertEqual(self.donor.calls[:3], ["/v1/chat/completions", "/v1/strata/save_kept", "/v1/strata/encode"])
-        self.assertTrue(any(f.startswith("pre_") and f.endswith(".ids") for f in os.listdir(self.tmp)))
+        self.assertEqual(self.donor.calls[:4], ["/v1/chat/completions", "/v1/strata/save_kept", "/v1/strata/encode", "/v1/strata/adopt"])
+        self.assertEqual(self.donor.encodes, [{"text": "the host session text\n"}, {"text": "q"}])   # the session's text, then the question
+        heads = [b for p, b in self.donor.all if p == "/v1/chat/completions" and b.get("strata_prefill")]
+        self.assertEqual(heads[0]["messages"], [])                                                       # the head: an empty chat
+        argv_file = [f for f in os.listdir(self.tmp) if f.startswith("hyb_") and f.endswith(".bin.argv")][0]
+        argv = json.loads(Path(self.tmp, argv_file).read_text())
+        self.assertIn("--session-ids", argv)
+        self.assertNotIn("--prefix-ids", argv)
+        self.assertFalse(any("prefix" in a for a in argv))
+        self.assertTrue(any(f.startswith("ses_") and f.endswith(".ids") for f in os.listdir(self.tmp)))
+        self.assertEqual(self.donor.bodies["/v1/strata/append"]["ids"], [5, 6, 7, 5, 6, 7])   # the rest (P0 = head) + the question
+        self.assertLess(self.donor.calls.index("/v1/vram"), self.donor.calls.index("/v1/strata/append"))
+        self.assertEqual(self.donor.calls[-1], "/v1/chat/completions")
+        self.assertEqual(self.donor.bodies["/v1/chat/completions"]["messages"], [{"role": "user", "content": "q"}])
 
     def test_save_without_a_token_count_is_a_failure(self):
         self.host.save = lambda path: {}
