@@ -8,7 +8,8 @@
   const SEP = new Set([".", ",", " ", "/", ":"]);
   const last = new Map();                       // element id -> the text it showed after the last poll
 
-  const half = (cls, ch) => `<span class="${cls}"><i>${ch}</i></span>`;
+  // the digit is drawn by CSS (::before, attr data-ch), so the element's text holds the reading once: the layers carry no text
+  const half = (cls, ch) => `<span class="${cls}"><i data-ch="${ch}"></i></span>`;
   function card(ch, was) {
     const c = document.createElement("span");
     c.className = "fc";
@@ -58,10 +59,9 @@
     if (!text) return;
     const old = last.get(key);
     last.set(key, text);
-    const sr = document.createElement("span");
-    sr.className = "sr";
-    sr.textContent = text;
-    n.replaceWith(sr, build(text, old));
+    const wrap = build(text, old);                                          // one copy of the reading: the wrap's label (no hidden text beside it)
+    wrap.setAttribute("role", "img"); wrap.setAttribute("aria-label", text); wrap.removeAttribute("aria-hidden");
+    n.replaceWith(wrap);
   }
 
   const IDS = ["rec-decode", "rec-prefill", "rec-dn-read", "rec-dn-decode"];

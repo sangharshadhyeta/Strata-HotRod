@@ -508,6 +508,7 @@ body::after {
 .fc i { position: absolute; left: 0; right: 0; height: 200%; display: flex; align-items: center; justify-content: center;
   font: normal 400 .86em/1 var(--st-font-display); letter-spacing: 0; padding-top: .02em; }
 .fc__t i, .fc__ft i { top: 0; }
+.fc i[data-ch]::before { content: attr(data-ch); }   /* the digit (flip.js): drawn, not text, so the counter's text reads once */
 .fc__b i, .fc__fb i { bottom: 0; }
 /* the hinge: a dark line across the middle with a light edge under it, and a notch at each side */
 .fc__face::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: .028em; margin-top: -.014em; z-index: 5;
