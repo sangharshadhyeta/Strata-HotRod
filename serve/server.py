@@ -3963,6 +3963,7 @@ class Service:
         # a donor model beside this one (display only here): the name plate shows "+ <name>" under the model; donor_active is set while the donor writes
         self.donor_model = None
         self.donor_standin_only = True                # the config's "donor_standin_only" (About page): the donor reads with the stand-ins only (True) or by the system's stand-in settings
+        self.donor_prompt = {"read": 0, "total": 0}      # the donor's prompt progress while it reads (the state bar's fill)
         self.donor_ctx = {}                          # the donor's held tokens and window as last posted (the context gauge's second reading)
         self.donor_rates = {}                        # the donor's decode and read speeds as last posted, with the time (the Monitor's third and fourth waveforms)
         self.donor_active = False
@@ -4898,6 +4899,14 @@ class Service:
             live["rollback"] = {"state": self._rb_state(), "rewinds": rb["rewinds"], "discarded": rb["discarded"], "held": rb["held"]}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
+        if state in ("unloaded", "idle") and self.donor_active:   # the donor reads its prompt while the host is out: the same bar, its numbers
+            with self.donor_lock:
+                last = self.donor_spans[-1] if self.donor_spans else None
+                reading = bool(last and last["end"] is None and last.get("phase") == "read")
+                dp = dict(self.donor_prompt)
+            if reading and dp.get("total"):
+                state = live["state"] = "reading"
+                live["prompt_read"], live["prompt_total"] = dp["read"], dp["total"]
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -4919,7 +4928,7 @@ class Service:
         probe = self.donor_probe                             # sequential mode: whether the donor answers (serve/donor_view.py)
         donor = ({"model": self.donor_model, "active": bool(self.donor_active), "info": dict(getattr(self, "donor_info", None) or {}),
                   "settings": self.donor_settings_now(),
-                  "donor_spans": donor_spans, "now": donor_now, "ctx": self.donor_ctx_view(),
+                  "donor_spans": donor_spans, "now": donor_now, "ctx": self.donor_ctx_view(), "prompt": dict(self.donor_prompt),
                   "standin_only": bool(self.donor_standin_only)} if self.donor_model or probe is not None else None)
         if donor is not None and probe is not None:
             donor.update(probe.view(), phase=open_phase if self.donor_active else None)
@@ -6625,6 +6634,14 @@ def donor_mark(svc, req: dict) -> dict:
             svc.donor_ctx = {"tokens": int(cx.get("tokens", 0)), "max": int(cx.get("max", 0)), "t": time.time()}
         if "rates" not in req and "active" not in req:
             return {"ctx": True}
+    pr = req.get("prompt")
+    if pr is not None:                         # the donor's prompt progress while it reads: tokens read, and the prompt's tokens
+        if not isinstance(pr, dict) or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in pr.values()):
+            raise ValueError("prompt: {read, total} whole numbers (0 or more)")
+        with svc.donor_lock:
+            svc.donor_prompt = {"read": int(pr.get("read", 0)), "total": int(pr.get("total", 0))}
+        if "rates" not in req and "active" not in req and "ctx" not in req and "info" not in req:
+            return {"prompt": True}
     inf = req.get("info")
     if inf is not None:                        # the donor's own engine facts (serve/donor_view.py DONOR_INFO_KEYS), for its About rows
         if not isinstance(inf, dict) or len(inf) > 40:

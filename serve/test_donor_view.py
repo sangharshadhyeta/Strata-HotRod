@@ -155,3 +155,14 @@ class SequentialWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DonorPromptProgress(unittest.TestCase):
+    def test_reading_gives_read_and_total(self):
+        from serve.donor_view import donor_prompt
+        self.assertEqual(donor_prompt({"live": {"state": "reading", "prompt_read": 1200, "prompt_total": 4000}}), {"read": 1200, "total": 4000})
+
+    def test_other_states_give_zeros(self):
+        from serve.donor_view import donor_prompt
+        self.assertEqual(donor_prompt({"live": {"state": "generating", "prompt_read": 4000, "prompt_total": 4000}}), {"read": 0, "total": 0})
+        self.assertEqual(donor_prompt({}), {"read": 0, "total": 0})
