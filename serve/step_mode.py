@@ -136,9 +136,11 @@ class StepConfig:
         self.cap = int(step.get("cap", ST.CAP))                  # the donor's answer budget (relay CAP)
         self.win = int(step.get("win", ST.WIN))                  # the donor rule's window (relay WIN)
         self.nomic_url = (step.get("nomic_url") or ST.NOMIC_URL)
-        # thinking at the hand-off and the hand-back: OFF by default (the donor's part and the host's continuation answer from the
-        # prefix, which already holds the reasoning so far, and finish; "think_on_handoff": true keeps the client's own setting)
-        self.think_on_handoff = bool(step.get("think_on_handoff", False))
+        # thinking at the hand-off and the hand-back: the donor and the host's continuation keep the state of the first part. When the text
+        # so far is the host's thinking, the donor's prompt and the host's continuation end INSIDE the thinking block, so the donor
+        # completes the thinking and the host carries on from where the donor left it; "think_on_handoff": false forces thinking off
+        # for both (the prefix then sits in the answer position after an empty thinking block)
+        self.think_on_handoff = bool(step.get("think_on_handoff", True))
         # the most hand-offs in one reply: the first part's trigger and then each continuation's (a continuation that repeats itself
         # again hands over again); 1 = the earlier behaviour (one hand-off, the continuation runs to its own end)
         self.max_handoffs = int(step.get("max_handoffs", 3))
@@ -237,7 +239,7 @@ class StepMode:
         return "text/event-stream", self._run(req)
 
     # ---- the loopback host stream ------------------------------------------------------------------------------------------
-    def _host_body(self, req: dict, prefix: str | None) -> dict:
+    def _host_body(self, req: dict, prefix: str | None, inside_think: bool = True) -> dict:
         b = dict(req)
         b["model"] = self.cfg.host_model
         b["stream"] = True
@@ -248,7 +250,7 @@ class StepMode:
         b.pop("strata_assistant_prefix", None)
         if prefix:
             b["strata_assistant_prefix"] = prefix
-            if not self.cfg.think_on_handoff:             # the hand-back: the host continues from the prefix without a new thinking pass
+            if not (self.cfg.think_on_handoff and inside_think):   # forced off, or the text so far is already the answer
                 b = thinking_off(b)
         return b
 
@@ -283,10 +285,10 @@ class StepMode:
                 yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
 
     # ---- the donor ----------------------------------------------------------------------------------------------------------
-    def _donor_stream(self, req: dict, prefix: str, rec: dict):
+    def _donor_stream(self, req: dict, prefix: str, rec: dict, inside_think: bool = True):
         """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
         events = []
-        gen = self._donor_events(req, prefix, rec)
+        gen = self._donor_events(req, prefix, rec, inside_think)
         try:
             while True:
                 events.append(next(gen))
@@ -294,13 +296,14 @@ class StepMode:
             finish, t_first = e.value
         return events, finish, t_first
 
-    def _donor_events(self, req: dict, prefix: str, rec: dict):
+    def _donor_events(self, req: dict, prefix: str, rec: dict, inside_think: bool = True):
         """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
         last = last_user_text(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": self.cfg.cap, "stream": True}
-        if not self.cfg.think_on_handoff:                 # the hand-off: the donor writes its part without a thinking pass
+        if not (self.cfg.think_on_handoff and inside_think):   # the donor's part is the answer, not more thinking
             body = thinking_off(body)
+            body["thinking"] = {"type": "disabled"}           # the DeepSeek server's own spelling
         for k, v in self.cfg.donor_sampling.items():
             if body.get(k) is None:
                 body[k] = v
@@ -419,6 +422,7 @@ class StepMode:
         rec["mem"]["start_gpu_mib"] = gpu_used_mib()
         trig = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
         parts, finish, fired = [], None, None
+        THINK = ("reasoning_content", "reasoning")
         p1 = rec["host_part1"]
         p1["first_event_s"] = None
         gen = self._host_stream(self._host_body(req, None))
@@ -462,6 +466,7 @@ class StepMode:
         _log(f"trigger fired at chunk {fired}: prefix {len(qwen_text)} chars")
         rec["outcome"] = "stepped"
         round_i = 0
+        inside_closed = False              # becomes true once a continuation has written answer text
         while True:
             # STOP the host's decode, take its text so far
             self.host.stop()
@@ -503,7 +508,9 @@ class StepMode:
             live = not self.cfg.donor_trace
             live_field = parts[0][0] if parts else "content"
             events, dfin, t_first = [], None, None
-            dgen = self._donor_events(req, qwen_text, rec)
+            # inside the thinking block while every piece so far is thinking: then the donor and the continuation carry on in it
+            inside_think = bool(parts) and all(f in THINK for f, _ in parts) and not inside_closed
+            dgen = self._donor_events(req, qwen_text, rec, inside_think)
             try:
                 while True:
                     ev = next(dgen)
@@ -554,7 +561,8 @@ class StepMode:
             # (at most step.max_handoffs hand-offs in one reply), from the text so far
             trig2 = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
             again = False
-            gen2 = self._host_stream(self._host_body(req, prefix2))
+            gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
+            answer_started = False
             for tt, fin, f2, text in gen2:
                 fin2 = fin or fin2
                 if not text:
@@ -566,6 +574,8 @@ class StepMode:
                 if p2["first_event_s"] is None:
                     p2["first_event_s"] = round(time.perf_counter() - t, 4)
                 tail.append(text)
+                if f2 not in THINK:
+                    answer_started = True
                 yield _sse(_delta(req, f2, text))
                 if not tool_called2 and round_i + 1 < cfg.max_handoffs and trig2.add(tt, text):
                     again = True
@@ -581,6 +591,7 @@ class StepMode:
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 qwen_text = prefix2 + "".join(tail)
+                inside_closed = inside_closed or answer_started
                 round_i += 1
                 continue
             break

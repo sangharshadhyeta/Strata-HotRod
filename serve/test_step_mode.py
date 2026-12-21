@@ -351,6 +351,26 @@ class StepModeEvict(unittest.TestCase):
         self.assertIn("LOAD", self.log)                   # and the host was loaded again
         self.assertFalse(sm.writing)                      # the step released the machine
 
+    def test_inside_the_hosts_thinking_the_donor_and_the_continuation_stay_inside_it(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)                       # the default: the thinking state of the first part is kept
+        self.run_step(sm, self.request())
+        donor_body = self.srv.donor_bodies[-1]
+        self.assertNotIn("thinking", donor_body)           # the donor completes the thinking (no disabled flag)
+        self.assertNotIn("chat_template_kwargs", donor_body)
+        cont = [b for b in self.srv.host_bodies if b.get("strata_assistant_prefix")][-1]
+        self.assertNotIn("chat_template_kwargs", cont)     # the host's prompt ends inside its thinking: it carries on from the donor's text
+        self.assertTrue(cont["strata_assistant_prefix"].endswith("x" * 5))   # the prefix ends with the donor's text
+
+    def test_forced_off_gives_the_donor_a_disabled_thinking_flag(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.think_on_handoff = False
+        self.run_step(sm, self.request())
+        donor_body = self.srv.donor_bodies[-1]
+        self.assertEqual(donor_body.get("thinking"), {"type": "disabled"})
+        self.assertIs(donor_body["chat_template_kwargs"]["enable_thinking"], False)
+
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)
         sm = self.make(host, launch)

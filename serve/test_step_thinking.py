@@ -46,6 +46,20 @@ class ThinkingOffTest(unittest.TestCase):
         b = Mode()._host_body({"messages": [], "max_tokens": 123}, "p")
         self.assertEqual(b["max_tokens"], 123)
 
+    def test_the_answer_already_started_means_off_even_when_the_switch_is_on(self):
+        m = Mode()
+        m.cfg = type("C", (Cfg,), {"think_on_handoff": True})()
+        b = m._host_body({"messages": [], "reasoning_effort": "high"}, "the answer so far", inside_think=False)
+        self.assertNotIn("reasoning_effort", b)
+        self.assertIs(b["chat_template_kwargs"]["enable_thinking"], False)
+
+    def test_inside_the_thinking_the_continuation_keeps_it_on(self):
+        m = Mode()
+        m.cfg = type("C", (Cfg,), {"think_on_handoff": True})()
+        b = m._host_body({"messages": [], "reasoning_effort": "high"}, "thinking so far", inside_think=True)
+        self.assertEqual(b["reasoning_effort"], "high")
+        self.assertNotIn("chat_template_kwargs", b)
+
     def test_switch_on_keeps_the_clients_setting(self):
         m = Mode()
         m.cfg = type("C", (Cfg,), {"think_on_handoff": True})()
