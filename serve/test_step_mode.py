@@ -320,7 +320,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 1                      # the first continuation loops, the second one does not
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
+        sm.cfg.end_on_second_loop = False                 # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 3
         self.run_step(sm, self.request())
@@ -335,7 +335,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 9                      # every continuation loops
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
+        sm.cfg.end_on_second_loop = False                 # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 2
         out = b"".join(self.run_step(sm, self.request())).decode()
@@ -350,7 +350,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 1
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
+        sm.cfg.end_on_second_loop = False                 # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 5
         sm.cfg.donor_completes_from = 0                   # never complete: only the growth is tested
@@ -364,7 +364,7 @@ class StepModeEvict(unittest.TestCase):
         self.srv.cont_loops_left = 9                      # every continuation loops
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        sm.cfg.compact_on_second_loop = False             # this test is about the repeated hand-offs
+        sm.cfg.end_on_second_loop = False                 # this test is about the repeated hand-offs
         sm.cfg.donor_trace = None
         sm.cfg.max_handoffs = 5
         sm.cfg.donor_completes_from = 3
@@ -409,13 +409,15 @@ class StepModeEvict(unittest.TestCase):
         self.assertLess(time.perf_counter() - t0, 8)      # not the 20 s the host would have taken
         self.assertEqual(self.log.count("UNLOAD"), 0)     # the host was never unloaded (no hand-off yet)
 
-    def test_a_second_loop_after_a_hand_off_asks_a_harness_to_compact(self):
+    def test_a_second_loop_after_a_hand_off_asks_a_harness_to_compact_when_that_is_on(self):
         self.srv.cont_loops_left = 9
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
         sm.cfg.donor_trace = None
         req = self.request()
         req["tools"] = [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object", "properties": {}}}}]
+        sm.cfg.end_on_second_loop = True                  # opt-in
+        sm.cfg.compact_on_second_loop = True              # opt-in
         out = b"".join(self.run_step(sm, req)).decode()
         self.assertEqual(self.log.count("UNLOAD"), 1)     # one hand-off, no second one
         self.assertEqual(self.record()["outcome"], "second_loop_compact")
@@ -423,16 +425,77 @@ class StepModeEvict(unittest.TestCase):
         self.assertIn("[DONE]", out)
         self.assertGreaterEqual(self.log.count("STOP"), 1)
 
+    def test_when_ending_is_on_a_second_loop_ends_the_reply_for_a_harness_too(self):
+        self.srv.cont_loops_left = 9
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.end_on_second_loop = True                  # opt-in
+        req = self.request()
+        req["tools"] = [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object", "properties": {}}}}]
+        out = b"".join(self.run_step(sm, req)).decode()
+        self.assertEqual(self.record()["outcome"], "second_loop_pause")
+        self.assertNotIn("reduce the length of the messages", out)
+        self.assertIn("[DONE]", out)
+
     def test_a_second_loop_for_a_plain_client_pauses_the_reply(self):
         self.srv.cont_loops_left = 9
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
         sm.cfg.donor_trace = None
+        sm.cfg.end_on_second_loop = True                  # opt-in
         out = b"".join(self.run_step(sm, self.request())).decode()
         self.assertEqual(self.log.count("UNLOAD"), 1)
         self.assertEqual(self.record()["outcome"], "second_loop_pause")
         self.assertNotIn("reduce the length of the messages", out)
         self.assertIn("[DONE]", out)
+
+    def test_a_loop_cut_from_a_reply_is_taken_out_of_the_history_of_the_next_request(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        rec = {}
+        loop = "Let me run it. Let me do it. Executing now, please wait. " * 4
+        sm._remember_removed([("reasoning_content", "Plan the edit first. "), ("reasoning_content", loop)], len("Plan the edit first. "), rec)
+        self.assertEqual(len(rec["loop_removed_chars"]), 1)
+        req = {"messages": [{"role": "user", "content": "go"},
+                            {"role": "assistant", "content": [{"type": "text", "text": "Plan the edit first. " + loop}]},
+                            {"role": "assistant", "reasoning_content": "Plan the edit first. " + loop, "content": "ok"},
+                            {"role": "user", "content": "continue"}]}
+        out = sm._clean_history(req, rec)
+        self.assertEqual(out["messages"][1]["content"][0]["text"], "Plan the edit first. ")
+        self.assertEqual(out["messages"][2]["reasoning_content"], "Plan the edit first. ")
+        self.assertEqual(out["messages"][0]["content"], "go")           # user turns are never touched
+        self.assertEqual(out["messages"][3]["content"], "continue")
+        self.assertEqual(rec["history_cleaned"], 2)
+
+    def test_the_remembered_loops_survive_a_restart(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm._remember_removed([("content", "keep. "), ("content", "x y z repeated again and again " * 3)], len("keep. "))
+        sm2 = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        self.assertEqual(sm2._removed, sm._removed)
+
+    def test_short_stretches_are_not_remembered(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm._remember_removed([("content", "keep. "), ("content", "ok.")], len("keep. "))
+        self.assertEqual(sm._removed, [])
+
+    def test_a_looping_continuation_is_remembered_and_cut_from_the_next_request(self):
+        self.srv.cont_loops_left = 9
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        self.run_step(sm, self.request())
+        self.assertTrue(self.record().get("loop_removed_chars"))
+        self.assertTrue(sm._removed)
+
+    def test_by_default_a_second_loop_neither_compacts_nor_stops(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        cfg = self.make(host, launch).cfg
+        self.assertFalse(cfg.end_on_second_loop)
+        self.assertFalse(cfg.compact_on_second_loop)
+        self.assertTrue(cfg.answer_after_handoff)
 
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)

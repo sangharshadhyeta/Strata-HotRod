@@ -57,6 +57,8 @@ def thinking_off(body: dict) -> dict:
     return out
 
 
+REMOVED_KEEP = 300      # the most loop stretches remembered
+REMOVED_MIN = 30        # a stretch shorter than this (characters) is not worth removing: it could be ordinary text
 DEFAULT_HOST_MAX_TOKENS = 8000     # the host's stream budget per part (the calibration streams: 8000 tokens)
 DEFAULT_TIMEOUT_S = 3600.0
 TEXT_FIELDS = ("reasoning_content", "reasoning", "content")
@@ -154,7 +156,11 @@ class StepConfig:
         # after the donor's part the host's continuation may think only until the server's own thinking budget closes it (reasoning_budget_tokens:
         # a short wrap-up and the end-of-thinking tag) and then writes the answer: a loop in the thinking cannot start again (21 Dec: the user's choice)
         self.answer_after_handoff = bool(step.get("answer_after_handoff", True))
-        self.compact_on_second_loop = bool(step.get("compact_on_second_loop", True))
+        self.end_on_second_loop = bool(step.get("end_on_second_loop", False))
+        # compacting did not stop it (22 Dec: Pi compacted and both models looped again), and the user wants neither a compact nor a stop: both are
+        # opt-in.  The default is that the thinking is closed after the donor's part (answer_after_handoff), the loop is taken out of the history
+        # (_clean_history) and a loop that still comes back hands over again (up to max_handoffs)
+        self.compact_on_second_loop = bool(step.get("compact_on_second_loop", False))
         if self.max_handoffs < 1:
             raise ValueError('"sequential".step.max_handoffs must be at least 1')
         # a repeated loop gets the donor more room: from the 2nd hand-off on its part is later_cap_factor times the step cap, and from
@@ -188,6 +194,7 @@ class StepMode:
         self.cond = threading.Condition()
         self.writing = False
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now
+        self._removed = self._load_removed()   # the stretches cut out of replies because they were loops: (field, text), newest last
         self._open_lock = threading.Lock()
         self.seq = 0
         self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
@@ -280,6 +287,74 @@ class StepMode:
             elif self.cfg.answer_after_handoff:                    # still inside the thinking: it closes after one more token, the answer follows
                 b["reasoning_budget_tokens"] = 1
         return b
+
+    # ---- loops are taken out of the history ---------------------------------------------------------------------------------
+    def _removed_path(self):
+        return os.path.join(self.cfg.record_dir, "removed.json") if self.cfg.record_dir else None
+
+    def _load_removed(self) -> list:
+        p = self._removed_path()
+        try:
+            with open(p, encoding="utf-8") as f:
+                return [(str(a), str(b)) for a, b in json.load(f)][-REMOVED_KEEP:]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def _remember_removed(self, pieces: list, keep_chars: int, rec: dict | None = None) -> None:
+        """pieces: [(field, text)] as the client received them; the first keep_chars characters stay, the rest was a loop the models were not
+        handed.  The client keeps what it was sent and sends it back with its next request: _clean_history takes the same stretches out of that."""
+        gone, pos, found = {}, 0, []
+        for field, text in pieces:
+            end = pos + len(text)
+            if end > keep_chars:
+                part = text[max(0, keep_chars - pos):]
+                gone[field] = gone.get(field, "") + part
+            pos = end
+        for field, text in gone.items():
+            if len(text.strip()) >= REMOVED_MIN and (field, text) not in self._removed:
+                self._removed.append((field, text))
+                found.append(len(text))
+        if not found:
+            return
+        del self._removed[:-REMOVED_KEEP]
+        if rec is not None:
+            rec.setdefault("loop_removed_chars", []).extend(found)
+        p = self._removed_path()
+        if p:
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(self._removed, f, ensure_ascii=False)
+            except OSError as e:
+                _log(f"removed.json not written: {e}")
+
+    def _clean_history(self, req: dict, rec: dict) -> dict:
+        """The request with the remembered loop stretches taken out of its assistant messages, so no model reads an earlier loop again."""
+        msgs = req.get("messages")
+        if not self._removed or not isinstance(msgs, list):
+            return req
+        count = 0
+
+        def clean(v):
+            nonlocal count
+            if isinstance(v, str):
+                for _field, seg in self._removed:
+                    if seg in v:
+                        v = v.replace(seg, "")
+                        count += 1
+                return v
+            if isinstance(v, list):
+                return [clean(x) for x in v]
+            if isinstance(v, dict):
+                return {k: (clean(x) if k in ("content", "text", "thinking", "reasoning", "reasoning_content") else x) for k, x in v.items()}
+            return v
+
+        out = [clean(m) if isinstance(m, dict) and m.get("role") == "assistant" else m for m in msgs]
+        if count:
+            rec["history_cleaned"] = count
+            _log(f"history cleaned: {count} earlier loop stretch(es) taken out of the assistant messages")
+            return {**req, "messages": out}
+        return req
 
     @contextlib.contextmanager
     def _tracked(self, resp):
@@ -475,6 +550,7 @@ class StepMode:
 
     def _run_inner(self, req: dict, rec: dict):
         cfg = self.cfg
+        req = self._clean_history(req, rec)
         t_start = time.perf_counter()
         rec["mem"]["start_gpu_mib"] = gpu_used_mib()
         trig = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
@@ -527,6 +603,7 @@ class StepMode:
         qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_REPEAT"), qwen_text))
         qwen_text = ST.cut_open_call(qwen_text, CALL_START, CALL_END)
         rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
+        self._remember_removed(parts, len(qwen_text), rec)
         _log(f"trigger fired at chunk {fired}: prefix {full_len} chars, {len(qwen_text)} before the repetition")
         rec["outcome"] = "stepped"
         round_i = 0
@@ -630,6 +707,7 @@ class StepMode:
                 except ValueError as e:
                     rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
                     _log(f"step rule substitution: {e}")
+            self._remember_removed([(x[1], x[2]) for x in events], len(cut_text), rec)
             # the donor stops by its exact PIDs BEFORE the host's continuation reloads the host
             t = time.perf_counter()
             rec["donor_stop"] = [self.launch.stop()]
@@ -648,7 +726,7 @@ class StepMode:
             p2 = rec["host_part2"]
             t = time.perf_counter()
             p2["first_event_s"] = None
-            tail, fin2 = [], None
+            tail, tailf, fin2 = [], [], None
             tool_called2 = False
             # the continuation is watched by its own trigger: a model that goes round in circles again after the hand-back hands over again
             # (at most step.max_handoffs hand-offs in one reply), from the text so far
@@ -668,11 +746,12 @@ class StepMode:
                 if p2["first_event_s"] is None:
                     p2["first_event_s"] = round(time.perf_counter() - t, 4)
                 tail.append(text)
+                tailf.append((f2, text))
                 if f2 not in THINK:
                     answer_started = True
                 yield _sse(_delta(req, f2, text))
                 if not tool_called2 and trig2.add(tt, text):
-                    if cfg.compact_on_second_loop:
+                    if cfg.end_on_second_loop or cfg.compact_on_second_loop:
                         loop_ended = second_loop = True
                     elif round_i + 1 < cfg.max_handoffs:
                         again = True
@@ -693,7 +772,12 @@ class StepMode:
             rec.setdefault("rounds", []).append({"round": round_i + 1, "donor_chars": len(cut_text), "continuation_chars": sum(len(x) for x in tail),
                                                  "handed_off_again": again, "trigger_chunk": trig2.fired if (again or loop_ended) else None,
                                                  "ended_on_loop": loop_ended})
-            compact = second_loop and bool(req.get("tools"))
+            if again or loop_ended:                           # the continuation's own loop: its text from before the repetition stays
+                tail_text0 = "".join(tail)
+                keep0 = ST.cut_open_call(ST.trim_to_boundary(tail_text0, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_REPEAT"), tail_text0)),
+                                         CALL_START, CALL_END)
+                self._remember_removed(tailf, len(keep0), rec)
+            compact = second_loop and cfg.compact_on_second_loop and bool(req.get("tools"))
             if loop_ended:
                 rec["outcome"] = "second_loop_compact" if compact else ("second_loop_pause" if second_loop else "ended_on_loop")
                 if second_loop:
