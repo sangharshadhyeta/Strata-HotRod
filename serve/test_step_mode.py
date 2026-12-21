@@ -517,6 +517,18 @@ class StepModeEvict(unittest.TestCase):
             sm.reconfigure({**seq, "step": {"fast_level": 2}})
         self.assertEqual(sm.th["S_REPEAT"], 0.7)                            # a refused value changes nothing
 
+    def test_the_step_before_the_reply_goes_to_the_donor(self):
+        req = {"messages": [{"role": "user", "content": "continue"},
+                            {"role": "assistant", "content": "", "reasoning_content": "secret thought",
+                             "tool_calls": [{"function": {"name": "bash", "arguments": '{"command": "make"}'}}]},
+                            {"role": "tool", "content": "x" * 50 + "error: missing brace"}]}
+        got = SM.previous_step(req, 20)
+        self.assertIn("Tool call: bash", got)
+        self.assertTrue(got.endswith("[earlier part left out]\nerror: missing brace"))
+        self.assertNotIn("secret thought", got)
+        self.assertEqual(SM.previous_step(req, 0), "")
+        self.assertEqual(SM.previous_step({"messages": [{"role": "user", "content": "hi"}]}, 100), "")
+
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         self.assertEqual(self.make(host, launch).cfg.max_handoffs, 5)

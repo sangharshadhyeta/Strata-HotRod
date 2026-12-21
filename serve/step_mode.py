@@ -8,7 +8,8 @@ One response, the card in turn, EVICT flow (the solo profiles: the host and the 
   4. the donor starts on demand (serve/donor_start.py, config "donor_launch") with the store and cap computed from /proc/meminfo at
      that moment; its profile (config "donor_profiles", "solo") gives its arguments and env; it is waited for until its health
      answers with its model name;
-  5. the donor gets ONLY the last user turn and the prefix as its assistant prefix (field strata_assistant_prefix); its text is cut by
+  5. the donor gets the last user turn, the step before this reply (previous_step) and the prefix as its assistant prefix (field
+     strata_assistant_prefix); its text is cut by
      the donor step rule (serve/step_trigger.donor_step_end; the donor's own end when its trace is not readable, recorded as a
      substitution);
   6. the donor is STOPped by its exact PIDs, BEFORE the host's continuation: the server starts the unloaded host again on that request
@@ -156,6 +157,11 @@ class StepConfig:
         # after the donor's part the host's continuation may think only until the server's own thinking budget closes it (reasoning_budget_tokens:
         # a short wrap-up and the end-of-thinking tag) and then writes the answer: a loop in the thinking cannot start again (21 Dec: the user's choice)
         self.answer_after_handoff = bool(step.get("answer_after_handoff", True))
+        # the step before this reply (tool call and result) handed to the donor with the user's message; the most characters of each of
+        # its parts (the user's choice 22 Dec; 0 = the user's message alone)
+        self.prev_step_chars = int(step.get("prev_step_chars", 15000))
+        if self.prev_step_chars < 0:
+            raise ValueError('"sequential".step.prev_step_chars must be at least 0')
         self.fast_level = float(step.get("fast_level", 0.9))
         self.cut_level = float(step.get("cut_level", 0.5))
         self.fast_chunks = int(step.get("fast_chunks", 3))
@@ -189,6 +195,46 @@ def absolute_or(v, default):
     if not isinstance(v, str) or not os.path.isabs(v):
         raise ValueError('"sequential".step.trigger_thresholds must be an absolute path')
     return v
+
+
+def _message_text(content) -> str:
+    """A message's text: a string, or the text parts of a list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def previous_step(req: dict, limit: int) -> str:
+    """The step before this reply, as plain text for the donor: the history's last assistant message (its text and tool calls) and
+    the tool results that followed it.  "" when there is none or limit is 0.  A text, a call's arguments or the results longer than
+    limit keep their END (outcomes and errors are usually there).  The assistant's thinking is left out."""
+    msgs = [m for m in req.get("messages") or [] if isinstance(m, dict)]
+    at = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), None)
+    if at is None or limit <= 0:
+        return ""
+
+    def end(text: str) -> str:
+        return text if len(text) <= limit else "[earlier part left out]\n" + text[-limit:]
+
+    out = []
+    said = _message_text(msgs[at].get("content")).strip()
+    if said:
+        out.append(end(said))
+    for call in msgs[at].get("tool_calls") or []:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if isinstance(fn, dict):
+            args = fn.get("arguments")
+            out.append(f"Tool call: {fn.get('name')}\n" + end(args if isinstance(args, str) else json.dumps(args)))
+    results = []
+    for m in msgs[at + 1:]:
+        if m.get("role") != "tool":
+            break
+        results.append(_message_text(m.get("content")))
+    if results:
+        out.append("Tool result:\n" + end("\n".join(results)))
+    return "\n\n".join(out)
 
 
 class StepMode:
@@ -449,6 +495,9 @@ class StepMode:
     def _donor_events(self, req: dict, prefix: str, rec: dict, inside_think: bool = True, cap: int | None = None):
         """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
         last = last_user_text(req)
+        before = previous_step(req, self.cfg.prev_step_chars)
+        if before:                                        # the user's message alone is often "continue": give the step it follows
+            last = f"For context, the step just before this reply (already done):\n\n{before}\n\nThe user's message:\n{last}"
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True,
                 "stop": [CALL_START]}      # the donor has no tool list: its part ends where it would start a call; the host makes the real one
