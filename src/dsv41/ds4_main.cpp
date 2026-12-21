@@ -1352,6 +1352,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             io.flush();
             continue;
         }
+        // RAMSTORE grow|shrink (between requests, as VRAM): the RAM store takes back the RAM the host gave back (grow) or gives back its chunks
+        // beyond its start size when the host takes its RAM back (shrink). Model::store_ram.
+        if (line.rfind("RAMSTORE", 0) == 0) {
+            std::string arg = line.substr(8);
+            const size_t a = arg.find_first_not_of(" \t\r");
+            arg = a == std::string::npos ? std::string() : arg.substr(a, arg.find_last_not_of(" \t\r") - a + 1);
+            std::string reply;
+            if (batched && any_active(bs)) reply = "ERR RAMSTORE: not while batch slots are decoding";
+            else if (arg == "grow" || arg == "shrink") reply = m.store_ram(arg == "grow");
+            else reply = "ERR RAMSTORE: expected RAMSTORE grow or RAMSTORE shrink";
+            io.printf("%s\n", reply.c_str());
+            io.flush();
+            continue;
+        }
         // SAVEKEPT <file.bin> / ADOPT <file.bin> (the relay: a donor model kept current on another model's text):
         //  APPEND <id,id,...>: tokens read onto the end of the conversation the model holds, in feed-unit pieces through the usual
         //            prompt path (stand-ins, ring, tiers as for any prompt), nothing sampled - a donor kept current on another model's text
@@ -1377,6 +1391,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else if ((long long) (m.tokens().size() + ids.size() + 2) > (long long) m.max_context()) e = "past the context";
             if (e.empty() && app_only && !m.set_standin_only(true)) e = "stand-ins only needs STRATA_PREFILL_STANDIN=1";
             if (e.empty()) {
+                // (an APPENDS read leaves stand-ins-only on for no other prompt: cleared on every exit, a throw included)
+                struct StandinOnlyOff { strata::ds4::Model& m; bool on; ~StandinOnlyOff() { if (on) m.set_standin_only(false); } } standin_off{m, app_only};
                 const double ta = now_ms();
                 m.set_progress({});
                 m.set_cancel([&in] { return in.stop.load(); });

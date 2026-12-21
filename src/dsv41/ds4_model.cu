@@ -9960,6 +9960,7 @@ struct Model::Impl {
             avail0_ = avail;
             const double room = avail == ~uint64_t{0} ? 0.0 : (double) avail / 1e9 - store_rr_gb_;
             gb = room >= 4.0 ? std::min(store_cap_gb(), room) : 0.0;
+            if (gb <= 0.0 && store_elastic_on()) gb = kElasticStoreGb;   // (DS4_STORE_ELASTIC: the store object exists; RAMSTORE grow sizes it)
         }
         cached.v = gb;
         return gb;
@@ -9988,9 +9989,10 @@ struct Model::Impl {
         store_rr_load();
         const double room = (double) avail / 1e9 - store_rr_gb_ - ctx_gb;
         const double now = room >= 4.0 ? std::min(store_cap_gb(), room) : 0.0;
-        if (now < gb)
+        if (now < gb && gb > kElasticStoreGb)
             std::fprintf(stderr, "ds4: RAM store: %.1f GB of RAM free after the GPU's weights: store sized %.1f GB, not %.1f\n",
                          (double) avail / 1e9, now, gb);
+        if (std::min(gb, now) <= 0.0 && gb > 0.0 && store_elastic_on()) return kElasticStoreGb;   // (DS4_STORE_ELASTIC: one slot now, grown by commands)
         return std::min(gb, now);
     }
     void init_store() {
@@ -10024,6 +10026,7 @@ struct Model::Impl {
         cfg.policy = (ExpertStore::Policy) (std::getenv("DS4_STORE_POLICY") ? std::atoi(std::getenv("DS4_STORE_POLICY")) : o.ssd_policy);
         cfg.ram_avail = [] { return ram_avail(); };
         cfg.grow_cap_bytes = store_grow_on() ? (size_t) (std::max(gb, store_cap_gb()) * 1e9) : 0;   // (DS4_STORE_GROW: the reservation for a larger maximum)
+        cfg.elastic = store_elastic_on() && gb <= kElasticStoreGb;   // (the RAM at start holds none of the store: one slot now, RAMSTORE grows it)
         cfg.reserve = (size_t) (std::getenv("DS4_STORE_RESERVE") ? std::atoi(std::getenv("DS4_STORE_RESERVE")) : 192);
         cfg.vis_percent = std::getenv("DS4_STORE_ZC_FRAC") ? std::atoi(std::getenv("DS4_STORE_ZC_FRAC")) : 50;
         // (the GPU computing the store's experts over PCIe is opt-in, DS4_STORE_ZC=1: measured slower than the CPU lane alone on a
@@ -12187,6 +12190,16 @@ struct Model::Impl {
     // (store_base_avail_: a machine with no more RAM than at start changes nothing). Chunks it adds are committed by the store here
     // (host thread). A give-back (store_floor_step) lowers the usable count by itself; the committed chunks stay in the maximum.
     uint64_t store_base_avail_ = 0;   // the RAM available once the store had its start size (0: unknown)
+    // (DS4_STORE_ELASTIC=1) the store object exists when the RAM at start holds none of it: a store of one slot (the store raises its budget
+    // to a slot), which RAMSTORE grow sizes. kElasticStoreGb is the marker (> 0: the store is wanted); the store's own budget rounds it up.
+    static constexpr double kElasticStoreGb = 1e-9;
+    static bool store_elastic_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("DS4_STORE_ELASTIC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     static bool store_grow_on() {
         static const bool on = [] {
             const char* v = std::getenv("DS4_STORE_GROW");
@@ -12196,6 +12209,9 @@ struct Model::Impl {
     }
     void store_max_step(uint64_t avail) {
         if (!store || store_base_avail_ == 0 || !store_grow_on()) return;
+        // (a frozen store, DS4_RING_PIN: its chunks are registered with CUDA, and the decode must not wait on a registration: it grows
+        // only by RAMSTORE grow, between requests)
+        if (store->frozen()) return;
         const uint64_t low = store_low_bytes();
         const uint64_t free_beyond = avail > low ? avail - low : 0;
         const uint64_t above_start = avail > store_base_avail_ ? avail - store_base_avail_ : 0;
@@ -12218,7 +12234,7 @@ struct Model::Impl {
                                  "(%zu chunks, %.2f GiB available now)\n",
                          avail / 1073741824.0, low / 1073741824.0, rw_last_given_ / 1073741824.0, n,
                          after == ~uint64_t{0} ? 0.0 : after / 1073741824.0);
-        } else if (avail > low + band && store->gone_chunks() > 0) {
+        } else if (avail > low + band && store->gone_chunks() > 0 && !store->frozen()) {   // (a frozen store takes chunks back by RAMSTORE grow only)
             const uint64_t budget = avail - (low + band);
             const size_t want = (size_t) (budget / chunk);
             if (want == 0) return;
@@ -12231,6 +12247,40 @@ struct Model::Impl {
                          avail / 1073741824.0, low / 1073741824.0, (double) took * chunk / 1073741824.0,
                          store_gone_bytes() / 1073741824.0);
         }
+    }
+    // RAMSTORE grow|shrink (serve command, between requests: the registrations are CUDA calls). grow: the RAM free beyond the floor and margin
+    // takes the given-back chunks back first, then the maximum grows as store_max_step would (beyond the start's reading). shrink: the
+    // idle chunks beyond the start size are given back (the RAM a release frees). Returns the reply line.
+    std::string store_ram_command(bool grow_it) {
+        if (!store) return "ERR RAMSTORE: no RAM store in this engine (--ssd-cache, DS4_STORE_GB or DS4_STORE_ELASTIC=1)";
+        if (!store_grow_on()) return "ERR RAMSTORE: DS4_STORE_GROW is off";
+        char b[256];
+        if (!grow_it) {
+            const size_t before = store->slots_max();
+            const size_t n = store->shrink_to_start();
+            std::snprintf(b, sizeof b, "RAMSTORE shrunk chunks=%zu given_mib=%.0f slots_max %zu -> %zu", n,
+                          (double) n * (double) store->chunk_bytes() / 1048576.0, before, store->slots_max());
+            if (n) std::fprintf(stderr, "ds4: RAM store: released %zu chunks (%.2f GiB) to its start size\n", n,
+                                (double) n * (double) store->chunk_bytes() / 1073741824.0);
+            return b;
+        }
+        const uint64_t avail = ram_avail();
+        if (avail == ~uint64_t{0}) return "ERR RAMSTORE: the free RAM is unknown";
+        const uint64_t low = store_low_bytes(), chunk = std::max<uint64_t>(store->chunk_bytes(), 1ull << 20);
+        const uint64_t free_beyond = avail > low ? avail - low : 0;
+        const size_t before = store->slots_max();
+        const size_t back = store->regrow_chunks((size_t) (free_beyond / chunk));
+        const uint64_t back_bytes = (uint64_t) back * chunk;
+        const uint64_t left = free_beyond > back_bytes ? free_beyond - back_bytes : 0;
+        const uint64_t above_start = store_base_avail_ != 0 && avail > store_base_avail_ ? avail - store_base_avail_ : 0;
+        size_t grown_before = 0;
+        const uint64_t extra = std::min(left, above_start);
+        if (extra > 0) store->set_growth(extra, &grown_before);
+        std::snprintf(b, sizeof b, "RAMSTORE grown chunks_back=%zu slots_max %zu -> %zu avail_mib=%.0f", back, before, store->slots_max(),
+                      (double) avail / 1048576.0);
+        if (back || extra) std::fprintf(stderr, "ds4: RAM store: RAMSTORE grow: %zu chunks back, maximum %zu -> %zu slots (%.1f GB available)\n",
+                                        back, before, store->slots_max(), (double) avail / 1e9);
+        return b;
     }
     void store_watch() {
         if (!store || !store_watch_on()) return;
@@ -19094,6 +19144,7 @@ void Model::request_begin() { p_->request_begin(); }
 bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
 void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }
 bool Model::resize_arena(int64_t reserve_mib, std::string& reply) { return p_->arena_vram(reserve_mib, reply); }
+std::string Model::store_ram(bool grow) { return p_->store_ram_command(grow); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)
