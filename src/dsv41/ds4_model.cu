@@ -12272,9 +12272,10 @@ struct Model::Impl {
         const size_t back = store->regrow_chunks((size_t) (free_beyond / chunk));
         const uint64_t back_bytes = (uint64_t) back * chunk;
         const uint64_t left = free_beyond > back_bytes ? free_beyond - back_bytes : 0;
-        const uint64_t above_start = store_base_avail_ != 0 && avail > store_base_avail_ ? avail - store_base_avail_ : 0;
+        // (the command carries the decision: the RAM free beyond floor + margin is the budget; the automatic rule's "beyond the start's
+        // reading" would give nothing when the RAM was already free at start, e.g. reclaimable page cache)
         size_t grown_before = 0;
-        const uint64_t extra = std::min(left, above_start);
+        const uint64_t extra = left;
         if (extra > 0) store->set_growth(extra, &grown_before);
         std::snprintf(b, sizeof b, "RAMSTORE grown chunks_back=%zu slots_max %zu -> %zu avail_mib=%.0f", back, before, store->slots_max(),
                       (double) avail / 1048576.0);
