@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from serve import donor_map, donor_switches, runconfig
+from serve import donor_map, donor_switches, engine_switches, runconfig
 from serve import step_trigger as ST
 from serve.frontend import ChatTemplate
 from serve.sequential import DEFAULT_DONOR_SAMPLING
@@ -49,7 +49,7 @@ class Rows(unittest.TestCase):
                   "sequential.donor_sampling.min_p", "sequential.step.cap", "sequential.step.win", "donor.DS4_RING"):
             self.assertIn(k, with_seq)
         self.assertEqual(with_seq["donor_standin_only"]["group"], "donor")
-        self.assertEqual(with_seq["donor.DS4_RING"]["group"], "donor_engine")
+        self.assertEqual(with_seq["donor.DS4_RING"]["group"], "donor_speed")
         self.assertNotIn("donor.--max-context", with_seq)            # the start-command rows are left out
         self.assertNotIn("donor.--no-expert-cache", with_seq)
 
@@ -68,6 +68,24 @@ class Rows(unittest.TestCase):
         self.assertEqual(len(table), 36)                              # the donor's 38 rows less the two start-command rows
         self.assertTrue(all(k.startswith("donor.") and s["block"] == "sequential" for k, s in table.items()))
         self.assertEqual(table["donor.DS4_AHEAD"]["values"], ("0", "2"))
+
+    def test_every_donor_row_has_its_topic(self):
+        table = donor_switches.switches()
+        for k, s in table.items():
+            with self.subTest(key=k):
+                self.assertIn(s.get("topic"), donor_switches.TOPIC_ORDER)        # no row without a topic
+                self.assertEqual(s["group"], donor_switches.GROUP_PREFIX + s["topic"])
+        counts = {t: sum(1 for s in table.values() if s["topic"] == t) for t in donor_switches.TOPIC_ORDER}
+        self.assertEqual(counts, {"speed": 15, "memory": 8, "learning": 6, "quality": 4, "serving": 3})
+        self.assertEqual(sum(counts.values()), 36)
+
+    def test_donor_topics_never_merge_with_host_topics(self):
+        donor = {s["group"] for s in donor_switches.switches().values()}
+        host = {s["group"] for s in engine_switches.switches().values()}
+        host |= {s["group"] for k, s in runconfig.SWITCHES.items() if not k.startswith("donor.") and s.get("group")}
+        self.assertEqual(donor, {"donor_" + t for t in donor_switches.TOPIC_ORDER})
+        self.assertFalse(donor & host, donor & host)                  # e.g. host 'speed' and donor 'donor_speed' stay apart
+        self.assertTrue({"speed", "memory"} <= host)                  # the names do coincide on the host: the prefix is what keeps them apart
 
 
 class Save(unittest.TestCase):

@@ -288,6 +288,7 @@ body { background: var(--st-bg); }
 @media (max-width: 720px) { .cfg-form.eng-dials > .eng-reload-row { grid-column: 1 / -1; } }
 .eng-name { font-weight: var(--st-fw-bold); color: var(--st-ink); }
 .eng-label { font-size: var(--st-fs-sm); overflow-wrap: anywhere; }
+.eng-topic { display: inline-block; margin-right: 4px; padding: 0 5px; border-radius: 3px; background: #546e7a; color: #eceff1; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 0.85em; }
 .cfg-form > .eng-ctrl { display: flex; flex-direction: column; align-items: center; justify-self: center; gap: var(--st-s-2); min-width: 0; max-width: 184px; }
 .eng-key { all: unset; box-sizing: border-box; position: relative; flex: 0 1 auto; min-width: 66px; max-width: 100%; cursor: pointer; border-radius: 5px;
   padding: 4px; background: var(--chrome); border: 1px solid #2a2d31;
@@ -681,7 +682,11 @@ body::after {
 .eng-group--quality { --sticker: #c9a100; }
 .eng-group--serving { --sticker: #00838f; }
 .eng-group--donor { --sticker: #6d4c41; }
-.eng-group--donor_engine { --sticker: #37474f; }
+.eng-group--donor_speed { --sticker: #263238; }
+.eng-group--donor_memory { --sticker: #37474f; }
+.eng-group--donor_learning { --sticker: #455a64; }
+.eng-group--donor_quality { --sticker: #546e7a; }
+.eng-group--donor_serving { --sticker: #607d8b; }
 @media (max-width: 520px) { .eng-panel { grid-auto-rows: 66px; } .eng-cell { padding: 1px 2px; } }
 /* the slider under a typed number: a green track with a chrome thumb that returns to the middle */
 .eng-slide { -webkit-appearance: none; appearance: none; display: block; width: min(100%, 420px); height: 22px; margin: 6px 0 0; background: transparent; cursor: ew-resize; touch-action: pan-y; }
@@ -724,7 +729,11 @@ body::after {
 .eng-group--quality { --sticker: #d9a521; }
 .eng-group--serving { --sticker: #1c7c74; }
 .eng-group--donor { --sticker: #8d6e63; }
-.eng-group--donor_engine { --sticker: #546e7a; }
+.eng-group--donor_speed { --sticker: #2b3a42; }
+.eng-group--donor_memory { --sticker: #3d4f58; }
+.eng-group--donor_learning { --sticker: #4a6170; }
+.eng-group--donor_quality { --sticker: #5a7786; }
+.eng-group--donor_serving { --sticker: #6e8d9b; }
 .eng-blank { box-sizing: border-box; min-width: 0; padding: 3px; }
 .eng-blank i { display: block; width: 100%; height: 104px; box-sizing: border-box; border-radius: 5px; border: 1px solid #2a2d31;
   background: var(--chrome); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .25), 0 2px 4px rgba(0, 0, 0, .35); opacity: .75; }

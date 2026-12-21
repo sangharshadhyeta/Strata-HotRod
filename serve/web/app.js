@@ -1195,7 +1195,10 @@ function engTag(s) {
 // square key on its topic's panel, its name on the face (red: in use, white: off or the default); the dials have their own
 // area below, with the Reload key.  Pointing at a key (or focusing it) shows its explanation in the panel's readout, which
 // for a typed value also holds the field.
-const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving", "donor", "donor_engine"];
+const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving", "donor",
+  "donor_speed", "donor_memory", "donor_learning", "donor_quality", "donor_serving"];   // the donor engine's own topics: never merged with the host's
+// the donor sub-groups' names on the readout ("Donor engine . Speed"); a host topic has none
+const ENG_DONOR_LABEL = {donor_speed: "Speed", donor_memory: "Memory", donor_learning: "Learning", donor_quality: "Quality", donor_serving: "Serving"};
 function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
 function engIsDial(s) { return !isPushKey(s) && !isFree(s) || (isFree(s) && !isPushKey(s)); }
 function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b)); }
@@ -1216,7 +1219,8 @@ function engSquare(s, si) {
 }
 function engReadout(s, si) {
   const tag = engTag(s);
-  return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
+  const donor = ENG_DONOR_LABEL[s.group] ? `<span class="eng-topic">Donor engine · ${esc(ENG_DONOR_LABEL[s.group])}</span> ` : "";
+  return `<p class="eng-label">${donor}<span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
       `</div>` + (s.kind === "number" ? engFader(slideLabels(s, String(s.value ?? s.default ?? "")), [5],

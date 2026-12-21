@@ -1,4 +1,4 @@
-"""serve/donor_switches.py - the DONOR engine's own settings, listed in the About page's engine panel as the 'Donor engine' group.
+"""serve/donor_switches.py - the DONOR engine's own settings, listed in the About page's engine panel as the 'Donor engine' sub-groups (one per donor topic).
 
 DATA copied (not imported at run time) from the DeepSeek donor's table: /home/Projects/hotrod/Strata-ds/serve/engine_switches.py,
 branch ds-v41, commit d9dafccaa (2026-12-20).  Re-copy when that table changes.  The rows keep the donor's names, titles,
@@ -10,14 +10,14 @@ process, started by its launch script, which reads these at start (donor_launch_
 donor's next start (restart "donor"), never to the host's engine.
 
 Left out on purpose: "--max-context" and "--no-expert-cache" (arguments of the donor's own start command, not environment;
-the donor's config owns them).  The donor's TOPICS (speed, memory, ...) are not kept: the donor rows are one group.
+the donor's config owns them).  The donor's TOPICS (speed, memory, learning, quality, serving) are kept: each row's "topic" and its group "donor_<topic>".
 """
 from __future__ import annotations
 
 from serve.engine_switches import env_on_off, flags, num, words
 
 DONOR_SOURCE = "Strata-ds serve/engine_switches.py, ds-v41 d9dafccaa, 2026-12-20"
-GROUP = "donor_engine"
+GROUP_PREFIX = "donor_"       # the group of a donor row: donor_<topic> (the page's sub-group, never a host topic name)
 BLOCK = "sequential"          # the rows live under this run-config object (donor_env); they apply only when a donor is configured
 STORE = "donor_env"
 KEY_PREFIX = "donor."         # the page's key for a donor row: donor.<ENV_NAME> (the host's rows keep their own names)
@@ -139,6 +139,23 @@ ROWS = [
      num(0.0, False)),
 ]
 
+# the topic of each donor row, as the donor's table groups them (its TOPICS dict, copied with the rows).  The page shows each
+# topic as its own sub-group, "Donor engine . <Topic>", kept apart from the host's topic groups even where the name is the same.
+TOPICS = {
+    "DS4_RING": "speed", "DS4_RING_PIN": "speed", "DS4_RING_STICKY": "speed", "DS4_PICK_MIN": "speed", "DS4_AHEAD": "speed",
+    "DS4_AHEAD_ORDER": "speed", "DS4_RA_ORDER": "speed", "DS4_READAHEAD_MB": "speed", "DS4_SWAP_SECOND_PASS": "speed",
+    "DS4_CROSS_SWAP": "speed", "DS4_XS_BUDGET": "speed", "DS4_READERS": "speed", "DS4_FLOW": "speed", "DS4_WARM": "speed",
+    "STRATA_DS4_PROMPT_SKIP": "speed",
+    "DS4_COPY_PIN": "memory", "DS4_LEND": "memory", "DS4_LEND_RING": "memory", "DS4_SLOT_SHARE": "memory",
+    "DS4_PLACE_BY_VALUE": "memory", "DS4_STORE_SPARE": "memory", "DS4_STORE_GB": "memory", "STRATA_KV_HOST": "memory",
+    "DS4_STANDIN_LEARN": "learning", "DS4_STANDIN_BALANCE": "learning", "STRATA_LA_EXACT_W": "learning",
+    "STRATA_LA_LEARN": "learning", "DS4_CHUNK_LEARN": "learning", "DS4_STANDIN_POOL": "learning",
+    "STRATA_STANDIN": "quality", "DS4_MASK": "quality", "STRATA_ROUTE_RESIDENT_RANKS": "quality",
+    "STRATA_ROUTE_RESIDENT_EDGE": "quality",
+    "STRATA_DS4_REUSE": "serving", "STRATA_DS4_SLOT_KEEP": "serving", "STRATA_DS4_SLOT_GB": "serving",
+}
+TOPIC_ORDER = ("speed", "memory", "learning", "quality", "serving")
+
 # the rows that change the donor's start command, not its environment: not offered here (see the docstring)
 LEFT_OUT = ("--max-context", "--no-expert-cache")
 
@@ -149,8 +166,9 @@ def switches() -> dict:
     for name, title, kind, default, help_, extra in ROWS:
         if name in LEFT_OUT:
             continue
+        topic = TOPICS[name]
         s = {"kind": kind, "default": default, "help": help_, "title": title, "restart": "donor", "write": "donor",
-             "env": name, "block": BLOCK, "group": GROUP}
+             "env": name, "block": BLOCK, "topic": topic, "group": GROUP_PREFIX + topic}
         s.update(extra)
         if kind == "number":
             s.update({"min_open": False, "off": False})
