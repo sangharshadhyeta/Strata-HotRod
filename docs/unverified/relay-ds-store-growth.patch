@@ -1,0 +1,54 @@
+diff --git a/src/dsv41/ds4_main.cpp b/src/dsv41/ds4_main.cpp
+index 24fa0b6e5..ff38bdc0b 100644
+--- a/src/dsv41/ds4_main.cpp
++++ b/src/dsv41/ds4_main.cpp
+@@ -1377,6 +1377,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
+             else if ((long long) (m.tokens().size() + ids.size() + 2) > (long long) m.max_context()) e = "past the context";
+             if (e.empty() && app_only && !m.set_standin_only(true)) e = "stand-ins only needs STRATA_PREFILL_STANDIN=1";
+             if (e.empty()) {
++                // (an APPENDS read leaves stand-ins-only on for no other prompt: cleared on every exit, a throw included)
++                struct StandinOnlyOff { strata::ds4::Model& m; bool on; ~StandinOnlyOff() { if (on) m.set_standin_only(false); } } standin_off{m, app_only};
+                 const double ta = now_ms();
+                 m.set_progress({});
+                 m.set_cancel([&in] { return in.stop.load(); });
+diff --git a/src/dsv41/ds4_store.hpp b/src/dsv41/ds4_store.hpp
+index 6f67030c0..cbe474a43 100644
+--- a/src/dsv41/ds4_store.hpp
++++ b/src/dsv41/ds4_store.hpp
+@@ -585,13 +585,16 @@ public:
+     bool set_growth(uint64_t extra_bytes, size_t* before = nullptr) {
+         std::lock_guard<std::mutex> lk(mu_);
+         if (before != nullptr) *before = nmax_ - gone_slots_;
+-        if (frozen_) return false;
+         const size_t extra = (size_t) (extra_bytes / slot_bytes_);
+         const size_t want = std::min(cap_slots_, std::max(nstart_ + extra, nalloc_));
+         if (want == nmax_) return false;
+         nmax_ = want;
++        // (a frozen store, DS4_RING_PIN: the chunks are registered here on the host thread, as regrow_chunks does; the lane's
++        // take_slot still never grows a frozen store)
++        growing_host_ = true;
+         while (nalloc_ < nmax_ && grow(false)) {
+         }
++        growing_host_ = false;
+         return true;
+     }
+     size_t regrown() const { return regrown_; }
+@@ -742,7 +745,7 @@ private:
+     }
+     // (floor_check: the store's own 8 GB floor; set_growth commits without it, its extra is already the RAM beyond the floor and margin)
+     bool grow(bool floor_check = true) {
+-        if (nalloc_ >= nmax_ || frozen_) return false;
++        if (nalloc_ >= nmax_ || (frozen_ && !growing_host_)) return false;
+         const size_t n = std::min(kChunk, nmax_ - nalloc_);
+         const size_t bytes = n * slot_bytes_;
+         const uint64_t avail = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
+@@ -811,7 +814,8 @@ private:
+     std::vector<os::fd_t> dfds_, pfds_;
+     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, free_hint_ = 0, arena_bytes_ = 0;
+     size_t nstart_ = 0, cap_slots_ = 0;   // the maximum at the start; the slots the reservation holds (>= nmax_)
+-    bool frozen_ = false;   // no chunk after the construction's (Cfg::force_pregrow)
++    bool frozen_ = false;   // no chunk after the construction's (Cfg::force_pregrow): only set_growth (host thread) may add one
++    bool growing_host_ = false;   // set_growth is adding chunks (mu_ held)
+     uint8_t* arena_ = nullptr;
+     size_t shrunk_ = 0;
+     std::unique_ptr<Slot[]> slots_;
