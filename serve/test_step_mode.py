@@ -347,6 +347,29 @@ class DonorLaunchReal(unittest.TestCase):
         self.assertFalse(DS.server_pids(LAUNCH_PORT))
         self.assertFalse(dl.health_ok())
 
+    def test_the_launcher_does_not_inherit_the_hosts_engine_variables(self):
+        """The host's EXE / CFG_EXTRA are not passed to the donor launcher (only KEEP_ENV and the config's env are)."""
+        probe = os.path.join(self.tmp, "probe.py")
+        with open(probe, "w") as f:
+            f.write("import json, os, sys\nopen(sys.argv[1], 'w').write(json.dumps({'EXE': os.environ.get('EXE'), 'CFG_EXTRA': os.environ.get('CFG_EXTRA'), 'X': os.environ.get('X_CFG')}))\n")
+        out = os.path.join(self.tmp, "seen.json")
+        old = {k: os.environ.get(k) for k in ("EXE", "CFG_EXTRA")}
+        os.environ["EXE"], os.environ["CFG_EXTRA"] = "/host/qwen-engine", '{"host": 1}'
+        try:
+            dl = DS.DonorLaunch({"command": [sys.executable, probe, out], "info": os.path.join(self.tmp, "none.json"),
+                                 "log": os.path.join(self.tmp, "l.log"), "port": LAUNCH_PORT, "health_url": "http://127.0.0.1:1/health",
+                                 "health_model": DONOR_MODEL, "env": {"X_CFG": "1"}})
+            with self.assertRaises(HandoffFailed):                # the probe writes no pid: a clean failure, after it ran
+                dl.start([], {}, 15, 26811)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        seen = json.load(open(out))
+        self.assertEqual(seen, {"EXE": None, "CFG_EXTRA": None, "X": "1"})
+
     def test_a_launcher_that_writes_nothing_is_a_clean_failure(self):
         dl = DS.DonorLaunch(self.cfg(command=[sys.executable, "-c", "pass"]))
         with self.assertRaises(HandoffFailed):

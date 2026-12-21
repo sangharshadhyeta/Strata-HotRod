@@ -49,6 +49,17 @@ class ProfileView(unittest.TestCase):
         self.assertEqual(v["env"], {})
 
 
+class DonorName(unittest.TestCase):
+    """The donor's name for the telemetry comes from the top-level key, else the sequential block's model (found 21 Dec)."""
+
+    def test_the_sequential_model_names_the_donor_without_the_top_level_key(self):
+        from serve.server import donor_model_of
+        self.assertEqual(donor_model_of({"sequential": {"model": "DeepSeek-V4.1-Flash"}}), "DeepSeek-V4.1-Flash")
+        self.assertEqual(donor_model_of({"donor_model": " Named ", "sequential": {"model": "Other"}}), "Named")
+        self.assertIsNone(donor_model_of({}))
+        self.assertIsNone(donor_model_of({"sequential": {"model": "  "}}))
+
+
 class LocaleKeys(unittest.TestCase):
     def test_every_donor_section_key_is_in_all_nine_locales(self):
         files = sorted((WEB / "locales").glob("*.json"))

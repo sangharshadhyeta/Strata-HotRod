@@ -23,6 +23,7 @@ HEADROOM_FRAC = 0.08
 DONOR_FIXED_MIB = 7300
 DONOR_OTHER_MIB = 3700
 MIN_STORE_GB = 2
+KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "TMPDIR")   # the only variables the donor launcher inherits
 
 
 def solo_store_cap(mem: dict) -> tuple[int, int]:
@@ -129,7 +130,10 @@ class DonorLaunch:
             os.remove(self.info)
         except OSError:
             pass
-        env = dict(os.environ)
+        # a clean environment: the host's own variables (its EXE is the Qwen engine, its CFG_EXTRA is the host's) must not reach
+        # the donor launcher, which reads EXE / CFG_EXTRA / EXTRA_ARGS / EXTRA_ENV from its environment (found 21 Dec: the donor started
+        # with the Qwen binary)
+        env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
         env.update(self.env)
         env["MEM_CAP_MIB"] = str(cap_mib)
         env["EXTRA_ARGS"] = " ".join(profile_args)
@@ -166,7 +170,8 @@ class DonorLaunch:
                 return {"launcher_pid": self.launcher_pid, "server_pid": self.server_pid, "engine_pids": self.engine_pids,
                         "store_gb": store_gb, "cap_mib": cap_mib, "start_s": round(time.perf_counter() - t0, 2)}
             if self.launcher_pid and not alive(self.launcher_pid) and not server_pids(self.port):
-                break
+                self.stop()
+                raise HandoffFailed(f"the donor exited before it answered (its log: {self.log})")
             time.sleep(2)
         self.stop()
         raise HandoffFailed(f"the donor did not answer with {self.health_model!r} within {self.ready_timeout_s:.0f} s")

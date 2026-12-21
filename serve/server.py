@@ -7324,7 +7324,9 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
-                    if svc.sequential is not None and svc.sequential.is_donor(req):
+                    if svc.sequential is not None and (svc.sequential.is_donor(req) or (
+                            getattr(svc.sequential, "steps_every_request", False)
+                            and self.headers.get("X-Strata-Step") != svc.sequential.loop_token)):   # all_requests: every client request steps
                         self._donor(req)
                     else:
                         if svc.sequential is not None and not (
@@ -8501,6 +8503,18 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
 
 
+def donor_model_of(cfg: dict):
+    """The donor's name for the Monitor and the telemetry: the top-level "donor_model", else the "sequential" block's "model" (the
+    donor the step mode serves).  Without it the donor's speed series never reach /metrics history (found 21 Dec: a step config with no
+    top-level name drew no donor waveform).  None when there is no donor."""
+    dn = cfg.get("donor_model")
+    if isinstance(dn, str) and dn.strip():
+        return dn.strip()[:80]
+    seq = cfg.get("sequential")
+    sm = seq.get("model") if isinstance(seq, dict) else None
+    return sm.strip()[:80] if isinstance(sm, str) and sm.strip() else None
+
+
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
@@ -8959,8 +8973,7 @@ def main() -> int:
     if isinstance(chat_size, bool) or not isinstance(chat_size, int) or chat_size < 1:
         raise SystemExit("[strata] config \"api_chat_view_size\" must be a whole number of 1 or more")
     svc.api_chats = ApiChats(enabled=cfg.get("api_chat_view") is not False, size=chat_size)
-    dn = cfg.get("donor_model")                # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
-    svc.donor_model = dn.strip()[:80] if isinstance(dn, str) and dn.strip() else None
+    svc.donor_model = donor_model_of(cfg)      # "donor_model": "name" puts "+ name" under the model on the plate (the page's Monitor)
     svc.donor_standin_only = cfg.get("donor_standin_only") is not False
     if cfg.get("sequential") is not None:                    # serve/sequential.py: the donor takes the card in turn (one engine of this server)
         if a.engine != "strata" or cfg.get("duo") is not None or not hasattr(engine, "park"):
