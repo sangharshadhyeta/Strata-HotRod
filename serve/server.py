@@ -4608,6 +4608,26 @@ class Service:
         except (OSError, ValueError):
             return []
 
+    def donor_ctx_view(self) -> dict:
+        """The donor's context as the page shows it: what it reported ({tokens, max}); while it has reported no window (it is down
+        between hand-offs) the window it will start with: its saved --max-context setting, else the host's context length."""
+        ctx = dict(self.donor_ctx)
+        if not ctx.get("max"):
+            configured = None
+            for row in self.donor_settings_now():
+                if row.get("key") == "max_context" and isinstance(row.get("value"), (int, float)) and row["value"] > 0:
+                    configured = int(row["value"])
+            if configured is None:
+                try:
+                    configured = self.sequential._host_context() if self.sequential is not None else None
+                except Exception:
+                    configured = None
+            if configured:
+                ctx["max"] = int(configured)
+                ctx.setdefault("tokens", 0)
+                ctx["configured"] = True
+        return ctx
+
     def donor_saved_settings(self) -> dict:
         """The donor's own saved settings for its start (serve/donor_start.py DonorLaunch.start): "sequential".donor_settings."""
         if not getattr(self, "config_path", None):
@@ -4899,7 +4919,7 @@ class Service:
         probe = self.donor_probe                             # sequential mode: whether the donor answers (serve/donor_view.py)
         donor = ({"model": self.donor_model, "active": bool(self.donor_active), "info": dict(getattr(self, "donor_info", None) or {}),
                   "settings": self.donor_settings_now(),
-                  "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
+                  "donor_spans": donor_spans, "now": donor_now, "ctx": self.donor_ctx_view(),
                   "standin_only": bool(self.donor_standin_only)} if self.donor_model or probe is not None else None)
         if donor is not None and probe is not None:
             donor.update(probe.view(), phase=open_phase if self.donor_active else None)

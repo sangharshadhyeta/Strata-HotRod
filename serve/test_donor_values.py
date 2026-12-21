@@ -40,3 +40,34 @@ class DonorRowsReadTheDonor(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DonorContextView(unittest.TestCase):
+    """The context gauge shows the donor's configured window while the donor has not reported one."""
+
+    class Svc:
+        def __init__(self, reported, rows, host_ctx):
+            self.donor_ctx = reported
+            self._rows = rows
+            self.sequential = type("S", (), {"_host_context": lambda s: host_ctx})()
+
+        def donor_settings_now(self):
+            return self._rows
+
+    def view(self, *a):
+        from serve import server
+        return server.Service.donor_ctx_view(self.Svc(*a)) if hasattr(server, "Service") else server.StrataService.donor_ctx_view(self.Svc(*a))
+
+    def test_the_reported_window_wins(self):
+        self.assertEqual(self.view({"tokens": 40, "max": 65536}, [], 262144)["max"], 65536)
+
+    def test_a_saved_max_context_setting_is_shown_when_nothing_was_reported(self):
+        v = self.view({}, [{"key": "max_context", "value": 131072}], 262144)
+        self.assertEqual((v["tokens"], v["max"], v["configured"]), (0, 131072, True))
+
+    def test_the_hosts_context_is_shown_without_a_saved_setting(self):
+        v = self.view({}, [{"key": "max_context", "value": None}], 262144)
+        self.assertEqual(v["max"], 262144)
+
+    def test_nothing_configured_stays_empty(self):
+        self.assertFalse(self.view({}, [], None).get("max"))
