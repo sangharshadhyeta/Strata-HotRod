@@ -238,6 +238,16 @@ def trim_to_boundary(text: str, pos: int) -> str:
     return head[:cut + 1] if cut >= 0 else head
 
 
+def cut_open_call(text: str, start: str, end: str) -> str:
+    """text without a tool call the host began writing in its text and did not close: cut back to before the last `start` that no `end` follows
+    (then to the line or sentence end before it).  start/end are the host parser's own call markers (serve/frontend.CALL_START/CALL_END).
+    The donor has no tool list, so it would finish such a call in the host's markup as plain text; a real call is the host's to make."""
+    i = text.rfind(start)
+    if i < 0 or text.find(end, i) >= 0:
+        return text
+    return trim_to_boundary(text, i)
+
+
 class Trigger:
     """The trigger evaluated while the host streams. add(t, s) per SSE event; True when the pair rule fires."""
 

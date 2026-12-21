@@ -248,3 +248,18 @@ class TrimBeforeTheLoop(unittest.TestCase):
         self.assertLess(len(kept), len(text))
         self.assertEqual(kept.count("Let me compute"), 0)                   # none of the repetition is kept
         self.assertGreater(len(kept), len(intro) // 2)                      # the real reasoning before it is kept
+
+
+class CutOpenCall(unittest.TestCase):
+    S, E = "<tool_call>", "</tool_call>"
+
+    def test_an_open_call_is_cut_back_to_the_sentence_before_it(self):
+        self.assertEqual(T.cut_open_call("First. Let me do the edit.\n<tool_call>\n<function=edit>", self.S, self.E), "First. Let me do the edit.\n")
+
+    def test_a_closed_call_stays(self):
+        t = "a.\n<tool_call>\n<function=x>\n</tool_call>\nthen more"
+        self.assertEqual(T.cut_open_call(t, self.S, self.E), t)
+
+    def test_no_call_is_unchanged(self):
+        self.assertEqual(T.cut_open_call("plain text", self.S, self.E), "plain text")
+

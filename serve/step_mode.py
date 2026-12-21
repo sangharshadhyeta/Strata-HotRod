@@ -29,6 +29,7 @@ import urllib.request
 
 from serve import donor_start as DS
 from serve import step_trigger as ST
+from serve.frontend import CALL_END, CALL_START
 from serve.donor_view import DonorView
 from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, meminfo_mib
 
@@ -312,7 +313,8 @@ class StepMode:
         """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
         last = last_user_text(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
-                "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True}
+                "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True,
+                "stop": [CALL_START]}      # the donor has no tool list: its part ends where it would start a call; the host makes the real one
         if not (self.cfg.think_on_handoff and inside_think):   # the donor's part is the answer, not more thinking
             body = thinking_off(body)
             body["thinking"] = {"type": "disabled"}           # the DeepSeek server's own spelling
@@ -480,6 +482,7 @@ class StepMode:
         qwen_full = qwen_text
         full_len = len(qwen_text)
         qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_REPEAT"), qwen_text))
+        qwen_text = ST.cut_open_call(qwen_text, CALL_START, CALL_END)
         rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
         _log(f"trigger fired at chunk {fired}: prefix {full_len} chars, {len(qwen_text)} before the repetition")
         rec["outcome"] = "stepped"
@@ -636,6 +639,7 @@ class StepMode:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 tail_text = "".join(tail)
                 qwen_text = prefix2 + ST.trim_to_boundary(tail_text, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_REPEAT"), tail_text))
+                qwen_text = prefix2 + ST.cut_open_call(qwen_text[len(prefix2):], CALL_START, CALL_END)
                 inside_closed = inside_closed or answer_started
                 round_i += 1
                 continue
