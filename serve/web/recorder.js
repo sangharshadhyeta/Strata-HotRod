@@ -42,6 +42,7 @@
   const S = {decode: [], prefill: [], rb: [], pollT: performance.now(), headT: null, dMax: 20, pMax: 200, pen: {decode: 0, prefill: 0, dnDecode: 0, dnRead: 0}, v: {decode: 0, prefill: 0, dnDecode: 0, dnRead: 0}, dnDecode: [], dnRead: [], dnDMax: 10, dnRMax: 100};
   const peak = (a) => a.reduce((m, x) => (x > m ? x : m), 0);
   const num = (a) => (a || []).map((x) => (x == null || !isFinite(x) ? 0 : x));
+  const fmt1 = (v) => (Math.round(v * 10) / 10).toFixed(1);   // one decimal, as the speed card shows it
   const lead = (id) => { const e = $(id); return e && e.firstChild && e.firstChild.nodeValue ? e.firstChild.nodeValue : "–"; };
   const cap = (id) => ($(id) ? $(id).textContent : "");
 
@@ -90,7 +91,9 @@
     // one tokens-per-second scale for the decode traces of both models, one for the prefill / reading traces: a number on the paper means the same for each
     S.dMax = nice(Math.max(10, peak(S.decode) * 1.15, peak(S.dnDecode) * 1.15));
     S.pMax = nice(Math.max(100, peak(S.prefill) * 1.15, peak(S.dnRead) * 1.15));
-    S.dnDMax = S.dMax; S.dnRMax = S.pMax;
+    // the donor's traces and needle run on the donor's own scales (its rate on its own 0-10 style scale), not Qwen's
+    S.dnDMax = nice(Math.max(10, peak(S.dnDecode) * 1.15)); S.dnRMax = nice(Math.max(100, peak(S.dnRead) * 1.15));
+    S.needleMax = {decode: S.dMax, prefill: S.pMax};
     S.v.decode = S.decode.length ? S.decode[S.decode.length - 1] : 0;
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
     S.v.dnDecode = S.dnDecode.length ? S.dnDecode[S.dnDecode.length - 1] : 0; S.v.dnRead = S.dnRead.length ? S.dnRead[S.dnRead.length - 1] : 0;
@@ -101,7 +104,9 @@
     S.dnLastRead = lastPos(S.dnRead) ?? S.dnLastRead; S.dnLastDecode = lastPos(S.dnDecode) ?? S.dnLastDecode;
     $("rec-dn-read").textContent = S.dnLastRead != null ? S.dnLastRead.toFixed(0) : "–";
     $("rec-dn-decode").textContent = S.dnLastDecode != null ? S.dnLastDecode.toFixed(1) : "–";
-    $("rec-decode").textContent = lead("mv-speed");
+    // the counter: while Qwen generates, the engine's own mean rate for the request (live.tok_s_mean, reported by the server), so it
+    // does not jump with each second's window; otherwise the speed card's number
+    $("rec-decode").textContent = live && live.state === "generating" && live.tok_s_mean != null ? fmt1(live.tok_s_mean) : lead("mv-speed");
     $("rec-prefill").textContent = lead("mv-prefill");
     $("rec-decode-cap").textContent = cap("ms-speed");
     $("rec-prefill-cap").textContent = cap("ms-prefill");
@@ -426,7 +431,7 @@
     // the pen arms: from the hub to the contact line - each tip is the pen, writing on the paper
     ctx.save();
     win(Rw); ctx.closePath(); ctx.clip();
-    for (const [key, colour, max] of [["prefill", C.teal, S.pMax], ["decode", C.red, S.dMax]]) {
+    for (const [key, colour, max] of [["prefill", C.teal, S.needleMax.prefill], ["decode", C.red, S.needleMax.decode]]) {
       const y = yv(S.pen[key], max);
       ctx.save();
       ctx.lineCap = "round"; ctx.shadowColor = "rgba(0,0,0,.4)"; ctx.shadowBlur = 3 * sc; ctx.shadowOffsetX = 1; ctx.shadowOffsetY = 2;
@@ -484,9 +489,18 @@
     last = ts;
     const f = 1 - Math.exp(-dt / 0.32);
     if (silent()) S.v.decode = S.v.prefill = 0;              // the server is gone or restarting: the needles fall
-    S.pen.decode += (S.v.decode - S.pen.decode) * f;
-    S.pen.prefill += (S.v.prefill - S.pen.prefill) * f;
     S.pen.dnDecode += (S.v.dnDecode - S.pen.dnDecode) * f; S.pen.dnRead += (S.v.dnRead - S.pen.dnRead) * f;
+    // the needles follow the model working now: Qwen's rate on Qwen's scale, else the donor's on the donor's scale (decode and the
+    // prefill / read pair alike).  A change of source jumps the needle (no easing across two scales); the canvas says what it shows.
+    const srcD = S.v.decode > 0 || S.v.dnDecode <= 0 ? "qwen" : "donor";
+    const srcP = S.v.prefill > 0 || S.v.dnRead <= 0 ? "qwen" : "donor";
+    const tgtD = srcD === "donor" ? S.v.dnDecode : S.v.decode, tgtP = srcP === "donor" ? S.v.dnRead : S.v.prefill;
+    if (srcD !== S.srcD) { S.srcD = srcD; S.pen.decode = tgtD; }
+    if (srcP !== S.srcP) { S.srcP = srcP; S.pen.prefill = tgtP; }
+    S.needleMax = {decode: srcD === "donor" ? S.dnDMax : S.dMax, prefill: srcP === "donor" ? S.dnRMax : S.pMax};
+    S.pen.decode += (tgtD - S.pen.decode) * f; S.pen.prefill += (tgtP - S.pen.prefill) * f;
+    canvas.dataset.needleDecode = S.pen.decode.toFixed(2); canvas.dataset.needleDecodeSrc = srcD; canvas.dataset.needleDecodeMax = S.needleMax.decode;
+    canvas.dataset.needlePrefill = S.pen.prefill.toFixed(2); canvas.dataset.needlePrefillSrc = srcP; canvas.dataset.needlePrefillMax = S.needleMax.prefill;
     draw(Math.min(1.2, (performance.now() - S.pollT) / 1000));
     timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(frame); }, Math.max(0, wait() - 8));
   }
