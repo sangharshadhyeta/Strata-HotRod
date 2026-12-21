@@ -540,14 +540,23 @@ class StepMode:
             rec.setdefault("donor_budgets", []).append({"round": round_i + 1, "cap": cap_r, "completes": complete})
             tool_called2 = False
             dgen = self._donor_events(req, qwen_text, rec, inside_think, cap_r)
+            # the donor's text is watched by the same trigger as the host's (same thresholds): a donor that goes round in circles is stopped there
+            trigd = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+            donor_loop = False
             try:
                 while True:
                     ev = next(dgen)
                     events.append(ev)
                     if live and ev[2]:
                         yield _sse(_delta(req, live_field, ev[2]))
+                    if ev[2] and trigd.add(ev[0], ev[2]):
+                        donor_loop = True
+                        break
             except StopIteration as e:
                 dfin, t_first = e.value
+                donor_loop = trigd.final()
+            if donor_loop:
+                dgen.close()
             rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
             self.view.stop()
             donor_text = "".join(x[2] for x in events)
@@ -555,7 +564,14 @@ class StepMode:
             d.update({"chars": len(donor_text), "events": len(events), "finish": dfin, "prefix_chars": len(qwen_text)})
             trace = self._trace_from(trace_off)
             cut_text = donor_text
-            if not self.cfg.donor_trace:                 # no trace file configured: the step rule has nothing to read, so it is not run
+            if donor_loop:                               # the donor repeats itself: its text ends at the last line before the repetition
+                pos = ST.loop_start(trigd.rows, trigd.fired, self.th.get("S_REPEAT"), donor_text)
+                cut_text = ST.trim_to_boundary(donor_text, pos)
+                rec["step_rule"] = {"substitution": "the donor repeats itself (chunk %s): its text ends before the repetition" % trigd.fired}
+                d["cut_chars"] = len(cut_text)
+                d["loop_chunk"] = trigd.fired
+                _log(f"the donor repeats itself (chunk {trigd.fired}): {len(cut_text)} of {len(donor_text)} chars kept")
+            elif not self.cfg.donor_trace:                 # no trace file configured: the step rule has nothing to read, so it is not run
                 rec["step_rule"] = {"substitution": "no donor trace configured: the donor's own end"}
                 d["cut_chars"] = len(cut_text)
             else:
@@ -580,7 +596,7 @@ class StepMode:
             if cut_text and not live:
                 yield _sse(_delta(req, field, cut_text))
             if complete:                                       # the donor wrote the rest: no hand-back; the cleanup loads the host again
-                rec["outcome"] = "donor_completed"
+                rec["outcome"] = "donor_ended_on_loop" if donor_loop else "donor_completed"
                 rec["texts"] = {"qwen_part1": qwen_full, "prefix_used": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": ""}
                 _log(f"hand-off {round_i + 1}: the donor completes the reply ({len(donor_text)} chars, finish {dfin})")
                 break

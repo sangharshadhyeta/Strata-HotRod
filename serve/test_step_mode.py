@@ -36,6 +36,7 @@ class Servers:
         self.trace_path, self.log, self.trace_on = trace_path, log, True
         self.host_tool_call = False
         self.cont_loops_left = 0
+        self.donor_loops = False                         # the donor goes round in circles (the same text again and again)
         me = self
 
         class Host(BaseHTTPRequestHandler):
@@ -100,8 +101,9 @@ class Servers:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                for _ in range(DONOR_EVENTS):
-                    ev = {"choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}
+                for _ in range(400 if me.donor_loops else DONOR_EVENTS):
+                    piece = "Let me compute. We need 3 to the power 10 modulo 7. Reply with the final answer only. " if me.donor_loops else "x"
+                    ev = {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
                     self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
 
@@ -368,6 +370,22 @@ class StepModeEvict(unittest.TestCase):
         self.assertEqual(len([b for b in self.srv.host_bodies if b.get("strata_assistant_prefix")]), 2)   # no host part after the third donor
         self.assertIn("[DONE]", out)
         self.assertEqual(self.log.count("LOAD"), 1)       # the host is loaded again by the cleanup, not left unloaded
+
+    def test_a_donor_that_repeats_itself_is_stopped_and_cut_before_the_repetition(self):
+        self.srv.donor_loops = True
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.cfg.donor_trace = None
+        sm.cfg.max_handoffs = 5
+        sm.cfg.donor_completes_from = 1                   # the donor completes: its loop ends the reply
+        sm._host_context = lambda: 100000
+        out = b"".join(self.run_step(sm, self.request())).decode()
+        rec = self.record()
+        self.assertEqual(rec["outcome"], "donor_ended_on_loop")
+        self.assertIsNotNone(rec["donor"]["loop_chunk"])
+        self.assertLess(rec["donor"]["cut_chars"], rec["donor"]["chars"])      # the repetition is not in the text the models keep
+        self.assertLess(rec["donor"]["chars"], 400 * 90)                        # stopped well before the donor's whole stream
+        self.assertIn("[DONE]", out)
 
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
