@@ -32,6 +32,16 @@ from serve import step_trigger as ST
 from serve.donor_view import DonorView
 from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, meminfo_mib
 
+def routes_to_step(seq, req: dict, step_header) -> bool:
+    """Does this chat request go through the step flow?  A request naming the donor does; with all_requests every client request does
+    except the host's own loopback part (its X-Strata-Step token) and a request that carries tools: a tool-using agent (Pi, Claude Code,
+    ...) goes straight to the host, because the step streams text only and would drop the tool calls."""
+    if seq.is_donor(req):
+        return True
+    return bool(getattr(seq, "steps_every_request", False) and not req.get("tools")
+                and step_header != getattr(seq, "loop_token", None))
+
+
 def thinking_off(body: dict) -> dict:
     """A copy of a chat request with thinking off: the chat template's enable_thinking false (both servers read it) and no
     reasoning_effort (the page's level would turn thinking on again)."""

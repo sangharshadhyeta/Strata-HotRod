@@ -7379,9 +7379,7 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
-                    if svc.sequential is not None and (svc.sequential.is_donor(req) or (
-                            getattr(svc.sequential, "steps_every_request", False)
-                            and self.headers.get("X-Strata-Step") != svc.sequential.loop_token)):   # all_requests: every client request steps
+                    if svc.sequential is not None and step_mode.routes_to_step(svc.sequential, req, self.headers.get("X-Strata-Step")):
                         self._donor(req)
                     else:
                         if svc.sequential is not None and not (

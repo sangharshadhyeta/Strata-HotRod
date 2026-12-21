@@ -72,5 +72,32 @@ class SettingTest(unittest.TestCase):
             DS.check({"step.think_on_handoff": "yes"})
 
 
+
+class RoutingTest(unittest.TestCase):
+    class Seq:
+        loop_token = "tok"
+        steps_every_request = True
+
+        def is_donor(self, req):
+            return req.get("model") == "donor"
+
+    def test_plain_chat_steps_when_every_request_steps(self):
+        self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "q", "messages": []}, None))
+
+    def test_a_request_with_tools_goes_straight_to_the_host(self):
+        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q", "tools": [{"type": "function"}]}, None))
+
+    def test_the_hosts_own_loopback_part_does_not_step_again(self):
+        self.assertFalse(SM.routes_to_step(self.Seq(), {"model": "q"}, "tok"))
+
+    def test_a_request_naming_the_donor_steps(self):
+        self.assertTrue(SM.routes_to_step(self.Seq(), {"model": "donor", "tools": [1]}, None))
+
+    def test_off_when_not_every_request(self):
+        s = self.Seq()
+        s.steps_every_request = False
+        self.assertFalse(SM.routes_to_step(s, {"model": "q"}, None))
+
+
 if __name__ == "__main__":
     unittest.main()
