@@ -79,6 +79,7 @@ from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import sequential  # noqa: E402
 from serve import step_mode  # noqa: E402
+from serve import donor_map  # noqa: E402
 from serve.sequential import HandoffFailed  # noqa: E402
 from serve.winjob import contain  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
@@ -3951,6 +3952,7 @@ class Service:
         self.donor_active = False
         self.donor_spans = collections.deque(maxlen=50)  # {start, end (None while open), model}: the times the donor wrote (the Monitor's donor pins)
         self.donor_lock = threading.Lock()
+        self.donor_map = None                        # serve/donor_map.py: the donor's expert map and memory (config "sequential" set)
         self.request_trace = threading.local()
         self.request_tags = threading.local()            # the tags the harness sent with the request this thread is serving (strata_tags / X-Strata-Tags)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -4862,6 +4864,8 @@ class Service:
                                 "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
                                 "standin_only": bool(self.donor_standin_only)}} if self.donor_model else {}),
                   **dict(getattr(self.engine, "info", {}) or {})}
+        if self.donor_map is not None:                  # a donor configured: its expert map and memory (serve/donor_map.py), the same probe cadence
+            engine["donor"] = {**(engine.get("donor") or {"model": self.sequential.cfg.model}), **self.donor_map.view()}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
@@ -8961,6 +8965,7 @@ def main() -> int:
         except ValueError as e:
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] sequential donor: {svc.sequential.cfg.model!r} on {svc.sequential.cfg.donor_url}", flush=True)
+        svc.donor_map = donor_map.DonorMap(svc.sequential.cfg.donor_url, svc.sequential.cfg.donor_key)
     if a.engine == "strata" and cfg.get("duo") is not None:   # serve/duo_engine.py: the donor's pins follow its hand-overs
         engine.donor_model = svc.donor_model
         engine.on_donor = lambda req: donor_mark(svc, req)

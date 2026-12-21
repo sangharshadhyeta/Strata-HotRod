@@ -380,6 +380,7 @@ function render(m) {
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderResidency(m.residency);
+  if (tab === "monitor") renderDonorResidency(eng.donor);
   if (tab === "monitor") renderTimeline(m.timeline);
   if (tab === "about") renderAbout(eng, hw, st);
   // the Monitor's recorder (recorder.js) draws from the same poll: the raw histories, the live state, the numbers the cards just got
@@ -465,6 +466,65 @@ function renderResidency(r) {
   ctx.putImageData(img, 0, 0);
   const total = r.layers * r.experts;
   $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}`;
+}
+
+// the donor's expert map (engine.donor.residency, serve/donor_map.py): the same colours and legend as the host's map, in its own card
+// under the host's.  The donor's /metrics gives the host's shape; with no drawable rows the card says so and shows its memory only.
+function renderDonorResidency(d) {
+  const card = $("res-card-donor");
+  card.hidden = !d;
+  if (!d) return;
+  const name = String(d.model || "donor").split("-")[0];
+  $("res-title-donor").textContent = `Donor's experts in VRAM · ${name}`;
+  const mem = [d.vram_mib != null ? `${gb(d.vram_mib * 1048576)} GB expert VRAM` : null,
+               d.ram_store_gb != null ? `${d.ram_store_gb} GB RAM store` : null].filter(Boolean).join(" · ");
+  const r = d.residency;
+  const canvas = $("res-canvas-donor");
+  canvas.hidden = !r;
+  if (!r) {
+    $("res-sum-donor").textContent = mem;
+    $("res-note-donor").textContent = d.map_note ? `${d.map_note}. The donor is not answering its map now.` : "The donor is not answering its map now.";
+    return;
+  }
+  $("res-note-donor").textContent = "The donor's own map (its /metrics, read about once a second). Same colours as the host's map.";
+  const n = r.experts, rows = r.rows, L = rows.length;
+  const bw = n % 32 === 0 ? 32 : Math.ceil(Math.sqrt(n)), bh = Math.ceil(n / bw);
+  const bcols = Math.min(L, 8), brows = Math.ceil(L / bcols);
+  const cw = bcols * bw + (bcols - 1), ch = brows * bh + (brows - 1);
+  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const css = getComputedStyle(document.documentElement);
+  const tone = (name2, fallback) => {
+    const v = css.getPropertyValue(name2).trim();
+    const m = /^#([0-9a-f]{6})$/i.exec(v) || /^#([0-9a-f]{6})$/i.exec(fallback);
+    const x = parseInt(m[1], 16);
+    return [(x >> 16) & 255, (x >> 8) & 255, x & 255];
+  };
+  const bg = tone("--st-surface-2", "#f7f7f7"), acc = tone("--st-accent", "#10b981"), hot = tone("--st-accent-hover", "#0c8a60");
+  const surf = tone("--st-surface", "#ffffff");
+  const idle = acc.map((c, i) => Math.round(0.28 * c + 0.72 * surf[i]));
+  const mix = (a, f) => a.map((c, i) => Math.round(f * c + (1 - f) * surf[i]));
+  const info = tone("--st-info", "#0f97ff"), warn = tone("--st-warn", "#e39b0b"), muted = tone("--st-ink-muted", "#6f6f6f");
+  const colors = [bg, idle, acc, hot, mix(muted, 0.55), mix(warn, 0.45), mix(info, 0.45), info, mix(muted, 0.18)];
+  const seen = new Set();
+  rows.forEach((row) => { for (let e = 0; e < row.length; e++) seen.add(row.charCodeAt(e) - 48); });
+  card.querySelectorAll("[data-code]").forEach((el) => { el.hidden = !seen.has(Number(el.dataset.code)); });
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(cw, ch);
+  const gap = tone("--st-line", "#e5e7eb");
+  for (let i = 0; i < cw * ch; i++) {
+    img.data[i * 4] = gap[0]; img.data[i * 4 + 1] = gap[1]; img.data[i * 4 + 2] = gap[2]; img.data[i * 4 + 3] = 255;
+  }
+  rows.forEach((row, l) => {
+    const x0 = (l % bcols) * (bw + 1), y0 = Math.floor(l / bcols) * (bh + 1);
+    for (let e = 0; e < n; e++) {
+      const c = colors[row.charCodeAt(e) - 48] || bg, o = ((y0 + Math.floor(e / bw)) * cw + x0 + (e % bw)) * 4;
+      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+    }
+  });
+  ctx.putImageData(img, 0, 0);
+  const total = L * n;
+  $("res-sum-donor").textContent = [`${fmt(r.resident)} of ${fmt(total)} experts`, r.swaps != null ? `${fmt(r.swaps)} swaps` : null,
+                                    mem || null].filter(Boolean).join(" · ");
 }
 
 // the decode timeline: a scrolling view of the engine's host times, one buffer a second from /metrics (layers: [window, layer, tokens,
@@ -1125,11 +1185,17 @@ function rotaryLit(s, positions) {
   return i > 0 ? i : 0;
 }
 function engMsg(text) { $("eng-msg").textContent = text; }
+// the line under a setting: what starts it again (Strata, or the donor at its next start)
+function engTag(s) {
+  if (s.restart === "full") return ' <span class="eng-tag">needs a full restart</span>';
+  if (s.restart === "donor") return ' <span class="eng-tag">applies on donor restart</span>';
+  return "";
+}
 // the page's order: topic by topic (as the server first names them).  Every setting that is a key or a typed value is one
 // square key on its topic's panel, its name on the face (red: in use, white: off or the default); the dials have their own
 // area below, with the Reload key.  Pointing at a key (or focusing it) shows its explanation in the panel's readout, which
 // for a typed value also holds the field.
-const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving"];
+const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving", "donor", "donor_engine"];
 function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
 function engIsDial(s) { return !isPushKey(s) && !isFree(s) || (isFree(s) && !isPushKey(s)); }
 function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b)); }
@@ -1149,7 +1215,7 @@ function engSquare(s, si) {
     `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
 }
 function engReadout(s, si) {
-  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  const tag = engTag(s);
   return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
@@ -1264,7 +1330,7 @@ function engShow(si, pressed) {
   $("eng-side-keys").innerHTML = engSideKeys(s, si);
 }
 function engDial(s, si) {
-  const tag = s.restart === "full" ? ' <span class="eng-tag">needs a full restart</span>' : "";
+  const tag = engTag(s);
   return `<label class="eng-label" id="eng-name-${si}"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}` +
     `<code>${esc(s.key)}</code></label><div class="eng-ctrl" data-key="${esc(s.key)}"><div class="eng-rot" data-s="${si}"></div>` +
     `${isFree(s) ? numField(si, s) : ""}</div>`;
@@ -1374,6 +1440,7 @@ async function chooseSwitch(si, value, label) {
     if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
     const shown = value == null ? "the default" : isFree(s) ? `${value}${s.title ? "" : " s"}` : label;
     engMsg(s.restart === "full" ? `${s.key} is now ${shown}; it takes effect when Strata starts again.`
+         : s.restart === "donor" ? `${s.key} is now ${shown}; the donor reads it when it starts again.`
                                 : `${s.key} is now ${shown}. Press Reload to use it.`);
     loadConfig();
   } catch (e) {
