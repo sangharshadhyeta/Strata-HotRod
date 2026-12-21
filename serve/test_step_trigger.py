@@ -103,6 +103,59 @@ class StepTriggerLive(unittest.TestCase):
             self.assertEqual(fired, REC["per_stream"][n]["pair_trigger"], n)
 
 
+class RepeatFastPath(unittest.TestCase):
+    """The fast path: a chunk that repeats more of its earlier text than any reference stream ever did hands over at once (no MIN_CHUNK)."""
+
+    LOOP = ("Let me compute. We need 3^(10^18) mod 10000006. Reply with the final answer only, on the last line, in the form: ANSWER: "
+            "without using tools. ")
+
+    @staticmethod
+    def fake_embed(texts, url=None):
+        rng = np.random.RandomState(3)
+        v = rng.rand(len(texts), 16).astype(np.float32)
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+    def events(self, text, step=4, dt=0.01):
+        return [(round(i * dt, 4), text[k:k + step]) for i, k in enumerate(range(0, len(text), step))]
+
+    def test_the_level_is_the_highest_reference_S(self):
+        th = T.load_thresholds()
+        top = max(v for sname in REC["per_stream"].values() for v in sname["S"] if v is not None)
+        self.assertAlmostEqual(th["S_REPEAT"], top, places=12)
+
+    def test_it_never_fires_on_a_reference_stream(self):
+        th = T.load_thresholds()
+        for n in ("d103", "d083", "d082", "d089", "d110"):
+            r = T.signals(stream(n), N=arr(REC["per_stream"][n]["N"]))
+            rows = T.chunk_rows(r, th)
+            self.assertIsNone(T.repeat_trigger(rows, th["S_REPEAT"]), n)
+
+    def test_a_verbatim_loop_fires_within_a_few_chunks(self):
+        th = T.load_thresholds()
+        tr = T.Trigger(th, emb=self.fake_embed)
+        intro = "We need to compute 3^(10^18) mod 1000007 for the remainder. First, factor the modulus and look at the order of 3. "
+        text = intro + self.LOOP * 40
+        fired = None
+        for t, s in self.events(text):
+            if tr.add(t, s):
+                fired = tr.fired
+                break
+        self.assertIsNotNone(fired)
+        self.assertLess(fired, T.MIN_CHUNK + 1)            # earlier than the pair rule could fire
+        self.assertLessEqual(fired, 5)
+
+    def test_it_needs_a_complete_chunk(self):
+        th = T.load_thresholds()
+        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.9, "start": 500, "end": 540}]
+        self.assertIsNone(T.repeat_trigger(rows, th["S_REPEAT"]))
+        rows[1]["end"] = 1000
+        self.assertEqual(T.repeat_trigger(rows, th["S_REPEAT"]), 2)
+
+    def test_without_the_level_the_fast_path_is_off(self):
+        rows = [{"S": None, "start": 0, "end": 500}, {"S": 0.99, "start": 500, "end": 1000}]
+        self.assertIsNone(T.repeat_trigger(rows, None))
+
+
 def encode_trace(layers_rows: dict, prefill_rows: int = 0) -> bytes:
     """A DS4_TRACE request: one prefill chunk (layer 0) then decode records (layer, T, ids...)."""
     out = bytearray()

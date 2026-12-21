@@ -47,7 +47,13 @@ def load_thresholds(path: str = TH_FILE) -> dict:
     th = doc.get("th") if isinstance(doc, dict) else None
     if not isinstance(th, dict) or any(not isinstance(th.get(k), (int, float)) or isinstance(th.get(k), bool) for k in "ANS"):
         raise ValueError(f"step trigger thresholds {path}: 'th' must hold numbers for A, N and S")
-    return {k: float(th[k]) for k in "ANS"}
+    out = {k: float(th[k]) for k in "ANS"}
+    # S_REPEAT: the highest S any reference stream reached (the streams include their own long loops); a chunk above it repeats more of
+    # its earlier text than anything the references did, which is the fast path's evidence (computed here, not set by hand)
+    vals = [v for s in (doc.get("per_stream") or {}).values() for v in (s.get("S") or []) if isinstance(v, (int, float)) and v == v]
+    if vals:
+        out["S_REPEAT"] = float(max(vals))
+    return out
 
 
 def chunk_ranges(n_chars: int) -> list:
@@ -167,6 +173,20 @@ def pair_trigger(rows: list) -> int | None:
     return None
 
 
+def repeat_trigger(rows: list, s_repeat) -> int | None:
+    """The fast path for verbatim repetition: the first COMPLETE chunk (after the first) whose S, the share of its 6-word shingles seen
+    earlier, is above S_REPEAT (the most any reference stream reached). Returns i+1 like pair_trigger. No MIN_CHUNK, no pair: a model
+    repeating a sentence hands over at the first chunk that shows it."""
+    if s_repeat is None:
+        return None
+    s_repeat = round(s_repeat, 4)                      # the rows carry S rounded to 4 decimals (chunk_rows)
+    for i in range(1, len(rows)):
+        v = rows[i].get("S")
+        if v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= C:
+            return i + 1
+    return None
+
+
 class Trigger:
     """The trigger evaluated while the host streams. add(t, s) per SSE event; True when the pair rule fires."""
 
@@ -212,6 +232,8 @@ class Trigger:
         r = signals(self.ev, emb=self._vectors)
         self.rows = chunk_rows(r, self.th)[:n]
         j = pair_trigger(self.rows)
+        k = repeat_trigger(self.rows, self.th.get("S_REPEAT"))
+        j = k if (k is not None and (j is None or k < j)) else j      # whichever rule fires first
         if j is not None:
             self.fired = j
             return True
