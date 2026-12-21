@@ -6,7 +6,7 @@ Hand-off (a donor request), in order:
   1. STOP the host's running request (if one runs), SAVE the host's session (engine SAVE, through the FIFO).
   2. PARK the host (engine PARK: its expert cache, dense weights and drafter leave the card), then RAM give-back.
   3. A session within the donor's native tail (cfg.tail, the relay's tail): nothing more, the donor reads the whole chat itself.
-     A longer session: donor head read (an empty chat: the template's start only) + SAVEKEPT -> head file.
+     A longer session: donor head read (one system turn with empty content: the template's start only) + SAVEKEPT -> head file.
   4. Longer session: the host session's own text (handoff_map_cli --print-text) is encoded by the donor; the map (subprocess:
      handoff_map_cli.py, device from config) maps those ids -> hybrid file; donor ADOPT; the hybrid's remaining session ids
      (the native tail) and the new question's ids are APPENDed, so the donor reads them natively.  No caller-chosen text is mapped:
@@ -163,10 +163,12 @@ def donor_body(cfg: "Config", req: dict) -> dict:
 
 
 def head_body(req: dict) -> dict:
-    """The donor's head read: an empty chat (the template's start only; the history is mapped and the question is APPENDed),
-    one token, prefill only (the engine keeps the read)."""
+    """The donor's head read: the template's start only (the history is mapped and the question is APPENDed), one token, prefill
+    only (the engine keeps the read).  The donor refuses an empty messages list (serve/frontend.py require_messages: "messages must
+    be a non-empty list"), so the head is one system turn with empty content: the DeepSeek template renders it as the BOS and the
+    system (reasoning effort) line and nothing else, i.e. the template's start."""
     b = dict(req)
-    b["messages"] = []
+    b["messages"] = [{"role": "system", "content": ""}]
     b["max_tokens"] = 1
     b["stream"] = False
     b["strata_prefill"] = True

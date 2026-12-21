@@ -246,9 +246,14 @@ class Pure(unittest.TestCase):
         self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": 0})["temperature"], 0)   # the client's own value wins
         self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": None})["temperature"], 0.6)
 
-    def test_head_body_is_an_empty_chat_that_prefills(self):
+    def test_head_body_is_a_non_empty_template_start_that_prefills(self):
         b = S.head_body({"model": "d", "messages": [{"role": "user", "content": "q"}], "stream": True, "max_tokens": 900})
-        self.assertEqual(b["messages"], [])
+        # the donor refuses an empty messages list (400 "messages must be a non-empty list"): the head must carry one turn
+        self.assertIsInstance(b["messages"], list)
+        self.assertGreaterEqual(len(b["messages"]), 1)
+        self.assertEqual(b["messages"], [{"role": "system", "content": ""}])   # the template's start: no user turn, no question
+        self.assertNotIn("q", json.dumps(b["messages"]))
+        self.assertEqual(S.head_body({"model": "d", "messages": []})["messages"], [{"role": "system", "content": ""}])   # an empty request too
         self.assertEqual((b["max_tokens"], b["stream"], b["strata_prefill"]), (1, False, True))
 
     def test_last_user_turn_is_the_question(self):
@@ -412,7 +417,7 @@ class NativeTail(Base):
         self.assertEqual(self.donor.calls[:4], ["/v1/chat/completions", "/v1/strata/save_kept", "/v1/strata/encode", "/v1/strata/adopt"])
         self.assertEqual(self.donor.encodes, [{"text": "the host session text\n"}, {"text": "q"}])   # the session's text, then the question
         heads = [b for p, b in self.donor.all if p == "/v1/chat/completions" and b.get("strata_prefill")]
-        self.assertEqual(heads[0]["messages"], [])                                                       # the head: an empty chat
+        self.assertEqual(heads[0]["messages"], [{"role": "system", "content": ""}])                      # the head: the template's start
         argv_file = [f for f in os.listdir(self.tmp) if f.startswith("hyb_") and f.endswith(".bin.argv")][0]
         argv = json.loads(Path(self.tmp, argv_file).read_text())
         self.assertIn("--session-ids", argv)
