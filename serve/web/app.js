@@ -926,6 +926,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     delete prog.dataset.tone;
     detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
   }
+  // a donor that works while Qwen is unloaded: the state word follows the donor (its Reading / Generating), and the sub-line names what
+  // is unloaded (the badges already follow the donor; the word did not)
+  if (live.state === "unloaded" && dl && (dl.state === "writing" || dl.state === "reading") && !modelOp) {
+    const qwen = String(eng.model || "model").split("-")[0].toUpperCase();
+    label = dl.state === "writing" ? tr("state.donorGenerating", "Generating") : tr("state.donorReading", "Reading prompt");
+    detail = tr("state.qwenUnloaded", "{donor} works. {model} is unloaded: it loads again at the next message.", {donor: dl.name, model: qwen});
+  }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
