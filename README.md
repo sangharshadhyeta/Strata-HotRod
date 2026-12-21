@@ -133,6 +133,15 @@ its real limits (Pi's defaults are a 128,000-token window and 16,384 output toke
 }
 ```
 
+## Operating it
+
+- **`tools/duo/watch_server.sh`** watches a running server and appends one timestamped line per failure to a notes file (a failed step, a donor
+  launcher that exited, a traceback, an engine that died, out-of-memory, the server going down and coming back). Point a monitor at the notes.
+  `DUO_HOST_LOG=<server log> tools/duo/watch_server.sh`.
+- **`tools/duo/pi_send.py`** types a line, for example `continue`, into a running Pi session after the server came back (Linux, TIOCSTI on the
+  session's terminal). It sends only when the server is idle and Pi has no open request. `DUO_KEY=<api key> tools/duo/pi_send.py "continue"`.
+- **A donor launcher must not import from a worktree that can be deleted:** the launchers in `tools/duo` import nothing from outside this tree.
+
 ## Tests
 
 ```bash
