@@ -30,6 +30,7 @@ you ask  ->  Qwen streams the answer  ->  the trigger watches the stream
 - **The trigger** (`serve/step_trigger.py`, thresholds in `serve/step_trigger_th.json`) reads the stream in 500-character chunks. A **fast path** fires on the first complete chunk that repeats more of its earlier text (shingles of 6 words) than any reference stream ever did, so a verbatim loop hands over within a few seconds. Otherwise it
   fires when two of three signals agree on two chunks in a row, from chunk 8 on: A (draft acceptance), N (cosine similarity to an
   earlier chunk, from an embedding server, default `http://127.0.0.1:8791/v1/embeddings`, `step.nomic_url`), S (seen 6-word shingles).
+- **The models are handed the text before the loop.** When the trigger fires, the prefix is cut back to the first repeated sentence before the flagged chunk and to a sentence end, so neither model is asked to continue a loop; the client has already seen the whole text, only the models' view is trimmed.
 - **The continuation is watched too.** After the hand-back, Qwen's continuation has its own trigger: a reply that repeats itself again hands over again, at most `step.max_handoffs` times per reply (default 3). The donor's text streams to the client as it is written, and a client that goes away (Ctrl+C) stops the donor at once and Qwen loads again.
 - **Never stuck unloaded.** If the donor fails to start or dies, you get what was streamed plus an error event, the donor is
   stopped and Qwen reloads anyway.
@@ -140,7 +141,7 @@ PYTHONPATH=. python3 -m unittest serve.test_apichat serve.test_monitor serve.tes
   serve.test_donor_settings serve.test_donor_load serve.test_hot_list serve.test_donor_hotlist serve.test_about_donor
 ```
 
-563 tests, all passing on this branch's tip (the host and donor are faked on ports 8101 to 8189; no engine is needed).
+576 tests, all passing on this branch's tip (the host and donor are faked on ports 8101 to 8189; no engine is needed).
 
 ## Not done
 
