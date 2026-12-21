@@ -493,7 +493,14 @@
     const dt = Math.min(0.2, (ts - (last || ts - 41)) / 1000);
     last = ts;
     const f = 1 - Math.exp(-dt / 0.32);
-    if (silent()) S.v.decode = S.v.prefill = 0;              // the server is gone or restarting: the needles fall
+    if (silent()) {
+      S.v.decode = S.v.prefill = 0;                          // the server is gone or restarting: the needles fall
+      // and the donor's counters forget their last speed (a restarted server has had none), without waiting for a page refresh
+      if (S.dnLastRead != null || S.dnLastDecode != null) {
+        S.dnLastRead = S.dnLastDecode = null;
+        $("rec-dn-read").textContent = "–"; $("rec-dn-decode").textContent = "–";
+      }
+    }
     S.pen.dnDecode += (S.v.dnDecode - S.pen.dnDecode) * f; S.pen.dnRead += (S.v.dnRead - S.pen.dnRead) * f;
     // two pairs of pens: Qwen's (decode red, prefill teal) follow Qwen's rates, the donor's (decode purple, reading blue) follow the donor's
     // on its own scales; each pair eases on its own, and the canvas exposes every pen's value for checking
