@@ -9,6 +9,7 @@ class Cfg:
     host_model = "q"
     host_max_tokens = 8000
     think_on_handoff = False
+    answer_after_handoff = False
 
 
 class Mode:
@@ -145,3 +146,31 @@ class ContextTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnswerCfg(Cfg):
+    think_on_handoff = True
+    answer_after_handoff = True
+
+
+class AnswerMode(Mode):
+    cfg = AnswerCfg()
+
+
+class AnswerAfterHandoff(unittest.TestCase):
+    def test_inside_the_thinking_the_continuation_gets_a_one_token_thinking_budget(self):
+        b = AnswerMode()._host_body({"messages": []}, "thinking so far")
+        self.assertEqual(b["reasoning_budget_tokens"], 1)
+
+    def test_off_the_thinking_continues(self):
+        m = AnswerMode()
+        m.cfg = type("C", (AnswerCfg,), {"answer_after_handoff": False})()
+        self.assertNotIn("reasoning_budget_tokens", m._host_body({"messages": []}, "thinking so far"))
+
+    def test_the_first_part_has_no_budget(self):
+        self.assertNotIn("reasoning_budget_tokens", AnswerMode()._host_body({"messages": []}, None))
+
+    def test_text_that_is_already_the_answer_is_not_budgeted(self):
+        b = AnswerMode()._host_body({"messages": []}, "the answer so far", inside_think=False)
+        self.assertNotIn("reasoning_budget_tokens", b)
+

@@ -151,6 +151,9 @@ class StepConfig:
         # with tools (a harness such as Pi) is asked to compact its conversation (the error says "reduce the length of the messages", which it
         # reads as a context overflow: it compacts and retries), any other client just gets the reply ended there.  False = hand over again
         # (up to max_handoffs), the earlier behaviour (21 Dec: the user's choice)
+        # after the donor's part the host's continuation may think only until the server's own thinking budget closes it (reasoning_budget_tokens:
+        # a short wrap-up and the end-of-thinking tag) and then writes the answer: a loop in the thinking cannot start again (21 Dec: the user's choice)
+        self.answer_after_handoff = bool(step.get("answer_after_handoff", True))
         self.compact_on_second_loop = bool(step.get("compact_on_second_loop", True))
         if self.max_handoffs < 1:
             raise ValueError('"sequential".step.max_handoffs must be at least 1')
@@ -274,6 +277,8 @@ class StepMode:
             b.pop("max_completion_tokens", None)
             if not (self.cfg.think_on_handoff and inside_think):   # forced off, or the text so far is already the answer
                 b = thinking_off(b)
+            elif self.cfg.answer_after_handoff:                    # still inside the thinking: it closes after one more token, the answer follows
+                b["reasoning_budget_tokens"] = 1
         return b
 
     @contextlib.contextmanager
