@@ -88,11 +88,13 @@ goes to `DUO_STATE` (default `.duo-state/`).
 | `all_requests` | `true`: every client request starts on Qwen and the trigger decides |
 | `model`, `donor_port` | the donor's name and port (a request naming the donor model also reaches this flow) |
 | `step.cap`, `step.win` | tokens the donor writes per step (700) and the window of the step rule (32) |
-| `step.think_on_handoff` | `false` (default): no thinking pass at the hand-off and hand-back; `true`: the client's own setting |
+| `step.think_on_handoff` | `false` (default, already so): no thinking pass at the hand-off and hand-back; `true`: the client's own setting |
 | `donor_launch` | `command`, `env`, `info` (pid file), `health_url`, `health_model`, `ready_timeout_s`, `stop_wait_s`, `log` |
 | `donor_profiles.solo` | the donor's own config on top of its server config: `args`, `env` (`STRATA_ROUTE_WMAX=0.2` keeps its answers clean; without it the donor looped in a sweep) |
 | `donor_profiles.beside` | the old squeezed profile (no ring, no lend arena), kept only as a fallback; the evict flow never uses it |
 | `profile` | `"solo"` |
+
+The donor starts with the host's context length (read from the host's `--max-context`; a `--max-context` saved in the DeepSeek settings wins). A chat request that carries `tools` (an agent such as Pi or Claude Code) goes straight to the host and never steps: the step streams text only.
 
 The store is `(MemAvailable - 8% of MemTotal - 7300 MiB - 3700 MiB) / 1024` GB and the cap `MemAvailable - 8%`, computed at the
 moment the donor starts: nothing is fixed by hand.
