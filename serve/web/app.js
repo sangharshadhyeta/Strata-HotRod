@@ -1087,7 +1087,7 @@ function renderAbout(eng, hw, st) {
     ["Engine", eng.version ? `v${eng.version}` : "built from source"],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
-    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
+    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} experts (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     ["Speculation", eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
@@ -1097,7 +1097,7 @@ function renderAbout(eng, hw, st) {
     ["CPU", st.cpu_name ? `${st.cpu_name}${st.threads ? `, ${st.threads} threads` : ""}` : null],
     ["RAM", hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : null],
   ]);
-  $("about-qwen-name").textContent = shortModelName(eng.model);
+  $("about-qwen-name").textContent = "Qwen";          // the section's name (the model's name is in its facts)
   renderDonorAbout(eng);
   const base = location.origin;
   facts($("facts-api"), [
@@ -1195,7 +1195,7 @@ function renderDonorAbout(eng) {
   if (!d) return;
   const p = d.profile || {};
   const id = d.reported_model || d.model || "";
-  $("about-ds-name").textContent = shortModelName(id);
+  $("about-ds-name").textContent = "DeepSeek";        // the section's name (the model's name is in its facts)
   $("ds-state").textContent = d.up === false
     ? tr("about.dsDown", "Down: it answers its health again at the next hand-off. Its profile is below.")
     : tr("about.dsUp", "Up: it answers its health and is reading or writing its part.");
@@ -1204,7 +1204,7 @@ function renderDonorAbout(eng) {
     ["Model", d.reported_model || d.model],
     ["State", d.up === false ? tr("about.dsStartsNext", "starts at the next hand-off") : "up"],
     ["Context", d.ctx && d.ctx.max ? `${fmt(d.ctx.max)} tokens` : null],
-    ["Experts in VRAM", r && r.resident != null ? `${fmt(r.resident)}${r.total ? ` of ${fmt(r.total)}` : ""}` : null],
+    ["Experts in VRAM", r && r.resident != null ? `${fmt(r.resident)} experts${r.total ? ` of ${fmt(r.total)}` : ""}` : null],
     ["Map", d.map_note || null],
   ]);
   // the environment rows: each variable once (WMAX has its own row), a path shown as its file name (the donor's tmp and store folders are not the user's)
@@ -1297,8 +1297,12 @@ function engTag(s) {
 // for a typed value also holds the field.
 const ENG_TOPICS = ["speed", "memory", "drafting", "learning", "quality", "serving", "donor",
   "donor_speed", "donor_memory", "donor_learning", "donor_quality", "donor_serving"];   // the donor engine's own topics: never merged with the host's
-// the donor sub-groups' names on the readout ("Donor engine . Speed"); a host topic has none
-const ENG_DONOR_LABEL = {donor_speed: "Speed", donor_memory: "Memory", donor_learning: "Learning", donor_quality: "Quality", donor_serving: "Serving"};
+// the DeepSeek list's own panel: its readout (the LCD) and its keys sit under the section's band, never mixed with the host's.
+// engHostN: how many switches the host's panel holds (the indices from there on belong to the DeepSeek panel)
+let engHostN = 0;
+const engPanelOf = (si) => (si < engHostN ? "all" : "ds");
+const engReadId = (si) => (engPanelOf(si) === "all" ? "eng-read-all" : "eng-read-ds");
+const engSideId = (si) => (engPanelOf(si) === "all" ? "eng-side-keys" : "eng-side-keys-ds");
 function engTopic(s) { const i = ENG_TOPICS.indexOf(s.group); return i < 0 ? ENG_TOPICS.length : i; }
 function engIsDial(s) { return !isPushKey(s) && !isFree(s) || (isFree(s) && !isPushKey(s)); }
 function engArrange(list) { return [...list].sort((a, b) => engTopic(a) - engTopic(b)); }
@@ -1310,19 +1314,19 @@ function engState(s) {
     if (keyOn(s) && typeof s.value === "string" && s.value.includes("/")) return s.value.slice(s.value.lastIndexOf("/") + 1);   // a file: its name (the whole path is in the tile's title)
     return keyOn(s) ? String(fieldText(s.value)) : "Default";
   }
-  return pushKeyWord(s);
+  const word = pushKeyWord(s);
+  return typeof word === "string" && word.includes("/") ? word.slice(word.lastIndexOf("/") + 1) : word;   // a file's name, as for a free value
 }
 function engSquare(s, si) {
   const on = keyOn(s);
   const tip = keyOn(s) && typeof s.value === "string" && s.value.includes("/") ? ` title="${esc(s.value)}"` : "";   // a file's whole path on hover
   return `<button type="button" class="eng-key eng-key--one eng-sq"${tip} ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
-    `aria-describedby="eng-read-all" data-s="${si}"><span class="eng-key__face">` +
+    `aria-describedby="${engReadId(si)}" data-s="${si}"><span class="eng-key__face">` +
     `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
 }
 function engReadout(s, si) {
   const tag = engTag(s);
-  const donor = ENG_DONOR_LABEL[s.group] ? `<span class="eng-topic">Donor engine · ${esc(ENG_DONOR_LABEL[s.group])}</span> ` : "";
-  return `<p class="eng-label">${donor}<span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
+  return `<p class="eng-label"><span class="eng-name">${esc(engName(s))}</span>. ${esc(s.help)}${tag}<code>${esc(s.key)}</code></p>` +
     (isFree(s) ? `<div class="eng-num"><input class="counter eng-num__in" id="eng-num-${si}" type="${s.kind === "text" ? "text" : "number"}" step="any" ` +
       `value="${esc(fieldText(s.value ?? s.default ?? ""))}" aria-label="${esc(s.title || s.key)}">` +
       `</div>` + (s.kind === "number" ? engFader(slideLabels(s, String(s.value ?? s.default ?? "")), [5],
@@ -1426,14 +1430,14 @@ let engPinned = {};    // per topic, a typed setting whose key was pressed: its 
 function engShow(si, pressed) {
   const s = engSwitches[si];
   if (!s) return;
-  const t = "all", box = $("eng-read-all");   // one display for the whole panel
+  const t = engPanelOf(si), box = $(engReadId(si));   // one display per panel (the host's, the DeepSeek's)
   if (!box) return;
   if (pressed) engPinned[t] = isFree(s) ? s.key : null;
   else if (engPinned[t] && engPinned[t] !== s.key) return;
   if (box.contains(document.activeElement) && engShown[t] !== s.key) return;   // being typed in: pointing elsewhere keeps it
   engShown[t] = s.key;
   box.innerHTML = engReadout(s, si);
-  $("eng-side-keys").innerHTML = engSideKeys(s, si);
+  $(engSideId(si)).innerHTML = engSideKeys(s, si);
 }
 function engDial(s, si) {
   const tag = engTag(s);
@@ -1461,16 +1465,7 @@ function engPackPanel(panel) {
     c.dataset.span = "1";
     at.set(`${row},${col}`, c.dataset.topic);
   });
-  panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());
-  for (let i = cells.length; i < rows * cols; i++) {
-    const [row, col] = place(i), blank = document.createElement("div");
-    blank.className = "eng-blank";
-    blank.setAttribute("aria-hidden", "true");
-    blank.style.gridRow = String(row + 1);
-    blank.style.gridColumn = String(col + 1);
-    blank.innerHTML = "<i></i>";
-    panel.appendChild(blank);
-  }
+  panel.querySelectorAll(".eng-blank").forEach((b) => b.remove());   // (no filler tiles: a short last row stays short)
   cells.forEach((c) => {
     const row = Number(c.dataset.row), col = Number(c.dataset.col), span = Number(c.dataset.span);
     const other = (r, k) => at.get(`${r},${k}`) !== c.dataset.topic;
@@ -1485,11 +1480,15 @@ const engResize = new ResizeObserver(() => engPack());
 for (const r of engRoots()) engResize.observe(r);
 function renderSwitches(file, unordered) {
   const all = engArrange(unordered);
-  const host = all.filter((x) => !isDonorSwitch(x)), donor = all.filter(isDonorSwitch);
-  engSwitches = [...host, ...donor];   // one index space: the host's tiles first, then the donor's (data-s is global)
+  const host = all.filter((x) => !isDonorSwitch(x)), donorAll = all.filter(isDonorSwitch);
+  // the DeepSeek list: its hand-off controls (donor mode, sampling, step cap and window, donor read) in their own small group, then its
+  // own engine switches (the donor_<topic> groups, the same five topics and colours as the host's)
+  const handoff = donorAll.filter((x) => x.group === "donor"), donor = donorAll.filter((x) => x.group !== "donor");
+  engSwitches = [...host, ...handoff, ...donor];   // one index space: the host's tiles first, then the DeepSeek's (data-s is global)
+  engHostN = host.length;
   $("eng-file").textContent = file;
   $("eng-card").hidden = !host.length;
-  $("ds-eng-card").hidden = !donor.length;
+  $("ds-eng-card").hidden = !donorAll.length;
   // the control that had the focus keeps it: its own selector, found again after the list is drawn
   const active = document.activeElement;
   let refocus = null;
@@ -1508,18 +1507,24 @@ function renderSwitches(file, unordered) {
     return {groups, dials};
   };
   const reloadKey = $("eng-reload"), reloadRow = $("eng-msg").closest(".eng-reload-row");   // kept: the same nodes, listener and state
-  const H = build(host, 0), D = build(donor, host.length);
+  const H = build(host, 0), HO = build(handoff, host.length), D = build(donor, host.length + handoff.length);
   const hostPanels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
     `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all"><div class="eng-side__keys" id="eng-side-keys">${engSideKeys(null, -1)}</div></div></div>` +
     `<div class="eng-panel">${H.groups}</div></div>`;
   $("eng-list").innerHTML = `<div class="eng-panels">${hostPanels}</div><div class="cfg-form eng-dials">${H.dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
   $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);   // its message line stays here
   $("eng-side-all").appendChild(reloadKey);   // the third key under Set and Default, the same node every redraw
-  $("ds-eng-list").innerHTML = `<div class="eng-panels"><div class="eng-block"><div class="eng-panel">${D.groups}</div></div></div>` +
-    `<div class="cfg-form eng-dials">${D.dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
+  // the DeepSeek panel: the same head (its own LCD readout and Set / Default keys), the hand-off group, then the engine's tiles
+  const dsHead = `<div class="eng-head"><div class="eng-read" id="eng-read-ds"><p class="eng-idle">POINT AT A KEY</p></div>` +
+    `<div class="eng-side" id="eng-side-ds"><div class="eng-side__keys" id="eng-side-keys-ds">${engSideKeys(null, -1)}</div></div></div>`;
+  const handPanel = handoff.length ? `<p class="eng-sub muted small">Hand-off: how the two models take turns</p>` +
+    `<div class="eng-panel eng-panel--handoff">${HO.groups}</div>` : "";
+  $("ds-eng-list").innerHTML = `<div class="eng-panels"><div class="eng-block eng-block--ds">${dsHead}${handPanel}` +
+    `<p class="eng-sub muted small">Engine switches: the DeepSeek engine's own settings</p><div class="eng-panel">${D.groups}</div></div></div>` +
+    `<div class="cfg-form eng-dials">${[...HO.dials, ...D.dials].map(([s, si]) => engDial(s, si)).join("")}</div>`;
   engPack();
   engSwitches.forEach((s, si) => { if (!(isPushKey(s) || (isFree(s) && !s.off))) mountRotary(si, s); });
-  engSwitches.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
+  engSwitches.forEach((s, si) => { if (engShown[engPanelOf(si)] === s.key) engShow(si); });
   if (refocus) {
     const again = document.querySelector(refocus);
     if (again) again.focus({preventScroll: true});

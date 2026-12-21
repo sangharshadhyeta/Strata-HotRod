@@ -276,6 +276,7 @@ body { background: var(--st-bg); }
 /* one panel per topic: the chrome push keys, square, in a metal frame */
 .eng-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(344px, 1fr)); gap: var(--st-s-4); margin-bottom: var(--st-s-4); }
 .eng-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.eng-sub { margin: 8px 0 2px; }   /* a caption over a DeepSeek panel's hand-off or engine group */
 .eng-panel { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; padding: 8px;
   border-radius: 7px; background: var(--chrome); border: 1px solid #2a2d31; box-shadow: inset 0 1px 0 #fff, 0 2px 4px rgba(0, 0, 0, .35); }
 .eng-key.eng-sq { width: 100%; max-width: none; height: 104px; min-width: 0; display: flex; }

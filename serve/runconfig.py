@@ -203,6 +203,16 @@ def _donor_env(cfg: dict) -> dict:
     return seq.get(donor_switches.STORE) if isinstance(seq.get(donor_switches.STORE), dict) else {}
 
 
+def _donor_profile_env(cfg: dict) -> dict:
+    """The donor's own environment for its solo profile: "sequential".donor_profiles[profile].env (the profile the donor starts with).
+    The host's environment is never read here: a donor row shows the donor's value, not Qwen's (found 21 Dec)."""
+    seq = cfg.get("sequential") if isinstance(cfg.get("sequential"), dict) else {}
+    profs = seq.get("donor_profiles") if isinstance(seq.get("donor_profiles"), dict) else {}
+    prof = profs.get(seq.get("profile", "solo"))
+    env = prof.get("env") if isinstance(prof, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
 def _seq_get(cfg: dict, path: tuple):
     """A value under the "sequential" object (None: not set)."""
     node = cfg.get("sequential")
@@ -244,8 +254,9 @@ def _engine_value(cfg: dict, key: str):
         return True if s["on_flag"] in args else None
     if s["write"] == "arg":
         raw = _arg(cfg, key)
-    elif s["write"] == "donor":
-        raw = _donor_env(cfg).get(s["env"])
+    elif s["write"] == "donor":                        # the donor's own value: its saved row, else its solo profile's, else the default
+        saved = _donor_env(cfg)
+        raw = saved[s["env"]] if s["env"] in saved else _donor_profile_env(cfg).get(s["env"])
     else:
         env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
         raw = env.get(key)

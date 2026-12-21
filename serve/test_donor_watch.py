@@ -124,6 +124,26 @@ class DonorWatchRoute(unittest.TestCase):
         time.sleep(0.4)
         self.assertEqual(len(self.posts), n)       # still idle: no more posts
 
+    def test_the_history_rolls_the_donor_speeds_every_tick_and_a_real_zero_when_idle(self):
+        """The waveforms read /metrics history.donor_tok_s and donor_read_tok_s: they fill with the fake donor's values, one per
+        tick while it reads or writes, and a real 0 (never null) while it is up and idle."""
+        self.donor.payload = GENERATING
+        self.watch.start()
+        m = self.wait_for(lambda m: m["history"].get("donor_tok_s") and m["history"]["donor_tok_s"][-1] == 17.5)
+        time.sleep(2.2)                                  # about two more ticks of the same rate
+        h = self.metrics()["history"]["donor_tok_s"]
+        self.assertGreaterEqual(sum(1 for x in h if x == 17.5), 3)
+        self.assertTrue(all(x is not None for x in h))
+        self.donor.payload = READING
+        self.wait_for(lambda m: m["history"]["donor_read_tok_s"][-1] == 250.0)
+        self.assertEqual(self.metrics()["history"]["donor_tok_s"][-1], 0.0)   # reading: decode is a real 0
+        self.donor.payload = IDLE
+        m = self.wait_for(lambda m: m["history"]["donor_read_tok_s"][-1] == 0.0 and m["history"]["donor_tok_s"][-1] == 0.0,
+                          seconds=10.0)
+        h = m["history"]["donor_read_tok_s"]
+        self.assertTrue(all(x is not None for x in h))                        # idle and up: 0, not null
+        self.assertIn(250.0, h)                                              # the read speed reached the history
+
     def test_a_step_view_and_the_watch_do_not_double_post(self):
         self.donor.payload = GENERATING
         view = DonorView(f"http://127.0.0.1:{DONOR_PORT}", None, self.post, interval_s=0.05)
