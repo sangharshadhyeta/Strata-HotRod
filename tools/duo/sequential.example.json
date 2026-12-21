@@ -1,12 +1,25 @@
 {
   "mode": "step",
+  "all_requests": true,
   "model": "DeepSeek-V4.1-Flash",
   "donor_port": 8102,
   "host_model": "q",
-  "step": {"cap": 700, "win": 32},
+  "step": {
+    "cap": 700,
+    "win": 32
+  },
   "donor_launch": {
-    "command": ["{PYTHON}", "{HERE}/start_donor.py"],
-    "env": {"DUO_DS_CFG": "{DS_CFG}", "DUO_DS_ENGINE": "{DS_ENGINE}", "DUO_STATE": "{STATE}", "DUO_KEY": "{KEY}", "CFG": "{DS_CFG}"},
+    "command": [
+      "{PYTHON}",
+      "{HERE}/start_donor.py"
+    ],
+    "env": {
+      "DUO_DS_CFG": "{DS_CFG}",
+      "DUO_DS_ENGINE": "{DS_ENGINE}",
+      "DUO_STATE": "{STATE}",
+      "DUO_KEY": "{KEY}",
+      "CFG": "{DS_CFG}"
+    },
     "info": "{STATE}/donor_server.info",
     "port": 8102,
     "health_url": "http://127.0.0.1:8102/health",
@@ -16,9 +29,27 @@
     "log": "{STATE}/donor_launch.log"
   },
   "donor_profiles": {
-    "solo": {"args": [], "env": {"STRATA_ROUTE_WMAX": "0.2", "STRATA_DS4_SLOT_MIN": "1"}},
-    "beside": {"args": ["--reserve-mib", "700", "--vram-experts", "0.5"],
-               "env": {"DS4_RING": "0", "DS4_LEND": "0", "DS4_DENSE_RING": "5", "STRATA_ROUTE_WMAX": "0.2"}}
+    "solo": {
+      "args": [],
+      "env": {
+        "STRATA_ROUTE_WMAX": "0.2",
+        "STRATA_DS4_SLOT_MIN": "1"
+      }
+    },
+    "beside": {
+      "args": [
+        "--reserve-mib",
+        "700",
+        "--vram-experts",
+        "0.5"
+      ],
+      "env": {
+        "DS4_RING": "0",
+        "DS4_LEND": "0",
+        "DS4_DENSE_RING": "5",
+        "STRATA_ROUTE_WMAX": "0.2"
+      }
+    }
   },
   "profile": "solo"
 }

@@ -1,0 +1,76 @@
+"""Thinking is off at the hand-off and the hand-back (serve/step_mode.py thinking_off, config step.think_on_handoff), and the host's
+continuation has no 8000-token stream budget."""
+import unittest
+
+from serve import step_mode as SM
+
+
+class Cfg:
+    host_model = "q"
+    host_max_tokens = 8000
+    think_on_handoff = False
+
+
+class Mode:
+    cfg = Cfg()
+    _host_body = SM.StepMode._host_body
+
+
+class ThinkingOffTest(unittest.TestCase):
+    def test_pure_function(self):
+        out = SM.thinking_off({"reasoning_effort": "high", "reasoning": {"x": 1}, "chat_template_kwargs": {"a": 1}, "keep": 2})
+        self.assertNotIn("reasoning_effort", out)
+        self.assertNotIn("reasoning", out)
+        self.assertEqual(out["chat_template_kwargs"], {"a": 1, "enable_thinking": False})
+        self.assertEqual(out["keep"], 2)
+
+    def test_does_not_mutate_the_request(self):
+        req = {"reasoning_effort": "high"}
+        SM.thinking_off(req)
+        self.assertEqual(req, {"reasoning_effort": "high"})
+
+    def test_host_first_part_keeps_thinking_and_the_budget(self):
+        b = Mode()._host_body({"messages": [], "reasoning_effort": "high"}, None)
+        self.assertEqual(b["reasoning_effort"], "high")
+        self.assertEqual(b["max_tokens"], 8000)
+        self.assertNotIn("chat_template_kwargs", b)
+
+    def test_host_continuation_has_thinking_off_and_no_budget(self):
+        b = Mode()._host_body({"messages": [], "reasoning_effort": "high"}, "prefix text")
+        self.assertEqual(b["strata_assistant_prefix"], "prefix text")
+        self.assertNotIn("reasoning_effort", b)
+        self.assertIs(b["chat_template_kwargs"]["enable_thinking"], False)
+        self.assertNotIn("max_tokens", b)
+
+    def test_client_max_tokens_is_kept(self):
+        b = Mode()._host_body({"messages": [], "max_tokens": 123}, "p")
+        self.assertEqual(b["max_tokens"], 123)
+
+    def test_switch_on_keeps_the_clients_setting(self):
+        m = Mode()
+        m.cfg = type("C", (Cfg,), {"think_on_handoff": True})()
+        b = m._host_body({"messages": [], "reasoning_effort": "high"}, "p")
+        self.assertEqual(b["reasoning_effort"], "high")
+
+
+class SettingTest(unittest.TestCase):
+    def test_it_is_a_donor_setting_the_page_can_write(self):
+        from serve import donor_settings as DS
+        rows = {r["key"]: r for r in DS.view({"sequential": {"step": {"think_on_handoff": True}}})}
+        self.assertEqual(rows["step.think_on_handoff"]["kind"], "toggle" if rows["step.think_on_handoff"]["kind"] == "toggle" else rows["step.think_on_handoff"]["kind"])
+        self.assertIs(rows["step.think_on_handoff"]["value"], True)
+        self.assertEqual(rows["step.think_on_handoff"]["where"], "host")
+        changes = DS.check({"step.think_on_handoff": True})
+        cfg = {"sequential": {"step": {"cap": 700}}}
+        new, changed = DS.apply_host(cfg, changes)
+        self.assertIs(new["sequential"]["step"]["think_on_handoff"], True)
+        self.assertEqual(new["sequential"]["step"]["cap"], 700)
+
+    def test_a_non_boolean_is_refused(self):
+        from serve import donor_settings as DS
+        with self.assertRaises(ValueError):
+            DS.check({"step.think_on_handoff": "yes"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,18 @@ from serve import step_trigger as ST
 from serve.donor_view import DonorView
 from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, meminfo_mib
 
+def thinking_off(body: dict) -> dict:
+    """A copy of a chat request with thinking off: the chat template's enable_thinking false (both servers read it) and no
+    reasoning_effort (the page's level would turn thinking on again)."""
+    out = dict(body)
+    out.pop("reasoning_effort", None)
+    out.pop("reasoning", None)
+    ctk = dict(out.get("chat_template_kwargs") or {})
+    ctk["enable_thinking"] = False
+    out["chat_template_kwargs"] = ctk
+    return out
+
+
 DEFAULT_HOST_MAX_TOKENS = 8000     # the host's stream budget per part (the calibration streams: 8000 tokens)
 DEFAULT_TIMEOUT_S = 3600.0
 TEXT_FIELDS = ("reasoning_content", "reasoning", "content")
@@ -114,6 +126,9 @@ class StepConfig:
         self.cap = int(step.get("cap", ST.CAP))                  # the donor's answer budget (relay CAP)
         self.win = int(step.get("win", ST.WIN))                  # the donor rule's window (relay WIN)
         self.nomic_url = (step.get("nomic_url") or ST.NOMIC_URL)
+        # thinking at the hand-off and the hand-back: OFF by default (the donor's part and the host's continuation answer from the
+        # prefix, which already holds the reasoning so far, and finish; "think_on_handoff": true keeps the client's own setting)
+        self.think_on_handoff = bool(step.get("think_on_handoff", False))
         self.donor_timeout_s = float(cfg.get("donor_timeout_s", DEFAULT_TIMEOUT_S))
         self.donor_sampling = dict(DEFAULT_DONOR_SAMPLING)
         block = cfg.get("donor_sampling") or {}
@@ -203,12 +218,15 @@ class StepMode:
         b = dict(req)
         b["model"] = self.cfg.host_model
         b["stream"] = True
-        b.setdefault("max_tokens", self.cfg.host_max_tokens)
+        if not prefix:                                    # the first part has the stream budget; the continuation runs to its own end
+            b.setdefault("max_tokens", self.cfg.host_max_tokens)
         b.setdefault("strata_memory", False)
         b.setdefault("strata_mcp", False)
         b.pop("strata_assistant_prefix", None)
         if prefix:
             b["strata_assistant_prefix"] = prefix
+            if not self.cfg.think_on_handoff:             # the hand-back: the host continues from the prefix without a new thinking pass
+                b = thinking_off(b)
         return b
 
     def _host_stream(self, body: dict):
@@ -244,6 +262,8 @@ class StepMode:
         last = last_user_text(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": self.cfg.cap, "stream": True}
+        if not self.cfg.think_on_handoff:                 # the hand-off: the donor writes its part without a thinking pass
+            body = thinking_off(body)
         for k, v in self.cfg.donor_sampling.items():
             if body.get(k) is None:
                 body[k] = v

@@ -49,6 +49,7 @@ HOST = [
     ("donor_sampling.min_p", "num", ("donor_sampling", "min_p"), {"min": 0.0, "max": 1.0}),
     ("step.cap", "num", ("step", "cap"), {"min": 1, "whole": True}),
     ("step.win", "num", ("step", "win"), {"min": 1, "whole": True}),
+    ("step.think_on_handoff", "bool", ("step", "think_on_handoff"), {}),
 ]
 KNOWN = {n for n, *_ in DONOR_CONFIG} | {n for n, *_ in DONOR_ARGS} | {n for n, *_ in HOST}
 
@@ -149,6 +150,7 @@ HELP = {
     "donor_sampling.min_p": "The donor's min_p for a request that sends none (0 to 1); applies at the next hand-off",
     "step.cap": "Step mode: the donor's answer budget per step, in tokens (the relay's CAP); applies at the next hand-off",
     "step.win": "Step mode: the donor's step rule window, in tokens (the relay's WIN); applies at the next hand-off",
+    "step.think_on_handoff": "Step mode: think at the hand-off and the hand-back (the donor's part and the host's continuation). Off by default: both answer from the text so far without a new thinking pass; applies at the next hand-off",
 }
 PAGE_KIND = {"num": "number", "int": "number", "flag": "bool"}   # the kinds the page's Model settings rows draw (app.js cfgField)
 
