@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 
-from serve import engine_switches
+from serve import donor_switches, engine_switches
+from serve import step_trigger as ST
+from serve.sequential import DEFAULT_DONOR_SAMPLING
 
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
@@ -59,6 +61,7 @@ PICTURES_DEFAULT = "on"   # src/dsv41/ds4_model.hpp:78 (vision = true; ds4_main.
 WORDS = {
     "kv_grow": [(True, "On"), (False, "Off")],
     "donor_standin_only": [(True, "Stand-ins only"), (False, "System settings")],
+    "sequential.mode": [("sequential", "Sequential"), ("step", "Step")],
     "dspark": [("on", "On"), ("off", "Off")],
     "pictures": [("on", "On"), ("off", "Off")],
 }
@@ -87,17 +90,43 @@ SWITCHES = {
                       "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
     "client_timeout_s": {"kind": "number", "restart": "reload", "default": CLIENT_TIMEOUT_S, "min": 0.0, "min_open": True, "off": False,
                          "help": "Seconds a client may stop reading or sending before it is dropped."},
+    # the donor's own settings (config "sequential"; serve/sequential.py, serve/step_mode.py).  They exist only when that object
+    # is in the file (block), and are read when Strata starts (restart "full").
+    "sequential.mode": {"kind": "words", "restart": "full", "default": "sequential", "block": "sequential", "seq": ("mode",),
+                        "title": "Donor mode", "group": "donor",
+                        "help": "How the donor takes the card: Sequential (it answers the whole turn after the host) or Step (the answer is "
+                                "cut at each step and the card changes hands; the step cap and window below apply)."},
+    "sequential.donor_sampling.temperature": {"kind": "number", "restart": "full", "default": DEFAULT_DONOR_SAMPLING["temperature"],
+                        "min": 0.0, "min_open": False, "max": None, "off": False, "block": "sequential", "seq": ("donor_sampling", "temperature"),
+                        "title": "Donor temperature", "group": "donor",
+                        "help": "The donor's sampling temperature for a request that sends none (0 = greedy)."},
+    "sequential.donor_sampling.top_p": {"kind": "number", "restart": "full", "default": DEFAULT_DONOR_SAMPLING["top_p"],
+                        "min": 0.0, "min_open": True, "max": 1.0, "off": False, "block": "sequential", "seq": ("donor_sampling", "top_p"),
+                        "title": "Donor top_p", "group": "donor",
+                        "help": "The donor's nucleus sampling top_p for a request that sends none (above 0, at most 1)."},
+    "sequential.donor_sampling.min_p": {"kind": "number", "restart": "full", "default": DEFAULT_DONOR_SAMPLING["min_p"],
+                        "min": 0.0, "min_open": False, "max": 1.0, "off": False, "block": "sequential", "seq": ("donor_sampling", "min_p"),
+                        "title": "Donor min_p", "group": "donor",
+                        "help": "The donor's min_p for a request that sends none (0 to 1)."},
+    "sequential.step.cap": {"kind": "number", "restart": "full", "default": ST.CAP, "whole": True, "min": 1, "min_open": False, "max": None,
+                        "off": False, "block": "sequential", "seq": ("step", "cap"), "title": "Step cap", "group": "donor",
+                        "help": "Step mode: the donor's answer budget per step, in tokens (the relay's CAP)."},
+    "sequential.step.win": {"kind": "number", "restart": "full", "default": ST.WIN, "whole": True, "min": 1, "min_open": False, "max": None,
+                        "off": False, "block": "sequential", "seq": ("step", "win"), "title": "Step window", "group": "donor",
+                        "help": "Step mode: the donor's step rule window, in tokens (the relay's WIN)."},
 }
 # the keys above the Reload button applies (the engine's start arguments and environment); every other key of EDITABLE is read
 # when the server starts (it is labelled "full" on the page)
 RELOAD_KEYS = {"vram_reserve_mib", "engine_silence_s", "effort_position"}
 SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
 for _key, _topic in (("kv_grow", "memory"), ("parallel", "serving"), ("dspark", "drafting"), ("pictures", "serving"),
-                    ("client_dead_s", "serving"), ("client_timeout_s", "serving"), ("donor_standin_only", "serving")):
+                    ("client_dead_s", "serving"), ("client_timeout_s", "serving"), ("donor_standin_only", "donor")):
     if _key in SWITCHES:
         SWITCHES[_key]["group"] = _topic
 SWITCHES.update(engine_switches.switches())            # the engine's own settings (env and flags): rows of data
+SWITCHES.update(donor_switches.switches())             # the donor engine's settings, stored under "sequential".donor_env (group donor_engine)
 SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
+SPEC.update({k: ("seq", tuple(s["seq"])) for k, s in SWITCHES.items() if "seq" in s})
 
 
 WORD_LABELS = {"auto:16384": "16K", "auto:32768": "32K"}   # dial labels short enough not to run into each other
@@ -168,6 +197,43 @@ def _arg(cfg: dict, flag: str):
     return None
 
 
+def _donor_env(cfg: dict) -> dict:
+    """The donor engine's saved settings: "sequential".donor_env (donor_switches.STORE)."""
+    seq = cfg.get("sequential") if isinstance(cfg.get("sequential"), dict) else {}
+    return seq.get(donor_switches.STORE) if isinstance(seq.get(donor_switches.STORE), dict) else {}
+
+
+def _seq_get(cfg: dict, path: tuple):
+    """A value under the "sequential" object (None: not set)."""
+    node = cfg.get("sequential")
+    for p in path:
+        node = node.get(p) if isinstance(node, dict) else None
+    return node
+
+
+def _seq_set(cfg: dict, path: tuple, v) -> None:
+    """Set (v None: take out, with the objects the removal empties) a value under "sequential" in the config being built."""
+    seq = json.loads(json.dumps(cfg.get("sequential") or {}))
+    chain = [seq]                                      # the objects on the way down: chain[i] holds path[i]
+    for p in path[:-1]:
+        nxt = chain[-1].get(p)
+        if not isinstance(nxt, dict):
+            if v is None:
+                return                                 # nothing there to take out
+            nxt = chain[-1][p] = {}
+        chain.append(nxt)
+    if v is None:
+        chain[-1].pop(path[-1], None)
+        for i in range(len(path) - 1, 0, -1):          # an object the removal left empty goes too
+            if chain[i] == {}:
+                chain[i - 1].pop(path[i - 1], None)
+            else:
+                break
+    else:
+        chain[-1][path[-1]] = v
+    cfg["sequential"] = seq
+
+
 def _engine_value(cfg: dict, key: str):
     """An engine setting as the page shows it (None: not set)."""
     s = SWITCHES[key]
@@ -178,6 +244,8 @@ def _engine_value(cfg: dict, key: str):
         return True if s["on_flag"] in args else None
     if s["write"] == "arg":
         raw = _arg(cfg, key)
+    elif s["write"] == "donor":
+        raw = _donor_env(cfg).get(s["env"])
     else:
         env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
         raw = env.get(key)
@@ -197,6 +265,24 @@ def _engine_value(cfg: dict, key: str):
 def _engine_write(cfg: dict, key: str, v) -> None:
     """Set (or, v None, take out) an engine setting in the config being built."""
     s = SWITCHES[key]
+    if s["write"] == "donor":                          # the donor's environment: "sequential".donor_env, the donor reads it at its start
+        env = dict(_donor_env(cfg))
+        name = s["env"]
+        if v is None:
+            env.pop(name, None)
+        elif s["kind"] == "toggle":
+            env[name] = s["on"] if v else s["off"]
+        elif s["kind"] == "number":
+            env[name] = str(int(v)) if float(v).is_integer() and abs(v) < 1e15 else repr(float(v))
+        else:
+            env[name] = str(v)
+        seq = dict(cfg.get("sequential") or {})
+        if env:
+            seq[donor_switches.STORE] = env
+        else:
+            seq.pop(donor_switches.STORE, None)        # no donor row set: the object goes
+        cfg["sequential"] = seq
+        return
     if s["write"] == "env":
         env = dict(cfg.get("env") or {})
         if v is None:
@@ -237,6 +323,8 @@ def value_of(cfg: dict, key: str):
         return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
     if isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
         return _arg(cfg, kind[1])
+    if isinstance(kind, tuple) and kind[0] == "seq":
+        return _seq_get(cfg, kind[1])
     return cfg.get(key)
 
 
@@ -288,6 +376,9 @@ def view(cfg: dict, path: str | Path) -> dict:
 
 def applies(key: str, cfg: dict) -> bool:
     """A switch that this engine reads (an arch-only switch is not offered for another model)."""
+    block = SWITCHES[key].get("block")
+    if block is not None and not isinstance((cfg or {}).get(block), dict):
+        return False                                       # a donor's setting: only with the donor object in the file
     arch = SWITCHES[key].get("arch")
     other = SWITCHES[key].get("not_arch")
     if other is not None and (cfg or {}).get("arch") == other:
@@ -312,7 +403,8 @@ def check(key: str, v, cfg: dict):
     if key in SWITCHES:
         s = SWITCHES[key]
         if not applies(key, cfg):
-            raise ValueError(f"{key} is for the {s['arch']} engine only")
+            raise ValueError(f"{key} needs the run config's \"sequential\" object (a donor is configured)" if s.get("block")
+                             else f"{key} is for the {s['arch']} engine only")
         if s["kind"] == "text" and s.get("ranks"):    # the router's ranks, low-high
             parts = str(v).split("-")
             if not (len(parts) == 2 and all(p.strip().isdigit() for p in parts) and int(parts[0]) <= int(parts[1])):
@@ -323,7 +415,7 @@ def check(key: str, v, cfg: dict):
         if s["kind"] == "number" and s.get("whole") and v != int(v):
             raise ValueError(f"{key}: expected a whole number, not {v!r}")
         if s["kind"] == "number":                      # the same rule the server applies to the file's own value
-            return float(_number(key, v, lo=s["min"], lo_open=s["min_open"], hi=s.get("max")))
+            return _number(key, v, whole=bool(s.get("whole")), lo=s["min"], lo_open=s["min_open"], hi=s.get("max"))
         return _option(key, v, options_of(key, cfg))
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind
@@ -387,6 +479,8 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
                 new["sampling"] = s
             else:
                 new.pop("sampling", None)
+        elif isinstance(kind, tuple) and kind[0] == "seq":
+            _seq_set(new, kind[1], v)
         elif isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
             a = list(new.get("args") or [])
             flag = kind[1]
