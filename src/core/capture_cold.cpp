@@ -2,6 +2,7 @@
 #include "strata/core/capture_cold.hpp"
 
 #include "strata/core/capture_ring.hpp"
+#include "strata/kernels/f16_bits.hpp"   // the tree's proven round-to-nearest-even f32 -> fp16 conversion
 
 #include <array>
 #include <atomic>
@@ -121,10 +122,10 @@ void put_u32(std::vector<uint8_t>& v, uint32_t x) {
 bool cold_capture_on() { return config().on; }
 
 uint16_t cold_to_half(float f) {
-    const _Float16 h = (_Float16) f;   // the compiler's IEEE binary16 conversion (round to nearest even)
-    uint16_t bits;
-    std::memcpy(&bits, &h, sizeof bits);
-    return bits;
+    // The tree's proven round-to-nearest-even f32 -> fp16 conversion (include/strata/kernels/f16_bits.hpp, checked
+    // against numpy's float16 oracle).  `_Float16` is not portable: gcc < 12 on x86-64 and MSVC do not have the type,
+    // so this file would not compile on those toolchains.  Same bits, same rounding.
+    return strata::kernels::f16_from_f32(f);
 }
 
 std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t token, int64_t standin, bool standin_rule_on,
