@@ -27,9 +27,10 @@ you ask  ->  Qwen streams the answer  ->  the trigger watches the stream
 
 - **Auto, nothing to pick.** With `"all_requests": true` (the example block sets it) every chat request starts on Qwen, and a request that Qwen can answer alone never starts the donor: the trigger fires only on repetition. Without it only a request that names the donor model steps.
 - **Thinking is off at the hand-off and the hand-back** (the donor's part and Qwen's continuation answer from the text so far, both through `/v1/chat/completions` with an assistant prefix). It is a donor setting, `step.think_on_handoff` (off by default), in the DeepSeek Model settings. The continuation has no token budget of its own; Qwen's first part has 8000.
-- **The trigger** (`serve/step_trigger.py`, thresholds in `serve/step_trigger_th.json`) reads the stream in 500-character chunks and
+- **The trigger** (`serve/step_trigger.py`, thresholds in `serve/step_trigger_th.json`) reads the stream in 500-character chunks. A **fast path** fires on the first complete chunk that repeats more of its earlier text (shingles of 6 words) than any reference stream ever did, so a verbatim loop hands over within a few seconds. Otherwise it
   fires when two of three signals agree on two chunks in a row, from chunk 8 on: A (draft acceptance), N (cosine similarity to an
   earlier chunk, from an embedding server, default `http://127.0.0.1:8791/v1/embeddings`, `step.nomic_url`), S (seen 6-word shingles).
+- **The continuation is watched too.** After the hand-back, Qwen's continuation has its own trigger: a reply that repeats itself again hands over again, at most `step.max_handoffs` times per reply (default 3). The donor's text streams to the client as it is written, and a client that goes away (Ctrl+C) stops the donor at once and Qwen loads again.
 - **Never stuck unloaded.** If the donor fails to start or dies, you get what was streamed plus an error event, the donor is
   stopped and Qwen reloads anyway.
 - Every step is written as a JSON record in `sequential.record_dir`.
@@ -111,6 +112,25 @@ is never touched) and, with `"fast_reload": true` in the Qwen config, starts the
 It is **off by default** and not measured on the host: an earlier resident-budget setting left Qwen at 5 to 8 tok/s for minutes.
 `DonorLaunch` takes a `hotlist` path for the donor's expert profile the same way (`serve/donor_start.py`, `serve/test_donor_hotlist.py`).
 
+## Use it from an agent (Pi, Claude Code, ...)
+
+A streaming request that carries tools steps like any other: a tool call from Qwen passes through unchanged and ends the step (no donor);
+a request that does not stream goes straight to Qwen. For Pi, point a provider at the server in `~/.pi/agent/models.json` and give the model
+its real limits (Pi's defaults are a 128,000-token window and 16,384 output tokens):
+
+```json
+{
+  "providers": {
+    "hotrod": {
+      "baseUrl": "http://<host>:8095/v1", "api": "openai-completions", "apiKey": "<your API key>",
+      "compat": { "supportsDeveloperRole": false },
+      "models": [{ "id": "<the model name from /health>", "name": "Qwen4 35B (HotRod)", "reasoning": true, "input": ["text"],
+                   "contextWindow": 262144, "maxTokens": 131072 }]
+    }
+  }
+}
+```
+
 ## Tests
 
 ```bash
@@ -120,7 +140,7 @@ PYTHONPATH=. python3 -m unittest serve.test_apichat serve.test_monitor serve.tes
   serve.test_donor_settings serve.test_donor_load serve.test_hot_list serve.test_donor_hotlist serve.test_about_donor
 ```
 
-538 tests, all passing on this branch's tip (the host and donor are faked on ports 8101 to 8189; no engine is needed).
+563 tests, all passing on this branch's tip (the host and donor are faked on ports 8101 to 8189; no engine is needed).
 
 ## Not done
 
@@ -132,6 +152,8 @@ PYTHONPATH=. python3 -m unittest serve.test_apichat serve.test_monitor serve.tes
 - Hand-off with the failure paths (donor fails to start, donor dies) is covered by unit tests, not forced on the real engines.
 - The DeepSeek branch's 17 editable config keys are written by `/donor/settings` (16 shown as knobs plus the two start flags); whether
   every one changes the donor's behaviour has not been checked one by one.
+- A second hand-off from the continuation, the donor's text streaming into an agent, and Ctrl+C stopping the donor are unit-tested and
+  have been tried once from Pi by the author; they have no measured numbers.
 - Only the hard-coded sequence Qwen -> DeepSeek -> Qwen exists: no second donor, no choice of donor by kind of question.
 
 ## Lineage
