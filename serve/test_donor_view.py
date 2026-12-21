@@ -1,4 +1,4 @@
-"""serve/donor_view.py: the donor's readings reach the Monitor through the real /v1/monitor/donor route (server on port 8101,
+"""serve/donor_view.py: the donor's readings reach the Monitor through the real /v1/monitor/donor route (an ephemeral-port server,
 MockEngine); only the donor side is a fake HTTP /metrics."""
 import http.server
 import json
@@ -56,8 +56,8 @@ class DonorViewRoute(unittest.TestCase):
         self.svc = Service(MockEngine(tok, "Hello.", max_context=16384), tok,
                            ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
         self.svc.donor_model = "deepseek-donor"
-        self.httpd = serve(self.svc, port=8101)
-        self.base = "http://127.0.0.1:8101"
+        self.httpd = serve(self.svc, port=0)                      # an ephemeral port: no fixed one shared with other servers
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.donor = FakeDonorMetrics()
         self.view = DonorView(self.donor.url, None, self.post, interval_s=0.05)
 

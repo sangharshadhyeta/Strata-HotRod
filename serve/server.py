@@ -8975,6 +8975,9 @@ def main() -> int:
         svc.donor_probe.start()
         print(f"[strata] sequential donor: {svc.sequential.cfg.model!r} on {svc.sequential.cfg.donor_url}", flush=True)
         svc.donor_map = donor_map.DonorMap(svc.sequential.cfg.donor_url, svc.sequential.cfg.donor_key)
+        svc.donor_watch = donor_view.DonorWatch(svc.sequential.cfg.donor_url, svc.sequential.cfg.donor_key,   # the donor's pins and speeds
+                                                lambda d: donor_mark(svc, d), busy=lambda: svc.sequential.view.thread is not None)
+        svc.donor_watch.start()                                                               # (always on; a step's view owns them while it runs)
     if a.engine == "strata" and cfg.get("duo") is not None:   # serve/duo_engine.py: the donor's pins follow its hand-overs
         engine.donor_model = svc.donor_model
         engine.on_donor = lambda req: donor_mark(svc, req)
