@@ -8964,7 +8964,8 @@ def main() -> int:
         if a.engine != "strata" or cfg.get("duo") is not None or not hasattr(engine, "park"):
             raise SystemExit('[strata] config "sequential" needs the strata engine (not "duo") with its own donor server')
         try:
-            host_side = sequential.ServiceHost(engine, svc.fifo, svc.vram_wait_s, svc.prompt_ids, lambda d: donor_mark(svc, d))
+            host_side = sequential.ServiceHost(engine, svc.fifo, svc.vram_wait_s, svc.prompt_ids, lambda d: donor_mark(svc, d),
+                                                 unload_fn=svc.unload, load_fn=svc.load)
             if isinstance(cfg["sequential"], dict) and cfg["sequential"].get("mode") == "step":   # serve/step_mode.py
                 svc.sequential = step_mode.from_config(cfg["sequential"], host_side)
             else:

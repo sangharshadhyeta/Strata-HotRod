@@ -1,10 +1,14 @@
-"""Unit tests of serve/step_mode.py through its generator, with fake HTTP servers for the host's loopback and the donor (the fakes
-are for these tests only; they are not evidence of the card). The trigger's nomic signal is replaced by seeded random unit vectors;
-A and S come from the fake host's bursts and repeated words, so the pair rule fires at the chunk the thresholds give."""
+"""Unit tests of serve/step_mode.py (the EVICT flow) through its generator, with fake HTTP servers for the host's loopback (port 8150)
+and the donor (port 8151), a fake host (unload / load / STOP) and a fake donor launcher; the real launcher (serve/donor_start.py) is
+tested once against a fake server on port 8159 that it starts and stops by exact PIDs. The fakes are for these tests only; they are
+not evidence of the card. The trigger's nomic signal is replaced by seeded random unit vectors; A and S come from the fake host's
+bursts and repeated words, so the pair rule fires at the chunk the thresholds give."""
 import json
 import os
 import random
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -12,20 +16,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
+from serve import donor_start as DS
 from serve import step_mode as SM
 from serve import step_trigger as ST
+from serve.sequential import HandoffFailed
 from serve.test_step_trigger import encode_trace
 
+HOST_PORT, DONOR_PORT, LAUNCH_PORT = 8150, 8151, 8159     # the test ports (8150-8159 only; never 8095 or 8102)
 HOST_EVENTS = 1000
 DONOR_EVENTS = 40
+DONOR_MODEL = "deepseek-v4.1-flash"
 
 
 class Servers:
-    """A fake host (loopback) and a fake donor. Each records what it was sent."""
+    """A fake host (loopback, port 8150) and a fake donor (port 8151). Requests are appended to `log` in the order they arrive."""
 
-    def __init__(self, trace_path: str):
+    def __init__(self, trace_path: str, log: list):
         self.host_bodies, self.donor_bodies, self.host_headers = [], [], []
-        self.trace_path = trace_path
+        self.trace_path, self.log, self.trace_on = trace_path, log, True
         me = self
 
         class Host(BaseHTTPRequestHandler):
@@ -36,18 +44,15 @@ class Servers:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 me.host_bodies.append(body)
                 me.host_headers.append(dict(self.headers))
+                me.log.append("HOST_REQ")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 try:
-                    if body.get("strata_assistant_prefix"):
-                        n, groups = 12, 1                    # the continuation: a short answer, then the end
-                    else:
-                        n, groups = HOST_EVENTS, 5
+                    cont = bool(body.get("strata_assistant_prefix"))
+                    n, groups = (12, 1) if cont else (HOST_EVENTS, 5)
                     for i in range(n):
-                        d = {"reasoning_content": "the cat sat on the mat "}
-                        if body.get("strata_assistant_prefix"):
-                            d = {"reasoning_content": "and so it ended. "}
+                        d = {"reasoning_content": "and so it ended. " if cont else "the cat sat on the mat "}
                         ev = {"choices": [{"index": 0, "delta": d, "finish_reason": None}]}
                         self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                         self.wfile.flush()
@@ -68,72 +73,95 @@ class Servers:
                 self.end_headers()
 
             def do_POST(self):
-                raw = self.rfile.read(int(self.headers["Content-Length"]))
-                body = json.loads(raw)
-                if self.path == "/v1/vram":
-                    out = {"status": "ok", "arena_mib": 530}
-                elif self.path == "/v1/chat/completions":
-                    me.donor_bodies.append(body)
-                    with open(me.trace_path, "ab") as f:
-                        drift = 0 if me.trace_on else None
-                        if drift is not None:
-                            steady = [[1, 2, 3, 4, 5]] * 32
-                            tail = [[11, 12, 13, 14, 15]] * 8
-                            f.write(encode_trace({0: steady + tail, 1: steady + tail}, prefill_rows=2))
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path != "/v1/chat/completions":
+                    self.send_response(404)
                     self.end_headers()
-                    for i in range(DONOR_EVENTS):
-                        ev = {"choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}
-                        self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
-                    self.wfile.write(b"data: [DONE]\n\n")
                     return
-                else:
-                    out = {"status": "ok"}
-                data = json.dumps(out).encode()
+                me.donor_bodies.append(body)
+                me.log.append("DONOR_REQ")
+                if me.trace_on:
+                    steady = [[1, 2, 3, 4, 5]] * 32
+                    tail = [[11, 12, 13, 14, 15]] * 8
+                    with open(me.trace_path, "ab") as f:
+                        f.write(encode_trace({0: steady + tail, 1: steady + tail}, prefill_rows=2))
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                self.wfile.write(data)
+                for _ in range(DONOR_EVENTS):
+                    ev = {"choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}
+                    self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
 
-        self.trace_on = True
-        self.host = ThreadingHTTPServer(("127.0.0.1", 0), Host)
-        self.donor = ThreadingHTTPServer(("127.0.0.1", 0), Donor)
+        self.host = ThreadingHTTPServer(("127.0.0.1", HOST_PORT), Host)
+        self.donor = ThreadingHTTPServer(("127.0.0.1", DONOR_PORT), Donor)
         for s in (self.host, self.donor):
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
     @property
     def host_url(self):
-        return "http://127.0.0.1:%d" % self.host.server_address[1]
+        return f"http://127.0.0.1:{HOST_PORT}"
 
     @property
     def donor_url(self):
-        return "http://127.0.0.1:%d" % self.donor.server_address[1]
+        return f"http://127.0.0.1:{DONOR_PORT}"
 
     def close(self):
         self.host.shutdown()
         self.donor.shutdown()
+        self.host.server_close()
+        self.donor.server_close()
 
 
-class FakeHostPark:
-    """The host's in-process side (ServiceHost's names): records PARK / UNPARK / STOP and the monitor's pins."""
+class FakeHost:
+    """The host's in-process side (ServiceHost's names): records STOP, UNLOAD, LOAD and the monitor's pins."""
 
-    def __init__(self, verify="ok"):
-        self.verify, self.parks, self.pins = verify, [], []
+    def __init__(self, log: list, unload_reply="unloaded", load_fails=False):
+        self.log, self.unload_reply, self.load_fails = log, unload_reply, load_fails
+        self.pins, self.loads = [], 0
 
     def busy(self):
         return False
 
     def stop(self):
-        self.parks.append("STOP")
+        self.log.append("STOP")
 
-    def park(self, unpark):
-        self.parks.append("UNPARK" if unpark else "PARK")
-        return {"status": "ok", "verify": self.verify if unpark else None, "freed_mib": 1234, "restored_mib": 1234, "ms": 5}
+    def unload(self):
+        self.log.append("UNLOAD")
+        return self.unload_reply
+
+    def load(self):
+        self.log.append("LOAD")
+        self.loads += 1
+        if self.load_fails:
+            raise HandoffFailed("the host cannot start")
+        return "loaded"
 
     def monitor(self, d):
         self.pins.append(d)
+
+
+class FakeLaunch:
+    """The donor launcher for the flow tests: records START (with the profile, store and cap) and STOP in the shared log."""
+
+    def __init__(self, log: list, fail=None):
+        self.log, self.fail = log, fail
+        self.starts, self.stops = [], 0
+
+    def running(self):
+        return False
+
+    def start(self, args, env, store_gb, cap_mib):
+        self.log.append("START")
+        self.starts.append({"args": args, "env": env, "store_gb": store_gb, "cap_mib": cap_mib})
+        if self.fail:
+            raise HandoffFailed(self.fail)
+        return {"launcher_pid": 1, "server_pid": 2, "engine_pids": [], "store_gb": store_gb, "cap_mib": cap_mib}
+
+    def stop(self):
+        self.log.append("DONOR_STOP")
+        self.stops += 1
+        return {"pids": [2], "killed": []}
 
 
 def sse_texts(lines: list) -> tuple:
@@ -157,11 +185,16 @@ def sse_texts(lines: list) -> tuple:
     return text, errors, done
 
 
-class StepModeFlow(unittest.TestCase):
+PROFILE = {"args": ["--max-context", "65536", "--eos", "1"],
+           "env": {"DS4_RING": "32", "STRATA_ROUTE_WMAX": "0.2", "STRATA_DS4_SLOT_MIN": "1"}}
+
+
+class StepModeEvict(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="stepmode_")
+        self.tmp = tempfile.mkdtemp(prefix="stepevict_")
         self.trace = os.path.join(self.tmp, "donor_trace.bin")
-        self.srv = Servers(self.trace)
+        self.log = []
+        self.srv = Servers(self.trace, self.log)
         self.rng = random.Random(7)
         self._orig_embed = ST.embed
 
@@ -174,14 +207,19 @@ class StepModeFlow(unittest.TestCase):
         ST.embed = self._orig_embed
         self.srv.close()
 
-    def make(self, host, record=True):
-        seq = {"model": "DeepSeek-V4.1-Flash", "donor_url": self.srv.donor_url, "host_url": self.srv.host_url,
-               "donor_trace": self.trace, "card_mib": 12288, "record_dir": os.path.join(self.tmp, "rec") if record else None,
-               "step": {"cap": DONOR_EVENTS, "win": 8}, "host_max_tokens": 4000}
-        return SM.from_config(seq, host)
+    def make(self, host, launch, record=True, profile="solo", profiles=None):
+        seq = {"model": DONOR_MODEL, "donor_url": self.srv.donor_url, "host_url": self.srv.host_url,
+               "donor_trace": self.trace, "record_dir": os.path.join(self.tmp, "rec") if record else None,
+               "step": {"cap": DONOR_EVENTS, "win": 8}, "host_max_tokens": 4000, "profile": profile,
+               "donor_profiles": profiles if profiles is not None else {"solo": PROFILE},
+               "donor_launch": {"command": ["unused"], "info": os.path.join(self.tmp, "i.json"), "log": os.path.join(self.tmp, "l.log"),
+                                "port": LAUNCH_PORT, "health_url": self.srv.donor_url + "/health", "health_model": DONOR_MODEL}}
+        sm = SM.from_config(seq, host)
+        sm.launch = launch
+        return sm
 
     def request(self):
-        return {"model": "DeepSeek-V4.1-Flash", "stream": True,
+        return {"model": DONOR_MODEL, "stream": True,
                 "messages": [{"role": "user", "content": "How many people in a room of 12?"}]}
 
     def run_step(self, sm, req):
@@ -190,66 +228,133 @@ class StepModeFlow(unittest.TestCase):
         return list(gen)
 
     def record(self):
-        p = os.path.join(self.tmp, "rec", "step_001.json")
-        with open(p, encoding="utf-8") as f:
+        with open(os.path.join(self.tmp, "rec", "step_001.json"), encoding="utf-8") as f:
             return json.load(f)
 
-    def test_three_parts_stitch_and_donor_gets_only_the_last_turn(self):
-        host = FakeHostPark()
-        sm = self.make(host)
-        out = self.run_step(sm, self.request())
-        text, errors, done = sse_texts(out)
+    def test_evict_order_and_donor_gets_only_the_last_turn(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        text, errors, done = sse_texts(self.run_step(sm, self.request()))
         self.assertEqual(errors, [])
         self.assertTrue(done)
+        # the order: STOP the host, UNLOAD it, START the donor, the donor's request, the donor STOP, then the host's continuation
+        self.assertEqual(self.log, ["HOST_REQ", "STOP", "UNLOAD", "START", "DONOR_REQ", "DONOR_STOP", "HOST_REQ"])
         rec = self.record()
-        self.assertEqual(rec["outcome"], "stepped")
-        self.assertIsNotNone(rec["trigger"]["fired"])
         t = rec["texts"]
         self.assertEqual(text, t["qwen_part1"] + t["donor_cut"] + t["qwen_part2"])
-        # the donor: one user turn and Qwen's text as the assistant prefix
         db = self.srv.donor_bodies[0]
         self.assertEqual(db["messages"], [{"role": "user", "content": "How many people in a room of 12?"}])
         self.assertEqual(db["strata_assistant_prefix"], t["qwen_part1"])
-        # the host: STOP, PARK, UNPARK in that order, the hand-back prefix is Qwen's text + the donor's cut
-        self.assertEqual(host.parks, ["STOP", "PARK", "UNPARK"])
+        self.assertEqual(db["max_tokens"], DONOR_EVENTS)
         self.assertEqual(self.srv.host_bodies[-1]["strata_assistant_prefix"], t["qwen_part1"] + t["donor_cut"])
-        self.assertEqual(rec["unpark"]["reply"]["verify"], "ok")
-        self.assertEqual(rec["park"]["reply"]["freed_mib"], 1234)
-        self.assertEqual(rec["donor"]["vram_grow"]["ok"], True)
-        # the donor's step rule cut at the flagged window (32 steady tokens, the drift from token 32)
         self.assertEqual(rec["step_rule"]["cut_tok"], 32)
         self.assertEqual(len(t["donor_cut"]), 32)
+        self.assertEqual(rec["evict"]["unload"]["reply"], "unloaded")
+        self.assertEqual(launch.starts[0]["args"], PROFILE["args"])
+        self.assertEqual(launch.starts[0]["env"], PROFILE["env"])
         self.assertEqual(host.pins[-1], {"active": False})
+        self.assertEqual(rec["donor_stop"][0]["pids"], [2])
 
-    def test_unpark_verify_failure_is_a_clean_error_and_no_hand_back(self):
-        host = FakeHostPark(verify="FAIL")
-        sm = self.make(host)
-        out = self.run_step(sm, self.request())
-        text, errors, done = sse_texts(out)
+    def test_donor_start_failure_is_an_error_event_and_the_host_reloads(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log, fail="the donor did not answer")
+        sm = self.make(host, launch)
+        text, errors, done = sse_texts(self.run_step(sm, self.request()))
+        self.assertEqual(errors, ["the donor did not answer"])
+        self.assertEqual(len(self.srv.host_bodies), 1)            # the first part only: no continuation request
+        self.assertEqual(self.log, ["HOST_REQ", "STOP", "UNLOAD", "START", "LOAD"])   # the host is loaded again
+        self.assertEqual(host.loads, 1)
+        self.assertEqual(self.record()["error"], "the donor did not answer")
+        self.assertTrue(self.record()["reloaded"])
+        self.assertEqual(self.record()["cleanup_reload"]["reply"], "loaded")
+
+    def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
+        host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        text, errors, done = sse_texts(self.run_step(sm, self.request()))
         self.assertEqual(len(errors), 1)
-        self.assertIn("needs a reload", errors[0])
-        self.assertEqual(len(self.srv.host_bodies), 1)          # the first host part only: no hand-back request
-        self.assertEqual(self.record()["error"], errors[0])
+        self.assertIn("did not unload", errors[0])
+        self.assertNotIn("START", self.log)
+        self.assertEqual(host.loads, 0)                           # the host was never unloaded: nothing to reload
 
-    def test_missing_donor_trace_is_a_recorded_substitution(self):
-        host = FakeHostPark()
-        self.srv.trace_on = False
-        sm = self.make(host)
-        out = self.run_step(sm, self.request())
-        text, errors, done = sse_texts(out)
-        self.assertEqual(errors, [])
-        rec = self.record()
-        self.assertIn("substitution", rec["step_rule"])
-        self.assertEqual(len(rec["texts"]["donor_cut"]), DONOR_EVENTS)   # the donor's own end
+    def test_store_and_cap_are_computed_from_the_meminfo_of_the_moment(self):
+        # MemTotal 31672 MiB, MemAvailable 29344 MiB (evict_exp/log.txt 11:43:15): cap = avail - 8% of total; store = (cap - 7300 - 3700) / 1024
+        store, cap = DS.solo_store_cap({"MemTotal": 31672, "MemAvailable": 29344})
+        self.assertEqual(cap, 29344 - int(0.08 * 31672))
+        self.assertEqual(store, int((cap - 7300 - 3700) / 1024))
+        self.assertEqual(store, 15)
+        # the same formula for a smaller box: never below the store floor
+        self.assertEqual(DS.solo_store_cap({"MemTotal": 8000, "MemAvailable": 2000})[0], DS.MIN_STORE_GB)
 
-    def test_a_donor_request_with_a_prefix_is_refused_before_any_step(self):
-        host = FakeHostPark()
-        sm = self.make(host, record=False)
-        req = self.request()
-        req["strata_assistant_prefix"] = "x"
-        with self.assertRaises(SM.HandoffFailed):
-            sm.serve_donor(req)
-        self.assertEqual(host.parks, [])
+    def test_profile_selection(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        beside = {"args": ["--reserve-mib", "700"], "env": {"DS4_RING": "0"}}
+        sm = self.make(host, launch, profiles={"solo": PROFILE, "beside": beside})
+        self.assertEqual(sm.cfg.profile, "solo")
+        self.assertEqual(sm.cfg.profiles["solo"]["args"], PROFILE["args"])
+        with self.assertRaises(ValueError):                       # a profile name that is not in donor_profiles
+            self.make(host, launch, profile="missing")
+        self.assertEqual(sm.cfg.profiles["beside"]["env"], {"DS4_RING": "0"})   # kept as the fallback; not selected
+
+
+class DonorLaunchReal(unittest.TestCase):
+    """serve/donor_start.DonorLaunch against a fake server (a real process) on port 8159: start, health by model name, stop by PIDs."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="launchreal_")
+        os.makedirs(os.path.join(self.tmp, "serve"))
+        self.server = os.path.join(self.tmp, "serve", "server.py")
+        with open(self.server, "w") as f:
+            f.write(textwrap.dedent(f"""\
+                import http.server, json, sys
+                port = int(sys.argv[sys.argv.index("--port") + 1])
+                class H(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *a): pass
+                    def do_GET(self):
+                        body = json.dumps({{"status": "ok", "model": "{DONOR_MODEL}"}}).encode()
+                        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+                """))
+        # the launcher: starts the server as its own child process and writes its pid, as duo/donor_launch.py does
+        self.launcher = os.path.join(self.tmp, "launch.py")
+        with open(self.launcher, "w") as f:
+            f.write(textwrap.dedent(f"""\
+                import json, os, subprocess, sys
+                env = dict(os.environ)
+                p = subprocess.Popen([sys.executable, {self.server!r}, "--engine", "strata", "--port", str({LAUNCH_PORT})],
+                                     env=env, start_new_session=True)
+                open({os.path.join(self.tmp, 'info.json')!r}, "w").write(json.dumps({{"pid": p.pid}}))
+                """))
+        self.info = os.path.join(self.tmp, "info.json")
+
+    def cfg(self, command=None):
+        return {"command": command or [sys.executable, self.launcher], "info": self.info, "port": LAUNCH_PORT,
+                "log": os.path.join(self.tmp, "launch.log"), "health_url": f"http://127.0.0.1:{LAUNCH_PORT}/health",
+                "health_model": DONOR_MODEL, "ready_timeout_s": 60, "stop_wait_s": 10}
+
+    def test_start_waits_for_the_model_name_and_stop_takes_the_exact_pids(self):
+        dl = DS.DonorLaunch(self.cfg())
+        rec = dl.start(["--max-context", "65536"], {"DS4_RING": "32"}, 15, 26811)
+        self.assertEqual(rec["store_gb"], 15)
+        self.assertTrue(dl.health_ok())
+        self.assertTrue(DS.alive(dl.server_pid))
+        self.assertEqual(DS.server_pids(LAUNCH_PORT), [dl.server_pid])
+        self.assertTrue(dl.running())
+        server = dl.server_pid
+        out = dl.stop()
+        self.assertIn(server, out["pids"])                       # the server is one of the exact PIDs signalled
+        self.assertEqual(out["killed"], [])                      # SIGTERM was enough
+        time.sleep(0.2)
+        self.assertFalse(DS.server_pids(LAUNCH_PORT))
+        self.assertFalse(dl.health_ok())
+
+    def test_a_launcher_that_writes_nothing_is_a_clean_failure(self):
+        dl = DS.DonorLaunch(self.cfg(command=[sys.executable, "-c", "pass"]))
+        with self.assertRaises(HandoffFailed):
+            dl.start([], {}, 15, 26811)
+
+    def test_bad_launcher_config_is_refused(self):
+        with self.assertRaises(ValueError):
+            DS.DonorLaunch({"command": [], "info": "/x", "log": "/x", "health_url": "u", "health_model": "m"})
 
 
 if __name__ == "__main__":

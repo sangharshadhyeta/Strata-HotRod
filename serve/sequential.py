@@ -522,9 +522,23 @@ class ServiceHost:
     """The host side on a Service (serve/server.py): the engine's own commands, through the service's FIFO.  The Service passes
     its engine, its FIFO, the FIFO wait and its prompt-ids and Monitor functions."""
 
-    def __init__(self, engine, fifo: threading.Lock, wait_s: float, prompt_ids_fn, monitor_fn):
+    def __init__(self, engine, fifo: threading.Lock, wait_s: float, prompt_ids_fn, monitor_fn, unload_fn=None, load_fn=None):
         self.engine, self.fifo, self.wait_s = engine, fifo, wait_s
         self._prompt_ids, self._monitor = prompt_ids_fn, monitor_fn
+        self._unload, self._load = unload_fn, load_fn          # the Service's own unload() / load() (serve/server.py)
+
+    def unload(self) -> str:
+        """The host's own unload (the function behind POST /unload): "unloaded", "not loaded" or "busy"."""
+        if self._unload is None:
+            raise HandoffFailed("the host has no unload (the step mode needs the Service's unload)")
+        return self._unload()
+
+    def load(self) -> str:
+        """The host starts again (the function behind POST /load); a refused start raises."""
+        if self._load is None:
+            raise HandoffFailed("the host has no load (the step mode needs the Service's load)")
+        self._load()
+        return "loaded"
 
     def busy(self) -> bool:
         return self.fifo.locked()

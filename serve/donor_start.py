@@ -1,0 +1,205 @@
+"""The donor started on demand for one step (serve/step_mode.py): the launcher command of config "sequential".donor_launch, with the
+computed RAM store and memory cap of the moment, waited for until it answers with the donor's model name, and stopped by exact PIDs.
+
+Nothing here matches command lines by text: the donor's processes are found by their argv tokens (the same token list, compared
+element by element) and by the parent links in /proc, and only those PIDs are signalled.
+"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.request
+
+from serve.sequential import HandoffFailed
+
+# The store and cap of a solo donor, computed from /proc/meminfo at the moment the host has been unloaded.
+# headroom: the 8% of MemTotal the build guard (safe_build.sh) also keeps for the OS (the same share as duo/donor_launch.py).
+# donor_fixed_mib / donor_other_mib: the donor's own memory outside its RAM store, measured on the evict-test kills
+#   (shared 7.08 GB + other 3.6 GB, 10 Oct..21 Dec runs; evict_exp/log.txt 11:43-11:48): store = MemAvailable - headroom - fixed - other.
+HEADROOM_FRAC = 0.08
+DONOR_FIXED_MIB = 7300
+DONOR_OTHER_MIB = 3700
+MIN_STORE_GB = 2
+
+
+def solo_store_cap(mem: dict) -> tuple[int, int]:
+    """(DS4_STORE_GB, MEM_CAP_MIB) from a meminfo dict {MemTotal, MemAvailable} in MiB."""
+    avail, total = int(mem["MemAvailable"]), int(mem["MemTotal"])
+    head = int(HEADROOM_FRAC * total)
+    cap = avail - head
+    store = max(MIN_STORE_GB, int((cap - DONOR_FIXED_MIB - DONOR_OTHER_MIB) / 1024))
+    return store, cap
+
+
+def proc_table() -> dict:
+    """{pid: (ppid, argv list)} of the processes that can be read (no shell is involved)."""
+    table = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except (OSError, ValueError, IndexError):
+            continue
+        table[int(name)] = (ppid, argv)
+    return table
+
+
+def descendants(pid: int, table: dict | None = None) -> list:
+    table = proc_table() if table is None else table
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        for c, (pp, _) in table.items():
+            if pp == p and c not in out:
+                out.append(c)
+                todo.append(c)
+    return out
+
+
+def alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def server_pids(port: int) -> list:
+    """The donor server processes on this port: argv has '--port' followed by the port, and an argv element that is the server file."""
+    out = []
+    for pid, (_, argv) in proc_table().items():
+        if any(a.endswith("serve/server.py") for a in argv) and any(
+                argv[i] == "--port" and argv[i + 1] == str(port) for i in range(len(argv) - 1)):
+            out.append(pid)
+    return out
+
+
+class DonorLaunch:
+    """The config's "donor_launch": {"command": [argv], "env": {...}, "info": abs path, "port": N, "health_url": url,
+    "health_model": "the model name the health answer must carry", "ready_timeout_s": s, "stop_wait_s": s, "log": abs path}.
+    The command starts the donor and writes its launcher pid into "info" (JSON {"pid": ...}) like duo/donor_launch.py does."""
+
+    def __init__(self, cfg: dict):
+        if not isinstance(cfg, dict):
+            raise ValueError('"sequential".donor_launch must be an object')
+        cmd = cfg.get("command")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+            raise ValueError('"sequential".donor_launch.command must be a non-empty list of strings')
+        for k in ("info", "health_url", "health_model", "log"):
+            if not isinstance(cfg.get(k), str) or not cfg[k].strip():
+                raise ValueError(f'"sequential".donor_launch.{k} must be a non-empty string')
+        self.command = cmd
+        self.env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
+        self.info, self.log = cfg["info"], cfg["log"]
+        self.port = int(cfg.get("port", 8102))
+        self.health_url, self.health_model = cfg["health_url"], cfg["health_model"]
+        self.ready_timeout_s = float(cfg.get("ready_timeout_s", 900))
+        self.stop_wait_s = float(cfg.get("stop_wait_s", 60))
+        self.launcher_pid = None
+        self.server_pid = None
+        self.engine_pids: list = []
+
+    def health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(self.health_url, timeout=3) as r:
+                return self.health_model in r.read().decode("utf-8", "replace")
+        except OSError:
+            return False
+
+    def _log(self, msg: str) -> None:
+        print(f"[strata] donor launch: {msg}", flush=True)
+
+    def running(self) -> bool:
+        return bool(self.launcher_pid and alive(self.launcher_pid)) or bool(server_pids(self.port))
+
+    def start(self, profile_args: list, profile_env: dict, store_gb: int, cap_mib: int) -> dict:
+        """Starts the donor with the profile's arguments and env plus the computed store and cap; returns the start record."""
+        if self.running() or self.health_ok():
+            self.stop()                                    # a donor is up: its processes go first (exact PIDs)
+        if self.health_ok():
+            raise HandoffFailed("a donor answers on its port but was not started by this host: stop it, then the next step starts it")
+        try:
+            os.remove(self.info)
+        except OSError:
+            pass
+        env = dict(os.environ)
+        env.update(self.env)
+        env["MEM_CAP_MIB"] = str(cap_mib)
+        env["EXTRA_ARGS"] = " ".join(profile_args)
+        ex = dict(profile_env)
+        ex["DS4_STORE_GB"] = str(store_gb)
+        env["EXTRA_ENV"] = ",".join(f"{k}={v}" for k, v in ex.items())
+        t0 = time.perf_counter()
+        logf = open(self.log, "a")
+        try:
+            p = subprocess.run(self.command, env=env, stdout=logf, stderr=subprocess.STDOUT, timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise HandoffFailed(f"the donor launcher did not run ({type(e).__name__}: {e})") from None
+        finally:
+            logf.close()
+        if p.returncode != 0:
+            raise HandoffFailed(f"the donor launcher exited with {p.returncode}")
+        try:
+            with open(self.info) as f:
+                self.launcher_pid = int(json.load(f)["pid"])
+        except (OSError, ValueError, KeyError) as e:
+            raise HandoffFailed(f"the donor launcher wrote no pid ({e})") from None
+        # the server process is the launcher's descendant; the engine is the server's child
+        deadline = time.time() + 30
+        while time.time() < deadline and not self.server_pid:
+            found = [x for x in server_pids(self.port) if x in descendants(self.launcher_pid)] or server_pids(self.port)
+            self.server_pid = found[0] if found else None
+            if not self.server_pid:
+                time.sleep(0.5)
+        self.engine_pids = descendants(self.server_pid) if self.server_pid else []
+        # ready: the health answer carries the donor's model name (not a bare 200)
+        deadline = time.time() + self.ready_timeout_s
+        while time.time() < deadline:
+            if self.health_ok():
+                return {"launcher_pid": self.launcher_pid, "server_pid": self.server_pid, "engine_pids": self.engine_pids,
+                        "store_gb": store_gb, "cap_mib": cap_mib, "start_s": round(time.perf_counter() - t0, 2)}
+            if self.launcher_pid and not alive(self.launcher_pid) and not server_pids(self.port):
+                break
+            time.sleep(2)
+        self.stop()
+        raise HandoffFailed(f"the donor did not answer with {self.health_model!r} within {self.ready_timeout_s:.0f} s")
+
+    def stop(self) -> dict:
+        """Stops the donor by its exact PIDs: the server, its engine children and the launcher; waits, then kills what is left."""
+        table = proc_table()
+        pids = []
+        for p in ([self.server_pid] if self.server_pid else []) + server_pids(self.port):
+            if p and p not in pids:
+                pids.append(p)
+                pids += [c for c in descendants(p, table) if c not in pids]
+        if self.launcher_pid and alive(self.launcher_pid) and self.launcher_pid not in pids:
+            pids.append(self.launcher_pid)
+        for p in pids:
+            _signal(p, signal.SIGTERM)
+        t_end = time.time() + self.stop_wait_s
+        while time.time() < t_end and any(alive(p) for p in pids):
+            time.sleep(0.5)
+        killed = [p for p in pids if alive(p)]
+        for p in killed:
+            _signal(p, signal.SIGKILL)
+        self.launcher_pid, self.server_pid, self.engine_pids = None, None, []
+        try:
+            os.remove(self.info)
+        except OSError:
+            pass
+        self._log(f"stopped pids {pids}" + (f", killed {killed}" if killed else ""))
+        return {"pids": pids, "killed": killed}
+
+
+def _signal(pid: int, sig) -> None:
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass

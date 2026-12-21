@@ -1,17 +1,20 @@
 """Step mode of the sequential donor (config "sequential": {"mode": "step", ...}; serve/sequential.py holds the other modes).
 
-One response, three parts, the card in turn:
+One response, the card in turn, EVICT flow (the solo profiles: the host and the donor never hold the machine together):
   1. the host (this server's Qwen engine) streams its answer to the request's last user turn, the live trigger (serve/step_trigger.py)
      is evaluated on its stream;
   2. when the trigger fires the host's decode is STOPped and its text so far is the prefix;
-  3. the host is PARKed (its card share freed); the donor gets ONLY the last user turn and the prefix as its assistant prefix
-     (field strata_assistant_prefix); the donor's VRAM grow is asked after PARK and recorded (a refusal does not fail the step);
-  4. the donor's text is cut by the donor step rule (serve/step_trigger.donor_step_end; the donor's own end when its trace is not
-     readable, recorded as a substitution); the donor's VRAM shrinks back to the card;
-  5. the host is UNPARKed (verify must be ok; otherwise the client gets an error and the host needs a reload);
-  6. the host continues from its prefix + the donor's cut text and decodes to the end.
-A failure in any part: the client gets what was streamed and an error event; the host is UNPARKed if it was parked; the pins go off.
-Each step is written as a JSON record in config "record_dir" (the times, the signals at the trigger, the card's memory).
+  3. the host is UNLOADED through its own unload (RAM and card share go back to the machine);
+  4. the donor starts on demand (serve/donor_start.py, config "donor_launch") with the store and cap computed from /proc/meminfo at
+     that moment; its profile (config "donor_profiles", "solo") gives its arguments and env; it is waited for until its health
+     answers with its model name;
+  5. the donor gets ONLY the last user turn and the prefix as its assistant prefix (field strata_assistant_prefix); its text is cut by
+     the donor step rule (serve/step_trigger.donor_step_end; the donor's own end when its trace is not readable, recorded as a
+     substitution);
+  6. the donor is STOPped by its exact PIDs, BEFORE the host's continuation: the server starts the unloaded host again on that request
+     and the host continues from its prefix + the donor's cut text to the end.
+A failure in any part: the client gets what was streamed and an error event; the donor is stopped; the host is reloaded if it was
+unloaded (the host never stays unloaded after a failed step). Each step is written as a JSON record in config "record_dir".
 """
 from __future__ import annotations
 
@@ -24,9 +27,10 @@ import time
 import urllib.error
 import urllib.request
 
+from serve import donor_start as DS
 from serve import step_trigger as ST
 from serve.donor_view import DonorView
-from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, card_total_mib
+from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, meminfo_mib
 
 DEFAULT_HOST_MAX_TOKENS = 8000     # the host's stream budget per part (the calibration streams: 8000 tokens)
 DEFAULT_TIMEOUT_S = 3600.0
@@ -83,11 +87,21 @@ class StepConfig:
         self.host_max_tokens = int(cfg.get("host_max_tokens", DEFAULT_HOST_MAX_TOKENS))
         self.donor_trace = absolute("donor_trace")               # the donor's DS4_TRACE file (read at the donor's end)
         self.record_dir = absolute("record_dir")
-        self.card_mib = cfg.get("card_mib") or card_total_mib()  # the donor gives the whole card back before UNPARK
-        reserve = cfg.get("donor_reserve_mib", 0)
-        if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0:
-            raise ValueError('"sequential".donor_reserve_mib must be a whole number of MiB (0 or more)')
-        self.donor_reserve_mib = reserve
+        # EVICT flow: the host is unloaded at the stop point, the donor starts on demand (serve/donor_start.py) with the
+        # store and cap computed from the free machine, and stops before the host's continuation reloads the host.
+        self.launch_cfg = cfg.get("donor_launch")
+        if self.launch_cfg is not None:
+            DS.DonorLaunch(self.launch_cfg)                    # checked here (a bad launcher is a config error)
+        self.profile = text("profile", "solo")
+        profiles = cfg.get("donor_profiles") or {}
+        if self.launch_cfg is not None and (not isinstance(profiles, dict) or self.profile not in profiles):
+            raise ValueError(f'"sequential".donor_profiles must hold the profile "{self.profile}"')
+        self.profiles = {}
+        for name, p in (profiles.items() if isinstance(profiles, dict) else []):
+            if not isinstance(p, dict) or not isinstance(p.get("args", []), list) or not isinstance(p.get("env", {}), dict):
+                raise ValueError(f'"sequential".donor_profiles.{name} must be {{"args": [...], "env": {{...}}}}')
+            self.profiles[name] = {"args": [str(x) for x in p.get("args", [])],
+                                   "env": {str(k): str(v) for k, v in p.get("env", {}).items()}}
         step = cfg.get("step") or {}
         if not isinstance(step, dict):
             raise ValueError('"sequential".step must be an object')
@@ -112,7 +126,7 @@ def absolute_or(v, default):
 
 
 class StepMode:
-    """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, park, monitor, busy)."""
+    """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
     def __init__(self, cfg: StepConfig, host, th: dict):
         self.cfg, self.host, self.th = cfg, host, th
@@ -121,6 +135,7 @@ class StepMode:
         self.seq = 0
         self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
         self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
+        self.launch = DS.DonorLaunch(cfg.launch_cfg) if cfg.launch_cfg is not None else None
 
     # ---- the server's hooks (the same names as serve/sequential.Sequential) ------------------------------------------------
     def is_donor(self, req: dict) -> bool:
@@ -183,19 +198,6 @@ class StepMode:
                 yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
 
     # ---- the donor ----------------------------------------------------------------------------------------------------------
-    def _donor_post(self, path: str, body: dict) -> dict:
-        headers = {"Content-Type": "application/json"}
-        if self.cfg.donor_key:
-            headers["Authorization"] = "Bearer " + str(self.cfg.donor_key)
-        req = urllib.request.Request(self.cfg.donor_url + path, data=json.dumps(body).encode(), headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.cfg.donor_timeout_s) as resp:
-                return {"ok": True, "reply": json.load(resp)}
-        except urllib.error.HTTPError as e:
-            return {"ok": False, "error": f"HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}"}
-        except (OSError, ValueError) as e:
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-
     def _donor_stream(self, req: dict, prefix: str, rec: dict):
         """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
         last = last_user_text(req)
@@ -259,8 +261,8 @@ class StepMode:
     # ---- one step -------------------------------------------------------------------------------------------------------------
     def _run(self, req: dict):
         self.seq += 1
-        rec = {"seq": self.seq, "started": time.time(), "donor": {}, "host_part1": {}, "host_part2": {}, "park": None,
-               "unpark": None, "step_rule": None, "error": None, "mem": {}, "parked": False, "outcome": None}
+        rec = {"seq": self.seq, "started": time.time(), "donor": {}, "host_part1": {}, "host_part2": {},
+               "step_rule": None, "error": None, "mem": {}, "unloaded": False, "outcome": None}
         field = "content"
         try:
             for piece in self._run_inner(req, rec):
@@ -282,13 +284,21 @@ class StepMode:
 
     def _cleanup(self, rec: dict) -> None:
         self.view.stop()
-        if rec.get("parked"):
+        if self.launch is not None and self.launch.running():
             try:
-                r = self.host.park(True)
-                rec["parked"] = False
-                _log(f"cleanup UNPARK: {r}")
+                rec.setdefault("donor_stop", []).append(self.launch.stop())
             except Exception as e:
-                rec["error"] = (rec.get("error") or "") + f"; UNPARK after the failure was refused: {e}"
+                rec["error"] = (rec.get("error") or "") + f"; the donor stop failed: {e}"
+                _log(rec["error"])
+        if rec.get("unloaded") and not rec.get("reloaded"):   # the host never stays unloaded after a failed step
+            t = time.perf_counter()
+            try:
+                r = self.host.load()
+                rec["reloaded"] = True
+                rec["cleanup_reload"] = {"ms": round((time.perf_counter() - t) * 1000), "reply": r}
+                _log(f"cleanup reload of the host: {r}")
+            except Exception as e:
+                rec["error"] = (rec.get("error") or "") + f"; the host reload after the failure was refused: {e}"
                 _log(rec["error"])
         try:
             self.host.monitor({"active": False})
@@ -350,19 +360,32 @@ class StepMode:
                 raise HandoffFailed("the host's decode did not end after STOP")
             time.sleep(0.05)
         rec["stop_wait_s"] = round(time.perf_counter() - t_wait, 3)
-        # PARK the host
-        rec["mem"]["before_park_gpu_mib"] = gpu_used_mib()
+        # EVICT: the host (Qwen) goes through its own unload: its RAM and its card share go back to the machine
         t = time.perf_counter()
-        r = self.host.park(False)
-        rec["parked"] = True
-        rec["park"] = {"ms": round((time.perf_counter() - t) * 1000), "reply": r}
-        rec["mem"]["after_park_gpu_mib"] = gpu_used_mib()
-        _log(f"host PARK: {r}")
+        r = self.host.unload()
+        rec["evict"] = {"unload": {"ms": round((time.perf_counter() - t) * 1000), "reply": r}}
+        _log(f"host UNLOAD: {r}")
+        if r not in ("unloaded", "not loaded"):
+            raise HandoffFailed(f"the host did not unload ({r}): the donor did not start; the host is unchanged")
+        rec["unloaded"] = True
+        rec["mem"]["after_unload_gpu_mib"] = gpu_used_mib()
         self.host.monitor({"active": True, "phase": "read"})
         self.view.start()
-        # the donor's VRAM grow after PARK: recorded, not required
-        grow = self._donor_post("/v1/vram", {"reserve_mib": cfg.donor_reserve_mib})
-        rec["donor"]["vram_grow"] = grow
+        # the donor starts on demand with the store and cap computed from the free machine at this moment
+        if self.launch is None:
+            raise HandoffFailed('the donor has no "donor_launch": it cannot start on demand')
+        mem = meminfo_mib()
+        if "MemAvailable" not in mem or "MemTotal" not in mem:
+            raise HandoffFailed("/proc/meminfo cannot be read: the donor store cannot be sized")
+        store, cap = DS.solo_store_cap(mem)
+        prof = self.cfg.profiles[self.cfg.profile]
+        rec["evict"]["meminfo_mib"] = mem
+        rec["evict"]["store_gb"], rec["evict"]["cap_mib"], rec["evict"]["profile"] = store, cap, self.cfg.profile
+        t = time.perf_counter()
+        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap)
+        rec["donor_start"]["wall_s"] = round(time.perf_counter() - t, 2)
+        rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
+        _log(f"donor up: {rec['donor_start']}")
         trace_off = self._trace_size()
         events, dfin, t_first = self._donor_stream(req, qwen_text, rec)
         rec["mem"]["after_donor_gpu_mib"] = gpu_used_mib()
@@ -384,22 +407,15 @@ class StepMode:
         except ValueError as e:
             rec["step_rule"] = {"substitution": "donor's own end (the step rule did not apply): " + str(e)}
             _log(f"step rule substitution: {e}")
-        # the donor gives the card back, then the host UNPARKs (verify must be ok)
-        d["vram_shrink"] = self._donor_post("/v1/vram", {"reserve_mib": cfg.card_mib})
+        # the donor stops by its exact PIDs BEFORE the host's continuation reloads the host
+        t = time.perf_counter()
+        rec["donor_stop"] = [self.launch.stop()]
+        rec["donor_stop"][0]["ms"] = round((time.perf_counter() - t) * 1000)
+        self.host.monitor({"active": False})
         field = parts[0][0] if parts else "content"
         if cut_text:
             yield _sse(_delta(req, field, cut_text))
-        t = time.perf_counter()
-        r = self.host.park(True)
-        rec["parked"] = False
-        rec["unpark"] = {"ms": round((time.perf_counter() - t) * 1000), "reply": r}
-        rec["mem"]["after_unpark_gpu_mib"] = gpu_used_mib()
-        _log(f"host UNPARK: {r}")
-        if r.get("verify") != "ok":
-            raise HandoffFailed(f"UNPARK verify {r.get('verify')}: the host's weights did not come back exactly; the host needs a reload")
-        self.view.stop()
-        self.host.monitor({"active": False})
-        # the host continues from its prefix + the donor's cut text
+        # the host reloads on this request (the server starts an unloaded engine) and continues from its prefix + the donor's cut text
         prefix2 = qwen_text + cut_text
         p2 = rec["host_part2"]
         t = time.perf_counter()
@@ -415,6 +431,7 @@ class StepMode:
             yield _sse(_delta(req, f2, text))
         p2.update({"tokens": len(tail), "chars": sum(len(x) for x in tail), "finish": fin2,
                    "total_s": round(time.perf_counter() - t, 3)})
+        rec["reloaded"] = True
         rec["total_s"] = round(time.perf_counter() - t_start, 3)
         rec["texts"] = {"qwen_part1": qwen_text, "donor_full": donor_text, "donor_cut": cut_text, "qwen_part2": "".join(tail)}
         yield _sse(_finish_chunk(req, "stop"))
