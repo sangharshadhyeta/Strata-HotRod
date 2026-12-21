@@ -167,7 +167,12 @@ class StepMode:
         store, cap = DS.solo_store_cap(mem)
         prof = self.cfg.profiles[self.cfg.profile]
         _log(f"donor LOAD (by the Monitor): host unloaded, starting the {self.cfg.profile!r} profile")
-        return self.launch.start(prof["args"], prof["env"], store, cap)
+        return self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings())
+
+    def _saved_settings(self) -> dict:
+        """The DeepSeek section's saved settings (the server reads them from the run config), or {} when none is wired."""
+        fn = getattr(self, "settings_fn", None)
+        return (fn() if fn else {}) or {}
 
     def unload_donor(self) -> dict:
         """POST /donor/unload: the donor stops by its exact PIDs.  Qwen reloads at the next chat request, as it does today."""
@@ -418,7 +423,7 @@ class StepMode:
         rec["evict"]["meminfo_mib"] = mem
         rec["evict"]["store_gb"], rec["evict"]["cap_mib"], rec["evict"]["profile"] = store, cap, self.cfg.profile
         t = time.perf_counter()
-        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap)
+        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings())
         rec["donor_start"]["wall_s"] = round(time.perf_counter() - t, 2)
         rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
         _log(f"donor up: {rec['donor_start']}")
@@ -489,8 +494,11 @@ def profile_view(cfg: StepConfig) -> dict:
     The donor key and the launcher's command are not part of it."""
     p = cfg.profiles.get(cfg.profile, {}) if cfg.launch_cfg is not None else {}
     env = dict(p.get("env") or {})
+    mem = meminfo_mib()
+    store, cap = DS.solo_store_cap(mem) if "MemAvailable" in mem and "MemTotal" in mem else (None, None)   # what a start would compute now
     return {"name": cfg.profile, "launch": cfg.launch_cfg is not None, "args": list(p.get("args") or []), "env": env,
-            "sampling": dict(cfg.donor_sampling), "cap": cfg.cap, "win": cfg.win, "wmax": env.get("STRATA_ROUTE_WMAX")}
+            "sampling": dict(cfg.donor_sampling), "cap": cfg.cap, "win": cfg.win, "wmax": env.get("STRATA_ROUTE_WMAX"),
+            "store_gb": store, "cap_mib": cap}
 
 
 def from_config(seq_cfg: dict, host) -> StepMode:

@@ -151,7 +151,7 @@ class FakeLaunch:
     def running(self):
         return False
 
-    def start(self, args, env, store_gb, cap_mib):
+    def start(self, args, env, store_gb, cap_mib, settings=None):
         self.log.append("START")
         self.starts.append({"args": args, "env": env, "store_gb": store_gb, "cap_mib": cap_mib})
         if self.fail:

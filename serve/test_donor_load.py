@@ -31,7 +31,7 @@ class FakeLaunch:
         self.log = log
         self.started = None
 
-    def start(self, args, env, store_gb, cap_mib):
+    def start(self, args, env, store_gb, cap_mib, settings=None):
         self.log.append("start")
         self.started = (args, env, store_gb, cap_mib)
         return {"server_pid": 4242, "store_gb": store_gb, "cap_mib": cap_mib}

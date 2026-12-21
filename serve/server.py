@@ -76,6 +76,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, McpHub, MemoryTool, hub_from_config, settings_from  # noqa: E402
 from serve import runconfig  # noqa: E402
+from serve import donor_settings  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import sequential  # noqa: E402
 from serve import step_mode  # noqa: E402
@@ -4584,6 +4585,25 @@ class Service:
                     req["output_config"] = {"effort": effort}
         return req
 
+    def donor_settings_now(self) -> list:
+        """The DeepSeek section's settings: read from the run config (the saved values, else the donor's default)."""
+        if not getattr(self, "config_path", None):
+            return []
+        try:
+            return donor_settings.view(runconfig.load(self.config_path))
+        except (OSError, ValueError):
+            return []
+
+    def donor_saved_settings(self) -> dict:
+        """The donor's own saved settings for its start (serve/donor_start.py DonorLaunch.start): "sequential".donor_settings."""
+        if not getattr(self, "config_path", None):
+            return {}
+        try:
+            seq = runconfig.load(self.config_path).get("sequential") or {}
+        except (OSError, ValueError):
+            return {}
+        return dict(seq.get(donor_settings.STORE) or {}) if isinstance(seq, dict) else {}
+
     def start_telemetry(self):
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
@@ -4864,6 +4884,7 @@ class Service:
         donor_now = time.time()
         probe = self.donor_probe                             # sequential mode: whether the donor answers (serve/donor_view.py)
         donor = ({"model": self.donor_model, "active": bool(self.donor_active), "info": dict(getattr(self, "donor_info", None) or {}),
+                  "settings": self.donor_settings_now(),
                   "donor_spans": donor_spans, "now": donor_now, "ctx": dict(self.donor_ctx),
                   "standin_only": bool(self.donor_standin_only)} if self.donor_model or probe is not None else None)
         if donor is not None and probe is not None:
@@ -7146,6 +7167,9 @@ def make_handler(svc: Service):
                     return
                 self._json(409 if r == "busy" else 200, {"status": r})
                 return
+            if path == "/donor/settings":                    # the DeepSeek section's Model settings (serve/donor_settings.py)
+                self._donor_settings_post()
+                return
             if path in ("/donor/load", "/donor/unload") and not self._control_body():
                 return
             if path in ("/donor/load", "/donor/unload") and not self._own_page("the donor can be loaded or unloaded"):
@@ -7539,6 +7563,33 @@ def make_handler(svc: Service):
         def _reload_needed(self, cfg) -> bool:
             applied = getattr(svc, "reload_applied", None)
             return applied is not None and runconfig.reload_state(cfg) != applied
+
+        def _donor_settings_post(self):
+            """POST /donor/settings {"set": {name: value | null}}: the donor's own settings, checked one by one; written whole to the run
+            config (the earlier file kept as .bak); a null takes the key out.  They apply at the donor's next start / the next hand-off."""
+            body = self._body()
+            if not self._own_page("the DeepSeek settings can be changed"):
+                return
+            if not svc.config_path:
+                self._json(404, {"error": {"message": "this server was started without a run config"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                changes = donor_settings.check(req.get("set") if isinstance(req, dict) else None)
+                with svc.config_lock:
+                    cfg = runconfig.load(svc.config_path)
+                    new, changed = donor_settings.apply_host(cfg, changes)
+                    bak = runconfig.save(svc.config_path, new) if changed else None
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except OSError as e:
+                self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be written: {e}"}})
+                return
+            if changed:
+                print(f"[strata] the DeepSeek settings changed {', '.join(changed)} in {Path(svc.config_path).name} "
+                      f"(the earlier file: {bak.name}); used from the donor's next start", flush=True)
+            self._json(200, {"settings": donor_settings.view(new), "changed": changed})
 
         def _config_post(self):
             """#564: change a few documented keys of the run config - JSON from Strata's own page only, as
@@ -9006,6 +9057,7 @@ def main() -> int:
                                                  unload_fn=svc.unload, load_fn=svc.load)
             if isinstance(cfg["sequential"], dict) and cfg["sequential"].get("mode") == "step":   # serve/step_mode.py
                 svc.sequential = step_mode.from_config(cfg["sequential"], host_side)
+                svc.sequential.settings_fn = svc.donor_saved_settings       # the DeepSeek settings, read at each donor start
             else:
                 svc.sequential = sequential.from_config(cfg["sequential"], host_side)
         except ValueError as e:

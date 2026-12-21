@@ -120,8 +120,13 @@ class DonorLaunch:
     def running(self) -> bool:
         return bool(self.launcher_pid and alive(self.launcher_pid)) or bool(server_pids(self.port))
 
-    def start(self, profile_args: list, profile_env: dict, store_gb: int, cap_mib: int) -> dict:
-        """Starts the donor with the profile's arguments and env plus the computed store and cap; returns the start record."""
+    def start(self, profile_args: list, profile_env: dict, store_gb: int, cap_mib: int, settings: dict | None = None) -> dict:
+        """Starts the donor with the profile's arguments and env plus the computed store and cap; returns the start record.
+        settings: the DeepSeek section's saved values (serve/donor_settings.py): its start arguments change the arguments, and its
+        config keys are written into the donor's own config file (the launch block's CFG) before it starts."""
+        from serve import donor_settings as DSET
+        profile_args = DSET.donor_args(profile_args, settings)
+        DSET.write_donor_config(self.env.get("CFG"), settings)
         if self.running() or self.health_ok():
             self.stop()                                    # a donor is up: its processes go first (exact PIDs)
         if self.health_ok():
