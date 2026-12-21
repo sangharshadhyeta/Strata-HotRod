@@ -103,6 +103,12 @@ class DonorLaunch:
         self.health_url, self.health_model = cfg["health_url"], cfg["health_model"]
         self.ready_timeout_s = float(cfg.get("ready_timeout_s", 900))
         self.stop_wait_s = float(cfg.get("stop_wait_s", 60))
+        # the donor's hot list (optional, an absolute path in the pack beside its learned files): the engine's expert profile, read
+        # hot-first at each start (preload_store) and saved at QUIT; the launcher keeps the start copy and merges the run at stop
+        self.hotlist = cfg.get("hotlist")
+        if self.hotlist is not None and (not isinstance(self.hotlist, str) or not self.hotlist.strip()):
+            raise ValueError('"sequential".donor_launch.hotlist must be a non-empty string when given')
+        self._hot_start: bytes | None = None   # the list as the engine was started with it (None: no start with a list)
         self.launcher_pid = None
         self.server_pid = None
         self.engine_pids: list = []
@@ -136,7 +142,12 @@ class DonorLaunch:
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
         env.update(self.env)
         env["MEM_CAP_MIB"] = str(cap_mib)
-        env["EXTRA_ARGS"] = " ".join(profile_args)
+        args = list(profile_args)
+        if self.hotlist:
+            # the hot list of the last run(s): the engine reads it first and writes this run's counts into it at its end
+            self._hot_start = read_bytes(self.hotlist)
+            args = without_option(args, "--expert-profile") + ["--expert-profile", self.hotlist]
+        env["EXTRA_ARGS"] = " ".join(args)
         ex = dict(profile_env)
         ex["DS4_STORE_GB"] = str(store_gb)
         env["EXTRA_ENV"] = ",".join(f"{k}={v}" for k, v in ex.items())
@@ -199,8 +210,73 @@ class DonorLaunch:
             os.remove(self.info)
         except OSError:
             pass
+        out = {"pids": pids, "killed": killed}
+        if self.hotlist and self._hot_start is not None:
+            # the engine is gone (its end-of-run save is in the file, or was not written): the next list is this one merged with the run
+            out["hotlist"] = merge_hotlist_file(self.hotlist, self._hot_start)
+        self._hot_start = None
         self._log(f"stopped pids {pids}" + (f", killed {killed}" if killed else ""))
-        return {"pids": pids, "killed": killed}
+        return out
+
+
+def read_bytes(path: str) -> bytes:
+    """The file's bytes, or b"" when there is none."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def without_option(args: list, name: str) -> list:
+    """The argument list with `name VALUE` removed (every occurrence)."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == name:
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def merge_hotlist(start: bytes, end: bytes) -> tuple[bytes, dict]:
+    """The next start's hot list from the list the engine started with (start) and the list it ended with (end): both are the engine's
+    expert profile (uint32 counts per layer and expert).  The history keeps the share of use it had before this run,
+    H / (H + R) with H = sum(start) and R = sum(end - start), and the run's counts are added: a list that is used more follows the use,
+    and an old habit fades as the new use piles up.  No factor is set by hand.  Anything that does not fit (a different size, a count
+    that went down: the engine did not start from this list) is taken as this run's own list."""
+    from array import array
+    st = array("I")
+    en = array("I")
+    if len(end) == 0 or len(end) % st.itemsize:
+        return start, {"history": 0, "run": 0, "entries": 0, "kept": True}
+    en.frombytes(end)
+    if not start:
+        return end, {"history": 0, "run": int(sum(en)), "entries": len(en), "kept": False}
+    st.frombytes(start)
+    if len(st) != len(en) or any(e < s for s, e in zip(st, en)):
+        return end, {"history": 0, "run": int(sum(en)), "entries": len(en), "kept": False}
+    run = [e - s for s, e in zip(st, en)]
+    h, r = sum(st), sum(run)
+    if r == 0:
+        return start, {"history": int(h), "run": 0, "entries": len(st), "kept": True}
+    scale = h / (h + r) if h else 0.0
+    cap = 0xFFFFFFFF
+    merged = array("I", (min(cap, round(s * scale) + d) for s, d in zip(st, run)))
+    return merged.tobytes(), {"history": int(h), "run": int(r), "entries": len(merged), "kept": False}
+
+
+def merge_hotlist_file(path: str, start: bytes) -> dict:
+    """Writes the merged hot list at path (a new file beside the old one, then renamed over it: never a partial file)."""
+    end = read_bytes(path)
+    nxt, info = merge_hotlist(start, end)
+    if nxt and (nxt != end or not os.path.exists(path)):
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(nxt)
+        os.replace(tmp, path)
+    return info
 
 
 def _signal(pid: int, sig) -> None:
