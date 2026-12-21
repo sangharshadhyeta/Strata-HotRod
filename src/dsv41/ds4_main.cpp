@@ -1329,6 +1329,25 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 line = (bimg ? "GENI 1" : "GEN 1") + rest;   // the prompt and the first token as a request of one token, in the slot's state
             }
         }
+        // PARK / UNPARK (between requests, as VRAM): the VRAM a waiting donor gives up and takes back (Model::park_vram).  While parked
+        // every other line but STOP and RAMSTORE is refused with ERR parked; a failed UNPARK keeps the engine refusing until reload.
+        if (line == "PARK" || line == "UNPARK") {
+            std::string preply;
+            if (batched && any_active(bs)) preply = "not while batch slots are decoding";
+            else if (line == "PARK" ? m.park_vram(preply) : m.unpark_vram(preply)) {
+                io.printf("%s\n", preply.c_str());
+                io.flush();
+                continue;
+            }
+            io.printf("ERR %s: %s\n", line.c_str(), preply.c_str());
+            io.flush();
+            continue;
+        }
+        if (m.parked() && line != "STOP" && line.rfind("STOP ", 0) != 0 && line.rfind("RAMSTORE", 0) != 0) {
+            io.printf("ERR parked\n");
+            io.flush();
+            continue;
+        }
         // VRAM <reserve_mib> (as Qwen's, docs/KV-GROW-ds.md): between requests, not a request.  The expert arena gives its top chunks
         // to the driver until reserve_mib is free for other programs, or takes them back when more is free (Model::resize_arena).
         // Refused while a batch slot decodes; a bare VRAM keeps the engine's own reserve free (as Qwen's).

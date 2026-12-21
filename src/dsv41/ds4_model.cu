@@ -39,6 +39,7 @@
 #include "ds4_standin_req.hpp"   // S14: the stand-in strictness a request may declare (host-only helpers)
 #include "ds4_lowrank.hpp"   // Q4 (STRATA_LOWRANK=1, opt-in): low-rank copies of the skipped experts
 #include "ds4_kvgrow.hpp"     // --kv-grow: the K/V's sizing arithmetic and the expert arena's layout, docs/KV-GROW-ds.md
+#include "ds4_park.hpp"       // PARK / UNPARK: what is parked, by part (park_command, unpark_command)
 #include "ds4_kvgrow_move.hpp"   // --kv-grow step 2: which expert slots stay, move or leave when the arena gives chunks to the K/V
 #include "strata/core/vmm.hpp"   // --kv-grow step 1: device 0's expert arrays in one VMM range (CUDA; src/core/vmm.cpp)
 #include <memory>
@@ -6782,6 +6783,192 @@ struct Model::Impl {
             l.spare_vram = p.spare;
             l.n_vram = cap - (p.spare >= 0 ? 1 : 0);
         }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ PARK / UNPARK (the serve command; Model::park_vram)
+    // Between requests only.  PARK frees the VRAM that waits for no request:
+    //   (a) the expert arena's mapped chunks (one VMM range: every expert address stays valid).  UNPARK maps the same chunks
+    //       back and refills the VRAM experts from their files (refill_parked_experts), into the same slots.
+    //   (b) the dense ring's two slots (DS4_DENSE_RING).  No graph holds them, and every DenseRef is rewritten by
+    //       dense_ring_before at each use, so PARK clears the refs and UNPARK allocates the slots again (their images reload on use).
+    // Not parked: the resident dense weights and head (their holders are not registered), the lend arena (its carved
+    // pointers), the K/V's own ranges and start size, the CUDA context.
+    strata::ds4::park::Ledger park_led_;
+    bool parked_ = false;
+    bool park_broken_ = false;   // an UNPARK failed: every request refuses until the engine is reloaded
+
+    // the expert arrays are all in the arena (device 0's VMM range) and the K/V holds no chunks in transit
+    bool arena_parkable() const {
+        if (!kvg_on || !devs.size() || !devs[0].xvmm || kvg_gran() == 0 || !kvg_pool.empty()) return false;
+        for (const Layer& l : L)
+            for (int m = 0; m < l.nm; ++m)
+                if (member(l, m).vram_base != nullptr && !member(l, m).in_arena) return false;
+        return true;
+    }
+    bool ring_parkable() const { return dring.on && dring.slot_bytes > 0 && dring.slot[0] != nullptr && dring.slot[1] != nullptr; }
+
+    bool park_command(std::string& reply) {
+        if (parked_) {
+            reply = "already parked";
+            return false;
+        }
+        if (devs.size() != 1) {
+            reply = "one GPU only (this engine has " + std::to_string(devs.size()) + ")";
+            return false;
+        }
+        const bool arena_ok = arena_parkable(), ring_ok = ring_parkable();
+        if (!arena_ok && !ring_ok) {
+            reply = "nothing to park here (no expert arena with --kv-grow, no dense ring with DS4_DENSE_RING)";
+            return false;
+        }
+        const int64_t A = arena_ok ? kvg_arena_chunks : 0;
+        for (int64_t i = 0; i < A; ++i)
+            if (!devs[0].xvmm->mapped(i)) {
+                reply = "the expert arena's chunks are not a prefix; nothing changed";
+                return false;
+            }
+        std::string err;
+        if (!kvg_quiesce(err)) {   // (the swaps, the expert ring, the lend arena and every device's work are done)
+            reply = err;
+            return false;
+        }
+        const double t0 = now_ms();
+        strata::ds4::park::Ledger led;
+        cudaSetDevice(devs[0].id);
+        if (arena_ok) {
+            led.gran = kvg_gran();
+            for (int64_t i = 0; i < A; ++i) {
+                const strata::core::VmmChunk h = devs[0].xvmm->unmap(i);
+                if (h == 0) {
+                    reply = "unmapping arena chunk " + std::to_string(i) + " failed";
+                    return false;
+                }
+                strata::core::vmm_chunk_free(h);
+                ++led.arena_chunks;
+            }
+        }
+        if (ring_ok) {
+            Dev& d = devs[0];
+            for (int i = 0; i < 2; ++i) {
+                cudaFree(dring.slot[i]);
+                auto it = std::find(d.allocs.begin(), d.allocs.end(), (void*) dring.slot[i]);
+                if (it != d.allocs.end()) d.allocs.erase(it);
+                d.weights -= dring.slot_bytes;
+                dring.slot[i] = nullptr;
+                dring.slot_il[i] = -1;
+            }
+            for (DenseStreamed& z : dring.st)
+                for (const DenseRef& r : z.refs) *r.at = nullptr;
+            led.ring_slots = 2;
+            led.ring_img = dring.slot_bytes;
+        }
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        park_led_ = led;
+        parked_ = true;
+        std::fprintf(stderr,
+                     "ds4: PARK: expert arena %lld chunks (%llu MiB), dense ring %d slots (%llu MiB); free %llu MiB\n",
+                     (long long) led.arena_chunks, (unsigned long long) strata::ds4::park::mib(led.arena_bytes()), led.ring_slots,
+                     (unsigned long long) strata::ds4::park::mib(led.ring_bytes()), (unsigned long long) (fr >> 20));
+        char b[160];
+        std::snprintf(b, sizeof b, "PARK ok freed_mib=%llu free_mib=%llu ms=%.0f",
+                      (unsigned long long) strata::ds4::park::mib(led.total_bytes()), (unsigned long long) (fr >> 20), now_ms() - t0);
+        reply = b;
+        return true;
+    }
+
+    // the VRAM experts of the parked arena, read again from their files into the slots they held (the same readers and
+    // copies as the load: load_experts_mx for a GGUF, the pack's regions for a pack)
+    bool refill_parked_experts(std::string& err) {
+        const bool mx = !L.empty() && L[0].lay.fmt == gg::kFmtMXFP4;
+        size_t maxb = 0, maxr = 0;
+        for (const Layer& l : L) {
+            maxb = std::max(maxb, l.blob);
+            for (uint64_t r : l.region_bytes) maxr = std::max<size_t>(maxr, r);
+        }
+        uint8_t *stage = nullptr, *stage2 = nullptr;
+        if (cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable) != cudaSuccess) {
+            if (stage) cudaFreeHost(stage);
+            err = "refill: the staging blobs did not allocate";
+            return false;
+        }
+        std::vector<uint8_t> region(mx ? 0 : maxr);
+        bool ok = true;
+        for (Layer& l : L) {
+            for (int e = 0; e < l.n_exp && ok; ++e) {
+                const int s = l.slot[(size_t) e];
+                if (s < 0 || s >= l.n_slots) continue;
+                if (mx) {
+                    ok = read_mx(l, e, stage);
+                } else {
+                    ok = pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e], region.data());
+                    if (ok) repack(l, region.data(), stage);
+                }
+                for (int m = 0; m < l.nm && ok; ++m) {
+                    const Layer& x = member(l, m);
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                    const size_t u = mx ? unit(l) : unit(x);
+                    ok = cudaMemcpy(x.vram_base + (size_t) s * u, l.nm > 1 ? stage2 : stage, u, cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+            }
+        }
+        cudaFreeHost(stage);
+        cudaFreeHost(stage2);
+        if (!ok) err = "refill: an expert did not read or copy back";
+        return ok;
+    }
+
+    bool unpark_command(std::string& reply) {
+        if (!parked_) {
+            reply = "not parked";
+            return false;
+        }
+        if (park_broken_) {
+            reply = "a restore failed before: reload the engine";
+            return false;
+        }
+        const double t0 = now_ms();
+        const strata::ds4::park::Ledger led = park_led_;
+        cudaSetDevice(devs[0].id);
+        if (led.ring_slots > 0) {   // (b) first: the ring's slots, the same size, empty until a layer's use loads them
+            Dev& d = devs[0];
+            for (int i = 0; i < led.ring_slots; ++i) {
+                void* v = nullptr;
+                if (cudaMalloc(&v, led.ring_img) != cudaSuccess) {
+                    park_broken_ = true;
+                    reply = "cudaMalloc of a dense ring slot failed: reload the engine";
+                    return false;
+                }
+                dring.slot[i] = (uint8_t*) v;
+                d.allocs.push_back(v);
+                d.weights += led.ring_img;
+                dring.slot_il[i] = -1;
+            }
+        }
+        bool verify = true;
+        if (led.arena_chunks > 0) {   // (a) the arena's chunks back at the same addresses, then the experts
+            verify = devs[0].xvmm->map_range(0, led.arena_chunks, [] { return strata::core::VmmChunk{0}; }) &&
+                     devs[0].xvmm->mapped_count() >= led.arena_chunks;
+            std::string err;
+            if (verify && !refill_parked_experts(err)) {
+                verify = false;
+                std::fprintf(stderr, "ds4: UNPARK: %s\n", err.c_str());
+            }
+        }
+        if (!verify) park_broken_ = true;
+        else {
+            parked_ = false;
+            park_led_ = strata::ds4::park::Ledger{};
+        }
+        std::fprintf(stderr, "ds4: UNPARK: restored %llu MiB in %.0f ms, verify=%s\n",
+                     (unsigned long long) strata::ds4::park::mib(led.total_bytes()), now_ms() - t0, verify ? "ok" : "FAIL");
+        char b[160];
+        std::snprintf(b, sizeof b, "UNPARK ok restored_mib=%llu ms=%.0f verify=%s",
+                      (unsigned long long) strata::ds4::park::mib(led.total_bytes()), now_ms() - t0, verify ? "ok" : "FAIL");
+        reply = b;
         return true;
     }
 
@@ -19144,6 +19331,9 @@ void Model::request_begin() { p_->request_begin(); }
 bool Model::request_standin_begin(int floor_asked, float mult_asked, bool quiet) { return p_->request_standin_begin(floor_asked, mult_asked, quiet); }
 void Model::request_standin_end(bool quiet) { p_->request_standin_end(quiet); }
 bool Model::resize_arena(int64_t reserve_mib, std::string& reply) { return p_->arena_vram(reserve_mib, reply); }
+bool Model::park_vram(std::string& reply) { return p_->park_command(reply); }
+bool Model::unpark_vram(std::string& reply) { return p_->unpark_command(reply); }
+bool Model::parked() const { return p_->parked_; }
 std::string Model::store_ram(bool grow) { return p_->store_ram_command(grow); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
