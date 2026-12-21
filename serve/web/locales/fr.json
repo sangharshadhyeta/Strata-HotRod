@@ -296,5 +296,7 @@
   "about.dsStartsAt": "à la prochaine passation, avec le stockage et la limite calculés d'après la mémoire libre de ce PC",
   "about.dsDefault": "par défaut",
   "about.dsApplies": "s'applique à la prochaine passation",
-  "about.dsNoSwitches": "Aucun donneur configuré : ses interrupteurs apparaissent avec son profil."
+  "about.dsNoSwitches": "Aucun donneur configuré : ses interrupteurs apparaissent avec son profil.",
+  "about.common": "Commun",
+  "about.commonBand": "cette page et ce PC : partagés par les deux modèles"
 }

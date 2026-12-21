@@ -281,5 +281,7 @@
   "about.dsStartsAt": "en el próximo traspaso, con el almacén y el límite calculados desde la memoria libre de este PC",
   "about.dsDefault": "por defecto",
   "about.dsApplies": "se aplica en el próximo traspaso",
-  "about.dsNoSwitches": "No hay donante configurado: sus interruptores aparecen con su perfil."
+  "about.dsNoSwitches": "No hay donante configurado: sus interruptores aparecen con su perfil.",
+  "about.common": "Común",
+  "about.commonBand": "esta página y este PC: compartidos por ambos modelos"
 }

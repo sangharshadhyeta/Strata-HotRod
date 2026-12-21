@@ -263,14 +263,10 @@
   <!-- ============================ About ============================ -->
   <section class="view view--about" id="view-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
     <div class="about">
-      <div class="about-model about-model--qwen" id="about-qwen">
-        <div class="about-band"><span class="about-band__name" id="about-qwen-name">Qwen</span>
-          <span class="about-band__note" data-i18n="about.qwenBand">the host: this server's model, its own engine, settings and switches</span></div>
+      <div class="about-model about-model--common" id="about-common">
+        <div class="about-band"><span class="about-band__name" data-i18n="about.common">Common</span>
+          <span class="about-band__note" data-i18n="about.commonBand">this page and this PC: shared by both models</span></div>
         <div class="about-cards">
-      <div class="st-card">
-        <span class="card-title">Model and engine</span>
-        <dl class="facts" id="facts-engine"></dl>
-      </div>
       <div class="st-card">
         <span class="card-title">This PC</span>
         <dl class="facts" id="facts-hw"></dl>
@@ -310,6 +306,16 @@
           <input class="st-input" id="memory-facts-min" type="number" min="1" max="20" step="1" value="2" aria-label="Conversations a fact must come up in">
         </div>
       </div>
+        </div>
+      </div>
+      <div class="about-model about-model--qwen" id="about-qwen">
+        <div class="about-band"><span class="about-band__name" id="about-qwen-name">Qwen</span>
+          <span class="about-band__note" data-i18n="about.qwenBand">the host: this server's model, its own engine, settings and switches</span></div>
+        <div class="about-cards">
+      <div class="st-card">
+        <span class="card-title">Model and engine</span>
+        <dl class="facts" id="facts-engine"></dl>
+      </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
         <p class="muted small">Kept in the model's run config for every client. An empty field is the default. Reload
@@ -335,22 +341,21 @@
         <div class="about-band"><span class="about-band__name" id="about-ds-name">DeepSeek</span>
           <span class="about-band__note" data-i18n="about.dsBand">the donor: its own engine, settings and switches. It starts for its turn and stops after it</span></div>
         <div class="about-cards">
-          <div class="st-card ds-card">
+          <div class="st-card">
             <span class="card-title" data-i18n="about.dsEngine">Model and engine</span>
             <p class="muted small" id="ds-state"></p>
             <dl class="facts" id="facts-ds"></dl>
           </div>
-          <div class="st-card ds-card">
+          <div class="st-card">
             <span class="card-title" data-i18n="about.dsProfile">Profile and settings</span>
             <p class="muted small" data-i18n="about.dsProfileNote">Read-only: the donor's profile from the host's run config (config "sequential"). It applies at the next hand-off.</p>
             <dl class="facts" id="facts-ds-profile"></dl>
           </div>
-          <div class="st-card ds-card">
-            <span class="card-title" data-i18n="about.dsSwitches">Engine switches</span>
-            <p class="muted small" data-i18n="about.dsSwitchesNote">The donor's own switches, saved in the run config. The donor reads them when it starts, so each one applies at the next hand-off.</p>
-            <div class="ds-switches" id="ds-switches"></div>
-            <span class="muted small" id="ds-msg" role="status"></span>
-          </div>
+      <div class="st-card eng-card" id="ds-eng-card" hidden>
+        <div class="req-head"><span class="card-title" data-i18n="about.dsSwitches">Engine switches</span><span class="muted small" id="ds-eng-file"></span></div>
+        <p class="muted small" data-i18n="about.dsSwitchesNote">The donor's own switches, saved in the run config. The donor reads them when it starts, so each one applies at the next hand-off.</p>
+        <div class="eng-form" id="ds-eng-list"></div>
+      </div>
         </div>
       </div>
     </div>

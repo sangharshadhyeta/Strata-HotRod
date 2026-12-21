@@ -92,6 +92,11 @@ class StepConfig:
         self.launch_cfg = cfg.get("donor_launch")
         if self.launch_cfg is not None:
             DS.DonorLaunch(self.launch_cfg)                    # checked here (a bad launcher is a config error)
+        # "all_requests": true: every client request runs the step (the host answers first, the trigger may hand off to the donor);
+        # false (default): only a request that names the donor does, and the host's own requests stay plain
+        if not isinstance(cfg.get("all_requests", False), bool):
+            raise ValueError('"sequential".all_requests must be true or false')
+        self.all_requests = cfg.get("all_requests", False)
         self.profile = text("profile", "solo")
         profiles = cfg.get("donor_profiles") or {}
         if self.launch_cfg is not None and (not isinstance(profiles, dict) or self.profile not in profiles):
@@ -136,6 +141,7 @@ class StepMode:
         self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
         self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
         self.launch = DS.DonorLaunch(cfg.launch_cfg) if cfg.launch_cfg is not None else None
+        self.steps_every_request = cfg.all_requests           # serve/server.py: routes every client request here (not the host's loopback part)
 
     # ---- the server's hooks (the same names as serve/sequential.Sequential) ------------------------------------------------
     def is_donor(self, req: dict) -> bool:

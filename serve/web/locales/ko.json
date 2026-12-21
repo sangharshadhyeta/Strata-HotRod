@@ -281,5 +281,7 @@
   "about.dsStartsAt": "다음 인계 때, 이 PC의 여유 메모리로 계산한 저장소와 한도로",
   "about.dsDefault": "기본값",
   "about.dsApplies": "다음 인계부터 적용",
-  "about.dsNoSwitches": "구성된 도너가 없습니다. 스위치는 프로필과 함께 나타납니다."
+  "about.dsNoSwitches": "구성된 도너가 없습니다. 스위치는 프로필과 함께 나타납니다.",
+  "about.common": "공통",
+  "about.commonBand": "이 페이지와 이 PC: 두 모델이 함께 씀"
 }

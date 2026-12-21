@@ -281,5 +281,7 @@
   "about.dsStartsAt": "在下一次交接时，存储和上限按本机当前可用内存计算",
   "about.dsDefault": "默认",
   "about.dsApplies": "在下一次交接时生效",
-  "about.dsNoSwitches": "未配置捐助方：其开关会随其配置一起出现。"
+  "about.dsNoSwitches": "未配置捐助方：其开关会随其配置一起出现。",
+  "about.common": "通用",
+  "about.commonBand": "本页面和本机：两个模型共用"
 }

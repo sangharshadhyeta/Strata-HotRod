@@ -296,5 +296,7 @@
   "about.dsStartsAt": "at the next hand-off, with the store and cap computed from this PC's free memory",
   "about.dsDefault": "default",
   "about.dsApplies": "applies at the next hand-off",
-  "about.dsNoSwitches": "No donor is configured: its switches appear with its profile."
+  "about.dsNoSwitches": "No donor is configured: its switches appear with its profile.",
+  "about.common": "Common",
+  "about.commonBand": "this page and this PC: shared by both models"
 }

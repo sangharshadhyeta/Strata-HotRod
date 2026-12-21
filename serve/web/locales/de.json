@@ -281,5 +281,7 @@
   "about.dsStartsAt": "bei der nächsten Übergabe, mit Speicher und Obergrenze aus dem freien Speicher dieses PCs",
   "about.dsDefault": "Standard",
   "about.dsApplies": "gilt ab der nächsten Übergabe",
-  "about.dsNoSwitches": "Kein Donor konfiguriert: seine Schalter erscheinen mit seinem Profil."
+  "about.dsNoSwitches": "Kein Donor konfiguriert: seine Schalter erscheinen mit seinem Profil.",
+  "about.common": "Allgemein",
+  "about.commonBand": "diese Seite und dieser PC: für beide Modelle gemeinsam"
 }

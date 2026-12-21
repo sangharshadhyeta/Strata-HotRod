@@ -281,5 +281,7 @@
   "about.dsStartsAt": "次の引き継ぎで。ストアと上限は、このPCの空きメモリから計算されます",
   "about.dsDefault": "既定",
   "about.dsApplies": "次の引き継ぎで適用",
-  "about.dsNoSwitches": "ドナーが設定されていません。そのスイッチはプロファイルと一緒に表示されます。"
+  "about.dsNoSwitches": "ドナーが設定されていません。そのスイッチはプロファイルと一緒に表示されます。",
+  "about.common": "共通",
+  "about.commonBand": "このページとこのPC: 両方のモデルで共有"
 }

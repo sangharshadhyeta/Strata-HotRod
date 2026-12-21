@@ -281,5 +281,7 @@
   "about.dsStartsAt": "na próxima passagem, com o armazenamento e o limite calculados a partir da memória livre deste PC",
   "about.dsDefault": "predefinido",
   "about.dsApplies": "aplica-se na próxima passagem",
-  "about.dsNoSwitches": "Nenhum doador configurado: os seus interruptores aparecem com o seu perfil."
+  "about.dsNoSwitches": "Nenhum doador configurado: os seus interruptores aparecem com o seu perfil.",
+  "about.common": "Comum",
+  "about.commonBand": "esta página e este PC: partilhados pelos dois modelos"
 }

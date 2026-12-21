@@ -1157,8 +1157,7 @@ async function loadConfig() {
   if (!r.ok) { $("cfg-card").hidden = true; $("eng-card").hidden = true; return; }   // no run config, an older server, or no key yet
   const c = await r.json();
   cfgKeys = c.keys || [];
-  renderSwitches(c.file || "", (c.switches || []).filter((x) => !isDonorSwitch(x)));   // the host's switches
-  renderDonorSwitches(c.switches || []);                                              // the donor's own (its section)
+  renderSwitches(c.file || "", c.switches || []);   // both models' switches: each lands in its own section
   setReloadNeeded(c.reload_needed);
   $("cfg-file").textContent = c.file || "";
   $("cfg-form").innerHTML = cfgKeys.map((k, i) => {
@@ -1184,7 +1183,12 @@ async function loadConfig() {
 // The donor's own model and engine, its profile and settings (read-only: /metrics engine.donor, engine.donor.profile), and its own
 // switches (the run config's donor.<ENV> rows, serve/donor_switches.py).  Its section has its own band and palette, a DeepSeek badge on
 // every row, and never shares a control with the host's engine switches.
-const isDonorSwitch = (s) => String(s.key || "").startsWith("donor.");
+// the donor's switches: the host's run config rows of the donor groups ("donor" and "donor_<topic>") and the donor.<ENV> rows
+const isDonorSwitch = (s) => String(s.group || "").startsWith("donor") || String(s.key || "").startsWith("donor.");
+// a donor tile takes the colour of its topic, exactly as the host's tiles do (one tile builder, one palette)
+const DONOR_TILE_TOPIC = {donor: "serving", donor_speed: "speed", donor_memory: "memory", donor_learning: "learning", donor_quality: "quality", donor_serving: "serving"};
+const tileTopic = (s) => DONOR_TILE_TOPIC[s.group] || ENG_TOPICS[engTopic(s)] || "other";
+const engRoots = () => [$("eng-list"), $("ds-eng-list")];
 function renderDonorAbout(eng) {
   const d = eng && eng.donor;
   $("about-ds").hidden = !d;
@@ -1203,56 +1207,20 @@ function renderDonorAbout(eng) {
     ["Experts in VRAM", r && r.resident != null ? `${fmt(r.resident)}${r.total ? ` of ${fmt(r.total)}` : ""}` : null],
     ["Map", d.map_note || null],
   ]);
-  const env = Object.entries(p.env || {}).map(([k, v]) => [k, v]);
+  // the environment rows: each variable once (WMAX has its own row), a path shown as its file name (the donor's tmp and store folders are not the user's)
+  const base = (v) => { const t = String(v); const i = t.lastIndexOf("/"); return i >= 0 && t.length > 1 ? t.slice(i + 1) : t; };
+  const env = Object.entries(p.env || {}).filter(([k]) => k !== "STRATA_ROUTE_WMAX").map(([k, v]) => [k, String(v).includes("/") ? base(v) : v]);
   const sm = p.sampling || {};
   facts($("facts-ds-profile"), [
     ["Profile", p.name ? `${p.name}${p.launch ? "" : " (no launcher configured)"}` : null],
     ["Starts", tr("about.dsStartsAt", "at the next hand-off, with the store and cap computed from this PC's free memory")],
-    ["Arguments", (p.args || []).join(" ") || null],
+    ["Arguments", (p.args || []).map((x) => (String(x).includes("/") ? base(x) : x)).join(" ") || null],
     ["Sampling", sm.temperature != null ? `temperature ${sm.temperature}, top_p ${sm.top_p}, min_p ${sm.min_p}` : null],
     ["Step", p.cap != null ? `${fmt(p.cap)} tokens, window ${p.win}` : null],
     ["STRATA_ROUTE_WMAX", p.wmax ?? null],
     ...env.map(([k, v]) => [k, v]),
   ]);
 }
-// one of the donor's switches: its name, the help line, a plain control (the default is the empty choice); saved at once
-function dsSwitchRow(s, i) {
-  const cur = s.value == null ? "" : String(s.value);
-  let ctl;
-  if (Array.isArray(s.options) && s.options.length) {
-    ctl = `<select class="st-input ds-ctl" id="ds-sw-${i}" data-i="${i}"><option value=""${cur === "" ? " selected" : ""}>${esc(tr("about.dsDefault", "default"))}</option>` +
-      s.options.map(([v, l]) => `<option value="${esc(v)}"${cur === String(v) ? " selected" : ""}>${esc(l)}</option>`).join("") + `</select>`;
-  } else {
-    ctl = `<input class="st-input ds-ctl" id="ds-sw-${i}" data-i="${i}" type="${s.kind === "number" || s.kind === "count" ? "number" : "text"}" step="any" value="${esc(cur)}" placeholder="default" autocomplete="off">`;
-  }
-  return `<div class="ds-row"><div class="ds-row__text"><span class="ds-badge">DeepSeek</span> <label class="ds-name" for="ds-sw-${i}">${esc(engName(s))}</label>` +
-    `<p class="muted small">${esc(s.help || "")} <span class="ds-tag">${esc(tr("about.dsApplies", "applies at the next hand-off"))}</span><code>${esc(s.key)}</code></p></div>${ctl}</div>`;
-}
-let dsSwitches = [];
-function renderDonorSwitches(all) {
-  dsSwitches = all.filter(isDonorSwitch);
-  $("ds-switches").innerHTML = dsSwitches.map((s, i) => dsSwitchRow(s, i)).join("") ||
-    `<p class="muted small">${esc(tr("about.dsNoSwitches", "No donor is configured: its switches appear with its profile."))}</p>`;
-}
-$("ds-switches").addEventListener("change", async (ev) => {
-  const el = ev.target.closest && ev.target.closest(".ds-ctl");
-  if (!el) return;
-  const s = dsSwitches[Number(el.dataset.i)];
-  if (!s) return;
-  let value = el.value === "" ? null : el.value;
-  if (value !== null && Array.isArray(s.options)) value = (s.options.find(([v]) => String(v) === el.value) || [el.value])[0];
-  if (value !== null && (s.kind === "number" || s.kind === "count")) value = Number(el.value);
-  try {
-    const r = await fetch("config", {method: "POST", headers: headers(true), body: JSON.stringify({set: {[s.key]: value}})});
-    const b = await r.json();
-    if (!r.ok) throw new Error((b.error || {}).message || `HTTP ${r.status}`);
-    $("ds-msg").textContent = `${s.key} is now ${value == null ? "the default" : el.value}; the donor reads it when it starts (the next hand-off).`;
-    loadConfig();
-  } catch (e) {
-    toast("error", "Not saved", String(e.message || e), 6000);
-  }
-});
-
 // ------------------------------------------------------------------ Engine switches (the About page)
 // The kinds the server sends (serve/runconfig.py).  "toggle": a pure on/off, one push key: lit (red, pressed in) when the setting is
 // on, its face says ON or OFF, a press flips it.  Every other kind is a rotary selector (controls.js): a choice, the batch, or a
@@ -1339,13 +1307,15 @@ function engState(s) {
   if (s.kind === "toggle") return toggleOn(s) ? "ON" : "OFF";
   if (isFree(s)) {
     if (s.off && s.off_value && s.value === s.off_value) return "OFF";   // a row whose off is a number (Loop passes: 1 = single pass)
+    if (keyOn(s) && typeof s.value === "string" && s.value.includes("/")) return s.value.slice(s.value.lastIndexOf("/") + 1);   // a file: its name (the whole path is in the tile's title)
     return keyOn(s) ? String(fieldText(s.value)) : "Default";
   }
   return pushKeyWord(s);
 }
 function engSquare(s, si) {
   const on = keyOn(s);
-  return `<button type="button" class="eng-key eng-key--one eng-sq" ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
+  const tip = keyOn(s) && typeof s.value === "string" && s.value.includes("/") ? ` title="${esc(s.value)}"` : "";   // a file's whole path on hover
+  return `<button type="button" class="eng-key eng-key--one eng-sq"${tip} ${s.kind === "toggle" ? 'role="switch" aria-checked' : "aria-pressed"}="${on}" ` +
     `aria-describedby="eng-read-all" data-s="${si}"><span class="eng-key__face">` +
     `<span class="eng-sq__name">${esc(engName(s))}</span><span class="eng-sq__state">${esc(engState(s))}</span></span></button>`;
 }
@@ -1474,8 +1444,8 @@ function engDial(s, si) {
 // the keys fill the panel with no holes, topic after topic.  The rows run in a zigzag (left to right, then right to left),
 // so a topic that goes over a row's end carries on directly underneath and stays one piece.  Each cell draws the sticker's
 // edge on the sides where its neighbour is another topic (or none), which outlines every topic whatever its shape.
-function engPack() {
-  const panel = $("eng-list").querySelector(".eng-panel");
+function engPack() { document.querySelectorAll("#eng-list .eng-panel, #ds-eng-list .eng-panel").forEach(engPackPanel); }
+function engPackPanel(panel) {
   if (!panel || !panel.clientWidth) return;
   const cols = Math.max(3, Math.floor((panel.clientWidth - 8) / 110));
   panel.style.setProperty("--cols", String(cols));
@@ -1511,45 +1481,53 @@ function engPack() {
     c.classList.toggle("edge-r", other(row, col + span));
   });
 }
-let engPackWidth = 0;
-new ResizeObserver((e) => { const w = Math.round(e[0].contentRect.width); if (w !== engPackWidth) { engPackWidth = w; engPack(); } }).observe($("eng-list"));
+const engResize = new ResizeObserver(() => engPack());
+for (const r of engRoots()) engResize.observe(r);
 function renderSwitches(file, unordered) {
-  const list = engArrange(unordered);
-  engSwitches = list;
+  const all = engArrange(unordered);
+  const host = all.filter((x) => !isDonorSwitch(x)), donor = all.filter(isDonorSwitch);
+  engSwitches = [...host, ...donor];   // one index space: the host's tiles first, then the donor's (data-s is global)
   $("eng-file").textContent = file;
-  $("eng-card").hidden = !list.length;
+  $("eng-card").hidden = !host.length;
+  $("ds-eng-card").hidden = !donor.length;
   // the control that had the focus keeps it: its own selector, found again after the list is drawn
   const active = document.activeElement;
   let refocus = null;
-  if (active && $("eng-list").contains(active)) {
+  if (active && engRoots().some((r) => r.contains(active))) {
     if (active.classList.contains("eng-key--one")) refocus = `.eng-key--one[data-s="${active.dataset.s}"]`;
     else if (active.classList.contains("eng-num__in")) refocus = `#${active.id}`;
     else if (active.classList.contains("sel") && active.closest(".eng-rot")) refocus = `.eng-rot[data-s="${active.closest(".eng-rot").dataset.s}"] .sel`;
   }
+  // the same tile builder for both lists: its keys (push keys and free values) and its dials, indexed in engSwitches
+  const build = (items, offset) => {
+    const idx = items.map((s, i) => [s, offset + i]);
+    const topics = [...new Set(items.map(engTopic))];
+    const groups = topics.map((t) => idx.filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)))
+      .map(([s, si]) => `<div class="eng-cell eng-group--${esc(tileTopic(s))}" data-topic="${esc(tileTopic(s))}">${engSquare(s, si)}</div>`).join("")).join("");
+    const dials = idx.filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
+    return {groups, dials};
+  };
   const reloadKey = $("eng-reload"), reloadRow = $("eng-msg").closest(".eng-reload-row");   // kept: the same nodes, listener and state
-  const topics = [...new Set(list.map(engTopic))];
-  const groups = topics.map((t) => {
-    const keys = list.map((s, si) => [s, si]).filter(([s]) => engTopic(s) === t && (isPushKey(s) || (isFree(s) && !s.off)));
-    return keys.map(([s, si]) => `<div class="eng-cell eng-group--${esc(ENG_TOPICS[t] || "other")}" data-topic="${esc(ENG_TOPICS[t] || "other")}">${engSquare(s, si)}</div>`).join("");
-  }).join("");
-  const panels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
+  const H = build(host, 0), D = build(donor, host.length);
+  const hostPanels = `<div class="eng-block"><div class="eng-head"><div class="eng-read" id="eng-read-all">` +
     `<p class="eng-idle">POINT AT A KEY</p></div><div class="eng-side" id="eng-side-all"><div class="eng-side__keys" id="eng-side-keys">${engSideKeys(null, -1)}</div></div></div>` +
-    `<div class="eng-panel">${groups}</div></div>`;
-  const dials = list.map((s, si) => [s, si]).filter(([s]) => !(isPushKey(s) || (isFree(s) && !s.off)));
-  $("eng-list").innerHTML = `<div class="eng-panels">${panels}</div><div class="cfg-form eng-dials">${dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
+    `<div class="eng-panel">${H.groups}</div></div>`;
+  $("eng-list").innerHTML = `<div class="eng-panels">${hostPanels}</div><div class="cfg-form eng-dials">${H.dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
   $("eng-list").querySelector(".eng-dials").appendChild(reloadRow);   // its message line stays here
   $("eng-side-all").appendChild(reloadKey);   // the third key under Set and Default, the same node every redraw
+  $("ds-eng-list").innerHTML = `<div class="eng-panels"><div class="eng-block"><div class="eng-panel">${D.groups}</div></div></div>` +
+    `<div class="cfg-form eng-dials">${D.dials.map(([s, si]) => engDial(s, si)).join("")}</div>`;
   engPack();
-  dials.forEach(([s, si]) => mountRotary(si, s));
-  list.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
+  engSwitches.forEach((s, si) => { if (!(isPushKey(s) || (isFree(s) && !s.off))) mountRotary(si, s); });
+  engSwitches.forEach((s, si) => { if (engShown.all === s.key) engShow(si); });
   if (refocus) {
-    const again = $("eng-list").querySelector(refocus);
+    const again = document.querySelector(refocus);
     if (again) again.focus({preventScroll: true});
   }
 }
 // a rotary selector: a hidden select holds the detents; controls.js draws the knob over it and drives it (arrows, click, wheel)
 function mountRotary(si, s) {
-  const holder = $("eng-list").querySelector(`.eng-rot[data-s="${si}"]`);
+  const holder = document.querySelector(`.eng-rot[data-s="${si}"]`);
   if (!holder) return;
   const positions = rotaryPositions(s);
   const sel = document.createElement("select");
@@ -1606,7 +1584,7 @@ function setNumber(si) {
   if (text === "" || !Number.isFinite(Number(text))) { toast("error", "Not saved", "type a number", 6000); return; }
   chooseSwitch(si, Number(text), "custom");
 }
-$("eng-list").addEventListener("click", (ev) => {
+for (const root of engRoots()) root.addEventListener("click", (ev) => {
   const set = ev.target.closest(".eng-num__set");
   if (set) { setNumber(Number(set.dataset.s)); return; }
   const d = ev.target.closest(".eng-default");
@@ -1614,7 +1592,7 @@ $("eng-list").addEventListener("click", (ev) => {
   const k = ev.target.closest(".eng-key--one");
   if (k && k.dataset.s !== undefined) { engShow(Number(k.dataset.s), true); pressKey(Number(k.dataset.s)); }
 });
-$("eng-list").addEventListener("input", (ev) => {
+for (const root of engRoots()) root.addEventListener("input", (ev) => {
   if (ev.target.matches(".eng-slide")) slide(ev.target);
   else if (ev.target.matches(".eng-range__in")) rangeMove(ev.target);
   else if (ev.target.matches(".eng-num__in")) {   // typed: the scale follows
@@ -1622,15 +1600,15 @@ $("eng-list").addEventListener("input", (ev) => {
     if (bar) slideRelabel(bar);
   }
 });
-$("eng-list").addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
-$("eng-list").addEventListener("keydown", (ev) => {
+for (const root of engRoots()) root.addEventListener("change", (ev) => { if (ev.target.matches(".eng-slide")) { slide(ev.target); slideEnd(ev.target); } });
+for (const root of engRoots()) root.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-slide")) { setNumber(Number(ev.target.dataset.s)); ev.preventDefault(); }
 });
-for (const type of ["mouseover", "focusin"]) $("eng-list").addEventListener(type, (ev) => {
+for (const type of ["mouseover", "focusin"]) for (const root of engRoots()) root.addEventListener(type, (ev) => {
   const k = ev.target.closest(".eng-sq");
   if (k) engShow(Number(k.dataset.s));
 });
-$("eng-list").addEventListener("keydown", (ev) => {
+for (const root of engRoots()) root.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.matches && ev.target.matches(".eng-num__in")) {
     ev.preventDefault();
     setNumber(Number(ev.target.id.replace("eng-num-", "")));

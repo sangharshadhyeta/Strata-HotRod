@@ -72,18 +72,21 @@ class LocaleKeys(unittest.TestCase):
 
 
 class PageIds(unittest.TestCase):
-    def test_the_donor_section_elements_exist(self):
+    def test_the_three_sections_and_their_elements_exist(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        # the ids the donor section's script looks up with $("...") (renderDonorAbout, renderDonorSwitches, the switch list)
-        ids = ["about-ds", "about-ds-name", "ds-state", "facts-ds", "facts-ds-profile", "ds-switches", "ds-msg", "about-qwen-name"]
+        # the ids the sections' scripts look up with $("...") (renderDonorAbout, renderSwitches for both lists, the header bands)
+        ids = ["about-common", "about-qwen", "about-ds", "about-ds-name", "about-qwen-name", "ds-state", "facts-ds", "facts-ds-profile",
+               "ds-eng-card", "ds-eng-list", "ds-eng-file", "eng-list", "eng-card"]
         for i in ids:
             self.assertIn(f'id="{i}"', html, i)
+        for i in ("about-ds-name", "about-qwen-name", "ds-eng-list", "ds-eng-card", "facts-ds-profile"):
             self.assertIn(f'"{i}"', app, i)
-        # the two sections: the host's and the donor's, each with its own band
-        self.assertIn('class="about-model about-model--qwen"', html)
-        self.assertIn('class="about-model about-model--ds"', html)
-        self.assertEqual(html.count('class="about-band"'), 2)
+        # the three sections, each with one band; the donor's tiles are drawn by the same builder (renderSwitches) as the host's
+        for cls in ("about-model--common", "about-model--qwen", "about-model--ds"):
+            self.assertIn(f'class="about-model {cls}"', html, cls)
+        self.assertEqual(html.count('class="about-band"'), 3)
+        self.assertNotIn("ds-switches", html)
 
 
 if __name__ == "__main__":

@@ -735,8 +735,7 @@ body::after {
 .eng-group--donor_quality { --sticker: #5a7786; }
 .eng-group--donor_serving { --sticker: #6e8d9b; }
 .eng-blank { box-sizing: border-box; min-width: 0; padding: 3px; }
-.eng-blank i { display: block; width: 100%; height: 104px; box-sizing: border-box; border-radius: 5px; border: 1px solid #2a2d31;
-  background: var(--chrome); box-shadow: inset 0 0 0 4px rgba(255, 255, 255, .25), 0 2px 4px rgba(0, 0, 0, .35); opacity: .75; }
+.eng-blank i { display: none; }   /* the filler cells that complete the last row: nothing drawn (they were silver tiles that looked broken) */
 @media (max-width: 520px) {
   .eng-panel { grid-auto-rows: 98px; }
   .eng-cell .eng-key.eng-sq, .eng-blank i { height: 92px; }
