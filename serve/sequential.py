@@ -34,7 +34,10 @@ import urllib.request
 DEFAULT_MAP_TIMEOUT_S = 600.0      # the converter (handoff_duo.hpp kHandoffMapTimeoutS): killed on expiry
 DEFAULT_DONOR_TIMEOUT_S = 900.0    # one donor request (its head read and its answer)
 DEFAULT_TAIL = 256                 # tokens the donor reads natively after the hybrid (relay_live.py's tail)
-DEFAULT_DONOR_TEMPERATURE = 0.6    # the donor's normal sampling for a request that names none (transfer/pipeline/handoff_test.py DS_TEMP)
+# The donor's sampling for a request that names none: the model card's local-deployment recommendation (temperature 1.0, top_p 0.95
+# for the 0731 release, huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) plus the DS4 project's min_p 0.05 (raw.githubusercontent.com/
+# antirez/ds4 MODEL_CARD.md).  The relay's 0.6 looped ("The city is a municipality in Portugal." repeated) on this one-bit-quantised pack.
+DEFAULT_DONOR_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "min_p": 0.05}
 MAP_DEVICES = ("auto", "cpu", "cuda", "none")
 OS_HEADROOM_FRACTION = 0.08        # RAM kept free for the OS while the map runs (the share safe_build.sh keeps back too)
 
@@ -118,7 +121,15 @@ class Config:
         self.map_timeout_s = number("map_timeout_s", DEFAULT_MAP_TIMEOUT_S)
         self.donor_timeout_s = number("donor_timeout_s", DEFAULT_DONOR_TIMEOUT_S)
         self.tail = int(number("tail", DEFAULT_TAIL))
-        self.donor_temperature = number("donor_temperature", DEFAULT_DONOR_TEMPERATURE)
+        sampling = dict(DEFAULT_DONOR_SAMPLING)
+        if cfg.get("donor_temperature") is not None:               # the old single-field spelling still works
+            sampling["temperature"] = number("donor_temperature", sampling["temperature"])
+        block = cfg.get("donor_sampling") or {}
+        if not isinstance(block, dict):
+            raise ValueError('"sequential".donor_sampling must be an object (temperature, top_p, min_p, ...)')
+        sampling.update({k: v for k, v in block.items() if v is not None})
+        self.donor_sampling = sampling
+        self.donor_temperature = sampling["temperature"]
         reserve = cfg.get("donor_reserve_mib", 0)                  # 0: the donor grows to its own floor (nothing kept free for others)
         if reserve is not None and (isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0):
             raise ValueError('"sequential".donor_reserve_mib must be a whole number of MiB (0 or more) or null')
@@ -157,8 +168,9 @@ def donor_body(cfg: "Config", req: dict) -> dict:
     """The donor's answer request: the client's request, with the donor's normal sampling where the client sent none (greedy
     decoding loops on this model: an answer of 'city that is a city ...' at temperature 0)."""
     b = dict(req)
-    if b.get("temperature") is None:
-        b["temperature"] = cfg.donor_temperature
+    for key, value in cfg.donor_sampling.items():              # a field the client sent (even 0) wins; a missing or null one gets the donor's value
+        if b.get(key) is None:
+            b[key] = value
     return b
 
 

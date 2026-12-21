@@ -242,9 +242,12 @@ class Pure(unittest.TestCase):
     def test_donor_body_uses_the_donor_default_temperature(self):
         cfg = S.Config(dict(model="d", donor_url="http://x", donor_slot_dir="/a", host_slot_dir="/a", map_cmd="/m.py",
                             card_mib=1, ram_mib=None))
-        self.assertEqual(S.donor_body(cfg, {"model": "d", "messages": []})["temperature"], 0.6)
+        self.assertEqual(S.donor_body(cfg, {"model": "d", "messages": []})["temperature"], 1.0)
+        self.assertEqual(S.donor_body(cfg, {"model": "d"})["min_p"], 0.05)
+        self.assertEqual(S.donor_body(cfg, {"model": "d"})["top_p"], 0.95)
+        self.assertEqual(S.donor_body(cfg, {"model": "d", "top_p": 1.0})["top_p"], 1.0)   # the client's own value wins
         self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": 0})["temperature"], 0)   # the client's own value wins
-        self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": None})["temperature"], 0.6)
+        self.assertEqual(S.donor_body(cfg, {"model": "d", "temperature": None})["temperature"], 1.0)
 
     def test_head_body_is_a_non_empty_template_start_that_prefills(self):
         b = S.head_body({"model": "d", "messages": [{"role": "user", "content": "q"}], "stream": True, "max_tokens": 900})
