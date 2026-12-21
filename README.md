@@ -1,4 +1,9 @@
-# hotrod-duo
+<p align="center"><img src="docs/media/hotrod-hero.gif" width="380" alt="Strata Hot Rod: the Strata hexagon in fire and ice"></p>
+
+<h1 align="center">hotrod-duo</h1>
+
+<p align="center"><b>Qwen4-35B-A3B and DeepSeek-V4.1-Flash, one at a time, one page.</b><br>
+Each model runs on its own engine configuration, with the whole machine while it has the turn.</p>
 
 Two models behind one page, one at a time. **Qwen4-35B-A3B** answers. When it starts going in circles, it hands the answer to
 **DeepSeek-V4.1-Flash**, which writes a stretch of it, and **Qwen** takes the answer back and finishes it. Both run on one gaming
