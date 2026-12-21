@@ -14,6 +14,7 @@
   "chat.deleted": "채팅을 삭제했습니다",
   "chat.empty": "무엇이든 물어보세요",
   "chat.emptyModel": "{model}은(는) 이 PC에서 실행됩니다. 밖으로 나가는 것은 없습니다.",
+  "chat.emptyModels": "{model}와(과) {donor}은(는) 이 PC에서 실행됩니다. 밖으로 나가는 것은 없습니다.",
   "chat.image": "이미지",
   "chat.interrupted": "중단됨",
   "chat.interruptedLower": "중단됨",

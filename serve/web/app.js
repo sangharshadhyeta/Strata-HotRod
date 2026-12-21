@@ -108,11 +108,14 @@ $("api-key").oninput = () => saveApiKey();
 $("api-key").onchange = () => saveApiKey(true);
 
 let health = {model: "strata", images: false, max_context: 0};
+let donorName = "";   // the donor beside this model (sequential mode), from /metrics engine.donor; "" when none is configured
 // the texts that depend on what this server offers: the empty chat's line and the attach button's hint
 function renderEmptyChat() {
   $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
                                         : tr("composer.attach", "Attach a text file (or drop it here)");
-  $("chat-empty-sub").textContent = tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
+  $("chat-empty-sub").textContent = donorName
+    ? tr("chat.emptyModels", "{model} and {donor} run on this PC. Nothing leaves it.", {model: health.model, donor: donorName})
+    : tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model: health.model});
 }
 async function loadHealth() {
   try {
@@ -402,6 +405,8 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   combinePill(live, eng);
+  const dn = (eng && eng.donor && (eng.donor.model || eng.donor.reported_model)) || "";   // the empty chat's line names both models
+  if (dn !== donorName) { donorName = dn; renderEmptyChat(); }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "monitor") renderResidency(m.residency);

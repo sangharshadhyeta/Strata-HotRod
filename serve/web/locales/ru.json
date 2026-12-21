@@ -14,6 +14,7 @@
   "chat.deleted": "Чат удалён",
   "chat.empty": "Спрашивайте что угодно",
   "chat.emptyModel": "{model} работает на этом ПК. Ничто не уходит наружу.",
+  "chat.emptyModels": "{model} и {donor} работают на этом ПК. Ничто не уходит наружу.",
   "chat.image": "изображение",
   "chat.interrupted": "Прервано",
   "chat.interruptedLower": "прервано",
