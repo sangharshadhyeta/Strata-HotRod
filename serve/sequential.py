@@ -31,6 +31,8 @@ import time
 import urllib.error
 import urllib.request
 
+from serve.donor_view import DonorView
+
 DEFAULT_MAP_TIMEOUT_S = 600.0      # the converter (handoff_duo.hpp kHandoffMapTimeoutS): killed on expiry
 DEFAULT_DONOR_TIMEOUT_S = 900.0    # one donor request (its head read and its answer)
 DEFAULT_TAIL = 256                 # tokens the donor reads natively after the hybrid (relay_live.py's tail)
@@ -277,6 +279,7 @@ class Sequential:
         self.writing = False              # a donor answer is being streamed
         self.cond = threading.Condition()
         self.seq = 0
+        self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)   # the donor's speeds and context on the Monitor
 
     def is_donor(self, req: dict) -> bool:
         return req.get("model") == self.cfg.model
@@ -342,6 +345,7 @@ class Sequential:
         self._pins_off()
 
     def _pins_off(self) -> None:
+        self.view.stop()
         try:
             self.host.monitor({"active": False})
         except Exception as e:
@@ -375,6 +379,7 @@ class Sequential:
             parked = True
             _log("host PARK done")
             self.host.monitor({"active": True, "phase": "read"})
+            self.view.start()
             if n_saved <= self.cfg.tail:                       # within the donor's native tail: no map, no ADOPT
                 _log(f"the session ({n_saved} tokens) is within the native tail ({self.cfg.tail}): the donor reads the chat natively")
             else:

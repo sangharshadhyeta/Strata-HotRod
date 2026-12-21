@@ -23,6 +23,7 @@ import threading
 import time
 
 HISTORY = 60
+SAMPLE_S = 1.0                      # the sampler's period: the readings the Monitor draws (serve/donor_view.py polls at it too)
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -606,7 +607,7 @@ class Telemetry:
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean", "prefill_tok_s_now", "rb", "donor_tok_s", "donor_read_tok_s"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
-            self._stop.wait(1.0)
+            self._stop.wait(SAMPLE_S)
 
     def snapshot(self):
         with self.lock:
