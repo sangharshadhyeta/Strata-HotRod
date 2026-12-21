@@ -151,9 +151,9 @@ class FakeLaunch:
     def running(self):
         return False
 
-    def start(self, args, env, store_gb, cap_mib, settings=None):
+    def start(self, args, env, store_gb, cap_mib, settings=None, context=None):
         self.log.append("START")
-        self.starts.append({"args": args, "env": env, "store_gb": store_gb, "cap_mib": cap_mib})
+        self.starts.append({"args": args, "env": env, "store_gb": store_gb, "cap_mib": cap_mib, "context": context})
         if self.fail:
             raise HandoffFailed(self.fail)
         return {"launcher_pid": 1, "server_pid": 2, "engine_pids": [], "store_gb": store_gb, "cap_mib": cap_mib}

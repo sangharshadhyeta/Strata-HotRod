@@ -126,7 +126,8 @@ class DonorLaunch:
     def running(self) -> bool:
         return bool(self.launcher_pid and alive(self.launcher_pid)) or bool(server_pids(self.port))
 
-    def start(self, profile_args: list, profile_env: dict, store_gb: int, cap_mib: int, settings: dict | None = None) -> dict:
+    def start(self, profile_args: list, profile_env: dict, store_gb: int, cap_mib: int, settings: dict | None = None,
+              context: int | None = None) -> dict:
         """Starts the donor with the profile's arguments and env plus the computed store and cap; returns the start record.
         settings: the DeepSeek section's saved values (serve/donor_settings.py): its start arguments change the arguments, and its
         config keys are written into the donor's own config file (the launch block's CFG) before it starts."""
@@ -147,6 +148,8 @@ class DonorLaunch:
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
         env.update(self.env)
         env["MEM_CAP_MIB"] = str(cap_mib)
+        if context:                                        # the donor takes the host's context length (a saved --max-context setting still wins)
+            env["DUO_DONOR_CONTEXT"] = str(int(context))
         args = list(profile_args)
         if self.hotlist:
             # the hot list of the last run(s): the engine reads it first and writes this run's counts into it at its end

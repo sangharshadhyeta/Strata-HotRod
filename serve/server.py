@@ -3109,6 +3109,12 @@ def layer_split_of(cfg: dict) -> bool:
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
 
+def host_max_context(cfg: dict):
+    """The host engine's --max-context from its config args (None when it has none)."""
+    args = cfg.get("args") or []
+    return int(args[args.index("--max-context") + 1]) if "--max-context" in args else None
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
@@ -9064,6 +9070,7 @@ def main() -> int:
             if isinstance(cfg["sequential"], dict) and cfg["sequential"].get("mode") == "step":   # serve/step_mode.py
                 svc.sequential = step_mode.from_config(cfg["sequential"], host_side)
                 svc.sequential.settings_fn = svc.donor_saved_settings       # the DeepSeek settings, read at each donor start
+                svc.sequential.host_context_fn = lambda: host_max_context(cfg)   # the donor starts with the host's context length
             else:
                 svc.sequential = sequential.from_config(cfg["sequential"], host_side)
         except ValueError as e:

@@ -172,6 +172,14 @@ class StepMode:
     def is_donor(self, req: dict) -> bool:
         return req.get("model") == self.cfg.model
 
+    host_context_fn = None          # serve/server.py: () -> the host's --max-context (the donor starts with the same context length)
+
+    def _host_context(self):
+        try:
+            return int(self.host_context_fn()) if self.host_context_fn else None
+        except (TypeError, ValueError):
+            return None
+
     def _between_turns(self) -> None:
         """The Monitor's Load / Unload of the donor: refused while a turn is in flight (the host decodes or the donor writes)."""
         if self.view.thread is not None or self.host.busy():
@@ -192,7 +200,7 @@ class StepMode:
         store, cap = DS.solo_store_cap(mem)
         prof = self.cfg.profiles[self.cfg.profile]
         _log(f"donor LOAD (by the Monitor): host unloaded, starting the {self.cfg.profile!r} profile")
-        return self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings())
+        return self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings(), context=self._host_context())
 
     def _saved_settings(self) -> dict:
         """The DeepSeek section's saved settings (the server reads them from the run config), or {} when none is wired."""
@@ -453,7 +461,7 @@ class StepMode:
         rec["evict"]["meminfo_mib"] = mem
         rec["evict"]["store_gb"], rec["evict"]["cap_mib"], rec["evict"]["profile"] = store, cap, self.cfg.profile
         t = time.perf_counter()
-        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings())
+        rec["donor_start"] = self.launch.start(prof["args"], prof["env"], store, cap, settings=self._saved_settings(), context=self._host_context())
         rec["donor_start"]["wall_s"] = round(time.perf_counter() - t, 2)
         rec["mem"]["after_donor_start_gpu_mib"] = gpu_used_mib()
         _log(f"donor up: {rec['donor_start']}")
