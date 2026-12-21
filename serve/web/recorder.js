@@ -113,10 +113,12 @@
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
     root.dataset.state = live.state;
     if (eng) {
-      plate.querySelector(".plate__id").textContent = String(eng.model || "–");
+      const plateName = (id) => (typeof shortModelName === "function" ? shortModelName(id) : String(id));   // the same short name as the empty chat's chips (app.js)
+      const idEl = plate.querySelector(".plate__id");
+      idEl.textContent = eng.model ? plateName(eng.model) : "–"; idEl.title = String(eng.model || "");
       const dn = plate.querySelector(".plate__donor");                            // a donor model beside this one: "+ name", lit while it writes
       dn.hidden = !(eng.donor && eng.donor.model);
-      if (!dn.hidden) { dn.textContent = "+ " + eng.donor.model; dn.dataset.active = eng.donor.active ? "1" : "0"; }
+      if (!dn.hidden) { dn.textContent = "+ " + plateName(eng.donor.model); dn.title = String(eng.donor.model); dn.dataset.active = eng.donor.active ? "1" : "0"; }
       plate.querySelector(".plate__bot").textContent = eng.max_context ? `${Math.round(eng.max_context / 1024)}K context` : "";
     }
     pens();
