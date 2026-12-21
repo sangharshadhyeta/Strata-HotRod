@@ -11,7 +11,7 @@ used experts.  So:
     N GiB into RAM and reads the rest from the model file on demand), so the first answer waits for the set only.
 
 Nothing here is a fixed number: the size comes from the engine's own start line ("expert cache N slots, X GiB of VRAM")
-and is written on every start.  "fast_reload": false in the run config turns the budget off.
+and is written on every start.  "fast_reload": true in the run config turns the budget on. It is OFF by default: the reload from the NVMe copy was measured at 11.6 s without it, and the resident budget slowed Qwen to 5-8 tok/s for minutes after a RAM release in an earlier test (21 Dec).
 """
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def save_at_unload(args: list, log_path: str | None) -> dict | None:
 def start_args(cfg: dict, args: list) -> list:
     """The engine's arguments with the reload budget: the hot list's VRAM set in GiB (rounded up to 0.01), unless the
     run config switches it off or the args already choose the RAM tier themselves."""
-    if cfg.get("fast_reload") is False or any(f in args for f in BUDGET_FLAGS):
+    if cfg.get("fast_reload") is not True or any(f in args for f in BUDGET_FLAGS):
         return args
     path = hot_path(args)
     if not path or not os.path.isfile(path):

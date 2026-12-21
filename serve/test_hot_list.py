@@ -42,15 +42,16 @@ class HotListTests(unittest.TestCase):
 
     def test_start_uses_the_budget_rounded_up(self):
         HL.save_at_unload(self.args, self.log)
-        out = HL.start_args({}, list(self.args))
+        out = HL.start_args({"fast_reload": True}, list(self.args))
         self.assertEqual(out[-2:], ["--resident-budget-gib", "5.95"])
         self.assertEqual(out[:len(self.args)], self.args)
 
     def test_switch_off_and_explicit_budgets_are_kept(self):
         HL.save_at_unload(self.args, self.log)
         self.assertEqual(HL.start_args({"fast_reload": False}, list(self.args)), self.args)
+        self.assertEqual(HL.start_args({}, list(self.args)), self.args)      # off by default
         explicit = self.args + ["--mmap-experts"]
-        self.assertEqual(HL.start_args({}, explicit), explicit)
+        self.assertEqual(HL.start_args({"fast_reload": True}, explicit), explicit)
 
     def test_no_file_no_change(self):
         self.assertEqual(HL.start_args({}, list(self.args)), self.args)
