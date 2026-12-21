@@ -157,7 +157,8 @@ class StepMode:
 
     def _host_stream(self, body: dict):
         """Yields (t, finish_reason, field, text) per SSE event of the host's loopback request; t from the request start."""
-        headers = {"Content-Type": "application/json", "X-Strata-Step": self.loop_token}
+        # X-Strata-Page: the host's part is part of the one client request, so the API chat view does not list it again
+        headers = {"Content-Type": "application/json", "X-Strata-Step": self.loop_token, "X-Strata-Page": "1"}
         if self.cfg.host_key:
             headers["Authorization"] = "Bearer " + str(self.cfg.host_key)
         req = urllib.request.Request(self.cfg.host_url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)

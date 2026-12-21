@@ -346,5 +346,126 @@ class RemoveRoute(unittest.TestCase):
         self.assertTrue(json.loads(_http(self.base, "/api/chats")[1])["memory"])
 
 
+class _NoHost:
+    """The part of ServiceHost that StepMode's constructor touches (the donor view's monitor); nothing here runs a step."""
+
+    def monitor(self, d):
+        pass
+
+
+class _FakeStep:
+    """The sequential object the handler sees: the donor's name, the loopback token, and serve_donor(req) -> SSE."""
+
+    def __init__(self, sm, script):
+        self.sm, self.script = sm, script
+        self.loop_token = sm.loop_token
+
+    def is_donor(self, req):
+        return req.get("model") == DONOR_MODEL
+
+    def before_host_request(self, req):
+        pass
+
+    def serve_donor(self, req):
+        return "text/event-stream", self.script(req)
+
+
+DONOR_MODEL = "DonorModel"
+DONOR_TEXT = "[donor part]"
+
+
+class StepDonorView(unittest.TestCase):
+    """The step donor path (serve/step_mode.py) through the real handler: the API chat view lists the one client request, with
+    every part's text in order; the host's parts are real loopback requests to this server and add no entry of their own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.engine = MockEngine(cls.tok, "</think>\n\n" + ANSWER, max_context=CTX)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def setUp(self):
+        from serve import step_mode as SM
+        self.SM = SM
+        self.svc.api_chats = ApiChats()
+        self.sent = {"content": [], "reasoning_content": []}     # what the stub sent to the client, in order
+        self.sm = SM.from_config({"model": DONOR_MODEL, "donor_url": "http://127.0.0.1:9", "host_url": self.base,
+                                  "card_mib": 12288}, _NoHost())
+        self.step = _FakeStep(self.sm, self._three_parts)
+        self.svc.sequential = self.step
+
+    def tearDown(self):
+        self.svc.sequential = None
+
+    def _host_part(self, req):
+        """The host's part: this server's own answer, read through StepMode's loopback request."""
+        for _t, _fin, field, text in self.sm._host_stream(self.sm._host_body(req, None)):
+            if text:
+                self.sent.setdefault(field, []).append(text)
+                yield self.SM._sse(self.SM._delta(req, field, text))
+
+    def _three_parts(self, req):
+        yield from self._host_part(req)
+        self.sent["content"].append(DONOR_TEXT)
+        yield self.SM._sse(self.SM._delta(req, "content", DONOR_TEXT))
+        yield from self._host_part(req)
+        yield self.SM._sse(self.SM._finish_chunk(req, "stop"))
+        yield b"data: [DONE]\n\n"
+
+    def test_the_three_parts_are_one_entry_with_all_their_text_in_order(self):
+        status, raw = _http(self.base, "/v1/chat/completions", _chat_body(stream=True, model=DONOR_MODEL))
+        self.assertEqual(status, 200)
+        sent = _content_of(raw)
+        self.assertIn(DONOR_TEXT, sent)
+        listing = json.loads(_http(self.base, "/api/chats")[1])["chats"]
+        self.assertEqual(len(listing), 1)                        # the host's loopback parts are not listed again
+        entry = listing[0]
+        self.assertEqual((entry["state"], entry["model"]), ("done", DONOR_MODEL))
+        view = json.loads(_http(self.base, f"/api/chats/{entry['id']}")[1])
+        self.assertEqual(view["text"], "".join(self.sent["content"]))
+        self.assertEqual(view["text"], sent)
+        self.assertEqual(view["reasoning"], "".join(self.sent["reasoning_content"]))
+        self.assertEqual(view["finish"], "stop")
+
+    def test_the_live_follow_has_the_same_text(self):
+        _http(self.base, "/v1/chat/completions", _chat_body(stream=True, model=DONOR_MODEL))
+        entry_id = json.loads(_http(self.base, "/api/chats")[1])["chats"][0]["id"]
+        status, raw = _http(self.base, f"/api/chats/{entry_id}/live")
+        self.assertEqual(status, 200)
+        events = [json.loads(line[6:]) for line in raw.decode().split("\n") if line.startswith("data: ")]
+        self.assertEqual("".join(e.get("text", "") for e in events[1:]), "".join(self.sent["content"]))
+        self.assertTrue(events[-1]["done"])
+
+    def test_an_error_event_in_the_stream_is_the_entry_error(self):
+        def script(req):
+            yield from self._host_part(req)
+            yield self.SM._sse({"error": {"type": "server_error", "message": "the host refused the part"}})
+        self.step.script = script
+        _http(self.base, "/v1/chat/completions", _chat_body(stream=True, model=DONOR_MODEL))
+        entry = json.loads(_http(self.base, "/api/chats")[1])["chats"][0]
+        self.assertEqual((entry["state"], entry["error"]), ("error", "the host refused the part"))
+
+    def test_a_donor_stream_that_breaks_is_the_entry_error(self):
+        from serve.sequential import HandoffFailed
+
+        def script(req):
+            yield self.SM._sse(self.SM._delta(req, "content", DONOR_TEXT))
+            raise HandoffFailed("the donor stopped mid-answer")
+        self.step.script = script
+        _http(self.base, "/v1/chat/completions", _chat_body(stream=True, model=DONOR_MODEL))
+        listing = json.loads(_http(self.base, "/api/chats")[1])["chats"]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual((listing[0]["state"], listing[0]["error"]), ("error", "the donor stopped mid-answer"))
+        view = json.loads(_http(self.base, f"/api/chats/{listing[0]['id']}")[1])
+        self.assertEqual(view["text"], DONOR_TEXT)
+
+
 if __name__ == "__main__":
     unittest.main()

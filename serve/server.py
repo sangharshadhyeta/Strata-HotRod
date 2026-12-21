@@ -6849,10 +6849,30 @@ def make_handler(svc: Service):
                 for line in lines:
                     self.wfile.write(line)
                     self.wfile.flush()
+                    if self.chat_entry is not None:         # the API chat view: the same events the client got (serve/apichat.py)
+                        self._absorb_sse(line)
             except (HandoffFailed, OSError) as e:           # the donor ended mid-answer: the stream says so, as any error after its start
                 err = json.dumps({"error": {"type": "server_error", "message": str(e)}})
                 self.wfile.write(f"data: {err}\n\n".encode())
                 self.wfile.flush()
+                if self.chat_entry is not None:
+                    svc.api_chats.fail(self.chat_entry, str(e))
+
+        def _absorb_sse(self, line):
+            """One SSE event of the donor path, copied to the API chat view as the normal stream copies its items.  A line that
+            is not a JSON object (the [DONE] marker) is skipped; an error event is the reply's error.  Never raises."""
+            if not line.startswith(b"data:"):
+                return
+            try:
+                item = json.loads(line[5:])
+            except ValueError:
+                return
+            if not isinstance(item, dict):
+                return
+            if isinstance(item.get("error"), dict):
+                svc.api_chats.fail(self.chat_entry, item["error"].get("message") or "error")
+                return
+            svc.api_chats.absorb(self.chat_entry, "openai", item)
 
         def _json(self, code, obj, headers=None):
             if self.chat_entry is not None and code >= 400 and isinstance(obj, dict) and isinstance(obj.get("error"), dict):
