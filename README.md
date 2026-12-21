@@ -125,6 +125,8 @@ PYTHONPATH=. python3 -m unittest serve.test_apichat serve.test_monitor serve.tes
 ## Not done
 
 - Needles on the Qwen side are checked by reading the code and on a fake donor only; the DeepSeek needle was checked on a fake donor.
+- Inside a full hand-off DeepSeek averaged 4.3 tok/s (it starts slow and reads about 4,000 tokens of prefix first), and the stitched text was
+  checked on its final answer, not read in full.
 - The donor's two exact answers that came back empty (capital of Australia, r in strawberry) need a larger token budget and a re-run.
 - Thinking-off at the hand-off is unit-tested; whether both models finish with an answer that way on a very hard question has not been shown yet (a 10^18-exponent modular question ended without an answer after the hand-off, with thinking on).
 - Hand-off with the failure paths (donor fails to start, donor dies) is covered by unit tests, not forced on the real engines.
