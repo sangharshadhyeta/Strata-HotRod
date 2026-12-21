@@ -1,5 +1,13 @@
 # One process, two models (Qwen4 host + DeepSeek-V4.1 donor)
 
+> **CLOSED (21 Dec 2026).** The single-process design (`strata-duo`, both engines in one executable, grants and
+> front-end hand-over) was tried on the card and failed: routing, a shared environment, starved shares, and a memory
+> kill. It is closed. The approach changed to two processes that take turns on the card (Qwen host, DeepSeek donor).
+> Built and kept from the work: the Qwen PARK / UNPARK commands and the DeepSeek arena bands (`DS4_ARENA_BANDS`), both
+> used by the two-process hand-off. Not built: the shared slot arena and the single-process grants. The dense ring is a
+> flag parser only. What works, what does not, and the code branches: [HANDOFF.md](HANDOFF.md). The text below is the
+> historical design and is no longer the plan.
+
 Target (user, 20 Dec): ONE engine process holds both models on one VRAM slot pool; a hand-over swaps expert slots between the models
 inside the process (no engine start/stop). Reports behind this note: `docs/port-plan-notes/01_global_state.md`, `02_qwen_entry.md`,
 `03_ds_entry.md` (read-only agent analyses, spot-checked) and the earlier `PLAN-single-engine.md`.

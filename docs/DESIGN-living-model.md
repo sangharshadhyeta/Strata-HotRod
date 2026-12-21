@@ -1,5 +1,12 @@
 # The living model: a system that slowly rewrites its router and experts
 
+> **CLOSED (21 Dec 2026).** The living model (Qwen3.8 experts brought in where they add quality; the "QDH" line) was
+> paused on 17 Dec 2026 and is not delivered. Measured (START HERE below): a donor row at layer 0 gave 16 of 16 against
+> 13 of 17 on one set (p = 0.058); a pool of five donor rows was 32% slower with nothing extra solved; a donor at layer 39
+> raised the loss; layer 0 selection did not lower it. Dropped: cross-model expert mixing. Not delivered: the trained
+> router of section 0. The PARK / UNPARK commands and the two-process donor hand-off that came after are in
+> [HANDOFF.md](HANDOFF.md). The text below is the historical plan.
+
 **Status 17 Dec 2026: paused, waiting for Qwen4 Air - see START HERE below.** **Revision 16 Dec 2026 (owner's direction; section 0 is the current plan).** The 35B gets additional experts and layers of its own,
 trained with the base frozen, called only when needed, chosen by a trained router that also reads attention. It replaces the donor
 plan (Qwen3.8 experts mapped into Qwen4) as the next work. Where sections 1-8 disagree with section 0, section 0 holds.

@@ -1,10 +1,8 @@
-<p align="center"><i> QDH - Qwen4-35B at full speed, with Qwen3.8 experts brought in only where they add quality (living-model branch): paused, waiting for Qwen4 Air.</i></p>
+<p align="center"><i>Qwen4-35B-A3B and Qwen3.8-Flash-Next on one RTX 3060 12 GB; the living model is closed (not delivered); the Qwen4 + DeepSeek donor hand-off is partly working, see docs/HANDOFF.md.</i></p>
 
 <p align="center">We don't take on other hardware: we have only an NVIDIA card to test on, and only weekends, which go into new
 ideas for running big models on small machines. You are free to fork this and make your own changes for your hardware;
 pull requests are welcome.</p>
-
-<p align="center"><i> Coming Soon: <s>A system which rewires the model around the way you use it.</s></i></p>
 
 <p align="center">Watch this first: <a href="https://youtu.be/WSJL4SOIZDg?si=qPTa3jeK4YtDLCPy">NoPlaceLikeLocalhost</a></p>
 <p align="center">For Inkling2mini: <a href="https://github.com/robertkarl/UnbiasedStrata">UnbiasedStrata</a></p>
@@ -47,6 +45,7 @@ Nothing leaves your PC.</p>
 
 <p align="center">
   <a href="#what-this-fork-adds">What it adds</a> ·
+  <a href="#sequential-donor-hand-off-qwen-host-deepseek-donor">Donor hand-off</a> ·
   <a href="#how-fast">Speed</a> ·
   <a href="#what-you-see">The app</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -146,8 +145,7 @@ The upstream Strata engine's own Qwen4 path ran at about 68 tok/s plain and abou
 
 **Smaller PC (simulated: 16 GB RAM limit, about 8 GB of VRAM).** Qwen4 runs tiered by fit: hot experts in RAM, the rest read
 from the SSD. 50-95 tok/s with stand-ins (ranks 3+), 20-30 tok/s without. On that setup stand-ins occasionally changed a
-digit of a memorised sequence; this is being solved with a weight-limited stand-in rule (`STRATA_ROUTE_WMAX`) now under
-test. With stand-ins off, answers were exact.
+digit of a memorised sequence; with stand-ins off, answers were exact.
 
 </div>
 
@@ -257,13 +255,13 @@ last run's lowest free VRAM plus this line.
   experts that are not on the card, the 262,144 context with `--kv int8`.
 - **On Qwen4:** stand-ins and their learners (stand-in learner, subfit, learned mask), GPU look-ahead with a per-model
   learner, MTP drafts with MTP slots, fused top-8 router, mode by fit (all in RAM when it fits, else tiered), RAM tier,
-  adaptive swaps, route prior (opt-in), low-rank copies (opt-in), HC up-projection and multi-token stream kernels (opt-in: `STRATA_HC_UPMIX=1`, `STRATA_GR_UP75=1`; default on in the next push).
+  adaptive swaps, route prior (opt-in), low-rank copies (opt-in), HC up-projection and multi-token stream kernels (on by default; `STRATA_HC_UPMIX=0` and `STRATA_GR_UP75=0` turn them off).
 - **Loop passes:** the code admits the Qwen4 shape (top-8 records, core layers 13-26). `--loop-adapter own` (no file) is the only mode that can run there, and it ran on a GPU on 16 Dec 2026 (two passes, four short prompts, answers correct, 55-73 tokens/s against 65-94 with the loop off; no quality claim). A trained adapter file is Qwen3.8's: its width (2560) is refused on Qwen4 at load. No Qwen4 adapter file exists yet.
 - **DFlash2 (opt-in):** works on Qwen4: `--draft dflash2 --draft-model PACK`, the pack made by `tools/dflash2_gguf_to_pack.py` from the Unsloth conversion of RadixArk/Qwen4-35B-A3B-Dflash2. Measured on one RTX 3060 (17 Dec 2026, six prompts, GSQ-RCO IQ3_XXS): about 83% of the drafts it reaches are accepted (MTP: 80%), 3.0 tokens per round against 2.6, and 91 tok/s against 96 with the MTP head, so it is not faster than MTP on this card; the MTP head stays the default.
 - **LoRA adapters:** `--lora PATH[:SCALE]` (repeatable; a PEFT folder or a llama.cpp GGUF LoRA), or a `"lora"` list in the server config. Applied at run time as extra low-rank products on the attention (QSA q/k/v/o), the GDN in_proj_qkv / in_proj_z / out_proj and the shared expert; refused with a reason: the router, routed experts, embeddings, the MTP head, DoRA, and the GDN in_proj_a / in_proj_b. With no `--lora` the output is byte-identical to the build without it.
-- **Speed switches checked on Qwen4 (13 Dec):** all seven earlier left off (`STRATA_QFUSE`, `STRATA_B6_MMVQ_ROWS`,
+- **Speed switches checked on Qwen4 (13 Dec):** seven switches (`STRATA_QFUSE`, `STRATA_B6_MMVQ_ROWS`,
   `STRATA_EXP_MODE`, `STRATA_GR_UP75`, `STRATA_QSA_ROWS`, `STRATA_HC_UPMIX`, `STRATA_HC_Q8`) run correctly or fall back
-  with a note; `STRATA_HC_UPMIX` and `STRATA_GR_UP75` become default on in the next push (=0 will turn them off).
+  with a note. `STRATA_HC_UPMIX` and `STRATA_GR_UP75` are on by default (=0 turns them off).
 - **Shape check:** the start-up check refuses a model whose shape a compiled kernel lacks. Qwen4 starts like any model.
 - **Not tested:** other quantizations (the GSQ-RCO IQ3_XXS build is the exception, see below), a second card, several requests at once, prompts near the full 262,144 window.
 
@@ -339,6 +337,80 @@ assistants each have their own switch, and a `list_memory` tool shows the model 
 ([docs/TOKEN-HISTORY.md](docs/TOKEN-HISTORY.md)); it gave no speed-up on Qwen4 with MTP, and output is unchanged. An experimental **n-gram patch**
 (`--ple-patch`, [docs/PLE-PATCH.md](docs/PLE-PATCH.md)) is off: no cheap way to write it worked, and the facts it could hold are already kept as notes. What each costs in RAM, and nothing when off:
 [docs/FOOTPRINT.md](docs/FOOTPRINT.md). A template for your own harness: `tools/memory/harness_template.py`.
+
+</div>
+
+## Sequential donor hand-off (Qwen host, DeepSeek donor)
+
+<div align="justify">
+
+**What it is.** Two processes take turns on one 12 GB card: the Qwen4 host, and a DeepSeek-V4.1 donor that answers when a chat names it.
+
+- Off by default. Nothing changes unless the host config has a `"sequential"` object.
+- When a request names the donor, the host saves its session (SAVE), parks its share of the card (PARK), and gives its RAM back.
+- The donor reads the conversation and answers. The host then takes the card back (UNPARK, checksum-verified) and serves the next request.
+- A failed hand-off returns HTTP 502 and the host keeps serving.
+- **Working on the card:** chats inside the 256-token native tail (donor answered with the right facts; Qwen's exact answers correct after hand-back).
+- **Not working:** chats longer than the tail. Details and causes: "Not done" below and [docs/HANDOFF.md](docs/HANDOFF.md).
+
+**Run it.** Both servers must already run; `scripts/sequential_demo.py` starts nothing.
+
+1. Host (the Qwen4 `qwen4.json` above) adds the elastic VRAM and the park environment (PARK refuses without them):
+
+   ```json
+   "vram_elastic": true,
+   "env": { "STRATA_VRAM_COMPLEMENT": "1", "STRATA_DENSE_VMM": "1" },
+   "sequential": {
+     "model": "deepseek-donor",
+     "donor_url": "http://127.0.0.1:8097",
+     "donor_key": null,
+     "donor_slot_dir": "<absolute path, equal to the donor's slot_save_path>",
+     "host_slot_dir": "<absolute path for the host's SAVE / RESTORE files>",
+     "map_cmd": "<checkout>/tools/handoff/handoff_map_cli.py",
+     "map_python": "<python with torch>",
+     "map_device": "auto",
+     "map_wrapper": null,
+     "donor_reserve_mib": 0,
+     "tail": 256
+   }
+   ```
+
+   Other keys read by `serve/sequential.py`: `donor_key`, `map_mem_mib` (null = computed from free RAM), `map_timeout_s`, `donor_timeout_s`, `donor_sampling` (object: `temperature`, `top_p`, `min_p`), `donor_temperature` (old single-field spelling), `card_mib` (default: the card's total), `ram_mib` (default: no RAM step; set it to give RAM back). The `"model"` value is the request's model name that routes to the donor.
+
+2. Donor (DeepSeek, its own process, port 8097, `--kv-grow` is the default and must stay on):
+
+   ```bash
+   STRATA_DS4_SLOT_KEEP=1 STRATA_DS4_SLOT_MIN=<value used> STRATA_DS4_SLOT_DIR=<donor_slot_dir>
+   ```
+
+   `STRATA_DS4_SLOT_MIN` must be at most the head length: a 259-token head was saved with 64 in the notes' setup (the default 1024 refused it). Give the donor its own slot directory, never a shared one: engine start deletes unmatched files. `DS4_ARENA_BANDS=1` (branch `handoff/ds-arena-bands`, default off) lays out the expert arena in two bands; measured on the donor alone, 337 to 361 slots and decode 4.43 to 4.74 tok/s, per-layer minimum 7.
+
+3. Donor sampling defaults to temperature 1.0, top_p 0.95, min_p 0.05 (the model card's sampling plus the DeepSeek project's min_p). The old temperature 0.6 looped.
+
+**Measured on one RTX 3060 12 GB, 31 GB RAM, 20-21 Dec 2026:**
+
+| What | Result |
+|---|---|
+| Qwen PARK, default 2,795-slot cache | frees 6,864 MiB (drafter 1,106, dense 878, expert cache 4,880) in 281 ms |
+| Qwen PARK, 686-slot cache | frees 1,984 MiB (drafter and dense only) |
+| Qwen UNPARK | 6.1-6.6 s, checksum verify ok |
+| Qwen answers before and after a park/unpark | four exact answers identical |
+| Qwen decode with the dense switch on vs off | not slower (within noise) |
+| Qwen RAM give-back with hold | 10.4 GiB |
+| GPU K/V map converter vs CPU (2,573-token prefix) | about 0.2 s vs 1.9 s; differs from the CPU output in 15 of 4,934,150 bytes |
+| Native hand-off (chat inside the 256-token tail): host SAVE / PARK / UNPARK | 148 ms / 262 ms / 0.65-6.5 s (verify ok) |
+| Failed hand-off | HTTP 502; Qwen unparks and keeps serving |
+| Concurrent donor read while Qwen decodes | 0.6-1.2 tok/s: measured and dropped |
+
+**Not done** (the list is in [docs/HANDOFF.md](docs/HANDOFF.md)):
+
+- The map path for chats longer than the 256-token tail has not run end to end on the card (host SAVE was refused by the RAM floor). A fix for APPEND after ADOPT is in, untested.
+- The donor does not take Qwen's freed VRAM: its arena is laid out at start size. `--arena-max-mib` makes `/v1/vram` refuse on this pack because its experts are read in place; that needs an engine change in the DeepSeek engine.
+- The donor's answers restate the request instead of writing long text. The cause is unresolved.
+- Concurrent donor reads while Qwen decodes were dropped: the 12 GB card cannot hold both models' fixed costs (Qwen about 5.8 GB, DeepSeek about 4.1 GB, experts about 2.2 GB).
+- The single-process `strata-duo` (one executable, both engines) is closed: it failed on the card (routing, shared environment, starved shares, memory kill). The approach changed to two processes.
+- The dense ring for Qwen (`--dense-ring`) is a flag parser that refuses a partial ring. It is not built.
+- The living model (Qwen3.8 experts brought in where they add quality) is paused, not delivered.
 
 </div>
 
