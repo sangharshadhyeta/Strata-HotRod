@@ -1129,6 +1129,7 @@ private:
     int dbg_T_ = 0; int64_t dbg_pos0_ = 0;
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
+    int32_t* h_cand_ = nullptr;  int32_t* m_cand_ = nullptr;    // T * k, STRATA_CAPTURE only (null when off): the stand-in rule's candidate per pick
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint16_t* h_rs_ids_ = nullptr; uint16_t* m_rs_ids_ = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the router's top-N ids per row (T * rs_n_), host-mapped
     float* h_rs_lg_ = nullptr;     float* m_rs_lg_ = nullptr;        // the same picks' raw logits (T * rs_n_); both null unless rs_n_ > 0

@@ -812,6 +812,9 @@ void layer_live_persist(const std::string& path, int n_layers);
 /// The verifier's host-mapped router weights of the window slice about to be served ([n_tok * k], indexed like the ids); null when not set.  Thread-local: set just before the
 /// pool call and cleared after it.
 void expert_dispatch_set_weights(const float* w);
+/// SPEC-capture E: the device stand-in candidates of the next callback's ids ([n_tok * k], indexed like the ids: -1 = none); null when
+/// the stand-in rule is off or not captured.  Thread-local, set and cleared beside the weights (only STRATA_CAPTURE reads it).
+void expert_dispatch_set_standin(const int32_t* s);
 /// --loop-adapter: does the next callback's step count toward the per-layer slot layout (verify sets it beside the weights)?
 /// True unless set otherwise, so without the loop every call counts.
 void expert_dispatch_set_counting(bool counts);

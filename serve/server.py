@@ -1015,9 +1015,21 @@ class StrataEngine:
         if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
             pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
         spawned_at = time.monotonic()
+        # SPEC-capture E: with STRATA_CAPTURE=1 the engine's cold-expert samples come back on a pipe (its write end is
+        # STRATA_CAPTURE_FD), read by a thread that hands them to the running Capture (serve/capture.py read_engine_frames)
+        cap_pipe = capture_mod.engine_pipe()
+        pin_fds = {}
+        if cap_pipe is not None:
+            env = dict(env)
+            env["STRATA_CAPTURE_FD"] = str(cap_pipe[1])
+            pin_fds["pass_fds"] = (cap_pipe[1],)
         self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+                          env=env, **pin, **pin_fds)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+        if cap_pipe is not None:
+            os.close(cap_pipe[1])                        # the engine holds its own copy now
+            threading.Thread(target=capture_mod.read_engine_frames, args=(cap_pipe[0], lambda: capture_mod.ACTIVE),
+                             name="capture-engine-reader", daemon=True).start()
         contain(self.proc)                               # ends with the server, however it ends (Windows)
         proc = self.proc                                 # THIS start's process: a close() from another thread may set self.proc to None meanwhile (#4792)
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
@@ -3648,6 +3660,12 @@ def child_env(cfg: dict) -> dict:
             env.pop(str(k), None)
             continue
         env[str(k)] = str(v)
+    cap_cfg = capture_mod.settings(cfg, env)         # the capture record on (STRATA_CAPTURE=1 or "capture": true): the engine's D records
+    if cap_cfg is not None:                          # go to the same ring folder, under this build's fingerprint (src/core/capture_writer.cpp)
+        env["STRATA_CAPTURE"] = "1"
+        env["STRATA_CAPTURE_DIR"] = cap_cfg["dir"]
+        env["STRATA_CAPTURE_GIB"] = f"{cap_cfg['gib']:g}"
+        env["STRATA_CAPTURE_FP"] = prompt_cache_fingerprint(cfg)
     env.setdefault("STRATA_RESIDENCY_FILE", RESIDENCY_FILE)   # the engine's expert map for the Monitor (residency_view)
     env.setdefault("STRATA_TIMELINE_FILE", TIMELINE_FILE)     # the Monitor's decode timeline (timeline_view), off until switched on
     env.setdefault("STRATA_TIMELINE_CTL", TIMELINE_CTL)
@@ -8933,6 +8951,7 @@ def main() -> int:
     except (ValueError, OSError) as e:
         raise SystemExit(f"[strata] capture: {e}")
     if svc.capture is not None:
+        capture_mod.ACTIVE = svc.capture                # the engine's pipe readers hand the cold-expert records here
         capture_mod.print_started(svc.capture, cap_cfg["gib"], cap_cfg["max_age_d"])
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):

@@ -601,8 +601,12 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                                  MaskEvs* __restrict__ mev, int row_base, const uint32_t* __restrict__ fctrl,
                                  float* __restrict__ margin_out = nullptr, const float* __restrict__ cap = nullptr,
                                  unsigned long long* __restrict__ cap_stats = nullptr, const SubfitRoute sub = SubfitRoute{},
-                                 const LoopPick lp = LoopPick{}) {
+                                 const LoopPick lp = LoopPick{}, int32_t* __restrict__ cand = nullptr) {
     const int lane = (int) threadIdx.x;
+    // STRATA_CAPTURE (cand != nullptr, [T*K] like ids): the stand-in this rule chose as its candidate for each pick that is KEPT (not taken).
+    // -1 everywhere else: resident picks, ranks the rule never reaches, a refused candidate (place past maxrank), a taken pick.
+    if (cand != nullptr && lane == 0)
+        for (int r = 0; r < K; ++r) cand[(size_t) t * K + r] = -1;
     // the floor lives in host-mapped memory, read at every launch, so a captured graph follows a change the host makes between
     // windows: the floor, the margin and the edge margin
     const int lo = lp.lo >= 0 ? lp.lo : ((const volatile RouteCfg*) cfg)->lo;   // --loop-adapter type 5, a later pass: the floor is overridden (0)
@@ -834,6 +838,9 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                 corr_add = mv.add;
             }
         }
+        // STRATA_CAPTURE: a kept pick's would-be stand-in (bi: the best resident expert the rule ranked, past the place cap and the margin
+        // checks above); written here, after every check that can keep the pick, so a taken pick's slot stays -1
+        if (cand != nullptr && !take && lane == 0) cand[(size_t) t * K + r] = bi;
         if (bi >= 0 && take && glab != nullptr && lane == 0) {
             atomicAdd(g_grp_stats, 1ull);
             if (glab[bi] != glab[e]) atomicAdd(g_grp_stats + 1, 1ull);
@@ -946,12 +953,13 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
                                  int32_t* __restrict__ lrn_rec, int layer, const float* __restrict__ pair_pe,
                                  MaskEvs* __restrict__ mev, int row_base, const uint32_t* __restrict__ fctrl,
                                  float* __restrict__ margin_out, const float* __restrict__ cap,
-                                 unsigned long long* __restrict__ cap_stats, const SubfitRoute sub, const LoopPick lp) {
+                                 unsigned long long* __restrict__ cap_stats, const SubfitRoute sub, const LoopPick lp,
+                                 int32_t* __restrict__ cand) {
     const int t = blockIdx.x;   // one warp (32 threads) per token
     if (t >= n_tok) return;
     route_resident_warp<K>(logits, ids, weights, res, t, cfg, stats, want, detail, rows, repl, ring, cheap, cheap_margin, cheap_rank0,
                         cheap_anytier, bstats, row_shift, pair_c, lrn_rec, layer, pair_pe, mev, row_base, fctrl, margin_out, cap, cap_stats, sub,
-                        lp);
+                        lp, cand);
 }
 // ---- the floor: one small struct in host-mapped memory, read by the kernel at every launch.  The host sets it once (route_cfg_init)
 // and could move it between windows (route_cfg_set_floor; nothing does today).  A higher floor replaces less.  SPEC 17's per-part
@@ -1214,7 +1222,7 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                            unsigned long long* stats, void* stream, float* want, int32_t* rows, float* repl,
                            const uint8_t* ring, const uint8_t* cheap, unsigned long long* bstats, float* row_shift,
                            const float* pair_c, int32_t* lrn_rec, int layer, const float* pair_pe, MaskEvs* mev, int row_base,
-                           float* margin_out, const SubfitRoute* sub, const LoopPick* lp) {
+                           float* margin_out, const SubfitRoute* sub, const LoopPick* lp, int32_t* cand) {
     if (!stream || n_tok < 1 || !res_layer || g_cfg_dev == nullptr) throw std::invalid_argument("native_route_resident: bad arguments");
     float cheap_margin;
     int cheap_rank0, cheap_anytier;
@@ -1225,7 +1233,7 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
             logits, ids, weights, res_layer, n_tok, g_cfg_dev, stats, want, n_tok <= 8 ? g_detail : nullptr, n_tok <= 8 ? rows : nullptr,
             n_tok <= 8 ? repl : nullptr, ring, cheap, cheap_margin, cheap_rank0, cheap_anytier, bstats, row_shift,
             pair_c, lrn_rec, layer, pair_pe, mev, row_base, g_frag_ctrl_dev, margin_out, g_cap_dev, g_cap_stats,
-            sub != nullptr ? *sub : SubfitRoute{}, lp != nullptr ? *lp : LoopPick{});
+            sub != nullptr ? *sub : SubfitRoute{}, lp != nullptr ? *lp : LoopPick{}, cand);
     });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -1672,6 +1680,7 @@ struct PostArgs {
     unsigned long long* cap_stats;
     SubfitRoute sub;            // SPEC-substitute-fit stage 2 (all null = off)
     LoopPick lp;                // --loop-adapter type 3 (off unless on)
+    int32_t* cand;              // STRATA_CAPTURE: the rule's per-pick stand-in candidate [T*K] (nullptr = off)
 };
 // SPEC-router-fuse step 2: the layer's own post-routing stages in ONE launch, one warp per token: the learner's label copy (the logits,
 // unchanged by the stages), the layer's mask (route_mask_warp), then route_resident_warp.  The same bodies in the same order as the
@@ -1690,7 +1699,7 @@ __global__ void route_post_k(PostArgs a) {
     if (a.res != nullptr)
         route_resident_warp<K>(a.logits, a.ids, a.weights, a.res, t, a.cfg, a.rstats, a.want, a.detail, a.rows, a.repl, a.rring, a.rcheap,
                             a.cheap_margin, a.cheap_rank0, a.cheap_anytier, a.bstats, a.row_shift, a.pair_c, a.lrn_rec, a.layer, a.pair_pe,
-                            a.mev, a.row_base, a.fctrl, a.margin_out, a.cap, a.cap_stats, a.sub, a.lp);
+                            a.mev, a.row_base, a.fctrl, a.margin_out, a.cap, a.cap_stats, a.sub, a.lp, a.cand);
 }
 // --loop-adapter (loop types 1-4): the pass-1 record of a core layer and the later passes' counts (loop_adapter.hpp).  One thread per
 // element; the rows are the window's rows row_base + t.  No host round trip: the counters are read where the stats are printed.
@@ -2183,6 +2192,7 @@ void native_route_post(const RoutePostArgs& r, void* stream) {
     a.margin_out = r.margin_out; a.cap = g_cap_dev; a.cap_stats = g_cap_stats;
     a.sub = r.sub != nullptr ? *r.sub : SubfitRoute{};
     a.lp = r.lp != nullptr ? *r.lp : LoopPick{};
+    a.cand = r.cand;
     with_route_k([&](auto kc) {
         constexpr int K = decltype(kc)::value;
         route_post_k<K><<<(unsigned) r.n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(a);

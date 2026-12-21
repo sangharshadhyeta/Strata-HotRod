@@ -504,6 +504,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_gdn.cu
                           src/kernels/cuda/native_gr_postops.cu
                           src/kernels/cuda/native_router.cu
+                          src/kernels/cuda/capture_router.cu
                           src/kernels/cuda/route_prior.cu
                           src/kernels/cuda/native_gdn_preprocess.cu
                           src/kernels/cuda/native_qsa.cu
@@ -642,6 +643,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_gdn.cu
       src/kernels/cuda/native_gr_postops.cu
       src/kernels/cuda/native_router.cu
+      src/kernels/cuda/capture_router.cu
       src/kernels/cuda/native_gdn_preprocess.cu
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
@@ -692,7 +694,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/subfit_samples.cpp src/core/subfit_learn.cpp src/core/subfit_shadow.cpp
-    src/core/risk_concentration.cpp
+    src/core/risk_concentration.cpp src/core/capture_writer.cpp src/core/capture_cold.cpp
     src/qdh/row.cpp src/qdh/row_decode.cpp src/qdh/donor_tier.cpp)   # QDH M4/M5: the donor expert loader moved here from strata_prefill (verify.cpp calls it)
   # DFlash2 drafter parity (not built by default: cmake --build <dir> --target dflash2_parity): the drafter's rounds against a case file and its pack
   add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)

@@ -10,21 +10,21 @@ A segment ends at its last whole record: a torn tail (a crash mid-write) is simp
 import os
 
 try:
-    from .capture_format import read_header, read_records
+    from .capture_format import is_segment_name, read_header, read_records
 except ImportError:          # run as a script or imported with serve/ on sys.path
-    from capture_format import read_header, read_records
-
-SEG_PREFIX, SEG_SUFFIX = "seg-", ".cap"
+    from capture_format import is_segment_name, read_header, read_records
 
 
 def segment_paths(directory: str) -> list[str]:
-    """The segment files of the ring, oldest first."""
+    """The closed segment files of the ring (the server's seg- and the engine's eng-), oldest first by mtime."""
     found = []
     for name in os.listdir(directory):
-        if name.startswith(SEG_PREFIX) and name.endswith(SEG_SUFFIX):
-            digits = name[len(SEG_PREFIX):-len(SEG_SUFFIX)]
-            if digits.isdigit():
-                found.append((int(digits), os.path.join(directory, name)))
+        if is_segment_name(name):
+            path = os.path.join(directory, name)
+            try:
+                found.append((os.stat(path).st_mtime, path))
+            except OSError:
+                continue
     return [p for _, p in sorted(found)]
 
 

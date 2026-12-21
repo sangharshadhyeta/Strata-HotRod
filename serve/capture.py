@@ -18,16 +18,18 @@ import hashlib
 import os
 import queue
 import shutil
+import struct
 import sys
 import threading
 import time
 import uuid
+import zlib
 
 try:
-    from .capture_format import encode_header, encode_record
+    from .capture_format import decode_body, encode_header, encode_record, is_segment_name, segment_seq
     from .prompt_cache import conversation_len
 except ImportError:          # imported as a top-level module (serve/ on sys.path, as server.py does)
-    from capture_format import encode_header, encode_record
+    from capture_format import decode_body, encode_header, encode_record, is_segment_name, segment_seq
     from prompt_cache import conversation_len
 
 DEFAULT_DIR = "/mnt/nvme/strata-data/capture"
@@ -36,7 +38,7 @@ DEFAULT_AGE_D = 14.0         # capture_max_age_d: a segment not written for long
 QUEUE_MAX = 256              # records waiting for the writer; a full queue drops the next one
 MIN_SEG = 64 << 10           # a segment is an eighth of the ring, between these bounds
 MAX_SEG = 64 << 20
-SEG_PREFIX, SEG_SUFFIX = "seg-", ".cap"
+SEG_PREFIX, SEG_SUFFIX = "seg-", ".cap"   # this writer's segments (the engine's are eng-<pid>-<seq>.cap)
 ENGINE_KINDS = ("C", "D", "E")
 CONVS_KEPT = 64              # regenerate tracking: conversations kept in memory, and answers kept per conversation
 ANSWERS_KEPT = 16
@@ -166,28 +168,26 @@ class Capture:
         except OSError:
             pass
         segs = self._segments()
-        self._seq = (segs[-1][0] + 1) if segs else 1
+        self._seq = (max(s[0] for s in segs) + 1) if segs else 1
         self._trim(reserve=0)                   # the age and size rules on what is already here
         if start:
             self.start()
 
     # ---- the ring on disk
     def _segments(self) -> list[tuple[int, str, int, float]]:
-        """(seq, path, bytes, mtime) of every segment file in the folder, oldest first."""
+        """(seq, path, bytes, mtime) of every closed segment file in the folder (this writer's and the engine's), oldest first by
+        mtime: the engine's files carry its own counter, so the name's order is not the time order."""
         out = []
         for name in os.listdir(self.dir):
-            if not (name.startswith(SEG_PREFIX) and name.endswith(SEG_SUFFIX)):
-                continue
-            digits = name[len(SEG_PREFIX):-len(SEG_SUFFIX)]
-            if not digits.isdigit():
+            if not is_segment_name(name):
                 continue
             path = os.path.join(self.dir, name)
             try:
                 st = os.stat(path)
             except OSError:
                 continue
-            out.append((int(digits), path, st.st_size, st.st_mtime))
-        return sorted(out)
+            out.append((segment_seq(name), path, st.st_size, st.st_mtime))
+        return sorted(out, key=lambda s: (s[3], s[1]))
 
     def _cap(self) -> int:
         """The ring's size limit now: capture_gib, and never more than an sixteenth of the drive's free space."""
@@ -373,3 +373,46 @@ class Capture:
 def print_started(c: Capture, gib, age):
     print(f"[strata] capture on: {c.dir} (at most {gib:g} GiB, segments unwritten for {age:g} days go); "
           "the records stay on this PC", file=sys.stdout, flush=True)
+
+
+# ---- the engine's records (SPEC section E, cold-expert samples): the engine writes encoded frames to a pipe; this reads them
+ACTIVE = None                 # the running Capture, set by the server at start (the reader hands records to it)
+ENGINE_FRAME_MAX = 1 << 20    # a body larger than this is not one of ours (a torn or foreign stream): the reader stops
+
+
+def engine_pipe():
+    """A pipe for one engine process, as (read_fd, write_fd); the engine gets the write end as STRATA_CAPTURE_FD.  None when
+    STRATA_CAPTURE is not 1 (the engine's own switch: with it unset the engine writes nothing and this makes no pipe)."""
+    if os.environ.get("STRATA_CAPTURE") != "1":
+        return None
+    return os.pipe()
+
+
+def read_engine_frames(fd: int, get_capture=None) -> int:
+    """Reads the engine's frames from `fd` until EOF or a bad frame: each is "u32 body length | u32 crc32 | body" in
+    capture_format's record layout.  Each whole record goes to `get_capture()`'s add_engine_record (dropped and not counted
+    when that is None).  Returns the number of records handed on.  Closes `fd`."""
+    taken = 0
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            head = f.read(8)
+            if len(head) < 8:
+                return taken
+            n, crc = struct.unpack("<II", head)
+            if n == 0 or n > ENGINE_FRAME_MAX:
+                return taken
+            body = f.read(n)
+            if len(body) != n or zlib.crc32(body) != crc:
+                return taken
+            try:
+                kind, meta, arrays = decode_body(body)
+            except (ValueError, KeyError, IndexError, struct.error):
+                return taken
+            cap = get_capture() if get_capture is not None else None
+            if cap is None or kind not in ENGINE_KINDS:
+                continue
+            # decode_body gives i4 arrays as array('i') and f2 arrays as bytes; the hook takes (dtype, data)
+            typed = {name: (("i4" if data.typecode == "i" else "f4") if isinstance(data, array.array) else "f2", data)
+                     for name, data in arrays.items()}
+            cap.add_engine_record(kind, meta, typed)
+            taken += 1

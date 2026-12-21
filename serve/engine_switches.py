@@ -249,6 +249,17 @@ ROWS = [
     ("STRATA_PROFILE_SEED", "Usage profile start weight", "number", 0.0, "How much the saved profile counts at the start.",
      num()),
     ("--expert-profile-save-every", "Profile save (minutes)", "number", 10.0, "How often the usage profile is saved.", num()),
+    ("STRATA_CAPTURE", "Capture record", "toggle", False,
+     "Writes the record the living model's learners train on, into the capture folder: router samples (the top-32 experts and "
+     "their logits every Nth decode token) and cold-expert samples (the input and output of experts read from the SSD, one in N). "
+     "Off (default). On: the record is written.", env_on_off()),
+    ("STRATA_CAPTURE_ROUTER_EVERY", "Capture: router sample spacing (tokens)", "number", 64.0,
+     "With the capture record on: a router sample every this many decode tokens. 64 by default.", num(1, True)),
+    ("STRATA_CAPTURE_COLD_EVERY", "Capture: cold-expert sample spacing", "number", 64.0,
+     "With the capture record on: one of every this many experts read from the SSD is sampled. 64 by default.", num(1, True)),
+    ("STRATA_CAPTURE_GIB", "Capture: size limit (GiB)", "number", 4.0,
+     "The most the capture record may take on disk, in GiB, and never more than a sixteenth of the drive's free space. 4 by "
+     "default. The server sets this from the config's capture_gib when capture is on.", num()),
     # quality
     ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", False,
      "Compute an uncertain word again exactly; slower.", env_on_off()),

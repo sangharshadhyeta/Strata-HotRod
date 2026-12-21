@@ -17,7 +17,7 @@ from unittest import mock
 
 from serve import capture as cap
 from serve import capture_read
-from serve.capture_format import encode_header, encode_record
+from serve.capture_format import encode_header, encode_record, is_segment_name
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -101,6 +101,55 @@ class RoundTrip(TempFolder):
         with self.assertRaises(ValueError):
             c.add_engine_record("A", {}, {})
         c.close()
+
+
+# A D record packed by the engine's C++ packer (include/strata/capture/record_pack.hpp), from tools/capture/capture_pack_test.cpp:
+# req "e1-2", t 1000.5, ord 64, layer 3, ids 511 - 3i, logits 0.5i - 3 (i = 0..31).  Pinned here so the reader is checked against the
+# engine's bytes, not against this file's own encoder.
+GOLDEN_D_HEX = (
+    "61010000507365b7045c0000007b22726571223a2265312d32222c2274223a313030302e3530302c226f7264223a36342c226c61796572223a332c22617272"
+    "617973223a5b5b22696473222c226934222c33325d2c5b226c6f67697473222c226634222c33325d5d7dff010000fc010000f9010000f6010000f3010000f0"
+    "010000ed010000ea010000e7010000e4010000e1010000de010000db010000d8010000d5010000d2010000cf010000cc010000c9010000c6010000c3010000"
+    "c0010000bd010000ba010000b7010000b4010000b1010000ae010000ab010000a8010000a5010000a2010000000040c0000020c0000000c00000c0bf000080"
+    "bf000000bf000000000000003f0000803f0000c03f0000004000002040000040400000604000008040000090400000a0400000b0400000c0400000d0400000e0"
+    "400000f04000000041000008410000104100001841000020410000284100003041000038410000404100004841")
+
+
+class EngineRouterRecords(TempFolder):
+    """The engine's D records (SPEC-capture section D) as the reader sees them, and the engine's files in the shared ring."""
+
+    def test_golden_d_record_from_the_engine_packer_reads_back(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, "eng-00000001-00000001.cap")
+        with open(path, "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(bytes.fromhex(GOLDEN_D_HEX))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        meta = recs[0]["meta"]
+        self.assertEqual((meta["req"], meta["t"], meta["ord"], meta["layer"]), ("e1-2", 1000.5, 64, 3))
+        self.assertEqual(recs[0]["arrays"]["ids"].tolist(), [511 - 3 * i for i in range(32)])
+        self.assertEqual(recs[0]["arrays"]["logits"].tolist(), [0.5 * i - 3.0 for i in range(32)])
+
+    def test_the_engine_packed_arrays_re_encode_to_the_same_bytes(self):
+        body = bytes.fromhex(GOLDEN_D_HEX)[8:]
+        self.assertEqual(body[0], 4)                                # kind D
+        jlen = int.from_bytes(body[1:5], "little")
+        meta = json.loads(body[5:5 + jlen])
+        raw = body[5 + jlen:]                                       # 32 ids then 32 logits, raw
+        self.assertEqual(len(raw), 256)
+        rebuilt = encode_record("D", {k: v for k, v in meta.items() if k != "arrays"},
+                                {"ids": ("i4", array.array("i", raw[:128])), "logits": ("f4", array.array("f", raw[128:]))})
+        rbody = rebuilt[8:]
+        rj = int.from_bytes(rbody[1:5], "little")
+        self.assertEqual(rbody[5 + rj:], raw)                       # the arrays, byte for byte
+        self.assertEqual(json.loads(rbody[5:5 + rj])["arrays"], [["ids", "i4", 32], ["logits", "f4", 32]])
+
+    def test_engine_names_are_ring_members_and_other_names_are_not(self):
+        for good in ("seg-00000001.cap", "eng-00000001-00000002.cap", "eng-12345678-00000003.cap"):
+            self.assertTrue(is_segment_name(good), good)
+        for bad in ("eng-1-2.part", "eng-x-2.cap", "eng-1.cap", "seg-x.cap", "other-1.cap", "seg-1.part", "eng-1-2-3.cap"):
+            self.assertFalse(is_segment_name(bad), bad)
 
 
 class Ring(TempFolder):
@@ -248,6 +297,65 @@ class Server(TempFolder):
         self.assertGreater(recs[0]["meta"]["n_answer"], 0)
         self.assertEqual(len(recs[0]["arrays"]["prompt"]), recs[0]["meta"]["n_prompt"])
         self.assertEqual(len(recs[0]["arrays"]["answer"]), recs[0]["meta"]["n_answer"])
+
+
+# The engine's cold-expert frames (SPEC section E).  The golden frame is the output of src/core/capture_cold_test.cpp (the C++
+# packer, built with g++ alone): the same record, byte for byte, as encode_record writes it.
+COLD_GOLDEN = ("92000000a2f58191057d0000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227374616e64696e223a"
+               "2d312c227374616e64696e5f72756c65223a226f6666222c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b22"
+               "78222c226632222c345d2c5b2279222c226632222c345d5d7d003c00c000380000ff7b00680000003c")
+
+
+class ColdFrames(unittest.TestCase):
+    META = {"layer": 3, "expert": 17, "token": 0, "standin": -1, "standin_rule": "off", "n_embd": 4, "n_out": 4}
+    X = bytes([0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x00])   # fp16 1.0, -2.0, 0.5, 0.0 (little-endian)
+    Y = bytes([0xFF, 0x7B, 0x00, 0x68, 0x00, 0x00, 0x00, 0x3C])   # fp16 65504, 2048, 0.0, 1.0
+
+    def test_packer_matches_the_cpp_golden_bytes(self):
+        frame = encode_record("E", self.META, {"x": ("f2", self.X), "y": ("f2", self.Y)})
+        self.assertEqual(frame.hex(), COLD_GOLDEN)
+
+    def test_reader_hands_each_frame_to_the_hook(self):
+        got = []
+
+        class Sink:
+            def add_engine_record(self, kind, meta, arrays):
+                got.append((kind, meta, arrays))
+                return True
+
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes.fromhex(COLD_GOLDEN) * 2)
+        n = cap.read_engine_frames(r, lambda: Sink())
+        self.assertEqual(n, 2)
+        kind, meta, arrays = got[0]
+        self.assertEqual(kind, "E")
+        self.assertEqual(meta["layer"], 3)
+        self.assertEqual(meta["expert"], 17)
+        self.assertEqual(meta["standin"], -1)
+        self.assertEqual(meta["standin_rule"], "off")       # the golden frame: stand-in rule off (no stand-in)
+        self.assertEqual(arrays["x"], ("f2", self.X))      # the hook takes (dtype, data)
+        self.assertEqual(arrays["y"], ("f2", self.Y))
+
+    def test_reader_stops_at_a_bad_crc_and_with_no_capture_takes_nothing(self):
+        bad = bytearray(bytes.fromhex(COLD_GOLDEN))
+        bad[-1] ^= 0x01
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes(bad))
+        self.assertEqual(cap.read_engine_frames(r, lambda: None), 0)
+        r, w = os.pipe()
+        with os.fdopen(w, "wb") as f:
+            f.write(bytes.fromhex(COLD_GOLDEN))
+        self.assertEqual(cap.read_engine_frames(r, lambda: None), 0)
+
+    def test_engine_pipe_only_with_STRATA_CAPTURE_1(self):
+        with mock.patch.dict(os.environ, {"STRATA_CAPTURE": "0"}):
+            self.assertIsNone(cap.engine_pipe())
+        with mock.patch.dict(os.environ, {"STRATA_CAPTURE": "1"}):
+            r, w = cap.engine_pipe()
+            os.close(r)
+            os.close(w)
 
 
 if __name__ == "__main__":
