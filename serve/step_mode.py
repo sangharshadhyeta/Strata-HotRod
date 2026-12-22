@@ -261,7 +261,7 @@ class StepMode:
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now
         self._removed = self._load_removed()   # the stretches cut out of replies because they were loops: (field, text), newest last
         self._open_lock = threading.Lock()
-        self.seq = 0
+        self.seq = self._last_record()      # a restart continues the numbering: it never writes over an earlier record
         self.loop_token = secrets.token_urlsafe(24)   # marks the host's loopback request of a step (not a client's)
         self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
         self.launch = DS.DonorLaunch(cfg.launch_cfg) if cfg.launch_cfg is not None else None
@@ -356,6 +356,15 @@ class StepMode:
     # ---- loops are taken out of the history ---------------------------------------------------------------------------------
     def _removed_path(self):
         return os.path.join(self.cfg.record_dir, "removed.json") if self.cfg.record_dir else None
+
+    def _last_record(self) -> int:
+        """The highest step_NNN.json already in record_dir (0 without one)."""
+        try:
+            names = os.listdir(self.cfg.record_dir) if self.cfg.record_dir else []
+        except OSError:
+            return 0
+        nums = [n[5:-5] for n in names if n.startswith("step_") and n.endswith(".json")]
+        return max((int(n) for n in nums if n.isdigit()), default=0)
 
     def _load_removed(self) -> list:
         p = self._removed_path()

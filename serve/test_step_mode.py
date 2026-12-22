@@ -251,6 +251,18 @@ class StepModeEvict(unittest.TestCase):
         with open(os.path.join(self.tmp, "rec", "step_001.json"), encoding="utf-8") as f:
             return json.load(f)
 
+    def test_a_restart_continues_the_record_numbering(self):
+        os.makedirs(os.path.join(self.tmp, "rec"))
+        for name in ("step_003.json", "step_041.json", "removed.json"):
+            with open(os.path.join(self.tmp, "rec", name), "w", encoding="utf-8") as f:
+                f.write("[]")
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        sse_texts(self.run_step(sm, self.request()))
+        with open(os.path.join(self.tmp, "rec", "step_042.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["seq"], 42)
+        with open(os.path.join(self.tmp, "rec", "step_003.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "[]")
+
     def test_evict_order_and_donor_gets_only_the_last_turn(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
