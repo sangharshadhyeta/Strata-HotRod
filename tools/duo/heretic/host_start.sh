@@ -28,6 +28,6 @@ export CFG_EXTRA
 
 
 
-export Q4_NOFLAG=1 Q4_SERVE=$WT Q4_GGUF=/mnt/nvme/strata-data/models/qwen4-35b-a3b-heretic-v3-gsq-rco/Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf Q4_PACK=/home/Projects/serving/qwen4-heretic-pack/pack Q4_NAME=qwen4-35b-a3b-heretic-v3-q4kxl RT_PROFILE_DIR=/home/Projects/serving/qwen4-heretic-pack/learned Q4_VARIANT=$T/q4_variant_heretic.json
+export Q4_NOFLAG=1 Q4_SERVE=$WT Q4_GGUF=/mnt/nvme/strata-data/models/qwen4-35b-a3b-heretic-v3-gsq-rco/Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf Q4_PACK=/home/Projects/serving/qwen4-heretic-pack/pack Q4_NAME=qwen4-35b-a3b-heretic-v3-q4kxl RT_PROFILE_DIR=/home/Projects/serving/qwen4-heretic-pack/learned Q4_VARIANT=$T/q4_variant_heretic.json Q4TREE=/home/Projects/hotrod/experiments/tierret
 timeout 900 bash $T/start_8095_q4model.sh > $SS/host_start_evict.out 2>&1
 cat $SS/host_start_evict.out

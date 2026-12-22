@@ -58,7 +58,8 @@
   "STRATA_SWAP2_MAX": "2",
   "STRATA_SWAP2_GAP": "1",
   "STRATA_KV_GROW_INIT": "4096",
-  "STRATA_LA_LEARN": "1"
+  "STRATA_LA_LEARN": "1",
+  "STRATA_RAM_RESTORE_PROMPT": "1"
  },
  "vision": {
   "exe": "/home/Projects/serving/vision-q4-build/strata-vision",

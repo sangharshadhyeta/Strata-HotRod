@@ -9,3 +9,6 @@ Reference copies of the files that run on this PC; the paths are this PC's.
 
 The pack is built with `tools/iq_pack.py --compat-bf16`; file 2 of 2 beside the GGUF is a link to the RCO n-gram table.
 Learned files and the prompt cache have their own folders, apart from the RCO model's.
+
+The engine build is branch `fix/tier-return` (`Q4TREE` in `host_start.sh`), with `STRATA_RAM_RESTORE_PROMPT=1`: experts a
+long read took out of RAM are read back before decode. One run at 121K tokens: decode 53 -> 64 tok/s, reading the same.
