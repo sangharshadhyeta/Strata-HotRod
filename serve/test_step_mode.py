@@ -529,6 +529,17 @@ class StepModeEvict(unittest.TestCase):
         self.assertEqual(SM.previous_step(req, 0), "")
         self.assertEqual(SM.previous_step({"messages": [{"role": "user", "content": "hi"}]}, 100), "")
 
+    def test_a_request_too_big_for_the_donor_stays_with_the_host(self):
+        host, launch = FakeHost(self.log), FakeLaunch(self.log)
+        sm = self.make(host, launch)
+        sm.host_context_fn = lambda: 4000
+        req = {"messages": [{"role": "user", "content": "w " * 100}]}
+        host.prompt_ids = lambda r: r["messages"][0]["content"].split()
+        self.assertTrue(sm._donor_fits(req, "a b c"))
+        self.assertFalse(sm._donor_fits({"messages": [{"role": "user", "content": "w " * 5000}]}, "a b c"))
+        sm.host_context_fn = None
+        self.assertTrue(sm._donor_fits({"messages": [{"role": "user", "content": "w " * 5000}]}, ""))   # context unknown
+
     def test_the_default_limit_is_five(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         self.assertEqual(self.make(host, launch).cfg.max_handoffs, 5)

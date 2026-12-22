@@ -481,6 +481,32 @@ class StepMode:
                 yield round(time.perf_counter() - t0, 4), ch.get("finish_reason"), field or "content", text or ""
 
     # ---- the donor ----------------------------------------------------------------------------------------------------------
+    def _donor_message(self, req: dict) -> str:
+        """The user turn the donor reads: the user's last message, after the step before this reply when there is one."""
+        last = last_user_text(req)
+        before = previous_step(req, self.cfg.prev_step_chars)
+        if before:                                        # the user's message alone is often "continue": give the step it follows
+            last = f"For context, the step just before this reply (already done):\n\n{before}\n\nThe user's message:\n{last}"
+        return last
+
+    def _donor_fits(self, req: dict, prefix: str) -> bool:
+        """Can the donor take this hand-off: its message, the text so far and its step cap within its context?  Counted with the
+        host's tokenizer (the donor's own is not loaded).  A request that cannot fit (a harness's compaction carries the whole
+        history in one message) stays with the host: handing it over would only fail.  True when it cannot be counted."""
+        count = getattr(self.host, "prompt_ids", None)
+        context = self._saved_settings().get("max_context") or self._host_context()
+        if count is None or not context:
+            return True
+        try:
+            n = sum(len(count({"messages": [{"role": "user", "content": t}]})) for t in (self._donor_message(req), prefix) if t)
+        except Exception as e:                            # a count that fails must not switch the hand-off off
+            _log(f"the donor's input could not be counted ({type(e).__name__}: {e}): handing over as usual")
+            return True
+        if n + self.cfg.cap < int(context):
+            return True
+        _log(f"no hand-off: the donor would read about {n} tokens and its context is {context}; the host goes on")
+        return False
+
     def _donor_stream(self, req: dict, prefix: str, rec: dict, inside_think: bool = True, cap: int | None = None):
         """The donor's answer to the last user turn from the prefix: returns (events [(t, field, text)], finish, t_first)."""
         events = []
@@ -494,10 +520,7 @@ class StepMode:
 
     def _donor_events(self, req: dict, prefix: str, rec: dict, inside_think: bool = True, cap: int | None = None):
         """The same as a generator: yields (t, field, text) as the donor writes each piece; returns (finish, t_first)."""
-        last = last_user_text(req)
-        before = previous_step(req, self.cfg.prev_step_chars)
-        if before:                                        # the user's message alone is often "continue": give the step it follows
-            last = f"For context, the step just before this reply (already done):\n\n{before}\n\nThe user's message:\n{last}"
+        last = self._donor_message(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True,
                 "stop": [CALL_START]}      # the donor has no tool list: its part ends where it would start a call; the host makes the real one
@@ -628,6 +651,7 @@ class StepMode:
         p1["first_event_s"] = None
         gen = self._host_stream(self._host_body(req, None))
         tool_called = False
+        armed = True                                        # False once a hand-off was found too big for the donor
         for t, fin, field, text in gen:
             finish = fin or finish
             if not text:
@@ -640,9 +664,11 @@ class StepMode:
                 p1["first_event_s"] = t
             parts.append((field, text))
             yield _sse(_delta(req, field, text))
-            if not tool_called and trig.add(t, text):
-                fired = trig.fired
-                break
+            if armed and not tool_called and trig.add(t, text):
+                if self._donor_fits(req, "".join(x[1] for x in parts)):
+                    fired = trig.fired
+                    break
+                armed = False
         gen.close()
         if tool_called:
             rec["outcome"] = "tool_call"
@@ -650,7 +676,7 @@ class StepMode:
             yield _sse(_finish_chunk(req, finish if finish and finish != "stop" else "tool_calls"))
             yield b"data: [DONE]\n\n"
             return
-        if fired is None and trig.final():
+        if armed and fired is None and trig.final() and self._donor_fits(req, "".join(x[1] for x in parts)):
             fired = trig.fired
         qwen_text = "".join(x[1] for x in parts)
         p1.update({"tokens": len(parts), "chars": len(qwen_text), "finish": finish, "total_s": round(time.perf_counter() - t_start, 3)})
@@ -803,6 +829,7 @@ class StepMode:
             gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
             answer_started = False
             loop_ended = second_loop = False
+            armed2 = True
             for tt, fin, f2, text in gen2:
                 fin2 = fin or fin2
                 if not text:
@@ -818,7 +845,10 @@ class StepMode:
                 if f2 not in THINK:
                     answer_started = True
                 yield _sse(_delta(req, f2, text))
-                if not tool_called2 and trig2.add(tt, text):
+                if armed2 and not tool_called2 and trig2.add(tt, text):
+                    if not self._donor_fits(req, prefix2 + "".join(tail)):
+                        armed2 = False
+                        continue
                     if cfg.end_on_second_loop or cfg.compact_on_second_loop:
                         loop_ended = second_loop = True
                     elif round_i + 1 < cfg.max_handoffs:

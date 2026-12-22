@@ -21,7 +21,7 @@ you ask  ->  Qwen streams the answer  ->  the trigger watches the stream
                                               |  two of three signals agree on two chunks in a row
                                               v
              Qwen is stopped and unloaded  ->  DeepSeek starts (its own config, store sized from free RAM)
-             DeepSeek gets your last question, the tool call and result before it, and Qwen's text, and writes up to the step cap
+             DeepSeek gets your last question, the tool call and result before it, and Qwen's text (no hand-off when that cannot fit DeepSeek's context), and writes up to the step cap
              DeepSeek is stopped by its exact PIDs  ->  Qwen reloads and continues from its text + DeepSeek's
 ```
 
