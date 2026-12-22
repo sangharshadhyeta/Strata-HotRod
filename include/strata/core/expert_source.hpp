@@ -1017,6 +1017,8 @@ public:
     /// Stops and joins the restore (or the conv_fill thread, which shares it).  The serve loop calls it before a request
     /// reads the tier, the guard or the drive.
     void restore_stop() { conv_fill_stop(); }
+    /// Waits for the restore to read everything its budget allows (STRATA_RAM_RESTORE_PROMPT: before decode).
+    void restore_wait();
     /// The bytes of the parked places (given-back RAM the tier does not take until unpark_ram).
     uint64_t parked_ram_bytes() const;
     /// The bytes of the free (unparked) places: room the tier refills by itself.

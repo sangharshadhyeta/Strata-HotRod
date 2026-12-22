@@ -5626,6 +5626,10 @@ void FileExpertSource::restore_ram_tier(uint64_t bytes, const std::vector<float>
     conv_th_ = std::thread([this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
 }
 
+void FileExpertSource::restore_wait() {
+    if (conv_th_.joinable()) conv_th_.join();
+}
+
 void FileExpertSource::restore_run(uint64_t bytes, uint64_t unparked, std::vector<float> usage, std::vector<char> busy) {
     // 2. the given-back experts the tier does not hold and no GPU holds, the most used first (the hot ones come back first)
     std::vector<std::pair<float, size_t>> cand;

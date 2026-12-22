@@ -519,6 +519,15 @@ using Clock = std::chrono::steady_clock;
 // File: "PTR1", int32 layers, int32 experts; then records.  Window: int32 1, int64 position, int32 kept,
 // uint16[kept][layers][10] (expert | 0x4000 in VRAM | 0x8000 in the RAM tier; 0x3FFF: none).  Every 64th window, before
 // it: int32 2, int64 position, uint8[layers * experts] (1: in VRAM).
+// STRATA_RAM_RESTORE_PROMPT=1: the part of the K/V's host copy not pinned yet.  Whatever puts experts back into the RAM tier leaves it
+// free, or a reply that outgrows the pinned part fails ("the K/V host copy cannot grow"): the tier cannot give places back mid-window.
+static uint64_t kv_host_owed() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_RAM_RESTORE_PROMPT"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!on || !strata::core::qsa_kv_host_grow()) return 0;
+    const uint64_t all = strata::core::qsa_kv_host_reserved_bytes(), pinned = strata::core::qsa_kv_host_bytes();
+    return all > pinned ? all - pinned : 0;
+}
+
 static void pick_trace_window(int64_t position, int kept, const std::vector<int32_t>& host_res,
                               const strata::core::FileExpertSource* ram, int64_t n_layers, int64_t n_expert) {
     static FILE* f = [] {
@@ -15457,21 +15466,21 @@ int main(int argc, char** argv) {
                                  got / 1073741824.0, whole / 1073741824.0,
                                  after ? after->available / 1073741824.0 : 0.0,
                                  after ? strata::core::memory_source_name(after->source) : "?");
-                } else if (mem && mem->available > floor + ram_margin + band && src.parked_ram_bytes() > 0) {
+                } else if (mem && mem->available > floor + ram_margin + band + kv_host_owed() && src.parked_ram_bytes() > 0) {
                     // RAM is back (a long prompt's state freed, another program ended): the parked places return to the
                     // tier, leaving the floor plus the margin plus the band free (the give-back above starts only below
                     // floor + margin, so the tier does not oscillate); promotions and evictions refill them from there
-                    const uint64_t got = src.unpark_ram(mem->available - (floor + ram_margin + band));
+                    const uint64_t got = src.unpark_ram(mem->available - (floor + ram_margin + band + kv_host_owed()));
                     ram_unparked = got;
                     if (src.parked_ram_bytes() == 0) ram_last_given = 0;   // nothing parked: the band is measured again
                     std::fprintf(stderr, "strata serve: RAM above the memory floor (%.2f GiB available): %.2f GiB of "
                                          "parked RAM tier places back to the tier (%.2f GiB still parked)\n",
                                  mem->available / 1073741824.0, got / 1073741824.0,
                                  src.parked_ram_bytes() / 1073741824.0);
-                } else if (mem && g_ram_read_borrowed.load() > 0 && src.parked_ram_bytes() > 0 && mem->available > floor + ram_margin) {
+                } else if (mem && g_ram_read_borrowed.load() > 0 && src.parked_ram_bytes() > 0 && mem->available > floor + ram_margin + kv_host_owed()) {
                     // 21 Nov, the safe part of the take-back: what the prompt path took from the tier for a read's working state is temporary, so it goes back first - but only as far as available RAM
                     // stays above floor + margin (no band): the margin is kept, so the next request's give-back above does not take it again and the floor is never approached
-                    const uint64_t room = mem->available - (floor + ram_margin);
+                    const uint64_t room = mem->available - (floor + ram_margin + kv_host_owed());
                     const uint64_t want = std::min<uint64_t>({g_ram_read_borrowed.load(), room, src.parked_ram_bytes()});
                     const uint64_t got = want > 0 ? src.unpark_ram(want) : 0;
                     ram_unparked = got;
@@ -18283,6 +18292,30 @@ int main(int argc, char** argv) {
             // reach the card.  A conversation that stayed loaded is not preloaded: its previous answer's swaps already fit the card.
             // Rounds: STRATA_CONV_PRELOAD_ROUNDS (default 4); each is the adapt() of the decode
             // loop (blocking, no window in flight here: refill() has returned the lent slots), its copies waited for by apply_pending.
+            // STRATA_RAM_RESTORE_PROMPT=1 (off by default): the experts a long read took out of the RAM tier are read back HERE,
+            // before decode, and waited for.  The read's own state is freed by now; without this the whole reply decodes with those
+            // experts on the drive, and the between-request restore is stopped by whatever follows the reply.  Same budget as
+            // that restore: available RAM above the floor plus the margin plus the band.
+            static const bool restore_prompt_env = [] { const char* v = std::getenv("STRATA_RAM_RESTORE_PROMPT"); return v != nullptr && std::atoi(v) != 0; }();
+            if (restore_prompt_env && !cancelled && src.given_back_bytes() > 0) {
+                const uint64_t floor_p = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                const uint64_t band_p = (ram_measured >= 2 || ram_margin > 0) ? ram_margin : ram_last_given;
+                const uint64_t keep_p = floor_p + ram_margin + band_p + kv_host_owed();
+                auto mem_p = strata::core::sample_host_memory();
+                const uint64_t before = src.given_back_bytes();
+                const auto t0 = std::chrono::steady_clock::now();
+                if (mem_p && mem_p->available > keep_p) {
+                    std::vector<char> busy_p(host_res.size(), 0);
+                    for (size_t k = 0; k < busy_p.size(); ++k) busy_p[k] = host_res[k] >= 0 ? 1 : 0;
+                    src.restore_ram_tier(std::min<uint64_t>(mem_p->available - keep_p, before), drive.d.usage, busy_p);
+                    src.restore_wait();
+                }
+                std::fprintf(stderr, "strata serve: before decode: %.2f GiB of experts were out of the RAM tier, %.2f GiB still out after %.1f s "
+                                     "(%.2f GiB available, %.2f GiB kept free)\n",
+                             before / 1073741824.0, src.given_back_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                             mem_p ? mem_p->available / 1073741824.0 : 0.0, keep_p / 1073741824.0);
+            }
             static const bool conv_preload_env = [] { const char* v = std::getenv("STRATA_CONV_PRELOAD"); return v == nullptr || v[0] == '\0' || std::atoi(v) != 0; }();
             if (conv_preload_env && conv_restored_req && resume > 0 && !cancelled) {
                 // (21 Oct) not skipped when the prompt tail ran: after a restore the request reads the turn's last ~150 tokens on the
@@ -20134,7 +20167,7 @@ int main(int argc, char** argv) {
             if (ram_restore_on && src.given_back_bytes() > 0) {
                 const uint64_t floor_r = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 const uint64_t band_r = (ram_measured >= 2 || ram_margin > 0) ? ram_margin : ram_last_given;
-                const uint64_t keep_r = floor_r + ram_margin + band_r;
+                const uint64_t keep_r = floor_r + ram_margin + band_r + kv_host_owed();
                 auto mem_r = strata::core::sample_host_memory();
                 if (mem_r && mem_r->available > keep_r) {
                     std::vector<char> busy_r(host_res.size(), 0);
