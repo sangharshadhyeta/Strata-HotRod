@@ -292,9 +292,9 @@ Status: `tools/expert_train/match.py` (selftest only). The experiment has no num
 - Not an engine-exact check: the GEN 1 pick of the recording is not saved (record step discards it), and no vocabulary-level
   engine output for these rows exists on disk. An exact agreement number needs one engine run with STRATA_LOGPOS (not done).
 
-## 5. Known failure (17 Dec 2026, found when merging into living-model)
+## 5. The finite-difference failure (found 17 Dec, explained 24 Dec 2026)
 
-`tools/expert_train/test_newexp.py::test_finite_difference_gradients` FAILS: worst relative error between the analytic and the finite-difference
-gradient is 1.2e-3 (the test requires 1e-4). The same failure occurs on branch expert-train alone, so it is not a merge effect. The test had
-been written but never run before this. Until it is understood (a real gradient fault, or finite-difference noise on a few small
-coordinates), `newexp.py` training results are not to be trusted. The matching test (`match.py`, section 4) does not use `newexp.py`'s trainer.
+`test_finite_difference_gradients` failed with a worst relative error of 1.2e-3 against a limit of 1e-4. It was rounding noise in the
+test, not a gradient fault: one coordinate has a gradient of 1.6e-5 against a loss of about 24, so a step of 1e-6 cannot resolve it.
+Its error falls from 1.2e-3 (step 1e-6) to 5e-5 (1e-5) and 1.2e-5 (1e-4). The test now uses 1e-4. This was checked with the Heretic
+Qwen4 35B file (the Unsloth file the defaults name is no longer on disk); override the inputs with NEWEXP_GGUF, NEWEXP_HEAD, NEWEXP_TEXTS.

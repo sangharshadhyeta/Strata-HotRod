@@ -214,6 +214,7 @@ def train_fold(a) -> dict:
         picks = []
     else:
         model = HostOnly()
+        picks = []
     params = [p for p in model.parameters()]
     gate_params = [p for n, p in model.named_parameters() if n in ("U", "c")]
     other = [p for n, p in model.named_parameters() if n not in ("U", "c")]

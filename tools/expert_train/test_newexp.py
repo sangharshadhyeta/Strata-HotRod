@@ -15,9 +15,9 @@ import newexp as nx  # noqa: E402
 
 torch.set_num_threads(2)
 
-GGUF = "/home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-HEAD = "/mnt/nvme/strata-data/qdh/expert-train/head_f16.bin"
-TEXTS = "/mnt/nvme/strata-data/qdh/expert-train/texts"
+GGUF = os.environ.get("NEWEXP_GGUF") or "/home/Projects/models/qwen4-35b-a3b-unsloth-v31/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"   # any Qwen4-35B-A3B GGUF serves the checks: same shapes
+HEAD = os.environ.get("NEWEXP_HEAD") or "/mnt/nvme/strata-data/qdh/expert-train/head_f16.bin"   # newexp.py cachehead builds it
+TEXTS = os.environ.get("NEWEXP_TEXTS") or "/home/Projects/serving/keep/qdh/expert-train/texts"
 
 
 def test_zero_gate_is_exact_host():
@@ -47,7 +47,7 @@ def test_finite_difference_gradients():
     names = [n for n, _ in m.named_parameters()]
     params = list(m.parameters())
     probes = [("U", (0, 5)), ("c", (1,)), ("Wd", (0, 3, 7)), ("Wg", (1, 2, 9)), ("Wu", (0, 11, 4)), ("U", (1, 100))]
-    h = 1e-6
+    h = 1e-4   # 1e-6 is rounding noise on small gradients (the loss is about 24: 1.2e-3 relative on a 1.6e-5 one); 1e-4 agrees to 1.2e-5
     worst = 0.0
     for name, idx in probes:
         p = params[names.index(name)]
