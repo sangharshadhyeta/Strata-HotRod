@@ -33,6 +33,10 @@ import urllib.request
 from serve import donor_start as DS
 from serve import step_trigger as ST
 from serve.frontend import CALL_END, CALL_START
+
+# DeepSeek writes a call in its own DSML markup, with one bar or two around the token. Left in, it reaches the client as plain text,
+# the host continues in the same form, and the turn ends with no call made.
+DONOR_CALL_STARTS = ("<\uff5cDSML\uff5c", "<\uff5c\uff5cDSML\uff5c")
 from serve.donor_view import DonorView
 from serve.sequential import DEFAULT_DONOR_SAMPLING, HandoffFailed, last_user_text, meminfo_mib
 
@@ -547,7 +551,8 @@ class StepMode:
         last = self._donor_message(req)
         body = {"model": self.cfg.model, "messages": [{"role": "user", "content": last}],
                 "strata_assistant_prefix": prefix, "max_tokens": cap if cap else self.cfg.cap, "stream": True,
-                "stop": [CALL_START]}      # the donor has no tool list: its part ends where it would start a call; the host makes the real one
+                "stop": [CALL_START, *DONOR_CALL_STARTS]}   # the donor has no tool list: its part ends where it would start a call (the host's
+                                                             # marker or its own); the host makes the real one
         if not (self.cfg.think_on_handoff and inside_think):   # the donor's part is the answer, not more thinking
             body = thinking_off(body)
             body["thinking"] = {"type": "disabled"}           # the DeepSeek server's own spelling
