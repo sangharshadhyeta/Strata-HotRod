@@ -27,6 +27,7 @@ import numpy as np
 C = 500
 GAP = 0.004
 MIN_CHUNK = 8
+FAST_C = 250                      # the fast repeat path's own chunk: short loops are caught before a 500-char pair could
 CAP = 700
 WIN = 32
 STEADY = 0.90
@@ -56,8 +57,8 @@ def load_thresholds(path: str = TH_FILE) -> dict:
     return out
 
 
-def chunk_ranges(n_chars: int) -> list:
-    return [(a, min(n_chars, a + C)) for a in range(0, n_chars, C)]
+def chunk_ranges(n_chars: int, width: int = C) -> list:
+    return [(a, min(n_chars, a + width)) for a in range(0, n_chars, width)]
 
 
 def burst_list(events: list) -> list:
@@ -173,7 +174,14 @@ def pair_trigger(rows: list) -> int | None:
     return None
 
 
-def repeat_trigger(rows: list, s_repeat, n: int = 2) -> int | None:
+def fast_rows(text: str, width: int) -> list:
+    """The complete `width`-character chunks of text with their S alone (no embedding, no timing): what the fast repeat path reads."""
+    rng = chunk_ranges(len(text) // width * width, width)
+    return [{"i": i, "start": a, "end": b, "S": None if v != v else round(v, 4), "two3": False}
+            for i, ((a, b), v) in enumerate(zip(rng, signal_S(text, rng)))]
+
+
+def repeat_trigger(rows: list, s_repeat, n: int = 2, width: int = C) -> int | None:
     """The fast path for verbatim repetition: the first n (default 2) COMPLETE chunks in a row (after the first) whose S, the share of a chunk's 6-word
     shingles seen earlier, is above S_REPEAT (the most any reference stream reached). Returns the second one's index + 1 (like pair_trigger,
     the chunk whose end is the trigger point). No MIN_CHUNK, no pair rule: a model repeating a sentence hands over within two chunks.
@@ -185,7 +193,7 @@ def repeat_trigger(rows: list, s_repeat, n: int = 2) -> int | None:
 
     def over(i):
         v = rows[i].get("S")
-        return v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= C
+        return v is not None and v > s_repeat and rows[i]["end"] - rows[i]["start"] >= width
 
     n = max(1, int(n))
     for i in range(1, len(rows) - n + 1):
@@ -267,6 +275,21 @@ class Trigger:
         self.ready = 0
         self.fired = None
         self.rows = []
+        self.fast_ready = 0
+
+    def _fast(self) -> bool:
+        """The fast repeat path, at every complete fast chunk. When it fires, rows are the fast chunks and fired counts them."""
+        level = self.th.get("S_REPEAT")
+        width = int(self.th.get("S_REPEAT_CHARS", FAST_C))
+        if self.fired is not None or level is None or self.pos // width <= self.fast_ready:
+            return False
+        self.fast_ready = self.pos // width
+        rows = fast_rows("".join(s for _, s in self.ev), width)
+        j = repeat_trigger(rows, level, self.th.get("S_REPEAT_CHUNKS", 3), width)
+        if j is None:
+            return False
+        self.rows, self.fired = rows[:j], j
+        return True
 
     def _vectors(self, texts: list) -> np.ndarray:
         miss = [t for t in texts if t not in self.cache]
@@ -280,6 +303,8 @@ class Trigger:
         p = self.pos
         self.ev.append((t, s))
         self.pos += len(s)
+        if self._fast():
+            return True
         if gap >= GAP:                                  # this event closes every burst that started before p
             n = self.ready
             while (n + 1) * C <= p:
@@ -292,6 +317,8 @@ class Trigger:
     def final(self) -> bool:
         if self.fired is not None or self.pos == 0:
             return self.fired is not None
+        if self._fast():
+            return True
         n = -(-self.pos // C)
         self.ready = n
         return self._evaluate(n)
@@ -300,8 +327,6 @@ class Trigger:
         r = signals(self.ev, emb=self._vectors)
         self.rows = chunk_rows(r, self.th)[:n]
         j = pair_trigger(self.rows)
-        k = repeat_trigger(self.rows, self.th.get("S_REPEAT"), self.th.get("S_REPEAT_CHUNKS", 2))
-        j = k if (k is not None and (j is None or k < j)) else j      # whichever rule fires first
         if j is not None:
             self.fired = j
             return True

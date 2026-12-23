@@ -165,6 +165,9 @@ class StepConfig:
         self.fast_level = float(step.get("fast_level", 0.9))
         self.cut_level = float(step.get("cut_level", 0.5))
         self.fast_chunks = int(step.get("fast_chunks", 3))
+        self.fast_chars = int(step.get("fast_chars", ST.FAST_C))
+        if self.fast_chars < 1:
+            raise ValueError('"sequential".step: fast_chars must be at least 1')
         if not (0 < self.fast_level <= 1) or self.fast_chunks < 1 or not (0 < self.cut_level <= 1):
             raise ValueError('"sequential".step: fast_level and cut_level must be in (0, 1] and fast_chunks at least 1')
         self.end_on_second_loop = bool(step.get("end_on_second_loop", False))
@@ -241,7 +244,7 @@ class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
     def _thresholds(self, cfg: StepConfig) -> dict:
-        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_CUT": cfg.cut_level}
+        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_REPEAT_CHARS": cfg.fast_chars, "S_CUT": cfg.cut_level}
 
     def reconfigure(self, seq_cfg: dict) -> None:
         """The saved step and sampling settings, taken up by the running server (POST /donor/settings): checked as at start, used

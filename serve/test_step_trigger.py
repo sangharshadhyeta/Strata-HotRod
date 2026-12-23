@@ -174,6 +174,36 @@ def encode_trace(layers_rows: dict, prefill_rows: int = 0) -> bytes:
     return bytes(out)
 
 
+class FastPathSmallChunks(unittest.TestCase):
+    TH = {"A": 9e9, "N": 2.0, "S": 2.0, "S_REPEAT": 0.9, "S_REPEAT_CHUNKS": 3}     # the pair rule cannot fire: the fast path alone
+
+    def fire_at(self, text, **extra):
+        trig = T.Trigger({**self.TH, **extra}, emb=lambda texts: self.fail("the fast path needs no embedding"))
+        for i in range(0, len(text), 5):
+            if trig.add(i * 1e-6, text[i:i + 5]):                               # one burst: the pair rule never evaluates
+                return trig, i + 5
+        return trig, None
+
+    def test_a_short_loop_is_caught_after_about_a_thousand_characters(self):
+        loop = "Let me go. Let me run. " * 200
+        trig, at = self.fire_at(loop)
+        self.assertEqual((trig.fired, at), (4, 1000))
+        self.assertEqual(trig.rows[-1]["end"], 1000)
+        self.assertLess(T.loop_start(trig.rows, trig.fired, 0.5, loop), 300)
+
+    def test_the_fast_chunk_size_is_a_setting(self):
+        self.assertEqual(self.fire_at("Let me go. Let me run. " * 200, S_REPEAT_CHARS=500)[1], 2000)
+
+    def test_new_text_does_not_fire(self):
+        self.assertIsNone(self.fire_at(" ".join("word%d" % i for i in range(1500)))[1])
+
+    def test_it_stays_quiet_on_every_reference_stream_at_the_small_size(self):
+        th = T.load_thresholds()
+        for name in ("d103", "d083", "d082", "d089", "d110"):
+            text = "".join(t for _, t in stream(name))
+            self.assertIsNone(T.repeat_trigger(T.fast_rows(text, T.FAST_C), th["S_REPEAT"], 3, T.FAST_C), name)
+
+
 class DonorStepEnd(unittest.TestCase):
     def test_trace_reader_splits_one_request_with_decode_rows(self):
         rows = {0: [[1, 2, 3, 4, 5]] * 4, 1: [[6, 7, 8, 9, 10]] * 4}
