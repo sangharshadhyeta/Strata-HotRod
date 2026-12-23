@@ -204,6 +204,50 @@ class FastPathSmallChunks(unittest.TestCase):
             self.assertIsNone(T.repeat_trigger(T.fast_rows(text, T.FAST_C), th["S_REPEAT"], 3, T.FAST_C), name)
 
 
+class ShortLoop(unittest.TestCase):
+    TH = {"A": 9e9, "N": 2.0, "S": 2.0, "S_REPEAT": 0.9, "S_REPEAT_CHUNKS": 3}
+
+    def fire(self, text, step=7):
+        trig = T.Trigger(self.TH, emb=lambda texts: self.fail("no embedding needed"))
+        for i in range(0, len(text), step):
+            if trig.add(i * 1e-6, text[i:i + step]):
+                return trig, i + step
+        return trig, None
+
+    def test_a_two_line_loop_fires_after_four_copies(self):
+        head = "I will read the file first.\n\n"
+        text = head + "Let me read layer_maint.py.\n\nLet me go.\n\n" * 20
+        trig, at = self.fire(text)
+        self.assertLess(at, 250)
+        self.assertEqual((trig.fired, trig.rows[0]["lines"], trig.rows[0]["start"]), (1, 2, len(head)))
+        self.assertEqual(T.loop_start(trig.rows, trig.fired, 0.5, text), len(head))
+
+    def test_three_copies_are_not_enough_and_brackets_do_not_count(self):
+        self.assertIsNone(self.fire("Let me read layer_maint.py.\nLet me go.\n" * 3 + "Done.\n")[1])
+        self.assertIsNone(self.fire("    }\n" * 8)[1])
+        self.assertIsNone(self.fire("".join("    " * (9 - i) + "}\n" for i in range(9)))[1])
+
+    def test_a_filler_line_between_different_sentences_is_a_loop(self):
+        text = "".join("I should look at file number %d first.\nLet me go.\n" % i for i in range(20))
+        trig, at = self.fire(text)
+        self.assertLess(at, 300)
+        self.assertEqual(trig.rows[0]["lines"], 1)
+        self.assertIsNone(self.fire("".join("I should look at file number %d first.\nLet me go.\n" % i for i in range(4)))[1])
+
+    def test_two_filler_lines_in_changing_order_are_a_loop(self):
+        text = "".join("Now the next idea number %d is this one.\nLet me try it.\nLet me report back.\nA different thought %d.\n" % (i, i) for i in range(10))
+        trig, at = self.fire(text)
+        self.assertLess(at, 400)
+
+    def test_a_line_that_recurs_far_apart_is_not_a_loop(self):
+        block = lambda i: "        return false;\n" + "".join("    value_%d_%d = compute();\n" % (i, j) for j in range(12))
+        self.assertIsNone(self.fire("".join(block(i) for i in range(12)))[1])
+
+    def test_it_stays_quiet_on_every_reference_stream(self):
+        for n in ("d103", "d083", "d082", "d089", "d110"):
+            self.assertIsNone(self.fire("".join(t for _, t in stream(n)))[1], n)
+
+
 class DonorStepEnd(unittest.TestCase):
     def test_trace_reader_splits_one_request_with_decode_rows(self):
         rows = {0: [[1, 2, 3, 4, 5]] * 4, 1: [[6, 7, 8, 9, 10]] * 4}

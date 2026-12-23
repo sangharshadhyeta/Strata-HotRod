@@ -166,6 +166,18 @@ class StepConfig:
         self.cut_level = float(step.get("cut_level", 0.5))
         self.fast_chunks = int(step.get("fast_chunks", 3))
         self.fast_chars = int(step.get("fast_chars", ST.FAST_C))
+        self.fast_lines = int(step.get("fast_lines", ST.LINE_MAX))
+        self.fast_copies = int(step.get("fast_copies", ST.LINE_COPIES))
+        if self.fast_lines < 1 or self.fast_copies < 2:
+            raise ValueError('"sequential".step: fast_lines must be at least 1 and fast_copies at least 2')
+        self.line_copies = int(step.get("line_copies", ST.ONE_COPIES))
+        self.line_window = int(step.get("line_window", ST.ONE_WINDOW))
+        if self.line_copies < 2 or self.line_window < self.line_copies:
+            raise ValueError('"sequential".step: line_copies must be at least 2 and line_window at least line_copies')
+        self.pair_copies = int(step.get("pair_copies", ST.PAIR_COPIES))
+        self.pair_window = int(step.get("pair_window", ST.PAIR_WINDOW))
+        if self.pair_copies < 2 or self.pair_window < 2 * self.pair_copies:
+            raise ValueError('"sequential".step: pair_copies must be at least 2 and pair_window at least twice pair_copies')
         if self.fast_chars < 1:
             raise ValueError('"sequential".step: fast_chars must be at least 1')
         if not (0 < self.fast_level <= 1) or self.fast_chunks < 1 or not (0 < self.cut_level <= 1):
@@ -244,7 +256,7 @@ class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
     def _thresholds(self, cfg: StepConfig) -> dict:
-        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_REPEAT_CHARS": cfg.fast_chars, "S_CUT": cfg.cut_level}
+        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_REPEAT_CHARS": cfg.fast_chars, "LINE_MAX": cfg.fast_lines, "LINE_COPIES": cfg.fast_copies, "ONE_COPIES": cfg.line_copies, "PAIR_COPIES": cfg.pair_copies, "PAIR_WINDOW": cfg.pair_window, "ONE_WINDOW": cfg.line_window, "S_CUT": cfg.cut_level}
 
     def reconfigure(self, seq_cfg: dict) -> None:
         """The saved step and sampling settings, taken up by the running server (POST /donor/settings): checked as at start, used

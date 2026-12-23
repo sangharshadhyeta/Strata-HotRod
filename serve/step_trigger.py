@@ -27,6 +27,14 @@ import numpy as np
 C = 500
 GAP = 0.004
 MIN_CHUNK = 8
+LINE_MAX = 6                      # the short loop's longest block, in lines (a fast loop is usually 2-3 lines)
+LINE_COPIES = 4                   # copies in a row that make it a loop (no recorded reply had 3 and stopped there)
+ONE_COPIES = 5                    # one line this often within ONE_WINDOW lines is a loop (on 358 recorded replies code lines reached 4)
+ONE_WINDOW = 24
+ONE_MIN_CHARS = 8
+PAIR_COPIES = 3                   # two different lines this often each within PAIR_WINDOW lines (24 lines flagged quoted code, 16 did not)
+PAIR_WINDOW = 16
+LINE_MIN_CHARS = 100              # the copies' characters at least, so closing brackets or separators do not count
 FAST_C = 250                      # the fast repeat path's own chunk: short loops are caught before a 500-char pair could
 CAP = 700
 WIN = 32
@@ -55,6 +63,44 @@ def load_thresholds(path: str = TH_FILE) -> dict:
     if vals:
         out["S_REPEAT"] = float(max(vals))
     return out
+
+
+def line_loop(lines: list, max_lines: int, copies: int) -> tuple | None:
+    """The short loop: the text's last block of 1..max_lines lines written `copies` times in a row, exactly (indentation counts, blank
+    lines do not). lines: [(char position, line)] of the complete non-blank lines. Returns (position where the repetition began, the
+    block's line count), None when there is none or the copies are too short to tell (LINE_MIN_CHARS: closing brackets, separators)."""
+    n = len(lines)
+    for p in range(1, max_lines + 1):
+        need = p * copies
+        if n < need or any(lines[k][1] != lines[k + p][1] for k in range(n - need, n - p)):
+            continue
+        if sum(len(s) for _, s in lines[n - need:]) < LINE_MIN_CHARS:
+            continue
+        k = n - need
+        while k > 0 and lines[k - 1][1] == lines[k - 1 + p][1]:
+            k -= 1
+        return lines[k][0], p
+    return None
+
+
+def filler_loop(lines: list, k: int, window: int) -> int | None:
+    """The loop of one recurring line with other sentences between its copies, so no block repeats exactly: the last line is written for
+    the k-th time within the last `window` non-blank lines. lines: as in line_loop. Returns the position of the first of those copies,
+    None when there is none or the line is too short to tell (ONE_MIN_CHARS: braces, fences)."""
+    if not lines or len(lines[-1][1].strip()) < ONE_MIN_CHARS:
+        return None
+    same = [pos for pos, s in lines[-window:] if s == lines[-1][1]]
+    return same[-k] if len(same) >= k else None
+
+
+def pair_loop(lines: list, k: int, window: int) -> int | None:
+    """The mixed filler loop: two different lines each written k times within the last `window` non-blank lines, the last line one of
+    them ("Let me try it." and the same plan sentence, in changing order). Returns the position of the earliest of those copies."""
+    tail = [(pos, s) for pos, s in lines[-window:] if len(s.strip()) >= ONE_MIN_CHARS]
+    often = {s for _, s in tail if sum(x == s for _, x in tail) >= k}
+    if len(often) < 2 or not lines or lines[-1][1] not in often:
+        return None
+    return min(pos for pos, s in tail if s in often)
 
 
 def chunk_ranges(n_chars: int, width: int = C) -> list:
@@ -276,6 +322,35 @@ class Trigger:
         self.fired = None
         self.rows = []
         self.fast_ready = 0
+        self.lines = []
+        self.line = []
+        self.line_at = 0
+
+    def _short_loop(self, s: str) -> bool:
+        """The short-loop path, at every line the event completes. When it fires, rows is one row covering the repetition."""
+        level, copies = self.th.get("S_REPEAT"), int(self.th.get("LINE_COPIES", LINE_COPIES))
+        parts = s.split("\n")
+        for i, part in enumerate(parts):
+            self.line.append(part)
+            if i == len(parts) - 1:
+                return False
+            whole = "".join(self.line).rstrip()
+            if whole:
+                self.lines.append((self.line_at, whole))
+            self.line_at += len("".join(self.line)) + 1
+            self.line = []
+            hit = None if level is None or self.fired is not None or copies < 2 else \
+                line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
+            if hit is None and whole and level is not None and self.fired is None:
+                at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
+                if at is None:
+                    at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
+                hit = None if at is None else (at, 1)
+            if hit:
+                self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1]}]
+                self.fired = 1
+                return True
+        return False
 
     def _fast(self) -> bool:
         """The fast repeat path, at every complete fast chunk. When it fires, rows are the fast chunks and fired counts them."""
@@ -303,7 +378,7 @@ class Trigger:
         p = self.pos
         self.ev.append((t, s))
         self.pos += len(s)
-        if self._fast():
+        if self._short_loop(s) or self._fast():
             return True
         if gap >= GAP:                                  # this event closes every burst that started before p
             n = self.ready
