@@ -6306,7 +6306,7 @@ class PromptCacheSwitch(unittest.TestCase):
             def before(self, engine, ids):
                 calls.append("before")
 
-            def after(self, engine, ids, generated, prompt_read, save=True):
+            def after(self, engine, ids, generated, prompt_read, save=True, harm_from=None):
                 return None
 
             def covers(self, ids, gen):

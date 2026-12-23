@@ -21,7 +21,10 @@ class SlowCache:
     def before(self, engine, ids):
         return None
 
-    def after(self, engine, ids, generated, prompt_read, save=True):
+    def before_switch(self, engine, ids):
+        return None
+
+    def after(self, engine, ids, generated, prompt_read, save=True, harm_from=None):
         self.fifo_held_during_save = self.svc.fifo.locked()
         time.sleep(self.save_s)
         self.saved_at = time.monotonic()
