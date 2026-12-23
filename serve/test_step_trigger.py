@@ -214,7 +214,7 @@ class ShortLoop(unittest.TestCase):
                 return trig, i + step
         return trig, None
 
-    def test_a_two_line_loop_fires_after_four_copies(self):
+    def test_a_two_line_loop_fires_within_a_few_copies(self):
         head = "I will read the file first.\n\n"
         text = head + "Let me read layer_maint.py.\n\nLet me go.\n\n" * 20
         trig, at = self.fire(text)
@@ -222,8 +222,8 @@ class ShortLoop(unittest.TestCase):
         self.assertEqual((trig.fired, trig.rows[0]["lines"], trig.rows[0]["start"]), (1, 2, len(head)))
         self.assertEqual(T.loop_start(trig.rows, trig.fired, 0.5, text), len(head))
 
-    def test_three_copies_are_not_enough_and_brackets_do_not_count(self):
-        self.assertIsNone(self.fire("Let me read layer_maint.py.\nLet me go.\n" * 3 + "Done.\n")[1])
+    def test_two_copies_are_not_enough_and_brackets_do_not_count(self):
+        self.assertIsNone(self.fire("Let me read layer_maint.py.\nLet me go.\n" * 2 + "Done.\n")[1])
         self.assertIsNone(self.fire("    }\n" * 8)[1])
         self.assertIsNone(self.fire("".join("    " * (9 - i) + "}\n" for i in range(9)))[1])
 

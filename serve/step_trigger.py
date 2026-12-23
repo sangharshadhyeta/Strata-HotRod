@@ -343,9 +343,10 @@ class Trigger:
                 line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
             if hit is None and whole and level is not None and self.fired is None:
                 at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
+                hit = None if at is None else (at, 1)
                 if at is None:
                     at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
-                hit = None if at is None else (at, 1)
+                    hit = None if at is None else (at, 2)
             if hit:
                 self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1]}]
                 self.fired = 1
