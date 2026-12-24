@@ -13,8 +13,12 @@ capture_format.read_header/read_records (capture_read.iter_records only lists cl
 Holdout: every --holdout-th (req, ord) decode step is not fitted; its rows score the folded model: the mean share of the true top-k
 that the predicted top-k holds, against the random share k/experts.
 
-usage: python3 d_train.py [--capture DIR] [--top-k 10] [--experts 512] [--layers 48] [--lead 1]
+usage: python3 d_train.py [--capture DIR] [--top-k 10] [--experts 512] [--layers N] [--lead 1]
                           [--ridge 0.01] [--holdout 5] [--out la_model.bin] [--model-fp HEX]
+
+--layers is an override; unset, the layer count is derived from the data: the highest layer seen in the D records
++ 1 is the engine's router geometry (the GGUF's block_count includes the next-token block, which is not a layer -
+41 against the engine's 40 on this model, which refused the written LAM2 file on its layer count alone).
 """
 import argparse, array, json, os, struct, sys
 import numpy as np
@@ -51,7 +55,7 @@ def main():
     ap.add_argument("--capture", default="/mnt/nvme/strata-data/capture")
     ap.add_argument("--top-k", type=int, default=10, help="the model's routed top-k (the target); the D records carry top-32")
     ap.add_argument("--experts", type=int, default=512)
-    ap.add_argument("--layers", type=int, default=48)
+    ap.add_argument("--layers", type=int, default=None, help="override the layer count; unset: the highest layer in the D records + 1 (the engine's router geometry)")
     ap.add_argument("--lead", type=int, default=1, help="layers of lead (predict layer l from layer l-lead)")
     ap.add_argument("--ridge", type=float, default=0.01)
     ap.add_argument("--holdout", type=int, default=5, help="every --holdout-th decode step is held out and scored")
@@ -71,12 +75,17 @@ def main():
     if not groups:
         print("no D records; nothing to train"); return
 
+    # the layer count comes from the data unless --layers overrides it: the highest layer seen in the D records + 1
+    # is the engine's router geometry (the LAM2 header must match it, or the engine refuses the file)
+    n_layers = args.layers if args.layers is not None else max(layer for lay in groups.values() for layer in lay) + 1
+    print(f"model: {n_layers} layers, hidden {input_dim}, {args.experts} experts, top-{args.top_k}", flush=True)
+
     # build the training rows: for lead d, layer l (d..layers-1): input = layer l-d's logits (32), target = layer l's top-k ids
-    rows = {l: [] for l in range(args.lead, args.layers)}
+    rows = {l: [] for l in range(args.lead, n_layers)}
     for (req, ord_), lay in groups.items():
         if len(lay) < args.lead + 1:
             continue
-        for l in range(args.lead, args.layers):
+        for l in range(args.lead, n_layers):
             if l - args.lead not in lay or l not in lay:
                 continue
             x_log = lay[l - args.lead][1]                    # layer l-lead's top-32 logits (32 float32)
@@ -89,7 +98,7 @@ def main():
 
     # train a ridge regression per layer: standardise x, fit W (experts x 32) + b, fold
     models = {}
-    for l in range(args.lead, args.layers):
+    for l in range(args.lead, n_layers):
         if not rows[l]:
             continue
         X = np.stack([r[0] for r in rows[l]])                # [n, 32]
@@ -129,7 +138,7 @@ def main():
     if args.model_fp:
         id_lo = int(args.model_fp[:8], 16)
         id_hi = int(args.model_fp[8:], 16)
-    nl = args.layers
+    nl = n_layers
     out = b"LAM2" + struct.pack("<IIIIII", nl, args.experts, input_dim, args.top_k, id_lo, id_hi)
     for l in range(nl):
         if l in models:

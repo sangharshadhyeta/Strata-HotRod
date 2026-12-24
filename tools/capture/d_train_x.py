@@ -13,7 +13,10 @@ look-ahead node actually has at lead d: layer l-d's x.  For lead d (default 1) t
 regression of layer l's routed top-k multi-hot on the standardised recovered x of layer l-d, folded per layer exactly
 as train_lam.py folds the published model:  W' = (B / sd).T,  b' = ybar - mu @ (B / sd).
 
-The model shape is read from the GGUF (block_count, embedding_length, expert_count, expert_used_count).
+The model shape is read from the GGUF (embedding_length, expert_count, expert_used_count).  The layer count is NOT
+the GGUF's block_count: that includes the next-token block, which is not a layer of the engine's router geometry (41
+against the engine's 40 on 24 Dec, which refused the written LAM2 file on its layer count alone).  It is derived from
+the data instead: the highest layer seen in the D records + 1.
 
 usage: python3 d_train_x.py --gguf <first GGUF shard> [--capture DIR] [--lead 1] [--ridge 0.01] [--holdout 5]
                             [--max-steps N] [--out la_model.bin] [--model-fp HEX]
@@ -89,19 +92,13 @@ def main():
     ap.add_argument("--model-fp", default=None)
     args = ap.parse_args()
 
-    # model shape from the GGUF
+    # model shape from the GGUF (the layer count is not: the GGUF's block_count includes the next-token block,
+    # which is not a layer of the engine's router geometry - 41 against the engine's 40 on 24 Dec)
     g = GGUFFile(pathlib.Path(args.gguf))
     md = g.metadata
-    n_layers = md.get("qwen4exp.block_count") or md.get("llama.block_count") or 41
     n_embd   = md.get("qwen4exp.embedding_length") or md.get("llama.embedding_length") or 2048
     n_exp    = md.get("qwen4exp.expert_count") or md.get("llama.expert_count") or 256
     top_k    = md.get("qwen4exp.expert_used_count") or md.get("llama.expert_used_count") or 8
-    print(f"model: {n_layers} layers, hidden {n_embd}, {n_exp} experts, top-{top_k}", flush=True)
-
-    W = {}
-    # which layers have a router? (the D records cover the MoE layers; load W for all)
-    W, _ = load_router_matrices(args.gguf, set(range(n_layers)))
-    print(f"loaded router matrices for {len(W)} layers", flush=True)
 
     # group by (req, ord) -> {layer: (ids, logits)}.  --max-steps caps the ring DURING the read (the ring is read
     # oldest-first, so the oldest step is evicted when a new one starts): every step carries n_layers records, and
@@ -118,6 +115,15 @@ def main():
     print(f"read {nrec} D records in {len(groups)} sampled decode steps", flush=True)
     if not groups:
         print("no D records"); return
+
+    # the layer count comes from the data: the highest layer seen in the D records + 1 is the engine's router
+    # geometry (the LAM2 header must match it, or the engine refuses the file on its layer count alone)
+    n_layers = max(layer for lay in groups.values() for layer in lay) + 1
+    print(f"model: {n_layers} layers, hidden {n_embd}, {n_exp} experts, top-{top_k}", flush=True)
+
+    # which layers have a router? (the D records cover the MoE layers; load W for all)
+    W, _ = load_router_matrices(args.gguf, set(range(n_layers)))
+    print(f"loaded router matrices for {len(W)} layers", flush=True)
 
     # request-level split, as test_d_ring.py: fit on the oldest (1 - 1/--holdout) of the requests, score on the
     # newest 1/--holdout.
