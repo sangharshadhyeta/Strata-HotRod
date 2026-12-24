@@ -325,6 +325,9 @@ ideas below remain unbuilt. (Cleanup of the build dirs was declined — "let thi
   the tool is re-runnable as it grows.
 - **Not used yet:** every pair is `reviewed:false`; the plan's own rule is that each pair is read by hand before it
   is used. First hand-read pass is next; the pairs then feed §7.2 (contrastive activation direction) / §7.3 (DPO).
+- **Hand-reading digest (24 Dec):** `tools/capture/loop_pairs_digest.py` (stdlib, offline) writes one section per
+  pair - seq, file, a `reviewed` checkbox, rejected/preferred, donor context, stat - to `.../tmp/seq_step/loop_pairs_digest.md`;
+  re-runnable, and checked boxes carry over on a re-run.
 
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
