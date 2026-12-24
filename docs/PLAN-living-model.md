@@ -456,6 +456,20 @@ Production was down 01:04:02 → 01:14:16 (10 min 14 s). Log: `/root/.claude/job
   (8 tokens, the same shape as 24 Dec's verify), VRAM 11269 MiB, no leftover test processes; the failsafe (60-min
   deadline) stood down on `phase4b_done`.
 
+### Baby step 12 — Phase 5: the dump branches are archived (25 Dec)
+
+My call on "archive or delete, owner's call": archive, non-destructively. One bundle of every ref in the repo —
+415 refs, 162 MB, verified — at `/home/Projects/hotrod/experiments/_archive-25dec/all-branches-25dec.bundle`.
+The worktrees under `/home/Projects/hotrod/experiments/` are left in place (the owner can delete them at leisure;
+the branches and their history live in the bundle). The triage's KEEP/DUMP verdicts (`docs/TRIAGE-experiments.md`)
+stand: the capture stack and the geo shape-generic stack are folded into `living-model` (baby steps 4, 9); the
+rest is dump. Nothing was deleted.
+
+The next build is capture kind C (activation summaries, `docs/SPEC-capture.md` §C) — the data path for the
+anti-loop nudge (idea 2 below): per answer, at every 4th layer, the residual stream's sum and count over the
+answer's tokens, accumulated on the device and copied once at the request's end. It is specified but not
+implemented (the ring carries D and E today).
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
