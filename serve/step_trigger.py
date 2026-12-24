@@ -119,7 +119,12 @@ def exact_tail(text: str, max_unit: int, copies: int) -> int | None:
         k = n - p * copies
         while k > 0 and text[k - 1] == text[k - 1 + p]:
             k -= 1
-        return k if n - k >= LINE_MIN_CHARS else None
+        if n - k < LINE_MIN_CHARS:
+            return None
+        for i in range(max(k, 1), min(k + p, n)):
+            if text[i - 1] == "\n" or (text[i - 1] == " " and i >= 2 and text[i - 2] in ".?!"):
+                return i
+        return k
     return None
 
 
@@ -306,6 +311,8 @@ def loop_start(rows: list, fired: int, s_repeat, text: str | None = None) -> int
         return 0
     flagged = lambda r: bool(r.get("two3")) or (s_repeat is not None and r.get("S") is not None and r["S"] > round(s_repeat, 4))
     j = min(fired, len(rows)) - 1
+    if rows[j].get("exact"):                            # copies back to back: cut where they begin, nothing before them
+        return int(rows[j]["start"])
     while j - 1 >= 0 and flagged(rows[j - 1]):
         j -= 1
     start = int(rows[j]["start"])
@@ -346,7 +353,8 @@ class Trigger:
         self.line = []
         self.line_at = 0
         self.text = ""
-        self.exact = bool(th.get("FAST_EXACT"))         # the fast paths take only back-to-back copies (24 Dec, the user's rule)
+        # step.fast_level 1.0 = the fast method takes only copies back to back (24 Dec, the user's rule); below 1.0 = the share rules
+        self.exact = (th.get("S_REPEAT") or 0) >= 1.0
 
     def _exact(self, s: str) -> bool:
         """The exact-copies check inside lines, at every event."""
@@ -354,10 +362,10 @@ class Trigger:
         if self.fired is not None or self.th.get("S_REPEAT") is None:
             return False
         copies = max(2, int(self.th.get("LINE_COPIES", LINE_COPIES)))
-        at = exact_tail(self.text, C, copies)
+        at = exact_tail(self.text, int(self.th.get("S_REPEAT_CHARS", FAST_C)), copies)
         if at is None:
             return False
-        self.rows = [{"i": 0, "start": at, "end": len(self.text), "S": 1.0, "two3": False}]
+        self.rows = [{"i": 0, "start": at, "end": len(self.text), "S": 1.0, "two3": False, "exact": True}]
         self.fired = 1
         return True
 
@@ -376,6 +384,7 @@ class Trigger:
             self.line = []
             hit = None if level is None or self.fired is not None or copies < 2 else \
                 line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
+            block = hit is not None
             if hit is None and whole and level is not None and self.fired is None and not self.exact:
                 at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
                 hit = None if at is None else (at, 1)
@@ -383,7 +392,7 @@ class Trigger:
                     at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
                     hit = None if at is None else (at, 2)
             if hit:
-                self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1]}]
+                self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1], "exact": block}]
                 self.fired = 1
                 return True
         return False

@@ -509,14 +509,14 @@ class StepModeEvict(unittest.TestCase):
         self.assertFalse(cfg.compact_on_second_loop)
         self.assertTrue(cfg.answer_after_handoff)
 
-    def test_the_fast_path_defaults_are_a_high_share_in_three_chunks(self):
+    def test_the_fast_path_defaults_to_exact_copies(self):
         host, launch = FakeHost(self.log), FakeLaunch(self.log)
         sm = self.make(host, launch)
-        self.assertEqual(sm.cfg.fast_level, 0.9)
+        self.assertEqual(sm.cfg.fast_level, 1.0)
         self.assertEqual(sm.cfg.cut_level, 0.5)
         self.assertEqual(sm.th["S_CUT"], 0.5)
         self.assertEqual(sm.cfg.fast_chunks, 3)
-        self.assertEqual(sm.th["S_REPEAT"], 0.9)
+        self.assertEqual(sm.th["S_REPEAT"], 1.0)
         self.assertEqual(sm.th["S_REPEAT_CHUNKS"], 3)
 
     def test_saved_step_settings_are_taken_up_without_a_restart(self):
