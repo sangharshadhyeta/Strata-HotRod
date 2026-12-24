@@ -290,11 +290,15 @@ The capture stack was proved on the machine, end to end, with production safely 
 - Caveat: the newest 4000 steps span only 3 requests (the duo's traffic is a few long requests), so the holdout is
   **one request** — the rates are over 58 500 rows but from a single request's style.
 
-**Next:** the owner's Phase 1 gate (triage table: KEEP the capture stack, DUMP the ~46 redundant branches) — then
-Phase 2/3 consolidation onto `living-model`. The living model has its model (heretic Qwen4-35B), a proven and now
-production-live capture path, and a measured verdict on the offline trainer (the built-in online learner wins; the
-ring stays the training signal). The two ideas below remain unbuilt. (Cleanup of the build dirs was declined —
-"let things be there.")
+**Next:** the owner's Phase 1 gate — the triage (`docs/TRIAGE-experiments.md`) is now **complete** (24 Dec: every
+READ item verdicted by reading the diffs; no READs remain). The decision it puts to the owner: **KEEP** the capture
+stack (folded) + the geo shape-generic stack, geo-cut, geo-map and rt-tapm as fold candidates; **DUMP** the ~46
+redundant branches, the donor plan, rt-lafix, loop own-mode, the RCO line (hc-q8 measured garbage), rt-offline /
+rt-commit (failed A9 gate), and the prefill/dflash/partial branches whose content is already in the base.
+After the gate: Phase 3 folds the geo stack (run its unit tests first), then the on-machine proof (Phase 4).
+The living model has its model (heretic Qwen4-35B), a proven and now production-live capture path, and a measured
+verdict on the offline trainer (the built-in online learner wins; the ring stays the training signal). The two
+ideas below remain unbuilt. (Cleanup of the build dirs was declined — "let things be there.")
 
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 

@@ -48,22 +48,31 @@ sessretry, tidy, tuners, **u1, u2, u3, u4, unify (all five)**, up75, upmix, visi
 **Content-verified in the base though the patch-id differs:** chunklearn (markers + ancestor `9f0287e35`; the patch
 context differs, so `git cherry` says `+` — the content is there).
 
-**True deltas (no patch-identical copy in the base) — the only ones needing a verdict:**
-| branch | delta | state |
+**True deltas (no patch-identical copy in the base) — verdicts completed 24 Dec by reading every diff:**
+| branch | delta | verdict |
 |---|---|---|
 | **capture-d, capture-e** (`capture-de-test` stack) | capture D/E engine | **KEEP — folded 22 Dec** (commit `bc5ff534d`; CPU tests pass, section 3) |
-| geo-cut (6), geo-ffn (3), geo-gate (1), geo-map (5), geo-standin (4), geo-topk (2), geo-serve (2), geo-rco-hcq8 (2) | geometry/RCO refinements | READ |
-| geo-ple (3 of 8), geo-rco (2 of 10), geo-setup (2 of 11), geo-vision (3 of 8) | partial — some commits already in base | READ |
-| rt-commit (2), rt-offline (3), rt-tapm (4) | router module / offline arms / tap_measure | READ (A9: gate not passed) |
-| rt-lafix, rt-lafix-ctl, rt-lafix-living, rt-lafix-main (1 each); rt-lafix-ds (2591 — different tree) | the "true gradient" change | **DUMP the change** (A8: measured worse) |
-| lrc2 (1) | lowrank_fit shape from GGUF | READ |
-| mergedry (2 of 3) | README Qwen4 section | READ |
-| pfgap (2 of 18), pfhc (1 of 2), pfrouter (1), pfsmall (1 of 5), stage (2 of 22), q4-dflash (3 of 14) | partial prefill/dflash deltas | READ |
-| tailw (2) | tail weight | READ |
+| geo-gate → geo-ffn → geo-topk → geo-standin (4-commit stack: `da63be215`→`259acd977`→`f945edb5e`→`76722daa6`) | shape-generic engine: depth/expert count/FFN width as checked limits instead of exact-tuple table entries; any top-k routing + stand-ins (generic K=0 instance; K=8/10 fold to the same compiled code) | **KEEP candidate** — fold as a stack in Phase 3; unit-tested (`gguf_geometry_test.cpp`, `route_resident_generic_test.cu`), default path unchanged per the commits. Optional: the living model runs heretic's fixed shape without it. |
+| geo-serve (2: `7a668dc31`, `2d92009d6`) | server/tools read the model's shape from the file (width an argument) | **KEEP candidate** — folds with the geo stack |
+| geo-cut (6) | tools: `geo_cut` synthetic smaller GGUF cutter, `qkv_order_check`, `ref_logpos`; 581 lines of tests | **KEEP candidate** — tools only, no engine risk |
+| geo-map (5) | docs: geometry map consolidated, branch format matrix, trial-merge plan | **KEEP** (docs) |
+| rt-tapm (4) | `tap_measure`: per-layer mixing-step router-input size/separation/overlap | **KEEP candidate** — measurement tool for the router-learning line; not in the base |
+| geo-rco-hcq8 (2: `8846112a0`, `d1e65593e`) | `--hc-q8` serves Q8_0 hyper-connection projections natively | **DUMP** — measured dead end: "native Q8_0 hyper-connection garbage" (BF16 pack ok, PPL 6.224 — geo-rco's own `0d6554c34`) |
+| geo-rco (10), geo-setup (11) | docs + setup listings for the Qwen4-35B-A3B GSQ-RCO builds ("not installable yet") | **DUMP** — the RCO model line is superseded by heretic in production |
+| geo-ple (8), geo-vision (8) | n-gram table as bare shard 2; vision opens a text model from a vocab-only copy | **DUMP** — content in the base: production serves heretic with the ngram symlink as shard 2 (`ngram/ple_patch.hpp`); `tools/vision/strata_vision.cpp` + `test_setup_qwen36.py` carry the vocab-only path |
+| rt-offline (3) | `router_offline` AAR-form arms (attention-window input, time-only, DFT, gated, shuffled control) | **DUMP** — built on the A9 router-gradient gate (not passed: 2× gap, jump term 7–27% off) and the C2 window chooser (leaky split, phantom win) |
+| rt-commit (2: `117fb28f8`, `bbf344d08`) | `STRATA_ROUTER_MODULE=copy` — the router commits from the module's own copy (208 lines: weights/layer/verify/prefill/generate) | **DUMP** — plumbing for the router-learning line whose gate failed (A9) and whose true-gradient measured worse (A8); no measured benefit; the online `la_learn` learner covers the current need. The base carries only the env guard, not the mechanism. |
+| lrc2 (1: `df86f90a7`) | `lowrank_fit`: shape from the GGUF tensors, weight-only fit by default, LRC2 for Qwen4 | **DUMP** — the LRC2 format is in the base's `lowrank_fit.py`; low-rank is not on the living-model path (`STRATA_LOWRANK` unset in production) |
+| mergedry (3) | dry-run merge of qwen4-load into main ("not for push") + README Qwen4 section | **DUMP** — a dry-run artifact |
+| pfgap (18), stage (22), pfsmall (5), pfhc (2), q4-dflash (14) | prefill/dflash/look-ahead deltas | **DUMP** — content in the base, verified two ways: `git cherry` says patch-identical for 17/18 (pfgap), ~21/22 (stage), 4/5 (pfsmall), 1/2 (pfhc), 12/14 (q4-dflash); the remainder's markers are all in the base (`chunk_learn.hpp`, `STRATA_LA_LEARN_NEXT`=1/2 in verify.cpp, `STRATA_PF_HC_FOLD`/`ZERO_BORROW`/`QSA_FUSE_*` in engine_switches.py, `--draft mtp|dflash2` + the DFlash2 block-input tap in generate.cpp) |
+| pfrouter (1: `003fb4d9c`) | prompt-chunk vs generic router parity check | **DUMP** — write-only, never run, not wired into CMake |
+| tailw (2: `057886139`, `efccda339`) | `STRATA_ROUTE_TAIL_WMAX`, then its removal (TAIL_WEIGHT needs no rank bound off top-10) | **DUMP** — the net effect is the base's behaviour: `STRATA_TAIL_WEIGHT` with no rank bound (expert_source.cpp:6055; the production log line "STRATA_TAIL_WEIGHT=0.020 replaces the rank rule") |
 
-This shrinks the owner's decision to: **KEEP** the capture stack; **DUMP** the ~46 redundant branches, the donor plan,
-the rt-lafix true-gradient change, loop own-mode (stale + measured slower); **READ** the geo/rt/prefill true deltas
-before folding anything from them.
+This shrinks the owner's decision to: **KEEP** the capture stack (folded) and the geo shape-generic stack +
+geo-cut/geo-map/rt-tapm as fold candidates; **DUMP** the ~46 redundant branches, the donor plan, the rt-lafix
+true-gradient change, loop own-mode (stale + measured slower), the RCO model line (hc-q8 measured garbage),
+rt-offline/rt-commit (failed A9 gate), and the prefill/dflash/partial branches whose content is already in the
+base (verified 24 Dec by patch-id sweep + marker checks).
 
 ## Triage by theme
 
