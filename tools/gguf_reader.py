@@ -77,6 +77,8 @@ class GGUFFile:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
+        # key -> GGUF type label as written ("u32", "string", "array:i32", ...); geo_cut keeps types on copy
+        self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
@@ -94,7 +96,7 @@ class GGUFFile:
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
         for _ in range(n_kv):
             key = self._str(fh)
-            self.metadata[key] = self._value(fh)
+            self.meta_types[key], self.metadata[key] = self._typed_value(fh)
         for _ in range(n_tensors):
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
@@ -113,23 +115,28 @@ class GGUFFile:
         return fh.read(n).decode("utf-8", "replace")
 
     def _value(self, fh):
+        return self._typed_value(fh)[1]
+
+    def _typed_value(self, fh):
+        """(type label, value) of one metadata entry."""
         (t,) = struct.unpack("<I", fh.read(4))
         name, size = GGUF_META[t]
         if name == "string":
-            return self._str(fh)
+            return name, self._str(fh)
         if name == "array":
             (et,) = struct.unpack("<I", fh.read(4))
             (count,) = struct.unpack("<Q", fh.read(8))
             ename, esize = GGUF_META[et]
+            label = "array:" + ename
             if ename == "string":
-                return [self._str(fh) for _ in range(count)]
+                return label, [self._str(fh) for _ in range(count)]
             fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                    "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[ename]
             raw = fh.read(esize * count)
-            return list(struct.unpack(f"<{count}{fmt}", raw))
+            return label, list(struct.unpack(f"<{count}{fmt}", raw))
         fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[name]
-        return struct.unpack(f"<{fmt}", fh.read(size))[0]
+        return name, struct.unpack(f"<{fmt}", fh.read(size))[0]
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:
