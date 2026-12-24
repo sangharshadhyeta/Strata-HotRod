@@ -259,6 +259,76 @@ def previous_step(req: dict, limit: int) -> str:
     return "\n\n".join(out)
 
 
+class Gate:
+    """Who may use the machine.  Chats on the host share it; a hand-off (the host unloaded, the donor loaded) takes it alone.  A waiting
+    hand-off keeps new chats out, so it cannot be starved.  `mine` is one request's ticket: None, "shared" or "alone"."""
+
+    def __init__(self, cond: threading.Condition):
+        self.cond, self.shared, self.alone = cond, 0, False
+
+    def enter(self, timeout: float) -> str:
+        with self.cond:
+            if not self.cond.wait_for(lambda: not self.alone, timeout=timeout):
+                raise HandoffFailed("the donor is still writing; try again when it has finished")
+            self.shared += 1
+        return "shared"
+
+    def upgrade(self, ticket: list, timeout: float):
+        """Shared -> alone.  A generator: it yields about once a second while it waits for the other chats to end.  This request stops
+        counting as a sharer first, so two chats that both want a hand-off do not wait for each other."""
+        if ticket[0] == "alone":
+            return
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            if ticket[0] == "shared":
+                self.shared -= 1
+                ticket[0] = None
+                self.cond.notify_all()
+        claimed = False
+        try:
+            while True:
+                with self.cond:
+                    if not claimed and not self.alone:
+                        self.alone = claimed = True
+                    if claimed and self.shared == 0:
+                        ticket[0] = "alone"
+                        return
+                    self.cond.wait(1.0)
+                if time.monotonic() > deadline:
+                    raise HandoffFailed("the other chats did not end: the hand-off could not take the machine")
+                yield
+        finally:
+            if claimed and ticket[0] != "alone":
+                with self.cond:
+                    self.alone = False
+                    self.cond.notify_all()
+
+    def try_upgrade(self, ticket: list) -> bool:
+        with self.cond:
+            if ticket[0] == "shared" and not self.alone and self.shared == 1:
+                self.shared, self.alone, ticket[0] = 0, True, "alone"
+            return ticket[0] == "alone"
+
+    def downgrade(self, ticket: list) -> None:
+        with self.cond:
+            if ticket[0] == "alone":
+                self.alone, ticket[0] = False, "shared"
+                self.shared += 1
+                self.cond.notify_all()
+
+    def leave(self, ticket: list) -> None:
+        with self.cond:
+            if ticket[0] == "alone":
+                self.alone = False
+            elif ticket[0] == "shared":
+                self.shared -= 1
+            ticket[0] = None
+            self.cond.notify_all()
+
+
+KEEPALIVE = b": waiting for the other chat\n\n"     # an SSE comment: the client ignores it; a closed client makes the write fail
+
+
 class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
@@ -279,7 +349,9 @@ class StepMode:
         self._base_th = th
         self.th = self._thresholds(cfg)
         self.cond = threading.Condition()
-        self.writing = False
+        self.gate = Gate(self.cond)
+        self._seq_lock = threading.Lock()
+        self._removed_lock = threading.RLock()
         self._open = []                    # the loopback requests (the host's, the donor's) that are being read now
         self._removed = self._load_removed()   # the stretches cut out of replies because they were loops: (field, text), newest last
         self._open_lock = threading.Lock()
@@ -288,6 +360,10 @@ class StepMode:
         self.view = DonorView(cfg.donor_url, cfg.donor_key, host.monitor)
         self.launch = DS.DonorLaunch(cfg.launch_cfg) if cfg.launch_cfg is not None else None
         self.steps_every_request = cfg.all_requests           # serve/server.py: routes every client request here (not the host's loopback part)
+
+    @property
+    def writing(self) -> bool:
+        return self.gate.alone                        # a hand-off has the machine
 
     # ---- the server's hooks (the same names as serve/sequential.Sequential) ------------------------------------------------
     def is_donor(self, req: dict) -> bool:
@@ -341,16 +417,23 @@ class StepMode:
             if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
                 raise HandoffFailed("the donor is still writing; try again when it has finished")
 
+    def _held(self, ticket: list, inner):
+        """The request's place at the gate, given back however its stream ends (also when it is closed before its first piece)."""
+        try:
+            yield b""
+            yield from inner
+        finally:
+            self.gate.leave(ticket)
+
     def serve_donor(self, req: dict):
         """A request that names the donor: returns (content type, iterator of SSE bytes). Refusals before the answer raise HandoffFailed."""
         if "strata_assistant_prefix" in req:
             raise HandoffFailed('the donor request carries "strata_assistant_prefix": refused (the step builds the prefix itself)')
         last_user_text(req)
-        with self.cond:
-            if not self.cond.wait_for(lambda: not self.writing, timeout=self.cfg.donor_timeout_s):
-                raise HandoffFailed("the donor is still writing; try again when it has finished")
-            self.writing = True
-        return "text/event-stream", self._run(req)
+        ticket = [self.gate.enter(self.cfg.donor_timeout_s)]
+        lines = self._held(ticket, self._run(req, ticket))
+        next(lines)                                       # started: close() now reaches its finally
+        return "text/event-stream", lines
 
     # ---- the loopback host stream ------------------------------------------------------------------------------------------
     def _host_body(self, req: dict, prefix: str | None, inside_think: bool = True) -> dict:
@@ -397,6 +480,10 @@ class StepMode:
             return []
 
     def _remember_removed(self, pieces: list, keep_chars: int, rec: dict | None = None) -> None:
+        with self._removed_lock:
+            self._remember_removed_locked(pieces, keep_chars, rec)
+
+    def _remember_removed_locked(self, pieces: list, keep_chars: int, rec: dict | None) -> None:
         """pieces: [(field, text)] as the client received them; the first keep_chars characters stay, the rest was a loop the models were not
         handed.  The client keeps what it was sent and sends it back with its next request: _clean_history takes the same stretches out of that."""
         gone, pos, found = {}, 0, []
@@ -434,7 +521,7 @@ class StepMode:
         def clean(v):
             nonlocal count
             if isinstance(v, str):
-                for _field, seg in self._removed:
+                for _field, seg in list(self._removed):
                     if seg in v:
                         v = v.replace(seg, "")
                         count += 1
@@ -455,20 +542,21 @@ class StepMode:
     @contextlib.contextmanager
     def _tracked(self, resp):
         with self._open_lock:
-            self._open.append(resp)
+            entry = (threading.get_ident(), resp)
+            self._open.append(entry)
         try:
             yield resp
         finally:
             with self._open_lock:
-                if resp in self._open:
-                    self._open.remove(resp)
+                if entry in self._open:
+                    self._open.remove(entry)
 
-    def client_gone(self) -> None:
+    def client_gone(self, owner: int | None = None) -> None:
         """The client hung up (Esc, Ctrl+C, a closed tab): the requests this step has open are closed now - the host's prompt read and the
         donor's are cancelled by their own server when their connection drops - and the step ends through its cleanup (the donor is
         stopped, the host loaded again).  Without it a step blocked on a prompt read saw the hang-up only at its next write."""
         with self._open_lock:
-            open_now = list(self._open)
+            open_now = [r for who, r in self._open if owner is None or who == owner]
         for resp in open_now:
             try:
                 resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)    # wakes a read blocked on it
@@ -615,13 +703,15 @@ class StepMode:
             return None
 
     # ---- one step -------------------------------------------------------------------------------------------------------------
-    def _run(self, req: dict):
-        self.seq += 1
-        rec = {"seq": self.seq, "started": time.time(), "donor": {}, "host_part1": {}, "host_part2": {},
+    def _run(self, req: dict, ticket: list):
+        with self._seq_lock:
+            self.seq += 1
+            seq = self.seq
+        rec = {"seq": seq, "started": time.time(), "donor": {}, "host_part1": {}, "host_part2": {},
                "step_rule": None, "error": None, "mem": {}, "unloaded": False, "outcome": None}
         field = "content"
         try:
-            for piece in self._run_inner(req, rec):
+            for piece in self._run_inner(req, rec, ticket):
                 yield piece
         except HandoffFailed as e:
             rec["error"] = str(e)
@@ -632,10 +722,9 @@ class StepMode:
             _log(f"failed: {rec['error']}")
             yield _sse({"error": {"type": "server_error", "message": rec["error"]}})
         finally:
-            self._cleanup(rec)
-            with self.cond:
-                self.writing = False
-                self.cond.notify_all()
+            # the donor and the host's load belong to whoever has the machine alone; a chat beside others leaves them as they are
+            if self.gate.try_upgrade(ticket):
+                self._cleanup(rec)
             self._write_record(rec)
 
     def _cleanup(self, rec: dict) -> None:
@@ -671,7 +760,7 @@ class StepMode:
         except OSError as e:
             _log(f"record not written: {e}")
 
-    def _run_inner(self, req: dict, rec: dict):
+    def _run_inner(self, req: dict, rec: dict, ticket: list):
         cfg = self.cfg
         req = self._clean_history(req, rec)
         t_start = time.perf_counter()
@@ -735,6 +824,11 @@ class StepMode:
         round_i = 0
         inside_closed = False              # becomes true once a continuation has written answer text
         while True:
+            # the machine is taken alone: the other chats end their replies first
+            t_gate = time.perf_counter()
+            for _ in self.gate.upgrade(ticket, self.cfg.donor_timeout_s):
+                yield KEEPALIVE
+            rec["gate_wait_s"] = round(time.perf_counter() - t_gate, 2)
             # STOP the host's decode, take its text so far
             self.host.stop()
             t_wait = time.perf_counter()
@@ -746,6 +840,10 @@ class StepMode:
             # EVICT: the host (Qwen) goes through its own unload: its RAM and its card share go back to the machine
             t = time.perf_counter()
             r = self.host.unload()
+            while r == "busy" and time.perf_counter() - t < self.cfg.donor_timeout_s:   # a request from outside the step is ending
+                time.sleep(0.5)
+                yield KEEPALIVE
+                r = self.host.unload()
             rec["evict"] = {"unload": {"ms": round((time.perf_counter() - t) * 1000), "reply": r}}
             _log(f"host UNLOAD: {r}")
             if r not in ("unloaded", "not loaded"):
@@ -872,6 +970,8 @@ class StepMode:
                     continue
                 if p2["first_event_s"] is None:
                     p2["first_event_s"] = round(time.perf_counter() - t, 4)
+                    rec["reloaded"] = True            # the host is up again: the other chats may run beside this continuation
+                    self.gate.downgrade(ticket)
                 tail.append(text)
                 tailf.append((f2, text))
                 if f2 not in THINK:
@@ -889,7 +989,7 @@ class StepMode:
                         loop_ended = True
                     break
             gen2.close()
-            if loop_ended:
+            if loop_ended and ticket[0] == "alone":   # beside other chats a bare STOP could end theirs; closing the stream ends ours
                 self.host.stop()
                 t_wait = time.perf_counter()
                 while self.host.busy() and time.perf_counter() - t_wait < 60:

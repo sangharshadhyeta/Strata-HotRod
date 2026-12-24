@@ -6955,6 +6955,7 @@ def make_handler(svc: Service):
             self.answer_started = True
             done = threading.Event()
             sock = self.connection
+            owner = threading.get_ident()      # this request's own streams, not another chat's
 
             def watch():                       # Esc / Ctrl+C / a closed tab: the step has nothing to write while a prompt is read, so ask the socket
                 while not done.wait(0.5):
@@ -6966,7 +6967,7 @@ def make_handler(svc: Service):
                     except (OSError, ValueError):
                         return
                     if gone:
-                        svc.sequential.client_gone()
+                        svc.sequential.client_gone(owner)
                         return
 
             threading.Thread(target=watch, name="step-client-watch", daemon=True).start()

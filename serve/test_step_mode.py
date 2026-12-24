@@ -251,6 +251,74 @@ class StepModeEvict(unittest.TestCase):
         with open(os.path.join(self.tmp, "rec", "step_001.json"), encoding="utf-8") as f:
             return json.load(f)
 
+    # ---- two chats at once ----------------------------------------------------------------------------------------------
+    def both(self, sm, n=2):
+        out = [None] * n
+
+        def one(i):
+            out[i] = b"".join(self.run_step(sm, self.request())).decode()
+
+        ts = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(60)
+            self.assertFalse(t.is_alive())
+        return out
+
+    def test_two_chats_without_a_hand_off_run_side_by_side(self):
+        self.srv.host_stall, self.srv.host_tool_call = 2, True
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        t0 = time.perf_counter()
+        out = self.both(sm)
+        self.assertLess(time.perf_counter() - t0, 3.6)     # one after the other would be 4 s and more
+        self.assertTrue(all("[DONE]" in o for o in out))
+        self.assertEqual(self.log.count("UNLOAD"), 0)
+
+    def test_a_hand_off_waits_until_the_other_chat_has_ended(self):
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        other = [sm.gate.enter(5)]                         # another chat is running
+        result = []
+        t = threading.Thread(target=lambda: result.extend(self.run_step(sm, self.request())), daemon=True)
+        t.start()
+        time.sleep(2.5)
+        self.assertEqual(self.log.count("UNLOAD"), 0)
+        self.assertEqual(self.log.count("STOP"), 0)        # no bare STOP while the other chat decodes
+        sm.gate.leave(other)
+        t.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertGreaterEqual(self.log.count("UNLOAD"), 1)
+        self.assertIn(SM.KEEPALIVE, result)
+        self.assertFalse(sm.writing)
+
+    def test_two_chats_that_both_hand_off_take_turns(self):
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        out = self.both(sm)
+        self.assertTrue(all("[DONE]" in o and "server_error" not in o for o in out), out)
+        self.assertEqual(self.log.count("UNLOAD"), 2)
+        self.assertEqual((sm.gate.shared, sm.gate.alone), (0, False))
+
+    def test_a_hang_up_closes_only_that_chats_streams(self):
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        closed = []
+
+        class R:
+            def __init__(self, name):
+                self.name = name
+
+            def close(self):
+                closed.append(self.name)
+
+        sm._open = [(1, R("one")), (2, R("two"))]
+        sm.client_gone(2)
+        self.assertEqual(closed, ["two"])
+
+    def test_a_stream_closed_before_its_first_piece_gives_its_place_back(self):
+        sm = self.make(FakeHost(self.log), FakeLaunch(self.log))
+        _ctype, gen = sm.serve_donor(self.request())
+        gen.close()
+        self.assertEqual((sm.gate.shared, sm.gate.alone), (0, False))
+
     def test_a_restart_continues_the_record_numbering(self):
         os.makedirs(os.path.join(self.tmp, "rec"))
         for name in ("step_003.json", "step_041.json", "removed.json"):
