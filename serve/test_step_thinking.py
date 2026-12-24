@@ -131,16 +131,19 @@ class ContextTest(unittest.TestCase):
 
     def test_the_donor_launcher_gets_the_context_in_its_environment(self):
         import json, os, tempfile
+        from unittest import mock
         from serve import donor_start as DS
         d = tempfile.mkdtemp()
         out = os.path.join(d, "env.json")
         script = os.path.join(d, "l.sh")
         open(script, "w").write(f'#!/bin/bash\necho "$DUO_DONOR_CONTEXT" > {out}\nexit 1\n')
         os.chmod(script, 0o755)
+        # a test port, never the default 8102: start() stops whatever donor it finds on its port, and that was the live one
         dl = DS.DonorLaunch({"command": [script], "info": os.path.join(d, "i.json"), "health_url": "http://127.0.0.1:9/h",
-                             "health_model": "m", "log": os.path.join(d, "l.log")})
-        with self.assertRaises(Exception):
+                             "health_model": "m", "log": os.path.join(d, "l.log"), "port": 8158})
+        with mock.patch.object(DS, "_signal") as signalled, self.assertRaises(Exception):
             dl.start([], {}, 2, 1000, context=262144)
+        signalled.assert_not_called()
         self.assertEqual(open(out).read().strip(), "262144")
 
 
