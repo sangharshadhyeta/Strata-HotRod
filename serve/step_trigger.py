@@ -103,6 +103,26 @@ def pair_loop(lines: list, k: int, window: int) -> int | None:
     return min(pos for pos, s in tail if s in often)
 
 
+def exact_tail(text: str, max_unit: int, copies: int) -> int | None:
+    """Copies back to back with nothing else between them, wherever the line ends fall (a sentence repeated inside one line has no
+    repeated line): the text ends with a piece of ONE_MIN_CHARS..max_unit characters written `copies` times in a row, at least
+    LINE_MIN_CHARS characters of it. Returns the position where the run began, None when there is none. A shorter smallest period
+    (rules of dashes, "0, 0, 0") is not a loop."""
+    n = len(text)
+    for p in range(1, max_unit + 1):
+        if p * copies > n:
+            return None
+        if text[n - 1] != text[n - 1 - p] or text[n - p * (copies - 1):] != text[n - p * copies:n - p]:
+            continue
+        if p < ONE_MIN_CHARS or not text[n - p:].strip():
+            return None
+        k = n - p * copies
+        while k > 0 and text[k - 1] == text[k - 1 + p]:
+            k -= 1
+        return k if n - k >= LINE_MIN_CHARS else None
+    return None
+
+
 def chunk_ranges(n_chars: int, width: int = C) -> list:
     return [(a, min(n_chars, a + width)) for a in range(0, n_chars, width)]
 
@@ -325,6 +345,21 @@ class Trigger:
         self.lines = []
         self.line = []
         self.line_at = 0
+        self.text = ""
+        self.exact = bool(th.get("FAST_EXACT"))         # the fast paths take only back-to-back copies (24 Dec, the user's rule)
+
+    def _exact(self, s: str) -> bool:
+        """The exact-copies check inside lines, at every event."""
+        self.text += s
+        if self.fired is not None or self.th.get("S_REPEAT") is None:
+            return False
+        copies = max(2, int(self.th.get("LINE_COPIES", LINE_COPIES)))
+        at = exact_tail(self.text, C, copies)
+        if at is None:
+            return False
+        self.rows = [{"i": 0, "start": at, "end": len(self.text), "S": 1.0, "two3": False}]
+        self.fired = 1
+        return True
 
     def _short_loop(self, s: str) -> bool:
         """The short-loop path, at every line the event completes. When it fires, rows is one row covering the repetition."""
@@ -341,7 +376,7 @@ class Trigger:
             self.line = []
             hit = None if level is None or self.fired is not None or copies < 2 else \
                 line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
-            if hit is None and whole and level is not None and self.fired is None:
+            if hit is None and whole and level is not None and self.fired is None and not self.exact:
                 at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
                 hit = None if at is None else (at, 1)
                 if at is None:
@@ -379,7 +414,7 @@ class Trigger:
         p = self.pos
         self.ev.append((t, s))
         self.pos += len(s)
-        if self._short_loop(s) or self._fast():
+        if self._short_loop(s) or (self._exact(s) if self.exact else self._fast()):
             return True
         if gap >= GAP:                                  # this event closes every burst that started before p
             n = self.ready
@@ -393,7 +428,7 @@ class Trigger:
     def final(self) -> bool:
         if self.fired is not None or self.pos == 0:
             return self.fired is not None
-        if self._fast():
+        if not self.exact and self._fast():
             return True
         n = -(-self.pos // C)
         self.ready = n

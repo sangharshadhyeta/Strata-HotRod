@@ -174,6 +174,9 @@ class StepConfig:
         self.fast_copies = int(step.get("fast_copies", ST.LINE_COPIES))
         if self.fast_lines < 1 or self.fast_copies < 2:
             raise ValueError('"sequential".step: fast_lines must be at least 1 and fast_copies at least 2')
+        # the fast method takes only copies back to back (its one-line, two-line and repeated-share rules are then off); similar repeats are
+        # the similarity signals' job (24 Dec, the user's rule)
+        self.fast_exact = bool(step.get("fast_exact", True))
         self.line_copies = int(step.get("line_copies", ST.ONE_COPIES))
         self.line_window = int(step.get("line_window", ST.ONE_WINDOW))
         if self.line_copies < 2 or self.line_window < self.line_copies:
@@ -260,7 +263,7 @@ class StepMode:
     """The step donor mode for one server. `host` is serve/sequential.ServiceHost (stop, unload, load, monitor, busy)."""
 
     def _thresholds(self, cfg: StepConfig) -> dict:
-        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_REPEAT_CHARS": cfg.fast_chars, "LINE_MAX": cfg.fast_lines, "LINE_COPIES": cfg.fast_copies, "ONE_COPIES": cfg.line_copies, "PAIR_COPIES": cfg.pair_copies, "PAIR_WINDOW": cfg.pair_window, "ONE_WINDOW": cfg.line_window, "S_CUT": cfg.cut_level}
+        return {**self._base_th, "S_REPEAT": cfg.fast_level, "S_REPEAT_CHUNKS": cfg.fast_chunks, "S_REPEAT_CHARS": cfg.fast_chars, "LINE_MAX": cfg.fast_lines, "LINE_COPIES": cfg.fast_copies, "ONE_COPIES": cfg.line_copies, "PAIR_COPIES": cfg.pair_copies, "PAIR_WINDOW": cfg.pair_window, "ONE_WINDOW": cfg.line_window, "S_CUT": cfg.cut_level, "FAST_EXACT": cfg.fast_exact}
 
     def reconfigure(self, seq_cfg: dict) -> None:
         """The saved step and sampling settings, taken up by the running server (POST /donor/settings): checked as at start, used

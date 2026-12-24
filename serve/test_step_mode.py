@@ -64,7 +64,7 @@ class Servers:
                         me.cont_loops_left -= 1
                         n, groups, loop_text = 120, 1, "Let me compute. We need 3 to the power 10 modulo 7. Reply with the final answer only. "
                     for i in range(n):
-                        d = {"reasoning_content": loop_text or ("and so it ended. " if cont else "the cat sat on the mat ")}
+                        d = {"reasoning_content": loop_text or (f"and so it ended {i}. " if cont else "the cat sat on the mat ")}
                         ev = {"choices": [{"index": 0, "delta": d, "finish_reason": None}]}
                         self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                         self.wfile.flush()

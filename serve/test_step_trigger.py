@@ -287,6 +287,28 @@ class DonorStepEnd(unittest.TestCase):
             T.donor_step_end(["a"] * 40, trace, cap=40, win=4)
 
 
+class FastExact(unittest.TestCase):
+    """The fast method with FAST_EXACT: only copies back to back; the similarity trigger is left as it was."""
+
+    def fires(self, text, **extra):
+        th = {"A": 1e9, "N": 1e9, "S": 1e9, "S_REPEAT": 0.9, "S_REPEAT_CHUNKS": 3, "FAST_EXACT": True, **extra}
+        tr = T.Trigger(th, emb=lambda texts: np.eye(len(texts), dtype=np.float32))
+        return any(tr.add(i * 0.01, text[i:i + 4]) for i in range(0, len(text), 4))
+
+    def test_block_and_single_line_copies(self):
+        self.assertTrue(self.fires("Let me read the file again and check the include order.\n" * 6))
+        self.assertTrue(self.fires("Let me check the file once more. " * 10))
+
+    def test_anything_between_the_copies(self):
+        text = "".join(f"Let me do it.\n\nI could start at line {k * 40} and go on from there.\n" for k in range(12))
+        self.assertFalse(self.fires(text))
+        self.assertTrue(self.fires(text, FAST_EXACT=False))
+
+    def test_short_periods_are_not_loops(self):
+        for text in ("-" * 300, "|---" * 60, "0, " * 120, " " * 600):
+            self.assertFalse(self.fires("The list follows.\n" + text))
+
+
 if __name__ == "__main__":
     unittest.main()
 
