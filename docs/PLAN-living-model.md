@@ -260,3 +260,13 @@ The capture stack was proved on the machine, end to end, with production safely 
 **Next:** the owner's Phase 1 gate (triage table: KEEP the capture stack, DUMP the ~46 redundant branches). The living
 model now has its model — heretic Qwen4-35B — and a proven capture path; the next step is pointing the idle trainer at
 the heretic capture ring. (Cleanup of the build dirs was declined — "let things be there.")
+## Ideas to try later, from the duo's loop work (24 Dec 2026)
+
+Neither is built or tested.
+
+- **Loops as training pairs.** In the duo, a looped stretch is the rejected answer and what got the work moving after the hand-off
+  is the preferred one: preference pairs in the sense of DESIGN-living-model 7.1, without asking the user anything. Needs the text or
+  token ids of both kept (the capture record A/B, or the duo's step records), and each pair read by hand before it is used.
+- **An anti-loop nudge.** A steering direction (DESIGN-living-model 7.2): activations on looping turns minus activations on normal
+  turns, pushed away from. Test it on held-out looping turns, with answers read by hand. Caution from this branch's own result
+  (DESIGN-living-model, START HERE): directly written edits did not transfer across texts.
