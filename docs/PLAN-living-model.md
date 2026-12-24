@@ -357,6 +357,55 @@ ring stays the training signal), and 109 loop preference pairs awaiting the owne
   (capture_ 108 + standin_ 63), identical to the 22-Dec binary**.
 - **Phase 4 (on-machine proof) waits for the owner's go-ahead (R4):** the folded engine has not run on the card.
 
+### Baby step 10 — Phase 4: the on-machine proof of the folded engine, and the look-ahead A/B (25 Dec)
+
+The folded engine ran on the card: it loads the production heretic model, serves, captures, and runs the built-in
+learner. The offline LAM2 file was refused on its layer count. Production was down 23:48:32 → 00:08:04 (~19.5 min).
+
+- **The run.** The test engine (`build-geo-fold/strata`, the geo shape-generic stack + capture) served on 8096 with
+  production's args (heretic pack, native GGUF, mtp, ple-patch, --vision, facts, --max-context 262144, --kv int8,
+  --spec 4, no --lora), the learned files retargeted into the test dir so production's `learned/` was never touched.
+  Production stopped cleanly (VRAM 11343 → 213 MiB); the engine was **ready in 40 s** (the model files were in the
+  page cache); the drive sent 3 prompts × 64 tokens = **192 decode tokens** with correct replies (the count and the
+  primes; the poem prompt returned 64 tokens of whitespace). Restored after: 8095 `loaded:true` on heretic at
+  00:08:04, VRAM back to 11315 MiB, one short chat through 8095, no leftover test processes; the failsafe stood down
+  on `phase4_done`. Log: `/root/.claude/jobs/743230e4/tmp/phase4_24dec.log`.
+- **Run A — the built-in learner (what production runs).** The engine loaded production's learner state
+  (`predictor-4cff62422541684c.bin`, copied into the test dir; "look-ahead learner: loaded …"). Its line over the
+  192 tokens: **leader hit rate d=1 84.6% vs plain 77.9%, d=2 75.7% vs plain 67.0%, d=4 70.0% vs plain 60.9%**
+  (81 windows, 21 trained, 0 resets). This confirms the offline holdout's verdict (baby step 7: the built-in's
+  89.9% cumulative top-1 at d=1 against the LAM2 file's 23.6%): the built-in stands at 84.6% on d=1 on just three
+  short prompts from a cold start.
+- **Run B — the LAM2 file (`STRATA_LA_MODEL=…/d-train-x-lam.bin`): refused on shape, not identity.** The engine's
+  line: "STRATA_LA_MODEL … on the CPU look-ahead (prompt path): NOT loaded (the routers stay its guess): a LAM2 file
+  for 256 experts, top-8: not loaded". The file's header is **41 layers** (`d_train_x.py` takes the GGUF metadata's
+  block_count — its run log says "model: 41 layers"; baby step 7's "39 layers" is the count of predictors present,
+  not the header), the engine's geometry is **40** ("STRATA_LA_LEARN: on, 40 layers"). The identity
+  `4cff62422541684c` matched (no "another model" refusal), and so did 256 experts, top-8 and hidden 2048 — the layer
+  count alone refused it. A future retry needs `d_train_x.py` to write the engine's layer count. Run B's engine also
+  never reached ready: the server's READY cap is the env `STRATA_ENGINE_READY_S` (default 900 s — the config key
+  `engine_ready_s` is dead in `serve/server.py`), and the engine thrashed RAM (the last 8 layers of the 16.97 GiB
+  resident-cache copy took 649 s; it started 2 s after run A's ~27 GB engine died): `EngineDied` at ~890 s. Run B
+  therefore has no hit-rate numbers; the refusal is the result.
+- **Capture from the folded binary: works.** Run A's segment `eng-02347067-00000000.cap` (644 241 B) parses to
+  **1680 kind-D records** (header `format=1, model=qwen4-geo-fold-test, fingerprint d5bb97ac1d9f879ec3a72fb2ee8881e5`;
+  first record: layer 0, `ids(32)` + `logits(32)`). It landed in the **production ring** `/mnt/nvme/strata-data/capture`,
+  not the test dir: the server's capture settings (`serve/capture.py`'s `settings()`) override the engine env's
+  `STRATA_CAPTURE_DIR` from the config key `capture_path` (unset → the default ring) and `STRATA_CAPTURE_FP` from the
+  prompt cache's fingerprint — a test config must set `capture_path`, the env is not enough. The samples are real
+  heretic routing (three short prompts); the ring's 4 GiB cap trims the oldest, so they age out on their own, and the
+  trainer reads the ring whatever the model tag. Run B wrote no records (its engine died before it decoded).
+- **Harness notes for the next on-machine run.** The test config should carry `capture_path` (the test dir);
+  `STRATA_ENGINE_READY_S` (env, not the config key) for slow cold starts; and two ~27 GB engines should not start
+  back-to-back without a RAM wait (run B's 649 s copy tail). `restart_8095.sh` is a trap: `lan_server2.py` reads the
+  stale `strata-iq3_s.json` (the iq3_s model, a deleted exe, and the Strata main-branch `serve/server.py`, which has
+  no "sequential"). `phase4_restore.sh` mirrored the live production launch instead (wt_duo's `serve/server.py`,
+  heretic `lan_cfg.json` from `lan_cfg.json.bak-phase4`, MemoryMax 30553407488) and worked; the test kit lives in
+  `/root/.claude/jobs/743230e4/tmp/phase4_test/`.
+- **Phase 4 verdict:** the folded engine is proved on the machine — production model loads, serves, captures (1680
+  kind-D records) and runs the built-in learner (d=1 84.6% vs plain 77.9%); the offline LAM2 file is refused on its
+  layer count (41 against the engine's 40), so the built-in online learner stands.
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
