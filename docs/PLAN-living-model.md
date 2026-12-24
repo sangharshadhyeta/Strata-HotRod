@@ -406,6 +406,56 @@ learner. The offline LAM2 file was refused on its layer count. Production was do
   kind-D records) and runs the built-in learner (d=1 84.6% vs plain 77.9%); the offline LAM2 file is refused on its
   layer count (41 against the engine's 40), so the built-in online learner stands.
 
+### Baby step 11 — Phase 4 (cont.): the LAM2 retrain, the on-machine B run, and the three fixes (25 Dec)
+
+The layer-count refusal is fixed, the file retrained, and the on-machine B run done: the LAM2 file now loads, and
+its d=1 predictor is near-random on the machine — the built-in online learner stands, now with a measured reason.
+Production was down 01:04:02 → 01:14:16 (10 min 14 s). Log: `/root/.claude/jobs/743230e4/tmp/phase4b_25dec.log`.
+
+- **The three fixes (commits `2cc94d1e2`, `a0784b253`).** `d_train_x.py`/`d_train.py` take the LAM2 layer count from
+  the data — the highest layer in the D records + 1 (the ring's records span layers 0..39; the GGUF's block_count 41
+  includes the next-token block) — `--layers` stays an override in `d_train.py`. `serve/server.py`: the config key
+  `engine_ready_s` is now honoured (set wins over the env `STRATA_ENGINE_READY_S`, else the 900 s default; it was
+  dead), and an UNSET `capture_path` no longer overrides the engine's `STRATA_CAPTURE_DIR` (only a set, non-empty
+  key does; `capture.settings()` treats a blank key as unset). `restart_8095.sh` now mirrors `phase4_restore.sh`
+  (heretic `lan_cfg.json` from the backup, wt_duo's server under the production scope) instead of the stale
+  `strata-iq3_s.json`. Tests: `serve/test_capture.py` ChildEnvCapture (3) and `serve/test_server.py`
+  `SilentEngine.test_ready_config`; the suite is 1156 tests, 315 s, OK (11 skipped) — the known-flaky sampler test
+  was green this run too.
+- **The retrain** (`tools/capture/d_train_run.sh`, `ulimit -v 4000000`, log
+  `/root/.claude/jobs/743230e4/tmp/d_train_rerun2_25dec.log`): read 4 934 520 D records, kept the newest 4000 steps
+  (the ring's 4 GiB cap now holds 2 requests), "model: 40 layers", 40 router matrices loaded. The written file's
+  header reads **40 layers**, 256 experts, hidden 2048, top-8, identity **4cff62422541684c** (40 934 468 bytes, 39
+  layers present — layer 0 has no lead). The held-out verdict: **top-1 21.6%, top-8 overlap 40.5%** (random top-8
+  3.1%) over 62 946 rows — the 24 Dec 23.6% was on a bigger ring; same order.
+- **Run B on the machine** (the folded engine on 8096, production's args, `cfg_phase4_B.json` with `capture_path`
+  set and `engine_ready_s: 3600`, env `STRATA_ENGINE_READY_S=1800`): ready in 445 s (the 16.97 GiB resident copy
+  again takes minutes; with 27 GiB of RAM free it finished, where 24 Dec's 649 s thrash died at the 900 s cap).
+  **STRATA_LA_MODEL loaded, not refused**: "loaded, 39 layers, 40 MiB of VRAM"; "routing-aware prefetch on (the next
+  layer's trained predictor, STRATA_LA_MODEL, file tier)". The drive: 3 prompts × 64 tokens = 192 decode tokens,
+  correct replies. **Capture landed in the test dir** this time (`capture_B/eng-02420254-00000000.cap`, **1720
+  kind-D records** — the `capture_path` fix working; run A's 1680 had gone to the production ring).
+- **The result — B's hit rates against A's and the holdout** (same 3 prompts, same engine):
+
+  | d | run A (built-in, production's state) | run B (LAM2 file via STRATA_LA_MODEL) |
+  |---|---|---|
+  | 1 | leader 84.6% vs plain 77.9% | leader 7.3% vs plain 3.1% |
+  | 2 | 75.7% vs 67.0% | 75.1% vs 66.4% |
+  | 4 | 70.0% vs 60.9% | 69.2% vs 60.5% |
+
+  d=2 and d=4 are run A's within noise (the file only replaces d=1). At d=1 the file's predictor matrix takes the
+  place of the plain router (layer l+1's router applied to layer l's x): **3.1%, which is random** (8/256 = 3.125%),
+  against the true router's 77.9% in run A. The online learner on top of the file recovers it to 7.3% (leaders r=4/8/16,
+  0 changes, trained in 6 of 24 windows) — still far below run A's 84.6%. And the offline holdout's 21.6% top-1 /
+  40.5% top-8 overlap overstates the on-machine fit: the holdout scores the ridge fit on the recovered x (the
+  top-32 subspace projection) against the D records' own top-32, while the engine applies the matrix to the true x
+  and scores the true routing's non-resident band. **Verdict: the built-in online learner stands; STRATA_LA_MODEL at
+  d=1 is a net loss on this machine** (it replaces a 77.9% baseline with a 3.1% one).
+- **The restore** (the fixed `restart_8095.sh`): production back 61 s after the restart was issued (the page cache
+  was warm; 24 Dec's cold restore took ~3.5 min) — 01:14:16 `loaded:true` on heretic, one short chat through 8095
+  (8 tokens, the same shape as 24 Dec's verify), VRAM 11269 MiB, no leftover test processes; the failsafe (60-min
+  deadline) stood down on `phase4b_done`.
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
