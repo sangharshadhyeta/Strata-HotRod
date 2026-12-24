@@ -37,9 +37,7 @@ import struct, sys
 from pathlib import Path
 import numpy as np
 
-# The default width (QFN's n_embd) for callers that pass no `hidden`.  The trace does not record its width: a caller that has the
-# model (its GGUF or its loaded router) passes n_embd, and the command line takes it from a GGUF given as its second argument.
-H = 2560
+H = 2560     # Qwen3.8's width: the old default of the callers written before the width became an argument; they pass hidden=H
 MARK_TOKENS, MARK_REQUEST, MARK_PREFILL, MARK_MIXPART = 0xFFFF, 0xFFFE, 0xFFFD, 0xFFFC
 MARK_GRADF, MARK_GRADL = 0xFFFA, 0xFFFB
 MARK_ATTNW = 0xFFF9
@@ -124,10 +122,19 @@ def _grad_rows_match(pos, tok, gpos, gtok):
     return all(int(p) in where and int(gtok[where[int(p)]]) == int(t) for p, t in zip(pos.tolist(), tok.tolist()))
 
 
-def iter_records(path, want_x=True, hidden=H):
+def _need_width(path, hidden):
+    """The trace records no width, so every reader needs the model's hidden size (n_embd, <arch>.embedding_length in its GGUF)."""
+    if hidden is None:
+        raise ValueError("%s: the trace does not record the model's hidden width; pass hidden= (n_embd, <arch>.embedding_length "
+                         "from the model's GGUF header)" % path)
+    if not (isinstance(hidden, int) and hidden > 0):
+        raise ValueError("%s: hidden= must be a positive integer, not %r" % (path, hidden))
+
+
+def iter_records(path, want_x=True, hidden=None):
     """Yields one dict per record, in file order.  kind is 'decode', 'tokens', 'request' or 'prefill'; `request` is the number of the request the
-    record belongs to (0 before the first request record, and always 0 in an RTR1 file).  `hidden` is the model's hidden size (n_embd): the
-    trace does not record it, so the caller gives it (H = 2560, Qwen3.8's, is the default for the older callers).
+    record belongs to (0 before the first request record, and always 0 in an RTR1 file).  `hidden` is the model's hidden size (n_embd),
+    required: the trace does not record it, and a call without it is refused.
       decode:  step, layer, n_tok, k, ids int16 [n_tok, k], x uint16 [n_tok, H] (None when want_x is False)
       tokens:  tok int32 [n_tok]
       request: n_prompt
@@ -135,6 +142,11 @@ def iter_records(path, want_x=True, hidden=H):
               plus xmix uint16 [n_tok, H] when a MIXPART record follows it, and attnw float32 [n_tok, M] when an ATTNW record follows
               it (with want_x; the keys are absent otherwise)
     A record cut off by the end of a still-growing file ends the iteration."""
+    _need_width(path, hidden)
+    return _iter_records(path, want_x, hidden)
+
+
+def _iter_records(path, want_x, hidden):
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     rtr2 = _is_rtr2(buf)
     size, off, request = len(buf), 4, 0
@@ -207,11 +219,12 @@ def iter_records(path, want_x=True, hidden=H):
             off += 8 + nt * dt.itemsize
 
 
-def read_trace(path, max_records=None, step_mod=1, want_x=True, hidden=H):
+def read_trace(path, max_records=None, step_mod=1, want_x=True, hidden=None):
     """Returns dict of arrays over TOKEN ROWS of the decode records: step, layer, pos (token index in its window), nt (window size), x (bf16 as uint16
     [n, hidden]), ids int16 [n, k], tok int32 (the row's token id, -1 when the trace has no token records or the pairing failed); also tok_paired /
-    tok_mismatch (windows).  Prefill and request records are skipped (see iter_records).  `hidden` is the model's n_embd (see iter_records).
+    tok_mismatch (windows).  Prefill and request records are skipped (see iter_records).  `hidden` is required (see iter_records).
     want_x=False leaves x empty (the inputs are most of the file; tools that need only the routing skip them)."""
+    _need_width(path, hidden)
     steps, layers, pos, nts, xs, ids = [], [], [], [], [], []
     pending, step_tok = [], {}                      # token records not yet paired; step -> that window's token ids
     paired = mismatch = 0

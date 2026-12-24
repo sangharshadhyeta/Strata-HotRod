@@ -6,13 +6,13 @@ Metrics: recall of the TRUE rank 0-1 experts (the ones the CPU computes today) a
 import sys
 import numpy as np
 import torch
-from trace_reader import read_trace, bf16_to_f32
+from trace_reader import H, read_trace, bf16_to_f32     # H: Qwen3.8's width, this script's width before the reader took one
 
 torch.set_num_threads(8)
 path = sys.argv[1]
 max_rec = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] != '0' else None
 step_mod = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-d = read_trace(path, max_rec, step_mod)
+d = read_trace(path, max_rec, step_mod, hidden=H)
 print("records", d["records"], "token rows", len(d["layer"]), flush=True)
 
 # group rows into [token, layer]: a token row is one (step, pos); keep only tokens that have all 48 layers

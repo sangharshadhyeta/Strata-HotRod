@@ -41,7 +41,7 @@ log = lambda *a: print(f"[{time.time()-t0:5.0f}s]", *a, flush=True)
 
 # ---- load (decode and prefill rows of the layers in NEED; request records give the request order)
 dec, pre, reqs, cur = {}, {}, [], None
-for r in iter_records(TRACE, want_x=True):
+for r in iter_records(TRACE, want_x=True, hidden=H):
     k = r["kind"]
     if k == "request":
         cur = r["request"]

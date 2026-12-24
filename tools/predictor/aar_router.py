@@ -104,14 +104,15 @@ def left_pad(w_partial, M):
     return torch.cat([pad, w_partial], dim=-1)
 
 
-def read_attnw_records(path):
+def read_attnw_records(path, hidden=None):
     """The ATTNW windows of an RTR2 router trace written by STRATA_ROUTER_TRACE_ATTNW (format: tools/predictor/trace_reader.py).
 
     Yields one dict per prefill record that has an attnw record: request, layer, pos [n] int32, tok [n] int32, w [n, M] float32.
     Uses trace_reader.iter_records with want_x=True, which also loads each prefill record's router input (the memmap is paged on
-    demand; the copy is per record).  The attnw key is absent with want_x=False, so this reader cannot skip the input."""
+    demand; the copy is per record).  The attnw key is absent with want_x=False, so this reader cannot skip the input.
+    `hidden` is the model's width (n_embd); None takes the reader's default (Qwen3.8's, trace_reader.H)."""
     import trace_reader
-    for rec in trace_reader.iter_records(path, want_x=True):
+    for rec in trace_reader.iter_records(path, want_x=True, hidden=hidden if hidden is not None else trace_reader.H):
         if rec.get("kind") != "prefill" or "attnw" not in rec:
             continue
         yield {"request": rec["request"], "layer": rec["layer"], "pos": rec["pos"], "tok": rec["tok"], "w": rec["attnw"]}

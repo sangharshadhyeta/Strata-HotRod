@@ -115,6 +115,11 @@ def read_trace(path, n_expert=N_EXPERT, n_layer=N_LAYER):
 
 
 def write_profile(path, ranked, n_expert=N_EXPERT, n_layer=N_LAYER):
+    if n_layer is None or n_expert is None:
+        raise ValueError("write_profile: the layer and expert counts are needed (read them from the model with --gguf)")
+    for layer, e in ranked:
+        if not (0 <= layer < n_layer and 0 <= e < n_expert):
+            raise ValueError(f"write_profile: pair ({layer}, {e}) is outside the model's {n_layer}x{n_expert}")
     table = [[-1] * n_expert for _ in range(n_layer)]
     for slot, (layer, e) in enumerate(ranked):
         table[layer][e] = slot
