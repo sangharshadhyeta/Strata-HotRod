@@ -5074,6 +5074,21 @@ class SilentEngine(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine_silence_s({"engine_silence_s": bad})
 
+    def test_ready_config(self):
+        """#1317: the config's "engine_ready_s" is honoured when set (it wins over the STRATA_ENGINE_READY_S
+        default); unset, the env-derived ENGINE_READY_S stands.  It was dead until 25 Dec: the env worked, the key did not."""
+        from serve import server as srv
+        with mock.patch.object(srv, "ENGINE_READY_S", 900.0):
+            self.assertEqual(srv.engine_ready_s({}), 900.0)
+            self.assertEqual(srv.engine_ready_s({"engine_ready_s": 3600}), 3600.0)
+            self.assertEqual(srv.engine_ready_s({"engine_ready_s": 1800.5}), 1800.5)
+            self.assertIsNone(srv.engine_ready_s({"engine_ready_s": 0}))   # 0 = wait for ever
+        with mock.patch.object(srv, "ENGINE_READY_S", None):
+            self.assertIsNone(srv.engine_ready_s({}))                       # the env's 0: wait for ever
+        for bad in (-1, "3600", True):
+            with self.assertRaises(ValueError):
+                srv.engine_ready_s({"engine_ready_s": bad})
+
 
 FAKE_LOST_STEP = '''import pathlib, sys, time
 mark = pathlib.Path(sys.argv[sys.argv.index("--mark") + 1])

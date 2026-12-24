@@ -206,6 +206,36 @@ class Ring(TempFolder):
                 cap.settings(bad, {})
 
 
+class ChildEnvCapture(TempFolder):
+    """25 Dec: the test engine's D records landed in the production ring - the server overrode the engine's
+    STRATA_CAPTURE_DIR from the config's capture_path even when the key was unset (the default ring was the value).
+    Only a capture_path that is set and non-empty may override the environment."""
+
+    def _env(self, cfg):
+        from serve.server import child_env
+        os.environ["STRATA_CAPTURE"] = "1"
+        self.addCleanup(os.environ.pop, "STRATA_CAPTURE", None)
+        return child_env(cfg)
+
+    def test_unset_capture_path_keeps_the_engine_env(self):
+        mine = os.path.join(self.tmp, "mine")
+        env = self._env({"capture": True, "env": {"STRATA_CAPTURE_DIR": mine}})
+        self.assertEqual(env["STRATA_CAPTURE"], "1")
+        self.assertEqual(env["STRATA_CAPTURE_DIR"], mine)          # the engine's own setting stands
+
+    def test_blank_capture_path_keeps_the_engine_env(self):
+        mine = os.path.join(self.tmp, "mine")
+        env = self._env({"capture": True, "capture_path": "  ", "env": {"STRATA_CAPTURE_DIR": mine}})
+        self.assertEqual(env["STRATA_CAPTURE_DIR"], mine)
+
+    def test_set_capture_path_overrides(self):
+        target = os.path.join(self.tmp, "ring")
+        env = self._env({"capture": True, "capture_path": target,
+                         "env": {"STRATA_CAPTURE_DIR": os.path.join(self.tmp, "mine")}})
+        self.assertEqual(env["STRATA_CAPTURE_DIR"], os.path.abspath(target))
+        self.assertTrue(os.path.isdir(target))
+
+
 class Regenerate(TempFolder):
     def test_same_prompt_is_replaced_and_the_continued_answer_is_kept(self):
         c = cap.Capture(self.dir, "fp", turn_id=TURN)

@@ -312,7 +312,9 @@ PP_SLACK = 3.0
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
 # load, a slow disk or a slow CPU encode is not a hang.  Only a process that says nothing at all for this long is
 # ended; the next request starts it again.
-# STRATA_ENGINE_READY_S / STRATA_VISION_READY_S / STRATA_VISION_ENCODE_S override them (0 = wait for ever, as before).
+# STRATA_ENGINE_READY_S / STRATA_VISION_READY_S / STRATA_VISION_ENCODE_S override them (0 = wait for ever, as before);
+# the config's "engine_ready_s" wins over STRATA_ENGINE_READY_S when it is set (it was dead until 25 Dec: the env
+# worked, the key did not, and a 1800 s cold start was killed at the 900 s cap).
 
 
 def _timeout_env(name: str, default: float) -> float | None:
@@ -3093,6 +3095,18 @@ def engine_silence_s(cfg: dict) -> float:
     return float(v)
 
 
+def engine_ready_s(cfg: dict) -> float | None:
+    """#1317: the config's "engine_ready_s" - seconds to wait for the engine's READY line before a start that has
+    not become ready is ended (the env STRATA_ENGINE_READY_S's ENGINE_READY_S otherwise; 0 = wait for ever).  A
+    config key that is set is honoured: it wins over the env.  ValueError for anything but a number >= 0."""
+    v = cfg.get("engine_ready_s")
+    if v is None:
+        return ENGINE_READY_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"engine_ready_s" must be a number of seconds >= 0 (0 = no limit), not {v!r}')
+    return None if v == 0 else float(v)
+
+
 def layer_split_value(cfg: dict) -> str:
     """#644: the config's "layer_split" as the engine's --layer-split value: "auto" (the default), or the FIRST LAYER of
     each later GPU's share - one rising number per GPU after the first, e.g. "24,36,42" for 4 GPUs (layers 0-23 on the
@@ -3663,7 +3677,12 @@ def child_env(cfg: dict) -> dict:
     cap_cfg = capture_mod.settings(cfg, env)         # the capture record on (STRATA_CAPTURE=1 or "capture": true): the engine's D records
     if cap_cfg is not None:                          # go to the same ring folder, under this build's fingerprint (src/core/capture_writer.cpp)
         env["STRATA_CAPTURE"] = "1"
-        env["STRATA_CAPTURE_DIR"] = cap_cfg["dir"]
+        # only a capture_path that is SET and non-empty sends the engine to the config's ring folder: an UNSET key
+        # must not override the environment's STRATA_CAPTURE_DIR (the 25 Dec test engine's D records landed in the
+        # production ring because this override happened unconditionally, with the default ring as its value)
+        cp = cfg.get("capture_path")
+        if isinstance(cp, str) and cp.strip():
+            env["STRATA_CAPTURE_DIR"] = cap_cfg["dir"]
         env["STRATA_CAPTURE_GIB"] = f"{cap_cfg['gib']:g}"
         env["STRATA_CAPTURE_FP"] = prompt_cache_fingerprint(cfg)
     env.setdefault("STRATA_RESIDENCY_FILE", RESIDENCY_FILE)   # the engine's expert map for the Monitor (residency_view)
@@ -8782,6 +8801,7 @@ def main() -> int:
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            globals()["ENGINE_READY_S"] = engine_ready_s(cfg)   # #1317: the config's engine_ready_s wins over the env (it was dead before)
             globals()["CLIENT_DEAD_S"] = client_dead_s(cfg)
             globals()["CLIENT_TIMEOUT_S"] = client_timeout_s(cfg)   # (read by make_handler when the server starts)
         except ValueError as e:

@@ -71,7 +71,10 @@ def settings(cfg: dict, env) -> dict | None:
     age = cfg.get("capture_max_age_d", DEFAULT_AGE_D)
     if isinstance(age, bool) or not isinstance(age, (int, float)) or age < 0:
         raise ValueError('config "capture_max_age_d" must be a number of days (0: no age limit)')
-    return {"dir": capture_dir(cfg.get("capture_path") or DEFAULT_DIR, cfg.get("cwd")), "gib": float(gib),
+    cp = cfg.get("capture_path")
+    if isinstance(cp, str) and not cp.strip():
+        cp = None                       # a blank capture_path counts as unset: the engine's own STRATA_CAPTURE_DIR stands
+    return {"dir": capture_dir(cp or DEFAULT_DIR, cfg.get("cwd")), "gib": float(gib),
             "max_age_d": float(age)}
 
 
