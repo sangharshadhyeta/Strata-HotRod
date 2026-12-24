@@ -73,6 +73,7 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve.telemetry import HISTORY  # noqa: E402  (the /metrics?hist=short trim; the sampler itself starts lazily)
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -4631,9 +4632,10 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
-    def metrics(self, all_requests=False, tl_after=None, tl_base=None) -> dict:
+    def metrics(self, all_requests=False, tl_after=None, tl_base=None, hist_short=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
-        the hardware (with a minute of history per series)."""
+        the hardware (with a minute of history per series).  `hist_short` trims every series to that minute, for a
+        poll from a tab that does not draw the Monitor's hour-long throughput chart."""
         with self.status_lock:
             s = dict(self.status)
             if self.live_reqs:                          # parallel requests: the newest one's status
@@ -4684,12 +4686,15 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        history = tel["history"]
+        if hist_short:
+            history = {k: v[-HISTORY:] for k, v in history.items()}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked), "residency": residency_view(),
                 "timeline": timeline_view(tl_after, tl_base),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+                tel["static"], "history": history, "time": now}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -6496,7 +6501,16 @@ def make_handler(svc: Service):
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
                 directory = ROOT / "serve" / "web"
-                if name.startswith("locales/"):
+                # The optional math renderer has two fixed assets and a flat
+                # directory of WOFF2 fonts. Keep the ordinary web route flat.
+                if name in ("vendor/katex/dist/katex.min.css", "vendor/katex/dist/katex.min.js"):
+                    directory = directory / "vendor" / "katex" / "dist"
+                    name = name.rsplit("/", 1)[1]
+                elif name.startswith("vendor/katex/dist/fonts/"):
+                    directory = directory / "vendor" / "katex" / "dist" / "fonts"
+                    name = name[len("vendor/katex/dist/fonts/"):]
+                    types = {".woff2": "font/woff2"}
+                elif name.startswith("locales/"):
                     # Translation catalogs are public web assets, like the scripts that load them.
                     name = name[len("locales/"):]
                     directory = directory / "locales"
@@ -6539,7 +6553,8 @@ def make_handler(svc: Service):
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     tl_after, tl_base = timeline_query(self.path)    # the Monitor's timeline rows since its last poll
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path, tl_after=tl_after, tl_base=tl_base))
+                    self._json(200, svc.metrics(all_requests="requests=all" in self.path, tl_after=tl_after,
+                                                tl_base=tl_base, hist_short="hist=short" in self.path))
                 return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():

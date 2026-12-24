@@ -16,11 +16,19 @@
   function newChat(now = Date.now(), rnd = Math.random()) {
     return {id: newChatId(now, rnd), title: "", time: now, messages: []};
   }
-  // the name in the list: what the user called it, else the first line of their first question, else the caller's word for "new"
-  function chatTitle(c, untitled = "New chat") {
+  // the name in the list: what the user called it, else (with auto-naming on) the first line of their
+  // first question, else the caller's word for "new". Auto-naming off: only a manual name shows.
+  function chatTitle(c, untitled = "New chat", auto = true) {
     if (c.title) return c.title;
+    if (auto === false) return untitled;
     const first = (c.messages.find((m) => m.role === "user") || {}).text || "";
     return first.split("\n")[0].trim().slice(0, TITLE_MAX) || untitled;
+  }
+  // a name for the list: the first question's first line, tidied to one line and cut with an ellipsis
+  function autoTitle(text, max = TITLE_MAX) {
+    const line = String(text || "").split("\n").map((s) => s.trim()).find(Boolean) || "";
+    if (!line) return "";
+    return line.length > max ? line.slice(0, max - 1) + "…" : line;
   }
 
   // pictures and files are kept as their names only: a data URL would fill the browser's storage
@@ -38,9 +46,9 @@
     return "older";
   }
   // the list for a search box: titles and message text, newest first
-  function filterChats(chats, query, untitled) {
+  function filterChats(chats, query, untitled, auto = true) {
     const q = String(query || "").trim().toLowerCase();
-    return chats.filter((c) => !q || chatTitle(c, untitled).toLowerCase().includes(q) ||
+    return chats.filter((c) => !q || chatTitle(c, untitled, auto).toLowerCase().includes(q) ||
                                c.messages.some((m) => (m.text || "").toLowerCase().includes(q)))
                 .sort((a, b) => b.time - a.time);
   }
@@ -83,7 +91,7 @@
     return {...newChat(now, rnd), title, parent: {id: chat.id, title: chatTitle(chat)}, messages: copy};
   }
 
-  const api = {TITLE_MAX, newChat, chatTitle, cleanMessages, cleanChat, groupKey, filterChats, lostAttachments, draftOf, rewind,
+  const api = {TITLE_MAX, newChat, chatTitle, autoTitle, cleanMessages, cleanChat, groupKey, filterChats, lostAttachments, draftOf, rewind,
                regenerate, editAnswer, branch};
   root.StrataHistory = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -8,11 +8,11 @@
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
 <link rel="stylesheet" href="web/app.css">
-<link rel="stylesheet" href="web/hotrod.css">
+<script src="web/appearance.js" data-modern-default></script>
 <script>
   // the theme before the first paint: the saved choice, else the system's
   try {
-    const t = localStorage.getItem("strata.theme") ||
+    const t = localStorage.getItem("strata.theme") || (document.documentElement.dataset.ui === "modern" && "dark") ||
       (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     document.documentElement.dataset.theme = t;
   } catch (e) {}
@@ -291,6 +291,8 @@
         </div>
         <div class="toggle-row"><span data-i18n="ui.dark_theme">Dark theme</span>
           <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme" data-i18n-label="ui.dark_theme"></button></div>
+        <div class="toggle-row" id="ui-choice"><span data-i18n="modern.interface">Interface</span>
+          <a class="st-btn st-btn--secondary" id="ui-link" href="?ui=modern">Modern UI</a></div>
         <p class="muted small"><span data-i18n="ui.chats_settings_and_the_key_are_kept_in_this_browser_only">Chats, settings and the key are kept in this browser only.</span>
           <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer" data-i18n="ui.strata_on_github">Strata on GitHub</a></p>
       </div>
@@ -374,6 +376,9 @@
       <div class="toggle-row"><span><span data-i18n="drawer.edit">Edit and rewind messages</span><br><span class="muted small"
         data-i18n="drawer.editNote">edit an answer, ask for a new one, or go back to an earlier message (with an Undo)</span></span>
         <button class="st-toggle" id="s-edit" role="switch" aria-checked="false" aria-label="Edit and rewind messages" data-i18n-label="drawer.edit"></button></div>
+      <div class="toggle-row"><span><span data-i18n="drawer.autoName">Auto chat name</span><br><span class="muted small"
+        data-i18n="drawer.autoNameNote">name a chat from its first question, so the list reads well from the start</span></span>
+        <button class="st-toggle" id="s-autoname" role="switch" aria-checked="true" aria-label="Auto chat name" data-i18n-label="drawer.autoName"></button></div>
       <div class="st-field">
         <label class="st-label" for="s-busy"><span data-i18n="drawer.busy">When you send while it is answering</span></label>
         <div class="seg seg--3" id="s-busy" role="radiogroup" aria-label="When you send while it is answering" data-i18n-label="drawer.busy">
@@ -402,9 +407,27 @@
 <script src="web/prose-direction.js"></script>
 <script src="web/browser-mcp.js"></script>
 <script src="web/app.js"></script>
-<script src="web/recorder.js"></script>
-<script src="web/gauges.js"></script>
-<script src="web/controls.js"></script>
-<script src="web/flip.js"></script>
+<script>
+  // Mount one set of controls before the first metrics response. The classic
+  // scripts use globals from app.js and run in their original order.
+  if (document.documentElement.dataset.ui === "modern") {
+    import("./web/modern.js").then(({mount}) => { mount(); start(); }).catch(error => {
+      console.error(error);
+      document.body.textContent = "";
+      const link = document.createElement("a");
+      link.href = "?ui=classic";
+      link.textContent = "Could not load Modern UI. Open Classic";
+      document.body.append(link);
+    });
+  } else {
+    for (const name of ["recorder", "gauges", "controls", "flip"]) {
+      const script = document.createElement("script");
+      script.async = false;
+      script.src = "web/" + name + ".js";
+      document.body.append(script);
+    }
+    start();
+  }
+</script>
 </body>
 </html>

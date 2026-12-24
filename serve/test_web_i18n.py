@@ -141,6 +141,15 @@ class Route(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
 
+    def test_offline_math_assets(self):
+        base = "/web/vendor/katex/dist/"
+        for name, mime in (("katex.min.css", "text/css"), ("katex.min.js", "javascript"),
+                           ("fonts/KaTeX_Main-Regular.woff2", "font/woff2")):
+            code, content_type, body = self.get(base + name)
+            self.assertEqual(code, 200)
+            self.assertIn(mime, content_type)
+            self.assertTrue(body)
+
     def test_scripts_still_only_from_their_types(self):
         self.assertEqual(self.get("/web/i18n.js")[0], 200)
         self.assertEqual(self.get("/web/i18n.html")[0], 404)

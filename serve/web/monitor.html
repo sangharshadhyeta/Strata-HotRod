@@ -5,6 +5,7 @@
 <title data-i18n="ui.strata_hotrod_api_monitor">Strata HotRod API Monitor</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
+<script src="/web/appearance.js" data-modern-default data-monitor></script>
 <style>
 *{box-sizing:border-box}body{margin:0;background:var(--st-bg);color:var(--st-ink);font:15px/1.5 var(--st-font)}
 button,input,select{font:inherit}button{cursor:pointer;color:inherit;background:var(--st-surface-2);border:1px solid var(--st-line);border-radius:9px;padding:8px 13px}button:hover{border-color:var(--st-accent)}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--st-focus);outline-offset:3px}[hidden]{display:none!important}
@@ -19,7 +20,7 @@ html[dir="rtl"] .fact b{direction:ltr;unicode-bidi:isolate}html[dir="rtl"] .bran
 <script defer src="/web/monitor.js"></script>
 </head>
 <body>
-<header><div class="brand">Strata <span data-i18n="ui.local_inference">Local inference</span></div><div class="controls"><select id="monitor-lang" aria-label="Language" data-i18n-label="settings.language"></select><button id="key" data-i18n="ui.api_key">API key</button><button id="theme" aria-label="Switch color theme" data-i18n-label="ui.switch_color_theme" data-i18n="theme.title">Light / dark</button></div></header>
+<header><div class="brand"><a href="./#monitor" style="color:inherit;text-decoration:none">Strata</a> <span data-i18n="ui.local_inference">Local inference</span></div><div class="controls"><select id="monitor-lang" aria-label="Language" data-i18n-label="settings.language"></select><button id="key" data-i18n="ui.api_key">API key</button><button id="theme" aria-label="Switch color theme" data-i18n-label="ui.switch_color_theme" data-i18n="theme.title">Light / dark</button></div></header>
 <main>
 <div class="top"><div><h1 data-i18n="ui.api_monitor">API Monitor</h1><p class="sub" data-i18n="ui.model_status_and_every_request_in_one_place">Model status and every request, in one place.</p></div><div class="controls"><button id="load" class="primary" disabled data-i18n="ui.load_model">Load model</button><button id="unload" disabled data-i18n="ui.unload_model">Unload model</button></div></div>
 <div id="error" class="notice" role="status" hidden></div>

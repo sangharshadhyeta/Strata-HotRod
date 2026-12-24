@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 let selected = null, detail = null, pane = "input", records = [], state = null, operating = false, stamp = "", actionError = "";
 let apiKey = sessionStorage.getItem("strata.monitor.key") || "";
-document.documentElement.dataset.theme = localStorage.getItem("strata.theme") || "dark";
+try { document.documentElement.dataset.theme = localStorage.getItem("strata.theme") || "dark"; } catch (_) {}
 const seconds = n => typeof n === "number" ? `${n.toFixed(2)} s` : "—";
 const speed = n => typeof n === "number" ? n.toFixed(1) : "—";
 const active = r => !["completed", "error", "disconnected"].includes(r.state);

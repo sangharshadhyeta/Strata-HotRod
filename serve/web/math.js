@@ -109,8 +109,19 @@
     return task;
   }
 
+  // A display formula wider than the answer shrinks to fit instead of adding a
+  // scrollbar: KaTeX sizes itself in em, so the slot's font-size scales the whole
+  // formula. A formula still too wide keeps the thin scrollbar as a fallback.
+  function fit(slot) {
+    if (slot.dataset.display !== "1") return;
+    slot.style.fontSize = "";
+    const width = slot.clientWidth;
+    if (!width || slot.scrollWidth <= width + 1) return;
+    const base = parseFloat(getComputedStyle(slot).fontSize) || 16;
+    slot.style.fontSize = `${Math.max(9, base * width / slot.scrollWidth).toFixed(2)}px`;
+  }
   function place(slot, r, tr) {
-    if (r.ok) slot.replaceChildren(r.element.cloneNode(true));
+    if (r.ok) { slot.replaceChildren(r.element.cloneNode(true)); fit(slot); }
     else { slot.dataset.mathError = r.reason; slot.title = tr ? tr("math.source", "Math source ({reason})", {reason: r.reason}) : "Math source (" + r.reason + ")"; }
   }
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
