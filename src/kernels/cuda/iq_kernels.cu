@@ -3617,6 +3617,10 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
 }
 
+bool native_expert_shape_pinned(int64_t n_embd, int64_t n_ff) noexcept {
+    return expert_tile(n_embd, n_ff).n_embd != 0;   // the fallback tile has n_embd 0
+}
+
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
     NativeExpertLayout L;
     L.gu_type = gu_type;

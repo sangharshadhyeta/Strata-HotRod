@@ -13,7 +13,9 @@
 
 #include "strata/artifact/model_family.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace strata::core {
 
@@ -139,11 +141,12 @@ struct GeometryField {
     int64_t ModelGeometry::*field;
 };
 
-/// The integer fields every supported geometry must match exactly.  The expert count, the top-k, the MTP count and
-/// the vocabulary are left out: they are run-time sizes or follow from the tensors, as before.
+/// The integer fields every supported geometry must match exactly: the trunk (attention, GDN, residual, indexer).  The
+/// depth (block_count) and the expert FFN width (expert_feed_forward_length) are not here: they are checked limits,
+/// `geometry_limit_refusal`.  The expert count, the top-k, the MTP count and the vocabulary are left out too: they are
+/// run-time sizes or follow from the tensors.
 inline constexpr GeometryField kShapeFields[] = {
     {"embedding_length", &ModelGeometry::n_embd},
-    {"block_count", &ModelGeometry::n_layers},
     {"full_attention_interval", &ModelGeometry::qsa_interval},
     {"ssm.state_size", &ModelGeometry::ssm_state_size},
     {"ssm.group_count", &ModelGeometry::ssm_k_heads},
@@ -160,7 +163,6 @@ inline constexpr GeometryField kShapeFields[] = {
     {"attention.indexer.top_k", &ModelGeometry::idx_top_k},
     {"hyper_connection.count", &ModelGeometry::hc},
     {"hyper_connection.low_rank", &ModelGeometry::hc_lr},
-    {"expert_feed_forward_length", &ModelGeometry::n_ff},
 };
 
 /// Result of `match_supported_geometry`.  When `ok` is false, `key`/`got`/`want` name the first differing field of
@@ -212,6 +214,46 @@ inline GeometryMatch match_supported_geometry(const ModelGeometry& g) {
         }
     }
     return best;
+}
+
+/// The expert-FFN alignment the parametric expert and shared-expert kernels need: the hidden row (n_ff values) is cut into
+/// 32-value blocks (the q8_1 activation of the down projection, the Q8_0 / IQ4_NL down rows, native_expert_grouped's
+/// `n_ff % 32` check).  K-quant down rows need whole 256-value superblocks on top of this; that depends on the layer's
+/// down type, so the per-layer start-up check (generate.cpp, native_expert_supported: `n_ff % d_qk`) refuses it there.
+inline constexpr int64_t kExpertFfnAlign = 32;
+
+/// The depth, expert-count and expert-FFN-width limits: the checked values that are not table entries.  Call it after
+/// `match_supported_geometry` (the trunk), so a trunk mismatch is named first.  When `g` breaks a limit, writes the
+/// refusal (the GGUF key, the value, and the bound it breaks) into `buf` and returns true; else returns false.
+inline bool geometry_limit_refusal(const ModelGeometry& g, char* buf, std::size_t cap) {
+    if (g.n_layers < 1 || g.n_layers > kBuildMaxLayers) {
+        std::snprintf(buf, cap, "qwen4exp.block_count gives %lld trunk layers, this build holds 1..%lld (kBuildMaxLayers)",
+                      (long long) g.n_layers, (long long) kBuildMaxLayers);
+        return true;
+    }
+    // the layers come in groups of qsa_interval (one full attention layer per group), so a count that is not a multiple
+    // ends in a partial group.  (qsa_interval >= 1 here: the trunk match checked it.)
+    if (g.qsa_interval >= 1 && g.n_layers % g.qsa_interval) {
+        std::snprintf(buf, cap, "qwen4exp.block_count gives %lld trunk layers, not a multiple of full_attention_interval (%lld)",
+                      (long long) g.n_layers, (long long) g.qsa_interval);
+        return true;
+    }
+    if (g.n_expert < 1 || g.n_expert > kBuildMaxExperts) {
+        std::snprintf(buf, cap, "qwen4exp.expert_count = %lld, this build holds 1..%lld (kBuildMaxExperts)",
+                      (long long) g.n_expert, (long long) kBuildMaxExperts);
+        return true;
+    }
+    if (g.n_ff < kExpertFfnAlign || g.n_ff % kExpertFfnAlign != 0) {
+        std::snprintf(buf, cap, "qwen4exp.expert_feed_forward_length = %lld, the expert kernels take a positive multiple of %lld "
+                      "(the 32-value blocks of an expert's hidden row)", (long long) g.n_ff, (long long) kExpertFfnAlign);
+        return true;
+    }
+    if (g.n_ff_shexp != g.n_ff) {   // read_geometry checks the file; a caller that builds a geometry by hand is checked here too
+        std::snprintf(buf, cap, "qwen4exp.expert_shared_feed_forward_length = %lld and expert_feed_forward_length = %lld: "
+                      "the shared expert is read with the routed experts' width", (long long) g.n_ff_shexp, (long long) g.n_ff);
+        return true;
+    }
+    return false;
 }
 
 /// The block geometry of a ggml type an expert's matrix can carry: elements per block and bytes per block.  These are

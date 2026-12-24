@@ -629,7 +629,12 @@ bool MtpDrafter::slots_load(const std::string& rt_dir, std::string& err) {
     // expert that is not in a slot is computed from its RAM copy.  No loader thread here.  If the RAM copy cannot be made, the
     // stand-in mode stays (fd and loader as below).
     // (on by default since 31 Oct; STRATA_MTP_ZC=0: the stand-in mode with the disk loader)
-    if (const char* zv = std::getenv("STRATA_MTP_ZC"); zv == nullptr || std::atoi(zv) != 0) {
+    // (the drafter's zero-copy marks run its routing at its own (experts, k): a drafter shape with no compiled instance keeps the stand-in mode)
+    const char* zc_env = std::getenv("STRATA_MTP_ZC");
+    const bool zc_req = zc_env == nullptr || std::atoi(zc_env) != 0;
+    if (zc_req && !strata::kernels::native_router_topk_supported((int) ne_, (int) k_))
+        strata::kernels::route_shape_off_note("STRATA_MTP_ZC (the drafter's experts in pinned RAM)", (int) ne_, (int) k_);
+    if (zc_req && strata::kernels::native_router_topk_supported((int) ne_, (int) k_)) {
         const size_t total = (size_t) ne_ * blob;
         std::string why;
         uint8_t* zh = nullptr;

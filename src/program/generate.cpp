@@ -3251,7 +3251,7 @@ static void loop_cap_shrink(const std::string& what, int64_t deficit_b) {
 // / ple_shape_supported), so support is decided by the shape alone.  Returns "" when all of them support it, else the first
 // that does not, named, and the run is refused before anything is loaded.  Kernels that a switch reaches and that fall back to
 // the generic path for another shape are not refusals (their notes are printed where the switch is read).
-static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, int64_t k, bool remote_expert_opt, bool loop_on) {
+static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, int64_t k) {
     using namespace strata::kernels;
     const auto refuse = [](const std::string& kernel, const std::string& shape) {
         return kernel + " has no instance for " + shape;
@@ -3269,17 +3269,20 @@ static std::string kernel_shape_refusal(const strata::core::ModelGeometry& g, in
                             std::to_string(g.hc_lr);
     if (!fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) return refuse("the fused residual read (fused_gr.cu)", res);
     if (!ple_shape_supported((int) g.n_embd, (int) g.hc)) return refuse("the PLE kernels (ple.cu, native_ple_postops.cu)", res);
+    // The plain routing runs any (experts, k) with experts 1..kBuildMaxExperts and k 1..kRouteMaxK (route_shapes.hpp); the features whose
+    // kernels have only the pinned shapes are switched off for another shape, with a note (switch_off_for_shape below), not refused here.
     const std::string moe = std::to_string(g.n_expert) + " experts and top-" + std::to_string(k);
-    if (!route_k_supported((int) k) || g.n_expert < 1 || g.n_expert > strata::core::kBuildMaxExperts)
-        return refuse("the route kernels (native_router.cu)", moe);
+    if (k < 1 || k > strata::kernels::kRouteMaxK || g.n_expert < 1 || g.n_expert > strata::core::kBuildMaxExperts)
+        return refuse("the route kernels (native_router.cu)", moe + " (the routing takes 1..kRouteMaxK = 16 experts a token)");
     if (!gdn_state_shape_supported(g.ssm_state_size))
         return refuse("the GDN kernels (native_gdn.cu, fused_gdn.cu, verify_kernels.cu)",
                       "a state size of " + std::to_string(g.ssm_state_size));
-    if (remote_expert_opt && !strata::core::remote_expert_opt_shape_supported(g.n_embd, k))
-        return refuse("--remote-expert-opt (remote_expert_opt.cu)", res + " and top-" + std::to_string(k));
-    if (loop_on && !loop_records_k_supported(k))
-        return refuse("--loop-adapter (the loop's pick records, k a token: verify.cpp, prefill.cpp)", "top-" + std::to_string(k));
     return {};
+}
+
+// A switch whose kernels have no instance for this shape is off for it: one note, then the run goes on without it.
+static void switch_off_for_shape(const char* what, const char* shape_text) {
+    std::fprintf(stderr, "strata generate: %s is off for %s: its kernels have no instance for that shape\n", what, shape_text);
 }
 
 // STRATA_LOOKAHEAD_PROMOTE_VRAM: the measured host time per CPU-computed expert (us), the decode cost of a RAM-tier expert the VRAM tier would serve.
@@ -4884,10 +4887,37 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 if (std::getenv("STRATA_QWEN4_EXPERIMENTAL") != nullptr)
                     std::fprintf(stderr, "strata generate: STRATA_QWEN4_EXPERIMENTAL is ignored: the kernels' shape check decides\n");
                 {
-                    const std::string refusal = kernel_shape_refusal(g, K, o.remote_expert_opt, !o.loop_adapter.empty());
+                    const std::string refusal = kernel_shape_refusal(g, K);
                     if (!refusal.empty()) {
                         std::fprintf(stderr, "strata generate: %s: %s; this build cannot run this model's shape with it\n",
                                      o.native_preset.c_str(), refusal.c_str());
+                        return 1;
+                    }
+                    // the switches whose kernels have instances for the pinned shapes only: off for this shape, one note each
+                    const std::string moe_shape = std::to_string(g.n_expert) + " experts, top-" + std::to_string(K);
+                    if (o.remote_expert_opt && !strata::core::remote_expert_opt_shape_supported(g.n_embd, K)) {
+                        switch_off_for_shape("--remote-expert-opt", moe_shape.c_str());
+                        o.remote_expert_opt = false;
+                    }
+                    if (!o.loop_adapter.empty() && !strata::kernels::loop_records_k_supported(K)) {
+                        switch_off_for_shape("--loop-adapter", moe_shape.c_str());
+                        o.loop_adapter.clear();
+                    }
+                    // the S26 / V2K expert kernels (iq_kernels.cu) have instances for the tiled shapes only; another expert width
+                    // runs the generic kernels (the env switch is read there and stays off by itself): one note, when it was set
+                    if (!strata::kernels::native_expert_shape_pinned(g.n_embd, g.n_ff)) {
+                        const char* s26 = std::getenv("STRATA_EXPERT_V2");
+                        const char* v2k = std::getenv("STRATA_EXPERT_V2K");
+                        if ((s26 && s26[0] == '1') || (v2k && v2k[0] == '1')) {
+                            const std::string ffn_shape = std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff) + " experts";
+                            switch_off_for_shape("STRATA_EXPERT_V2 / STRATA_EXPERT_V2K (the S26 and V2K expert kernels)", ffn_shape.c_str());
+                        }
+                    }
+                    // the remote expert tier's window buffers hold kRemoteMaxTopK picks a token (remote_experts.cpp CAP): not a switch, a memory
+                    // tier, so the run stops here with the reason rather than failing mid-window
+                    if (K > strata::core::kRemoteMaxTopK && (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0)) {
+                        std::fprintf(stderr, "strata generate: --expert-cache-device1..3 holds up to %lld picks a token; this model routes top-%lld\n",
+                                     (long long) strata::core::kRemoteMaxTopK, (long long) K);
                         return 1;
                     }
                 }
@@ -8665,6 +8695,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     auto open_peer = [&](int reserve_mib) {
         return peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, reserve_mib, o.peer_slots, err);
     };
+    if (o.peer_device >= 1 && g.n_expert_used > 10) {   // the peer tier's window tables hold MAXT x 10 entries (peer_experts.cpp CAP)
+        switch_off_for_shape("--peer-device (the second GPU's expert tier)",
+                             (std::to_string(g.n_expert) + " experts, top-" + std::to_string(g.n_expert_used)).c_str());
+        o.peer_device = -1;
+    }
     if (o.peer_device >= 1) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
@@ -9663,7 +9698,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
+        std::fprintf(stderr, "strata generate: token graph captured (%lld layers, one launch per token)\n",
+                     (long long) g.n_layers);
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
@@ -13505,7 +13541,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     }
                 }
                 if (rounds_seen % 5 == 0) {
-                    unsigned long long dt[48];
+                    unsigned long long dt[strata::kernels::kRouteDetailEntries];
                     strata::kernels::route_detail_read(dt);
                     if (dt[11] > 0) {
                         std::fprintf(stderr, "strata serve: ROUTE router weight at rank 0..9 (%% of the row):");
@@ -21060,8 +21096,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // STRATA_TRACE_ADAPT: how many picks a stand-in served in this request's decode windows (the kernel's detail counters: the replaced picks by
             // weight bucket [16..21] over the layer-rows [11]) - the number the quality swaps (STRATA_SWAP2_MAX) are meant to lower
             if (static const bool trace_standin = std::getenv("STRATA_TRACE_ADAPT") != nullptr; trace_standin && produced_n > 0) {
-                static unsigned long long prev_det[48] = {};
-                unsigned long long det[48] = {};
+                static unsigned long long prev_det[strata::kernels::kRouteDetailEntries] = {};
+                unsigned long long det[strata::kernels::kRouteDetailEntries] = {};
                 strata::kernels::route_detail_read(det);
                 unsigned long long repl = 0, poor = 0;
                 for (int b = 16; b < 22; ++b) repl += det[b] - prev_det[b];
@@ -21075,7 +21111,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     for (int r = 0; r < 10; ++r) o += std::snprintf(by + o, sizeof by - (size_t) o, " r%d %llu", r, det[r] - prev_det[r]);
                     std::fprintf(stderr, "strata serve: non-resident router picks by rank (before stand-ins), %llu layer-rows:%s\n", rows, by);
                 }
-                for (int b = 0; b < 48; ++b) prev_det[b] = det[b];
+                for (int b = 0; b < strata::kernels::kRouteDetailEntries; ++b) prev_det[b] = det[b];
                 if (rows > 0)
                     std::fprintf(stderr, "strata serve: stand-ins: %llu replaced picks in %llu layer-rows = %.4f per layer-row (%.2f per generated token over %lld layers); "
                                          "poor (>= 1 logit below the pick) %llu = %.4f per layer-row\n",

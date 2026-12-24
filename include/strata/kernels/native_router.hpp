@@ -8,6 +8,7 @@
 
 #include "strata/kernels/subfit_apply.hpp"
 #include "strata/kernels/loop_adapter.hpp"   // LoopPick (--loop-adapter loop types)
+#include "strata/kernels/route_shapes.hpp"   // the compiled (experts, k) pairs and kRouteMaxK
 
 namespace strata::kernels {
 /// STRATA_MASK=learn: the replaced picks of each decode row (a move of the mask, a stand-in swap): layer, the replaced expert, and its risk
@@ -105,20 +106,27 @@ struct RouteCfg {
     float budget; ///< STRATA_ROUTE_BUDGET=<b>: ranks below `lo` take the budget test w * gap <= b instead of the margin / edge (0 = off)
     float budget_tail; ///< STRATA_ROUTE_BUDGET_TAIL=<b>: ranks at or above `lo` take a resident stand-in only when w * max(gap, 0) <= b (0 = off: any, as the margin says)
     int32_t ne;        ///< routed experts per layer (default 512; route_cfg_set_experts, at most 512): the stand-in stage's logits row stride, its loop bound and its pair-table stride
-    int32_t k;         ///< experts each token uses (default 10; route_cfg_set_experts: 10 with 512, 8 with 256): the kernels' compile-time K
+    int32_t k;         ///< experts each token uses (default 10; route_cfg_set_experts: 10 with 512, 8 with 256): the stand-in kernels' K (10 and 8 are compiled; any other k in 1..kRouteMaxK runs the generic instance)
     float bmult[256];  ///< STRATA_LAYER_SUB=1: a per-layer multiplier of both budgets (1 = the shared value); route_cfg_set_layer_budget_mult
 };
 void route_cfg_init(int lo, int hi, float margin, float edge, float bias = 0.f, int maxrank = 0, float want_lo = 1.f, float repl_gap = 0.f, float wmax = 0.f, float budget = 0.f, float budget_tail = 0.f);   ///< before graph capture
 void route_cfg_set_floor(int lo);                                ///< between windows
 int route_cfg_floor();                                           ///< the stand-in floor (the first rank a stand-in may replace) set by route_cfg_init; -1 when the stand-ins are off
-/// The model's routed experts per layer (1..512) and its top-k (10 or 8); once after route_cfg_init and before any route launch (the
+/// The model's routed experts per layer (1..512) and its top-k (1..kRouteMaxK); once after route_cfg_init and before any route launch (the
 /// launchers throw until it is called, and route_mask_set with another count is refused). Throws for any other value.
 void route_cfg_set_experts(int n_expert, int top_k);
 /// The active top-k of the route config: the host record strides (lp.orig, sub.orig / flag, the loop and MTP records) are k wide.
 /// Throws until route_cfg_set_experts has been called. The look-ahead accepts only its compiled (experts, k) pairs (512 x 10, 256 x 8) and throws for others.
 int route_cfg_k();
-/// True when the route kernels have a compiled instance for top-k routing (with_route_k refuses any other k).
+/// True when the route-resident, mask, post and loop kernels have a compiled instance for this top-k (10 or 8; with_route_k refuses any other k).
+/// A model with another k runs those features switched off (route_shape_off_note), not refused.
 bool route_k_supported(int k);
+/// True when the stand-in kernels (native_route_resident) and their subfit apply run for this top-k: any k in 1..kRouteMaxK (10 and 8 use the
+/// compiled instances, the rest the generic run-time-k instance). The mask, post and loop records still use route_k_supported.
+bool route_resident_k_supported(int k);
+/// A feature that runs only on the compiled shapes (route_shapes.hpp) is off for (n_expert, k): prints one stderr note per feature, the first
+/// time it is asked for. The plain routing of such a model takes the generic path.
+void route_shape_off_note(const char* feature, int n_expert, int k);
 /// latent-experts branch (latent packs): the device table of group labels [n_layers][512] and the stand-in rule (mode 0: counted only, 1: a stand-in
 /// must be of the missing expert's group).  Before graph capture.  route_group_stats: [0] stand-ins taken, [1] in another group (labels set).
 void route_group_set(const int32_t* labels_dev, int mode, float bonus = 0.0f);   ///< mode 2: a same-group resident candidate gets `bonus` logits (soft preference)
@@ -146,7 +154,8 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                            float* row_shift = nullptr, const float* pair_c = nullptr, int32_t* lrn_rec = nullptr, int layer = 0,
                            const float* pair_pe = nullptr, MaskEvs* mev = nullptr, int row_base = 0, float* margin_out = nullptr,
                            const SubfitRoute* sub = nullptr, const LoopPick* lp = nullptr,
-                           int32_t* cand = nullptr);   // STRATA_CAPTURE: [n_tok][K] as ids, the rule's stand-in per kept pick (-1 otherwise); nullptr = off
+                           int32_t* cand = nullptr,   // STRATA_CAPTURE: [n_tok][kk] as ids, the rule's stand-in per kept pick (-1 otherwise); nullptr = off
+                           bool generic_instance = false);   // generic_instance: the run-time-k instance even when a compiled one exists (tests only)
 /// SPEC-recheck-gated (C): margin_out = nullptr or the device array [rows] (row_base + t); layers 0-3 min their router's top-1 minus top-2
 /// raw logit into it (the caller sets it to a large value before the window).  Other layers leave it alone.
 /// STRATA_STANDIN_BALANCE: pair_pe = the layer's [ne][ne] risk factor (clip(err / mean err, 0.25, 4) of a ready pair, 1 otherwise), or nullptr.
@@ -487,7 +496,9 @@ void mtp_slot_remap(const float* logits, int32_t* ids, const int32_t* d_slot, in
 void mtp_zc_mark(const int32_t* ids, const int32_t* d_slot, int n_tok, int n_expert, int k, uint8_t* ref, int32_t* want, unsigned int* want_n,
                  unsigned int want_cap, unsigned long long* stats, void* stream);
 void route_detail_alloc();
-void route_detail_read(unsigned long long* out16);   // 48 entries: [16..21] replaced-pick weight buckets (<1%,<2,<5,<10,<20,>=20), [22..26] substitute rank in the router ranking (<20,<40,<80,<160,>=160), [27..32] score gap (<0.5,<1,<2,<4,<8,>=8), [33..42] summed weight per rank x1e6
+/// The detail counters: [0..15] the rank and gap buckets below, [33 + r] the rank r weight sum (r < kRouteMaxK, so 33 + kRouteMaxK entries).
+inline constexpr int kRouteDetailEntries = 33 + kRouteMaxK;
+void route_detail_read(unsigned long long* out16);   // kRouteDetailEntries entries: [16..21] replaced-pick weight buckets (<1%,<2,<5,<10,<20,>=20), [22..26] substitute rank in the router ranking (<20,<40,<80,<160,>=160), [27..32] score gap (<0.5,<1,<2,<4,<8,>=8), [33..33+k-1] summed weight per rank x1e6 (k <= 16: up to [48])
 // STRATA_ROUTE_WEIGHT_STATS (measurement, default off): the router's own weights per rank, before any stand-in moves a pick.
 // The device buffer has 1 + k + k * kRouteWeightBins u64 entries: [0] token-layer rows counted, [1 + r] rank r's weight sum in fixed point
 // (kRouteWeightFixed = 1.0), [1 + k + r * kRouteWeightBins + b] rank r's histogram over [0, 1].  Allocated once (before any capture) for the
