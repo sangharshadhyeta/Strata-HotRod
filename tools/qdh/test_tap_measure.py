@@ -24,6 +24,17 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+import _paths  # noqa: E402  the repo's gguf-py locator (tools/_paths.py)
+try:
+    _paths.add_gguf_py()
+except SystemExit:
+    # this worktree has no third_party/llama.cpp clone: the project's pinned llama.cpp (the build's STRATA_GGML_DIR)
+    _PINNED = "/home/Projects/llama-pinned/gguf-py"
+    if os.path.isdir(os.path.join(_PINNED, "gguf")):
+        sys.path.insert(0, _PINNED)
+    else:
+        raise
 import tap_measure as tm  # noqa: E402
 
 NAMES = ["NEW", "REDO", "SAMETOK"]
@@ -288,7 +299,9 @@ class TapMeasureTests(unittest.TestCase):
         self.assertEqual(attn, [False, True, False])
         self.assertIn("nextn 1", desc)
         for l in range(N_LAYERS):
-            np.testing.assert_array_equal(Wl[l], self.fx["W"][l])
+            # the GGUF carries the router as f32 (write_gguf casts); the fixture's W is float64 (the / np.sqrt(H) promotes),
+            # so the exact round trip is against the f32 cast of it
+            np.testing.assert_array_equal(Wl[l], self.fx["W"][l].astype(np.float32))
         out = os.path.join(self.root, "out_mtp.tsv")
         with contextlib.redirect_stdout(io.StringIO()):
             tm.main(["--dir", self.d, "--gguf", gguf_mtp, "--cases", self.cases, "--out", out])

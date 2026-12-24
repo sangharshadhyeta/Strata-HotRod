@@ -41,13 +41,22 @@ Candidate orders for attn_qkv_gate (the converter evidence is in the printed not
 Memory: the tensors are memory-mapped and only the sampled rows are dequantized, so the peak RSS stays small.
 """
 import argparse
+import os
 import resource
 import sys
 
 import numpy as np
 
-GGUF_PY = "/home/Projects/Strata/third_party/llama.cpp/gguf-py"  # vendored gguf-py (the converter's reader)
-sys.path.insert(0, GGUF_PY)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _paths  # noqa: E402  the repo's gguf-py locator ($STRATA_GGUF_PY, third_party/llama.cpp, the dev tree's .ref)
+try:
+    _paths.add_gguf_py()
+except SystemExit:
+    # this worktree has no third_party/llama.cpp clone: the project's pinned llama.cpp (the build's STRATA_GGML_DIR)
+    _PINNED = "/home/Projects/llama-pinned/gguf-py"
+    if not (os.path.isdir(os.path.join(_PINNED, "gguf"))):
+        raise
+    sys.path.insert(0, _PINNED)
 from gguf import GGUFReader, GGMLQuantizationType  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
