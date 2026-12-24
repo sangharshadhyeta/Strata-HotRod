@@ -94,8 +94,10 @@ def filler_loop(lines: list, k: int, window: int) -> int | None:
 
 
 def pair_loop(lines: list, k: int, window: int) -> int | None:
-    """The mixed filler loop: two different lines each written k times within the last `window` non-blank lines, the last line one of
-    them ("Let me try it." and the same plan sentence, in changing order). Returns the position of the earliest of those copies."""
+    """The varying-phrase loop: two or more different short lines each written k times within the last `window` non-blank lines (not
+    necessarily back to back; other, non-repeating text may sit between them), the last line one of them. Returns the position of the
+    earliest of those copies. Kept on regardless of the exact-copy rule (fast_level): it is its own signature, not a looser version of
+    it (24 Dec, the user's rule)."""
     tail = [(pos, s) for pos, s in lines[-window:] if len(s.strip()) >= ONE_MIN_CHARS]
     often = {s for _, s in tail if sum(x == s for _, x in tail) >= k}
     if len(often) < 2 or not lines or lines[-1][1] not in often:
@@ -385,12 +387,14 @@ class Trigger:
             hit = None if level is None or self.fired is not None or copies < 2 else \
                 line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
             block = hit is not None
-            if hit is None and whole and level is not None and self.fired is None and not self.exact:
-                at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
-                hit = None if at is None else (at, 1)
-                if at is None:
-                    at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
-                    hit = None if at is None else (at, 2)
+            # the varying-phrase loop (two or more different short lines cycling, not necessarily back to back) is caught
+            # regardless of fast_level: it is not an exact-copy rule, it is its own signature (24 Dec, the user's rule)
+            if hit is None and whole and level is not None and self.fired is None:
+                at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
+                hit = None if at is None else (at, 2)
+                if at is None and not self.exact:
+                    at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
+                    hit = None if at is None else (at, 1)
             if hit:
                 self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1], "exact": block}]
                 self.fired = 1

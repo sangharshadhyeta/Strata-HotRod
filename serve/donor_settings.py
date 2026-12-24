@@ -175,7 +175,7 @@ HELP = {
     "step.fast_copies": "Step mode: the short-loop path fires when the last block of lines is written this many times in a row, exactly (default 4)",
     "step.line_copies": "Step mode: a loop when one line is written this many times within step.line_window lines, other text between (default 5)",
     "step.line_window": "Step mode: the number of last non-blank lines step.line_copies is counted in (default 24)",
-    "step.pair_copies": "Step mode: a loop when two different lines are each written this many times within step.pair_window lines (default 3)",
+    "step.pair_copies": "Step mode: the varying-phrase loop, always on: a loop when two or more different short lines are each written this many times within step.pair_window lines (default 3), whatever step.fast_level is",
     "step.pair_window": "Step mode: the number of last non-blank lines step.pair_copies is counted in (default 16)",
     "step.fast_chars": "Step mode: the fast method's chunk in characters: at step.fast_level 1.0 the longest repeated piece looked for inside a line; below 1.0 the chunk whose share is measured (default 250)",
     "step.cut_level": "Step mode: once the trigger fired, the repetition is cut back over every chunk whose share is above this (default 0.5)",
