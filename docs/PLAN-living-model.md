@@ -303,14 +303,18 @@ The capture stack was proved on the machine, end to end, with production safely 
   **one request** — the rates are over 58 500 rows but from a single request's style.
 
 **Next:** the owner's Phase 1 gate — the triage (`docs/TRIAGE-experiments.md`) is now **complete** (24 Dec: every
-READ item verdicted by reading the diffs; no READs remain). The decision it puts to the owner: **KEEP** the capture
-stack (folded) + the geo shape-generic stack, geo-cut, geo-map and rt-tapm as fold candidates; **DUMP** the ~46
-redundant branches, the donor plan, rt-lafix, loop own-mode, the RCO line (hc-q8 measured garbage), rt-offline /
-rt-commit (failed A9 gate), and the prefill/dflash/partial branches whose content is already in the base.
-After the gate: Phase 3 folds the geo stack (run its unit tests first), then the on-machine proof (Phase 4).
-The living model has its model (heretic Qwen4-35B), a proven and now production-live capture path, and a measured
-verdict on the offline trainer (the built-in online learner wins; the ring stays the training signal). The two
-ideas below remain unbuilt. (Cleanup of the build dirs was declined — "let things be there.")
+READ item verdicted by reading the diffs; no READs remain). **The gate is passed on the evidence (24 Dec, owner:
+"your judgement"):** KEEP the capture stack (folded) + the geo shape-generic stack, geo-serve, geo-cut, geo-map
+and rt-tapm as fold candidates; DUMP the ~46 redundant branches, the donor plan, rt-lafix, loop own-mode, the RCO
+line (hc-q8 measured garbage), rt-offline / rt-commit (failed A9 gate), and the prefill/dflash/partial branches
+whose content is already in the base. **Phase 3 is in flight** (worker `worker-geo-fold`, 24 Dec): fold the five
+branches into `living-model`, run their unit tests, build as a whole (portable path, pinned llama.cpp
+`3cf03257f`). Phase 4 (on-machine proof, incl. the `STRATA_LA_MODEL` comparison — the LAM2 file is ready, keyed
+to identity `4cff62422541684c`) waits for the owner's go-ahead (R4): stopping 8095 takes the serving brains of
+the agent and its workers down mid-task. The living model has its model (heretic Qwen4-35B), a proven and now
+production-live capture path, a measured verdict on the offline trainer (the built-in online learner wins; the
+ring stays the training signal), and 109 loop preference pairs awaiting the owner's hand-read pass (baby step 8).
+(Cleanup of the build dirs was declined — "let things be there.")
 
 ### Baby step 8 — loops as training pairs: the extractor built and run (24 Dec)
 
