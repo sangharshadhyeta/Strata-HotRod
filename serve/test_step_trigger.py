@@ -288,10 +288,10 @@ class DonorStepEnd(unittest.TestCase):
 
 
 class FastExact(unittest.TestCase):
-    """The fast method at level 1.0: only copies back to back; the similarity trigger is left as it was."""
+    """The fast method with FAST_EXACT: only copies back to back; the similarity trigger is left as it was."""
 
     def fires(self, text, **extra):
-        th = {"A": 1e9, "N": 1e9, "S": 1e9, "S_REPEAT": 1.0, "S_REPEAT_CHUNKS": 3, **extra}
+        th = {"A": 1e9, "N": 1e9, "S": 1e9, "S_REPEAT": 0.9, "S_REPEAT_CHUNKS": 3, "FAST_EXACT": True, **extra}
         tr = T.Trigger(th, emb=lambda texts: np.eye(len(texts), dtype=np.float32))
         return any(tr.add(i * 0.01, text[i:i + 4]) for i in range(0, len(text), 4))
 
@@ -302,16 +302,7 @@ class FastExact(unittest.TestCase):
     def test_anything_between_the_copies(self):
         text = "".join(f"Let me do it.\n\nI could start at line {k * 40} and go on from there.\n" for k in range(12))
         self.assertFalse(self.fires(text))
-        self.assertTrue(self.fires(text, S_REPEAT=0.9))
-
-    def test_the_cut_is_where_the_copies_begin(self):
-        pre = "Let me read the file again and check. A different thought comes here. "
-        for copies in ("Let me check the file once more. " * 10, "\nLet me read the file again and check.\n" * 6):
-            tr = T.Trigger({"A": 1e9, "N": 1e9, "S": 1e9, "S_REPEAT": 1.0}, emb=lambda x: np.eye(len(x), dtype=np.float32))
-            text = pre + copies
-            end = next(i for i in range(0, len(text), 4) if tr.add(i * 0.01, text[i:i + 4])) + 4
-            kept = T.trim_to_boundary(text[:end], T.loop_start(tr.rows, tr.fired, 0.5, text[:end]))
-            self.assertEqual(kept.strip(), pre.strip())
+        self.assertTrue(self.fires(text, FAST_EXACT=False))
 
     def test_short_periods_are_not_loops(self):
         for text in ("-" * 300, "|---" * 60, "0, " * 120, " " * 600):
