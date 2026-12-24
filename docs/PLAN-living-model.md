@@ -307,9 +307,9 @@ READ item verdicted by reading the diffs; no READs remain). **The gate is passed
 "your judgement"):** KEEP the capture stack (folded) + the geo shape-generic stack, geo-serve, geo-cut, geo-map
 and rt-tapm as fold candidates; DUMP the ~46 redundant branches, the donor plan, rt-lafix, loop own-mode, the RCO
 line (hc-q8 measured garbage), rt-offline / rt-commit (failed A9 gate), and the prefill/dflash/partial branches
-whose content is already in the base. **Phase 3 is in flight** (worker `worker-geo-fold`, 24 Dec): fold the five
-branches into `living-model`, run their unit tests, build as a whole (portable path, pinned llama.cpp
-`3cf03257f`). Phase 4 (on-machine proof, incl. the `STRATA_LA_MODEL` comparison — the LAM2 file is ready, keyed
+whose content is already in the base. **Phase 3 is done** (worker `worker-geo-fold`, 24 Dec — baby step 9): the five
+branches are folded into `living-model`, their unit tests pass, and the whole build reaches [100%] Built target strata
+(portable path, pinned llama.cpp `3cf03257f`). Phase 4 (on-machine proof, incl. the `STRATA_LA_MODEL` comparison — the LAM2 file is ready, keyed
 to identity `4cff62422541684c`) waits for the owner's go-ahead (R4): stopping 8095 takes the serving brains of
 the agent and its workers down mid-task. The living model has its model (heretic Qwen4-35B), a proven and now
 production-live capture path, a measured verdict on the offline trainer (the built-in online learner wins; the
@@ -332,6 +332,30 @@ ring stays the training signal), and 109 loop preference pairs awaiting the owne
 - **Hand-reading digest (24 Dec):** `tools/capture/loop_pairs_digest.py` (stdlib, offline) writes one section per
   pair - seq, file, a `reviewed` checkbox, rejected/preferred, donor context, stat - to `.../tmp/seq_step/loop_pairs_digest.md`;
   re-runnable, and checked boxes carry over on a re-run.
+
+### Baby step 9 — Phase 3: the geo fold (24 Dec)
+
+- **The five branches are folded into `living-model`** (merge order as planned): `geo-standin` (4 commits, the
+  shape-generic engine stack), `geo-serve` (2), `geo-cut` (6), `geo-map` (5, docs), `rt-tapm` (4). The dry-run's
+  conflicts were as expected: geo-standin in CMakeLists.txt / native_router.hpp / expert_source.cpp / native_router.cu,
+  geo-serve in six tools; the rest merged clean. Resolution by union (both features kept): the capture `cand` parameter
+  and geo's `generic_instance` on the stand-in launcher; the base's MIXPART/ATTNW/GRAD trace records beside geo-serve's
+  required `hidden=`; the base's W5 `make_profile` (resolve_shape, --n-layer) beside geo-serve's write_profile guard.
+  One fix beyond the unions: the folded tools' gguf-py lookup (the geo branch's path is the pre-hotrod layout) now goes
+  through tools/_paths.py with the pinned llama.cpp as fallback (commit `a24cf972a`); the tap_measure test compares the
+  GGUF's f32 router against the f32 cast of its float64 fixture (the branch's run never reached it here).
+- **The default path is unchanged, checked by reading the dispatch:** for top-8 (heretic) `with_route_k_resident`
+  picks the compiled K=8 instance exactly as the base's `with_route_k` did; inside `route_resident_warp<K>` for K>0,
+  `kk`/`KMAX` fold to constants (the run-time cfg read is in the untaken branch), so the K=8/K=10 instances are the
+  code they were. The generic K=0 instance is compiled in (nm: `route_resident_k<0>` beside `<8>`/`<10>`).
+- **Proof (all CPU; log `/root/.claude/jobs/743230e4/tmp/geo_fold_24dec.log`):** gguf_geometry_test (direct compile)
+  all passed; route_resident_generic_test.cu compiles under nvcc 13.3; test_geo_cut 22/22, test_qkv_order_check 5/5,
+  test_make_profile 17/17, test_trace_reader 17/17, test_tap_measure 11/11; the serve suite **1152 tests, 314 s, the
+  one known failure** (test_responses.NoLeakedSampler.test_server_close_ends_the_sampler, green alone), 11 skipped;
+  the whole build (pinned llama.cpp `3cf03257f`, STRATA_PORTABLE=ON, arch 86-real) reaches **[100%] Built target
+  strata**, 0 errors, a 77 MB `build-geo-fold/strata`; nm shows the geo symbols and the **171 capture symbols
+  (capture_ 108 + standin_ 63), identical to the 22-Dec binary**.
+- **Phase 4 (on-machine proof) waits for the owner's go-ahead (R4):** the folded engine has not run on the card.
 
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
