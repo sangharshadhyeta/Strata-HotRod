@@ -7,8 +7,10 @@
 //   * a layer or target with no pair: the output is byte-identical to its input (the hook returns before any launch).
 //   * an empty registry (after proj_lora_free): byte-identical output for both entry points, and proj_lora_active() is false.
 #include "strata/kernels/proj_lora.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/artifact/lora_adapter.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -39,6 +41,19 @@ bool same_bytes(const std::vector<float>& a, const std::vector<float>& b) {
 }
 
 // max |got - want| over the block, relative to max(1, |want|)
+// the reference the GPU is held to, summed in double: at rank 512 over 2048 inputs a float32 reference is itself off by
+// more than the tolerance
+void add_reference_double(const strata::lora::Pair& p, float scale, const float* x, float* y) {
+    std::vector<double> t((size_t) p.rank, 0.0);
+    for (int64_t k = 0; k < p.rank; ++k)
+        for (int64_t i = 0; i < p.in; ++i) t[(size_t) k] += (double) p.a[(size_t) (k * p.in + i)] * x[i];
+    for (int64_t o = 0; o < p.out; ++o) {
+        double acc = 0.0;
+        for (int64_t k = 0; k < p.rank; ++k) acc += (double) p.b[(size_t) (o * p.rank + k)] * t[(size_t) k];
+        y[o] = (float) ((double) y[o] + (double) scale * acc);
+    }
+}
+
 double max_rel_err(const std::vector<float>& got, const std::vector<float>& want) {
     double worst = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -67,6 +82,58 @@ void host_checks() {
 }
 
 // Builds one adapter with one pair on blk.3.attn_q.weight.
+// gdn_ab_multi_add: a zero delta must give gdn_ab_multi's bytes (an adapter at scale 0 changes nothing); a delta must act as an
+// addition before the activation.  dt is large and negative in the reference trick below so softplus(a + dt) stays finite.
+void gdn_add_parity(int N, int H, int T, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) T * N), dt(H), a(H), zero((size_t) T * H, 0.0f), add((size_t) T * H);
+    std::vector<uint16_t> wa((size_t) H * N), wb((size_t) H * N);
+    for (float& v : x) v = nd(rng) * 0.1f;
+    for (int i = 0; i < H; ++i) { dt[i] = nd(rng); a[i] = std::fabs(nd(rng)); }
+    for (size_t i = 0; i < wa.size(); ++i) {
+        wa[i] = __bfloat16_as_ushort(__float2bfloat16(nd(rng) * 0.05f));
+        wb[i] = __bfloat16_as_ushort(__float2bfloat16(nd(rng) * 0.05f));
+    }
+    for (float& v : add) v = 0.5f;
+    auto dev = [](const void* h, size_t bytes) { void* d = nullptr; cudaMalloc(&d, bytes); cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice); return d; };
+    float* dx = (float*) dev(x.data(), x.size() * 4);
+    float* ddt = (float*) dev(dt.data(), dt.size() * 4);
+    float* da = (float*) dev(a.data(), a.size() * 4);
+    float* dz = (float*) dev(zero.data(), zero.size() * 4);
+    float* dd = (float*) dev(add.data(), add.size() * 4);
+    uint16_t* dwa = (uint16_t*) dev(wa.data(), wa.size() * 2);
+    uint16_t* dwb = (uint16_t*) dev(wb.data(), wb.size() * 2);
+    float *g = nullptr, *b = nullptr;
+    cudaMalloc(&g, (size_t) T * H * 4);
+    cudaMalloc(&b, (size_t) T * H * 4);
+    auto take = [&](std::vector<float>& gh, std::vector<float>& bh) {
+        gh.resize((size_t) T * H);
+        bh.resize((size_t) T * H);
+        cudaDeviceSynchronize();
+        cudaMemcpy(gh.data(), g, gh.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(bh.data(), b, bh.size() * 4, cudaMemcpyDeviceToHost);
+    };
+    std::vector<float> g0, b0, g1, b1, g2, b2;
+    gdn_ab_multi(dx, dwa, dwb, ddt, da, g, b, N, H, T, nullptr);
+    take(g0, b0);
+    gdn_ab_multi_add(dx, dwa, dwb, ddt, da, dz, dz, g, b, N, H, T, nullptr);
+    take(g1, b1);
+    CHECK(same_bytes(g0, g1) && same_bytes(b0, b1), "gdn_ab: a zero delta changes no bit");
+    gdn_ab_multi_add(dx, dwa, dwb, ddt, da, dd, dd, g, b, N, H, T, nullptr);
+    take(g2, b2);
+    double worst = 0.0;
+    for (size_t i = 0; i < g0.size(); ++i) {   // recover each sum from the output, then the difference is the delta
+        const int h = (int) (i % (size_t) H);
+        const double before = std::log(std::expm1((double) g0[i] / a[h])), after = std::log(std::expm1((double) g2[i] / a[h]));
+        const double bb = std::log((double) b0[i] / (1.0 - b0[i])), ba = std::log((double) b2[i] / (1.0 - b2[i]));
+        worst = std::max({worst, std::fabs(after - before - 0.5), std::fabs(ba - bb - 0.5)});
+    }
+    std::fprintf(stderr, "gdn_ab add: n_tok %d, worst |recovered delta - 0.5| %.3g\n", T, worst);
+    CHECK(worst < 1e-3, "gdn_ab: the delta adds before the activation");
+    for (void* q : {(void*) dx, (void*) ddt, (void*) da, (void*) dz, (void*) dd, (void*) dwa, (void*) dwb, (void*) g, (void*) b}) cudaFree(q);
+}
+
 strata::lora::Adapter make_adapter(int64_t in, int64_t out, int64_t rank, uint32_t seed) {
     strata::lora::Adapter ad;
     ad.path = "synthetic";
@@ -93,7 +160,7 @@ void reference_rows(const strata::lora::Adapter& ad, float user_scale, const std
     const strata::lora::Pair& p = ad.pairs[0];
     const float scale = strata::lora::lora_scale(ad, p, user_scale);
     for (int t = 0; t < n_tok; ++t)
-        strata::lora::add_lora_reference(p, scale, x.data() + (size_t) t * (size_t) x_ld, y.data() + (size_t) t * (size_t) y_ld);
+        add_reference_double(p, scale, x.data() + (size_t) t * (size_t) x_ld, y.data() + (size_t) t * (size_t) y_ld);
 }
 
 // The hook on one projection, f32 and f16 input, against the reference; returns after its checks.
@@ -227,7 +294,11 @@ int main() {
     parity_one(256, 192, 8, 1, 11);     // decode-sized row: the custom kernels
     parity_one(256, 192, 8, 16, 12);    // above the cuBLAS threshold
     parity_one(300, 96, 16, 33, 13);    // odd widths, rank 16, 33 rows (above the cuBLAS threshold)
-    parity_one(2048, 512, 64, 4, 14);   // rank 64 (the largest the loader takes), a wide input
+    parity_one(2048, 512, 64, 4, 14);   // rank 64, a wide input
+    parity_one(2048, 512, (int64_t) strata::lora::kMaxRank, 1, 15);    // the largest rank the loader takes, one token
+    parity_one(2048, 512, (int64_t) strata::lora::kMaxRank, 16, 16);   // and above the cuBLAS threshold
+    gdn_add_parity(2048, 32, 1, 17);
+    gdn_add_parity(2048, 32, 8, 18);
     std::fprintf(stderr, failures == 0 ? "proj_lora_parity_test: PASS\n" : "proj_lora_parity_test: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

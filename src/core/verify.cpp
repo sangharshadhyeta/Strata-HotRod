@@ -4977,7 +4977,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     join(0);
                     join(1);
                 } else {
-                if (has_ab_l) {
+                const bool loop_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+                if (has_ab_l && !loop_ab_l) {   // a user adapter's pair alone: its delta on zeros, added inside the plain kernel
+                    float* da = ab_alpha_ + (size_t) tb * HV;
+                    float* db = ab_beta_ + (size_t) tb * HV;
+                    if (cudaMemsetAsync(da, 0, (size_t) n * HV * sizeof(float), cs) != cudaSuccess ||
+                        cudaMemsetAsync(db, 0, (size_t) n * HV * sizeof(float), cs) != cudaSuccess) {
+                        err = "verify: the gate adapter's scratch could not be cleared";
+                        return false;
+                    }
+                    proj_lora_add(xm, (int) N, da, (int) HV, l, LoopTarget::kGdnA, n, cs, kProjLoraSlotMain);
+                    proj_lora_add(xm, (int) N, db, (int) HV, l, LoopTarget::kGdnB, n, cs, kProjLoraSlotMain);
+                    gdn_ab_multi_add(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                     (const float*) wsa->data, da, db, gate + (size_t) tb * HV, beta + (size_t) tb * HV,
+                                     (int) N, (int) HV, n, cs);
+                } else if (has_ab_l) {
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);

@@ -220,8 +220,8 @@ bool proj_lora_load(const std::vector<ProjLoraSource>& sources, int64_t n_layers
         bool first = true;
         for (const Item& it : items) {
             if (it.src != si) continue;
+            rep.rank = std::max(rep.rank, it.pair->rank);   // a GGUF may mix ranks: the report gives the largest
             if (first) {
-                rep.rank = it.pair->rank;
                 rep.scale = it.scale;
                 first = false;
             }

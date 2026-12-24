@@ -96,7 +96,9 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T) {
+                                                          float* __restrict__ beta, int n, int h_v, int T,
+                                                          const float* __restrict__ add_a = nullptr,
+                                                          const float* __restrict__ add_b = nullptr) {
     const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -132,6 +134,8 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (lane != 0) continue;
+        const float* add = is_beta ? add_b : add_a;   // a user adapter's delta on this projection, before the activation
+        if (add != nullptr) a += add[(size_t) t * h_v + r];
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
         } else {
@@ -149,6 +153,16 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                           float* __restrict__ beta, int n, int h_v, int T) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
+}
+
+// gdn_ab_multi_kernel plus a delta per projection (a user adapter on ssm_alpha / ssm_beta): the same sums, then the delta, so a
+// zero delta gives the plain kernel's values bit for bit
+__global__ void __launch_bounds__(64) gdn_ab_add_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+                                                        const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+                                                        const float* __restrict__ ssm_a, const float* __restrict__ add_a,
+                                                        const float* __restrict__ add_b, float* __restrict__ gate,
+                                                        float* __restrict__ beta, int n, int h_v, int T) {
+    gdn_ab_body<kVerifyMaxT, false>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, add_a, add_b);
 }
 
 // 143-amdk (STRATA_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
@@ -1166,6 +1180,18 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         n_keep);
     check("gdn_commit_layers");
     return true;
+}
+
+void gdn_ab_multi_add(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                      const float* add_a, const float* add_b, float* gate, float* beta, int n_embd, int h_v, int n_tok,
+                      void* stream) {
+    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_ab_multi_add: invalid arguments\n");
+        std::exit(1);
+    }
+    gdn_ab_add_kernel<<<(unsigned) ((2 * h_v + 1) / 2), 64, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a, add_a,
+                                                                                        add_b, gate, beta, n_embd, h_v, n_tok);
+    check("gdn_ab_multi_add");
 }
 
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,

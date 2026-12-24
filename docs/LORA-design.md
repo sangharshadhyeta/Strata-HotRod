@@ -33,16 +33,17 @@ config is read from the same folder).
 
 - Keys: `base_model.model.model.layers.<L>.<module>.lora_A.weight` with torch shape `[r, in]`, and `...lora_B.weight`
   with `[out, r]`. The `model.language_model.` form is read too.
-- Config fields read: `r` (1 to 64), `lora_alpha` (finite, above 0), `use_rslora` (default false), `use_dora`,
+- Config fields read: `r` (1 to 512), `lora_alpha` (finite, above 0), `use_rslora` (default false), `use_dora`,
   `modules_to_save`, `rank_pattern`, `alpha_pattern`, `target_modules` (an array of module names).
 - Scale: `lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, times the user's scale.
 
 ### 2.2 llama.cpp GGUF LoRA
 
 Written from a PEFT folder by llama.cpp's `convert_lora_to_gguf.py`. `general.type = "adapter"`,
-`adapter.type = "lora"`, `general.architecture = "qwen4exp"`, `adapter.lora.alpha` (f32). Per projection
+`adapter.type = "lora"`, `general.architecture = "qwen4exp"`, `adapter.lora.alpha` (f32, optional). Per projection
 `blk.<L>.<ggml>.weight.lora_a` (GGUF shape `[in, r]`) and `.lora_b` (`[r, out]`). Types F32, F16 or BF16. The file is
-at most 512 MiB. The scale is `alpha / r` (llama.cpp's `get_scale`), times the user's scale.
+at most 512 MiB. The scale is `alpha / r` (llama.cpp's `get_scale`), times the user's scale. A file with no alpha (or alpha 0) is applied at the
+user's scale alone, as llama.cpp does.
 
 ### 2.3 Name map (PEFT module to GGUF projection)
 
@@ -56,8 +57,15 @@ at most 512 MiB. The scale is `alpha / r` (llama.cpp's `get_scale`), times the u
 | `linear_attn.out_proj` | `ssm_out` | GDN |
 | `mlp.shared_expert.gate_proj` / `up_proj` / `down_proj` | `ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp` | all |
 
-The `ssm_alpha` and `ssm_beta` names are our guess at llama.cpp's names for the GDN gate and beta projections. No real
-file has confirmed them. A file with other names is refused by name, never skipped.
+llama.cpp's fused names are also read and split at load into the projections above, both halves keeping the fused rank:
+`attn_qkv_gate` (the qkv rows, then the gate rows) and `ssm_beta_alpha` (the beta rows, then the alpha rows).
+
+llama.cpp's converter stores the GDN value heads tiled where Hugging Face groups them by key head. A GGUF adapter comes
+through that converter; a PEFT folder does not, so its GDN pairs are reordered at load (`reorder_peft_value_heads`).
+Checked on two published adapters that ship both formats: every projection agrees within the f16 rounding.
+
+On the gate and beta projections the adapter's delta is added inside the plain kernel (`gdn_ab_multi_add`), so the base
+product is computed exactly as without an adapter; a zero delta changes no bit.
 
 ### 2.4 Shapes and the architecture check
 
@@ -82,7 +90,7 @@ Each is one line, printed with the prefix `strata generate: --lora <file> refuse
 - `embed_tokens`, `lm_head` (GGUF `token_embd`, `output`).
 - The MTP block (`mtp.*`; GGUF `blk.<past the trunk>`).
 - Any key or module the map does not hold, and any key that is not a `lora_A.weight` or `lora_B.weight`.
-- A rank of 0, or above 64; a PEFT tensor rank that differs from `r`.
+- A rank of 0, or above 512; a PEFT tensor rank that differs from `r`.
 - A shape that does not fit the model (the message gives the base weight and the tensor shapes).
 - A `lora_A` without its `lora_B` or the reverse; a NaN or an infinity in any value.
 - An architecture mismatch (section 2.4), or a base model that is not given.
@@ -133,7 +141,7 @@ first decode, so their addresses are fixed when a CUDA graph is captured.
   `loop_lora_add_f16` call the same functions with the same arguments, so the loop's launches are unchanged.
 - **Scratch**: three slots, one per stream class (`kProjLoraSlotMain` for verify and prefill, `kProjLoraSlotShared` for
   the shared expert's side stream, `kProjLoraSlotSide` for the QSA queries on a side branch). Two streams that run at the
-  same time never share a buffer. Sizes: rank up to 64 times 256 rows, and an FP16 staging buffer of 256 rows times the
+  same time never share a buffer. Sizes: rank up to 512 times 256 rows, and an FP16 staging buffer of 256 rows times the
   widest input.
 - **Empty registry**: every entry point returns before any launch when no pair is loaded (`proj_lora_active()`), and the
   call sites are unchanged for it except for the extra argument of the `has_*` checks, which are false.
@@ -214,7 +222,6 @@ MTP acceptance measurement, and any quality check.
 
 - The reporter's adapter is unknown. Ask for its `adapter_config.json` (`r`, `lora_alpha`, `use_rslora`, `use_dora`,
   `target_modules`) before building the apply for real.
-- The `ssm_alpha` and `ssm_beta` names (section 2.3) need a real GGUF to confirm.
 - Router and expert adapters are refused (section 3). Allowing router adapters would be an opt-in, with the stand-in
   and look-ahead caveats.
 - Naming: `model_family.hpp` calls the `qwen4exp` family Qwen3.8-Flash-Next, while `geometry.hpp` calls

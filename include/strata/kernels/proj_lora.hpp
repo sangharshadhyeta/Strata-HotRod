@@ -38,7 +38,7 @@ struct ProjLoraSource {
 /// What was loaded for one adapter (generate.cpp prints one line per adapter).
 struct ProjLoraReport {
     std::string label;
-    int64_t rank = 0;         ///< r (the same for every pair: a rank_pattern is refused at load)
+    int64_t rank = 0;         ///< the adapter's largest r (a GGUF may mix ranks; each pair keeps its own)
     float scale = 0.0f;       ///< the folded scale: run scale * alpha / r (or / sqrt(r))
     int projections = 0;      ///< adapted (layer, target) pairs
     double device_mib = 0.0;  ///< the device bytes of its A and B_eff, in MiB
@@ -46,7 +46,7 @@ struct ProjLoraReport {
 
 /// Loads every source onto the current CUDA device, for a model of `n_layers` layers.  Refused (false, err set, nothing kept):
 /// a base name that does not map to a dense projection, the router, a layer past n_layers, a shape that does not match its
-/// pair, a rank above 64, a non-finite value, or a CUDA failure.  The adapters' host arrays are read, not kept.
+/// pair, a rank above 512, a non-finite value, or a CUDA failure.  The adapters' host arrays are read, not kept.
 bool proj_lora_load(const std::vector<ProjLoraSource>& sources, int64_t n_layers, std::vector<ProjLoraReport>& report,
                     std::string& err);
 

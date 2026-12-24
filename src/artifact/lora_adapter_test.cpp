@@ -287,12 +287,16 @@ int main() {
     {
         Meta m;
         m.has_alpha = false;
-        expect_refused("refused: adapter.lora.alpha missing", write_adapter("noalpha", m, valid_set()), "adapter.lora.alpha");
+        strata::lora::Adapter ad;
+        std::string err;
+        const bool ok = lora::load_adapter(write_adapter("noalpha", m, valid_set()).string(), core::kCompiledGeometry, ad, err);
+        check(ok && ad.alpha == 0.0f && !ad.pairs.empty() && strata::lora::lora_scale(ad, ad.pairs[0], 0.5f) == 0.5f,
+              "adapter without alpha: loads, scale = the adapter scale");
     }
     {
         Meta m;
-        m.alpha = 0.0f;
-        expect_refused("refused: alpha 0", write_adapter("alpha0", m, valid_set()), "above 0");
+        m.alpha = -1.0f;
+        expect_refused("refused: alpha below 0", write_adapter("alpha0", m, valid_set()), "0 or above");
     }
     {
         const std::vector<Tensor> ts = with(valid_set(), {
@@ -332,10 +336,10 @@ int main() {
     }
     {
         const std::vector<Tensor> ts = {
-            {"blk.3.attn_q.weight.lora_a", {2560, 65}, filled(2560 * 65, 0.1f)},
-            {"blk.3.attn_q.weight.lora_b", {65, 12288}, filled(65 * 12288, 0.1f)},
+            {"blk.3.attn_q.weight.lora_a", {2560, 513}, filled(2560 * 513, 0.001f)},
+            {"blk.3.attn_q.weight.lora_b", {513, 12288}, filled(513 * 12288, 0.001f)},
         };
-        expect_refused("refused: rank 65 (above the limit of 64)", write_adapter("rank65", Meta{}, ts), "outside 1..64");
+        expect_refused("refused: rank 513 (above the limit of 512)", write_adapter("rank513", Meta{}, ts), "outside 1..512");
     }
     {
         const std::vector<Tensor> ts = {
@@ -481,8 +485,15 @@ int main() {
     {
         auto ts = qwen4_set(8);
         for (auto& t : peft_pair("base_model.model.model.layers.0.linear_attn.in_proj_a", 2048, 32, 8, 0.1f)) ts.push_back(t);
-        expect_peft_refused("PEFT refused: GDN in_proj_a (gate projection, not supported in this version)",
-                            write_peft("gdna", peft_config(8, 16.0), ts), "in_proj_a / in_proj_b");
+        const auto dir = write_peft("gdna", peft_config(8, 16.0), ts);
+        lora::Adapter ad;
+        std::string err;
+        const bool ok = lora::load_adapter_any(dir.string(), core::kQwen4Geometry, ad, err);
+        if (!ok) std::printf("    got: %s\n", err.c_str());
+        bool named = false;
+        for (const auto& p : ad.pairs) named = named || p.base == "blk.0.ssm_alpha.weight";
+        check(ok && named, "PEFT: GDN in_proj_a loads as ssm_alpha");
+        std::filesystem::remove_all(dir);
     }
     {   // a real adapter (AtomicChat/Qwen4-35B-A3B-Pi-LoRA) gives target_modules as a regex string: it is not interpreted, the tensor keys decide
         const auto dir = write_peft("tstr",
@@ -495,16 +506,47 @@ int main() {
         check(ok && ad.pairs.size() == 6, "PEFT: target_modules as a pattern string loads (the tensor keys decide)");
         std::filesystem::remove_all(dir);
     }
+    {   // llama.cpp's fused names: qkv rows then gate rows, beta rows then alpha rows, both halves at the fused rank
+        const auto& g = core::kQwen4Geometry;
+        const uint64_t N = g.n_embd, C = g.ssm_conv_channels, V = g.ssm_value_dim, H = g.ssm_v_heads;
+        auto ramp = [](uint64_t rank, uint64_t out) {          // lora_b: every row holds its own output index
+            std::vector<float> v(rank * out);
+            for (uint64_t o = 0; o < out; ++o)
+                for (uint64_t k = 0; k < rank; ++k) v[o * rank + k] = (float) o;
+            return v;
+        };
+        const std::vector<Tensor> ts = {
+            {"blk.0.attn_qkv_gate.weight.lora_a", {N, 2}, filled(N * 2, 0.5f)},
+            {"blk.0.attn_qkv_gate.weight.lora_b", {2, C + V}, ramp(2, C + V)},
+            {"blk.0.ssm_beta_alpha.weight.lora_a", {N, 2}, filled(N * 2, 0.5f)},
+            {"blk.0.ssm_beta_alpha.weight.lora_b", {2, 2 * H}, ramp(2, 2 * H)},
+        };
+        const auto path = write_adapter("fused", Meta{}, ts);
+        lora::Adapter ad;
+        std::string err;
+        const bool ok = lora::load_adapter(path.string(), g, ad, err);
+        if (!ok) std::printf("    got: %s\n", err.c_str());
+        auto is = [&](const char* base, uint64_t out, uint64_t first_row) {
+            for (const auto& p : ad.pairs)
+                if (p.base == std::string("blk.0.") + base + ".weight")
+                    return (uint64_t) p.out == out && p.rank == 2 && p.a.size() == N * 2 && p.b.size() == out * 2 &&
+                           p.b.front() == (float) first_row && p.b.back() == (float) (first_row + out - 1);
+            return false;
+        };
+        check(ok && ad.pairs.size() == 4 && is("attn_qkv", C, 0) && is("attn_gate", V, C) && is("ssm_beta", H, 0) && is("ssm_alpha", H, H),
+              "GGUF: the fused GDN names split into their two projections, the right rows each");
+        std::filesystem::remove(path);
+    }
     expect_peft_refused("PEFT refused: target_modules names the router (gate)",
                         write_peft("tgate", "{\"r\": 8, \"lora_alpha\": 16, \"target_modules\": [\"gate\"]}", qwen4_set(8)),
                         "the router");
     expect_peft_refused("PEFT refused: lora_alpha missing", write_peft("noalpha", "{\"r\": 8}", qwen4_set(8)), "lora_alpha");
     expect_peft_refused("PEFT refused: r = 0 in adapter_config.json", write_peft("r0", "{\"r\": 0, \"lora_alpha\": 16}", qwen4_set(8)),
-                        "outside 1..64");
+                        "outside 1..512");
     {
         std::vector<PTensor> ts = {pt("base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight", 0, 2048, 0.0f),
                                    pt("base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight", 8192, 0, 0.0f)};
-        expect_peft_refused("PEFT refused: rank 0 in the tensors", write_peft("rank0", peft_config(8, 16.0), ts), "outside 1..64");
+        expect_peft_refused("PEFT refused: rank 0 in the tensors", write_peft("rank0", peft_config(8, 16.0), ts), "outside 1..512");
     }
     expect_peft_refused("PEFT refused: the tensors' rank differs from r",
                         write_peft("rmis", peft_config(4, 16.0), qwen4_set(8)), "says r = 4");

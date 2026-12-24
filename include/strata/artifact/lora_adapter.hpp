@@ -2,19 +2,20 @@
 // validation, the float reference of the low-rank apply, and the GPU-free self-test.
 //
 // FORMAT.  llama.cpp's GGUF LoRA, which its convert_lora_to_gguf.py writes from a PEFT folder:
-//   general.type = "adapter", adapter.type = "lora", adapter.lora.alpha (f32),
+//   general.type = "adapter", adapter.type = "lora", adapter.lora.alpha (f32; absent or 0: no alpha scaling, as llama.cpp),
 //   general.architecture = the base model's ("qwen4exp"), and per adapted weight two tensors
 //   "<base>.lora_a" and "<base>.lora_b" with <base> = "blk.<L>.<proj>.weight".
 // For a base weight of shape [in, out] (GGUF order, dim 0 first): lora_a = [in, r], lora_b = [r, out].
 // The adapted projection is   y = W x + scale * B (A x),   scale = alpha / r   (llama.cpp:
-// adapter_scale * alpha / rank, rank = lora_b's dim 0).  The engine's --lora-scale is the adapter_scale.
+// adapter_scale * alpha / rank, rank = lora_b's dim 0; adapter_scale alone without an alpha).  The engine's --lora-scale is
+// the adapter_scale.  The fused GDN names (attn_qkv_gate, ssm_beta_alpha) are split into their two projections at load.
 //
 // FORMAT 2.  A PEFT folder (adapter_config.json + adapter_model.safetensors), read by load_peft.  Its tensors are
 //   "base_model.model.model.layers.<L>.<module>.lora_A.weight" with shape [r, in] and ".lora_B.weight" with [out, r]
 //   (torch order, which is the same layout the Pair holds).  The module names are mapped to the GGUF base names above
 //   (name_map_peft).  The scale is lora_alpha / r, or lora_alpha / sqrt(r) with use_rslora.
 //   Refused by name: DoRA, modules_to_save, the router (mlp.gate), routed experts, embed_tokens, lm_head, the MTP block,
-//   any key the map does not hold, a rank outside 1..64, a shape that does not fit, a layer type that does not fit.
+//   any key the map does not hold, a rank outside 1..512, a shape that does not fit, a layer type that does not fit.
 //
 // HOST CODE ONLY.  Nothing here touches a GPU or changes a weight.  The run-time apply is NOT built: the option
 // refuses after validation (src/program/generate.cpp), and docs/LORA-design.md lists where it would go.
@@ -45,7 +46,7 @@ namespace strata::lora {
 
 namespace st = strata::safetensors;
 
-inline constexpr int64_t kMaxRank = 64;                       // a larger r is refused: the apply's cost is linear in r
+inline constexpr int64_t kMaxRank = 512;                      // a larger r is refused: the apply's cost is linear in r
 inline constexpr uint64_t kMaxFileBytes = 512ull << 20;       // the whole adapter file: at most 512 MiB
 inline constexpr const char* kBaseArchitecture = "qwen4exp";  // the only base model this engine reads
 inline constexpr const char* kKeyType = "general.type";
@@ -150,6 +151,9 @@ inline std::map<std::string, Expect> expected_tensors(const core::ModelGeometry&
             // the GDN gate and beta projections (in_proj_a, in_proj_b in PEFT names): N -> one value per value head
             expect_pair(m, b + "ssm_alpha.weight", N, g.ssm_v_heads, nullptr);
             expect_pair(m, b + "ssm_beta.weight", N, g.ssm_v_heads, nullptr);
+            // llama.cpp's fused names for this architecture; split_fused turns them into the pairs above
+            expect_pair(m, b + "attn_qkv_gate.weight", N, g.ssm_conv_channels + g.ssm_value_dim, nullptr);
+            expect_pair(m, b + "ssm_beta_alpha.weight", N, 2 * g.ssm_v_heads, nullptr);
         }
         expect_pair(m, b + "ffn_gate_shexp.weight", N, g.n_ff_shexp, nullptr);
         expect_pair(m, b + "ffn_up_shexp.weight", N, g.n_ff_shexp, nullptr);
@@ -177,14 +181,50 @@ struct Pair {
 
 struct Adapter {
     std::string path;
-    float alpha = 0.0f;    // adapter.lora.alpha (GGUF) or lora_alpha (PEFT), finite and above 0
+    float alpha = 0.0f;    // adapter.lora.alpha (GGUF; 0: the file has none) or lora_alpha (PEFT), finite
     bool rslora = false;   // PEFT use_rslora: the scale divides by sqrt(r) instead of r
     std::vector<Pair> pairs;
 };
 
+// A fused GDN pair becomes its two projections.  lora_b holds one row per output, so each half is a contiguous run of rows;
+// both halves keep the whole lora_a and the fused rank (so alpha / rank stays the file's own).  Row order as the model's own
+// fused tensors are split (tools/iq_pack.py): attn_qkv_gate = qkv then gate, ssm_beta_alpha = beta then alpha.
+inline bool split_fused(const core::ModelGeometry& g, Adapter& adapter, std::string& err) {
+    struct Fused { const char* name; const char* first; int64_t n_first; const char* second; };
+    const Fused table[] = {{"attn_qkv_gate.weight", "attn_qkv.weight", g.ssm_conv_channels, "attn_gate.weight"},
+                           {"ssm_beta_alpha.weight", "ssm_beta.weight", g.ssm_v_heads, "ssm_alpha.weight"}};
+    std::vector<Pair> out;
+    for (Pair& p : adapter.pairs) {
+        const Fused* f = nullptr;
+        for (const Fused& t : table)
+            if (p.base.size() > std::strlen(t.name) && p.base.compare(p.base.size() - std::strlen(t.name), std::string::npos, t.name) == 0) f = &t;
+        if (f == nullptr) { out.push_back(std::move(p)); continue; }
+        const std::string blk = p.base.substr(0, p.base.size() - std::strlen(f->name));
+        const size_t cut = (size_t) (f->n_first * p.rank);
+        Pair one = p, two = p;
+        one.base = blk + f->first;
+        one.out = f->n_first;
+        one.b.assign(p.b.begin(), p.b.begin() + (std::ptrdiff_t) cut);
+        two.base = blk + f->second;
+        two.out = p.out - f->n_first;
+        two.b.assign(p.b.begin() + (std::ptrdiff_t) cut, p.b.end());
+        out.push_back(std::move(one));
+        out.push_back(std::move(two));
+    }
+    for (size_t i = 0; i < out.size(); ++i)
+        for (size_t j = i + 1; j < out.size(); ++j)
+            if (out[i].base == out[j].base) {
+                err = "'" + out[i].base + "' is adapted twice (by its own tensors and by a fused one)";
+                return false;
+            }
+    adapter.pairs = std::move(out);
+    return true;
+}
+
 // The scale of one projection: adapter_scale * alpha / rank (llama.cpp's get_scale), or adapter_scale * alpha /
 // sqrt(rank) for a PEFT adapter trained with use_rslora.
 inline float lora_scale(const Adapter& a, const Pair& p, float user_scale) {
+    if (a.alpha == 0.0f) return user_scale;                 // no alpha in the file: llama.cpp applies the adapter scale alone
     const float div = a.rslora ? std::sqrt((float) p.rank) : (float) p.rank;
     return user_scale * a.alpha / div;
 }
@@ -289,15 +329,14 @@ inline bool load_adapter(const std::string& path, const core::ModelGeometry& g, 
             return false;
         }
         const MetaValue* alpha = f.get(kKeyAlpha);
-        if (alpha == nullptr || alpha->type != MetaType::F32) {
-            err = std::string(kKeyAlpha) + " (f32) is missing";
-            return false;
+        adapter.alpha = 0.0f;
+        if (alpha != nullptr) {
+            if (alpha->type != MetaType::F32 || !std::isfinite(alpha->f) || alpha->f < 0.0) {
+                err = std::string(kKeyAlpha) + " must be a finite f32 number, 0 or above";
+                return false;
+            }
+            adapter.alpha = (float) alpha->f;
         }
-        if (!std::isfinite(alpha->f) || alpha->f <= 0.0) {
-            err = std::string(kKeyAlpha) + " must be a finite number above 0";
-            return false;
-        }
-        adapter.alpha = (float) alpha->f;
 
         // every tensor must be one the table expects: exact lookups, a refusal for the known-unsupported ones
         const std::map<std::string, Expect> want = expected_tensors(g);
@@ -366,11 +405,42 @@ inline bool load_adapter(const std::string& path, const core::ModelGeometry& g, 
             if (!read_floats(f, B, s.base + kSuffixB, p.b, err)) return false;
             adapter.pairs.push_back(std::move(p));
         }
-        return true;
+        return split_fused(g, adapter, err);
     } catch (const std::exception& e) {
         err = std::string("cannot read the adapter: ") + e.what();
         return false;
     }
+}
+
+// llama.cpp's converter stores the GDN value heads tiled ([K0 K1 ... K0 K1 ...]) where Hugging Face groups them by key head
+// (conversion/qwen.py, _LinearAttentionVReorderBase).  A GGUF adapter comes through that converter and already matches the
+// model; a PEFT folder does not, so its GDN pairs are reordered here: the value rows of lora_B (the output side) for
+// attn_qkv, attn_gate, ssm_alpha and ssm_beta, the columns of lora_A (the input side) for ssm_out.
+inline void reorder_peft_value_heads(const core::ModelGeometry& g, Pair& p) {
+    const int64_t K = g.ssm_k_heads, V = g.ssm_v_heads;
+    if (K <= 0 || V <= K || V % K != 0) return;
+    const int64_t per_k = V / K, width = g.ssm_value_dim / V;
+    auto ends = [&](const char* t) {
+        const size_t n = std::strlen(t);
+        return p.base.size() > n && p.base.compare(p.base.size() - n, n, t) == 0;
+    };
+    // `lines` runs of `stride` floats; inside each, the value part starts at `first` and holds V blocks of `block` entries
+    auto tile = [&](std::vector<float>& m, int64_t lines, int64_t stride, int64_t first, int64_t block) {
+        std::vector<float> was(m);
+        for (int64_t line = 0; line < lines; ++line)
+            for (int64_t k = 0; k < K; ++k)
+                for (int64_t v = 0; v < per_k; ++v) {
+                    const size_t from = (size_t) (line * stride + first + (k * per_k + v) * block);
+                    const size_t to = (size_t) (line * stride + first + (v * K + k) * block);
+                    std::copy(was.begin() + (std::ptrdiff_t) from, was.begin() + (std::ptrdiff_t) (from + block),
+                              m.begin() + (std::ptrdiff_t) to);
+                }
+    };
+    // the output side is whole rows of lora_B (row = rank floats), so it is one "line" of blocks width * rank long
+    if (ends("attn_qkv.weight")) tile(p.b, 1, 0, (g.ssm_conv_channels - g.ssm_value_dim) * p.rank, width * p.rank);
+    else if (ends("attn_gate.weight")) tile(p.b, 1, 0, 0, width * p.rank);
+    else if (ends("ssm_alpha.weight") || ends("ssm_beta.weight")) tile(p.b, 1, 0, 0, p.rank);
+    else if (ends("ssm_out.weight")) tile(p.a, p.rank, p.in, 0, width);
 }
 
 // ---- PEFT folders: the name map, the loader, the dispatch between the two formats ----
@@ -518,7 +588,8 @@ inline bool load_peft(const std::string& arg, const core::ModelGeometry& g, Adap
                 static const char* const mapped[] = {"q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
                                                      "in_proj_a", "in_proj_b", "out_proj", "gate_proj", "up_proj", "down_proj"};
                 bool ok = false;
-                for (const char* m : mapped) ok = ok || n == m;
+                const std::string last = n.substr(n.rfind('.') + 1);   // "linear_attn.in_proj_a" names in_proj_a (the tensor keys decide what loads)
+                for (const char* m : mapped) ok = ok || last == m;
                 if (ok) continue;
                 err = "target module '" + n + "' is not one this engine maps" +
                       (n == "gate" ? std::string(": ") + kReasonRouter : std::string(" (the routed experts, the embedding and the head are refused)"));
@@ -685,6 +756,7 @@ inline bool load_peft(const std::string& arg, const core::ModelGeometry& g, Adap
             p.rank = rank;
             p.a = A.data;   // torch [r, in] row-major: element (k, i) at k * in + i, as Pair holds it
             p.b = B.data;   // torch [out, r] row-major: element (o, k) at o * r + k, as Pair holds it
+            reorder_peft_value_heads(g, p);
             adapter.pairs.push_back(std::move(p));
         }
         if (adapter.pairs.empty()) {
@@ -705,15 +777,6 @@ inline bool load_adapter_any(const std::string& path, const core::ModelGeometry&
                         ? load_peft(path, g, adapter, err)
                         : load_adapter(path, g, adapter, err);
     if (!ok) return false;
-    // The GDN gate/beta projections (in_proj_a / in_proj_b = ssm_alpha / ssm_beta): an adapter on them is refused in this version.  The apply
-    // path for them (the unfused a/b gate scratch) changed the base result even at scale 0 on the 17 Dec 2026 bisection (mean |dlogp| 0.156
-    // over 4995 positions), unlike the QSA, shared-expert and in_proj_qkv/z/out hooks, which were byte-identical at scale 0.
-    for (const Pair& p : adapter.pairs) {
-        if (p.base.find("ssm_alpha") != std::string::npos || p.base.find("ssm_beta") != std::string::npos) {
-            err = "the GDN gate/beta projections (in_proj_a / in_proj_b) are not supported in this version: refused";
-            return false;
-        }
-    }
     return true;
 }
 
