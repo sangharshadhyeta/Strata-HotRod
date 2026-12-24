@@ -64,6 +64,18 @@ Grouped by theme (branch names; state per item comes in triage):
 `wt_duo` = **`hotrod-duo`, the working system** (page server + step flow, 576 tests passing, pushed). The rest are
 dev legs: `wt_donor`, `wt_ds`, `wt_dview`, `wt_hook`, `wt_m3*`, `wt_m4*`, `wt_m5*`, `wt_n*`, `wt_pk_*`, `wt_s*`, `wt_seq`.
 
+## Working method (24 Dec, owner's)
+
+One task per agent, handed off, so no long context: each task goes to a **fresh pi instance** (`pi-send /dev/pts/N "task"`
+— `pi-send --list` shows the running ones; writing to `/dev/pts/N` directly only paints the screen, it never reaches
+the input). The instance works in its own context and leaves its result in a log file + a commit + a note here;
+the next task goes to the next fresh instance. Standing rules R1–R5 apply to every instance.
+
+**Done (24 Dec 22:32):** the loops-as-training-pairs extractor (idea 1 below) — `tools/capture/loop_pairs.py`,
+run over the duo's step records (`.../tmp/seq_step/records/`, 1079 steps at run time, 121 with a removed loop):
+**109 pairs** written to `.../tmp/seq_step/loop_pairs.jsonl` (12 loop steps skipped: no texts), log
+`.../tmp/loop_pairs_24dec.log`. All pairs `reviewed:false` — the hand-read pass is next. Baby step 8 below.
+
 ## Phases (each proved before the next)
 
 | Phase | Work | Proof | Gate |
@@ -300,9 +312,24 @@ The living model has its model (heretic Qwen4-35B), a proven and now production-
 verdict on the offline trainer (the built-in online learner wins; the ring stays the training signal). The two
 ideas below remain unbuilt. (Cleanup of the build dirs was declined — "let things be there.")
 
+### Baby step 8 — loops as training pairs: the extractor built and run (24 Dec)
+
+- **The extractor is built** (`tools/capture/loop_pairs.py`; stdlib only, offline — no engine, no port 8095, RAM
+  trivial): over the duo's step records, every step with a removed loop (`loop_removed_chars` non-empty or
+  `trigger.fired`) becomes a §7.1 preference pair: **rejected** = `qwen_part1[trigger.trimmed.to_chars:]` (the
+  looped tail the trigger cut; `prefix_used` is exactly `qwen_part1[:to_chars]` in all 109 records),
+  **preferred** = `qwen_part2` (what got the work moving after the hand-off), **context** = `donor_full`.
+- **Run over the records (log `/root/.claude/jobs/743230e4/tmp/loop_pairs_24dec.log`):** 1079 step records scanned,
+  121 with a removed loop, **109 pairs** written to `.../tmp/seq_step/loop_pairs.jsonl`; the 12 skipped carry no
+  texts. 2 pairs have an empty `qwen_part2` (flagged in the log). The record count grows with the duo's traffic —
+  the tool is re-runnable as it grows.
+- **Not used yet:** every pair is `reviewed:false`; the plan's own rule is that each pair is read by hand before it
+  is used. First hand-read pass is next; the pairs then feed §7.2 (contrastive activation direction) / §7.3 (DPO).
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
-Neither is built or tested.
+Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
+Idea 2 is unbuilt and untested.
 
 - **Loops as training pairs.** In the duo, a looped stretch is the rejected answer and what got the work moving after the hand-off
   is the preferred one: preference pairs in the sense of DESIGN-living-model 7.1, without asking the user anything. Needs the text or
