@@ -309,6 +309,21 @@ class FastExact(unittest.TestCase):
             self.assertFalse(self.fires("The list follows.\n" + text))
 
 
+
+class PairRuleUnderExact(unittest.TestCase):
+    """The two-line rule stays on with FAST_EXACT: two lines coming back in a longer cycle, the others changing."""
+    def fire(self, lines):
+        tr = T.Trigger({"A": 1e9, "N": 1e9, "S": 1e9, "S_REPEAT": 0.9, "S_REPEAT_CHUNKS": 3, "FAST_EXACT": True},
+                       emb=lambda x: np.eye(len(x), dtype="float32"))
+        return any(tr.add(i * 0.01, s + "\n") for i, s in enumerate(lines))
+
+    def test_a_five_line_cycle_with_changing_lines_fires(self):
+        self.assertTrue(self.fire([s for i in range(4) for s in
+                                   ("Let me do it.", "Let me write.", f"Step {i} comes first.", f"Then part {i}.", "OK then, fine.")]))
+
+    def test_one_recurring_line_alone_stays_quiet(self):
+        self.assertFalse(self.fire([s for i in range(8) for s in ("Let me do it.", f"I could start at line {i * 40}.")]))
+
 if __name__ == "__main__":
     unittest.main()
 

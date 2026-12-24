@@ -376,12 +376,14 @@ class Trigger:
             self.line = []
             hit = None if level is None or self.fired is not None or copies < 2 else \
                 line_loop(self.lines, int(self.th.get("LINE_MAX", LINE_MAX)), copies)
-            if hit is None and whole and level is not None and self.fired is None and not self.exact:
-                at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
-                hit = None if at is None else (at, 1)
-                if at is None:
-                    at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
-                    hit = None if at is None else (at, 2)
+            if hit is None and whole and level is not None and self.fired is None:
+                # the two-line rule stays on under fast_exact (24 Dec, the user's call): a loop whose phrases change order has no
+                # back-to-back copy. The one-line rule does not (it fired on reasoning that was going on to its call).
+                at = pair_loop(self.lines, int(self.th.get("PAIR_COPIES", PAIR_COPIES)), int(self.th.get("PAIR_WINDOW", PAIR_WINDOW)))
+                hit = None if at is None else (at, 2)
+                if at is None and not self.exact:
+                    at = filler_loop(self.lines, int(self.th.get("ONE_COPIES", ONE_COPIES)), int(self.th.get("ONE_WINDOW", ONE_WINDOW)))
+                    hit = None if at is None else (at, 1)
             if hit:
                 self.rows = [{"i": 0, "start": hit[0], "end": self.line_at, "S": 1.0, "two3": False, "lines": hit[1]}]
                 self.fired = 1
