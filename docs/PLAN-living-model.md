@@ -554,6 +554,19 @@ The capture change is: a per-token record carrying both engines' router rows (or
 donor), plus the per-reply id (LOOP-SIGNAL.md's correction, follow-up 1) so the two streams join without time
 guessing.
 
+## The agent working method (owner, 25 Dec)
+
+Claude (the interactive session on pts/1) is the debugger, builder and tester of record for this branch, and the
+second opinion the Pi workers lean on. A Pi worker that hits a small issue it cannot solve — a confounding bug,
+ a compile error it keeps missing, a number that will not reproduce — asks Claude for an opinion or a debug run
+rather than burning its context going in circles. Claude solves, builds and tests, then nudges the worker (pi-send
+to its terminal) so the worker continues. The workers take Claude's input with a pinch of salt and verify it;
+Claude's negative results are checkable against the code, as the win_conf min-accumulator bug was (a NaN makes
+`std::min(NaN, x)` return NaN, so the accumulator never seeded — Claude caught it, the worker had not). The main
+Pi orchestrates: it hands tasks to fresh low-thinking Pi workers in tmux (`worker-<topic>`), they report back via
+`pi-send /dev/pts/0`, and Claude is brought in for the stuck-and-small. Tests that need 8095 down run through
+`with-8095-down` (the test-on-8095 skill).
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.

@@ -57,12 +57,16 @@ Writer* g_w = nullptr;
 std::string g_session;                          // the request id this process writes: e<pid>-<start seconds>
 
 // the per-window drafter state (LOOP-SIGNAL-2 §5.2): set by the engine after each decode window's commit, stamped on the
-// D records a drain queues, then cleared (a drain with no window before it carries none)
+// D records a drain queues, then cleared (a drain with no window before it carries none).  The totals sum the reply's
+// windows (reset at each reply's start): only ~1 window in STRATA_CAPTURE_EVERY holds a sampled row, so a drain
+// without a window since the last would otherwise lose its acceptance - the reply's rate is its own counters, as the
+// offline 0.815 v 0.792 figure used (accepted of offered over the whole reply).
 struct WindowSpec {
     bool have = false;
-    int64_t a = 0, o = 0;
-    double c = std::nan("");
-    double t = 0;
+    int64_t a = 0, o = 0;                 // the last window's accepted/offered drafts
+    double c = std::nan("");              // the last window's re-check confidence
+    double t = 0;                         // the last window's timestamp
+    int64_t ta = 0, to = 0;               // the reply's running totals
 };
 WindowSpec g_spec;
 
@@ -187,8 +191,10 @@ void take(const kernels::CaptureSlot& s, void* user) {
     DExtras x;   // the extensible meta (LOOP-SIGNAL-2 §5.2): the window's drafter state and this layer's change-rate reduction
     if (g_spec.have) {
         x.spec = true;
-        x.spec_a = g_spec.a;
-        x.spec_o = g_spec.o;
+        x.spec_ta = g_spec.ta;
+        x.spec_to = g_spec.to;
+        x.spec_wa = g_spec.a;
+        x.spec_wo = g_spec.o;
         x.spec_c = g_spec.c;
         x.spec_t = g_spec.t;
     }
@@ -201,11 +207,18 @@ void take(const kernels::CaptureSlot& s, void* user) {
 
 }  // namespace
 
+void drafter_reply_reset() {
+    g_spec.ta = 0;
+    g_spec.to = 0;
+}
+
 void drafter_window(int64_t accepted, int64_t offered, double confidence) {
     g_spec.have = true;
     g_spec.a = accepted;
     g_spec.o = offered;
     g_spec.c = confidence;
+    g_spec.ta += accepted;
+    g_spec.to += offered;
     g_spec.t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 

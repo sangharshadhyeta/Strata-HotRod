@@ -66,12 +66,15 @@ int main(int argc, char** argv) {
         pack_d_record(rec, "e1-2", 1003.5, 256, 3, 4, ids2, logits2, kN2);
         seg.insert(seg.end(), rec.begin(), rec.end());
     }
-    // the extensible meta (step 2): the per-window drafter state (LOOP-SIGNAL-2 §5.2) and the change-rate reduction (§3)
+    // the extensible meta (step 2): the per-window drafter state (LOOP-SIGNAL-2 §5.2, with the reply's running sums) and
+    // the change-rate reduction (§3)
     std::vector<uint8_t> rec5;
     DExtras x5;
     x5.spec = true;
-    x5.spec_a = 3;
-    x5.spec_o = 4;
+    x5.spec_ta = 12;
+    x5.spec_to = 15;
+    x5.spec_wa = 3;
+    x5.spec_wo = 4;
     x5.spec_c = 0.875;
     x5.spec_t = 1004.25;
     x5.chg = true;
@@ -126,7 +129,8 @@ int main(int argc, char** argv) {
         if (body[0] != kKindD) return fail("extras record kind");
         const uint32_t jlen = get_u32(body + 1);
         const std::string json((const char*) body + 5, jlen);
-        const std::string want = "\"spec_a\":3,\"spec_o\":4,\"spec_t\":1004.250,\"spec_c\":0.875000,\"chg\":[7,12],"
+        const std::string want = "\"spec_ta\":12,\"spec_to\":15,\"spec_wa\":3,\"spec_wo\":4,\"spec_t\":1004.250,"
+                                 "\"spec_c\":0.875000,\"chg\":[7,12],"
                                  "\"arrays\":[[\"ids\",\"i4\",32],[\"logits\",\"f4\",32]]}";
         if (json.find(want) == std::string::npos) { std::fprintf(stderr, "FAIL: extras record meta json: %s\n", json.c_str()); return 1; }
         const uint8_t* arr = body + 5 + jlen;

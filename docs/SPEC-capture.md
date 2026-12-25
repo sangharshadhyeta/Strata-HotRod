@@ -40,15 +40,19 @@ look-ahead learner's existing per-window data where it already crosses to the ho
 The ring is drained between windows, so the last window's samples (an answer's final decode row) are drained at the request's end
 (generate.cpp: a device sync, then the drain) - without it the row the C record describes had no D record.
 The meta is extensible (step 2, LOOP-SIGNAL-2 §5): a record may also carry
-- the per-window **drafter state** - `spec_a`/`spec_o` (drafts accepted/offered), `spec_c` (the window's re-check confidence,
-  the smallest drafter probability; absent when the window had none) and `spec_t` (the window's timestamp): the autopilot tell
-  (LOOP-SIGNAL-2 §4: looping replies run the drafter on autopilot, higher acceptance), online - set by generate.cpp after each
-  decode window's commit and stamped on the D records the next drain queues;
+- the per-window **drafter state** - `spec_ta`/`spec_to` (the reply's running drafts accepted/offered - only ~1 window in
+  STRATA_CAPTURE_EVERY holds a sampled row, so the reply's sums are what join to the offline per-reply acceptance figure),
+  `spec_wa`/`spec_wo` (the last window's), `spec_c` (the window's re-check confidence, the smallest drafter probability;
+  absent when the window had none - a suffix or chain window's rows have none) and `spec_t` (the window's timestamp): the
+  autopilot tell (LOOP-SIGNAL-2 §4: looping replies run the drafter on autopilot, higher acceptance), online - set by
+  generate.cpp after each decode window's commit and stamped on the D records the next drain queues;
 - the **top-1 expert change rate** - `chg`: [changes, totals], the on-device reduction beside the D sample (capture_router.cu):
-  each sampled row's top-1 expert id against the previous sampled row's, per layer, accumulated into mapped pinned memory and
-  drained between windows (no second router read, no GEMV; capture off: nothing launched, the graphs unchanged). The state gate
-  (LOOP-SIGNAL-2 §3: AUC 0.762 per reply, looping higher); reset at each reply's start, so a reply's rate is its own last
-  record's counters.
+  each sampled row's top-1 expert id against the previous sampled row's, per layer, accumulated into device-memory counters
+  (the SPEC's rule), the kernel storing the new totals into mapped memory for the host to read between windows (no second
+  router read, no GEMV; capture off: nothing launched, the graphs unchanged). The state gate
+  (LOOP-SIGNAL-2 §3: AUC 0.762 per reply, looping higher); reset at each reply's start (after a device sync), so a reply's
+  rate is its own last record's counters; the reply's first sample has nothing to compare with, so the rate is
+  changes / (totals - 1).
 
 Offline, the D logits are the router GEMV's own output: `logits[e] = W_engine[e] . x`, with the engine reading `ffn_gate_inp` as
 (n_expert, n_embd) row-major - expert e's vector is the GGUF's flat bf16 bytes `[e*n_embd, (e+1)*n_embd)` (the GGUF declares the

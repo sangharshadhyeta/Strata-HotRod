@@ -19257,9 +19257,10 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // SPEC-capture (LOOP-SIGNAL-2 §5.1): this request's decode windows are one reply; the D/C/E records carry the
             // reply id, so samples join to this reply without time guessing.  Capture off: nothing runs here.
             if (strata::kernels::capture_router_env_on()) strata::capture::reply_begin();
-            // the change-rate reduction (LOOP-SIGNAL-2 §3) counts this reply's own samples: the counters and the previous
-            // top-1 reset here (between windows; a no-op when capture is off)
+            // the change-rate reduction (LOOP-SIGNAL-2 §3) and the drafter state's running totals count this reply's own
+            // windows: the counters and the previous top-1 reset here (between windows; no-ops when capture is off)
             if (strata::kernels::capture_router_active()) strata::kernels::capture_router_reply_reset();
+            strata::capture::drafter_reply_reset();
             // SPEC-capture section C: the prompt's verify windows have just accumulated their rows into the activation
             // summaries, but the record is the answer's - the sums start at this request's first decode window.  Zero the
             // accumulator here (a host write of mapped memory, after the device sync that makes the prompt's last
@@ -19846,8 +19847,15 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     draft_accepted += a;
                     count_draft_positions(A.T - 1, a);
                     // SPEC-capture (LOOP-SIGNAL-2 §5.2): this window's drafter state, for the D records the next drain queues
-                    if (strata::kernels::capture_router_active())
-                        strata::capture::drafter_window(a, A.T - 1, std::numeric_limits<double>::quiet_NaN());
+                    if (strata::kernels::capture_router_active()) {
+                        // the window's confidence: the smallest drafter probability over its draft rows (A.prob), NaN when the
+                        // window had no draft row.  Not the serial loop's win_conf definition: a lookup window's rows here carry
+                        // the lookup's probability (1.0), where the serial loop's suffix rows carry none (NaN).
+                        double conf = std::numeric_limits<double>::quiet_NaN();
+                        for (int i = 0; i + 1 < A.T; ++i)
+                            conf = conf == conf ? std::min(conf, (double) A.prob[i]) : (double) A.prob[i];
+                        strata::capture::drafter_window(a, A.T - 1, conf);
+                    }
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -20308,7 +20316,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 {
                     for (int r = 0; r < T; ++r)
                         if (g_bk[(size_t) r] != strata::core::gate::kNone)
-                            win_conf = win_conf != win_conf ? std::min(win_conf, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
+                            win_conf = win_conf == win_conf ? std::min(win_conf, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
                     ver.set_pass_confidence(win_conf);
                 }
                 {   // --facts-bias: row i continues the request's text + the window's first i drafts; where that reproduces >= N tokens of a fact, the fact's next token gets W

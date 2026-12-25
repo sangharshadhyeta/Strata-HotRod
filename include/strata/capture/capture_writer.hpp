@@ -36,6 +36,9 @@ int router_drain();
 /// drafter probability, NaN when the window had none).  The timestamp is taken here.  router_drain stamps it on the D records
 /// it drains and clears it, so a drain with no window before it carries none.
 void drafter_window(int64_t accepted, int64_t offered, double confidence);
+/// Resets the drafter state's reply running totals (the engine calls it where it calls reply_begin): the reply's
+/// accepted/offered sums start from its own windows.
+void drafter_reply_reset();
 /// Host, at the request's end (between windows): kind C's one record per answer (SPEC-capture section C).  Syncs the device
 /// (capture_act_sync), reads the mapped accumulator (capture_act_snapshot), queues the packed record and zeroes the accumulator
 /// for the next answer.  `produced` is the answer's emitted token count; the sums and counts are the kernel-side snapshot.

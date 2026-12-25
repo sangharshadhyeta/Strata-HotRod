@@ -8,9 +8,10 @@
 //   D meta:          {"req", "t", "ord", "layer", "reply", "arrays": [["ids", "i4", n], ["logits", "f4", n]]}
 //                     (n is STRATA_CAPTURE_TAIL, default 32; "reply" is the per-reply id, LOOP-SIGNAL-2 §5.1 - records written
 //                     before it lacked it and the reader tolerates that).  The meta is extensible (LOOP-SIGNAL-2 §5.2, step 2):
-//                     a record may also carry the per-window drafter state ("spec_a", "spec_o", "spec_c", "spec_t": the
-//                     accepted/offered draft counts, the window's re-check confidence - the smallest drafter probability, or
-//                     absent when the window had none - and the window's timestamp) and the top-1 expert change-rate
+//                     a record may also carry the per-window drafter state ("spec_ta", "spec_to": the reply's running
+//                     accepted/offered draft counts; "spec_wa", "spec_wo": the last window's; "spec_c": the window's re-check
+//                     confidence - the smallest drafter probability, or absent when the window had none; "spec_t": the
+//                     window's timestamp) and the top-1 expert change-rate
 //                     reduction ("chg": [changes, totals], cumulative per layer since the reply's start, LOOP-SIGNAL-2 §3)
 //   C meta:          {"req", "t", "n", "produced", "reply", "every", "hidden", "layers": [...],
 //                     "arrays": [["sums", "f4", Lc*hidden], ["counts", "i4", Lc]]}
@@ -89,13 +90,16 @@ inline std::vector<uint8_t> segment_header(const std::string& fingerprint, const
 /// neither field, and the record is byte-identical to one packed without them.
 struct DExtras {
     bool spec = false;                 ///< the record carries the window's drafter state
-    int64_t spec_a = 0;                ///< drafts accepted (the committed rows minus one)
-    int64_t spec_o = 0;                ///< drafts offered (the window's rows minus one)
+    int64_t spec_ta = 0;               ///< the reply's running drafts accepted (its windows' sums since the reply's start)
+    int64_t spec_to = 0;               ///< the reply's running drafts offered
+    int64_t spec_wa = 0;               ///< the last window's accepted (the committed rows minus one)
+    int64_t spec_wo = 0;               ///< the last window's offered (the window's rows minus one)
     double spec_c = std::nan("");      ///< the window's re-check confidence (the smallest drafter probability); NaN: the window had none
     double spec_t = 0;                 ///< the window's timestamp (seconds, when the engine set the state)
     bool chg = false;                  ///< the record carries the change-rate reduction
     uint64_t chg_changes = 0;          ///< sampled rows whose top-1 expert changed from the previous sampled row's (this layer)
-    uint64_t chg_total = 0;            ///< sampled rows compared (this layer, since the reply's start)
+    uint64_t chg_total = 0;            ///< sampled rows compared (this layer, since the reply's start; the reply's first
+                                       ///< sample has nothing to compare with, so the rate is changes / (total - 1))
 };
 
 /// One D record (SPEC-capture section D): a sampled row's layer, its top-`n` ids and logits (n = STRATA_CAPTURE_TAIL, default
@@ -108,8 +112,8 @@ inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, dou
     char extra[256] = "";
     size_t el = 0;
     if (x.spec) {
-        el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"spec_a\":%lld,\"spec_o\":%lld,\"spec_t\":%.3f",
-                                     (long long) x.spec_a, (long long) x.spec_o, x.spec_t);
+        el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"spec_ta\":%lld,\"spec_to\":%lld,\"spec_wa\":%lld,\"spec_wo\":%lld,\"spec_t\":%.3f",
+                                     (long long) x.spec_ta, (long long) x.spec_to, (long long) x.spec_wa, (long long) x.spec_wo, x.spec_t);
         if (!std::isnan(x.spec_c)) el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"spec_c\":%.6f", x.spec_c);
     }
     if (x.chg) el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"chg\":[%llu,%llu]",

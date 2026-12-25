@@ -128,7 +128,10 @@ __global__ void capture_seen_add_k(unsigned long long* seen, int n_rows) { *seen
 struct ChgArgs {
     const int32_t* top1_win;               // device: [layer][kChgRows]
     int32_t* prev_top1;                    // device: [layer], -1: none yet
-    unsigned long long* chg;               // mapped (device pointer): [layer] changes, [kCaptureMaxExperts + layer] totals
+    unsigned long long* chg;               // device: [layer] changes, [kCaptureMaxExperts + layer] totals (the SPEC's rule:
+                                           // the counters live in device memory)
+    unsigned long long* snap;              // mapped (device pointer): [2][kCaptureMaxExperts] the kernel's store of the new
+                                           // totals - what the host reads between windows (no drain copy, no per-drain memcpy)
     const unsigned long long* seen;        // device: decode rows seen before this window
     int layer;
     int n_rows;
@@ -152,6 +155,10 @@ __global__ void capture_chg_k(ChgArgs a) {
     a.chg[a.layer] += ch;
     a.chg[kCaptureMaxExperts + (size_t) a.layer] += tot;
     a.prev_top1[a.layer] = prev;
+    // the new totals go to the mapped staging the host reads between windows (one thread, so the store follows the
+    // counters above in program order; the host reads them only between windows, as it reads the ring's slots)
+    a.snap[a.layer] = a.chg[a.layer];
+    a.snap[kCaptureMaxExperts + (size_t) a.layer] = a.chg[kCaptureMaxExperts + (size_t) a.layer];
 }
 
 struct CaptureRing {
@@ -165,8 +172,9 @@ struct CaptureRing {
     unsigned int* widx_d = nullptr;
     int32_t* top1_win_d = nullptr;         // device: [kCaptureMaxExperts][kChgRows] the sampled rows' top-1 (the change rate)
     int32_t* prev_top1_d = nullptr;        // device: [kCaptureMaxExperts] the previous sampled row's top-1 (-1: none)
-    unsigned long long* chg_h = nullptr;   // mapped (host reads): [2][kCaptureMaxExperts] changes, totals
-    unsigned long long* chg_d = nullptr;
+    unsigned long long* chg_dev_d = nullptr;   // device: [2][kCaptureMaxExperts] changes, totals (the counters live here)
+    unsigned long long* chg_h = nullptr;       // mapped (host reads): the kernel's store of the new totals
+    unsigned long long* chg_snap_d = nullptr;  // mapped: chg_h's device pointer
     int every = kCaptureRouterEveryDefault;
     int tail = kCaptureTailDefault;
     int n_expert = 0;
@@ -221,13 +229,15 @@ bool capture_router_alloc(int n_expert, int every, int tail, std::string& msg) {
         check(cudaMalloc((void**) &c->widx_d, sizeof(unsigned int)), "capture index (cudaMalloc)");
         check(cudaMalloc((void**) &c->top1_win_d, sizeof(int32_t) * (size_t) kCaptureMaxExperts * kChgRows), "capture top-1 scratch (cudaMalloc)");
         check(cudaMalloc((void**) &c->prev_top1_d, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 (cudaMalloc)");
+        check(cudaMalloc((void**) &c->chg_dev_d, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts), "capture change-rate counters (cudaMalloc)");
         check(cudaHostAlloc((void**) &c->chg_h, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts, cudaHostAllocMapped | cudaHostAllocPortable),
               "capture change-rate counters (cudaHostAlloc)");
-        check(cudaHostGetDevicePointer((void**) &c->chg_d, c->chg_h, 0), "capture change-rate counters (device pointer)");
+        check(cudaHostGetDevicePointer((void**) &c->chg_snap_d, c->chg_h, 0), "capture change-rate counters (device pointer)");
         std::memset(c->ring_h, 0, sizeof(CaptureSlot) * kCaptureRingSlots);
         *c->cons_h = 0;
         *c->drops_h = 0;
         std::memset(c->chg_h, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts);
+        check(cudaMemset(c->chg_dev_d, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts), "capture change-rate counters (memset)");
         check(cudaMemset(c->seen_d, 0, sizeof(unsigned long long)), "capture ordinal (memset)");
         check(cudaMemset(c->widx_d, 0, sizeof(unsigned int)), "capture index (memset)");
         check(cudaMemset(c->prev_top1_d, 0xFF, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 (memset -1)");
@@ -237,8 +247,8 @@ bool capture_router_alloc(int n_expert, int every, int tail, std::string& msg) {
         if (c->cons_h) cudaFreeHost(c->cons_h);
         if (c->drops_h) cudaFreeHost(c->drops_h);
         if (c->chg_h) cudaFreeHost(c->chg_h);
-        if (c->seen_d) cudaFree(c->seen_d);
-        if (c->widx_d) cudaFree(c->widx_d);
+        if (c->chg_dev_d) cudaFree(c->chg_dev_d);
+        if (c->seen_d) cudaFree(c->seen_d);        if (c->widx_d) cudaFree(c->widx_d);
         if (c->top1_win_d) cudaFree(c->top1_win_d);
         if (c->prev_top1_d) cudaFree(c->prev_top1_d);
         delete c;
@@ -269,7 +279,8 @@ void capture_router_sample(int layer, const float* logits, int n_rows, int row_b
     ChgArgs ca{};
     ca.top1_win = g_cap->top1_win_d;
     ca.prev_top1 = g_cap->prev_top1_d;
-    ca.chg = g_cap->chg_d;
+    ca.chg = g_cap->chg_dev_d;
+    ca.snap = g_cap->chg_snap_d;
     ca.seen = g_cap->seen_d;
     ca.layer = layer;
     ca.n_rows = n_rows < kChgRows ? n_rows : kChgRows;   // the window's rows fit the scratch (cap_win admits T <= kVerifyMaxT = kChgRows)
@@ -308,7 +319,11 @@ uint64_t capture_router_device_drops() {
 
 void capture_router_reply_reset() {
     if (g_cap == nullptr) return;   // between windows (the engine calls it where it calls reply_begin): a CUDA call is allowed here
+    // the sync first: a prompt window's reduction kernels still in flight must land before the counters go to zero,
+    // or their adds would be lost (the review's point about the reset's placement)
+    check(cudaDeviceSynchronize(), "capture reply reset (device sync)");
     check(cudaMemset(g_cap->prev_top1_d, 0xFF, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 reset (memset -1)");
+    check(cudaMemset(g_cap->chg_dev_d, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts), "capture change-rate counters reset (memset)");
     std::memset(g_cap->chg_h, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts);
 }
 
@@ -318,6 +333,7 @@ void capture_router_change_stats(int layer, uint64_t* changes, uint64_t* totals)
         if (totals != nullptr) *totals = 0;
         return;
     }
+    // the staging the host reads holds the kernel's stores; the reset zeroes the device counters and the staging
     *changes = __atomic_load_n(&g_cap->chg_h[layer], __ATOMIC_RELAXED);
     *totals = __atomic_load_n(&g_cap->chg_h[kCaptureMaxExperts + (size_t) layer], __ATOMIC_RELAXED);
 }
