@@ -525,6 +525,52 @@ answer joins its D samples); every-token confirmed by consecutive decode ordinal
 0..13, reply 2: ords 14..415, 40 layers each, records = ords x layers exactly). 8095 restored.
 
 
+### Baby step 15 — the drafter state and the change rate live: step 2 of the capture record (25 Dec)
+
+The two online signals LOOP-SIGNAL-2 §5 asked for, both on the D record's extensible meta (kinds A-E fixed), step 2 of 2
+(step 1 = the reply id, EVERY and TAIL, baby step 14):
+
+- **Per-window drafter state, online** (the autopilot tell, §4: looping replies run the drafter on autopilot, acceptance
+  0.815 v 0.792).  generate.cpp sets it after each decode window's commit - accepted/offered drafts and the window's
+  re-check confidence (the smallest drafter probability, the same values the re-check by draft confidence reads; the
+  look-ahead stage loop sets it from its chain's probabilities) - and the writer stamps it with a timestamp on the D
+  records the next drain queues.  The records carry the reply's running sums (`spec_ta`/`spec_to`, reset at each reply's
+  start - only ~1 window in STRATA_CAPTURE_EVERY holds a sampled row, so the reply's sums are what join to the offline
+  per-reply acceptance figure), the last window's (`spec_wa`/`spec_wo`) and its confidence and timestamp (`spec_c`,
+  `spec_t`; absent on a window whose rows have no drafter probability - a suffix or chain window's).
+- **The on-device top-1 expert change rate** (the state gate, §3: AUC 0.762 per reply, looping higher).  Beside the D
+  sample (capture_router.cu), the sample kernel writes each sampled row's top-1 expert into a per-layer scratch and a
+  one-thread reduction compares it with the previous sampled row's top-1 of the same layer; (changes, totals) accumulate
+  per layer into device-memory counters (the SPEC's rule) and the kernel stores the new totals into mapped memory for the
+  host to read between windows.  On the D records as `chg`: [changes, totals]; the reply's first sample has nothing to
+  compare with, so the rate is changes / (totals - 1).  No second router read, no GEMV.
+
+A review (capture_b_review.md) caught one real bug in step 2 itself and two design faults, all fixed before the
+on-machine run: win_conf's ternary was inverted in the rename from pass_c (std::min(NaN, pv) returns NaN, so the
+confidence stayed NaN forever - and it fed ver.set_pass_confidence, so STRATA_LOOP_SKIP/MORE=on saw NaN on every window,
+capture on or off); the per-window state was a subsample of the windows (hence the running sums); and the counters were
+mapped-pinned with a blocking cudaMemcpy per drain (now device memory, the kernel stores the totals).  The owner's note
+and Claude's review disagreed on std::min(NaN, pv); Claude's (NaN) is what the fix assumes.
+
+Off-path unchanged: with STRATA_CAPTURE unset nothing is launched and the graphs are identical (the node-count check:
+40 nodes off, 131 on = +40 router samples, +40 change-rate reductions, +10 accumulates, +1 window end); records without
+the new fields read back as before (unit-tested); the first D record's bytes are identical to step 1's golden.
+
+Checked: the C++ pack test passes (an extras record packs and reads back: spec_ta/spec_to/spec_wa/spec_wo/spec_c/spec_t
+and chg); serve/test_capture.py 34/34; the GPU parity test (capture_act_test.cu) passes - the change-rate reduction
+equals a host reference over the same windows (4 sampled rows, 2 changes at every 2) and a reply reset zeroes it;
+whole-engine portable build (reused build-portable): [100%] Built target strata, 0 errors; nm: the new symbols
+(drafter_window, drafter_reply_reset, capture_router_reply_reset, capture_router_change_stats, capture_chg_k, the
+widened pack_d_record) are present and the old capture symbols are intact.
+
+On-machine (with-8095-down, engine on 8096 with STRATA_CAPTURE=1, EVERY=1, capture into a test dir, capture_path set):
+two answers driven (8 and 396 tokens).  **VERDICT: PASS** — reply ids 1 and 2; the drafter state on the decode windows'
+records (reply 1: 480 records, 4 window timestamps, running sums 4 of 8; reply 2: 16 040 records, 99 window timestamps
+moving over the answer, running sums 297 of 302, 15 040 records with the re-check confidence); the change-rate reduction
+on every record (reply 2 layer 0: totals 0..401 monotone, 399 changes, rate 0.998 - a counting reply changes its top-1
+expert nearly every token); the C records carry the same reply ids, so everything joins the driven replies by id.
+8095 restored (19:11:54, up and loaded).
+
 ## The branch's purpose and the two signals (owner, 25 Dec)
 
 The living-model branch merges two models — one small, one large. Today the pair is heterogeneous (the test
