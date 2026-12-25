@@ -2752,7 +2752,20 @@ function outputs() {
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
   for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
 }
-for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
+// Thinking applies on the click, the way the modern effort pill does: closing the drawer without Apply used to
+// drop the choice silently (the pill and the next request kept the old level), so the slider was the only
+// control that worked.  The warm prompt carries the level, so a change re-reads the draft.
+for (const b of $("s-thinking").children) b.onclick = () => {
+  for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
+  if (settings.thinking !== b.dataset.v) {
+    settings.thinking = b.dataset.v;
+    store.set("sampling", settings);
+    cancelWarm();
+    warmKey = null;
+    if ($("input").value.trim()) scheduleWarm(300);
+  }
+  outputs();
+};
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit", "s-autoname"]) {
