@@ -116,3 +116,42 @@ class StateGate:
     def report(self) -> dict:
         return {"level": self.level, "window": self.window, "samples": self.samples, "peak": round(self.peak, 4),
                 "fired_at_sample": self.fired}
+
+
+def enabled() -> bool:
+    return bool(os.environ.get("STRATA_STATE_GATE"))
+
+
+class StateTrigger:
+    """The state rule in step_trigger.Trigger's place: add()/final()/fired/rows.  It never reads the text."""
+    by_state = True
+
+    def __init__(self):
+        self.gate, self.fired, self.rows, self._started = StateGate.from_env(), None, [], False
+
+    def add(self, t: float, s: str) -> bool:
+        if not self._started:                                 # samples from the reply's first text on, not the prompt's
+            self.gate.since, self._started = time.time() - 0.3, True
+        return self._check()
+
+    def final(self) -> bool:
+        return self._started and self._check()
+
+    def _check(self) -> bool:
+        if self.gate.poll():
+            self.fired = 1
+        return self.fired is not None
+
+    def report(self) -> dict:
+        return self.gate.report()
+
+
+class Silent:
+    """No rule at all: the donor's leg, which writes nothing into the capture ring."""
+    by_state, fired, rows = True, None, []
+
+    def add(self, t: float, s: str) -> bool:
+        return False
+
+    def final(self) -> bool:
+        return False
