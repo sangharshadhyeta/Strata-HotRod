@@ -15,7 +15,9 @@ decode token; 229 637 samples / 106 req ids at the 25 Dec run, read with `serve/
 replies by each duo step record's own decode window exactly as the corrected retest did (check: samples × 8 /
 host tokens median 1.19). 82 looping replies (trigger fired or text removed), 1306–1345 not flagged (the ring
 grows between runs). Loop start = the record's `trimmed.to_chars`/`from_chars` fraction of the reply's samples;
-median start fraction **0.818** — the text trigger fires late, at ~82% of the reply. Scripts and outputs:
+median start fraction **0.818** — this is the TRIM point, where the repetition began; the text trigger fires at
+the end of what was generated (`from_chars` = the reply's length, median 1.00), so the state gate at 0.07–0.41
+fires before the loop even begins. Scripts and outputs:
 `/root/.claude/jobs/743230e4/tmp/duo_signal/` (`edge_hunt.py`/`.out`, `gate.py`, `composite.py`,
 `log_drafter.py`, `rerun_offline3.out`).
 
@@ -53,7 +55,8 @@ roughly the firing rate you would buy by chance, and none of them fires early in
 
 **Conclusion: in the current capture, the EDGE is not visible.** The router state separates looping replies as
 a whole-reply trait (below) but does not mark the moment the loop begins. The 8-token sampling may be
-straddling the transition (the text trigger fires at ~82% of the reply; 8 tokens = ~1% of a long reply, so
+straddling the transition (the repetition begins at ~82% of the reply — the trim point — and the text trigger
+fires at the end, ~100%; 8 tokens = ~1% of a long reply, so
 sampling is not the obvious limiter — the state simply does not move where the text does).
 
 ## 3. The state gate: real, weak, and there from the start
@@ -75,7 +78,7 @@ Per-reply gate rates (the owner's question — what share is "in the settled sta
 | carry-over below the unflagged 25th pct (0.119) | 54% | 25% | 12% |
 
 So the "gave up" state is real and catches most looping replies early (it is present through the whole reply,
-hence before the text trigger's ~82%), but half of all normal replies sit below the same bar: as an engage
+hence before the repetition begins at the ~82% trim point), but half of all normal replies sit below the same bar: as an engage
 gate it would pull the larger model's experts on half of ordinary traffic to catch a fifth of the loops.
 Weak-but-free: the change rate needs no capture change, only the top-1 id the engine already has.
 
@@ -116,7 +119,7 @@ order only).
 - **Now, from what exists**: the state gate is the only usable signal — top-1 expert change rate (AUC 0.762,
   87% of looping replies above the unflagged median vs 50% of normal). As an engage gate for QDH it fires on
   half of ordinary traffic; whether that is acceptable is the owner's call (the larger model's experts on half
-  of replies vs a fifth of the loops caught before the text trigger's ~82% mark). It is not an onset trigger.
+  of replies vs a fifth of the loops caught before the ~82% trim point where the repetition begins). It is not an onset trigger.
 - **The text trigger stays** for the nudge: no D-ring channel marks the edge (section 2), and the drafter
   autopilot tell cannot fire online today (section 4).
 - The capture changes in section 5 are what would make the edge findable; (2) is the cheapest and points at
