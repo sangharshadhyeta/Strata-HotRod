@@ -495,6 +495,35 @@ logits equal the row at its ids (max diff 0.00). The C record's n == the decoded
 Checked: serve/test_capture.py 30/30; capture off leaves the default path untouched (the drain and the dump are both
 gated on capture being on).
 
+## The branch's purpose and the two signals (owner, 25 Dec)
+
+The living-model branch merges two models — one small, one large. Today the pair is heterogeneous (the test
+models on disk: the 35B host and the donor of METHOD-qdh-phase2); later it is two models from the same lab, so
+the architectures match and the small model can engage the larger model's experts through the QDH donor row
+(`STRATA_QDH_ROW`: a mapped donor expert's output added to a layer, the donor's router rows mapped into the
+host's adapter — DESIGN-router.md's chooser/donor design).
+
+The signal the router is trained and nudged on is **when the small model should engage experts from the larger
+model**: per token (or per window), the two models' router states on the same input — where the larger model's
+expert selection differs from, or beats, the small model's is where the small model reaches for the larger
+model's (mapped) experts. The online learner (STRATA_LA_LEARN) already trains a router prediction from the
+host's own state; the QDH engage signal adds the donor's state beside it, and the nudge/chooser learns from the
+pair rather than from one model alone.
+
+The loop-edge signal (LOOP-SIGNAL.md and its correction) is the other half: it marks when the small model's own
+state goes into a loop, and the anti-loop nudge fires on it. The two signals are complementary — one says "reach
+for the larger model's experts", the other "pull yourself out of the loop" — and both are router-state signals
+the living branch trains on.
+
+What the capture must carry for the QDH engage signal (today it does not): the D records carry the HOST's router
+state only (top-32 ids+logits per layer, every 8th token). For the engage signal the ring needs the DONOR's
+router state on the same tokens beside the host's — with a same-architecture pair the two routers' top-k sets
+are directly comparable per layer; with today's heterogeneous pair the comparison is across different expert
+spaces and only the engagement decision (not the sets) is meaningful. Until the same-architecture pair exists,
+The capture change is: a per-token record carrying both engines' router rows (or a second D stream keyed by the
+donor), plus the per-reply id (LOOP-SIGNAL.md's correction, follow-up 1) so the two streams join without time
+guessing.
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
