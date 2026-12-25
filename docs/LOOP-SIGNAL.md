@@ -1,5 +1,11 @@
 # LOOP-SIGNAL.md — a router-state signal for looping
 
+> **Follow-up 25 Dec (the edge hunt): [LOOP-SIGNAL-2.md](LOOP-SIGNAL-2.md).** Every model-state channel in the
+> D ring tested at the loop start: none marks the edge (all change-point AUCs 0.37–0.59). The state gate is
+> real but weak: top-1 expert change rate, AUC 0.762 per reply, 87% of looping replies above the unflagged
+> median vs 50% of normal. The drafter's spec acceptance points the owner's way (looping 0.815 vs 0.792, AUC
+> 0.61, 0.75 in short replies) but is logged at request end, so it cannot fire online today.
+
 The duo branch's loop detection keys off text identifiers only (n-gram / char repeats).  This note mines the
 engine's own state instead: the capture ring's kind-D records (SPEC-capture §D) carry, per layer, the router's
 top-32 expert ids and logits, every 8th decode token, for real traffic.  The question: does the router state
