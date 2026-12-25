@@ -248,7 +248,8 @@ bool capture_router_alloc(int n_expert, int every, int tail, std::string& msg) {
         if (c->drops_h) cudaFreeHost(c->drops_h);
         if (c->chg_h) cudaFreeHost(c->chg_h);
         if (c->chg_dev_d) cudaFree(c->chg_dev_d);
-        if (c->seen_d) cudaFree(c->seen_d);        if (c->widx_d) cudaFree(c->widx_d);
+        if (c->seen_d) cudaFree(c->seen_d);
+        if (c->widx_d) cudaFree(c->widx_d);
         if (c->top1_win_d) cudaFree(c->top1_win_d);
         if (c->prev_top1_d) cudaFree(c->prev_top1_d);
         delete c;

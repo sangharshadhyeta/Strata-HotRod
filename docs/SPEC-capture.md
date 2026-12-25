@@ -39,6 +39,7 @@ without time guessing; records written before the field existed lack it and the 
 look-ahead learner's existing per-window data where it already crosses to the host; otherwise one async copy on the side stream.
 The ring is drained between windows, so the last window's samples (an answer's final decode row) are drained at the request's end
 (generate.cpp: a device sync, then the drain) - without it the row the C record describes had no D record.
+A D sample drained outside a reply (the prompt's small verify windows) has `reply` 0 and neither drafter state nor `chg`.
 The meta is extensible (step 2, LOOP-SIGNAL-2 §5): a record may also carry
 - the per-window **drafter state** - `spec_ta`/`spec_to` (the reply's running drafts accepted/offered - only ~1 window in
   STRATA_CAPTURE_EVERY holds a sampled row, so the reply's sums are what join to the offline per-reply acceptance figure),

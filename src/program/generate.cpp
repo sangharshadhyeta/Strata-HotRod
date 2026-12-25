@@ -19259,8 +19259,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             if (strata::kernels::capture_router_env_on()) strata::capture::reply_begin();
             // the change-rate reduction (LOOP-SIGNAL-2 §3) and the drafter state's running totals count this reply's own
             // windows: the counters and the previous top-1 reset here (between windows; no-ops when capture is off)
-            if (strata::kernels::capture_router_active()) strata::kernels::capture_router_reply_reset();
-            strata::capture::drafter_reply_reset();
+            // The prompt's samples still in the ring are drained first, outside the reply (the reset syncs the device)
+            strata::capture::reply_windows_end();
+            if (strata::kernels::capture_router_active()) {
+                strata::kernels::capture_router_reply_reset();
+                strata::capture::router_drain();
+            }
+            strata::capture::reply_windows_begin();
             // SPEC-capture section C: the prompt's verify windows have just accumulated their rows into the activation
             // summaries, but the record is the answer's - the sums start at this request's first decode window.  Zero the
             // accumulator here (a host write of mapped memory, after the device sync that makes the prompt's last
@@ -20707,6 +20712,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 const cudaError_t sync_e = cudaDeviceSynchronize();
                 if (sync_e != cudaSuccess) { std::fprintf(stderr, "strata capture: the request-end D drain's device sync failed: %s\n", cudaGetErrorString(sync_e)); }
                 strata::capture::router_drain();
+                strata::capture::reply_windows_end();   // the next request's prompt rows are no reply's
             }
             if (std::getenv("STRATA_CAPACT_DUMP") != nullptr && strata::kernels::capture_act_active()) {
                 const int hcap = strata::kernels::capture_act_hidden();

@@ -7,7 +7,8 @@
 //   body:            u8 kind (4 = D, 3 = C) | u32 json length | JSON meta | the arrays, raw, in meta["arrays"] order
 //   D meta:          {"req", "t", "ord", "layer", "reply", "arrays": [["ids", "i4", n], ["logits", "f4", n]]}
 //                     (n is STRATA_CAPTURE_TAIL, default 32; "reply" is the per-reply id, LOOP-SIGNAL-2 §5.1 - records written
-//                     before it lacked it and the reader tolerates that).  The meta is extensible (LOOP-SIGNAL-2 §5.2, step 2):
+//                     before it lacked it and the reader tolerates that; 0 = a sample from outside a reply, the prompt's rows, which carry
+//                     neither drafter state nor "chg").  The meta is extensible (LOOP-SIGNAL-2 §5.2, step 2):
 //                     a record may also carry the per-window drafter state ("spec_ta", "spec_to": the reply's running
 //                     accepted/offered draft counts; "spec_wa", "spec_wo": the last window's; "spec_c": the window's re-check
 //                     confidence - the smallest drafter probability, or absent when the window had none; "spec_t": the

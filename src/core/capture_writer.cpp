@@ -69,6 +69,9 @@ struct WindowSpec {
     int64_t ta = 0, to = 0;               // the reply's running totals
 };
 WindowSpec g_spec;
+// true between a reply's first decode window and its request-end drain; a sample drained outside (the prompt's small
+// windows) is no reply's row: reply 0, no drafter state, no change counters
+bool g_in_reply = false;
 
 uint64_t ring_cap(const Writer& w, const std::string& dir) {
     uint64_t cap = UINT64_MAX;
@@ -189,7 +192,7 @@ void take(const kernels::CaptureSlot& s, void* user) {
     if (s.layer < 0) return;
     const int n = kernels::capture_router_tail();   // STRATA_CAPTURE_TAIL: the record keeps this many of the slot's arrays
     DExtras x;   // the extensible meta (LOOP-SIGNAL-2 §5.2): the window's drafter state and this layer's change-rate reduction
-    if (g_spec.have) {
+    if (g_in_reply && g_spec.have) {
         x.spec = true;
         x.spec_ta = g_spec.ta;
         x.spec_to = g_spec.to;
@@ -198,19 +201,21 @@ void take(const kernels::CaptureSlot& s, void* user) {
         x.spec_c = g_spec.c;
         x.spec_t = g_spec.t;
     }
-    x.chg = true;
-    kernels::capture_router_change_stats(s.layer, &x.chg_changes, &x.chg_total);
+    x.chg = g_in_reply;
+    if (g_in_reply) kernels::capture_router_change_stats(s.layer, &x.chg_changes, &x.chg_total);
     std::vector<uint8_t> rec;
-    pack_d_record(rec, c->req, c->t, s.ord, s.layer, reply_id(), s.ids, s.logits, (uint32_t) n, x);
+    pack_d_record(rec, c->req, c->t, s.ord, s.layer, g_in_reply ? reply_id() : 0, s.ids, s.logits, (uint32_t) n, x);
     writer_push(std::move(rec));
 }
 
 }  // namespace
 
-void drafter_reply_reset() {
-    g_spec.ta = 0;
-    g_spec.to = 0;
+void reply_windows_begin() {
+    g_spec = WindowSpec{};
+    g_in_reply = true;
 }
+
+void reply_windows_end() { g_in_reply = false; }
 
 void drafter_window(int64_t accepted, int64_t offered, double confidence) {
     g_spec.have = true;
