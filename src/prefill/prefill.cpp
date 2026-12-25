@@ -6501,7 +6501,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // control vector)
                 const bool next_exists = (half == 0) || (sidx + 1 < loop_plan.size());
                 const int64_t nl = half == 0 ? l : (next_exists ? loop_plan[sidx + 1].layer : LE);
-                const bool steered = half == 1 && strata::kernels::cvec().covers(l);
+                // a request with cvec=0 runs the stock path exactly (the vector's pass is a no-op with the flag off, and the
+                // write fuses as it does with no vector loaded)
+                const bool steered = half == 1 && strata::kernels::cvec().covers(l) && strata::kernels::cvec_enabled();
                 const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
                 const float *cv_dir = nullptr, *cv_s = nullptr;
                 const int* cv_on = nullptr;
