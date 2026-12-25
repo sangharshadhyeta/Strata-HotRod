@@ -172,8 +172,9 @@ struct DrainCtx {
 void take(const kernels::CaptureSlot& s, void* user) {
     const auto* c = static_cast<const DrainCtx*>(user);
     if (s.layer < 0) return;
+    const int n = kernels::capture_router_tail();   // STRATA_CAPTURE_TAIL: the record keeps this many of the slot's arrays
     std::vector<uint8_t> rec;
-    pack_d_record(rec, c->req, c->t, s.ord, s.layer, s.ids, s.logits, (uint32_t) kernels::kCaptureTopK);
+    pack_d_record(rec, c->req, c->t, s.ord, s.layer, reply_id(), s.ids, s.logits, (uint32_t) n);
     writer_push(std::move(rec));
 }
 
@@ -253,7 +254,7 @@ void act_end_request(int64_t produced) {
     std::snprintf(req, sizeof req, "%s-%llu", g_session.c_str(), (unsigned long long) seq.fetch_add(1));
     const double t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     std::vector<uint8_t> rec;
-    pack_c_record(rec, req, t, counts[0], produced, kernels::capture_act_every(), kernels::capture_act_hidden(),
+    pack_c_record(rec, req, t, counts[0], produced, reply_id(), kernels::capture_act_every(), kernels::capture_act_hidden(),
                   layers.data(), nl, counts.data(), sums.data());
     writer_push(std::move(rec));
 }
@@ -282,9 +283,18 @@ WriterConfig writer_config_from_env() {
 }
 
 int router_every_from_env() {
-    const char* e = std::getenv("STRATA_CAPTURE_ROUTER_EVERY");
+    // STRATA_CAPTURE_EVERY is the knob (LOOP-SIGNAL-2 §5.3: 1 = every token for the edge hunt); the old name still works.
+    const char* e = std::getenv("STRATA_CAPTURE_EVERY");
+    if (e == nullptr || e[0] == '\0') e = std::getenv("STRATA_CAPTURE_ROUTER_EVERY");
     const int n = e != nullptr ? std::atoi(e) : 0;
     return n >= 1 ? n : kernels::kCaptureRouterEveryDefault;
+}
+
+int router_tail_from_env() {
+    const char* e = std::getenv("STRATA_CAPTURE_TAIL");
+    const int n = e != nullptr ? std::atoi(e) : 0;
+    if (n < 1) return kernels::kCaptureTailDefault;
+    return n > kernels::kCaptureTailMax ? kernels::kCaptureTailMax : n;
 }
 
 }  // namespace strata::capture

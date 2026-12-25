@@ -495,6 +495,36 @@ logits equal the row at its ids (max diff 0.00). The C record's n == the decoded
 Checked: serve/test_capture.py 30/30; capture off leaves the default path untouched (the drain and the dump are both
 gated on capture being on).
 
+### Baby step 14 — capture finer and per-reply: the D record's reply id, every-token and the router tail (25 Dec)
+
+The three capture changes LOOP-SIGNAL-2 §5 asked for, all to the D record (the router sample), all "capture more of
+what the engine already computes" (step 1 of 2; step 2 adds the drafter state and the change-rate reduction on top):
+
+- **Per-reply id.** The engine marks each request's decode windows as one reply (`reply_begin()` at the request's start,
+  generate.cpp); D and C records carry `"reply"` in their meta and E frames carry it too, so samples join to replies
+  without time guessing (the ring's `req` id spanned up to 1.84 h / 130 pauses). Backward-compatible: records written
+  before the field lack it and the reader tolerates that (unit-tested).
+- **STRATA_CAPTURE_EVERY** (default 8 = the living-model runs' behaviour; 1 = every token for the edge hunt). The old
+  STRATA_CAPTURE_ROUTER_EVERY still works and falls back to it; the code default moves 64 -> 8 to match the runs.
+- **STRATA_CAPTURE_TAIL** (default 32 = today's top-32 record; 64 or 128 records more of the router distribution per
+  layer — the top-32-of-256 entropy saturates at 0.983, the tail may carry the settle/thrash detail). The ring slot
+  widened to 128 entries; the kernel's selection rounds run at the configured tail.
+
+Checked: the three C++ pack tests pass and the goldens in serve/test_capture.py are regenerated from them (a wide-tail
+record reads back with 64 ids/logits; an old record without `reply` still reads); serve/test_capture.py 32/32. Off-path
+unchanged: with STRATA_CAPTURE unset nothing is written and every new call site is gated on the same capture flag as
+today's C/D (the reply counter, the drain and the sample nodes are all capture-only). Whole-engine portable build
+(reused build-portable): [100%] Built target strata, 0 errors; nm: the new symbols (router_tail_from_env,
+capture_router_tail, the widened capture_router_alloc) are present and the old capture symbols (writer_start,
+router_drain, cold_pack_frame, the ring kernels) are intact.
+
+On-machine (with-8095-down, engine on 8096 with STRATA_CAPTURE=1, STRATA_CAPTURE_EVERY=1, STRATA_CAPTURE_TAIL=64,
+capture into a test dir): two answers driven (8 and 392 tokens). **VERDICT: PASS** — 16 640 D records, every one
+64+64 wide; reply ids 1 and 2, the two driven replies, with the C records carrying the same ids (so a C record's
+answer joins its D samples); every-token confirmed by consecutive decode ordinals within each reply (reply 1: ords
+0..13, reply 2: ords 14..415, 40 layers each, records = ords x layers exactly). 8095 restored.
+
+
 ## The branch's purpose and the two signals (owner, 25 Dec)
 
 The living-model branch merges two models — one small, one large. Today the pair is heterogeneous (the test

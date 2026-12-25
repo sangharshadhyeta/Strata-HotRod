@@ -1,6 +1,7 @@
 // src/core/capture_cold.cpp - record E of the capture: cold-expert samples (docs/SPEC-capture.md; header capture_cold.hpp).
 #include "strata/core/capture_cold.hpp"
 
+#include "strata/capture/capture_writer.hpp"   // reply_id(): the per-reply id the E record carries (LOOP-SIGNAL-2 §5.1)
 #include "strata/core/capture_ring.hpp"
 #include "strata/kernels/f16_bits.hpp"   // the tree's proven round-to-nearest-even f32 -> fp16 conversion
 
@@ -132,12 +133,13 @@ std::vector<uint8_t> cold_pack_frame(int64_t layer, int64_t expert, int64_t toke
                                      const uint16_t* x, int64_t n_x, const uint16_t* y, int64_t n_y) {
     // no stand-in rule: there is no stand-in, whatever the caller passed (-1, and the record says "off")
     const long long sv = standin_rule_on ? (long long) standin : -1LL;
-    char json[320];
+    char json[352];
     const int jn = std::snprintf(json, sizeof json,
-                                 "{\"layer\":%lld,\"expert\":%lld,\"token\":%lld,\"standin\":%lld,\"standin_rule\":\"%s\","
+                                 "{\"layer\":%lld,\"expert\":%lld,\"token\":%lld,\"reply\":%llu,\"standin\":%lld,\"standin_rule\":\"%s\","
                                  "\"n_embd\":%lld,\"n_out\":%lld,"
                                  "\"arrays\":[[\"x\",\"f2\",%lld],[\"y\",\"f2\",%lld]]}",
-                                 (long long) layer, (long long) expert, (long long) token, sv, standin_rule_on ? "device" : "off",
+                                 (long long) layer, (long long) expert, (long long) token,
+                                 (unsigned long long) strata::capture::reply_id(), sv, standin_rule_on ? "device" : "off",
                                  (long long) n_x, (long long) n_y, (long long) n_x, (long long) n_y);
     std::vector<uint8_t> body;
     body.reserve(1 + 4 + (size_t) jn + 2 * ((size_t) n_x + (size_t) n_y));

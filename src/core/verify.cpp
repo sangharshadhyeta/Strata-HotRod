@@ -3618,11 +3618,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (strata::kernels::capture_router_env_on()) {
         std::string wmsg, cmsg, amsg;
         const int act_every = strata::capture::act_every_from_env();
+        const int tail = strata::capture::router_tail_from_env();
         const bool act_ok = strata::kernels::capture_act_alloc((int) g.n_layers, (int) g.n_embd, act_every, amsg);
         const bool ok = strata::capture::writer_start(strata::capture::writer_config_from_env(), wmsg) &&
-                        strata::kernels::capture_router_alloc((int) g.n_expert, strata::capture::router_every_from_env(), cmsg);
-        std::fprintf(stderr, "strata verify: STRATA_CAPTURE router samples (every %d decode rows): %s%s | activation summaries %s%s\n",
-                     strata::capture::router_every_from_env(), ok ? "on" : "NOT on: ", ok ? "" : (wmsg + cmsg).c_str(),
+                        strata::kernels::capture_router_alloc((int) g.n_expert, strata::capture::router_every_from_env(), tail, cmsg);
+        std::fprintf(stderr, "strata verify: STRATA_CAPTURE router samples (every %d decode rows, top-%d of the router distribution): %s%s | activation summaries %s%s\n",
+                     strata::capture::router_every_from_env(), strata::kernels::capture_router_tail(), ok ? "on" : "NOT on: ",
+                     ok ? "" : (wmsg + cmsg).c_str(),
                      act_ok && strata::kernels::capture_act_active() ? "on, every " + std::to_string(act_every) + " layers, " +
                                                              std::to_string(strata::kernels::capture_act_n_captured()) + " captured"
                                                                      : "off: ",

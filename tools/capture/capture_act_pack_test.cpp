@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> seg = segment_header("fp-test", "qwen-test", 0, 1000.0);
     std::vector<uint8_t> rec;
-    pack_c_record(rec, "e1-2-0", 1000.5, 5, 6, 4, 8, layers, 3, counts, sums);
+    pack_c_record(rec, "e1-2-0", 1000.5, 5, 6, 7, 4, 8, layers, 3, counts, sums);
     seg.insert(seg.end(), rec.begin(), rec.end());
 
     // the reader: header, then the record (u32 length, u32 crc, body; body = kind, u32 json length, json, arrays)
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     if (body[0] != kKindC) return fail("kind code");
     const uint32_t jlen = get_u32(body + 1);
     const std::string json((const char*) body + 5, jlen);
-    const std::string want = "\"req\":\"e1-2-0\",\"t\":1000.500,\"n\":5,\"produced\":6,\"every\":4,\"hidden\":8,"
+    const std::string want = "\"req\":\"e1-2-0\",\"t\":1000.500,\"n\":5,\"produced\":6,\"reply\":7,\"every\":4,\"hidden\":8,"
                              "\"layers\":[0,4,8],\"arrays\":[[\"sums\",\"f4\",24],[\"counts\",\"i4\",3]]}";
     if (json.find(want) == std::string::npos) { std::fprintf(stderr, "FAIL: meta json: %s\n", json.c_str()); return 1; }
     const uint8_t* arr = body + 5 + jlen;

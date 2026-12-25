@@ -4,9 +4,10 @@
 //   g++ -std=c++20 -O1 -I include tools/capture/capture_pack_test.cpp -o /tmp/capd_pack_test
 //   /tmp/capd_pack_test <segment path> [hex]
 //
-// It checks the CRC-32 vector, packs three D records with known top-32 ids and logits into a segment file at <segment path>
-// (named eng-<8 digits>-<8 digits>.cap so serve/capture_read.py finds it), unpacks them again with its own reader, and prints "ok".
-// With the word "hex" it prints the bytes of the first record (for serve/test_capture.py's golden record).
+// It checks the CRC-32 vector, packs four D records with known ids and logits into a segment file at <segment path>
+// (named eng-<8 digits>-<8 digits>.cap so serve/capture_read.py finds it) - three at the default top-32 with the per-reply
+// id, one at a wider tail (STRATA_CAPTURE_TAIL=64, LOOP-SIGNAL-2 §5.4) - unpacks them again with its own reader, and prints
+// "ok".  With the word "hex" it prints the bytes of the first record (for serve/test_capture.py's golden record).
 #include "strata/capture/record_pack.hpp"
 #include "strata/kernels/capture_router.hpp"
 
@@ -42,13 +43,26 @@ int main(int argc, char** argv) {
         ids[i] = 511 - 3 * i;
         logits[i] = 0.5f * (float) i - 3.0f;
     }
+    // the wider-tail sample (STRATA_CAPTURE_TAIL=64): 64 ids and logits, the same rule past the top-32
+    constexpr int kN2 = 64;
+    static int32_t ids2[kN2];
+    static float logits2[kN2];
+    for (int i = 0; i < kN2; ++i) {
+        ids2[i] = i < kN ? ids[i] : 511 - 3 * i;
+        logits2[i] = i < kN ? logits[i] : 0.5f * (float) i - 3.0f;
+    }
 
     std::vector<uint8_t> seg = segment_header("fp-test", "qwen-test", 0, 1000.0);
     std::vector<uint8_t> golden;
     for (int r = 0; r < 3; ++r) {
         std::vector<uint8_t> rec;
-        pack_d_record(rec, "e1-2", 1000.5 + r, 64u * (uint32_t) (r + 1), 3 + r, ids, logits, kN);
+        pack_d_record(rec, "e1-2", 1000.5 + r, 64u * (uint32_t) (r + 1), 3 + r, (uint64_t) (r + 1), ids, logits, kN);
         if (r == 0) golden = rec;
+        seg.insert(seg.end(), rec.begin(), rec.end());
+    }
+    {
+        std::vector<uint8_t> rec;   // the wider tail: reply 4, n = 64
+        pack_d_record(rec, "e1-2", 1003.5, 256, 3, 4, ids2, logits2, kN2);
         seg.insert(seg.end(), rec.begin(), rec.end());
     }
 
@@ -65,11 +79,28 @@ int main(int argc, char** argv) {
         if (body[0] != kKindD) return fail("kind code");
         const uint32_t jlen = get_u32(body + 1);
         const std::string json((const char*) body + 5, jlen);
-        const std::string want = "\"layer\":" + std::to_string(3 + r) + ",\"arrays\":[[\"ids\",\"i4\",32],[\"logits\",\"f4\",32]]}";
+        const std::string want = "\"layer\":" + std::to_string(3 + r) + ",\"reply\":" + std::to_string(r + 1) +
+                                 ",\"arrays\":[[\"ids\",\"i4\",32],[\"logits\",\"f4\",32]]}";
         if (json.find(want) == std::string::npos) return fail("meta json");
         const uint8_t* arr = body + 5 + jlen;
         if (std::memcmp(arr, ids, sizeof ids) != 0) return fail("ids bytes");
         if (std::memcmp(arr + sizeof ids, logits, sizeof logits) != 0) return fail("logits bytes");
+        pos += 8 + blen;
+    }
+    {
+        // the wider-tail record: 64 ids then 64 logits, and the meta says n = 64
+        const uint32_t blen = get_u32(seg.data() + pos);
+        const uint32_t crc = get_u32(seg.data() + pos + 4);
+        const uint8_t* body = seg.data() + pos + 8;
+        if (crc32_bytes(body, blen) != crc) return fail("wide record crc");
+        if (body[0] != kKindD) return fail("wide record kind");
+        const uint32_t jlen = get_u32(body + 1);
+        const std::string json((const char*) body + 5, jlen);
+        const std::string want = "\"reply\":4,\"arrays\":[[\"ids\",\"i4\",64],[\"logits\",\"f4\",64]]}";
+        if (json.find(want) == std::string::npos) return fail("wide record meta json");
+        const uint8_t* arr = body + 5 + jlen;
+        if (std::memcmp(arr, ids2, sizeof ids2) != 0) return fail("wide ids bytes");
+        if (std::memcmp(arr + sizeof ids2, logits2, sizeof logits2) != 0) return fail("wide logits bytes");
         pos += 8 + blen;
     }
     if (pos != seg.size()) return fail("trailing bytes");

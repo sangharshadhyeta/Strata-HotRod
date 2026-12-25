@@ -5,8 +5,10 @@
 //   segment header:  "STRATACAP" | u32 version (1) | u32 json length | JSON {format, fingerprint, model, seq, created}
 //   record:          u32 body length | u32 crc32 of the body | body
 //   body:            u8 kind (4 = D, 3 = C) | u32 json length | JSON meta | the arrays, raw, in meta["arrays"] order
-//   D meta:          {"req", "t", "ord", "layer", "arrays": [["ids", "i4", 32], ["logits", "f4", 32]]}
-//   C meta:          {"req", "t", "n", "produced", "every", "hidden", "layers": [...],
+//   D meta:          {"req", "t", "ord", "layer", "reply", "arrays": [["ids", "i4", n], ["logits", "f4", n]]}
+//                     (n is STRATA_CAPTURE_TAIL, default 32; "reply" is the per-reply id, LOOP-SIGNAL-2 §5.1 - records written
+//                     before it lacked it and the reader tolerates that)
+//   C meta:          {"req", "t", "n", "produced", "reply", "every", "hidden", "layers": [...],
 //                     "arrays": [["sums", "f4", Lc*hidden], ["counts", "i4", Lc]]}
 //
 // All numbers are little-endian.  The JSON holds only ASCII the engine writes itself (no escaping is needed: the request id and the
@@ -77,14 +79,15 @@ inline std::vector<uint8_t> segment_header(const std::string& fingerprint, const
     return out;
 }
 
-/// One D record (SPEC-capture section D): a sampled row's layer, its top-32 ids and logits.  `req`, `t` (seconds), `ord` (the decode
-/// ordinal) and `layer` go into the meta; the two arrays are raw little-endian int32 ids and float32 logits, n each.  Appends to out.
-inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, double t, uint32_t ord, int32_t layer, const int32_t* ids,
-                          const float* logits, uint32_t n) {
-    char json[512];
+/// One D record (SPEC-capture section D): a sampled row's layer, its top-`n` ids and logits (n = STRATA_CAPTURE_TAIL, default
+/// 32).  `req`, `t` (seconds), `ord` (the decode ordinal), `layer` and `reply` (the per-reply id, LOOP-SIGNAL-2 §5.1) go into
+/// the meta; the two arrays are raw little-endian int32 ids and float32 logits, n each.  Appends to out.
+inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, double t, uint32_t ord, int32_t layer,
+                          uint64_t reply, const int32_t* ids, const float* logits, uint32_t n) {
+    char json[640];
     std::snprintf(json, sizeof json,
-                  "{\"req\":\"%s\",\"t\":%.3f,\"ord\":%u,\"layer\":%d,\"arrays\":[[\"ids\",\"i4\",%u],[\"logits\",\"f4\",%u]]}",
-                  req.c_str(), t, (unsigned) ord, (int) layer, (unsigned) n, (unsigned) n);
+                  "{\"req\":\"%s\",\"t\":%.3f,\"ord\":%u,\"layer\":%d,\"reply\":%llu,\"arrays\":[[\"ids\",\"i4\",%u],[\"logits\",\"f4\",%u]]}",
+                  req.c_str(), t, (unsigned) ord, (int) layer, (unsigned long long) reply, (unsigned) n, (unsigned) n);
     const std::string j(json);
     std::vector<uint8_t> body;
     body.push_back(kKindD);
@@ -98,12 +101,14 @@ inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, dou
 }
 
 /// One C record (SPEC-capture section C): one answer's activation summaries.  `req` (the engine's answer id), `t` (seconds),
-/// `n` (the rows accumulated into the sums), `produced` (the answer's emitted token count), `every` (the layer interval),
+/// `n` (the rows accumulated into the sums), `produced` (the answer's emitted token count), `reply` (the per-reply id, the
+/// same one this answer's D records carry), `every` (the layer interval),
 /// `hidden` (the model's hidden size), `layers` (the n_captured captured layer ids, every-th from 0) and `counts` (n_captured
 /// u32) go into the meta; the arrays are the raw little-endian fp32 sums [n_captured][hidden] (row-major, in `layers` order)
 /// and the int32 counts [n_captured].  Appends to out.
 inline void pack_c_record(std::vector<uint8_t>& out, const std::string& req, double t, uint64_t n, int64_t produced,
-                          int every, int hidden, const int32_t* layers, int n_captured, const uint32_t* counts, const float* sums) {
+                          uint64_t reply, int every, int hidden, const int32_t* layers, int n_captured, const uint32_t* counts,
+                          const float* sums) {
     // the layer list, as JSON: "layers":[0,4,8]
     std::string ls;
     ls.reserve((size_t) n_captured * 8);
@@ -114,11 +119,11 @@ inline void pack_c_record(std::vector<uint8_t>& out, const std::string& req, dou
     }
     ls += ']';
     const uint64_t n_sums = (uint64_t) n_captured * (uint64_t) hidden;
-    char json[1024];
+    char json[1280];
     std::snprintf(json, sizeof json,
-                  "{\"req\":\"%s\",\"t\":%.3f,\"n\":%llu,\"produced\":%lld,\"every\":%d,\"hidden\":%d,\"layers\":%s,"
+                  "{\"req\":\"%s\",\"t\":%.3f,\"n\":%llu,\"produced\":%lld,\"reply\":%llu,\"every\":%d,\"hidden\":%d,\"layers\":%s,"
                   "\"arrays\":[[\"sums\",\"f4\",%llu],[\"counts\",\"i4\",%d]]}",
-                  req.c_str(), t, (unsigned long long) n, (long long) produced, every, hidden, ls.c_str(),
+                  req.c_str(), t, (unsigned long long) n, (long long) produced, (unsigned long long) reply, every, hidden, ls.c_str(),
                   (unsigned long long) n_sums, n_captured);
     const std::string j(json);
     std::vector<uint8_t> body;

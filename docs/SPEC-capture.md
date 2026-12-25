@@ -31,8 +31,12 @@ tokens, accumulated **on the device** inside a kernel that already runs per laye
 host once at the request's end. fp32 sums, hidden-size vectors. No per-token copies.
 
 ## D. Router samples (engine)
-Every Nth decode token (default 64): per layer, the router's top-32 ids and logits. Copied with the look-ahead learner's existing
-per-window data where it already crosses to the host; otherwise one async copy on the side stream.
+Every Nth decode token (STRATA_CAPTURE_EVERY, default 8; STRATA_CAPTURE_ROUTER_EVERY is the old name): per layer, the router's
+top-k ids and logits, k = STRATA_CAPTURE_TAIL (default 32 = today's top-32 record; 64 or 128 records more of the tail, where
+the LOOP-SIGNAL-2 edge hunt looks for the settle/thrash detail the saturated top-32 entropy hides). Each record carries the
+per-reply id (`reply`: the engine's request counter, LOOP-SIGNAL-2 §5.1), so samples join to the reply they were taken in
+without time guessing; records written before the field existed lack it and the reader tolerates that. Copied with the
+look-ahead learner's existing per-window data where it already crosses to the host; otherwise one async copy on the side stream.
 The ring is drained between windows, so the last window's samples (an answer's final decode row) are drained at the request's end
 (generate.cpp: a device sync, then the drain) - without it the row the C record describes had no D record.
 Offline, the D logits are the router GEMV's own output: `logits[e] = W_engine[e] . x`, with the engine reading `ffn_gate_inp` as
@@ -42,7 +46,8 @@ W_engine @ x to 1e-7 on the decode row of a one-token answer (25 Dec).
 
 ## E. Cold-expert samples (engine)
 For a sampled 1-in-64 of the experts read from the SSD (not from VRAM or RAM): the expert id, its input `x` and its output `y` (fp16),
-copied async after the expert's computation. Absorption fits `stand-in(x) + B·A·x ≈ y` from these.
+and the per-reply id the sample was taken in (`reply`, as for the D records), copied async after the expert's computation. Absorption fits
+`stand-in(x) + B·A·x ≈ y` from these.
 
 ## Engine path rules (from the code, for C/D/E)
 - **No host CUDA call inside a verify window.** Issue #31: a `cudaMemcpyAsync` + `cudaLaunchHostFunc` inside a window, while the GPU

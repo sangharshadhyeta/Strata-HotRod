@@ -19254,6 +19254,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
             bool first_window = true;
+            // SPEC-capture (LOOP-SIGNAL-2 §5.1): this request's decode windows are one reply; the D/C/E records carry the
+            // reply id, so samples join to this reply without time guessing.  Capture off: nothing runs here.
+            if (strata::kernels::capture_router_env_on()) strata::capture::reply_begin();
             // SPEC-capture section C: the prompt's verify windows have just accumulated their rows into the activation
             // summaries, but the record is the answer's - the sums start at this request's first decode window.  Zero the
             // accumulator here (a host write of mapped memory, after the device sync that makes the prompt's last

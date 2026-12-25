@@ -27,6 +27,7 @@ struct SampleArgs {
     unsigned long long* drops;             // mapped (host reads): samples dropped on the device
     int slots;
     int every;
+    int tail;                              // how many of the router distribution to keep (STRATA_CAPTURE_TAIL, clamped at alloc)
     int layer;
     int n_expert;
     int row_base;
@@ -36,9 +37,9 @@ __device__ __forceinline__ bool better(float v, int i, float bv, int bi) {
     return v > bv || (v == bv && i < bi);   // larger logit first; on a tie, the lower expert id (the reference's order)
 }
 
-// One block per sampled row (the rows whose decode ordinal is a multiple of `every`; the others return at once).  The top-32 by 32
-// rounds of a block argmax over the row's logits, then one slot is claimed (thread 0) and filled.  A full ring drops the sample:
-// the claim loop refuses before it reserves, so a dropped sample never leaves a hole in the sequence.
+// One block per sampled row (the rows whose decode ordinal is a multiple of `every`; the others return at once).  The top-`tail`
+// by `tail` rounds of a block argmax over the row's logits, then one slot is claimed (thread 0) and filled.  A full ring drops
+// the sample: the claim loop refuses before it reserves, so a dropped sample never leaves a hole in the sequence.
 __global__ void capture_top32_k(SampleArgs a, const float* logits) {
     const int r = blockIdx.x;
     const unsigned long long ord = *a.seen + (unsigned long long) (a.row_base + r);
@@ -47,8 +48,8 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
     __shared__ unsigned char taken[kCaptureMaxExperts];
     __shared__ float rv[kSampleThreads];
     __shared__ int ri[kSampleThreads];
-    __shared__ int sel_id[kCaptureTopK];
-    __shared__ float sel_val[kCaptureTopK];
+    __shared__ int sel_id[kCaptureTailMax];
+    __shared__ float sel_val[kCaptureTailMax];
     __shared__ unsigned int claim;
     __shared__ int claimed;
 
@@ -57,7 +58,7 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
     for (int i = tid; i < kCaptureMaxExperts; i += kSampleThreads) taken[i] = 0;
     __syncthreads();
 
-    for (int k = 0; k < kCaptureTopK; ++k) {
+    for (int k = 0; k < a.tail; ++k) {
         float bv = __int_as_float((int) 0xff800000u);   // -inf
         int bi = 0x7fffffff;
         for (int i = tid; i < a.n_expert; i += kSampleThreads) {
@@ -101,7 +102,7 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
     if (!claimed) return;
 
     CaptureSlot* s = a.ring + (claim & (unsigned int) (a.slots - 1));
-    if (tid < kCaptureTopK) {
+    if (tid < a.tail) {
         s->ids[tid] = sel_id[tid];
         s->logits[tid] = sel_val[tid];
     }
@@ -127,6 +128,7 @@ struct CaptureRing {
     unsigned long long* seen_d = nullptr;
     unsigned int* widx_d = nullptr;
     int every = kCaptureRouterEveryDefault;
+    int tail = kCaptureTailDefault;
     int n_expert = 0;
     uint64_t next = 0;                      // host: the next sequence number to take
 };
@@ -146,7 +148,9 @@ bool capture_router_env_on() {
 
 bool capture_router_active() { return g_cap != nullptr; }
 
-bool capture_router_alloc(int n_expert, int every, std::string& msg) {
+int capture_router_tail() { return g_cap != nullptr ? g_cap->tail : kCaptureTailDefault; }
+
+bool capture_router_alloc(int n_expert, int every, int tail, std::string& msg) {
     if (g_cap != nullptr) return true;
     if (n_expert < kCaptureTopK || n_expert > kCaptureMaxExperts) {
         msg = "capture: the router has " + std::to_string(n_expert) + " experts; the record covers " + std::to_string(kCaptureTopK) +
@@ -154,11 +158,16 @@ bool capture_router_alloc(int n_expert, int every, std::string& msg) {
         return false;
     }
     if (every < 1) {
-        msg = "capture: STRATA_CAPTURE_ROUTER_EVERY must be 1 or more";
+        msg = "capture: STRATA_CAPTURE_EVERY must be 1 or more";
+        return false;
+    }
+    if (tail < 1 || tail > kCaptureTailMax) {
+        msg = "capture: STRATA_CAPTURE_TAIL must be 1 to " + std::to_string(kCaptureTailMax);
         return false;
     }
     auto* c = new CaptureRing();
     c->every = every;
+    c->tail = tail < n_expert ? tail : n_expert;   // a tail beyond the router's width would select nothing new
     c->n_expert = n_expert;
     try {
         check(cudaHostAlloc((void**) &c->ring_h, sizeof(CaptureSlot) * kCaptureRingSlots, cudaHostAllocMapped | cudaHostAllocPortable),
@@ -199,6 +208,7 @@ void capture_router_sample(int layer, const float* logits, int n_rows, int row_b
     a.drops = g_cap->drops_d;
     a.slots = kCaptureRingSlots;
     a.every = g_cap->every;
+    a.tail = g_cap->tail;
     a.layer = layer;
     a.n_expert = n_expert;
     a.row_base = row_base;

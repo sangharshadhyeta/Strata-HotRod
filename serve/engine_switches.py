@@ -253,8 +253,14 @@ ROWS = [
      "Writes the record the living model's learners train on, into the capture folder: router samples (the top-32 experts and "
      "their logits every Nth decode token) and cold-expert samples (the input and output of experts read from the SSD, one in N). "
      "Off (default). On: the record is written.", env_on_off()),
-    ("STRATA_CAPTURE_ROUTER_EVERY", "Capture: router sample spacing (tokens)", "number", 64.0,
-     "With the capture record on: a router sample every this many decode tokens. 64 by default.", num(1, True)),
+    ("STRATA_CAPTURE_EVERY", "Capture: router sample spacing (tokens)", "number", 8.0,
+     "With the capture record on: a router sample (D) every this many decode tokens. 8 by default - the living-model runs "
+     "sample every 8th token; 1 samples every token for the edge hunt (LOOP-SIGNAL-2). STRATA_CAPTURE_ROUTER_EVERY still "
+     "works and is what this replaces.", num(1, True)),
+    ("STRATA_CAPTURE_TAIL", "Capture: router tail (experts per layer)", "number", 32.0,
+     "With the capture record on: how much of the router distribution each D record keeps per layer. 32 by default (the "
+     "top-32 record); 64 or 128 records more of the tail, where the give-up detail may live (LOOP-SIGNAL-2: the top-32 "
+     "entropy saturates at 0.983).", num(1, True)),
     ("STRATA_CAPTURE_COLD_EVERY", "Capture: cold-expert sample spacing", "number", 64.0,
      "With the capture record on: one of every this many experts read from the SSD is sampled. 64 by default.", num(1, True)),
     ("STRATA_CAPTURE_GIB", "Capture: size limit (GiB)", "number", 4.0,

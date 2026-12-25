@@ -6,6 +6,7 @@
 // The request path (the engine's window loop) only calls writer_push and router_drain; neither waits on the disk.  A full queue
 // drops the record and counts it.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -39,7 +40,23 @@ int act_every_from_env();
 /// The engine's capture folder, fingerprint and limits from the environment (STRATA_CAPTURE_DIR, STRATA_CAPTURE_FP, STRATA_CAPTURE_GIB);
 /// the folder defaults to /mnt/nvme/strata-data/capture (serve/capture.py's DEFAULT_DIR).
 WriterConfig writer_config_from_env();
-/// STRATA_CAPTURE_ROUTER_EVERY: the router samples' decode interval (SPEC-capture section D, default 64); unset, unreadable or below 1: the default.
+/// STRATA_CAPTURE_EVERY (falling back to STRATA_CAPTURE_ROUTER_EVERY): the router samples' decode interval (SPEC-capture
+/// section D, default 8); unset, unreadable or below 1: the default.
 int router_every_from_env();
+/// STRATA_CAPTURE_TAIL: how much of the router distribution each D record keeps per layer (default 32 = today's top-32;
+/// 64 or 128 for the edge hunt, LOOP-SIGNAL-2 §5.4).  Unset, unreadable or below 1: the default; above kCaptureTailMax: the max.
+int router_tail_from_env();
+
+// The per-reply id (LOOP-SIGNAL-2 §5.1): the engine marks each request's decode windows as one reply (generate.cpp calls
+// reply_begin at the request's start), and the D/C/E records carry the id, so samples join to replies without time guessing.
+// Header-inline so the CPU-only packing tests (and capture_cold.cpp) share it without linking the writer thread.
+inline std::atomic<uint64_t>& reply_counter() {
+    static std::atomic<uint64_t> r{0};
+    return r;
+}
+/// Marks the start of a new reply (the engine's request loop, before the request's first decode window).
+inline void reply_begin() { reply_counter().fetch_add(1, std::memory_order_relaxed); }
+/// The reply the engine is in (0 before the first reply_begin).
+inline uint64_t reply_id() { return reply_counter().load(std::memory_order_relaxed); }
 
 }  // namespace strata::capture

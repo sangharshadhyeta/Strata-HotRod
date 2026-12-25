@@ -70,8 +70,8 @@ int main() {
     const uint32_t jn = u32(f, 9);
     const std::string json((const char*) f.data() + 13, jn);
     const std::string want_json =
-        "{\"layer\":3,\"expert\":17,\"token\":0,\"standin\":-1,\"standin_rule\":\"off\",\"n_embd\":4,\"n_out\":4,\"arrays\":[[\"x\",\"f2\",4],[\"y\",\"f2\",4]]}";
-    check(json == want_json, "meta json");
+        "{\"layer\":3,\"expert\":17,\"token\":0,\"reply\":0,\"standin\":-1,\"standin_rule\":\"off\",\"n_embd\":4,\"n_out\":4,\"arrays\":[[\"x\",\"f2\",4],[\"y\",\"f2\",4]]}";
+    check(json == want_json, "meta json (reply 0: no reply_begin ran in this test)");
     const size_t xo = 13 + jn;
     check(f.size() == xo + 16, "x then y bytes after the json");
     check(f[xo] == 0x00 && f[xo + 1] == 0x3C, "x[0] little-endian 0x3C00");

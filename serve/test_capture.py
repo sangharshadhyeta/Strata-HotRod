@@ -104,13 +104,13 @@ class RoundTrip(TempFolder):
 
 
 # A D record packed by the engine's C++ packer (include/strata/capture/record_pack.hpp), from tools/capture/capture_pack_test.cpp:
-# req "e1-2", t 1000.5, ord 64, layer 3, ids 511 - 3i, logits 0.5i - 3 (i = 0..31).  Pinned here so the reader is checked against the
-# engine's bytes, not against this file's own encoder.
+# req "e1-2", t 1000.5, ord 64, layer 3, reply 1 (the per-reply id), ids 511 - 3i, logits 0.5i - 3 (i = 0..31).  Pinned here so
+# the reader is checked against the engine's bytes, not against this file's own encoder.
 GOLDEN_D_HEX = (
-    "61010000507365b7045c0000007b22726571223a2265312d32222c2274223a313030302e3530302c226f7264223a36342c226c61796572223a332c22617272"
-    "617973223a5b5b22696473222c226934222c33325d2c5b226c6f67697473222c226634222c33325d5d7dff010000fc010000f9010000f6010000f3010000f0"
-    "010000ed010000ea010000e7010000e4010000e1010000de010000db010000d8010000d5010000d2010000cf010000cc010000c9010000c6010000c3010000"
-    "c0010000bd010000ba010000b7010000b4010000b1010000ae010000ab010000a8010000a5010000a2010000000040c0000020c0000000c00000c0bf000080"
+    "6b010000343e78fc04660000007b22726571223a2265312d32222c2274223a313030302e3530302c226f7264223a36342c226c61796572223a332c22726570"
+    "6c79223a312c22617272617973223a5b5b22696473222c226934222c33325d2c5b226c6f67697473222c226634222c33325d5d7dff010000fc010000f9010000f60100"
+    "00f3010000f0010000ed010000ea010000e7010000e4010000e1010000de010000db010000d8010000d5010000d2010000cf010000cc010000c9010000c6010000"
+    "c3010000c0010000bd010000ba010000b7010000b4010000b1010000ae010000ab010000a8010000a5010000a2010000000040c0000020c0000000c00000c0bf000080"
     "bf000000bf000000000000003f0000803f0000c03f0000004000002040000040400000604000008040000090400000a0400000b0400000c0400000d0400000e0"
     "400000f04000000041000008410000104100001841000020410000284100003041000038410000404100004841")
 
@@ -127,9 +127,37 @@ class EngineRouterRecords(TempFolder):
         recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
         self.assertEqual(len(recs), 1)
         meta = recs[0]["meta"]
-        self.assertEqual((meta["req"], meta["t"], meta["ord"], meta["layer"]), ("e1-2", 1000.5, 64, 3))
+        self.assertEqual((meta["req"], meta["t"], meta["ord"], meta["layer"], meta["reply"]), ("e1-2", 1000.5, 64, 3, 1))
         self.assertEqual(recs[0]["arrays"]["ids"].tolist(), [511 - 3 * i for i in range(32)])
         self.assertEqual(recs[0]["arrays"]["logits"].tolist(), [0.5 * i - 3.0 for i in range(32)])
+
+    def test_wide_tail_d_record_reads_back(self):
+        # STRATA_CAPTURE_TAIL=64 (LOOP-SIGNAL-2 §5.4): the same record shape with 64 ids and logits, and the reply id
+        meta = {"req": "e1-2", "t": 1003.5, "ord": 256, "layer": 3, "reply": 4}
+        ids = array.array("i", [511 - 3 * i for i in range(64)])
+        logits = array.array("f", [0.5 * i - 3.0 for i in range(64)])
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, "eng-00000001-00000001.cap"), "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(encode_record("D", meta, {"ids": ("i4", ids), "logits": ("f4", logits)}))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["meta"]["reply"], 4)
+        self.assertEqual(recs[0]["arrays"]["ids"].tolist(), [511 - 3 * i for i in range(64)])
+        self.assertEqual(recs[0]["arrays"]["logits"].tolist(), [0.5 * i - 3.0 for i in range(64)])
+
+    def test_an_old_d_record_without_reply_still_reads(self):
+        # backward compatibility: a record written before the reply id existed lacks the field; the reader tolerates it
+        meta = {"req": "e1-2", "t": 1000.5, "ord": 64, "layer": 3}
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, "eng-00000001-00000001.cap"), "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(encode_record("D", meta, {"ids": ("i4", array.array("i", range(32))),
+                                              "logits": ("f4", array.array("f", range(32)))}))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        self.assertIsNone(recs[0]["meta"].get("reply"))
+        self.assertEqual(len(recs[0]["arrays"]["ids"]), 32)
 
     def test_the_engine_packed_arrays_re_encode_to_the_same_bytes(self):
         body = bytes.fromhex(GOLDEN_D_HEX)[8:]
@@ -153,14 +181,15 @@ class EngineRouterRecords(TempFolder):
 
 
 # A C record packed by the engine's C++ packer (include/strata/capture/record_pack.hpp), from tools/capture/capture_act_pack_test.cpp:
-# req "e1-2-0", t 1000.5, n 5 rows, produced 6 tokens, every 4, hidden 8, layers 0/4/8, sums (l*100+i)-1.5, counts 5/5/5.
-# Pinned here so the reader is checked against the engine's bytes, not against this file's own encoder.
+# req "e1-2-0", t 1000.5, n 5 rows, produced 6 tokens, reply 7 (the per-reply id), every 4, hidden 8, layers 0/4/8,
+# sums (l*100+i)-1.5, counts 5/5/5.  Pinned here so the reader is checked against the engine's bytes, not against this
+# file's own encoder.
 GOLDEN_C_HEX = (
-    "f50000005768180303840000007b22726571223a2265312d322d30222c2274223a313030302e3530302c226e223a352c2270726f6475636564223a362c"
-    "226576657279223a342c2268696464656e223a382c226c6179657273223a5b302c342c385d2c22617272617973223a5b5b2273756d73222c226634222c3234"
-    "5d2c5b22636f756e7473222c226934222c335d5d7d0000c0bf000000bf0000003f0000c03f0000204000006040000090400000b0400000c5420000c7420000"
-    "c9420000cb420000cd420000cf420000d1420000d3420080464300804743008048430080494300804a4300804b4300804c4300804d430500000005000000"
-    "05000000")
+    "ff000000e1be2a8c038e0000007b22726571223a2265312d322d30222c2274223a313030302e3530302c226e223a352c2270726f6475636564223a362c"
+    "227265706c79223a372c226576657279223a342c2268696464656e223a382c226c6179657273223a5b302c342c385d2c22617272617973223a5b5b2273756d73"
+    "222c226634222c32345d2c5b22636f756e7473222c226934222c335d5d7d0000c0bf000000bf0000003f0000c03f0000204000006040000090400000b0400000"
+    "c5420000c7420000c9420000cb420000cd420000cf420000d1420000d3420080464300804743008048430080494300804a4300804b4300804c4300804d4305000000"
+    "0500000005000000")
 
 
 class EngineActivationSummaries(TempFolder):
@@ -176,8 +205,9 @@ class EngineActivationSummaries(TempFolder):
         recs = list(capture_read.iter_records(self.dir, kinds={"C"}, fingerprint="fp-eng"))
         self.assertEqual(len(recs), 1)
         meta = recs[0]["meta"]
-        self.assertEqual((meta["req"], meta["t"], meta["n"], meta["produced"], meta["every"], meta["hidden"], meta["layers"]),
-                         ("e1-2-0", 1000.5, 5, 6, 4, 8, [0, 4, 8]))
+        self.assertEqual((meta["req"], meta["t"], meta["n"], meta["produced"], meta["reply"], meta["every"], meta["hidden"],
+                          meta["layers"]),
+                         ("e1-2-0", 1000.5, 5, 6, 7, 4, 8, [0, 4, 8]))
         self.assertEqual(recs[0]["arrays"]["sums"].tolist(), [(s * 100 + i) - 1.5 for s in range(3) for i in range(8)])
         self.assertEqual(recs[0]["arrays"]["counts"].tolist(), [5, 5, 5])
 
@@ -391,13 +421,13 @@ class Server(TempFolder):
 
 # The engine's cold-expert frames (SPEC section E).  The golden frame is the output of src/core/capture_cold_test.cpp (the C++
 # packer, built with g++ alone): the same record, byte for byte, as encode_record writes it.
-COLD_GOLDEN = ("92000000a2f58191057d0000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227374616e64696e223a"
-               "2d312c227374616e64696e5f72756c65223a226f6666222c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b22"
+COLD_GOLDEN = ("9c000000fb70df4305870000007b226c61796572223a332c22657870657274223a31372c22746f6b656e223a302c227265706c79223a302c227374616e64696e"
+               "223a2d312c227374616e64696e5f72756c65223a226f6666222c226e5f656d6264223a342c226e5f6f7574223a342c22617272617973223a5b5b22"
                "78222c226632222c345d2c5b2279222c226632222c345d5d7d003c00c000380000ff7b00680000003c")
 
 
 class ColdFrames(unittest.TestCase):
-    META = {"layer": 3, "expert": 17, "token": 0, "standin": -1, "standin_rule": "off", "n_embd": 4, "n_out": 4}
+    META = {"layer": 3, "expert": 17, "token": 0, "reply": 0, "standin": -1, "standin_rule": "off", "n_embd": 4, "n_out": 4}
     X = bytes([0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x00])   # fp16 1.0, -2.0, 0.5, 0.0 (little-endian)
     Y = bytes([0xFF, 0x7B, 0x00, 0x68, 0x00, 0x00, 0x00, 0x3C])   # fp16 65504, 2048, 0.0, 1.0
 

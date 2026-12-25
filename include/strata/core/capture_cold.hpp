@@ -10,7 +10,8 @@
 //
 // The records leave the engine as the bytes serve/capture_format.py's encode_record writes ("u32 body length | u32 crc32 | body",
 // kind code 5): a host thread drains a bounded CaptureRing (capture_ring.hpp) to the fd between windows; the server reads
-// them with capture.read_engine_frames and gives them to Capture.add_engine_record.
+// them with capture.read_engine_frames and gives them to Capture.add_engine_record.  Each frame carries the per-reply id
+// ("reply", LOOP-SIGNAL-2 §5.1) so its samples join to the reply they were taken in.
 #pragma once
 
 #include <cstdint>
