@@ -46,4 +46,15 @@ void capture_act_snapshot(float* sums, uint32_t* counts);
 /// Host: zero the accumulator, so the next answer starts from zero.  A host write of mapped memory; no CUDA call.
 void capture_act_reset();
 
+/// DEBUG (STRATA_CAPACT_DUMP=1): the T=1 window's raw mixed_ at three points - 0 after gr_read_group(0) (the
+/// attention half), 1 at the router (the FFN half), 2 at the C capture - copied to host-pinned buffers.
+/// Point 3 is the router's logits_ row (n_expert floats) at the D capture point.
+/// capture_act_dump_read copies them out (each `hidden` floats; the logits row the first n_expert).
+void capture_act_dump_point(int point, const float* x, int n, void* stream);
+void capture_act_dump_read(float* attn_mixed, float* router_mixed, float* capact_mixed, float* logits_row, int hidden);
+/// DEBUG: point 5 = xn_'s first stream, 6 = bo_ (the attention output), 7 = the first 2048 bf16 of the router weight.
+void capture_act_dump_read2(float* xn, float* bo, float* wrow, int hidden, float* mixed_before, float* xbf);
+/// DEBUG: 9 = mixed_ right before moe_route, 10 = mixed_ right after it, 11 = logits_ right after it.
+void capture_act_dump_read3(float* mb9, float* mb10, float* lg11, int hidden);
+
 }  // namespace strata::kernels

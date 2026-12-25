@@ -5167,7 +5167,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
+        static const bool capact_dump = std::getenv("STRATA_CAPACT_DUMP") != nullptr;
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            try { strata::kernels::capture_act_dump_point(0, mixed_ + (size_t) tb * N, N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         // --draft-tap block-input (set_taps with block_input): the tensor this layer's attention reads, after the hyper-connection mix and the
         // per-stream norm (gr_read_group above, into mixed_) and before any attention kernel: the Qwen4/RadixArk DFlash2 tap.  Each layer writes
@@ -6064,6 +6068,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // looped adapter: this pass's router gate LoRA is added to the logits before the top-k (the shared expert's gate row
         // then stays in its own launch, below)
         const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            std::fprintf(stderr, "CAPACT_PTRS pass=%d T=%llu tb=%d n=%d mixed_=%p mixed+tbN=%p logits_=%p w_router=%p x_bf16=%p\n",
+                         pass, (unsigned long long) T, tb, n, (const void*) mixed_, (const void*) (mixed_ + (size_t) tb * N),
+                         (const void*) logits_, (const void*) (w_router ? w_router->data : nullptr), (const void*) ss.moe.x_bf16);
+            try { strata::kernels::capture_act_dump_point(4, mixed_ + (size_t) tb * N, (int) N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            try { strata::kernels::capture_act_dump_point(5, xn_ + (size_t) tb * HC * N, (int) N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            try { strata::kernels::capture_act_dump_point(6, bo_ + (size_t) tb * N, (int) N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            try { strata::kernels::capture_act_dump_point(7, (const float*) w_router->data, 1024, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+        }
         const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         if (has_gate_l && w_router != nullptr) {
@@ -6113,11 +6126,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
-        } else
+        } else {
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            try { strata::kernels::capture_act_dump_point(9, mixed_ + (size_t) tb * N, (int) N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+        }
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+        }
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            try { strata::kernels::capture_act_dump_point(10, mixed_ + (size_t) tb * N, (int) N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            try { strata::kernels::capture_act_dump_point(11, logits_ + (size_t) tb * NE, (int) NE, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+        }
         }
         // STRATA_ROUTER_TRACE_SCORES (opt-in; off: nothing here): the router's top-N of this group's rows, read from the logits the router just wrote
         // (no second evaluation of the router); its ids and logits go to the host-mapped buffers before the doorbell publishes the picks
@@ -6128,7 +6149,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // SPEC-capture section D: this layer's router top-32 of the group's rows, pass 0 only (a loop pass re-routes the same rows).  The
         // logits are the router's own output on cs, so the sample is ordered after the router and before the next layer overwrites them.
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            try { strata::kernels::capture_act_dump_point(1, mixed_ + (size_t) tb * N, N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+        }
         if (cap_win && pass == 0) {
+            if (capact_dump && l == 0)
+                std::fprintf(stderr, "CAPACT_WIN T=%llu tb=%d n=%d pass=%d\n", (unsigned long long) T, tb, n, pass);
+            if (capact_dump && n == 1 && l == 0) {
+                try { strata::kernels::capture_act_dump_point(8, (const float*) ss.moe.x_bf16, 1024, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+                std::fprintf(stderr, "CAPACT_DSAMPLE layer=%d tb=%d n=%d logits_+tbNE=%p mixed_+tbN=%p x_bf16=%p\n", l, tb, n,
+                             (const void*) (logits_ + (size_t) tb * NE), (const void*) (mixed_ + (size_t) tb * N), (const void*) ss.moe.x_bf16);
+            }
             try {
                 strata::kernels::capture_router_sample((int) l, logits_ + tb * NE, (int) n, (int) tb, (int) NE, cs);
             } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }
@@ -6139,6 +6170,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the sums and the count accumulate on the device into the mapped accumulator (capture_act.cu), which the host reads
         // once at the request's end.  Capture off: no node here (cap_win is false).
         if (cap_win && pass == 0 && strata::kernels::capture_act_active() && strata::kernels::capture_act_captures((int) l)) {
+        if (capact_dump && cap_win && n == 1 && l == 0) {
+            try { strata::kernels::capture_act_dump_point(2, mixed_ + (size_t) tb * N, N, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            try { strata::kernels::capture_act_dump_point(3, logits_ + (size_t) tb * NE, NE, cs); } catch (const std::exception& e) { err = "verify capact dump: " + std::string(e.what()); return false; }
+            }
             try {
                 strata::kernels::capture_act_accum((int) l, mixed_ + (size_t) tb * N, (int) n, cs);
             } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }

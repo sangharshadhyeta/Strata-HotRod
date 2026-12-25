@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -29,6 +30,11 @@ struct ActState {
 };
 
 ActState* g_act = nullptr;
+
+// DEBUG (STRATA_CAPACT_DUMP): the T=1 window's mixed_ at three points: 0 = after gr_read_group(0) (the attention
+// half), 1 = at the router (the FFN half), 2 = at the C capture; 3 = the router's logits_ row (n_expert floats).
+float* g_dump_h[12] = {nullptr};
+float* g_dump_d[12] = {nullptr};
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -82,6 +88,13 @@ bool capture_act_alloc(int n_layers, int hidden, int every, std::string& msg) {
         check(cudaHostAlloc((void**) &a->counts_h, (size_t) a->n_captured * sizeof(uint32_t),
                             cudaHostAllocMapped | cudaHostAllocPortable),
               "capture act counts (cudaHostAlloc)");
+        if (std::getenv("STRATA_CAPACT_DUMP") != nullptr) {
+            for (int p = 0; p < 12; ++p) {
+                check(cudaHostAlloc((void**) &g_dump_h[p], (size_t) a->hidden * sizeof(float), cudaHostAllocPortable),
+                      "capture act dump (cudaHostAlloc)");
+                check(cudaHostGetDevicePointer((void**) &g_dump_d[p], g_dump_h[p], 0), "capture act dump (device pointer)");
+            }
+        }
         check(cudaHostGetDevicePointer((void**) &a->counts_d, a->counts_h, 0), "capture act counts (device pointer)");
         std::memset(a->sums_h, 0, (size_t) a->n_captured * (size_t) hidden * sizeof(float));
         std::memset(a->counts_h, 0, (size_t) a->n_captured * sizeof(uint32_t));
@@ -140,6 +153,37 @@ void capture_act_reset() {
     if (g_act == nullptr) return;
     std::memset(g_act->sums_h, 0, (size_t) g_act->n_captured * (size_t) g_act->hidden * sizeof(float));
     std::memset(g_act->counts_h, 0, (size_t) g_act->n_captured * sizeof(uint32_t));
+}
+
+void capture_act_dump_point(int point, const float* x, int n, void* stream) {
+    if (g_act == nullptr || point < 0 || point > 11 || x == nullptr || g_dump_h[point] == nullptr) return;
+    const cudaError_t e = cudaMemcpyAsync(g_dump_h[point], x, (size_t) n * sizeof(float),
+                                          cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(stream));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("capture act dump: ") + cudaGetErrorString(e));
+}
+
+void capture_act_dump_read(float* attn_mixed, float* router_mixed, float* capact_mixed, float* logits_row, int hidden) {
+    if (g_act == nullptr) return;
+    if (attn_mixed != nullptr && g_dump_h[0] != nullptr) std::memcpy(attn_mixed, g_dump_h[0], (size_t) hidden * sizeof(float));
+    if (router_mixed != nullptr && g_dump_h[1] != nullptr) std::memcpy(router_mixed, g_dump_h[1], (size_t) hidden * sizeof(float));
+    if (capact_mixed != nullptr && g_dump_h[2] != nullptr) std::memcpy(capact_mixed, g_dump_h[2], (size_t) hidden * sizeof(float));
+    if (logits_row != nullptr && g_dump_h[3] != nullptr) std::memcpy(logits_row, g_dump_h[3], (size_t) g_act->hidden * sizeof(float));
+}
+
+void capture_act_dump_read2(float* xn, float* bo, float* wrow, int hidden, float* mixed_before, float* xbf) {
+    if (g_act == nullptr) return;
+    if (xn != nullptr && g_dump_h[5] != nullptr) std::memcpy(xn, g_dump_h[5], (size_t) hidden * sizeof(float));
+    if (bo != nullptr && g_dump_h[6] != nullptr) std::memcpy(bo, g_dump_h[6], (size_t) hidden * sizeof(float));
+    if (wrow != nullptr && g_dump_h[7] != nullptr) std::memcpy(wrow, g_dump_h[7], (size_t) 1024 * sizeof(float));
+    if (mixed_before != nullptr && g_dump_h[4] != nullptr) std::memcpy(mixed_before, g_dump_h[4], (size_t) hidden * sizeof(float));
+    if (xbf != nullptr && g_dump_h[8] != nullptr) std::memcpy(xbf, g_dump_h[8], (size_t) 1024 * sizeof(float));
+}
+
+void capture_act_dump_read3(float* mb9, float* mb10, float* lg11, int hidden) {
+    if (g_act == nullptr) return;
+    if (mb9 != nullptr && g_dump_h[9] != nullptr) std::memcpy(mb9, g_dump_h[9], (size_t) hidden * sizeof(float));
+    if (mb10 != nullptr && g_dump_h[10] != nullptr) std::memcpy(mb10, g_dump_h[10], (size_t) hidden * sizeof(float));
+    if (lg11 != nullptr && g_dump_h[11] != nullptr) std::memcpy(lg11, g_dump_h[11], (size_t) g_act->hidden * sizeof(float));
 }
 
 }  // namespace strata::kernels

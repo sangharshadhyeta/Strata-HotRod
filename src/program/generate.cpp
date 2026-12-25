@@ -78,6 +78,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/kernels/capture_act.hpp"   // SPEC-capture section C: the activation summaries (STRATA_CAPTURE=1)
+#include "strata/kernels/capture_router.hpp"  // SPEC-capture section D: the router ring's host drain at the request's end
 #include "strata/capture/capture_writer.hpp"
 #include "strata/qdh/row_decode.hpp"   // QDH donor pool: the host expert pool
 #include "strata/core/subfit_samples.hpp"
@@ -20677,6 +20678,56 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // here runs.  (The CLI one-shot generate path is not hooked: it serves no answer to record.)
             if (strata::kernels::capture_act_active() && produced_n > 0)
                 strata::capture::act_end_request(produced_n);
+            // SPEC-capture section D: the ring's samples go to the writer only between windows, so the LAST window's samples (the
+            // answer's final decode row - the one the C record's sum describes) would otherwise stay in the ring until the next
+            // request's first window.  The device sync below (the same one kind C's snapshot takes) makes the last window's D
+            // sample kernels whole, and the drain pushes them to the writer before the request's records are finalised.
+            if (strata::kernels::capture_router_active()) {
+                const cudaError_t sync_e = cudaDeviceSynchronize();
+                if (sync_e != cudaSuccess) { std::fprintf(stderr, "strata capture: the request-end D drain's device sync failed: %s\n", cudaGetErrorString(sync_e)); }
+                strata::capture::router_drain();
+            }
+            if (std::getenv("STRATA_CAPACT_DUMP") != nullptr && strata::kernels::capture_act_active()) {
+                const int hcap = strata::kernels::capture_act_hidden();
+                if (hcap > 0 && hcap <= 2048) {
+                    float dbg_attn[2048] = {0}, dbg_router[2048] = {0}, dbg_capact[2048] = {0}, dbg_logits[2048] = {0};
+                    float dbg_xn[2048] = {0}, dbg_bo[2048] = {0}, dbg_wrow[2048] = {0}, dbg_mb4[2048] = {0}, dbg_xbf[2048] = {0};
+                    float dbg_mb9[2048] = {0}, dbg_mb10[2048] = {0}, dbg_lg11[2048] = {0};
+                    strata::kernels::capture_act_dump_read(dbg_attn, dbg_router, dbg_capact, dbg_logits, hcap);
+                    strata::kernels::capture_act_dump_read2(dbg_xn, dbg_bo, dbg_wrow, hcap, dbg_mb4, dbg_xbf);
+                    strata::kernels::capture_act_dump_read3(dbg_mb9, dbg_mb10, dbg_lg11, hcap);
+                    auto rms = [&](const float* v) { double s = 0; for (int i = 0; i < hcap; ++i) s += (double) v[i] * v[i]; return std::sqrt(s / hcap); };
+                    double d_rc = 0, d_ac = 0;
+                    for (int i = 0; i < hcap; ++i) { d_rc = std::max(d_rc, std::fabs((double) dbg_router[i] - dbg_capact[i])); d_ac = std::max(d_ac, std::fabs((double) dbg_attn[i] - dbg_capact[i])); }
+                    std::fprintf(stderr, "CAPACT_DUMP req produced=%lld: attn rms %.4f | router rms %.4f | capact rms %.4f | max|router-capact| %.4f | max|attn-capact| %.4f\n",
+                                 (long long) produced_n, rms(dbg_attn), rms(dbg_router), rms(dbg_capact), d_rc, d_ac);
+                    char path[128];
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_attn.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_attn, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_router.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_router, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_capact.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_capact, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_logits.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_logits, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_xn.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_xn, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_bo.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_bo, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_wrow.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_wrow, sizeof(float), 1024, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_mb4.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_mb4, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_xbf.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_xbf, sizeof(float), 1024, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_mb9.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_mb9, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_mb10.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_mb10, sizeof(float), hcap, f); std::fclose(f); }
+                    std::snprintf(path, sizeof(path), "/tmp/capact_dump_req%lld_lg11.bin", (long long) produced_n);
+                    if (FILE* f = std::fopen(path, "wb")) { std::fwrite(dbg_lg11, sizeof(float), 256, f); std::fclose(f); }
+                }
+            }
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;

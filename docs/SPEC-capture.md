@@ -33,6 +33,12 @@ host once at the request's end. fp32 sums, hidden-size vectors. No per-token cop
 ## D. Router samples (engine)
 Every Nth decode token (default 64): per layer, the router's top-32 ids and logits. Copied with the look-ahead learner's existing
 per-window data where it already crosses to the host; otherwise one async copy on the side stream.
+The ring is drained between windows, so the last window's samples (an answer's final decode row) are drained at the request's end
+(generate.cpp: a device sync, then the drain) - without it the row the C record describes had no D record.
+Offline, the D logits are the router GEMV's own output: `logits[e] = W_engine[e] . x`, with the engine reading `ffn_gate_inp` as
+(n_expert, n_embd) row-major - expert e's vector is the GGUF's flat bf16 bytes `[e*n_embd, (e+1)*n_embd)` (the GGUF declares the
+tensor (n_embd, n_expert); the GEMV reads the same bytes transposed). Measured bit-exact: the whole 256-float logits row equals
+W_engine @ x to 1e-7 on the decode row of a one-token answer (25 Dec).
 
 ## E. Cold-expert samples (engine)
 For a sampled 1-in-64 of the experts read from the SSD (not from VRAM or RAM): the expert id, its input `x` and its output `y` (fp16),

@@ -470,6 +470,31 @@ anti-loop nudge (idea 2 below): per answer, at every 4th layer, the residual str
 answer's tokens, accumulated on the device and copied once at the request's end. It is specified but not
 implemented (the ring carries D and E today).
 
+### Baby step 13 — Phase 5: the C-vs-D cross-check fixed (25 Dec)
+
+Kind C's open item was the cross-check: at the same layer and row, the C record's x had to equal the residual the
+D record's router GEMV read. It did not (x rms 0.238 vs 0.467, uncorrelated). Two causes, found with a
+device dump of the T=1 window (`STRATA_CAPACT_DUMP=1`: mixed_ before and after the router GEMV, the logits row,
+x_bf16, xn_, bo_, the router weight):
+
+- **The decode row's D record never reached the segment.** The ring is drained between windows, and the answer's
+  last window (its single decode row — the one the C record's sum describes) has no next window in the request, so
+  its 40 samples stayed in the ring. The cross-check read the max ordinal, which was the last prompt row. Fix:
+  generate.cpp device-syncs and drains the ring at the request's end.
+- **The cross-check read the router weights in the wrong layout.** The GGUF declares `ffn_gate_inp` (n_embd, n_expert)
+  and the check took its columns; the engine's GEMV reads the same bytes as (n_expert, n_embd) row-major — expert e's
+  vector is the flat bf16 `[e*2048, (e+1)*2048)`. With the transposed layout the check is bit-exact.
+
+The C accumulator itself needed no change: it already read the router's input, mixed_ (the dump shows mixed_ identical
+before the GEMV, after it, and at the C capture, max diff 0.0).
+
+On-machine (with-8095-down, one-token answer, n==1, layers [0,4..36]): dot(x_C, W_engine[:, ids]) == the D logits at
+all 10 captured layers, max rel err 2.2e-7 (bf16 and f32 weights); the engine's whole 256-float logits row equals
+W_engine @ x_C (corr 1.000000, max rel err 9.9e-8); the D record's ids are the top-32 of that row (32/32) and its
+logits equal the row at its ids (max diff 0.00). The C record's n == the decoded rows (1), every == 4, hidden == 2048.
+Checked: serve/test_capture.py 30/30; capture off leaves the default path untouched (the drain and the dump are both
+gated on capture being on).
+
 ## Ideas to try later, from the duo's loop work (24 Dec 2026)
 
 Idea 1 is built (baby step 8): the extractor ran over the duo's step records; its 109 pairs are not hand-read yet.
