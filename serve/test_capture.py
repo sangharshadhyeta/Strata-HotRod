@@ -159,6 +159,36 @@ class EngineRouterRecords(TempFolder):
         self.assertIsNone(recs[0]["meta"].get("reply"))
         self.assertEqual(len(recs[0]["arrays"]["ids"]), 32)
 
+    def test_d_record_with_drafter_state_and_change_rate_reads_back(self):
+        # step 2 (LOOP-SIGNAL-2 §5.2/§3): the extensible meta - the per-window drafter state (the autopilot signal, with the
+        # window's timestamp) and the on-device top-1 change-rate reduction - ride the D record and join it to its reply
+        meta = {"req": "e1-2", "t": 1004.5, "ord": 512, "layer": 3, "reply": 5,
+                "spec_a": 3, "spec_o": 4, "spec_t": 1004.25, "spec_c": 0.875, "chg": [7, 12]}
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, "eng-00000001-00000001.cap"), "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(encode_record("D", meta, {"ids": ("i4", array.array("i", [511 - 3 * i for i in range(32)])),
+                                              "logits": ("f4", array.array("f", [0.5 * i - 3.0 for i in range(32)]))}))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        m = recs[0]["meta"]
+        self.assertEqual((m["spec_a"], m["spec_o"], m["spec_t"], m["spec_c"]), (3, 4, 1004.25, 0.875))
+        self.assertEqual(m["chg"], [7, 12])
+        self.assertEqual(m["reply"], 5)
+        self.assertEqual(len(recs[0]["arrays"]["ids"]), 32)
+
+    def test_a_d_record_without_the_step_2_fields_still_reads(self):
+        # backward compatibility: records written before the drafter state / change rate lack them; the reader tolerates that
+        meta = {"req": "e1-2", "t": 1000.5, "ord": 64, "layer": 3, "reply": 1}
+        os.makedirs(self.dir)
+        with open(os.path.join(self.dir, "eng-00000001-00000001.cap"), "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(encode_record("D", meta, {"ids": ("i4", array.array("i", range(32))),
+                                              "logits": ("f4", array.array("f", range(32)))}))
+        recs = list(capture_read.iter_records(self.dir, kinds={"D"}, fingerprint="fp-eng"))
+        self.assertIsNone(recs[0]["meta"].get("spec_a"))
+        self.assertIsNone(recs[0]["meta"].get("chg"))
+
     def test_the_engine_packed_arrays_re_encode_to_the_same_bytes(self):
         body = bytes.fromhex(GOLDEN_D_HEX)[8:]
         self.assertEqual(body[0], 4)                                # kind D

@@ -39,6 +39,17 @@ without time guessing; records written before the field existed lack it and the 
 look-ahead learner's existing per-window data where it already crosses to the host; otherwise one async copy on the side stream.
 The ring is drained between windows, so the last window's samples (an answer's final decode row) are drained at the request's end
 (generate.cpp: a device sync, then the drain) - without it the row the C record describes had no D record.
+The meta is extensible (step 2, LOOP-SIGNAL-2 §5): a record may also carry
+- the per-window **drafter state** - `spec_a`/`spec_o` (drafts accepted/offered), `spec_c` (the window's re-check confidence,
+  the smallest drafter probability; absent when the window had none) and `spec_t` (the window's timestamp): the autopilot tell
+  (LOOP-SIGNAL-2 §4: looping replies run the drafter on autopilot, higher acceptance), online - set by generate.cpp after each
+  decode window's commit and stamped on the D records the next drain queues;
+- the **top-1 expert change rate** - `chg`: [changes, totals], the on-device reduction beside the D sample (capture_router.cu):
+  each sampled row's top-1 expert id against the previous sampled row's, per layer, accumulated into mapped pinned memory and
+  drained between windows (no second router read, no GEMV; capture off: nothing launched, the graphs unchanged). The state gate
+  (LOOP-SIGNAL-2 §3: AUC 0.762 per reply, looping higher); reset at each reply's start, so a reply's rate is its own last
+  record's counters.
+
 Offline, the D logits are the router GEMV's own output: `logits[e] = W_engine[e] . x`, with the engine reading `ffn_gate_inp` as
 (n_expert, n_embd) row-major - expert e's vector is the GGUF's flat bf16 bytes `[e*n_embd, (e+1)*n_embd)` (the GGUF declares the
 tensor (n_embd, n_expert); the GEMV reads the same bytes transposed). Measured bit-exact: the whole 256-float logits row equals

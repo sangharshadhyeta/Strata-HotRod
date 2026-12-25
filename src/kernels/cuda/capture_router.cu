@@ -16,6 +16,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int kSampleThreads = 256;        // one block per sampled row; the block reduction below is over this many threads
+constexpr int kChgRows = 8;                // the most rows a window holds (kVerifyMaxT): the top-1 scratch is [layer][kChgRows]
 static_assert((kCaptureRingSlots & (kCaptureRingSlots - 1)) == 0, "the ring index is a mask: the slot count is a power of two");
 static_assert(kCaptureTopK <= kSampleThreads, "the selection rounds need one thread per selected id at most");
 
@@ -31,6 +32,7 @@ struct SampleArgs {
     int layer;
     int n_expert;
     int row_base;
+    int32_t* top1_win;                     // device: [layer][row in window] the sampled rows' top-1 expert (the change-rate reduction's input)
 };
 
 __device__ __forceinline__ bool better(float v, int i, float bv, int bi) {
@@ -85,6 +87,7 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
     }
 
     if (tid == 0) {
+        a.top1_win[(size_t) a.layer * kChgRows + r] = sel_id[0];   // the change-rate reduction reads it after this kernel (ordered on the same stream)
         unsigned int w = *(volatile unsigned int*) a.widx;
         int ok = 0;
         for (;;) {
@@ -118,6 +121,39 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
 
 __global__ void capture_seen_add_k(unsigned long long* seen, int n_rows) { *seen += (unsigned long long) n_rows; }
 
+// The change-rate reduction (LOOP-SIGNAL-2 §3): one thread, one layer, one window.  Each sampled row's top-1 expert (the
+// sample kernel wrote it into top1_win) is compared with the previous sampled row's top-1 of this layer; (changes, totals)
+// accumulate into the mapped counters, and the layer's previous top-1 moves to this window's last sampled row.  Single
+// thread: no atomics, and the host reads the counters only between windows.
+struct ChgArgs {
+    const int32_t* top1_win;               // device: [layer][kChgRows]
+    int32_t* prev_top1;                    // device: [layer], -1: none yet
+    unsigned long long* chg;               // mapped (device pointer): [layer] changes, [kCaptureMaxExperts + layer] totals
+    const unsigned long long* seen;        // device: decode rows seen before this window
+    int layer;
+    int n_rows;
+    int row_base;
+    int every;
+};
+
+__global__ void capture_chg_k(ChgArgs a) {
+    if (threadIdx.x != 0) return;
+    const int32_t* tw = a.top1_win + (size_t) a.layer * kChgRows;
+    int32_t prev = a.prev_top1[a.layer];
+    unsigned long long ch = 0, tot = 0;
+    for (int r = 0; r < a.n_rows; ++r) {
+        const unsigned long long ord = *a.seen + (unsigned long long) (a.row_base + r);
+        if (ord % (unsigned long long) a.every != 0) continue;   // the same rows the D sample takes
+        ++tot;
+        const int32_t t1 = tw[r];
+        if (prev >= 0 && t1 != prev) ++ch;
+        prev = t1;
+    }
+    a.chg[a.layer] += ch;
+    a.chg[kCaptureMaxExperts + (size_t) a.layer] += tot;
+    a.prev_top1[a.layer] = prev;
+}
+
 struct CaptureRing {
     CaptureSlot* ring_h = nullptr;
     CaptureSlot* ring_d = nullptr;
@@ -127,6 +163,10 @@ struct CaptureRing {
     unsigned long long* drops_d = nullptr;
     unsigned long long* seen_d = nullptr;
     unsigned int* widx_d = nullptr;
+    int32_t* top1_win_d = nullptr;         // device: [kCaptureMaxExperts][kChgRows] the sampled rows' top-1 (the change rate)
+    int32_t* prev_top1_d = nullptr;        // device: [kCaptureMaxExperts] the previous sampled row's top-1 (-1: none)
+    unsigned long long* chg_h = nullptr;   // mapped (host reads): [2][kCaptureMaxExperts] changes, totals
+    unsigned long long* chg_d = nullptr;
     int every = kCaptureRouterEveryDefault;
     int tail = kCaptureTailDefault;
     int n_expert = 0;
@@ -179,18 +219,28 @@ bool capture_router_alloc(int n_expert, int every, int tail, std::string& msg) {
         check(cudaHostGetDevicePointer((void**) &c->drops_d, c->drops_h, 0), "capture drops (device pointer)");
         check(cudaMalloc((void**) &c->seen_d, sizeof(unsigned long long)), "capture ordinal (cudaMalloc)");
         check(cudaMalloc((void**) &c->widx_d, sizeof(unsigned int)), "capture index (cudaMalloc)");
+        check(cudaMalloc((void**) &c->top1_win_d, sizeof(int32_t) * (size_t) kCaptureMaxExperts * kChgRows), "capture top-1 scratch (cudaMalloc)");
+        check(cudaMalloc((void**) &c->prev_top1_d, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 (cudaMalloc)");
+        check(cudaHostAlloc((void**) &c->chg_h, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts, cudaHostAllocMapped | cudaHostAllocPortable),
+              "capture change-rate counters (cudaHostAlloc)");
+        check(cudaHostGetDevicePointer((void**) &c->chg_d, c->chg_h, 0), "capture change-rate counters (device pointer)");
         std::memset(c->ring_h, 0, sizeof(CaptureSlot) * kCaptureRingSlots);
         *c->cons_h = 0;
         *c->drops_h = 0;
+        std::memset(c->chg_h, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts);
         check(cudaMemset(c->seen_d, 0, sizeof(unsigned long long)), "capture ordinal (memset)");
         check(cudaMemset(c->widx_d, 0, sizeof(unsigned int)), "capture index (memset)");
+        check(cudaMemset(c->prev_top1_d, 0xFF, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 (memset -1)");
     } catch (const std::exception& e) {
         msg = e.what();
         if (c->ring_h) cudaFreeHost(c->ring_h);
         if (c->cons_h) cudaFreeHost(c->cons_h);
         if (c->drops_h) cudaFreeHost(c->drops_h);
+        if (c->chg_h) cudaFreeHost(c->chg_h);
         if (c->seen_d) cudaFree(c->seen_d);
         if (c->widx_d) cudaFree(c->widx_d);
+        if (c->top1_win_d) cudaFree(c->top1_win_d);
+        if (c->prev_top1_d) cudaFree(c->prev_top1_d);
         delete c;
         return false;
     }
@@ -212,7 +262,20 @@ void capture_router_sample(int layer, const float* logits, int n_rows, int row_b
     a.layer = layer;
     a.n_expert = n_expert;
     a.row_base = row_base;
+    a.top1_win = g_cap->top1_win_d;
     capture_top32_k<<<n_rows, kSampleThreads, 0, static_cast<cudaStream_t>(stream)>>>(a, logits);
+    // the change-rate reduction (LOOP-SIGNAL-2 §3) beside the sample: the same logits' top-1, one thread, ordered after
+    // the sample kernel on the same stream.  Capture off: capture_router_sample is never called and no node is added.
+    ChgArgs ca{};
+    ca.top1_win = g_cap->top1_win_d;
+    ca.prev_top1 = g_cap->prev_top1_d;
+    ca.chg = g_cap->chg_d;
+    ca.seen = g_cap->seen_d;
+    ca.layer = layer;
+    ca.n_rows = n_rows < kChgRows ? n_rows : kChgRows;   // the window's rows fit the scratch (cap_win admits T <= kVerifyMaxT = kChgRows)
+    ca.row_base = row_base;
+    ca.every = g_cap->every;
+    capture_chg_k<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(ca);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("capture router sample: ") + cudaGetErrorString(e));
 }
@@ -241,6 +304,22 @@ int capture_router_drain(CaptureTake take, void* user) {
 uint64_t capture_router_device_drops() {
     if (g_cap == nullptr) return 0;
     return __atomic_load_n(g_cap->drops_h, __ATOMIC_RELAXED);
+}
+
+void capture_router_reply_reset() {
+    if (g_cap == nullptr) return;   // between windows (the engine calls it where it calls reply_begin): a CUDA call is allowed here
+    check(cudaMemset(g_cap->prev_top1_d, 0xFF, sizeof(int32_t) * (size_t) kCaptureMaxExperts), "capture previous top-1 reset (memset -1)");
+    std::memset(g_cap->chg_h, 0, sizeof(unsigned long long) * (size_t) 2 * kCaptureMaxExperts);
+}
+
+void capture_router_change_stats(int layer, uint64_t* changes, uint64_t* totals) {
+    if (g_cap == nullptr || changes == nullptr || totals == nullptr || layer < 0 || layer >= kCaptureMaxExperts) {
+        if (changes != nullptr) *changes = 0;
+        if (totals != nullptr) *totals = 0;
+        return;
+    }
+    *changes = __atomic_load_n(&g_cap->chg_h[layer], __ATOMIC_RELAXED);
+    *totals = __atomic_load_n(&g_cap->chg_h[kCaptureMaxExperts + (size_t) layer], __ATOMIC_RELAXED);
 }
 
 }  // namespace strata::kernels

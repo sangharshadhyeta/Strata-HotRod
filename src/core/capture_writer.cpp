@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,16 @@ struct Writer {
 
 Writer* g_w = nullptr;
 std::string g_session;                          // the request id this process writes: e<pid>-<start seconds>
+
+// the per-window drafter state (LOOP-SIGNAL-2 §5.2): set by the engine after each decode window's commit, stamped on the
+// D records a drain queues, then cleared (a drain with no window before it carries none)
+struct WindowSpec {
+    bool have = false;
+    int64_t a = 0, o = 0;
+    double c = std::nan("");
+    double t = 0;
+};
+WindowSpec g_spec;
 
 uint64_t ring_cap(const Writer& w, const std::string& dir) {
     uint64_t cap = UINT64_MAX;
@@ -173,12 +184,30 @@ void take(const kernels::CaptureSlot& s, void* user) {
     const auto* c = static_cast<const DrainCtx*>(user);
     if (s.layer < 0) return;
     const int n = kernels::capture_router_tail();   // STRATA_CAPTURE_TAIL: the record keeps this many of the slot's arrays
+    DExtras x;   // the extensible meta (LOOP-SIGNAL-2 §5.2): the window's drafter state and this layer's change-rate reduction
+    if (g_spec.have) {
+        x.spec = true;
+        x.spec_a = g_spec.a;
+        x.spec_o = g_spec.o;
+        x.spec_c = g_spec.c;
+        x.spec_t = g_spec.t;
+    }
+    x.chg = true;
+    kernels::capture_router_change_stats(s.layer, &x.chg_changes, &x.chg_total);
     std::vector<uint8_t> rec;
-    pack_d_record(rec, c->req, c->t, s.ord, s.layer, reply_id(), s.ids, s.logits, (uint32_t) n);
+    pack_d_record(rec, c->req, c->t, s.ord, s.layer, reply_id(), s.ids, s.logits, (uint32_t) n, x);
     writer_push(std::move(rec));
 }
 
 }  // namespace
+
+void drafter_window(int64_t accepted, int64_t offered, double confidence) {
+    g_spec.have = true;
+    g_spec.a = accepted;
+    g_spec.o = offered;
+    g_spec.c = confidence;
+    g_spec.t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 bool writer_start(const WriterConfig& cfg, std::string& msg) {
     if (g_w != nullptr) return true;
@@ -232,7 +261,9 @@ uint64_t writer_dropped_records() {
 int router_drain() {
     if (g_w == nullptr) return 0;
     DrainCtx c{g_session, std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()};
-    return kernels::capture_router_drain(take, &c);
+    const int taken = kernels::capture_router_drain(take, &c);
+    g_spec.have = false;   // the state belongs to the windows this drain covered
+    return taken;
 }
 
 void act_end_request(int64_t produced) {

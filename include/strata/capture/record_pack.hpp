@@ -7,13 +7,18 @@
 //   body:            u8 kind (4 = D, 3 = C) | u32 json length | JSON meta | the arrays, raw, in meta["arrays"] order
 //   D meta:          {"req", "t", "ord", "layer", "reply", "arrays": [["ids", "i4", n], ["logits", "f4", n]]}
 //                     (n is STRATA_CAPTURE_TAIL, default 32; "reply" is the per-reply id, LOOP-SIGNAL-2 §5.1 - records written
-//                     before it lacked it and the reader tolerates that)
+//                     before it lacked it and the reader tolerates that).  The meta is extensible (LOOP-SIGNAL-2 §5.2, step 2):
+//                     a record may also carry the per-window drafter state ("spec_a", "spec_o", "spec_c", "spec_t": the
+//                     accepted/offered draft counts, the window's re-check confidence - the smallest drafter probability, or
+//                     absent when the window had none - and the window's timestamp) and the top-1 expert change-rate
+//                     reduction ("chg": [changes, totals], cumulative per layer since the reply's start, LOOP-SIGNAL-2 §3)
 //   C meta:          {"req", "t", "n", "produced", "reply", "every", "hidden", "layers": [...],
 //                     "arrays": [["sums", "f4", Lc*hidden], ["counts", "i4", Lc]]}
 //
 // All numbers are little-endian.  The JSON holds only ASCII the engine writes itself (no escaping is needed: the request id and the
 // fingerprint are checked by json_safe).
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -79,15 +84,39 @@ inline std::vector<uint8_t> segment_header(const std::string& fingerprint, const
     return out;
 }
 
+/// The extensible meta of a D record beyond req/t/ord/layer/reply (LOOP-SIGNAL-2 §5.2, step 2): the per-window drafter
+/// state the engine sets after each decode window's commit, and the on-device top-1 expert change-rate reduction.  Default:
+/// neither field, and the record is byte-identical to one packed without them.
+struct DExtras {
+    bool spec = false;                 ///< the record carries the window's drafter state
+    int64_t spec_a = 0;                ///< drafts accepted (the committed rows minus one)
+    int64_t spec_o = 0;                ///< drafts offered (the window's rows minus one)
+    double spec_c = std::nan("");      ///< the window's re-check confidence (the smallest drafter probability); NaN: the window had none
+    double spec_t = 0;                 ///< the window's timestamp (seconds, when the engine set the state)
+    bool chg = false;                  ///< the record carries the change-rate reduction
+    uint64_t chg_changes = 0;          ///< sampled rows whose top-1 expert changed from the previous sampled row's (this layer)
+    uint64_t chg_total = 0;            ///< sampled rows compared (this layer, since the reply's start)
+};
+
 /// One D record (SPEC-capture section D): a sampled row's layer, its top-`n` ids and logits (n = STRATA_CAPTURE_TAIL, default
 /// 32).  `req`, `t` (seconds), `ord` (the decode ordinal), `layer` and `reply` (the per-reply id, LOOP-SIGNAL-2 §5.1) go into
-/// the meta; the two arrays are raw little-endian int32 ids and float32 logits, n each.  Appends to out.
+/// the meta; the two arrays are raw little-endian int32 ids and float32 logits, n each.  `x` adds the extensible fields
+/// (DExtras: the drafter state and the change rate).  Appends to out.
 inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, double t, uint32_t ord, int32_t layer,
-                          uint64_t reply, const int32_t* ids, const float* logits, uint32_t n) {
-    char json[640];
+                          uint64_t reply, const int32_t* ids, const float* logits, uint32_t n, const DExtras& x = DExtras()) {
+    char json[800];
+    char extra[256] = "";
+    size_t el = 0;
+    if (x.spec) {
+        el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"spec_a\":%lld,\"spec_o\":%lld,\"spec_t\":%.3f",
+                                     (long long) x.spec_a, (long long) x.spec_o, x.spec_t);
+        if (!std::isnan(x.spec_c)) el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"spec_c\":%.6f", x.spec_c);
+    }
+    if (x.chg) el += (size_t) std::snprintf(extra + el, sizeof extra - el, ",\"chg\":[%llu,%llu]",
+                                            (unsigned long long) x.chg_changes, (unsigned long long) x.chg_total);
     std::snprintf(json, sizeof json,
-                  "{\"req\":\"%s\",\"t\":%.3f,\"ord\":%u,\"layer\":%d,\"reply\":%llu,\"arrays\":[[\"ids\",\"i4\",%u],[\"logits\",\"f4\",%u]]}",
-                  req.c_str(), t, (unsigned) ord, (int) layer, (unsigned long long) reply, (unsigned) n, (unsigned) n);
+                  "{\"req\":\"%s\",\"t\":%.3f,\"ord\":%u,\"layer\":%d,\"reply\":%llu%s,\"arrays\":[[\"ids\",\"i4\",%u],[\"logits\",\"f4\",%u]]}",
+                  req.c_str(), t, (unsigned) ord, (int) layer, (unsigned long long) reply, extra, (unsigned) n, (unsigned) n);
     const std::string j(json);
     std::vector<uint8_t> body;
     body.push_back(kKindD);

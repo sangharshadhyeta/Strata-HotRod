@@ -6,8 +6,9 @@
 //
 // It checks the CRC-32 vector, packs four D records with known ids and logits into a segment file at <segment path>
 // (named eng-<8 digits>-<8 digits>.cap so serve/capture_read.py finds it) - three at the default top-32 with the per-reply
-// id, one at a wider tail (STRATA_CAPTURE_TAIL=64, LOOP-SIGNAL-2 §5.4) - unpacks them again with its own reader, and prints
-// "ok".  With the word "hex" it prints the bytes of the first record (for serve/test_capture.py's golden record).
+// id, one at a wider tail (STRATA_CAPTURE_TAIL=64, LOOP-SIGNAL-2 §5.4) - plus a fifth with the extensible meta (the
+// per-window drafter state and the change-rate reduction, LOOP-SIGNAL-2 §5.2/§3), unpacks them again with its own reader,
+// and prints "ok".  With the word "hex" it prints the bytes of the first record (for serve/test_capture.py's golden record).
 #include "strata/capture/record_pack.hpp"
 #include "strata/kernels/capture_router.hpp"
 
@@ -65,6 +66,19 @@ int main(int argc, char** argv) {
         pack_d_record(rec, "e1-2", 1003.5, 256, 3, 4, ids2, logits2, kN2);
         seg.insert(seg.end(), rec.begin(), rec.end());
     }
+    // the extensible meta (step 2): the per-window drafter state (LOOP-SIGNAL-2 §5.2) and the change-rate reduction (§3)
+    std::vector<uint8_t> rec5;
+    DExtras x5;
+    x5.spec = true;
+    x5.spec_a = 3;
+    x5.spec_o = 4;
+    x5.spec_c = 0.875;
+    x5.spec_t = 1004.25;
+    x5.chg = true;
+    x5.chg_changes = 7;
+    x5.chg_total = 12;
+    pack_d_record(rec5, "e1-2", 1004.5, 512, 3, 5, ids, logits, kN, x5);
+    seg.insert(seg.end(), rec5.begin(), rec5.end());
 
     // the reader: header, then records (u32 length, u32 crc, body; body = kind, u32 json length, json, arrays)
     if (std::memcmp(seg.data(), kSegMagic, 9) != 0) return fail("magic");
@@ -101,6 +115,23 @@ int main(int argc, char** argv) {
         const uint8_t* arr = body + 5 + jlen;
         if (std::memcmp(arr, ids2, sizeof ids2) != 0) return fail("wide ids bytes");
         if (std::memcmp(arr + sizeof ids2, logits2, sizeof logits2) != 0) return fail("wide logits bytes");
+        pos += 8 + blen;
+    }
+    {
+        // the extensible-meta record: the drafter state and the change rate, and the arrays after them
+        const uint32_t blen = get_u32(seg.data() + pos);
+        const uint32_t crc = get_u32(seg.data() + pos + 4);
+        const uint8_t* body = seg.data() + pos + 8;
+        if (crc32_bytes(body, blen) != crc) return fail("extras record crc");
+        if (body[0] != kKindD) return fail("extras record kind");
+        const uint32_t jlen = get_u32(body + 1);
+        const std::string json((const char*) body + 5, jlen);
+        const std::string want = "\"spec_a\":3,\"spec_o\":4,\"spec_t\":1004.250,\"spec_c\":0.875000,\"chg\":[7,12],"
+                                 "\"arrays\":[[\"ids\",\"i4\",32],[\"logits\",\"f4\",32]]}";
+        if (json.find(want) == std::string::npos) { std::fprintf(stderr, "FAIL: extras record meta json: %s\n", json.c_str()); return 1; }
+        const uint8_t* arr = body + 5 + jlen;
+        if (std::memcmp(arr, ids, sizeof ids) != 0) return fail("extras ids bytes");
+        if (std::memcmp(arr + sizeof ids, logits, sizeof logits) != 0) return fail("extras logits bytes");
         pos += 8 + blen;
     }
     if (pos != seg.size()) return fail("trailing bytes");

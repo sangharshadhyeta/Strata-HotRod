@@ -19257,6 +19257,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // SPEC-capture (LOOP-SIGNAL-2 §5.1): this request's decode windows are one reply; the D/C/E records carry the
             // reply id, so samples join to this reply without time guessing.  Capture off: nothing runs here.
             if (strata::kernels::capture_router_env_on()) strata::capture::reply_begin();
+            // the change-rate reduction (LOOP-SIGNAL-2 §3) counts this reply's own samples: the counters and the previous
+            // top-1 reset here (between windows; a no-op when capture is off)
+            if (strata::kernels::capture_router_active()) strata::kernels::capture_router_reply_reset();
             // SPEC-capture section C: the prompt's verify windows have just accumulated their rows into the activation
             // summaries, but the record is the answer's - the sums start at this request's first decode window.  Zero the
             // accumulator here (a host write of mapped memory, after the device sync that makes the prompt's last
@@ -19842,6 +19845,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     draft_offered += A.T - 1;
                     draft_accepted += a;
                     count_draft_positions(A.T - 1, a);
+                    // SPEC-capture (LOOP-SIGNAL-2 §5.2): this window's drafter state, for the D records the next drain queues
+                    if (strata::kernels::capture_router_active())
+                        strata::capture::drafter_window(a, A.T - 1, std::numeric_limits<double>::quiet_NaN());
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -20298,12 +20304,12 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 // the rows that have one, the SAME values the re-check by draft confidence reads (g_bk / g_pv above: bucket 10 = no drafter
                 // probability for that row).  No row with one (a window of one token, a suffix or chain draft, the first window): NaN, the window runs
                 // every pass.  The verifier drops it for the re-check's own windows (control, exact successor, audit, held rows).
+                double win_conf = std::numeric_limits<double>::quiet_NaN();   // also the D record's re-check confidence (SPEC-capture section D)
                 {
-                    double pass_c = std::numeric_limits<double>::quiet_NaN();
                     for (int r = 0; r < T; ++r)
                         if (g_bk[(size_t) r] != strata::core::gate::kNone)
-                            pass_c = pass_c == pass_c ? std::min(pass_c, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
-                    ver.set_pass_confidence(pass_c);
+                            win_conf = win_conf != win_conf ? std::min(win_conf, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
+                    ver.set_pass_confidence(win_conf);
                 }
                 {   // --facts-bias: row i continues the request's text + the window's first i drafts; where that reproduces >= N tokens of a fact, the fact's next token gets W
                     int32_t fb_tok[strata::kernels::kVerifyMaxT];
@@ -20499,6 +20505,10 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     draft_offered += T - 1;
                     draft_accepted += a;
                     count_draft_positions(T - 1, a);
+                    // SPEC-capture (LOOP-SIGNAL-2 §5.2): this window's drafter state (accepted/offered drafts and the re-check
+                    // confidence), for the D records the next drain queues - the autopilot signal, online (a merged window's
+                    // rows are the prompt's, not drafts: no state)
+                    if (strata::kernels::capture_router_active()) strata::capture::drafter_window(a, T - 1, win_conf);
                 }
                 const bool tuner_ok = !merged && !first_window;   // a steady-state decode window: the online tuner times it
                 first_window = false;

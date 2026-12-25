@@ -58,4 +58,17 @@ int capture_router_drain(CaptureTake take, void* user);
 /// Device-side drops (the ring was full when a sample was due).  Host read of mapped memory, between windows.
 uint64_t capture_router_device_drops();
 
+/// The on-device top-1 expert change-rate reduction (LOOP-SIGNAL-2 §3, the state gate; SPEC-capture section D): beside the
+/// D sample, each sampled row's top-1 expert id is compared with the previous sampled row's top-1 of the same layer, and
+/// (changes, totals) accumulate per layer into mapped pinned memory.  The host reads them between windows
+/// (capture_router_change_stats) and the writer puts them on the D records as the extensible "chg" meta.  No second router
+/// read and no GEMV: the comparison runs on the router logits the sample kernel already reads.  Capture off: none of this
+/// is launched and the graphs are unchanged.
+
+/// Resets the reduction for a new reply (the engine calls it where it calls reply_begin, between windows): the counters go
+/// to zero and the previous top-1 to "none", so a reply's rate counts only its own samples.  No-op when capture is off.
+void capture_router_reply_reset();
+/// Host, between windows: one layer's cumulative (changes, totals) since the last reset, read from mapped memory.  No CUDA call.
+void capture_router_change_stats(int layer, uint64_t* changes, uint64_t* totals);
+
 }  // namespace strata::kernels

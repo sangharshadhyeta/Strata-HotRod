@@ -27,8 +27,15 @@ void writer_push(std::vector<uint8_t>&& record);
 uint64_t writer_written_bytes();
 uint64_t writer_dropped_records();
 /// Host, between windows: takes every sample the device ring holds and queues it as a D record.  Returns the count.  No CUDA call
-/// from here (the ring is mapped host memory).
+/// from here (the ring is mapped host memory).  Each record carries the extensible meta (DExtras, record_pack.hpp): the
+/// per-window drafter state set most recently by drafter_window (cleared after the drain, so a drain with no window before
+/// it carries none) and this layer's cumulative top-1 change-rate reduction (capture_router_change_stats).
 int router_drain();
+/// The per-window drafter state (LOOP-SIGNAL-2 §5.2, the autopilot signal, online): the engine sets it after each decode
+/// window's commit (generate.cpp) with the window's accepted/offered draft counts and its re-check confidence (the smallest
+/// drafter probability, NaN when the window had none).  The timestamp is taken here.  router_drain stamps it on the D records
+/// it drains and clears it, so a drain with no window before it carries none.
+void drafter_window(int64_t accepted, int64_t offered, double confidence);
 /// Host, at the request's end (between windows): kind C's one record per answer (SPEC-capture section C).  Syncs the device
 /// (capture_act_sync), reads the mapped accumulator (capture_act_snapshot), queues the packed record and zeroes the accumulator
 /// for the next answer.  `produced` is the answer's emitted token count; the sums and counts are the kernel-side snapshot.

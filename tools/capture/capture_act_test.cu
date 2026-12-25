@@ -7,9 +7,10 @@
 // Checks: (1) the accumulate kernel's sums and counts equal a host reference over the same rows, across two windows and a
 // reset (the record's payload, on the device); (2) a layer outside the captured set is a no-op; (3) the SPEC's off-path
 // check: a window graph captured with the capture launches (the engine's layer walk with cap_win on) carries exactly the
-// base nodes plus one router-sample node per layer, one accumulate node per captured layer and the window end - and the
-// graph captured with capture off (STRATA_CAPTURE unset: no capture launch at all) carries exactly the base nodes, so the
-// built graphs are identical to today's.
+// base nodes plus one router-sample and one change-rate node per layer, one accumulate node per captured layer and the
+// window end - and the graph captured with capture off (STRATA_CAPTURE unset: no capture launch at all) carries exactly the
+// base nodes, so the built graphs are identical to today's; (4) the change-rate reduction (LOOP-SIGNAL-2 §3) equals a host
+// reference over the same windows.
 #include "strata/kernels/capture_act.hpp"
 #include "strata/kernels/capture_router.hpp"
 
@@ -34,7 +35,8 @@ __global__ void dummy_layer_k(float* p, int n) {   // stands in for the engine's
 }
 
 // the window graph the engine captures for a 40-layer single-request decode window: one launch per layer (the layer's
-// work), the router sample per layer and the accumulate per captured layer (cap_win on, pass 0), and the window end.
+// work), the router sample and the change-rate reduction per layer and the accumulate per captured layer (cap_win on,
+// pass 0), and the window end.
 size_t capture_window_graph(bool with_capture, float* dev, int n_layers, int hidden, int n_rows) {
     cudaStream_t cs = nullptr;
     if (cudaStreamCreate(&cs) != cudaSuccess) return (size_t) -1;
@@ -63,7 +65,7 @@ int main() {
     constexpr int kHidden = 2048;    // this model's hidden size
     constexpr int kEvery = 4;        // the default: every 4th layer
     std::string msg;
-    if (!capture_router_alloc(256, 64, msg)) return fail(msg.c_str());
+    if (!capture_router_alloc(256, 2, 64, msg)) return fail(msg.c_str());   // every 2: the change-rate parity below samples rows 0, 2, 4, 6
     if (!capture_act_alloc(kLayers, kHidden, kEvery, msg)) return fail(msg.c_str());
     if (!capture_act_active()) return fail("kind C not active");
     if (capture_act_n_captured() != (kLayers + kEvery - 1) / kEvery) return fail("captured layer count");
@@ -147,10 +149,57 @@ int main() {
     if (off == (size_t) -1 || on == (size_t) -1) return fail("graph capture");
     const size_t n_cap = (size_t) capture_act_n_captured();
     if (off != (size_t) kLayers) return fail("the off graph carries the base nodes only (one per layer)");
-    if (on != off + (size_t) kLayers + n_cap + 1) return fail("the on graph adds one router sample per layer, one accumulate per captured layer and the window end");
+    if (on != off + (size_t) kLayers * 2 + n_cap + 1) return fail("the on graph adds one router sample and one change-rate reduction per layer, one accumulate per captured layer and the window end");
     std::printf("graph: the %d-token window has %zu nodes with capture off and %zu with it on "
-                "(+%d router samples, +%zu accumulates, +1 window end): the off path is unchanged\n",
-                1, off, on, kLayers, n_cap);
+                "(+%d router samples, +%d change-rate reductions, +%zu accumulates, +1 window end): the off path is unchanged\n",
+                1, off, on, kLayers, kLayers, n_cap);
+
+    // (4) the change-rate reduction (LOOP-SIGNAL-2 §3, the state gate): the top-1 expert of each sampled row (every 2nd)
+    // against the previous sampled row's, per layer, equal to a host reference over the same windows.  Two windows of rows
+    // (3 then 5) at layer 3, with the rows' top-1 experts crafted below; the counters are cumulative until a reply reset.
+    {
+        constexpr int kLayer = 3;
+        constexpr int kNe = 256;
+        const int top1[8] = {5, 5, 9, 9, 9, 2, 2, 2};   // the rows' top-1 expert ids, in decode order (ords 0..7)
+        float* lg = nullptr;
+        if (cudaMalloc(&lg, 8 * (size_t) kNe * sizeof(float)) != cudaSuccess) return fail("cudaMalloc logits");
+        std::vector<float> lrow(8 * (size_t) kNe);
+        for (int r = 0; r < 8; ++r)
+            for (int e = 0; e < kNe; ++e)
+                lrow[(size_t) r * kNe + e] = (e == top1[r]) ? 1.0f : 0.0f;   // the top-1 is top1[r] alone (no ties)
+        // window 1: rows 0..2; window 2: rows 3..7 (the engine's sample + change-rate launches, on the default stream)
+        if (cudaMemcpy(lg, lrow.data(), 3 * (size_t) kNe * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return fail("upload 1");
+        capture_router_sample(kLayer, lg, 3, 0, kNe, nullptr);
+        capture_router_window_end(3, nullptr);
+        if (cudaMemcpy(lg, lrow.data() + 3 * (size_t) kNe, 5 * (size_t) kNe * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("upload 2");
+        capture_router_sample(kLayer, lg, 5, 0, kNe, nullptr);
+        capture_router_window_end(5, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail("change-rate windows");
+        // the host reference: the sampled rows are the ords divisible by `every` (2): 0, 2, 4, 6 -> top-1 5, 9, 9, 2.
+        // The first sampled row has no previous: compared only from the second on -> totals 4, changes 2 (9 != 5, 2 != 9).
+        uint64_t ch = 0, tot = 0, ref_ch = 0, ref_tot = 0;
+        int prev = -1;
+        for (int ord = 0; ord < 8; ++ord) {
+            if (ord % 2 != 0) continue;
+            ++ref_tot;
+            if (prev >= 0 && top1[ord] != prev) ++ref_ch;
+            prev = top1[ord];
+        }
+        capture_router_change_stats(kLayer, &ch, &tot);
+        if (ch != ref_ch || tot != ref_tot) return fail("change-rate counters vs the host reference");
+        // another layer saw nothing; a reply reset zeroes the counters and the previous top-1
+        uint64_t ch9 = 9, tot9 = 9;
+        capture_router_change_stats(9, &ch9, &tot9);
+        if (ch9 != 0 || tot9 != 0) return fail("another layer's counters");
+        capture_router_reply_reset();
+        capture_router_change_stats(kLayer, &ch, &tot);
+        if (ch != 0 || tot != 0) return fail("the reply reset did not zero the counters");
+        std::printf("parity: %llu sampled rows, %llu top-1 changes (layer %d, every 2): the reduction equals the host "
+                    "reference; a reply reset zeroes it\n",
+                    (unsigned long long) ref_tot, (unsigned long long) ref_ch, kLayer);
+        cudaFree(lg);
+    }
 
     cudaFree(dev);
     return 0;
