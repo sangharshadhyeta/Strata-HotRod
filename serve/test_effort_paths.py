@@ -10,7 +10,9 @@ This pins the prompt each form produces, over the three APIs, the Chat settings 
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -167,6 +169,46 @@ class EffortPaths(unittest.TestCase):
         for given, want in (("low", "low"), ("medium", "medium"), ("none", "none")):
             with self.subTest(given=given):
                 self.assertEqual(self.level("/v1/chat/completions", {"messages": history, "reasoning_effort": given}), want)
+
+
+# A model card's own template: it takes xhigh, high, low and off, and has no medium - the shape that raised
+# "Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off." on the WebUI's medium.
+STRICT_JINJA = """{%- set resolved = reasoning_effort|default('xhigh') -%}
+{%- if resolved == 'high' -%}{%- set resolved = 'xhigh' -%}{%- endif -%}
+{%- if resolved not in ('xhigh', 'high', 'low', 'off') -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if resolved == 'xhigh' %}Reasoning effort is set to xhigh.{% endif %}
+{%- if resolved == 'low' %}Reasoning effort is set to low.{% endif %}
+{%- for m in messages %}{{ m.role }}: {{ m.content }}
+{%- endfor %}"""
+
+
+class TemplateEffortFallback(unittest.TestCase):
+    """The template is probed at load; a level it does not take falls back to the closest one it does."""
+
+    def test_a_template_without_medium_falls_back_instead_of_failing(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jinja", delete=False, encoding="utf-8") as f:
+            f.write(STRICT_JINJA)
+            path = f.name
+        try:
+            tpl = ChatTemplate(path)
+            self.assertEqual(tpl.efforts, {"xhigh", "high", "low", "off"})
+            # medium is not taken: it lands on the closest level the template does take (high), no error
+            self.assertIn("Reasoning effort is set to xhigh.", tpl.render(MSG, reasoning_effort="medium"))
+            # the levels it takes pass through untouched
+            self.assertIn("Reasoning effort is set to xhigh.", tpl.render(MSG, reasoning_effort="xhigh"))
+            self.assertIn("Reasoning effort is set to low.", tpl.render(MSG, reasoning_effort="low"))
+            self.assertIn("Reasoning effort is set to xhigh.", tpl.render(MSG, reasoning_effort="high"))
+        finally:
+            os.unlink(path)
+
+    def test_stratas_own_template_keeps_medium(self):
+        tpl = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        self.assertEqual(tpl.efforts, {"xhigh", "high", "medium", "low"})
+        prompt = tpl.render(MSG, reasoning_effort="medium")
+        self.assertNotIn("Reasoning effort is set to", prompt)      # medium is the prompt with no sentence
+        self.assertIn("Reasoning effort is set to low.", tpl.render(MSG, reasoning_effort="low"))
 
 
 if __name__ == "__main__":
