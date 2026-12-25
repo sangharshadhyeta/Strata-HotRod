@@ -5,6 +5,7 @@
 #include "strata/capture/capture_writer.hpp"
 
 #include "strata/capture/record_pack.hpp"
+#include "strata/kernels/capture_act.hpp"
 #include "strata/kernels/capture_router.hpp"
 
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -230,6 +232,39 @@ int router_drain() {
     if (g_w == nullptr) return 0;
     DrainCtx c{g_session, std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()};
     return kernels::capture_router_drain(take, &c);
+}
+
+void act_end_request(int64_t produced) {
+    if (g_w == nullptr) return;
+    const int nl = kernels::capture_act_n_captured();
+    if (nl <= 0) return;   // kind C off (STRATA_CAPTURE_ACT_EVERY=0): nothing accumulated, nothing recorded
+    // The request's last accumulate kernels are whole before the read (a host call between requests, never inside a window):
+    // the sync covers the pipeline's verifiers too, whose streams the session's own commit does not.
+    kernels::capture_act_sync();
+    std::vector<float> sums((size_t) nl * (size_t) kernels::capture_act_hidden());
+    std::vector<uint32_t> counts((size_t) nl);
+    kernels::capture_act_snapshot(sums.data(), counts.data());
+    kernels::capture_act_reset();   // the next answer starts from zero
+    if (counts[0] == 0) return;     // no rows accumulated (a batch window's request): nothing to record
+    std::vector<int32_t> layers((size_t) nl);
+    for (int i = 0; i < nl; ++i) layers[(size_t) i] = kernels::capture_act_layer(i);
+    static std::atomic<uint64_t> seq{0};
+    char req[160];
+    std::snprintf(req, sizeof req, "%s-%llu", g_session.c_str(), (unsigned long long) seq.fetch_add(1));
+    const double t = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::vector<uint8_t> rec;
+    pack_c_record(rec, req, t, counts[0], produced, kernels::capture_act_every(), kernels::capture_act_hidden(),
+                  layers.data(), nl, counts.data(), sums.data());
+    writer_push(std::move(rec));
+}
+
+int act_every_from_env() {
+    const char* e = std::getenv("STRATA_CAPTURE_ACT_EVERY");
+    if (e == nullptr || e[0] == '\0') return kernels::kCaptureActEveryDefault;
+    char* end = nullptr;
+    const long n = std::strtol(e, &end, 10);   // a value that does not parse is the default; 0 is kind C off
+    if (end == e || *end != '\0' || n < 0) return kernels::kCaptureActEveryDefault;
+    return (int) n;
 }
 
 WriterConfig writer_config_from_env() {

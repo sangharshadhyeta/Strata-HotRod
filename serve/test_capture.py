@@ -152,6 +152,66 @@ class EngineRouterRecords(TempFolder):
             self.assertFalse(is_segment_name(bad), bad)
 
 
+# A C record packed by the engine's C++ packer (include/strata/capture/record_pack.hpp), from tools/capture/capture_act_pack_test.cpp:
+# req "e1-2-0", t 1000.5, n 5 rows, produced 6 tokens, every 4, hidden 8, layers 0/4/8, sums (l*100+i)-1.5, counts 5/5/5.
+# Pinned here so the reader is checked against the engine's bytes, not against this file's own encoder.
+GOLDEN_C_HEX = (
+    "f50000005768180303840000007b22726571223a2265312d322d30222c2274223a313030302e3530302c226e223a352c2270726f6475636564223a362c"
+    "226576657279223a342c2268696464656e223a382c226c6179657273223a5b302c342c385d2c22617272617973223a5b5b2273756d73222c226634222c3234"
+    "5d2c5b22636f756e7473222c226934222c335d5d7d0000c0bf000000bf0000003f0000c03f0000204000006040000090400000b0400000c5420000c7420000"
+    "c9420000cb420000cd420000cf420000d1420000d3420080464300804743008048430080494300804a4300804b4300804c4300804d430500000005000000"
+    "05000000")
+
+
+class EngineActivationSummaries(TempFolder):
+    """The engine's C records (SPEC-capture section C, the activation summaries): one per answer, the layer set, the hidden
+    size, the sums and the counts - as the reader and the trainer's helper see them."""
+
+    def test_golden_c_record_from_the_engine_packer_reads_back(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, "eng-00000001-00000001.cap")
+        with open(path, "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(bytes.fromhex(GOLDEN_C_HEX))
+        recs = list(capture_read.iter_records(self.dir, kinds={"C"}, fingerprint="fp-eng"))
+        self.assertEqual(len(recs), 1)
+        meta = recs[0]["meta"]
+        self.assertEqual((meta["req"], meta["t"], meta["n"], meta["produced"], meta["every"], meta["hidden"], meta["layers"]),
+                         ("e1-2-0", 1000.5, 5, 6, 4, 8, [0, 4, 8]))
+        self.assertEqual(recs[0]["arrays"]["sums"].tolist(), [(s * 100 + i) - 1.5 for s in range(3) for i in range(8)])
+        self.assertEqual(recs[0]["arrays"]["counts"].tolist(), [5, 5, 5])
+
+    def test_activation_summaries_helper_joins_the_layer_set(self):
+        os.makedirs(self.dir)
+        path = os.path.join(self.dir, "eng-00000002-00000001.cap")
+        with open(path, "wb") as f:
+            f.write(encode_header("fp-eng", "qwen", 1, 1000.0))
+            f.write(bytes.fromhex(GOLDEN_C_HEX))
+        sums = capture_read.activation_summaries(self.dir, fingerprint="fp-eng")
+        self.assertEqual(len(sums), 1)
+        s = sums[0]
+        self.assertEqual((s["req"], s["n"], s["produced"], s["every"], s["hidden"], s["layers"]),
+                         ("e1-2-0", 5, 6, 4, 8, [0, 4, 8]))
+        self.assertEqual(s["counts"], {0: 5, 4: 5, 8: 5})
+        self.assertEqual(s["sums"][0].tolist(), [-1.5, -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5])
+        self.assertEqual(s["sums"][4].tolist(), [98.5, 99.5, 100.5, 101.5, 102.5, 103.5, 104.5, 105.5])
+        self.assertEqual(s["sums"][8].tolist(), [198.5, 199.5, 200.5, 201.5, 202.5, 203.5, 204.5, 205.5])
+
+    def test_the_engine_packed_arrays_re_encode_to_the_same_bytes(self):
+        body = bytes.fromhex(GOLDEN_C_HEX)[8:]
+        self.assertEqual(body[0], 3)                                # kind C
+        jlen = int.from_bytes(body[1:5], "little")
+        meta = json.loads(body[5:5 + jlen])
+        raw = body[5 + jlen:]                                       # 24 sums then 3 counts, raw
+        self.assertEqual(len(raw), 24 * 4 + 3 * 4)
+        rebuilt = encode_record("C", {k: v for k, v in meta.items() if k != "arrays"},
+                                {"sums": ("f4", array.array("f", raw[:96])), "counts": ("i4", array.array("i", raw[96:]))})
+        rbody = rebuilt[8:]
+        rj = int.from_bytes(rbody[1:5], "little")
+        self.assertEqual(rbody[5 + rj:], raw)                       # the arrays, byte for byte
+        self.assertEqual(json.loads(rbody[5:5 + rj])["arrays"], [["sums", "f4", 24], ["counts", "i4", 3]])
+
+
 class Ring(TempFolder):
     def test_size_cap_drops_the_oldest_segments(self):
         limit = 200 << 10

@@ -28,6 +28,14 @@ uint64_t writer_dropped_records();
 /// Host, between windows: takes every sample the device ring holds and queues it as a D record.  Returns the count.  No CUDA call
 /// from here (the ring is mapped host memory).
 int router_drain();
+/// Host, at the request's end (between windows): kind C's one record per answer (SPEC-capture section C).  Syncs the device
+/// (capture_act_sync), reads the mapped accumulator (capture_act_snapshot), queues the packed record and zeroes the accumulator
+/// for the next answer.  `produced` is the answer's emitted token count; the sums and counts are the kernel-side snapshot.
+/// Nothing is written when kind C is off or the request accumulated no rows.
+void act_end_request(int64_t produced);
+/// STRATA_CAPTURE_ACT_EVERY: the activation summaries' layer interval (SPEC-capture section C, every 4th layer by default);
+/// unset, unreadable or below 1: the default; 0: kind C off (the router samples stay on).
+int act_every_from_env();
 /// The engine's capture folder, fingerprint and limits from the environment (STRATA_CAPTURE_DIR, STRATA_CAPTURE_FP, STRATA_CAPTURE_GIB);
 /// the folder defaults to /mnt/nvme/strata-data/capture (serve/capture.py's DEFAULT_DIR).
 WriterConfig writer_config_from_env();

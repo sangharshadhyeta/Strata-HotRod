@@ -32,6 +32,7 @@
 #include "strata/core/recheck_cheap.hpp"
 #include "strata/core/recheck_gate.hpp"
 #include "strata/kernels/capture_router.hpp"   // SPEC-capture section D: the router samples (STRATA_CAPTURE=1)
+#include "strata/kernels/capture_act.hpp"     // SPEC-capture section C: the activation summaries (STRATA_CAPTURE=1)
 #include "strata/capture/capture_writer.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -3615,11 +3616,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // SPEC-capture section D (STRATA_CAPTURE=1): the router samples' writer and mapped ring, allocated before any graph capture.  Off:
     // nothing here runs, and the windows' graphs carry no capture node (cap_win is false).
     if (strata::kernels::capture_router_env_on()) {
-        std::string wmsg, cmsg;
+        std::string wmsg, cmsg, amsg;
+        const int act_every = strata::capture::act_every_from_env();
+        const bool act_ok = strata::kernels::capture_act_alloc((int) g.n_layers, (int) g.n_embd, act_every, amsg);
         const bool ok = strata::capture::writer_start(strata::capture::writer_config_from_env(), wmsg) &&
                         strata::kernels::capture_router_alloc((int) g.n_expert, strata::capture::router_every_from_env(), cmsg);
-        std::fprintf(stderr, "strata verify: STRATA_CAPTURE router samples (every %d decode rows): %s%s\n",
-                     strata::capture::router_every_from_env(), ok ? "on" : "NOT on: ", ok ? "" : (wmsg + cmsg).c_str());
+        std::fprintf(stderr, "strata verify: STRATA_CAPTURE router samples (every %d decode rows): %s%s | activation summaries %s%s\n",
+                     strata::capture::router_every_from_env(), ok ? "on" : "NOT on: ", ok ? "" : (wmsg + cmsg).c_str(),
+                     act_ok && strata::kernels::capture_act_active() ? "on, every " + std::to_string(act_every) + " layers, " +
+                                                             std::to_string(strata::kernels::capture_act_n_captured()) + " captured"
+                                                                     : "off: ",
+                     amsg.c_str());
     }
     // STRATA_LA_TAIL_READ=1: its stand-in counter (the same rule: allocated before any graph capture)
     if (strata::core::la_tail_read_level() != 0 && strata::kernels::route_pred_active())
@@ -6124,6 +6131,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (cap_win && pass == 0) {
             try {
                 strata::kernels::capture_router_sample((int) l, logits_ + tb * NE, (int) n, (int) tb, (int) NE, cs);
+            } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }
+        }
+        // SPEC-capture section C: this layer's residual sum of the group's rows, on the captured layers only (every
+        // STRATA_CAPTURE_ACT_EVERY-th, default 4), pass 0 only (a loop pass re-runs the same rows).  x is mixed_ - the layer's
+        // router input, the residual stream - on cs, where gr_read_group(1) wrote it and before the next layer overwrites it;
+        // the sums and the count accumulate on the device into the mapped accumulator (capture_act.cu), which the host reads
+        // once at the request's end.  Capture off: no node here (cap_win is false).
+        if (cap_win && pass == 0 && strata::kernels::capture_act_active() && strata::kernels::capture_act_captures((int) l)) {
+            try {
+                strata::kernels::capture_act_accum((int) l, mixed_ + (size_t) tb * N, (int) n, cs);
             } catch (const std::exception& e) { err = "verify capture: " + std::string(e.what()); return false; }
         }
         // STRATA_LOOP_SKIP=measure: the router's top-1 minus top-2 weight of each row of this group, at the core's last layer on pass 1 (the

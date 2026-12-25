@@ -62,3 +62,23 @@ def preference_pairs(directory: str, fingerprint: str | None = None) -> list[dic
         elif meta.get("type") == "explicit":
             pairs.append({"request": meta["req"], "chosen": meta["chosen"], "t": meta.get("t")})
     return pairs
+
+
+def activation_summaries(directory: str, fingerprint: str | None = None, skip_bad: bool = False) -> list[dict]:
+    """C records (SPEC-capture section C): the activation summaries, one per answer, oldest first.  Each is
+    {"req", "t", "n" (the rows accumulated), "produced" (the answer's token count), "every", "hidden", "layers": [ids],
+     "sums": {layer: array('f') of hidden}, "counts": {layer: int}, "segment"}.  The anti-loop nudge's data path:
+     activations on looping turns minus activations on normal turns (DESIGN-living-model 7.2)."""
+    out = []
+    for rec in iter_records(directory, kinds={"C"}, fingerprint=fingerprint, skip_bad=skip_bad):
+        meta = rec["meta"]
+        layers = meta.get("layers", [])
+        hidden = meta.get("hidden", 0)
+        sums, counts = rec["arrays"].get("sums"), rec["arrays"].get("counts")
+        per = {layer: (sums[i * hidden:(i + 1) * hidden] if sums is not None and hidden else array.array("f"))
+               for i, layer in enumerate(layers)}
+        cnt = {layer: (int(counts[i]) if counts is not None and i < len(counts) else 0) for i, layer in enumerate(layers)}
+        out.append({"req": meta.get("req"), "t": meta.get("t"), "n": meta.get("n", 0), "produced": meta.get("produced", 0),
+                    "every": meta.get("every", 0), "hidden": hidden, "layers": layers, "sums": per, "counts": cnt,
+                    "segment": rec["segment"]})
+    return out

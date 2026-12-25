@@ -77,6 +77,8 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/kernels/capture_act.hpp"   // SPEC-capture section C: the activation summaries (STRATA_CAPTURE=1)
+#include "strata/capture/capture_writer.hpp"
 #include "strata/qdh/row_decode.hpp"   // QDH donor pool: the host expert pool
 #include "strata/core/subfit_samples.hpp"
 #include "strata/core/recheck_cheap.hpp"
@@ -19251,6 +19253,15 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
             bool first_window = true;
+            // SPEC-capture section C: the prompt's verify windows have just accumulated their rows into the activation
+            // summaries, but the record is the answer's - the sums start at this request's first decode window.  Zero the
+            // accumulator here (a host write of mapped memory, after the device sync that makes the prompt's last
+            // accumulate kernels whole).  Capture off: capture_act_active() is false and nothing runs, so the default path
+            // is unchanged.
+            if (strata::kernels::capture_act_active()) {
+                strata::kernels::capture_act_sync();
+                strata::kernels::capture_act_reset();
+            }
             // --draft dflash2: the drafter's ring starts empty at this request; the prompt's recorded taps are ingested by the first draft
             // (Dflash2Drafter::ingest_prompt), and df2_warm says whether the ring has a row yet.  Every request, prompt-cache reuse and conversation restore starts here.
             bool df2_warm = false;
@@ -20659,6 +20670,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 io.printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            // SPEC-capture section C (STRATA_CAPTURE=1): the answer's activation summary - one record per answer.  The last
+            // commit is done (the session is complete), so every accumulate kernel of this request's windows is whole: the
+            // mapped sums are read here (a host read of mapped pinned memory after a device sync), pushed to the writer and
+            // the accumulator is zeroed for the next answer.  Off (capture unset, kind C off, or no rows accumulated): nothing
+            // here runs.  (The CLI one-shot generate path is not hooked: it serves no answer to record.)
+            if (strata::kernels::capture_act_active() && produced_n > 0)
+                strata::capture::act_end_request(produced_n);
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
