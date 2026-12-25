@@ -31,6 +31,7 @@ import urllib.error
 import urllib.request
 
 from serve import donor_start as DS
+from serve import state_gate as SG
 from serve import step_trigger as ST
 from serve.frontend import CALL_END, CALL_START
 
@@ -770,6 +771,7 @@ class StepMode:
         THINK = ("reasoning_content", "reasoning")
         p1 = rec["host_part1"]
         p1["first_event_s"] = None
+        gate, by_state = SG.StateGate.from_env(), False     # opt-in (STRATA_STATE_GATE); None leaves the step as it was
         gen = self._host_stream(self._host_body(req, None))
         tool_called = False
         armed = True                                        # False once a hand-off was found too big for the donor
@@ -790,14 +792,23 @@ class StepMode:
                     fired = trig.fired
                     break
                 armed = False
+            if armed and not tool_called and gate is not None and gate.poll():
+                if self._donor_fits(req, "".join(x[1] for x in parts)):
+                    fired, by_state = max(1, len(trig.rows)), True
+                    _log(f"state gate fired at sample {gate.fired} (mean change rate above {gate.level})")
+                    break
+                armed = False
         gen.close()
+        if gate is not None:
+            gate.poll()
+            rec["state_gate"] = {**gate.report(), "handed_over": by_state}
         if tool_called:
             rec["outcome"] = "tool_call"
             _log("the host called a tool: its stream ends with the tool call (no donor)")
             yield _sse(_finish_chunk(req, finish if finish and finish != "stop" else "tool_calls"))
             yield b"data: [DONE]\n\n"
             return
-        if armed and fired is None and trig.final() and self._donor_fits(req, "".join(x[1] for x in parts)):
+        if not by_state and armed and fired is None and trig.final() and self._donor_fits(req, "".join(x[1] for x in parts)):
             fired = trig.fired
         qwen_text = "".join(x[1] for x in parts)
         p1.update({"tokens": len(parts), "chars": len(qwen_text), "finish": finish, "total_s": round(time.perf_counter() - t_start, 3)})
@@ -815,7 +826,8 @@ class StepMode:
         # been sent the whole text; only the models' view is trimmed)
         qwen_full = qwen_text
         full_len = len(qwen_text)
-        qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_CUT"), qwen_text))
+        if not by_state:                                    # a state hand-off has no repetition to cut off
+            qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_CUT"), qwen_text))
         qwen_text = ST.cut_open_call(qwen_text, CALL_START, CALL_END)
         rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
         self._remember_removed(parts, len(qwen_text), rec)
