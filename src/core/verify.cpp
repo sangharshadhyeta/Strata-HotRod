@@ -227,6 +227,8 @@ struct RouteResidentCfg {
     // STRATA_FRAGILE_K0=<k> pins k: no learning, no updates, the file's k is not loaded over it.
     // Exploration: when no normal cut is found, every 16th eligible window cuts at the first moved row r >= 1 with ratio in [k, 8k) (explore cut).
     bool fragile_on = false;
+    bool cuts_only = false;                   ///< set_route_cuts_only: cuts without the rest of the re-check (--state-gate)
+    bool cuts() const { return fragile_on || cuts_only; }
     float fragile_k = 4.0f;                   ///< the close-call factor (set by the learning below, or STRATA_FRAGILE_K0)
     bool fragile_k_set = false;               ///< k is set: STRATA_FRAGILE_K0, or learned from the first kFragileLearn windows (no cut before)
     bool fragile_k_pinned = false;            ///< STRATA_FRAGILE_K0 is set: k never learns or updates, and the file's k does not replace it
@@ -3474,7 +3476,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         strata::kernels::route_landed_alloc((size_t) (g.n_layers * g.n_expert));
     // STRATA_FRAGILE_CTRL_EVERY: the fragile control flag, allocated here so every kernel captured after this reads it (the mask kernel too)
     // (SPEC-recheck-cheap: the row-only successor needs the flag too, so it is allocated for STRATA_RECHECK_ROW_ONLY as well)
-    if (route_resident_cfg().fragile_on && (route_resident_cfg().fr_ctrl_every > 0 || route_resident_cfg().recheck_row_only) &&
+    if (route_resident_cfg().cuts() && (route_resident_cfg().fr_ctrl_every > 0 || route_resident_cfg().recheck_row_only) &&
         !strata::kernels::route_fragile_control_alloc())
         std::fprintf(stderr, "strata: STRATA_FRAGILE_CTRL_EVERY: no host-mapped control flag, so no fragile control windows\n");
     // SPEC-recheck-gated step F: the shift cap's array and counters (before any capture, as the flag); without them nothing is capped
@@ -3924,13 +3926,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-        dyn_gap_ = b.take<float>(route_resident_cfg().dyn_on || route_resident_cfg().fragile_on ? T : 0);   // STRATA_ROUTE_BUDGET_DYN, STRATA_FRAGILE_RECHECK
-        dyn_top1_ = b.take<int32_t>(route_resident_cfg().dyn_on || route_resident_cfg().fragile_on ? T : 0);   // the rows' top-1 ids (the flips' argmax)
-        row_shift_ = b.take<float>(route_resident_cfg().fragile_on ? T : 0);   // STRATA_FRAGILE_RECHECK: the stand-ins' moves per row (decode windows)
+        dyn_gap_ = b.take<float>(route_resident_cfg().dyn_on || route_resident_cfg().cuts() ? T : 0);   // STRATA_ROUTE_BUDGET_DYN, STRATA_FRAGILE_RECHECK
+        dyn_top1_ = b.take<int32_t>(route_resident_cfg().dyn_on || route_resident_cfg().cuts() ? T : 0);   // the rows' top-1 ids (the flips' argmax)
+        row_shift_ = b.take<float>(route_resident_cfg().cuts() ? T : 0);   // STRATA_FRAGILE_RECHECK: the stand-ins' moves per row (decode windows)
         // a zero-size take returns the NEXT buffer's address (Bump::take), not null: a switched-off feature must hold no pointer, or
         // a kernel that tests it for null writes into that buffer (row_shift_ into arg_scratch_ broke every token with the re-check off)
-        if (!(route_resident_cfg().dyn_on || route_resident_cfg().fragile_on)) { dyn_gap_ = nullptr; dyn_top1_ = nullptr; }
-        if (!route_resident_cfg().fragile_on) row_shift_ = nullptr;
+        if (!(route_resident_cfg().dyn_on || route_resident_cfg().cuts())) { dyn_gap_ = nullptr; dyn_top1_ = nullptr; }
+        if (!route_resident_cfg().cuts()) row_shift_ = nullptr;
         // STRATA_MASK=learn (opt-in): the replaced picks of each decode row and the cut row's first-pass logits; the whole model on one GPU
         const bool mlr_on = mask_learn_seeded() && route_resident_cfg().fragile_on && route_resident_cfg().margin > 0.0f && lb_ == 0 &&
                             le_ >= g.n_layers;   // (any expert count and top-k the route config takes: the learner's tables are [layer][ne])
@@ -6727,7 +6729,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         // STRATA_ROUTE_BUDGET_DYN: each row's top-1 minus top-2 raw logit (read by route_budget_after, after the window's sync)
-        if ((route_resident_cfg().dyn_on || route_resident_cfg().fragile_on) && dyn_gap_ != nullptr) strata::kernels::logits_margin_rows(head_logits_, T, (int) n_vocab_, dyn_gap_, dyn_top1_, cs);
+        if ((route_resident_cfg().dyn_on || route_resident_cfg().cuts()) && dyn_gap_ != nullptr) strata::kernels::logits_margin_rows(head_logits_, T, (int) n_vocab_, dyn_gap_, dyn_top1_, cs);
     }
     if (!stage_mark(cs, kStOther, err)) return false;   // the head
     stamp(g.n_layers, 1, 0);
@@ -8636,6 +8638,14 @@ void Verifier::route_tune_open(const std::string& path, uint64_t model_fp) {
 }
 
 bool Verifier::route_fragile_on() { return route_resident_cfg().fragile_on; }
+bool Verifier::set_route_cuts_only() {
+    RouteResidentCfg& c = route_resident_cfg();
+    if (c.fragile_on || !c.recheck_row_only) return false;
+    c.cuts_only = true;
+    c.brake_on = false;   // flips must not tighten the budgets in this mode
+    return true;
+}
+bool Verifier::route_cuts_only() { return route_resident_cfg().cuts_only; }
 bool Verifier::route_brake_on() { return route_resident_cfg().brake_on; }
 
 // STRATA_ROUTE_BUDGET_DYN (decode only).  route_budget_window sets the budget before a window: a decode window at the current
@@ -9084,6 +9094,11 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
     c.win_kind = decode && c.fragile_exact ? 3 : fctl ? 1 : wc.mask ? 2 : 0;
     c.win_pass_all = c.win_kind != 0;   // (the pass choice: a control window or an exact successor runs every pass; the gate's rows add below)
     if (!c.dyn_on && !c.fragile_on) {
+        if (c.cuts_only) {   // the cuts alone: the moves start at zero, a cut's next window holds row 0 exact; budgets untouched below
+            if (decode) route_fragile_zero_shift();
+            strata::kernels::route_fragile_hold(decode && c.fragile_exact ? 1u : 0u);
+            if (decode) c.fragile_exact = false;
+        }
         // 9 Nov: with the re-check off no tuner runs, so nothing sets the decode budget: ranks lo-9 take ANY resident stand-in (the
         // margin test; 1e30 in the Qwen config) - the open tail (it broke JSON and code on 24 Oct with an older engine; clean on 9 Nov).
         // The learned budget as a fixed bound is the default below.  Ranks below the floor keep the rank rule (STRATA_ROUTE_BUDGET_LOW as in the tuned path).
@@ -9200,6 +9215,7 @@ void Verifier::route_budget_window(bool decode, bool auto_ok) {
 bool Verifier::route_fragile_wants() {
     const RouteResidentCfg& c = route_resident_cfg();
     // (under AUTO the tail runs the old any-stand-in rule with budget 0: its stand-ins are watched too)
+    if (c.cuts_only) return true;   // (a row no stand-in moved is never cut)
     return c.fragile_on && (c.win_low > 0.0f || c.win_tail > 0.0f || c.auto_on);
 }
 
@@ -9501,7 +9517,7 @@ bool Verifier::route_fragile_take(long long& cuts, long long& explores, long lon
                                   float& med_gap, float& req_b, long long& brakes, long long& ctrl_rc, long long& ctrl_fl, long long& stop_cuts,
                                   long long& stop_kept) {
     RouteResidentCfg& c = route_resident_cfg();
-    if (!c.fragile_on) return false;
+    if (!c.cuts()) return false;
     cuts = c.fr_cuts;
     explores = c.fr_explore_cuts;
     moved = c.fr_moved;

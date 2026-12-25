@@ -107,7 +107,7 @@ def options_of(key: str, cfg: dict | None = None) -> list:
         if s["kind"] == "toggle":
             return [(True, "On"), (False, "Off")]
         if s["kind"] == "words":
-            return [(v, WORD_LABELS.get(v, "Off" if v == "0" else str(v))) for v in s["values"]]
+            return [(v, s.get("labels", {}).get(v, WORD_LABELS.get(v, "Off" if v == "0" else str(v)))) for v in s["values"]]
         return []
     if s["kind"] in ("toggle", "words"):
         return WORDS[key]

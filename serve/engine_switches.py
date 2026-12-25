@@ -220,8 +220,11 @@ ROWS = [
      num()),
     ("--expert-profile-save-every", "Profile save (minutes)", "number", 10.0, "How often the usage profile is saved.", num()),
     # quality
-    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", False,
-     "Compute an uncertain word again exactly; slower.", env_on_off()),
+    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "words", "0",
+     "Compute an uncertain word again exactly. Off (default): never. Always: in every reply, with the re-check's own tuning of the "
+     "stand-ins; slower. On detector: only in a reply where the give-up detector has fired (the model keeps changing its top expert), "
+     "with the stand-in settings left as they are.",
+     {**words("0", "1", "detector"), "labels": {"1": "Always", "detector": "On detector"}}),
     ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off()),
     ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 128.0,
      "Every this many steps one is measured without help.", num(1, True)),

@@ -392,6 +392,11 @@ public:
     /// (FRAGILE on): loads the learned b, k, step and counts from `path` when its fingerprint is model_fp, and keeps writing that file
     /// after each finished AUTO test and each k update.  An empty path keeps nothing.
     static bool route_fragile_on();
+    /// --state-gate without a control vector: the re-check's cuts alone.  The stand-in budgets, the tuners, the learners and
+    /// the brake stay as with STRATA_FRAGILE_RECHECK off; a cut's next window decides row 0 exactly.  The serve loop decides
+    /// when a cut is taken.  Before init.  False (and nothing changes) when the re-check is on or the row-only successor is off.
+    static bool set_route_cuts_only();
+    static bool route_cuts_only();
     static void route_tune_open(const std::string& path, uint64_t model_fp);
     /// STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned corrections.  la_learn_open(path, msg) loads the saved state of this model
     /// (false with msg when there is none); la_learn_request_end(path, report) saves it to path (when not empty) and returns the stats

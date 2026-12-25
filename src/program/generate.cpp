@@ -3276,6 +3276,11 @@ static double la_cpu_expert_us(const strata::core::ExpertDispatch& d) {
 // --state-gate's settings: the command line's, else the environment's, else the rule's defaults (state_gate.hpp).  A bad value is
 // refused with a message.  The flag can also come from STRATA_STATE_GATE=1 (it enables; it does not disable).
 static bool resolve_state_gate(Options& o) {
+    // STRATA_FRAGILE_RECHECK=detector (the About page's "On detector"): the rule runs and its action is the re-check's cuts
+    {
+        const char* r = std::getenv("STRATA_FRAGILE_RECHECK");
+        if (r != nullptr && std::strcmp(r, "detector") == 0) o.state_gate = true;
+    }
     if (!o.state_gate) {
         const char* e = std::getenv("STRATA_STATE_GATE");
         o.state_gate = e != nullptr && std::atoi(e) != 0;
@@ -11350,9 +11355,14 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers());   // before init allocates them
 #endif
         // --state-gate: one card, a loaded vector (its switch is the device flag the graphs read); the copies go in before the graphs are captured
-        const bool sg_want = o.state_gate && strata::kernels::cvec().loaded() && n_stages == 1 && !multi_gpu;
+        // with a control vector loaded the rule switches it on; without one it switches on the re-check's cuts
+        bool sg_want = o.state_gate && n_stages == 1 && !multi_gpu;
+        const char* sg_rc = std::getenv("STRATA_FRAGILE_RECHECK");   // "detector": the cuts even with a vector loaded
+        if (sg_want && (!strata::kernels::cvec().loaded() || (sg_rc != nullptr && std::strcmp(sg_rc, "detector") == 0)))
+            sg_want = strata::core::Verifier::set_route_cuts_only();
         if (o.state_gate && !sg_want)
-            std::fprintf(stderr, "strata serve: --state-gate: off (it needs a loaded control vector and one card)\n");
+            std::fprintf(stderr, "strata serve: --state-gate: off (one card only; without a control vector it needs the re-check off "
+                                 "and its row-only successor)\n");
         ver.set_route_top1(sg_want);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
@@ -19639,7 +19649,8 @@ int main(int argc, char** argv) {
                         strata::kernels::cvec_set_enabled(false);
                         sg_steering = false;
                     }
-                    if (sg_off_why.empty() && !sg_steering && sg_gate->fired() && want_cvec) {
+                    if (sg_off_why.empty() && !sg_steering && sg_gate->fired() && want_cvec && strata::kernels::cvec().loaded() &&
+                        !strata::core::Verifier::route_cuts_only()) {
                         strata::kernels::cvec_set_enabled(true);
                         sg_steering = true;
                         sg_steer_from = p;
@@ -19727,6 +19738,11 @@ int main(int argc, char** argv) {
                                     r = q;
                                     fr_stop = true;
                                 }
+                        // --state-gate without a vector: a cut only once the rule has fired (cvec=0 / experimental_speed_projection
+                        // false: never).  The factor k is learned above either way.
+                        if (strata::core::Verifier::route_cuts_only() &&
+                            !(sg_gate != nullptr && sg_gate->fired() && sg_off_why.empty() && req_cvec != 0))
+                            r = -1;
                         if (r >= 1) {
                             const float ratio = fr_shift[(size_t) r] > 0.0f ? fr_gap[(size_t) r] / fr_shift[(size_t) r] : 0.0f;
                             strata::core::Verifier::route_fragile_cut(ratio, fr_top1[(size_t) r], fr_explore, fr_control);
@@ -19833,9 +19849,11 @@ int main(int argc, char** argv) {
                     if (sg_gate->fired() && !sg_fired_said) {
                         sg_fired_said = true;
                         std::fprintf(stderr, "strata state gate: fired at sample %lld (mean %.4f over %d, level %g) at decode row %lld; "
-                                             "the vector goes on from the next window%s\n",
+                                             "%s from the next window%s\n",
                                      (long long) sg_gate->fired_sample(), sg_gate->last_mean(), sg_cfg.window, sg_cfg.level,
-                                     (long long) sg_gate->fired_row(), want_cvec ? "" : " (this request has cvec=0: it stays off)");
+                                     (long long) sg_gate->fired_row(),
+                                     strata::core::Verifier::route_cuts_only() ? "the re-check cuts" : "the vector goes on",
+                                     req_cvec != 0 ? "" : " (this request has cvec=0: it stays off)");
                     }
                 }
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
