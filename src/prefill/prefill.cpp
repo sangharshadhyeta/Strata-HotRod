@@ -1376,12 +1376,18 @@ static bool pf_more_env() {   // STRATA_LOOP_MORE (read here once: decode's read
     }();
     return on;
 }
+// STRATA_LOOP_SKIP=detector: the prompt is always read with one pass (the detector reads decode windows only), with no
+// threshold, no shadow units and nothing learned
+static bool pf_always_one() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_LOOP_SKIP"); return v != nullptr && std::strcmp(v, "detector") == 0; }();
+    return on;
+}
 static PfSkip pf_skip_env() {   // STRATA_LOOP_SKIP: off, measure, on; token (a per-row decode rule) reads as measure on the prompt, and the read says so
     static const PfSkip m = [] {
         const char* v = std::getenv("STRATA_LOOP_SKIP");
         // STRATA_LOOP_MORE does not switch the prompt's measurement on: more passes on the prompt are not built (see pf_more_env's note)
         if (v == nullptr || std::strcmp(v, "off") == 0) return PfSkip::kOff;
-        if (std::strcmp(v, "on") == 0) return PfSkip::kOn;
+        if (std::strcmp(v, "on") == 0 || std::strcmp(v, "detector") == 0) return PfSkip::kOn;   // detector: see pf_always_one
         if (std::strcmp(v, "measure") == 0 || std::strcmp(v, "token") == 0) return PfSkip::kMeasure;
         return PfSkip::kOff;   // (an unknown value: verify.cpp's reader has already said so)
     }();
@@ -1452,17 +1458,18 @@ struct PfLearn {
         bound.assign((size_t) N, (double) NAN);
         k_hist.assign((size_t) N + 1, 0);
     }
-    bool armed_skip() const { return skip_on && theta0 == theta0; }
+    bool armed_skip() const { return skip_on && (pf_always_one() || theta0 == theta0); }
     bool armed_more() const {
         if (!more_on) return false;
         for (int p = 1; p < N - 1; ++p) if (bound[(size_t) p] == bound[(size_t) p]) return true;
         return false;
     }
-    bool shadow_next() const { return skip_on && every > 0 && (units % every) == every - 1; }
+    bool shadow_next() const { return !pf_always_one() && skip_on && every > 0 && (units % every) == every - 1; }
     // The cut before pass p (0-based, p >= 1) of a unit whose rows' summary of the previous pass's change is `sm`: stop (the passes p.. do not run)?
     // p == 1 is the skip button (the entry change below the threshold; never on a shadow unit), p >= 2 the more button (the pass before it settled).
     bool stop_at(int p, double sm, bool shadow) const {
         if (!(sm == sm)) return false;
+        if (p == 1 && pf_always_one()) return skip_on;
         if (p == 1) return skip_on && !shadow && theta0 == theta0 && sm < theta0;
         return more_on && p - 1 < N - 1 && bound[(size_t) (p - 1)] == bound[(size_t) (p - 1)] && sm <= bound[(size_t) (p - 1)];
     }
@@ -1470,7 +1477,7 @@ struct PfLearn {
     // s[p] / has[p]: pass p's change summary.  shadow: the unit was a shadow.
     void end_unit(int krun, bool shadow, bool has1, double s1, const std::vector<double>& s, const std::vector<char>& has) {
         namespace ol = strata::core::own_learn;
-        if (!skip_on && !more_on) return;
+        if ((!skip_on && !more_on) || pf_always_one()) return;
         krun = std::max(1, std::min(krun, N));
         ++units;
         k_hist[(size_t) krun] += 1;

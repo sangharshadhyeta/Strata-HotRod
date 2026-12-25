@@ -267,8 +267,11 @@ ROWS = [
      "The most the capture record may take on disk, in GiB, and never more than a sixteenth of the drive's free space. 4 by "
      "default. The server sets this from the config's capture_gib when capture is on.", num()),
     # quality
-    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", False,
-     "Compute an uncertain word again exactly; slower.", env_on_off()),
+    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "words", "0",
+     "Compute an uncertain word again exactly. Off (default): never. Always: in every reply, with the re-check's own tuning of the "
+     "stand-ins; slower. Loop Detection: only in a reply where the give-up detector has fired (the model keeps changing its top expert), "
+     "with the stand-in settings left as they are.",
+     {**words("0", "1", "detector"), "labels": {"1": "Always", "detector": "Loop Detection"}}),
     ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off()),
     ("STRATA_HARM_IDLE", "Idle exact check", "toggle", False,
      "After a request, while no request is waiting, recompute its tokens exactly and count the close calls that would have flipped (opt-in; the answers are not changed).",
@@ -311,8 +314,10 @@ ROWS = [
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
-    ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
+    ("STRATA_LOOP_SKIP", "Extra layer passes", "words", "off",
+     "Loop Detection: a window runs one pass, except where the give-up detector's signal is up; the window it rises in is cut at that "
+     "row and computed again with every pass. It loads the no-file loop by itself when no loop adapter is configured; drafter "
+     "confidence plays no part. The other values skip by confidence. EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
      "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
      "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
      "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
@@ -339,7 +344,7 @@ ROWS = [
      "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
      "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
      "when a loop adapter is loaded.",
-     words("measure", "on", "token")),
+     {**words("measure", "on", "token", "detector"), "labels": {"detector": "Loop Detection"}}),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
      "EXPERIMENTAL, off by default (the same findings as the skip button; with it on, some runs ended an answer early). The MORE button of the "
      "per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "

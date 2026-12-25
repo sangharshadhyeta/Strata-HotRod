@@ -110,6 +110,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/core/state_gate.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/proj_lora.hpp"
 #include "strata/core/progress.hpp"
@@ -1110,6 +1111,12 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// --state-gate: the give-up state rule (strata/core/state_gate.hpp) switches the loaded vector on for the rest of a reply
+    /// once it fires (--serve, one card, a loaded vector).  Off unless given (or STRATA_STATE_GATE=1).  The settings: INT_MIN / NaN =
+    /// not given on the command line, then the environment (STRATA_STATE_GATE_STRIDE / _WINDOW / _LEVEL), else 8, 16, 0.966.
+    bool state_gate = false;
+    int state_gate_stride = std::numeric_limits<int>::min(), state_gate_window = std::numeric_limits<int>::min();
+    double state_gate_level = std::numeric_limits<double>::quiet_NaN();
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given); the cap when loop_auto is set
@@ -1277,6 +1284,12 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --state-gate         --serve: the vector is off at the start of every reply and is switched on for the rest of a reply when\n"
+                 "                       the give-up state rule fires (the router's top-1 changes in > level of the layers, mean over window\n"
+                 "                       samples, one sample per stride committed rows).  Off by default; needs a loaded vector and one card.\n"
+                 "  --state-gate-stride N  a sample every N committed decode rows (default 8; env STRATA_STATE_GATE_STRIDE)\n"
+                 "  --state-gate-window N  the samples averaged (default 16; env STRATA_STATE_GATE_WINDOW)\n"
+                 "  --state-gate-level X   the rule fires above this mean (default 0.966; env STRATA_STATE_GATE_LEVEL)\n"
                  "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json); 'own' = no file (zero-start low-rank entry/mixer and scalars; rank and chunk sized from the free VRAM, overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
                  "  --loop-passes N|auto recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8); auto = the per-window pick (--loop-auto) with the cap measured from the free memory\n"
                  "  --loop-auto          each window picks its own pass count k, from 1 up to the cap: --loop-passes N sets the cap, 'auto' measures it (half of the free VRAM plus RAM against the extra passes' K/V and GDN state, at most 8, for a file adapter at most its trained T_max). Two independent buttons: STRATA_LOOP_SKIP=on (stop after one pass when the window is confident: every draft row at or above the re-check gate's P_HI) and STRATA_LOOP_MORE=on (a pass beyond the second only while the window is not confident after the pass before it; a cut is armed only when shadow windows showed that a confident window's real stop path (coda and head included) emits what the full window emits, held-out checked at STRATA_LOOP_SKIP_RISK); --loop-auto turns both on unless the variable is set. The first windows with a drafter confidence are shadows (they run the stop path for real at each cut, then every pass) while the rule is validated; a window with no drafter confidence (one token, suffix or chain draft) runs every pass\n"
@@ -3301,6 +3314,48 @@ static double la_cpu_expert_us(const strata::core::ExpertDispatch& d) {
     return jobs > 0.0 ? 1000.0 * ms / jobs : 0.0;
 }
 
+// --state-gate's settings: the command line's, else the environment's, else the rule's defaults (state_gate.hpp).  A bad value is
+// refused with a message.  The flag can also come from STRATA_STATE_GATE=1 (it enables; it does not disable).
+static bool resolve_state_gate(Options& o) {
+    // STRATA_FRAGILE_RECHECK=detector (the About page's "On detector"): the rule runs and its action is the re-check's cuts
+    {
+        const char* r = std::getenv("STRATA_FRAGILE_RECHECK");
+        if (r != nullptr && std::strcmp(r, "detector") == 0) o.state_gate = true;
+    }
+    // STRATA_LOOP_SKIP=detector: the rule chooses which windows loop; with no adapter given, the no-file loop
+    if (strata::core::Verifier::loop_detector_mode()) {
+        o.state_gate = true;
+        if (o.loop_adapter.empty()) o.loop_adapter = "own";
+    }
+    if (!o.state_gate) {
+        const char* e = std::getenv("STRATA_STATE_GATE");
+        o.state_gate = e != nullptr && std::atoi(e) != 0;
+    }
+    if (o.state_gate_stride == std::numeric_limits<int>::min()) {
+        const char* e = std::getenv("STRATA_STATE_GATE_STRIDE");
+        o.state_gate_stride = e != nullptr && *e != '\0' ? std::atoi(e) : 8;
+    }
+    if (o.state_gate_window == std::numeric_limits<int>::min()) {
+        const char* e = std::getenv("STRATA_STATE_GATE_WINDOW");
+        o.state_gate_window = e != nullptr && *e != '\0' ? std::atoi(e) : 16;
+    }
+    if (std::isnan(o.state_gate_level)) {
+        const char* e = std::getenv("STRATA_STATE_GATE_LEVEL");
+        o.state_gate_level = e != nullptr && *e != '\0' ? std::atof(e) : 0.966;
+    }
+    strata::core::StateGateConfig c;
+    c.stride = o.state_gate_stride;
+    c.window = o.state_gate_window;
+    c.level = o.state_gate_level;
+    if (!o.state_gate) return true;
+    if (!c.valid()) {
+        std::fprintf(stderr, "strata generate: --state-gate: stride and window must be at least 1 and the level in (0, 1] (got %d, %d, %g)\n",
+                     c.stride, c.window, c.level);
+        return false;
+    }
+    return true;
+}
+
 int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
@@ -3741,6 +3796,10 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--state-gate") o.state_gate = true;
+        else if (a == "--state-gate-stride") o.state_gate_stride = std::atoi(next("--state-gate-stride"));
+        else if (a == "--state-gate-window") o.state_gate_window = std::atoi(next("--state-gate-window"));
+        else if (a == "--state-gate-level") o.state_gate_level = std::atof(next("--state-gate-level"));
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") {
             const std::string v = next("--loop-passes");
@@ -5425,6 +5484,18 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             return 2;
         }
     }
+    if (!resolve_state_gate(o)) return 2;
+    // --state-gate (strata/core/state_gate.hpp): the rule runs in the serve path's serial decode loop.  state_gate_on is set with the
+    // verifier (it needs its graphs' copies); sg_* is one reply's rule: the gate, whether the vector is on for it, from which position.
+    bool state_gate_on = false;
+    strata::core::StateGateConfig sg_cfg;
+    std::unique_ptr<strata::core::StateGate> sg_gate;
+    bool sg_steering = false;          // the vector is on for this reply (since the window at sg_steer_from)
+    int64_t sg_steer_from = -1;        // the position of the first steered window (-1: none this reply)
+    std::string sg_off_why;            // why the rule does not run for the rest of this reply ("" = it runs)
+    bool sg_fired_said = false;
+    int64_t lp_det_windows = 0, lp_det_cuts = 0;   // STRATA_LOOP_SKIP=detector: this reply's looped windows, and those cut to loop
+    int64_t sg_row = 0, sg_skipped = 0;   // committed decode rows of this reply that the gate has read; windows it could not read
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -11572,12 +11643,35 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         }
         if (use_df2) ver.set_taps(df2.tap_layers());   // before init allocates them
 #endif
+        // --state-gate: one card, a loaded vector (its switch is the device flag the graphs read); the copies go in before the graphs are captured
+        // with a control vector loaded the rule switches it on; without one it switches on the re-check's cuts
+        bool sg_want = o.state_gate && n_stages == 1 && !multi_gpu;
+        const char* sg_rc = std::getenv("STRATA_FRAGILE_RECHECK");   // "detector": the cuts even with a vector loaded
+        const bool sg_loop = strata::core::Verifier::loop_detector_mode();
+        if (sg_want && ((!strata::kernels::cvec().loaded() && !sg_loop) || (sg_rc != nullptr && std::strcmp(sg_rc, "detector") == 0)))
+            sg_want = strata::core::Verifier::set_route_cuts_only();
+        if (o.state_gate && !sg_want)
+            std::fprintf(stderr, "strata serve: --state-gate: off (one card only; without a control vector it needs the re-check off "
+                                 "and its row-only successor)\n");
+        ver.set_route_top1(sg_want);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
+        }
+        if (sg_want) {
+            state_gate_on = true;
+            sg_cfg.on = true;
+            sg_cfg.stride = o.state_gate_stride;
+            sg_cfg.window = o.state_gate_window;
+            sg_cfg.level = o.state_gate_level;
+            std::fprintf(stderr, "strata serve: --state-gate: on (stride %d, window %d, level %g): %s\n", sg_cfg.stride, sg_cfg.window,
+                         sg_cfg.level,
+                         strata::core::Verifier::loop_detector_mode() ? "one pass per window, every pass while the signal is up"
+                         : strata::core::Verifier::route_cuts_only() ? "the re-check cuts once the rule fires"
+                         : "the vector is off at the start of every reply and on for the rest of it once the rule fires (cvec=0: never)");
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
 #if defined(STRATA_HAVE_DFLASH2)
@@ -15102,9 +15196,21 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             return true;
         };
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
+        // --state-gate: slot windows decode with the reply's vector OFF.  A reply in progress (sg_gate) stops its rule, said once.
+        auto sg_disable = [&](const char* why) {
+            if (sg_steering) {
+                strata::kernels::cvec_set_enabled(false);
+                sg_steering = false;
+            }
+            if (sg_off_why.empty() && sg_gate != nullptr) {
+                sg_off_why = why;
+                std::fprintf(stderr, "strata state gate: off for the rest of this reply: %s (the vector stays off)\n", why);
+            }
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+            if (state_gate_on) sg_disable("more than one request decodes together (batch slots)");
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -15403,6 +15509,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         std::atomic<bool> bell_waiting{false};
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
+            if (state_gate_on) sg_disable("more than one request decodes together (pipelined batch)");
             ++pipe_tick;
             if (bt_windows == 0 && !pipe_inflight()) {
                 bt_start = Clock::now();
@@ -16822,7 +16929,10 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;   // steered by the rule's switch (state_gate_on: from its fire)
+            // the cache key: with --state-gate every state a request reads or keeps is stock (the prompt and the reply before the rule
+            // fires, and nothing past that position is kept after a fired reply), so one key serves both cvec values
+            const bool key_cvec = state_gate_on ? true : want_cvec;
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
@@ -16897,7 +17007,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             }
             int64_t resume = 0;
             bool from_live = false;
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && key_cvec == cvec_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
@@ -16911,7 +17021,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // of a slot's checkpoint this request moved into `checks` (from the slot it is admitted to), -1: none
             int lent_slot = -1;
             int64_t moved_in = -1;
-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
+            if (slot_ckpt_move_env() && o.prompt_cache > 0 && key_cvec == cvec_cached && live_ok)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
@@ -16944,7 +17054,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
-                    if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
+                    if (sl.cvec != key_cvec || !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
@@ -17057,7 +17167,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 lent_slot = -1;
                 moved_in = -1;
             }
-            auto parked = conversations.best(ids, req_imgs, want_cvec);
+            auto parked = conversations.best(ids, req_imgs, key_cvec);
             if (harm_on) parked.tokens = 0;   // the exact replay takes no parked conversation (and borrows none)
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
@@ -17315,12 +17425,16 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
-            if (want_cvec != cvec_cached) {
+            if (key_cvec != cvec_cached) {
                 live_ok = false;
                 checks.clear();
-                cvec_cached = want_cvec;
+                cvec_cached = key_cvec;
             }
-            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            // the vector's switch for this request: with the rule it is off (a reply starts stock; the rule switches it on)
+            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(state_gate_on ? false : want_cvec);
+            sg_steering = false;
+            sg_steer_from = -1;
+            sg_gate.reset();
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -20106,6 +20220,24 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 strata::core::Verifier::route_rollback_reset();
                 return true;
             };
+            // --state-gate: this reply's rule starts stock (the vector is off; the gate reads the committed rows of the serial loop)
+            if (state_gate_on) {
+                sg_steering = false;
+                sg_steer_from = -1;
+                sg_fired_said = false;
+                sg_row = 0;
+                sg_skipped = 0;
+                sg_off_why.clear();
+                sg_cfg.latch = !strata::core::Verifier::loop_detector_mode();
+                sg_gate = std::make_unique<strata::core::StateGate>(sg_cfg, (int) g.n_layers);
+                ver.set_pass_loop(false);
+                lp_det_windows = 0;
+                lp_det_cuts = 0;
+                if (pl_ran) sg_off_why = "--pipeline-windows decodes this reply";
+                else if (rb_on) sg_off_why = "STRATA_ROLLBACK rewinds this reply";
+                if (!sg_off_why.empty())
+                    std::fprintf(stderr, "strata state gate: off for this reply: %s\n", sg_off_why.c_str());
+            }
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
 #if defined(STRATA_HAVE_DFLASH2)
@@ -20324,6 +20456,26 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                             win_conf = win_conf == win_conf ? std::min(win_conf, (double) g_pv[(size_t) r]) : (double) g_pv[(size_t) r];
                     ver.set_pass_confidence(win_conf);
                 }
+                // --state-gate: the vector's switch, between windows only (the graphs read its device flag; nothing runs in between).
+                // Batch slots decoding now, or a window they would share, stop the rule for this reply (sg_disable says so).
+                if (state_gate_on && sg_gate != nullptr) {
+                    if (batch_on()) sg_disable("more than one request decodes together (batch slots)");
+                    if (!sg_off_why.empty() && sg_steering) {
+                        strata::kernels::cvec_set_enabled(false);
+                        sg_steering = false;
+                    }
+                    if (sg_off_why.empty() && !sg_steering && sg_gate->fired() && want_cvec && strata::kernels::cvec().loaded() &&
+                        !strata::core::Verifier::route_cuts_only() && !strata::core::Verifier::loop_detector_mode()) {
+                        strata::kernels::cvec_set_enabled(true);
+                        sg_steering = true;
+                        sg_steer_from = p;
+                        std::fprintf(stderr, "strata state gate: the control vector is on from position %lld (decode row %lld)\n",
+                                     (long long) p, (long long) sg_row);
+                    }
+                }
+                // the router's top-1 of this window's rows, read after it (only when the gate runs for this reply)
+                std::vector<int32_t> sg_rt;
+                const bool sg_read = state_gate_on && sg_gate != nullptr && sg_off_why.empty();
                 {   // --facts-bias: row i continues the request's text + the window's first i drafts; where that reproduces >= N tokens of a fact, the fact's next token gets W
                     int32_t fb_tok[strata::kernels::kVerifyMaxT];
                     float fb_val[strata::kernels::kVerifyMaxT];
@@ -20347,6 +20499,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     io.printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
+                }
+                if (sg_read && !merged) {
+                    sg_rt.resize((size_t) T * (size_t) g.n_layers);
+                    if (!ver.route_top1_last(T, sg_rt.data())) {
+                        ++sg_skipped;   // a pass-choice window: its copies are not one graph's (not read)
+                        sg_rt.clear();
+                    }
                 }
                 ver.subfit_probe_collect();   // STRATA_SUBFIT_LOG: a probe window's sample, between windows (no-op otherwise)
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
@@ -20414,6 +20573,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                     r = q;
                                     fr_stop = true;
                                 }
+                        // --state-gate without a vector: a cut only once the rule has fired (cvec=0 / experimental_speed_projection
+                        // false: never).  The factor k is learned above either way.
+                        if (strata::core::Verifier::route_cuts_only() &&
+                            !(sg_gate != nullptr && sg_gate->fired() && sg_off_why.empty() && req_cvec != 0))
+                            r = -1;
                         if (r >= 1) {
                             const float ratio = fr_shift[(size_t) r] > 0.0f ? fr_gap[(size_t) r] / fr_shift[(size_t) r] : 0.0f;
                             strata::core::Verifier::route_fragile_cut(ratio, fr_top1[(size_t) r], fr_explore, fr_control);
@@ -20467,6 +20631,25 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     a = std::max(0, strata::core::serve_stop_bound(a + 1, max_new - produced_n, outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1);
+                // STRATA_LOOP_SKIP=detector: a window that ran one pass is cut at the row where the signal goes up, and the rows from
+                // there are computed again with every pass; the windows after it loop while the signal stays up.
+                if (strata::core::Verifier::loop_detector_mode() && sg_gate != nullptr && !merged) {
+                    if (ver.pass_loop()) ++lp_det_windows;
+                    bool hot = sg_gate->hot();
+                    if (!sg_rt.empty() && req_cvec != 0) {
+                        strata::core::StateGate ahead = *sg_gate;   // a copy: the cut row must not be counted twice
+                        for (int i = 0; i <= a; ++i) {
+                            const bool sampled = ahead.offer(sg_row + i, sg_rt.data() + (size_t) i * (size_t) g.n_layers);
+                            if (sampled) hot = ahead.hot();
+                            if (sampled && hot && !ver.pass_loop() && i >= 1) {
+                                a = i - 1;
+                                ++lp_det_cuts;
+                                break;
+                            }
+                        }
+                    }
+                    ver.set_pass_loop(hot && req_cvec != 0 && sg_off_why.empty());
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && !merged) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
 #endif
@@ -20514,6 +20697,19 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                if (!sg_rt.empty()) {   // --state-gate: the committed rows, in order; a sample every stride of them
+                    const size_t Lg = (size_t) g.n_layers;
+                    for (int i = 0; i <= a; ++i) sg_gate->offer(sg_row++, sg_rt.data() + (size_t) i * Lg);
+                    if (sg_gate->fired() && !sg_fired_said) {
+                        sg_fired_said = true;
+                        std::fprintf(stderr, "strata state gate: fired at sample %lld (mean %.4f over %d, level %g) at decode row %lld; "
+                                             "%s from the next window%s\n",
+                                     (long long) sg_gate->fired_sample(), sg_gate->last_mean(), sg_cfg.window, sg_cfg.level,
+                                     (long long) sg_gate->fired_row(),
+                                     strata::core::Verifier::route_cuts_only() ? "the re-check cuts" : "the vector goes on",
+                                     req_cvec != 0 ? "" : " (this request has cvec=0: it stays off)");
+                    }
+                }
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
@@ -20810,6 +21006,36 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 live_ok = true;
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
+            }
+            // --state-gate, the reply's end: the vector goes off (the next request starts stock).  A reply the vector steered from
+            // position P keeps no live session and no checkpoint past P: those states were read with it (the position P and below
+            // were read before the switch, so the checkpoints there stay).  Nothing parks or saves a session without the live one.
+            if (state_gate_on && sg_gate != nullptr) {
+                if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(false);
+                if (sg_steer_from >= 0) {
+                    live_ok = false;
+                    const int64_t from = sg_steer_from;
+                    auto past = [from](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > from; };
+                    if (ckpt_pool.on())
+                        ckpt_pool.erase_if(checks, past);
+                    else
+                        checks.erase(std::remove_if(checks.begin(), checks.end(), past), checks.end());
+                    if (tail_ckpt_len > from) tail_ckpt_len = -1;
+                    std::fprintf(stderr, "strata state gate: the reply was steered from position %lld: the live session and the "
+                                         "checkpoints past it are dropped\n", (long long) from);
+                }
+                if (strata::core::Verifier::loop_detector_mode()) {
+                    std::fprintf(stderr, "strata loop detector: %lld windows looped, %lld cut to loop\n",
+                                 (long long) lp_det_windows, (long long) lp_det_cuts);
+                    ver.set_pass_loop(false);
+                }
+                const auto rep_s = sg_gate->samples();
+                std::fprintf(stderr, "strata state gate: reply: %lld sample%s, peak mean %.4f, fired %s, steered %s, %lld window%s not read%s%s\n",
+                             (long long) rep_s, rep_s == 1 ? "" : "s", sg_gate->peak(), sg_gate->fired() ? "yes" : "no",
+                             sg_steer_from >= 0 ? "yes" : "no", (long long) sg_skipped, sg_skipped == 1 ? "" : "s",
+                             sg_off_why.empty() ? "" : "; off: ", sg_off_why.c_str());
+                sg_gate.reset();
+                sg_steering = false;
             }
             static const bool state_hash = std::getenv("STRATA_STATE_HASH") != nullptr;
             if (state_hash && !cancelled && o.prompt_cache > 0) {   // every finished request, ckpt=0 too (parity gates)

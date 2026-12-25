@@ -166,6 +166,13 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// --state-gate: the router's raw top-1 expert of every layer for each row of the last decode window, read after run():
+    /// out[t * n_layers + l] for t < T (T <= kVerifyMaxT).  Off unless set_route_top1 was called before init (a single
+    /// stage, no pass-choice window): false then, and nothing is read.
+    bool route_top1_last(int T, int32_t* out) const;
+    /// The router's raw picks (before any mask or stand-in move one) are copied to the device in every decode window's
+    /// graph, and route_top1_last reads them.  Before init (the graphs are captured after it).
+    void set_route_top1(bool on) { rt_req_ = on; }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -224,6 +231,12 @@ public:
     /// drafter probability over its draft rows (the dprob the decode loop already holds before it launches the window; the value the re-check by
     /// draft confidence buckets).  NaN (the default, and what run() leaves behind) = no drafter signal: the window runs every pass.  Cleared by run().
     void set_pass_confidence(double c) { seg_conf_in_ = c; }
+    /// STRATA_LOOP_SKIP=detector: a window runs one pass unless the serve loop asks for every pass (set_pass_loop, for the
+    /// next run(); it stays until changed).  The drafter's confidence plays no part.
+    static bool loop_detector_mode();
+    void set_pass_loop(bool on) { seg_det_loop_ = on; }
+    bool pass_loop() const { return seg_det_loop_; }
+    bool seg_det_loop_ = false;
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
@@ -397,6 +410,11 @@ public:
     /// (FRAGILE on): loads the learned b, k, step and counts from `path` when its fingerprint is model_fp, and keeps writing that file
     /// after each finished AUTO test and each k update.  An empty path keeps nothing.
     static bool route_fragile_on();
+    /// --state-gate without a control vector: the re-check's cuts alone.  The stand-in budgets, the tuners, the learners and
+    /// the brake stay as with STRATA_FRAGILE_RECHECK off; a cut's next window decides row 0 exactly.  The serve loop decides
+    /// when a cut is taken.  Before init.  False (and nothing changes) when the re-check is on or the row-only successor is off.
+    static bool set_route_cuts_only();
+    static bool route_cuts_only();
     static void route_tune_open(const std::string& path, uint64_t model_fp);
     /// STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned corrections.  la_learn_open(path, msg) loads the saved state of this model
     /// (false with msg when there is none); la_learn_request_end(path, report) saves it to path (when not empty) and returns the stats
@@ -1264,6 +1282,12 @@ private:
     float* shd_y_ = nullptr;
     int shd_cap_ = 0;
     bool shd_on_ = false;
+    // --state-gate (set_route_top1): the router's raw top-1 per layer and row of the window, copied in the graph (device
+    // [n_layers][kVerifyMaxT]); rt_last_ok_: the last run() was a plain window whose copies are all of its layers
+    bool rt_req_ = false;
+    bool rt_on_ = false;
+    int32_t* rt_top1_ = nullptr;
+    bool rt_last_ok_ = false;
     uint32_t shd_salt_ = 0;
     bool sp_on_ = false;               ///< the logger's buffers exist
     bool x_on_ = false;                ///< the layer-input capture exists (STRATA_SUBFIT_LOG or STRATA_SUBFIT_LEARN: lrn_x_ and its launch)

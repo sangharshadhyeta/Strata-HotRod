@@ -1,4 +1,4 @@
-// include/strata/kernels/loop_adapter.hpp - Looped Qwen3.8-Flash-Next (qwen4_exp) recurrent core adapter.
+// include/strata/kernels/loop_adapter.hpp - Looped qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B) recurrent core adapter.
 //
 // Opt-in (--loop-adapter <ckpt.safetensors> [--loop-passes N]): when unloaded, zero overhead and byte-identical
 // to stock Strata. When loaded, executes T passes over core layers [core_start, core_end) with:
@@ -33,7 +33,9 @@ enum class LoopTarget : int {
     kShGate = 10,
     kShUp = 11,
     kShDown = 12,
-    kCount = 13,
+    kAttn = 13,   ///< dual-coda loop (Qwen4-35B-A3B): hidden -> rank -> hidden delta on the token-mixer block's output (input: the HC-mixed block input)
+    kMlp = 14,    ///< same, on the MoE block's output (input: the HC-mixed MoE input)
+    kCount = 15,
 };
 
 struct LoopLoraPair {
@@ -125,10 +127,11 @@ inline void loop_default_core_range(int64_t n_layers, int& core_start, int& core
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
-/// `safetensors_path == "own"` loads no file: the core range (loop_default_core_range) runs with no LoRAs; each extra pass has scalars and a low-rank entry
-/// and mixer that start at identity (up-projections and scalars zero; see loop_own_set).  The own rank and scratch chunk are sized from
-/// the free VRAM of the current device, measured here (1% of it; see loop_adapter.cu), with STRATA_LOOP_OWN_RANK and
-/// STRATA_LOOP_OWN_CHUNK as overrides.  Own mode is CUDA-only and needs a 32-thread warp device; otherwise it is refused with `err`.
+/// `safetensors_path == "own"` loads no file and has the shape of the trained dual-coda loop: the mixer of every core step, attn and mlp
+/// LoRAs on the core passes, and the coda LoRAs (Qwen4-35B-A3B: core [12, 28), coda [28, 40)).  Every parameter starts at identity (the
+/// entry gate is 1 on Qwen4); the learner moves only the scalars (loop_own_set).  The parameters and the chunk scratch must fit in a share of
+/// the free VRAM of the current device, measured here (loop_adapter.cu), or the load is refused with the sizes.  STRATA_LOOP_OWN_RANK (the
+/// trained rank, 128, by default) and STRATA_LOOP_OWN_CHUNK are overrides.  Own mode is CUDA-only and needs a 32-thread warp device.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, int64_t k, std::string& summary, std::string& err);
 
@@ -139,10 +142,13 @@ bool loop_adapter_replicate(std::string& err);
 /// True when the loaded loop adapter is the own mode (`--loop-adapter own`, no file).
 bool loop_own();
 
-/// Set one own float on the current CUDA device: `pass_idx` 0..T-2; `slot` in [0, own_stride): 0 = entry gate, 1..4 = delta_kappa and
-/// mixer scale at the first core step (1, 2) and at the last (3, 4), then the low-rank blocks D_e, U_e, D_m, U_m (see loop_adapter.cu).
-/// Returns false if not own mode or out of range.
+/// Set one own scalar on the current CUDA device: `pass_idx` 0..T-2; `slot` 0 = the entry gate, 1 + s = the mixer's gate offset at core
+/// step s (added to the raw gate before the sigmoid).  Those are the only scalars the learner moves.  Returns false if not own mode or out of range.
 bool loop_own_set(int pass_idx, int slot, float v);
+/// Bytes of one extra pass's own block in floats (the scalars, the entry's pair, the core LoRAs); the shared block follows the passes.
+int64_t loop_own_pass_stride();
+/// The largest slope of the sigmoid (its value at 0): a gate offset moves the gate by at most this times the offset, for the learner's step.
+inline constexpr double loop_own_gate_slope = 0.25;
 
 /// C2 (STRATA_LOOP_OWN_ENTRY): sets the entry's up-projection column r of extra pass pass_idx to s times its fixed unit direction (the DCT-II
 /// mode r + 1 over n_embd, loop_adapter.cu), on every ready device, and marks the own parameters dirty.  Between windows only, like loop_own_set.
@@ -300,7 +306,7 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 #define STRATA_LOOP_DEV inline
 #endif
 
-/// One core layer's record for the window's rows: `orig` [rows][10] the router's picks of pass 1, `sub` [rows] bit r set when rank r
+/// One core layer's record for the window's rows: `orig` [rows][k] the router's picks of pass 1, `sub` [rows] bit r set when rank r
 /// of that record was served by a substitute.  `on` is set for loop types 3 and 4 (the repair rule applies to this launch).
 struct LoopPick {
     const int32_t* orig = nullptr;
@@ -312,7 +318,7 @@ struct LoopPick {
     bool new_sub = false; ///< type 7, a later pass: a pick that pass 1 did not make (neither real nor stand-in) takes a stand-in on every rank: no exact work in pass 2
     int hi = -1;          ///< STRATA_LOOP_P2_STANDIN_RANKS, a later pass: the last rank a stand-in may serve; -1 = the configured one
     bool reuse = false;  ///< type 4: a pass-1 real pick that is picked again is reused (its output is restored), so it stays real here
-    bool pin = false;    ///< type 8, a later pass: the row's ten picks are pass 1's (`orig`), not the router's own; see loop_pin_row
+    bool pin = false;    ///< type 8, a later pass: the row's k picks are pass 1's (`orig`), not the router's own; see loop_pin_row
 };
 
 /// Type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's k picks are pass 1's, in pass 1's rank order.  `pin` is the record's [k] of
@@ -364,14 +370,14 @@ bool loop_p2_ranks(int& lo, int& hi);
 /// --loop-adapter only: prints the loop type in force once, and refuses at start what is not built (type 4, a bad value).  Returns false
 /// with the reason in `err`.  True when the adapter is not loaded.
 bool loop_type_check(std::string& err);
-/// Loop type 8 for a prompt chunk: pins the ten picks of each of the `T` rows to `orig` ([T][10], the pass-1 record of those rows) and
+/// Loop type 8 for a prompt chunk: pins the k picks of each of the `T` rows to `orig` ([T][k], the pass-1 record of those rows) and
 /// recomputes the weights from `logits` ([T][ne]) with the decode kernel's rule (loop_pin_row).  Run before any stand-in decision of the
 /// later pass, so the prompt serves the same picks as decode.
 void loop_pin_picks(const float* logits, int64_t ne, int32_t* ids, float* weights, const int32_t* orig, int64_t T, int k, void* stream);
 
-/// The pass-1 record kernels, one core layer's slice: `orig` [rows][10] (row index = the window's row), `sub` [rows], `cnt` [3]
+/// The pass-1 record kernels, one core layer's slice: `orig` [rows][k] (row index = the window's row), `sub` [rows], `cnt` [3]
 /// (unsigned 64-bit device counters: [0] pass-1 picks served by a substitute, [1] later-pass picks that are such an expert, [2] later-pass
-/// picks).  `ids` is the first row of the group ([n_tok][10]); rows are row_base .. row_base + n_tok - 1.
+/// picks).  `ids` is the first row of the group ([n_tok][k]); rows are row_base .. row_base + n_tok - 1.
 /// loop_pick_save copies the router's picks into `orig`; loop_pick_mark sets `sub` from the served picks and adds [0];
 /// loop_pick_count (a later pass, before its stand-ins) adds [1] and [2].
 void loop_pick_save(const int32_t* ids, int32_t* orig, int n_tok, int row_base, void* stream);
@@ -381,20 +387,20 @@ void loop_pick_count(const int32_t* ids, const int32_t* orig, const uint16_t* su
                      void* stream);
 
 // ---- loop type 4 (repair/keep): the pass-1 outputs of the real experts are kept (fp16) and a later pass reuses them ----
-// Row indexing as above (row = the window's row).  `ncols` = n_embd (N).  Rank r of row t is entry t*10 + r of `ids`/`reuse`.
-/// reuse [rows][10] (int32): for a later pass, the pass-1 rank q whose real pick equals this entry's pick, or -1.  Also adds [3] (count of
+// Row indexing as above (row = the window's row).  `ncols` = n_embd (N).  Rank r of row t is entry t*k + r of `ids`/`reuse`.
+/// reuse [rows][k] (int32): for a later pass, the pass-1 rank q whose real pick equals this entry's pick, or -1.  Also adds [3] (count of
 /// reused entries) to cnt.  `ids` is the pass's router picks (before any stand-in).
 void loop_reuse_mark(const int32_t* ids, const int32_t* orig, const uint16_t* sub, int n_tok, int row_base, int32_t* reuse,
                      unsigned long long* cnt, void* stream);
-/// enc [n_tok][10] = the entry's id, or -(id) - 2 when reuse[row][r] >= 0 (what the host dispatch reads as "reused, no work").
+/// enc [n_tok][k] = the entry's id, or -(id) - 2 when reuse[row][r] >= 0 (what the host dispatch reads as "reused, no work").
 void loop_reuse_encode(const int32_t* ids, const int32_t* reuse, int32_t* enc, int n_tok, int row_base, void* stream);
 /// Later-pass plan counters (STRATA_DECODE_STAGE_TIMERS; cnt [4] steps, [5] device-planned steps, [6] reused entries not resident).
-/// `ids` = the raw router ids of the group (n_tok rows of 10), `reuse` = the layer's reuse map base (nullable: no reuse), `res` = the layer's
+/// `ids` = the raw router ids of the group (n_tok rows of k), `reuse` = the layer's reuse map base (nullable: no reuse), `res` = the layer's
 /// device residency table, `skip` = the group's skip word (nullable: not device-planned).
 void loop_plan_count(const int32_t* ids, const int32_t* reuse, const int32_t* res, int n_expert, int n_tok, int row_base,
                      const uint32_t* skip, uint32_t ring, unsigned long long* cnt, void* stream);
-/// Pass 1: rec [rows][10][N] (fp16) <- parts (fp32) for the entries that were served real (sub bit clear).  The entry's parts row is
-/// slot[entry] (slot nullable: the entry's own index, [n_tok][10][N] parts as decode has them; prompt: the combine's slot map).
+/// Pass 1: rec [rows][k][N] (fp16) <- parts (fp32) for the entries that were served real (sub bit clear).  The entry's parts row is
+/// slot[entry] (slot nullable: the entry's own index, [n_tok][k][N] parts as decode has them; prompt: the combine's slot map).
 void loop_reuse_save(const float* parts, const int32_t* slot, const float* row_sd, const uint16_t* sub, uint16_t* rec, int n_tok,
                      int row_base, int ncols, void* stream);
 /// A later pass: parts row slot[entry] (or the entry) <- rec[row][reuse[row][r]] (fp16 -> fp32) for the reused entries.  `row_sd`
@@ -403,7 +409,7 @@ void loop_reuse_restore(float* parts, const int32_t* slot, const int32_t* reuse,
                         float* row_sd, void* stream);
 
 // ---- STRATA_LOOP_SUBERR (measurement only, opt-in): how good the stand-in would have been for a reused real pick ----
-// n_el = n_tok * 10 entries (entry t * 10 + r).  loop_suberr_pick: shadow[e] = the best resident expert by logit that is not one of the
+// n_el = n_tok * k entries (entry t * k + r).  loop_suberr_pick: shadow[e] = the best resident expert by logit that is not one of the
 // row's picks (ids = the row's final picks), or -1 where reuse[e] < 0; a candidate needs a slot in [0, n_slots) (the slot's offset is
 // slot_off[slot] or slot * blob).  loop_suberr_plan: a one-group-per-entry plan of those experts (pl in the layout of resident_plan;
 // capx = the plan's entry capacity; slot_off as in the host plan, null: slot * blob).  loop_suberr: acc[0] += sum (w (shadow - real))^2, acc[1] +=
@@ -432,18 +438,21 @@ void loop_skip_measure(const float* x, const float* y, int64_t n_el, int n_rows,
 // launch; +1 = stop).  sigout[0] = sig (mapped, for the log and the learner).
 void loop_seg_decide(const double* acc, const float* thr, int strict, int32_t* word, const int32_t* tag, double* sigout, void* stream);
 
-// ---- own-mode learner measurements (loop_adapter.cu): 9 doubles per extra pass q, each a (d, e, count) triple of loop_skip_measure ----
-// entry (anchor vs m_prev) at 9q; the mixer's boundary step b (0 first core step, 1 last) at 9q + 3 + 3b.  Allocated only by the learner; zeroed
-// before each decode window; null (nothing launched) otherwise.
+// ---- own-mode learner measurements (loop_adapter.cu): a (d, e, count) triple per measured quantity, per extra pass (loop_own_acc_block) ----
+// entry (anchor vs m_prev) first; then the mixer at each core step s: d = sum delta^2, e = sum x^2 of the step's delta and input.  Allocated only by
+// the learner; zeroed before each decode window; null (nothing launched) otherwise.
 bool loop_own_acc_alloc(int n_doubles, std::string& err);
 void loop_own_acc_reset(void* stream);
 bool loop_own_acc_read(double* host, int n_doubles);
 float loop_own_step_bound();   // the step bound in force (own_step_max)
-inline int loop_own_acc_entry(int q) { return 9 * q; }
-inline int loop_own_acc_mix(int /*passes*/, int q, int b) { return 9 * q + 3 + 3 * b; }
+// Per extra pass q: the entry triple, then one triple per core step s (the mixer's delta against its input).  A block is 3 * (1 + core_len).
+inline int loop_own_acc_block(int core_len) { return 3 * (1 + core_len); }
+inline int loop_own_acc_entry(int core_len, int q) { return loop_own_acc_block(core_len) * q; }
+inline int loop_own_acc_mix(int core_len, int q, int s) { return loop_own_acc_block(core_len) * q + 3 + 3 * s; }
+inline int loop_own_acc_total(int passes, int core_len, int rank) { return loop_own_acc_block(core_len) * passes + passes * rank; }
 // C2 (STRATA_LOOP_OWN_ENTRY): after the 9 doubles per pass, one sum of squares per pass q and rank direction r: the entry's H[t, s, r] over the
 // window's rows and streams.  Filled only after loop_own_entry_energy_on(rank); the learner's step for direction r is eps * sqrt(e / h2[r]).
-inline int loop_own_acc_rank(int passes, int rank, int q, int r) { return 9 * passes + q * rank + r; }
+inline int loop_own_acc_rank(int passes, int core_len, int rank, int q, int r) { return loop_own_acc_block(core_len) * passes + q * rank + r; }
 /// C2: the entry's per-direction energy is measured from the next window on (rank > 0), and its accumulators are in the learner's buffer.
 void loop_own_entry_energy_on(int rank);
 
