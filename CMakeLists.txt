@@ -367,6 +367,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(serve_stop_bound_test PRIVATE include)
   add_test(NAME serve_stop_bound_test COMMAND serve_stop_bound_test)
 
+  # the give-up state rule (--state-gate): its arithmetic against a brute-force reference (header-only, no GPU)
+  add_executable(state_gate_test tests/core/state_gate_test.cpp)
+  target_include_directories(state_gate_test PRIVATE include)
+  add_test(NAME state_gate_test COMMAND state_gate_test)
+
   # PR #4844: the adaptive tier's copy-in range across serial, pipelined and drained rounds (header-only, no GPU)
   add_executable(adaptive_range_test tests/program/adaptive_range_test.cpp)
   target_include_directories(adaptive_range_test PRIVATE include)

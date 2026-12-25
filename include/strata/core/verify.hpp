@@ -166,6 +166,13 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// --state-gate: the router's raw top-1 expert of every layer for each row of the last decode window, read after run():
+    /// out[t * n_layers + l] for t < T (T <= kVerifyMaxT).  Off unless set_route_top1 was called before init (a single
+    /// stage, no pass-choice window): false then, and nothing is read.
+    bool route_top1_last(int T, int32_t* out) const;
+    /// The router's raw picks (before any mask or stand-in move one) are copied to the device in every decode window's
+    /// graph, and route_top1_last reads them.  Before init (the graphs are captured after it).
+    void set_route_top1(bool on) { rt_req_ = on; }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -1214,6 +1221,12 @@ private:
     float* shd_y_ = nullptr;
     int shd_cap_ = 0;
     bool shd_on_ = false;
+    // --state-gate (set_route_top1): the router's raw top-1 per layer and row of the window, copied in the graph (device
+    // [n_layers][kVerifyMaxT]); rt_last_ok_: the last run() was a plain window whose copies are all of its layers
+    bool rt_req_ = false;
+    bool rt_on_ = false;
+    int32_t* rt_top1_ = nullptr;
+    bool rt_last_ok_ = false;
     uint32_t shd_salt_ = 0;
     bool sp_on_ = false;               ///< the logger's buffers exist
     bool x_on_ = false;                ///< the layer-input capture exists (STRATA_SUBFIT_LOG or STRATA_SUBFIT_LEARN: lrn_x_ and its launch)

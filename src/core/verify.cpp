@@ -3907,6 +3907,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         dtr_ = draft_trace_on() && lb_ == 0 && le_ >= g.n_layers ? b.take<float>((uint64_t) draft_trace().layers.size() * T * HC * N)
                                                                  : nullptr;
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        // --state-gate: the raw top-1 of each layer and row (device [n_layers][kVerifyMaxT]); one stage only, where every layer is this verifier's
+        rt_on_ = rt_req_ && max_t <= strata::kernels::kVerifyMaxT && g.n_layers > 0 && lb_ == 0 && le_ >= g.n_layers;
+        rt_top1_ = rt_on_ ? b.take<int32_t>((uint64_t) g.n_layers * strata::kernels::kVerifyMaxT) : nullptr;
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -5801,6 +5804,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::kernels::loop_row_margin(w_ + tb * K, (int) K, (int) n,
                                              lp_row_ + strata::kernels::loop_own_row_index(3, loop_adapter().extra_passes(), (int) lp_rows_, 0, (int) tb),
                                              cs);
+        // --state-gate: the router's raw top-1 (rank 0, descending order) of each row of this group, before any mask or stand-in moves a pick.
+        // Pass 0 of a decode window only (n <= kVerifyMaxT); a device copy, so the window graph stays one graph.
+        if (rt_on_ && pass == 0 && n <= strata::kernels::kVerifyMaxT &&
+            cudaMemcpy2DAsync(rt_top1_ + l * strata::kernels::kVerifyMaxT + tb, sizeof(int32_t), ids_ + tb * K, K * sizeof(int32_t), sizeof(int32_t),
+                              (size_t) n, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify: the state gate's router copy failed";
+            return false;
+        }
         // --loop-adapter: the router's own picks of this group, before any mask or stand-in move of this pass.  Pass 1 saves them (the record);
         // a later pass counts the picks that a pass-1 substitute served.  Both are device launches only (no host round trip).
         if (lp_first) strata::kernels::loop_pick_save(ids_ + tb * K, lp_or, n, tb, cs);
@@ -7723,6 +7734,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    rt_last_ok_ = false;   // --state-gate: set again once this window has synced (see below)
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = cyclic() ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -8148,6 +8160,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (seg_own && se == cudaErrorNotReady)
         return seg_fail(T, "the window's last work (the GPU never finished it: a wait nobody raised)", tokens, pos0, pool, user, out, err);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    rt_last_ok_ = !seg_own;   // --state-gate: a pass-choice window's copies come from several graphs: not read
     if (stage_timing_on()) stage_harvest(T * 2 + (ar_off_ ? 1 : 0));   // after the window's own sync: no new one
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -10820,6 +10833,21 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     for (int t = 0; t < T && nf_row_ < 0; ++t)
         if ((nf_mask_ >> t) & 1u) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
+}
+
+bool Verifier::route_top1_last(int T, int32_t* out) const {
+    if (!rt_on_ || !rt_last_ok_ || T < 1 || T > strata::kernels::kVerifyMaxT || g_ == nullptr || out == nullptr) return false;
+    const int64_t L = g_->n_layers;
+    constexpr int64_t kRows = strata::kernels::kVerifyMaxT;
+    std::vector<int32_t> dev((size_t) (L * kRows));   // device [layer][row] as the graphs wrote it
+    const OnDevice on(device_);
+    if (cudaMemcpy(dev.data(), rt_top1_, dev.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (int t = 0; t < T; ++t)
+        for (int64_t l = 0; l < L; ++l) out[(int64_t) t * L + l] = dev[(size_t) (l * kRows + t)];
+    return true;
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
