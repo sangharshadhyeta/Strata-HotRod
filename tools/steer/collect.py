@@ -167,7 +167,7 @@ def done_ids(path):
 def run(args):
     key = load_key(args.key_file)
     cases, model = load_cases(args.cases)
-    plan = build_plan(cases, model, load_cases(args.normal_cases)[0] if args.normal_cases else None)
+    plan = build_plan(cases, model, load_cases(args.normal_cases)[0] if getattr(args, "normal_cases", None) else None)
     if os.path.exists(args.out) and not args.resume:
         raise SystemExit("%s exists; use --resume to append to it, or another --out" % args.out)
     done = done_ids(args.out) if args.resume else set()
