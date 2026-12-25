@@ -4865,6 +4865,15 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(force, parse_special=True)
+        # "strata_assistant_prefix" (a string): text the assistant has already written, appended to the prompt after the template's
+        # generation prompt, so the model continues it as its own words (with thinking on, the prompt ends inside the thinking block).
+        # Plain text: no control token in it is parsed.  (Ported from the duo server; used to replay a reply from before a loop.)
+        prefix = req.get("strata_assistant_prefix") if isinstance(req, dict) else None
+        if prefix is not None:
+            if not isinstance(prefix, str) or len(prefix) > 400_000:
+                raise ValueError("strata_assistant_prefix must be a string of at most 400000 characters")
+            if prefix:
+                ids = ids + self.tok.encode(prefix, parse_special=False)
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
