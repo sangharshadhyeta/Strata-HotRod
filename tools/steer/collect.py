@@ -86,7 +86,7 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def build_plan(cases, model):
+def build_plan(cases, model, normal_cases=None):
     loops = []
     for c in cases:
         body = copy.deepcopy(c["request"])
@@ -102,6 +102,15 @@ def build_plan(cases, model):
                 "max_completion_tokens": MAX_TOKENS, "reasoning_effort": REASONING_EFFORT, "store": False}
         normals.append({"id": "normal-%02d" % k, "label": "normal", "kind": kind, "case_seq": None,
                         "prefix_chars": 0, "body": body})
+    if normal_cases:        # matched normals: turns of the same long agent sessions that did not loop, instead of the short prompts
+        normals = []
+        for c in normal_cases:
+            body = copy.deepcopy(c["request"])
+            body.pop("stream_options", None)
+            body["stream"] = False
+            body["max_completion_tokens"] = MAX_TOKENS
+            normals.append({"id": "normal-%d" % c["seq"], "label": "normal", "kind": "session", "case_seq": c["seq"],
+                            "prefix_chars": 0, "body": body})
     plan = []
     for i in range(max(len(loops), len(normals))):
         if i < len(normals):
@@ -158,7 +167,7 @@ def done_ids(path):
 def run(args):
     key = load_key(args.key_file)
     cases, model = load_cases(args.cases)
-    plan = build_plan(cases, model)
+    plan = build_plan(cases, model, load_cases(args.normal_cases)[0] if args.normal_cases else None)
     if os.path.exists(args.out) and not args.resume:
         raise SystemExit("%s exists; use --resume to append to it, or another --out" % args.out)
     done = done_ids(args.out) if args.resume else set()
@@ -294,6 +303,7 @@ def main(argv=None):
     p.add_argument("--key-file", help="JSON file with the field api_key")
     p.add_argument("--out", help="JSONL to write (one line per item)")
     p.add_argument("--cases", default=DEFAULT_CASES, help="cases.json (default: the duo_design set)")
+    p.add_argument("--normal-cases", help="JSON like --cases: normal turns of the same sessions, used instead of the short prompts")
     p.add_argument("--timeout", type=float, default=900.0, help="seconds per request (default 900)")
     p.add_argument("--resume", action="store_true", help="skip items already done in --out and append")
     p.add_argument("--selftest", action="store_true", help="run the self-test against a fake local server")
