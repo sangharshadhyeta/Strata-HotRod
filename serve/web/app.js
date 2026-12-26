@@ -1681,7 +1681,7 @@ $("cfg-save").addEventListener("click", async () => {
 // form above. A match right after href=" or > is already inside a link or an
 // attribute, so it is left alone; trailing sentence punctuation stays outside.
 function autolink(s) {
-  return s.replace(/(^|[^"'>=\w])(https?:\/\/[^\s<>"']+)/g, (_, pre, url) => {
+  return s.replace(/(^|[^"'>=\w])(https?:\/\/[^\s<>"'\u0000]+)/g, (_, pre, url) => {
     let end = url.length;
     while (end > 1 && /[.,;:!?]$/.test(url.slice(0, end))) end--;
     while (end > 1 && url[end - 1] === ")" &&
@@ -1800,7 +1800,7 @@ function markdown(text) {
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
-                  chatList: false, chatEdit: false, chatAutoName: true, whileBusy: "wait"};
+                  chatList: false, chatEdit: false, chatAutoName: false, whileBusy: "wait"};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
   const t = +s.temperature;

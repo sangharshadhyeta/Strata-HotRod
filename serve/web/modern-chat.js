@@ -95,7 +95,7 @@ function rail() {
   function updateTitle() {
     const current = document.querySelector(".st-tab[aria-selected=true]");
     // with the saved-chats list off there is no chat record: the single chat's name lives in the store
-    const label = current === $("tab-btn-chat") ? H.chatTitle(chat || {messages, title: store.get("chatName", "")}, untitled(), settings.chatAutoName !== false) : current.textContent.trim();
+    const label = current === $("tab-btn-chat") ? H.chatTitle(chat || {messages, title: store.get("chatName", "")}, untitled()) : current.textContent.trim();
     if (title.textContent !== label) title.textContent = title.title = label;
   }
   const changes = new MutationObserver(updateTitle);

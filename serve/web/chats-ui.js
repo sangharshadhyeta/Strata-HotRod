@@ -146,7 +146,7 @@ function groupName(key) {
           month: tr("group.month", "Previous 30 days"), older: tr("group.older", "Older")}[key];
 }
 function chatItem(c) {
-  const t = H.chatTitle(c, untitled(), autoName());
+  const t = H.chatTitle(c, untitled());
   const row = node("div", `chat-item${c.id === chatId ? " on" : ""}`);
   row.dataset.id = c.id;
   row.innerHTML = `<button class="chat-item__title" dir="auto" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
@@ -159,7 +159,7 @@ function chatItem(c) {
 function renderSidebar() {
   if (!listOn) return;
   // the search reads every chat's message text, so the whole store is in memory after the first load
-  const list = H.filterChats(chats, sidebarQuery, untitled(), autoName());
+  const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
   box.innerHTML = "";
   if (!list.length) {
@@ -215,7 +215,7 @@ function deleteChat(c) {
     if (!chats.includes(next)) chats.push(next);
     showChat(next);
   } else renderSidebar();
-  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled(), autoName()), 6000, {label: tr("undo", "Undo"), run: () => {
+  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
     if (chats.includes(c)) return;                  // already put back
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
     if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
@@ -225,7 +225,7 @@ function deleteChat(c) {
 function renameChat(row, c) {
   const title = row.querySelector(".chat-item__title");
   const input = node("input", "st-input chat-item__input");
-  input.value = H.chatTitle(c, untitled(), autoName());
+  input.value = H.chatTitle(c, untitled());
   input.setAttribute("aria-label", tr("sidebar.nameFor", "Name for this chat"));
   title.replaceWith(input);
   input.focus(); input.select();
@@ -483,7 +483,7 @@ function branchHere(i) {
   if (!plan) return false;
   closePanel();
   const prev = chatId;
-  const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled(), autoName())}));
+  const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())}));
   chats.push(c);
   showChat(c);
   if (plan.draft) fillBox(plan.draft);

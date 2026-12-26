@@ -16,11 +16,10 @@
   function newChat(now = Date.now(), rnd = Math.random()) {
     return {id: newChatId(now, rnd), title: "", time: now, messages: []};
   }
-  // the name in the list: what the user called it, else (with auto-naming on) the first line of their
-  // first question, else the caller's word for "new". Auto-naming off: only a manual name shows.
-  function chatTitle(c, untitled = "New chat", auto = true) {
+  // the name in the list: what the user called it (or the model, with auto-naming on), else the first line of their
+  // first question, else the caller's word for "new"
+  function chatTitle(c, untitled = "New chat") {
     if (c.title) return c.title;
-    if (auto === false) return untitled;
     const first = (c.messages.find((m) => m.role === "user") || {}).text || "";
     return first.split("\n")[0].trim().slice(0, TITLE_MAX) || untitled;
   }
@@ -46,9 +45,9 @@
     return "older";
   }
   // the list for a search box: titles and message text, newest first
-  function filterChats(chats, query, untitled, auto = true) {
+  function filterChats(chats, query, untitled) {
     const q = String(query || "").trim().toLowerCase();
-    return chats.filter((c) => !q || chatTitle(c, untitled, auto).toLowerCase().includes(q) ||
+    return chats.filter((c) => !q || chatTitle(c, untitled).toLowerCase().includes(q) ||
                                c.messages.some((m) => (m.text || "").toLowerCase().includes(q)))
                 .sort((a, b) => b.time - a.time);
   }
