@@ -33,7 +33,13 @@ def main():
     ap.add_argument("--row", default=None)
     ap.add_argument("--top-n", type=int, default=6)
     ap.add_argument("--resident", type=int, default=8)
+    ap.add_argument("--donor-profile", default=DONOR_PROFILE,
+                    help="the resident experts' profile (baby step 22: the dense replay's pick counts, in the pack's "
+                         "raw uint32[n_layers][n_expert] format; read_donor_profile ranks it per layer)")
     args = ap.parse_args()
+    profile = args.donor_profile
+    if not os.path.exists(profile):
+        raise SystemExit("ds_row_specs: no such profile: %s" % profile)
     row = args.row or args.align_dir
     maps_dir = os.path.join(args.align_dir, "maps")
     m = lambda name: os.path.join(maps_dir, "a00_b00_%s.npy" % name)
@@ -58,7 +64,7 @@ def main():
                  "host_layer %d" % p0["a_layer"], "donor_layer %d" % p0["b_layer"]]
         if router:
             lines += ["donor_top_n %d" % args.top_n, "donor_resident %d" % args.resident,
-                      "donor_profile %s" % DONOR_PROFILE, "donor_renorm 1"]
+                      "donor_profile %s" % profile, "donor_renorm 1"]
         else:
             lines += ["donor_expert %d" % EXPERT]
         lines += ["weight %s" % weight, "donor_pack %s" % DONOR_PACK, "donor_shard_dir %s" % DONOR_GGUF]

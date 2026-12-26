@@ -220,7 +220,8 @@ void take_donor(const kernels::DonorSlot& s, void* user) {
         return std::string(e != nullptr && e[0] != '\0' && json_safe(e) ? e : "donor");
     }();
     std::vector<uint8_t> rec;
-    pack_d2_record(rec, c->req, c->t, s.ord, s.layer, g_in_reply ? reply_id() : 0, donor, s.ids, s.logits, (uint32_t) n);
+    pack_d2_record(rec, c->req, c->t, s.ord, s.layer, kernels::capture_router_donor_host_layer(),
+                   g_in_reply ? reply_id() : 0, donor, s.ids, s.logits, (uint32_t) n);
     writer_push(std::move(rec));
 }
 

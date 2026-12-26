@@ -263,7 +263,10 @@ def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) ->
         if len(raw) != 4 * n_layers * NE:
             raise ValueError("%s is neither an STRP list nor %d bytes of uint32 counts" % (path, 4 * n_layers * NE))
         counts = np.frombuffer(raw, dtype="<u4").reshape(n_layers, NE)
-        order = np.argsort(-counts[layer], kind="stable")
+        # count descending, ties by expert id - as src/qdh/row.cpp's stable_sort gives it.  The counts are uint32:
+        # -counts wraps (a 0 count becomes 0, the smallest), so the negation is done in int64 (a profile with 0-count
+        # experts - the dense replay's, baby step 22 - otherwise sorts the zero-count experts first).
+        order = np.lexsort((np.arange(NE, dtype=np.int64), -counts[layer].astype(np.int64)))
         out = [int(e) for e in order[:M]]
         if len(out) != M:
             raise ValueError("%s lists %d experts for layer %d; donor_resident asks for %d" % (path, NE, layer, M))

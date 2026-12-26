@@ -504,6 +504,12 @@ bool capture_router_donor_alloc(int n_expert, int every, int tail, std::string& 
 
 bool capture_router_donor_active() { return g_dcap != nullptr; }
 
+// The host layer of the row that owns the donor ring (baby step 22): the D2 records carry it as "host_layer" meta, so
+// the offline translators (tools/qdh/d2_map.py) take it from the record instead of the spec.
+static int g_dcap_host_layer = -1;
+void capture_router_donor_set_host_layer(int layer) { g_dcap_host_layer = layer; }
+int capture_router_donor_host_layer() { return g_dcap_host_layer; }
+
 void capture_router_donor_sample(int layer, const float* logits, int n_rows, int row_base, int n_expert, void* stream) {
     if (g_dcap == nullptr || n_rows < 1 || logits == nullptr || n_expert != g_dcap->n_expert) return;
     DonorSampleArgs a{};

@@ -80,6 +80,10 @@ uint64_t capture_router_device_drops();
 /// (STRATA_CAPTURE_TAIL, clamped at the donor's expert count), so the two streams' samples land on the same rows.
 bool capture_router_donor_alloc(int n_expert, int every, int tail, std::string& msg);
 bool capture_router_donor_active();
+/// The host layer of the row that owns the donor ring (baby step 22): set once after alloc (verify.cpp), read by the
+/// capture writer to record the D2 records' "host_layer" meta (the translators read it from the record, not the spec).
+void capture_router_donor_set_host_layer(int layer);
+int capture_router_donor_host_layer();
 /// Launch on `stream`, after the row's donor router wrote its logits (the row's own device buffer, n_expert each): rows
 /// [row_base, row_base + n_rows).  Each sampled row gets one donor slot for this layer.  Device-only.
 void capture_router_donor_sample(int layer, const float* logits, int n_rows, int row_base, int n_expert, void* stream);

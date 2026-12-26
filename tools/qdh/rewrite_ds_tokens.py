@@ -18,6 +18,13 @@ magic "RTR2", request headers <IHHI (req, 0xFFFE, 0, n_prompt), picks <IHBB (req
 <IHHHBB (req, 0xFFFD, layer, n_tok, k, 0) then per token <ii (pos, tok) + u16[H] x + i16[k] ids; a record with an
 unknown marker is skipped by its size.
 
+Streaming (baby step 22, fix d): the traces are gigabytes (the dense pair: ~4.7 GB host + ~8.8 GB donor).  The first
+pass over each trace keeps only what the pairing needs - the layer-0 records' (pos, tok) per request (the x rows and
+the other layers are skipped by size, never loaded) - and the second pass streams the donor trace to the output one
+record at a time, token by token (a record whose request is not paired is copied by size).  Peak memory is the
+tokenizers plus the layer-0 pos/tok lists and the position maps: a few hundred MB, not the ~13.5 GB of raw records
+the first version held in RAM.
+
 Usage:
   rewrite_ds_tokens.py --ds-trace ds_trace.rtr2 --host-trace host_trace.rtr2 --out ds_trace_qwen.rtr2 \
       --ds-tokenizer PACK/tokenizer --host-tokenizer HOSTPACK/tokenizer
@@ -35,8 +42,9 @@ DS_H = 5120
 HOST_H = 2048
 
 
-def read_rtr2(path, H):
-    recs = []
+def stream_layer0(path, H):
+    """Yield (req, [(pos, tok)]) for each layer-0 prefill record, in file order; every other record is skipped by
+    size (the x rows are never loaded)."""
     with open(path, "rb") as f:
         assert f.read(4) == b"RTR2"
         while True:
@@ -44,34 +52,35 @@ def read_rtr2(path, H):
             if len(head) < 6:
                 break
             req, marker = struct.unpack("<IH", head)
-            if marker == 0xFFFE:
-                zero, np_ = struct.unpack("<HI", f.read(6))
-                recs.append({"kind": "request", "req": req, "n_prompt": np_})
-            elif marker == 0xFFFD:
+            if marker == 0xFFFD:
                 layer, nt = struct.unpack("<HH", f.read(4))
-                k, zero = struct.unpack("<BB", f.read(2))
-                tokens = []
-                for _ in range(nt):
-                    pos, tok = struct.unpack("<ii", f.read(8))
-                    x = f.read(2 * H)
-                    ids = struct.unpack("<%dh" % k, f.read(2 * k))
-                    tokens.append({"pos": pos, "tok": tok, "x": x, "ids": ids})
-                recs.append({"kind": "prefill", "req": req, "layer": layer, "tokens": tokens})
+                k, _ = struct.unpack("<BB", f.read(2))
+                stride = 8 + 2 * H + 2 * k
+                if layer == 0:
+                    toks = []
+                    for _ in range(nt):
+                        pos, tok = struct.unpack("<ii", f.read(8))
+                        f.seek(2 * H + 2 * k, 1)
+                        toks.append((pos, tok))
+                    yield req, toks
+                else:
+                    f.seek(nt * stride, 1)
+            elif marker == 0xFFFE:
+                f.read(6)
             elif marker == 0xFFFF:
-                nt, zero = struct.unpack("<BB", f.read(2))
-                ids = struct.unpack("<%di" % nt, f.read(4 * nt))
-                recs.append({"kind": "picks", "req": req, "ids": ids})
+                nt, _ = struct.unpack("<BB", f.read(2))
+                f.read(4 * nt)
             else:
                 nt, k = struct.unpack("<BB", f.read(2))
                 f.seek(nt * (2 * H + 2 * k), 1)
-    return recs
 
 
-def layer0(recs):
+def layer0(path, H):
+    """req -> the request's layer-0 tokens sorted by pos (the first layer-0 record of the request)."""
     out = {}
-    for r in recs:
-        if r["kind"] == "prefill" and r["layer"] == 0 and r["req"] not in out:
-            out[r["req"]] = sorted(r["tokens"], key=lambda t: t["pos"])
+    for req, toks in stream_layer0(path, H):
+        if req not in out:
+            out[req] = sorted(toks, key=lambda t: t[0])
     return out
 
 
@@ -81,9 +90,9 @@ def norm(bs):
 
 def frags(tok, toks):
     out = []
-    for t in toks:
+    for pos, t in toks:
         try:
-            out.append(norm(tok.token_bytes(t["tok"])))
+            out.append(norm(tok.token_bytes(t)))
         except Exception:
             out.append("\x00")
     return out
@@ -92,9 +101,9 @@ def frags(tok, toks):
 def spans_of(tok, toks):
     """(concatenated fragment bytes, [(start, end)] byte span of each token)."""
     bs = []
-    for t in toks:
+    for pos, t in toks:
         try:
-            bs.append(tok.token_bytes(t["tok"]))
+            bs.append(tok.token_bytes(t))
         except Exception:
             bs.append(b"")
     sp, at = [], 0
@@ -132,9 +141,8 @@ def main():
     ds_tok = load_tokenizer(args.ds_tokenizer, "qwen35")
     host_tok = load_tokenizer(args.host_tokenizer, "qwen35")
 
-    ds_recs = read_rtr2(args.ds_trace, DS_H)
-    host_recs = read_rtr2(args.host_trace, HOST_H)
-    ds_l0, host_l0 = layer0(ds_recs), layer0(host_recs)
+    # pass 1: the layer-0 (pos, tok) of both traces (the pairing's only input), then the pairing and the maps
+    ds_l0, host_l0 = layer0(args.ds_trace, DS_H), layer0(args.host_trace, HOST_H)
     print("DS requests with layer-0 records: %d; host: %d" % (len(ds_l0), len(host_l0)))
 
     host_fr = {r: frags(host_tok, toks) for r, toks in host_l0.items()}
@@ -160,12 +168,12 @@ def main():
         sm = difflib.SequenceMatcher(None, ht, dt, autojunk=False)
         m = {}
         # v1: equal fragment runs, DS token i1+k <-> host token j1+k
-        f1 = difflib.SequenceMatcher(None, [norm(ds_tok.token_bytes(t["tok"])) for t in ds_l0[r]],
-                                     [norm(host_tok.token_bytes(t["tok"])) for t in host_l0[hr]], autojunk=False)
+        f1 = difflib.SequenceMatcher(None, [norm(ds_tok.token_bytes(t)) for _, t in ds_l0[r]],
+                                     [norm(host_tok.token_bytes(t)) for _, t in host_l0[hr]], autojunk=False)
         for tag, i1, i2, j1, j2 in f1.get_opcodes():
             if tag == "equal":
                 for k in range(i2 - i1):
-                    m[ds_l0[r][i1 + k]["pos"]] = (host_l0[hr][j1 + k]["pos"], host_l0[hr][j1 + k]["tok"])
+                    m[ds_l0[r][i1 + k][0]] = (host_l0[hr][j1 + k][0], host_l0[hr][j1 + k][1])
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             for hi, (hs, he) in enumerate(hsp):
                 if he <= hs or not (i1 <= hs < i2):
@@ -180,41 +188,59 @@ def main():
                         best, bo = di, ov
                 if best is None or bo <= 0:
                     continue
-                dpos = ds_l0[r][best]["pos"]
+                dpos = ds_l0[r][best][0]
                 if dpos in m:
                     continue           # two host tokens landed on the same DS token: keep the first
-                m[dpos] = (host_l0[hr][hi]["pos"], host_l0[hr][hi]["tok"])
+                m[dpos] = (host_l0[hr][hi][0], host_l0[hr][hi][1])
         posmap[r] = m
         mapped_total += len(m)
         host_total += len(host_l0[hr])
     print("mapped %d/%d host tokens to DS rows (per-request: %s)" %
           (mapped_total, host_total, {r: len(posmap[r]) for r in sorted(pair)}))
 
-    out = open(args.out, "wb")
-    out.write(b"RTR2")
+    # pass 2: stream the donor trace to the output, one record at a time (an unpaired request's records copied by size)
     rewritten = 0
-    for rec in ds_recs:
-        if rec["kind"] == "request":
-            out.write(struct.pack("<IHHI", rec["req"], 0xFFFE, 0, rec["n_prompt"]))
-        elif rec["kind"] == "picks":
-            out.write(struct.pack("<IHBB", rec["req"], 0xFFFF, len(rec["ids"]), 0))
-            for i in rec["ids"]:
-                out.write(struct.pack("<i", i))
-        else:
-            toks = rec["tokens"]
-            k = len(toks[0]["ids"])
-            out.write(struct.pack("<IHHHBB", rec["req"], 0xFFFD, rec["layer"], len(toks), k, 0))
-            m = posmap.get(rec["req"], {})
-            for t in toks:
-                tok, pos = t["tok"], t["pos"]
-                if pos in m:
-                    pos, tok = m[pos]
-                    rewritten += 1
-                out.write(struct.pack("<ii", pos, tok))
-                out.write(t["x"])
-                for i in t["ids"]:
-                    out.write(struct.pack("<h", i))
-    out.close()
+    with open(args.ds_trace, "rb") as f, open(args.out, "wb") as out:
+        out.write(f.read(4))
+        while True:
+            head = f.read(6)
+            if len(head) < 6:
+                break
+            req, marker = struct.unpack("<IH", head)
+            if marker == 0xFFFE:
+                zero, np_ = struct.unpack("<HI", f.read(6))
+                out.write(head + struct.pack("<HI", zero, np_))
+            elif marker == 0xFFFF:
+                nt, zero = struct.unpack("<BB", f.read(2))
+                ids = struct.unpack("<%di" % nt, f.read(4 * nt))
+                out.write(head + struct.pack("<BB", nt, zero))
+                for i in ids:
+                    out.write(struct.pack("<i", i))
+            elif marker == 0xFFFD:
+                layer, nt = struct.unpack("<HH", f.read(4))
+                k, zero = struct.unpack("<BB", f.read(2))
+                out.write(head + struct.pack("<HHBB", layer, nt, k, zero))
+                m = posmap.get(req, {})
+                stride = 8 + 2 * DS_H + 2 * k
+                if not m:
+                    f.seek(nt * stride, 1)
+                    continue
+                for _ in range(nt):
+                    pos, tok = struct.unpack("<ii", f.read(8))
+                    x = f.read(2 * DS_H)
+                    ids = struct.unpack("<%dh" % k, f.read(2 * k))
+                    if pos in m:
+                        pos, tok = m[pos]
+                        rewritten += 1
+                    out.write(struct.pack("<ii", pos, tok))
+                    out.write(x)
+                    for i in ids:
+                        out.write(struct.pack("<h", i))
+            else:
+                nt, k = struct.unpack("<BB", f.read(2))
+                out.write(head + struct.pack("<BB", nt, k))
+                f.seek(nt * (2 * DS_H + 2 * k), 1)
+                out.write(f.read(nt * (2 * DS_H + 2 * k)))
     print("wrote %s (%d tokens rewritten)" % (args.out, rewritten))
     return 0
 

@@ -2707,6 +2707,7 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
             std::string dmsg;
             const int tail = strata::kernels::capture_router_tail();
             if (strata::kernels::capture_router_donor_alloc((int) d->n_expert(), strata::capture::router_every_from_env(), tail, dmsg)) {
+                strata::kernels::capture_router_donor_set_host_layer((int) d->host_layer());   // baby step 22: the D2 meta carries it
                 std::fprintf(stderr, "strata qdh: the donor's router state joins the capture (D2 records: donor layer %lld, %lld experts, tail %d)\n",
                              (long long) d->donor_layer(), (long long) d->n_expert(), tail);
             } else {
