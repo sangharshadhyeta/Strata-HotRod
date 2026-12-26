@@ -192,7 +192,13 @@ int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
 /// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi);
+/// `plain`: the model's own layer order (as unloaded), on the pass-0 state ordinals.
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool plain = false);
+
+/// Loop Detection (STRATA_LOOP_SKIP=detector): a QSA layer's later passes use the pass-0 state (K/V cells and indexer), so the loop
+/// holds no second copy of it; a later pass rewinds the indexer tail to the window's start first.  Windows the detector has not
+/// fired on, batch windows and prompt reading run the plain schedule.
+bool loop_detector_shared();
 
 /// One visit of a cyclic layer split: a run of consecutive steps of the whole model's looped order that one physical
 /// stage executes before the residual moves to another stage.  The global order is [0, core_end) on pass 0, then

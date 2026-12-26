@@ -6244,7 +6244,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     // The loop's checkpoint alias (prefill.cpp checkpoint_alias_on): on only where every prompt of this run is read layer-major - one
     // GPU, no layer split (stages), no peer tier and no helper caches, which refuse the layer-major read and keep the separate buffers.
     // Set here, before any Prefill sizing, so bytes_needed and carve agree for the whole run.
-    strata::prefill::Prefill::set_checkpoint_alias(strata::kernels::loop_adapter().loaded() && !multi_gpu && !split_auto &&
+    strata::prefill::Prefill::set_checkpoint_alias(strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() && !multi_gpu && !split_auto &&
                                                    split_at.empty() && o.peer_device < 0 && o.expert_cache_remote[0] == 0 &&
                                                    o.expert_cache_remote[1] == 0 && o.expert_cache_remote[2] == 0);
     const int64_t split_pf_mib =

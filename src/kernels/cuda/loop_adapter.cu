@@ -1792,6 +1792,11 @@ int64_t extra_row(LoopStateKind kind, int64_t I, int64_t hi, int pass, int64_t h
 
 }  // namespace
 
+bool loop_detector_shared() {
+    const char* e = std::getenv("STRATA_LOOP_SKIP");
+    return e != nullptr && std::strcmp(e, "detector") == 0;
+}
+
 int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
     const LoopAdapter& la = g_pub;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
@@ -1799,10 +1804,10 @@ int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer
     // pass 0: every layer of the kind in the range; the extra passes revisit only the core layers of the kind
     const int64_t base = kind_in(kind, I, lo, hi);
     const int64_t core = kind_in(kind, I, std::max<int64_t>(lo, la.core_start), std::min<int64_t>(hi, la.core_end));
-    return base + (int64_t) la.extra_passes() * core;
+    return base + (kind == LoopStateKind::kQsa && loop_detector_shared() ? 0 : (int64_t) la.extra_passes() * core);
 }
 
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool plain) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1817,7 +1822,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
 
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || plain) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
@@ -1858,7 +1863,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
                 const int64_t h = kind_in(kind, I, la.core_start, la.core_end);
                 const int64_t rank = kind_in(kind, I, la.core_start, l);
                 const int64_t row = extra_row(kind, I, layer_hi, p, h, rank);
-                if (kind == LoopStateKind::kQsa) s.qsa_slot = row;
+                if (kind == LoopStateKind::kQsa) s.qsa_slot = loop_detector_shared() ? base_qsa[(size_t) l] : row;
                 else s.gdn_slot = row;
                 s.run_workspace_entry = (i == 0);
                 s.run_cross_pass_mixer = true;
